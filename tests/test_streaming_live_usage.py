@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -12,18 +13,30 @@ import pytest
 
 from mindroom import reply_lifecycle as rl
 from mindroom.agent_cli.shell_contract import AgentCliShellEnv
-from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks, run_model_loop
+from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks, LoopState, run_model_loop
 from mindroom.agent_loop.spec import RunContext, UnstoredSession
 from mindroom.agent_loop.tools import PreparedTools
 from mindroom.ai_run_metadata import (
+    build_ai_run_metadata_content,
     build_prepared_history_metadata_content,
     build_terminal_note_ai_run_metadata_content,
     model_payload,
 )
 from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
-from mindroom.constants import (
-    AI_RUN_METADATA_KEY,
+from mindroom.config.models import ModelPricing, ModelPricingTier
+from mindroom.delegation.cost import SubagentCost, receive_subagent_cost, receiving_subagent_cost
+from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
+from mindroom.history.types import PreparedHistoryState
+from mindroom.live_frames.publisher import LivePublisher
+from mindroom.llm.errors import ProviderUnavailable
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message
+from mindroom.llm.provider import ModelIdentity, TextDelta, TurnCompleted, UsageReported
+from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, TeamRunRecord, ToolExecution
+from mindroom.llm.usage import MessageMetrics, RunMetrics, TokenCounts
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
+from mindroom.matrix_content_keys import (
     STREAM_STATUS_APPROVAL_PENDING,
     STREAM_STATUS_CANCELLED,
     STREAM_STATUS_COMPLETED,
@@ -31,35 +44,26 @@ from mindroom.constants import (
     STREAM_STATUS_PENDING,
     STREAM_STATUS_STREAMING,
 )
-from mindroom.delegation.cost import SubagentCost
-from mindroom.event_journal import ApprovalCall, ApprovalDecision
-from mindroom.event_journal.approval_calls import approval_arguments_digest
-from mindroom.history.types import PreparedHistoryState
-from mindroom.live_frames.publisher import LivePublisher
-from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
-from mindroom.llm.provider import ModelIdentity, TextDelta, TurnCompleted, UsageReported
-from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, TeamRunRecord, ToolExecution
-from mindroom.llm.usage import MessageMetrics, RunMetrics, TokenCounts
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
-from mindroom.reply_ai_run_progress import ReplyAiRunProgress, build_provisional_ai_run_content
-from mindroom.reply_presentation import AGENT_PLACEHOLDER, NoteKind, Presentation, Segment, encode_presentation
+from mindroom.reply_ai_run_progress import ReplyAiRunProgress
+from mindroom.reply_lifecycle import NoteKind
+from mindroom.reply_presentation import AGENT_PLACEHOLDER, Presentation, Segment, encode_presentation
 from mindroom.reply_scope import SpanHandle, pause_decision
 from mindroom.response_sources import Owned, ResponseSources
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
-from mindroom.streaming import StreamingResponse
+from mindroom.streaming import _StreamingResponse
 from mindroom.teams.leader import seed_team_resume_ai_run
 from mindroom.tool_system.authoring import Toolkit
+from mindroom.usage.turn import with_prior_usage
+from mindroom.workflow_constants import WORKFLOW_RECEIPT_PREFIX
 from tests.approval_continuation_helpers import approval_continuation, dispatch_approval
-from tests.conftest import (
-    install_model_providers,
-    make_matrix_client_mock,
-    runtime_paths_for,
-    unwrap_extracted_collaborator,
-)
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
+from tests.providers.golden_support import pipeline_provider
 from tests.response_runner_helpers import _plain_request, _target
+from tests.runtime_fixture_helpers import make_matrix_client_mock, runtime_paths_for
 from tests.scripted_agent_helpers import registered_toolkit
 from tests.streaming_helpers import FakeReplyRecords
 from tests.streaming_metadata_helpers import (
@@ -84,6 +88,8 @@ from tests.streaming_metadata_helpers import (
     visible_content,
     wait_for_writes,
 )
+from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -98,7 +104,7 @@ def echo_tool() -> Iterator[None]:
 
 
 def test_provisional_ai_run_metadata_and_progress_unit(tmp_path: Path) -> None:
-    """Provisional helpers omit terminal keys/floats, fall back to prepared context, and track subagent cost."""
+    """Live progress uses measured context and exposes spend while omitting terminal details."""
     config = streaming_metadata_config(tmp_path, priced=True)
     prepared = PreparedHistoryState(prepared_context_tokens=12_345, native_history=None)
     metrics = RunMetrics(duration=4.5, time_to_first_token=0.25)
@@ -116,55 +122,6 @@ def test_provisional_ai_run_metadata_and_progress_unit(tmp_path: Path) -> None:
         ),
     ]
 
-    # Live messages win over prepared_history; zero tool_count is omitted; subagents_usd is explicit.
-    built = build_provisional_ai_run_content(
-        config=config,
-        model_name="default",
-        model="gpt-primary",
-        model_provider="OpenAI",
-        metrics=metrics,
-        messages=live_messages,
-        prepared_history=prepared,
-        tool_count=0,
-        subagents_usd=0.0125,
-    )[AI_RUN_METADATA_KEY]
-    assert_provisional_contract(built)
-    assert built["usage"] == {
-        "input_tokens": 1_000,
-        "output_tokens": 50,
-        "total_tokens": 1_050,
-        "time_to_first_token": "0.25",
-        "uncached_input_tokens": 1_000,
-    }
-    assert built["cost"] == {"usd": "0.0024", "subagents_usd": "0.0125"}
-    assert built["context"] == {"input_tokens": 1_500, "window_tokens": 100_000}
-    assert "tools" not in built
-
-    # Unpriced model omits cost rather than fabricating "0".
-    unpriced = streaming_metadata_config(tmp_path / "unpriced")
-    unpriced_payload = build_provisional_ai_run_content(
-        config=unpriced,
-        model_name="default",
-        model="gpt-primary",
-        model_provider="OpenAI",
-        metrics=metrics,
-        tool_count=2,
-    )[AI_RUN_METADATA_KEY]
-    assert "cost" not in unpriced_payload
-    assert unpriced_payload["tools"] == {"count": 2}
-
-    # ReplyAiRunProgress tracks prepared fallback, request updates, model switches, and subagent receipts.
-    progress = ReplyAiRunProgress()
-    assert not progress.has_metrics()
-    progress.set_model(model_payload(config, "default"))
-    assert not progress.has_metrics()
-    assert progress.payload() == {"version": 1, "model": model_payload(config, "default")}
-
-    progress.set_prepared_context(config, "default", prepared)
-    assert progress.has_metrics()
-    assert (progress.payload() or {})["context"] == {"input_tokens": 12_345, "window_tokens": 100_000}
-    v_prepared = progress.snapshot_version()
-
     record = RunRecord(
         run_id="r1",
         session_id="s1",
@@ -174,6 +131,42 @@ def test_provisional_ai_run_metadata_and_progress_unit(tmp_path: Path) -> None:
         metrics=metrics,
         tools=[ToolExecution(tool_call_id="c1", tool_name="echo")],
     )
+
+    # Live messages win over prepared_history; zero tool_count is omitted; subagents_usd is explicit.
+    priced = ReplyAiRunProgress()
+    priced.bind_subagent_cost(SubagentCost({"child-1": 0.0125}))
+    priced.update_from_run(
+        config,
+        model_name="default",
+        record=replace(record, tools=[]),
+        messages=live_messages,
+        prepared_history=prepared,
+    )
+    built = assert_provisional_contract(priced.payload())
+    assert built["usage"] == {
+        "input_tokens": 1_000,
+        "output_tokens": 50,
+        "total_tokens": 1_050,
+        "time_to_first_token": "0.25",
+        "uncached_input_tokens": 1_000,
+    }
+    assert built["cost"] == {"usd": "0.0024", "subagents_usd": "0.0125"}
+    assert "cost_unknown" not in built
+    assert built["context"] == {"input_tokens": 1_500, "window_tokens": 100_000}
+    assert "tools" not in built
+
+    # ReplyAiRunProgress tracks prepared fallback, request updates, model switches, and subagent receipts.
+    progress = ReplyAiRunProgress()
+    assert not progress.has_metrics()
+    progress.set_model(model_payload(config, "default"))
+    assert not progress.has_metrics()
+    assert progress.payload() == {"version": 1, "model": model_payload(config, "default")}
+
+    progress.set_prepared_context(config, "default", prepared, RunRecord(run_id="r1"))
+    assert progress.has_metrics()
+    assert (progress.payload() or {})["context"] == {"input_tokens": 12_345, "window_tokens": 100_000}
+    v_prepared = progress.snapshot_version()
+
     progress.update_from_run(
         config,
         model_name="default",
@@ -211,6 +204,141 @@ def test_provisional_ai_run_metadata_and_progress_unit(tmp_path: Path) -> None:
     assert "context" not in switched
     assert "tools" not in switched
     assert switched["usage"]["total_tokens"] == 1_050
+
+
+def test_unpriced_model_progress_keeps_tools_without_cost(tmp_path: Path) -> None:
+    """An unpriced model publishes its usage and tool count without fabricating a cost."""
+    config = streaming_metadata_config(tmp_path)
+    record = RunRecord(
+        run_id="r1",
+        session_id="s1",
+        model="gpt-primary",
+        model_provider="OpenAI",
+        metrics=RunMetrics(tokens=TokenCounts(input_tokens=1_000)),
+    )
+    progress = ReplyAiRunProgress()
+    record.tools = [ToolExecution(tool_call_id=str(i), tool_name="echo") for i in range(2)]
+    progress.update_from_run(config, model_name="default", record=record, messages=())
+    payload = assert_provisional_contract(progress.payload())
+    assert "cost" not in payload
+    assert "cost_unknown" not in payload
+    assert payload["tools"] == {"count": 2}
+
+
+def test_unpriced_workflow_receipt_alone_updates_streaming_progress() -> None:
+    """A receipt without a known subtotal still advances the streaming and terminal metadata."""
+    progress = ReplyAiRunProgress()
+    cost = SubagentCost()
+    progress.bind_subagent_cost(cost)
+    progress.set_model({"id": "unpriced"})
+    initial = progress.snapshot_version()
+    assert not progress.has_metrics()
+    with receiving_subagent_cost(cost):
+        receive_subagent_cost("unpriced-subagent", None)
+        assert not progress.has_metrics()
+        assert progress.snapshot_version() == initial
+        receive_subagent_cost("workflow:unpriced:1", None)
+    assert progress.has_metrics()
+    assert progress.snapshot_version() != initial
+    assert progress.payload() == {"version": 1, "model": {"id": "unpriced"}, "cost_unknown": True}
+
+
+def test_mixed_reply_publishes_three_costs_and_preserves_unknown_on_stop(tmp_path: Path) -> None:
+    """Live, completed, and stopped replies keep own, delegated, and workflow spend separate."""
+    config = streaming_metadata_config(tmp_path, priced=True)
+    metrics = RunMetrics()
+    metrics.add(
+        MessageMetrics(tokens=TokenCounts(input_tokens=1_000, output_tokens=50)),
+        model_id="gpt-primary",
+        provider="OpenAI",
+    )
+    progress = ReplyAiRunProgress()
+    progress.update_from_run(
+        config,
+        model_name="default",
+        record=RunRecord(run_id="r1", session_id="s1", model="gpt-primary", model_provider="OpenAI", metrics=metrics),
+        messages=(),
+    )
+    receipts = SubagentCost({"child-1": 0.05})
+    progress.bind_subagent_cost(receipts)
+    previous = progress.snapshot_version()
+    with receiving_subagent_cost(receipts):
+        receive_subagent_cost(f"{WORKFLOW_RECEIPT_PREFIX}mixed", 0.025, unknown=True)
+        completed = build_ai_run_metadata_content(
+            record=RunRecord(
+                run_id="r1",
+                model="gpt-primary",
+                model_provider="OpenAI",
+                metrics=metrics,
+                tools=[ToolExecution(tool_call_id="c1", tool_name="echo")],
+            ),
+            config=config,
+            model_name="default",
+            session_id="s1",
+            status=RunStatus.completed,
+        )[AI_RUN_METADATA_KEY]
+    assert progress.snapshot_version() != previous
+    provisional = assert_provisional_contract(progress.payload())
+    stopped = build_terminal_note_ai_run_metadata_content("cancelled", provisional=provisional)[AI_RUN_METADATA_KEY]
+    expected = {"usd": "0.0024", "subagents_usd": "0.05", "workflows_usd": "0.025"}
+    for payload in (provisional, completed, stopped):
+        assert payload["cost"] == expected
+        assert payload["cost_unknown"] is True
+
+
+@pytest.mark.parametrize(
+    ("unpriced_model", "receipt_field"),
+    [(True, None), (True, "workflows_usd"), (True, "subagents_usd"), (False, "workflows_usd")],
+)
+def test_unpriced_own_usage_marks_known_cost_as_a_lower_bound(
+    tmp_path: Path,
+    *,
+    unpriced_model: bool,
+    receipt_field: str | None,
+) -> None:
+    """A subtotal is marked incomplete only when the reply actually has unpriced usage."""
+    config = streaming_metadata_config(tmp_path)
+    usage = RunMetrics(tokens=TokenCounts(input_tokens=1000, total_tokens=1000))
+    metrics = usage if unpriced_model else None
+    record = RunRecord(run_id="r1", session_id="s1", model="gpt-primary", model_provider="OpenAI", metrics=metrics)
+    progress = ReplyAiRunProgress()
+    receipts = SubagentCost()
+    progress.bind_subagent_cost(receipts)
+    progress.set_prepared_context(
+        config,
+        "default",
+        None,
+        RunRecord(run_id="r1", metadata=with_prior_usage(None, {"prior": usage})),
+    )
+    with receiving_subagent_cost(receipts):
+        if receipt_field is not None:
+            key = f"{WORKFLOW_RECEIPT_PREFIX}job" if receipt_field == "workflows_usd" else "child"
+            receive_subagent_cost(key, 0.25)
+        prepared = progress.payload()
+        assert prepared is not None
+        assert prepared.get("cost_unknown", False) is (receipt_field is not None)
+        if unpriced_model:
+            progress.update_from_run(config, model_name="default", record=record, messages=())
+        else:
+            progress.set_workflow_progress({"workflow_run_id": "no-model"})
+        terminal = build_ai_run_metadata_content(
+            record=RunRecord(
+                run_id="r1",
+                model="gpt-primary" if unpriced_model else None,
+                model_provider="OpenAI" if unpriced_model else None,
+                metrics=metrics,
+            ),
+            config=config,
+            model_name="default",
+            session_id="s1",
+            status=RunStatus.completed,
+        )[AI_RUN_METADATA_KEY]
+    live = progress.payload()
+    assert live is not None
+    stopped = build_terminal_note_ai_run_metadata_content("cancelled", provisional=live)[AI_RUN_METADATA_KEY]
+    for payload in (live, stopped, terminal):
+        assert payload.get("cost") == ({receipt_field: "0.25"} if receipt_field else None)
+        assert payload.get("cost_unknown", False) is (unpriced_model and receipt_field is not None)
 
 
 def test_seed_from_paused_preserves_prepared_context_tokens_unit(tmp_path: Path) -> None:
@@ -842,8 +970,7 @@ async def test_pause_then_stop_without_resume_and_owed_note_preserve_metrics(
             ),
         ),
     )
-    gateway = unwrap_extracted_collaborator(turn_owed.bot._delivery_gateway)
-    await gateway._flush_owed_write(claimed.reply_id)
+    assert await turn_owed.bot._delivery_gateway.settle_reply_debt(claimed.reply_id)
     owed_write = turn_owed.homeserver.writes[-1]
     assert stream_status(owed_write) == STREAM_STATUS_ERROR
     assert ai_run(owed_write) == {**saved_ai_run, "status": "error"}
@@ -1336,6 +1463,60 @@ async def test_mid_stream_stop_without_usage_on_followup_request_preserves_prior
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("interrupted", [False, True], ids=["completed", "interrupted"])
+async def test_live_stream_prices_the_in_flight_attempt_before_it_settles(tmp_path: Path, *, interrupted: bool) -> None:
+    """Live reports account for all their counters; only a genuine interruption leaves the settled cost unknown."""
+    config = streaming_metadata_config(tmp_path, priced=True)
+    config.models["default"].pricing = ModelPricing(
+        input=1,
+        output=1,
+        tiers=[ModelPricingTier(above_input_tokens=100_000, input=5, output=5)],
+    )
+
+    async def disconnect() -> None:
+        msg = "transport disconnected"
+        raise ProviderUnavailable(msg, provider="OpenAI")
+
+    end = [TextDelta("Partial"), Await(disconnect)] if interrupted else answer("Done", usage(120_000, 2000))
+    model = pipeline_provider(
+        ScriptedModel(
+            [[UsageReported(usage(120_000, 0), final=False), UsageReported(usage(120_000, 1000), final=False), *end]],
+            identity=ModelIdentity(provider="OpenAI", id="gpt-primary"),
+        ),
+    )
+    record = RunRecord(run_id="r", session_id="s", metrics=RunMetrics())
+    progress = ReplyAiRunProgress()
+    samples = []
+
+    def sample(state: LoopState) -> None:
+        progress.update_from_run(config, model_name="default", record=state.record, messages=state.messages)
+        payload = progress.payload() or {}
+        samples.append((payload["cost"]["usd"], "cost_unknown" in payload, len(record.provider_calls)))
+
+    with pytest.raises(ProviderUnavailable, match="transport disconnected") if interrupted else nullcontext():
+        async for _ in run_model_loop(
+            model,
+            [Message(role="user", content="hi")],
+            PreparedTools(functions={}),
+            record=record,
+            run=RunContext(run_id="r", session=UnstoredSession("s")),
+            hooks=LoopHooks(on_usage_updated=sample),
+            max_tool_calls_per_turn=None,
+            request_template=EMPTY_REQUEST,
+        ):
+            pass
+
+    assert samples[:2] == [("0.6", False, 0), ("0.605", False, 0)]
+    [settled] = record.provider_calls
+    if interrupted:
+        assert samples[2:] == [("0.605", True, 1)]
+        assert (settled.outcome, settled.tokens) == ("interrupted", usage(120_000, 1000).tokens)
+    else:
+        assert samples[2:] == [("0.61", False, 0), ("0.61", False, 1)]
+        assert (settled.outcome, settled.tokens) == ("completed", usage(120_000, 2000).tokens)
+
+
+@pytest.mark.asyncio
 async def test_in_flight_usage_projection_error_does_not_disrupt_stream() -> None:
     """An exception while projecting mid-request usage/model updates is caught and never breaks the model loop."""
     model = ScriptedModel(
@@ -1408,7 +1589,8 @@ async def test_failed_progress_edit_does_not_mark_ai_run_delivered_and_live_chec
     )
 
     # Without an existing visible event, has_uncommitted_ai_run stays False so usage never creates a hidden message.
-    hidden = StreamingResponse(
+    hidden = _StreamingResponse(
+        provenance=UNRESTRICTED_OUTPUT,
         target=_target(),
         config=config,
         runtime_paths=runtime_paths_for(config),
@@ -1420,7 +1602,8 @@ async def test_failed_progress_edit_does_not_mark_ai_run_delivered_and_live_chec
 
     # Adopted placeholder with live frames active and show_tool_calls=False.
     client = make_matrix_client_mock(user_id="@mindroom_general:localhost")
-    streaming = StreamingResponse(
+    streaming = _StreamingResponse(
+        provenance=UNRESTRICTED_OUTPUT,
         target=_target(),
         config=config,
         runtime_paths=runtime_paths_for(config),

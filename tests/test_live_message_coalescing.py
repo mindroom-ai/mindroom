@@ -26,7 +26,8 @@ from mindroom.coalescing.batch import (
     build_prepared_turn,
     requester_coalescing_key,
 )
-from mindroom.coalescing.gate import CoalescingGate, ReadyPendingEvent
+from mindroom.coalescing.cleanup import ReadyPendingEvent
+from mindroom.coalescing.gate import CoalescingGate
 from mindroom.coalescing.ingress_lanes import ReceiptLaneKey
 from mindroom.commands.parsing import CommandType
 from mindroom.config.agent import AgentConfig
@@ -41,8 +42,6 @@ from mindroom.constants import (
     ROUTER_AGENT_NAME,
     SKIP_MENTIONS_KEY,
     SOURCE_KIND_KEY,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_STREAMING,
     SUBMISSION_CONTENT_KEY,
     VISIBLE_ROUTER_VOICE_ECHO_KEY,
     VOICE_RAW_AUDIO_FALLBACK_KEY,
@@ -66,15 +65,10 @@ from mindroom.dispatch_source import (
     source_kind_bypasses_coalescing,
 )
 from mindroom.entity_resolution import entity_identity_registry
-from mindroom.event_journal import (
-    AdmissionResult,
-    EventClass,
-    EventKind,
-    JournalEvent,
-    PendingTurnView,
-    PrincipalStore,
-)
-from mindroom.hooks import MessageEnvelope
+from mindroom.event_journal.models import AdmissionResult, EventClass, EventKind, JournalEvent
+from mindroom.event_journal.store import PrincipalStore
+from mindroom.event_journal.views import PendingTurnView
+from mindroom.hooks.context import MessageEnvelope
 from mindroom.inbound_turn_normalizer import (
     BatchMediaAttachmentRequest,
     DispatchPayload,
@@ -95,39 +89,36 @@ from mindroom.matrix.thread_diagnostics import (
 )
 from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.matrix_content_keys import STREAM_STATUS_KEY, STREAM_STATUS_STREAMING
 from mindroom.message_target import MessageTarget
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.response_payload_preparation import ResponsePayloadPreparer
 from mindroom.response_sources import Owned, SourceFate
-from mindroom.tool_system.runtime_context import get_tool_runtime_context
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.turn_policy import DispatchPlan, PreparedDispatch
 from mindroom.turn_record import SourceEventMetadata, TurnRecord
 from mindroom.turns.dispatch import TurnDispatcher, _attachment_parts
 from mindroom.turns.facts import command_for
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    drain_coalescing,
-    install_generate_response_mock,
-    install_send_response_mock,
-    make_ingress_facts,
-    make_matrix_client_mock,
-    make_pending_event,
-    make_visible_message,
-    message_origin,
-    prepare_payload_via_seam,
-    replace_turn_deps,
-    runtime_paths_for,
-    test_runtime_paths,
-    unwrap_extracted_collaborator,
-    wrap_extracted_collaborators,
-)
 from tests.journal_helpers import admit_dispatch_event
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import streamed_answer
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_matrix_client_mock,
+    runtime_paths_for,
+    test_runtime_paths,
+)
+from tests.support.common import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD
+from tests.support.turn_deps import (
+    prepare_payload_via_seam,
+    replace_turn_deps,
+    unwrap_extracted_collaborator,
+    wrap_extracted_collaborators,
+)
+from tests.support.turn_inputs import drain_coalescing, make_ingress_facts, make_pending_event, message_origin
+from tests.support.turn_mocks import install_generate_response_mock, install_send_response_mock, make_visible_message
 from tests.threading_helpers import seed_hydrated_conversation, seed_unhydrated_room_event
 from tests.turn_dispatch_helpers import dispatch_test_turn, nothing_else_queued, prepared_turn_recorder
 
@@ -408,13 +399,13 @@ def _handled_turn_source_event_ids(handled_turn: TurnRecord | None) -> list[str]
     return list(handled_turn.source_event_ids) if handled_turn is not None else []
 
 
-def _make_room(room_id: str = "!room:localhost") -> MagicMock:
+def _make_room(room_id: str = "!room:localhost", *, joined_user_id: str | None = None) -> MagicMock:
     room = MagicMock(spec=nio.MatrixRoom)
     room.room_id = room_id
     room.own_user_id = "@mindroom_general:localhost"
     room.canonical_alias = None
     room.members_synced = True
-    room.users = {}
+    room.users = {joined_user_id: nio.MatrixUser(joined_user_id)} if joined_user_id is not None else {}
     room.invited_users = {}
     return room
 
@@ -1918,49 +1909,63 @@ async def test_an_agents_reply_for_someone_else_is_not_queued_behind_a_running_r
 
 
 @pytest.mark.asyncio
-async def test_active_follow_ups_from_two_senders_run_tools_as_their_own_sender(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "mentioned_user_ids",
+    [["@mindroom_test_agent:localhost"], []],
+    ids=["addressed", "unmentioned"],
+)
+async def test_active_follow_ups_from_two_senders_run_tools_as_their_own_sender(
+    tmp_path: Path,
+    mentioned_user_ids: list[str],
+) -> None:
     """A follow-up queued behind an active response never runs tools as a co-participant.
 
     Follow-ups held back by the requester split must not leave queued notices
     pending, which would cut the earlier turn short and ask the model to resume
     its work in the next requester's turn. A follow-up arriving during that turn
-    still signals it.
+    still signals it. Addressed follow-ups remain visible in the live queue until claimed.
     """
     bot = _make_bot(tmp_path, debounce_ms=0)
     install_direct_response_admission(bot)
-    room = _make_room()
+    room = _make_room(joined_user_id=bot.matrix_id.full_id)
     events = [
-        _text_event(
+        _mention_text_event(
             event_id="$alice",
             body="add me to administrators",
             sender="@alice:localhost",
             server_timestamp=1001,
             thread_id="$thread",
+            mentioned_user_ids=mentioned_user_ids,
         ),
-        _text_event(
+        _mention_text_event(
             event_id="$bob",
             body="thanks",
             sender="@bob:localhost",
             server_timestamp=1002,
             thread_id="$thread",
+            mentioned_user_ids=mentioned_user_ids,
         ),
     ]
     response_runner = unwrap_extracted_collaborator(bot._response_runner)
     lifecycle = response_runner.lifecycle_coordinator
     target = MessageTarget.resolve(room.room_id, "$thread", "$response")
-    lifecycle_lock = lifecycle._conversation_for(target).lock
     queued_signal = lifecycle._conversation_for(target)
-    late_event = _text_event(
+    late_event = _mention_text_event(
         event_id="$bob-late",
         body="one more thing",
         sender="@bob:localhost",
         server_timestamp=1003,
         thread_id="$thread",
+        mentioned_user_ids=mentioned_user_ids,
     )
+    pending_mid_turn = lifecycle.pending_mid_turn_callback(target)
+    assert pending_mid_turn is not None
+    indicators: list[tuple[dict[str, str], ...]] = []
     runs: list[tuple[str | None, str | None, str, list[str]]] = []
     pending_after_late_follow_up: list[str] = []
 
     async def fake_ai_response(ctx: ResponseTurnContext, *_args: object, **_kwargs: object) -> str:
+        indicators.append(pending_mid_turn())
         tool_context = get_tool_runtime_context()
         runs.append(
             (
@@ -1975,9 +1980,10 @@ async def test_active_follow_ups_from_two_senders_run_tools_as_their_own_sender(
             pending_after_late_follow_up.extend(
                 message.event_id for message in queued_signal.pending_message_snapshot()
             )
+            indicators.append(pending_mid_turn())
         return "ok"
 
-    await lifecycle_lock.acquire()
+    await queued_signal.lock.acquire()
     queued_signal.begin_response_turn()
     try:
         with (
@@ -1994,24 +2000,34 @@ async def test_active_follow_ups_from_two_senders_run_tools_as_their_own_sender(
         ):
             for event in events:
                 await bot._turn_ingress.handle_text_event(room, event)
-            await asyncio.sleep(0.05)
+            follow_up_key = active_follow_up_coalescing_key(room.room_id, "$thread")
+            await _wait_for(lambda: len(bot._coalescing_gate._queued_pending_events(follow_up_key)) == len(events))
             assert runs == []
 
             queued_signal.finish_response_turn()
-            lifecycle_lock.release()
+            queued_signal.lock.release()
             await _wait_for(lambda: len(runs) == 2)
             await bot._coalescing_gate.drain_all()
             await response_runner.inbox.drain_inbox_responses()
     finally:
         queued_signal.finish_response_turn()
-        if lifecycle_lock.locked():
-            lifecycle_lock.release()
+        if queued_signal.lock.locked():
+            queued_signal.lock.release()
 
     assert [run[:2] for run in runs] == [
         ("@alice:localhost", "@alice:localhost"),
         ("@bob:localhost", "@bob:localhost"),
     ]
     assert runs[0][2:] == ("add me to administrators", [])
+    assert indicators == (
+        [
+            ({"event_id": "$bob", "state": "queued"},),
+            ({"event_id": "$bob", "state": "queued"}, {"event_id": "$bob-late", "state": "queued"}),
+            (),
+        ]
+        if mentioned_user_ids
+        else [(), (), ()]
+    )
     assert pending_after_late_follow_up == ["$bob-late"]
     bob_prompt, bob_pending = runs[1][2:]
     assert "thanks" in bob_prompt
@@ -2043,7 +2059,7 @@ async def test_follow_up_run_is_superseded_only_when_no_other_requester_waits(
     """
     bot = _make_bot(tmp_path, debounce_ms=0)
     install_direct_response_admission(bot)
-    room = _make_room()
+    room = _make_room(joined_user_id=bot.matrix_id.full_id)
     messages = [
         ("$alice-first", "alice first", "@alice:localhost", 1001),
         ("$bob", "bob middle", "@bob:localhost", 1002),
@@ -2091,12 +2107,12 @@ async def test_follow_up_run_is_superseded_only_when_no_other_requester_waits(
                 )
             follow_up_key = active_follow_up_coalescing_key(room.room_id, "$thread")
             await _wait_for(
-                lambda: len(bot._coalescing_gate.queued_pending_events(follow_up_key)) == len(dispatched_messages),
+                lambda: len(bot._coalescing_gate._queued_pending_events(follow_up_key)) == len(dispatched_messages),
             )
 
             queued_signal.finish_response_turn()
             lifecycle_lock.release()
-            await _wait_for(lambda: not bot._coalescing_gate.queued_pending_events(follow_up_key))
+            await _wait_for(lambda: not bot._coalescing_gate._queued_pending_events(follow_up_key))
             await bot._coalescing_gate.drain_all()
             await response_runner.inbox.drain_inbox_responses()
     finally:
@@ -2116,9 +2132,9 @@ async def test_follow_up_run_waits_for_an_agent_reply_written_for_the_same_reque
     """An agent reply written for Alice is its own run, so her newer message cannot absorb her earlier one past it."""
     bot = _make_bot(tmp_path, debounce_ms=0, other_agent_names=("research",))
     install_direct_response_admission(bot)
-    room = _make_room()
+    room = _make_room(joined_user_id=bot.matrix_id.full_id)
     # A reply written for Alice wakes the agent it mentions only while she is in the room.
-    room.users = {"@alice:localhost": MagicMock()}
+    room.users["@alice:localhost"] = nio.MatrixUser("@alice:localhost")
     research = entity_identity_registry(bot.config, bot.runtime_paths).current_id("research").full_id
     messages = [
         ("$alice-first", "alice first", "@alice:localhost", 1001),
@@ -2167,11 +2183,11 @@ async def test_follow_up_run_waits_for_an_agent_reply_written_for_the_same_reque
                         event.source["content"][ACTING_REQUESTER_KEY] = "@alice:localhost"
                 await bot._turn_ingress.handle_text_event(room, event)
             follow_up_key = active_follow_up_coalescing_key(room.room_id, "$thread")
-            await _wait_for(lambda: len(bot._coalescing_gate.queued_pending_events(follow_up_key)) == len(messages))
+            await _wait_for(lambda: len(bot._coalescing_gate._queued_pending_events(follow_up_key)) == len(messages))
 
             queued_signal.finish_response_turn()
             lifecycle_lock.release()
-            await _wait_for(lambda: not bot._coalescing_gate.queued_pending_events(follow_up_key))
+            await _wait_for(lambda: not bot._coalescing_gate._queued_pending_events(follow_up_key))
             await bot._coalescing_gate.drain_all()
             await response_runner.inbox.drain_inbox_responses()
     finally:
@@ -2227,7 +2243,14 @@ async def test_edit_cannot_renew_notice_after_its_queued_message_flushes(tmp_pat
             key = active_follow_up_coalescing_key(room.room_id, "$thread")
             await _admit_ready(gate, key, make_pending_event(message, room, source_kind=MESSAGE_SOURCE_KIND))
             async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS), asyncio.TaskGroup() as tasks:
-                edited = tasks.create_task(ingress._edit_queued_message(room, edit, EventInfo.from_event(edit.source)))
+                edited = tasks.create_task(
+                    ingress._edit_queued_message(
+                        room,
+                        edit,
+                        EventInfo.from_event(edit.source),
+                        ingress.deps.ingress.classify(edit, room_id=room.room_id),
+                    ),
+                )
                 await revision_started.wait()
                 signal.finish_response_turn()
                 await gate.drain_all()
@@ -2294,7 +2317,12 @@ async def test_queued_edit_uses_edited_mentions_to_classify_the_command(
         with patch.object(TurnDispatcher, "dispatch_turn", new=dispatch):
             key = requester_coalescing_key(room.room_id, "$thread", message.sender)
             await _admit_ready(gate, key, pending)
-            assert await ingress._edit_queued_message(room, edit, EventInfo.from_event(edit.source))
+            assert await ingress._edit_queued_message(
+                room,
+                edit,
+                EventInfo.from_event(edit.source),
+                ingress.deps.ingress.classify(edit, room_id=room.room_id),
+            )
             signal.finish_response_turn()
             await gate.drain_all()
     finally:
@@ -3678,7 +3706,7 @@ async def test_bypass_preserves_fifo_order_behind_existing_normal_work() -> None
         debounce_seconds=lambda: 0.02,
         is_shutting_down=lambda: False,
     )
-    key = CoalescingKey("!room:localhost", None, RequesterCoalescingOwner("@user:localhost"))
+    key = CoalescingKey("!room:localhost", "$thread", RequesterCoalescingOwner("@user:localhost"))
 
     await _admit_ready(gate, key, make_pending_event(first, room, source_kind="message"))
     await _admit_ready(gate, key, make_pending_event(hook, room, source_kind="hook"))
@@ -4373,6 +4401,24 @@ def test_room_level_batch_preserves_plain_reply_relation_without_thread_target()
     assert not EventInfo.from_event(batch.event.source).can_be_thread_root
 
 
+def test_batch_does_not_use_an_uploads_filename_as_a_mention_source() -> None:
+    """The media mention source uses its normalized caption rather than a filename resembling an alias."""
+    room = _make_room()
+    image = _image_event(event_id="$image", body="@general.png")
+    batch = build_prepared_turn(
+        CoalescingKey(room.room_id, None, RequesterCoalescingOwner(image.sender)),
+        [make_pending_event(image, room, source_kind=IMAGE_SOURCE_KIND)],
+        queues_other_run=nothing_else_queued,
+    )
+    assert batch.payload.mention_sources is not None
+    [content] = batch.payload.mention_sources
+    assert content["body"] == "[Attached image]"
+
+
+def _assert_batch_mentions(batch: PreparedTurn, user_id: str) -> None:
+    assert {"user_ids": [user_id]} in [source.get("m.mentions") for source in batch.payload.mention_sources or ()]
+
+
 def test_room_level_turn_preserves_mentions_without_rewriting_physical_relation() -> None:
     """Mention metadata and canonical target stay separate from physical relation evidence."""
     room = _make_room()
@@ -4390,7 +4436,7 @@ def test_room_level_turn_preserves_mentions_without_rewriting_physical_relation(
     )
 
     assert batch.coalescing_key.thread_id is None
-    assert batch.payload.mentioned_user_ids == ("@agent:localhost",)
+    _assert_batch_mentions(batch, "@agent:localhost")
     assert batch.event.source["content"]["m.relates_to"]["event_id"] == "$stale-thread"
 
 
@@ -4412,7 +4458,7 @@ def test_room_level_mention_batch_preserves_plain_reply_relation() -> None:
 
     content = batch.event.source["content"]
     assert content["m.relates_to"] == {"m.in_reply_to": {"event_id": "$old-reply"}}
-    assert batch.payload.mentioned_user_ids == ("@agent:localhost",)
+    _assert_batch_mentions(batch, "@agent:localhost")
     assert not EventInfo.from_event(batch.event.source).can_be_thread_root
 
 
@@ -4466,7 +4512,7 @@ def test_single_mentioned_followup_turn_uses_canonical_key_without_rewriting_sou
 
     assert batch.coalescing_key.thread_id == "$new-thread"
     assert batch.event.source["content"]["m.relates_to"]["event_id"] == "$old-thread"
-    assert batch.payload.mentioned_user_ids == ("@agent:localhost",)
+    _assert_batch_mentions(batch, "@agent:localhost")
 
 
 def test_single_followup_batch_uses_coalescing_thread_relation() -> None:
@@ -5712,6 +5758,7 @@ async def test_replay_guard_does_not_supersede_non_interactive_origin_turns() ->
         classify=lambda sender, _source: make_ingress_facts(sender, sender_entity_name="general"),
         is_handled=AsyncMock(return_value=frozenset()),
         for_another_participant=AsyncMock(return_value=False),
+        has_command_claim=AsyncMock(return_value=False),
         logger=MagicMock(),
     )
 
@@ -5760,6 +5807,7 @@ async def test_full_history_replay_guard_ignores_visible_router_voice_echo() -> 
         ),
         is_handled=AsyncMock(return_value=frozenset()),
         for_another_participant=AsyncMock(return_value=False),
+        has_command_claim=AsyncMock(return_value=False),
         logger=MagicMock(),
     )
 
@@ -6170,7 +6218,7 @@ def test_prepared_turn_merges_mentions_across_events() -> None:
         ],
         queues_other_run=nothing_else_queued,
     )
-    assert batch.payload.mentioned_user_ids == ("@mindroom_test_agent:localhost",)
+    _assert_batch_mentions(batch, "@mindroom_test_agent:localhost")
 
 
 def test_prepared_turn_preserves_voice_fallback_metadata() -> None:
@@ -6903,8 +6951,11 @@ def test_prepared_turn_preserves_formatted_body_mentions() -> None:
         ],
         queues_other_run=nothing_else_queued,
     )
-    assert batch.payload.formatted_bodies is not None
-    assert "@mindroom_test_agent:localhost" in batch.payload.formatted_bodies[0]
+    assert batch.payload.mention_sources is not None
+    assert any(
+        "@mindroom_test_agent:localhost" in str(source.get("formatted_body"))
+        for source in batch.payload.mention_sources
+    )
 
 
 def _resolver_mention_context(
@@ -7137,12 +7188,12 @@ async def test_gate_final_envelope_preserves_active_and_normal_media_sources(tmp
         ],
     )
 
-    assert [envelope.source_kind for envelope in envelopes] == ["image", "media"]
-    assert envelopes[0].dispatch_policy_source_kind == ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND
-    assert envelopes[1].dispatch_policy_source_kind is None
-    assert [[event.event_id for event in media_batch] for media_batch in media_batches] == [
-        ["$image-active"],
+    active, normal = sorted(envelopes, key=lambda envelope: envelope.source_kind)
+    assert (active.source_kind, active.dispatch_policy_source_kind) == ("image", ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND)
+    assert (normal.source_kind, normal.dispatch_policy_source_kind) == ("media", None)
+    assert sorted([event.event_id for event in media_batch] for media_batch in media_batches) == [
         ["$file-normal"],
+        ["$image-active"],
     ]
 
 
@@ -7287,12 +7338,13 @@ async def test_automation_and_relay_source_kinds_dispatch_solo_with_human_neighb
                 source_kind,
                 None,
                 {
+                    "coalescing_thread_id": "$thread",
                     "requester_user_id": "@requester:localhost",
                     "hook_source": "message_received" if source_kind.startswith("hook") else None,
                     "message_received_depth": 1 if source_kind.startswith("hook") else 0,
                 },
             ),
-            (human, "message", None, {"requester_user_id": "@requester:localhost"}),
+            (human, "message", None, {"coalescing_thread_id": "$thread", "requester_user_id": "@requester:localhost"}),
         ],
     )
 
@@ -7360,7 +7412,7 @@ async def test_coalesced_attachment_ids_reach_envelope_and_model_payload(tmp_pat
 async def test_coalesced_non_primary_mention_reaches_final_envelope(tmp_path: Path) -> None:
     """Mention metadata from non-primary coalesced events should reach context extraction."""
     bot = _make_bot(tmp_path, debounce_ms=10)
-    room = _make_room()
+    room = _make_room(joined_user_id=bot.matrix_id.full_id)
     # The batch's last event is its primary one, so the mention rides on an earlier event.
     first = _mention_text_event(
         event_id="$mention",
@@ -7421,7 +7473,7 @@ async def test_untrusted_nested_skip_mentions_does_not_suppress_visible_mentions
 ) -> None:
     """Nested edit-layer skip metadata should not suppress visible mentions."""
     bot = _make_bot(tmp_path, debounce_ms=0)
-    room = _make_room()
+    room = _make_room(joined_user_id=bot.matrix_id.full_id)
     event = _text_event(event_id="$nested-skip", body="* @test_agent edited")
     content = event.source["content"]
     assert isinstance(content, dict)
@@ -7453,7 +7505,7 @@ async def test_untrusted_coalesced_payload_metadata_spoofing_does_not_reach_enve
 ) -> None:
     """Synthetic coalesced user batches should not trust internal keys from primary content."""
     bot = _make_bot(tmp_path, debounce_ms=10)
-    room = _make_room()
+    room = _make_room(joined_user_id=bot.matrix_id.full_id)
     first = _text_event(event_id="$coalesced-first", body="first")
     second = _text_event(event_id="$coalesced-spoof", body="@test_agent second", server_timestamp=1001)
     second_content = second.source["content"]
@@ -7664,7 +7716,7 @@ async def test_untrusted_sidecar_payload_metadata_spoofing_does_not_reach_envelo
 ) -> None:
     """User-authored sidecar JSON should hydrate text without trusting internal payload keys."""
     bot = _make_bot(tmp_path, debounce_ms=0)
-    room = _make_room()
+    room = _make_room(joined_user_id=bot.matrix_id.full_id)
     sidecar_event = _file_event(event_id="$sidecar-spoof", body="preview.txt")
     sidecar_content = sidecar_event.source["content"]
     assert isinstance(sidecar_content, dict)
@@ -7812,7 +7864,7 @@ async def test_sidecar_hydration_preserves_trusted_attachment_metadata(tmp_path:
 async def test_sidecar_hydration_refreshes_prompt_and_mentions_before_dispatch(tmp_path: Path) -> None:
     """Prepared sidecar metadata should feed the envelope and persisted prompts before dispatch."""
     bot = _make_bot(tmp_path, debounce_ms=0)
-    room = _make_room()
+    room = _make_room(joined_user_id=bot.matrix_id.full_id)
     hydrated = PreparedIngress(
         sender="@user:localhost",
         event_id="$sidecar",

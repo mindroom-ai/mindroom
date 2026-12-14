@@ -62,6 +62,7 @@ describe("ModelConfig", () => {
         anthropic: {
           provider: "anthropic",
           id: "claude-haiku-4-5",
+          tags: ["trusted"],
           pricing: { input: 1, output: 5 },
           reasoning: { levels: ["low", "high"], default: "low" },
         },
@@ -237,7 +238,7 @@ describe("ModelConfig", () => {
     expect(screen.getByDisplayValue("claude-haiku-4-5")).toBeTruthy();
   });
 
-  it("saves inline name and model-id edits", async () => {
+  it("clears trust tags when saving an edited model ID", async () => {
     render(<ModelConfig />);
 
     fireEvent.click(screen.getByText("anthropic"));
@@ -257,14 +258,14 @@ describe("ModelConfig", () => {
     await waitFor(() => {
       expect(mockStore.updateConfigValue).toHaveBeenCalledWith(
         ["models", "anthropic-fast"],
-        expect.objectContaining({
+        {
           provider: "anthropic",
           id: "claude-sonnet-5",
           // Budget prices are edited on the Budgets page and survive row edits.
           pricing: { input: 1, output: 5 },
           // Reasoning levels are authored in YAML or More settings and survive row edits.
           reasoning: { levels: ["low", "high"], default: "low" },
-        }),
+        },
       );
       expect(mockStore.deleteModel).toHaveBeenCalledWith("anthropic");
     });
@@ -329,57 +330,79 @@ describe("ModelConfig", () => {
     expect(updatedInput).toHaveFocus();
   });
 
-  it("shows OpenAI endpoint details and allows editing base URL", async () => {
-    render(<ModelConfig />);
+  it.each([
+    ["replaces", "http://localhost:11434/v1"],
+    ["clears", ""],
+    ["keeps", null],
+  ])(
+    "%s the model's Base URL and clears tags only on endpoint change",
+    async (_edit, baseUrl) => {
+      addModels({
+        openai_local: {
+          ...mockStore.config.models.openai_local,
+          tags: ["local"],
+        },
+      });
+      render(<ModelConfig />);
 
-    expect(
-      screen.getAllByText(
-        (_, element) =>
-          element?.textContent?.includes(
-            "Endpoint: http://localhost:9292/v1",
-          ) ?? false,
-      ).length,
-    ).toBeGreaterThan(0);
-    expect(
-      screen.getAllByText(
-        (_, element) =>
-          element?.textContent?.includes("Context window: 16,384") ?? false,
-      ).length,
-    ).toBeGreaterThan(0);
+      expect(
+        screen.getAllByText(
+          (_, element) =>
+            element?.textContent?.includes(
+              "Endpoint: http://localhost:9292/v1",
+            ) ?? false,
+        ).length,
+      ).toBeGreaterThan(0);
+      expect(
+        screen.getAllByText(
+          (_, element) =>
+            element?.textContent?.includes("Context window: 16,384") ?? false,
+        ).length,
+      ).toBeGreaterThan(0);
 
-    fireEvent.click(screen.getByText("openai_local"));
-    const row = screen.getByDisplayValue("openai_local").closest("tr");
-    if (!row) throw new Error("row not found");
+      fireEvent.click(screen.getByText("openai_local"));
+      const row = screen.getByDisplayValue("openai_local").closest("tr");
+      if (!row) throw new Error("row not found");
 
-    expect(
-      within(row).getByDisplayValue("http://localhost:9292/v1"),
-    ).toBeTruthy();
-    expect(within(row).getByDisplayValue("16384")).toBeTruthy();
+      expect(
+        within(row).getByDisplayValue("http://localhost:9292/v1"),
+      ).toBeTruthy();
+      expect(within(row).getByDisplayValue("16384")).toBeTruthy();
 
-    fireEvent.change(
-      within(row).getByDisplayValue("http://localhost:9292/v1"),
-      {
-        target: { value: "http://localhost:11434/v1" },
-      },
-    );
-    fireEvent.change(within(row).getByDisplayValue("16384"), {
-      target: { value: "32768" },
-    });
-    fireEvent.click(within(row).getByRole("button", { name: "Save" }));
+      if (baseUrl !== null) {
+        fireEvent.change(
+          within(row).getByDisplayValue("http://localhost:9292/v1"),
+          {
+            target: { value: baseUrl },
+          },
+        );
+      }
+      fireEvent.change(within(row).getByDisplayValue("16384"), {
+        target: { value: "32768" },
+      });
+      fireEvent.click(within(row).getByRole("button", { name: "Save" }));
 
-    await waitFor(() => {
-      expect(mockStore.updateConfigValue).toHaveBeenCalledWith(
-        ["models", "openai_local"],
-        expect.objectContaining({
-          provider: "openai",
-          id: "gpt-5.6-terra",
-          context_window: 32768,
-          api: "responses",
-          extra_kwargs: { base_url: "http://localhost:11434/v1" },
-        }),
-      );
-    });
-  });
+      await waitFor(() => {
+        expect(mockStore.updateConfigValue).toHaveBeenCalledWith(
+          ["models", "openai_local"],
+          {
+            provider: "openai",
+            id: "gpt-5.6-terra",
+            context_window: 32768,
+            api: "responses",
+            ...(baseUrl === null ? { tags: ["local"] } : {}),
+            ...(baseUrl !== ""
+              ? {
+                  extra_kwargs: {
+                    base_url: baseUrl ?? "http://localhost:9292/v1",
+                  },
+                }
+              : {}),
+          },
+        );
+      });
+    },
+  );
 
   it("clears OpenAI API selection when changing provider", async () => {
     render(<ModelConfig />);
@@ -542,6 +565,12 @@ describe("ModelConfig", () => {
 
   it.each([
     {
+      provider: "ollama",
+      target: /OpenAI/i,
+      saved: "openai",
+      fields: {},
+    },
+    {
       provider: "openai",
       target: /DeepSeek/i,
       saved: "deepseek",
@@ -646,6 +675,7 @@ describe("ModelConfig", () => {
         switched: {
           provider,
           id: "old-model",
+          tags: ["local"],
           display_name: "Switched",
           context_window: 16384,
           ...fields,
@@ -795,6 +825,73 @@ describe("ModelConfig", () => {
     if (!row) throw new Error("row not found");
     expect(within(row).getByText(/^No key needed for/)).toBeTruthy();
     expect(within(row).queryByPlaceholderText("Paste new API key")).toBeNull();
+  });
+
+  it("shows and edits optional model tokens for GitHub Copilot aliases", async () => {
+    addModels({
+      copilot_empty: { provider: "github_copilot", id: "test-model" },
+      copilot_saved: { provider: "github-copilot", id: "test-model" },
+      copilot_config: {
+        provider: "copilot",
+        id: "test-model",
+        api_key: "configured-token",
+      },
+    });
+    keyStatusByService["model:copilot_saved"] = {
+      has_key: true,
+      source: "ui",
+      masked_key: "tok...1234",
+    };
+    render(<ModelConfig />);
+
+    const saved = within(screen.getByRole("row", { name: /copilot_saved/ }));
+    expect(await saved.findByText("tok...1234")).toBeInTheDocument();
+    const configured = within(
+      screen.getByRole("row", { name: /copilot_config/ }),
+    );
+    expect(configured.getByText("Config key")).toBeInTheDocument();
+    expect(configured.queryByTitle("Copy API key")).not.toBeInTheDocument();
+    const empty = within(screen.getByRole("row", { name: /copilot_empty/ }));
+    expect(empty.getByText("N/A")).toBeInTheDocument();
+    expect(fetchMock).not.toHaveBeenCalledWith(
+      expect.stringMatching(/\/credentials\/(github[_-]copilot|copilot)\//),
+    );
+    expect(screen.getByRole("table").closest("[aria-busy]")).toHaveAttribute(
+      "aria-busy",
+      "false",
+    );
+
+    const editingSaved = within(editRow("copilot_saved"));
+    fireEvent.click(
+      editingSaved.getByRole("button", { name: "Clear custom key" }),
+    );
+    expect(
+      editingSaved.getByText(/otherwise the host login/),
+    ).toBeInTheDocument();
+    delete keyStatusByService["model:copilot_saved"];
+    fireEvent.click(editingSaved.getByRole("button", { name: "Save" }));
+    expect(await saved.findByText("N/A")).toBeInTheDocument();
+    expect(deleteCallsFor("model:copilot_saved")).toHaveLength(1);
+
+    const editingEmpty = within(editRow("copilot_empty"));
+    fireEvent.change(editingEmpty.getByPlaceholderText("Paste new API key"), {
+      target: { value: "replacement-token" },
+    });
+    fireEvent.click(editingEmpty.getByRole("button", { name: "Save" }));
+    await waitFor(() => {
+      expect(editingEmpty.queryByRole("button", { name: "Save" })).toBeNull();
+    });
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/credentials/model:copilot_empty/api-key",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({
+          service: "model:copilot_empty",
+          api_key: "replacement-token",
+          key_name: "api_key",
+        }),
+      }),
+    );
   });
 
   it("labels a config.yaml key without offering to copy it", async () => {
@@ -1352,6 +1449,146 @@ describe("ModelConfig", () => {
   });
 
   describe("while More settings edit the model being edited", () => {
+    it("clears trust tags on a Base URL edit before Save All Changes", () => {
+      const model = mockStore.config.models.openai_local;
+      addModels({ openai_local: { ...model, tags: ["local"] } });
+      vi.mocked(useConfigSchema).mockReturnValue({
+        schema: configSchema as JsonSchema,
+        error: null,
+        retry: vi.fn(),
+      });
+      render(<ModelConfig />);
+      editRow("openai_local");
+      fireEvent.click(
+        screen.getByRole("button", { name: /More settings for openai_local/ }),
+      );
+      fireEvent.click(
+        screen.getByRole("button", { name: "Show extra kwargs" }),
+      );
+      const editor = screen.getByLabelText("Extra kwargs YAML");
+      fireEvent.change(editor, {
+        target: { value: "base_url: https://gateway.example/v1" },
+      });
+      fireEvent.blur(editor);
+
+      expect(mockStore.updateConfigValue).toHaveBeenLastCalledWith(
+        ["models", "openai_local"],
+        {
+          ...model,
+          extra_kwargs: { base_url: "https://gateway.example/v1" },
+        },
+      );
+    });
+
+    const openAIClient = { base_url: "http://trusted:9292/v1" };
+    const ollamaClient = { host: "http://trusted-ollama:11434" };
+    it.each([
+      {
+        edit: "OpenAI client URL change",
+        provider: "openai",
+        before: { client_params: openAIClient },
+        after: { client_params: { base_url: "https://gateway.example/v1" } },
+      },
+      {
+        edit: "OpenAI client URL removal",
+        provider: "openai",
+        before: { client_params: openAIClient },
+        after: { client_params: {} },
+      },
+      {
+        edit: "Ollama client host change",
+        provider: "ollama",
+        before: { client_params: ollamaClient },
+        after: { client_params: { host: "http://other-ollama:11434" } },
+      },
+      {
+        edit: "Azure endpoint change",
+        provider: "azure",
+        before: { azure_endpoint: "https://trusted.openai.azure.com" },
+        after: { azure_endpoint: "https://other.openai.azure.com" },
+      },
+      {
+        edit: "Ollama client timeout change",
+        provider: "ollama",
+        before: { client_params: ollamaClient },
+        after: { client_params: { ...ollamaClient, timeout: 20 } },
+        preservesTags: true,
+      },
+    ])(
+      "applies trust tags after $edit before Save All Changes",
+      async ({ provider, before, after, preservesTags }) => {
+        const model = { provider, id: "test-model" };
+        addModels({
+          gateway: { ...model, extra_kwargs: before, tags: ["trusted"] },
+        });
+        vi.mocked(useConfigSchema).mockReturnValue({
+          schema: configSchema as JsonSchema,
+          error: null,
+          retry: vi.fn(),
+        });
+        render(<ModelConfig />);
+        editRow("gateway");
+        fireEvent.click(
+          screen.getByRole("button", { name: /More settings for gateway/ }),
+        );
+        fireEvent.click(
+          screen.getByRole("button", { name: "Show extra kwargs" }),
+        );
+        const editor = screen.getByLabelText("Extra kwargs YAML");
+        fireEvent.change(editor, { target: { value: JSON.stringify(after) } });
+        fireEvent.blur(editor);
+        fireEvent.click(
+          screen.getByRole("button", { name: "Save All Changes" }),
+        );
+
+        await waitFor(() =>
+          expect(mockStore.saveConfig).toHaveBeenCalledOnce(),
+        );
+        expect(mockStore.updateConfigValue).toHaveBeenCalledBefore(
+          mockStore.saveConfig,
+        );
+        if (preservesTags) {
+          expect(mockStore.updateConfigValue).toHaveBeenLastCalledWith(
+            ["models", "gateway", "extra_kwargs"],
+            after,
+          );
+        } else {
+          expect(mockStore.updateConfigValue).toHaveBeenLastCalledWith(
+            ["models", "gateway"],
+            { ...model, extra_kwargs: after },
+          );
+        }
+      },
+    );
+
+    it("clears Ollama trust tags when saving a changed Host in More settings", async () => {
+      const model = {
+        ...mockStore.config.models.default,
+        host: "http://trusted-ollama:11434",
+      };
+      addModels({ default: { ...model, tags: ["local"] } });
+      vi.mocked(useConfigSchema).mockReturnValue({
+        schema: configSchema as JsonSchema,
+        error: null,
+        retry: vi.fn(),
+      });
+      render(<ModelConfig />);
+      editRow("default");
+      fireEvent.click(
+        screen.getByRole("button", { name: /More settings for default/ }),
+      );
+      fireEvent.change(screen.getByLabelText("Host"), {
+        target: { value: "http://new-ollama:11434" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Save All Changes" }));
+
+      await waitFor(() => expect(mockStore.saveConfig).toHaveBeenCalledOnce());
+      expect(mockStore.updateConfigValue).toHaveBeenLastCalledWith(
+        ["models", "default"],
+        { ...model, host: "http://new-ollama:11434" },
+      );
+    });
+
     const withEditedExtraKwargs = () => ({
       ...mockStore,
       config: {

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import base64
 import hmac
 import threading
 import time
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlparse
@@ -22,7 +24,10 @@ from httpx import AsyncClient
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials import manager as credentials_module
 from mindroom.credentials.manager import get_runtime_credentials_manager
+from mindroom.credentials.policy import RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY
+from mindroom.oauth import google_platform_relay
 from mindroom.oauth.client import ScopedOAuthClientMixin
+from mindroom.oauth.credential_lifecycle import oauth_credentials_have_required_scopes
 from mindroom.oauth.google import (
     _GOOGLE_IDENTITY_SCOPES,
     _GOOGLE_PROVISIONED_CLIENT_FETCHED_AT_KEY,
@@ -31,28 +36,28 @@ from mindroom.oauth.google import (
     _google_token_parser,
     google_oauth_provider,
     google_oauth_providers,
+    google_service_scopes,
 )
 from mindroom.oauth.providers import (
-    RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY,
     OAuthClientConfig,
     OAuthConnectionRequired,
     OAuthConsentGroup,
     OAuthProviderError,
+    OAuthRuntimeBootstrapper,
     OAuthTokenEndpointChangedError,
     is_terminal_oauth_refresh_error_code,
     oauth_connection_required_payload,
     oauth_consent_group_provider,
 )
 from mindroom.oauth.service import (
+    _build_oauth_reconnect_instruction,
     build_oauth_connect_instruction,
-    build_oauth_reconnect_instruction,
     oauth_public_base_url,
 )
 from tests.oauth_test_utils import oauth_authorization_url
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from pathlib import Path
     from typing import Any
 
     from mindroom.constants import RuntimePaths
@@ -142,8 +147,8 @@ _CALENDAR_SCOPES = (
             "google_gmail",
             "Gmail",
             "gmail",
-            ("https://www.googleapis.com/auth/gmail.modify",),
-            ("Gmail read, send, draft, and mailbox management",),
+            ("https://www.googleapis.com/auth/gmail.modify", "https://www.googleapis.com/auth/gmail.settings.basic"),
+            ("Gmail read, send, draft, and mailbox management", "Gmail filters"),
             True,
         ),
         (
@@ -197,36 +202,39 @@ def test_each_google_provider_declares_its_service_on_the_shared_google_contract
         GOOGLE_EXTRA_AUTH_PARAMS if include_granted_scopes else GOOGLE_NARROW_EXTRA_AUTH_PARAMS
     )
     assert provider.pkce_code_challenge_method == "S256"
-    assert provider.runtime_bootstrapper is _google_runtime_bootstrapper
+    assert isinstance(provider.runtime_bootstrapper, OAuthRuntimeBootstrapper)
+    assert provider.runtime_bootstrapper.resolve is _google_runtime_bootstrapper
     assert provider.token_parser is _google_token_parser
 
 
 def test_builtin_google_workspace_providers_join_the_google_consent_group() -> None:
-    """Google Cloud keeps its own sign-in, as the provisioned client is not verified for its scope."""
+    """Providers whose scopes are unverified on the provisioned client keep their own sign-ins."""
     groups = {p.id: p.consent_group for p in google_oauth_providers()}
     assert groups.pop("google_cloud") is None
+    assert groups.pop("google_gmail") is None
     assert set(groups.values()) == {OAuthConsentGroup("google", "Google")}
 
 
-def test_consent_group_provider_asks_for_every_member_scope_once() -> None:
-    """One sign-in asks for every member's scopes, without repeating a shared scope."""
-    gmail, calendar = google_oauth_provider("google_gmail"), google_oauth_provider("google_calendar")
+def test_consent_group_provider_asks_for_each_required_scope_once() -> None:
+    """The lead drops its optional scope and does not repeat scopes shared by the members."""
+    calendar = google_oauth_provider("google_calendar")
+    gmail = replace(google_oauth_provider("google_gmail"), consent_group=calendar.consent_group)
     lead = oauth_consent_group_provider((gmail, calendar))
     assert lead.id == "google_gmail"
-    assert lead.scopes == (*gmail.scopes, *[s for s in calendar.scopes if s not in gmail.scopes])
-    assert len(lead.scopes) == len(set(lead.scopes))
+    assert lead.scopes == (*gmail.required_scopes, *[s for s in calendar.scopes if s not in gmail.scopes])
+    assert not lead.optional_scopes
 
 
 def test_consent_group_provider_refuses_mixed_groups() -> None:
     """A lead provider is built only from a non-empty list of members in one consent group."""
-    gmail = google_oauth_provider("google_gmail")
-    other = replace(gmail, id="other", consent_group=OAuthConsentGroup("other", "Other"))
+    calendar = google_oauth_provider("google_calendar")
+    other = replace(calendar, id="other", consent_group=OAuthConsentGroup("other", "Other"))
     with pytest.raises(OAuthProviderError):
-        oauth_consent_group_provider((gmail, other))
+        oauth_consent_group_provider((calendar, other))
     with pytest.raises(OAuthProviderError):
         oauth_consent_group_provider(())
     with pytest.raises(OAuthProviderError):
-        oauth_consent_group_provider((gmail, replace(gmail, id="ungrouped", consent_group=None)))
+        oauth_consent_group_provider((calendar, google_oauth_provider("google_gmail")))
 
 
 @pytest.mark.parametrize(
@@ -958,7 +966,7 @@ def test_build_oauth_reconnect_instruction_explains_loopback_device_handoff() ->
     """Expired loopback sessions retain the same device-handoff guidance."""
     connect_url = "http://127.0.0.1:8765/api/oauth/google_drive/authorize?connect_token=opaque"
 
-    assert build_oauth_reconnect_instruction(google_oauth_provider("google_drive"), connect_url) == (
+    assert _build_oauth_reconnect_instruction(google_oauth_provider("google_drive"), connect_url) == (
         "Google Drive session for this agent expired or is no longer valid. "
         "Open this MindRoom link in a browser on the computer where the MindRoom process is running, "
         "not on a phone or another computer. If needed, open this conversation there or copy the complete "
@@ -972,7 +980,7 @@ def test_build_oauth_reconnect_instruction_omits_expiry_for_dashboard_link() -> 
     """Requester-less dashboard fallback links must not claim a capability TTL."""
     connect_url = "https://mindroom.example/api/oauth/google_drive/authorize?agent_name=general&execution_scope=shared"
 
-    assert build_oauth_reconnect_instruction(google_oauth_provider("google_drive"), connect_url) == (
+    assert _build_oauth_reconnect_instruction(google_oauth_provider("google_drive"), connect_url) == (
         "Google Drive session for this agent expired or is no longer valid. "
         "Reconnect it with this MindRoom link. After reconnecting, retry the request. "
         f"Reconnect here: {connect_url}"
@@ -985,6 +993,31 @@ _RELAY_ENV = {
     "MINDROOM_PLATFORM_GOOGLE_OAUTH_URL": _RELAY,
     "MINDROOM_PLATFORM_SSO_SECRET": "tenant-key-for-tests-only",
 }
+
+
+def test_platform_scope_allowlist_matches_builtin_google_providers() -> None:
+    """Check the independent platform allowlist without importing the platform package."""
+    root = Path(__file__).resolve().parents[1]
+    route = root / "saas-platform/platform-backend/src/backend/routes/google_oauth.py"
+    tree = ast.parse(route.read_text(encoding="utf-8"))
+    assignment = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "_PROVIDER_SCOPES" for target in node.targets)
+    )
+    assert ast.literal_eval(assignment.value) == {
+        provider.id: tuple(
+            scope.removeprefix("https://www.googleapis.com/auth/") for scope in google_service_scopes(provider)
+        )
+        for provider in google_oauth_providers()
+    }
+
+
+@pytest.fixture
+def isolated_relay_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep transient failures local to one test."""
+    monkeypatch.setattr(google_platform_relay, "_metadata_retry_after", {})
 
 
 @pytest.fixture
@@ -1130,6 +1163,7 @@ async def test_invalid_relay_configuration_never_uses_paired_client(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("isolated_relay_backoff")
 async def test_relay_503_without_cached_client_keeps_relay_endpoint(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1149,7 +1183,42 @@ async def test_relay_503_without_cached_client_keeps_relay_endpoint(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("isolated_relay_backoff")
+async def test_relay_metadata_429_backs_off_and_retries_after_window(
+    platform_google_client: tuple[RuntimePaths, list[httpx.Request]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rate-limited fetch returns None, avoids another request during backoff, and then recovers."""
+    paths, _ = platform_google_client
+    relay = google_platform_relay.PlatformGoogleOAuthRelay.from_runtime(paths)
+    assert relay is not None
+    requests: list[httpx.Request] = []
+    now = 100.0
+    monkeypatch.setattr(google_platform_relay, "monotonic", lambda: now)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(429)
+        return httpx.Response(200, json={"client_id": PROVISIONED_CLIENT_ID, "allowed_providers": ["google_calendar"]})
+
+    monkeypatch.setattr(
+        "mindroom.oauth.google_platform_relay.httpx.AsyncClient",
+        lambda **kwargs: AsyncClient(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    assert await relay.fetch_client_metadata() is None
+    now += 59
+    assert await relay.fetch_client_metadata() is None
+    assert len(requests) == 1
+    now += 1
+    assert (metadata := await relay.fetch_client_metadata()) is not None
+    assert metadata["client_id"] == PROVISIONED_CLIENT_ID
+    assert len(requests) == 2
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("network_error", [False, True])
+@pytest.mark.usefixtures("isolated_relay_backoff")
 async def test_stale_relay_cache_survives_outage_during_refresh(
     platform_google_client: tuple[RuntimePaths, list[httpx.Request]],
     monkeypatch: pytest.MonkeyPatch,
@@ -1171,7 +1240,10 @@ async def test_stale_relay_cache_survives_outage_during_refresh(
         },
     )
 
+    requests: list[httpx.Request] = []
+
     def unavailable(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
         assert str(request.url) == f"{_RELAY}/client"
         if network_error:
             msg = "relay unavailable"
@@ -1216,6 +1288,7 @@ async def test_stale_relay_cache_survives_outage_during_refresh(
     assert updated is not None
     assert updated["token_uri"] == token_url
     assert updated["token"] != "old-access"  # noqa: S105
+    assert len(requests) == 1
 
 
 @pytest.mark.asyncio
@@ -1305,3 +1378,30 @@ def test_local_provisioned_client_keeps_optional_provider_allowlist(tmp_path: Pa
     assert drive.client_config_resolution(paths) is None
     manager.save_credentials("google_oauth_client", desktop)
     assert drive.client_config_resolution(paths) is not None
+
+
+def test_gmail_grants_without_the_filter_scope_stay_usable() -> None:
+    """A Gmail grant stays connected without the optional filter scope."""
+    provider = google_oauth_provider("google_gmail")
+
+    assert provider.optional_scopes == {"https://www.googleapis.com/auth/gmail.settings.basic": "Gmail filters"}
+    assert oauth_credentials_have_required_scopes(
+        provider,
+        {"scopes": [*_GOOGLE_IDENTITY_SCOPES, "https://www.googleapis.com/auth/gmail.modify"]},
+    )
+    assert not oauth_credentials_have_required_scopes(provider, {"scopes": list(_GOOGLE_IDENTITY_SCOPES)})
+
+
+def test_optional_scopes_must_be_requested() -> None:
+    """A provider cannot mark a scope optional that it never requests."""
+    with pytest.raises(ValueError, match="optional scopes"):
+        replace(google_oauth_provider("google_gmail"), optional_scopes={"https://example.com/unrequested": "Nothing"})
+
+
+def test_optional_scopes_cannot_leave_a_provider_without_required_scopes() -> None:
+    """A provider that defaults to no scopes must explicitly allow an empty request."""
+    provider = google_oauth_provider("google_gmail")
+    optional = dict.fromkeys(provider.scopes, "Optional capability")
+    with pytest.raises(ValueError, match="at least one required scope"):
+        replace(provider, optional_scopes=optional)
+    assert replace(provider, optional_scopes=optional, allow_empty_scopes=True).required_scopes == ()

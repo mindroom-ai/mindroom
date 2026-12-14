@@ -5,6 +5,9 @@ Open it in a browser at [chat.mindroom.chat](https://chat.mindroom.chat), or sel
 On macOS, open it inside the [macOS App](https://docs.mindroom.chat/installation/macos-app/) or install the standalone MindRoom Chat desktop app from that app's **Overview** screen.
 On iPhone, iPad, and Apple silicon Macs, use the native client described in the [iOS App](https://docs.mindroom.chat/ios/) guide.
 
+In MindRoom Chat for macOS (Apple silicon), pair your Mac from an agent's room with **Give Mac Access**, then manage computer access in **Settings → This Mac**.
+There, enable **Browser Control** with the [MindRoom Browser Control](https://chromewebstore.google.com/detail/mindroom-browser-control/fhemaejefdfpeohidegklmbpbnbbinij) extension; see [Use the Signed-In Browser Profile](https://docs.mindroom.chat/tools/desktop/#use-the-signed-in-browser-profile).
+
 ## Navigation and Layout
 
 By default, the left rail shows **Home**, **Direct Messages**, **Activity**, your Matrix **Spaces**, and your account menu (and **Settings**) pinned at the bottom.
@@ -47,6 +50,10 @@ On desktop, press `Enter` to send and `Shift+Enter` for a new line, or enable **
 On phones and tablets with a hardware keyboard, `Enter` inserts a new line and `Cmd+Enter` (iPhone/iPad) or `Ctrl+Enter` (Android) sends regardless of **ENTER for Newline**.
 
 ## Working with Conversations and Replies
+
+<video controls playsinline preload="metadata" aria-label="The Reply details panel shows a reply's model, tokens, and cost, then the thread's model is switched" style="width: 100%" poster="https://github.com/user-attachments/assets/5aeea956-92af-4bb6-aa9a-9cd8da1820d6">
+  <source src="https://github.com/user-attachments/assets/f0eb0ba5-78cc-46c8-a3b6-c2534fdcbb9d" type="video/mp4">
+</video>
 
 - **Thread forks:** Inside an open thread, choose **Fork from here** on a message or **Fork thread** in **Thread options**, then send the first message in the draft to create a new thread inheriting history up to that point; see [Forked Threads](https://docs.mindroom.chat/configuration/threads/#forked-threads).
 - **Thread organization:** From **Thread options**, use **Edit tags**, **Resolve** or **Reopen thread** (`Cmd+Shift+Enter` / `Ctrl+Shift+Enter`), **Snooze** or **Unsnooze**, **Pin thread**, and **Edit summary** or **Regenerate summary**; see [Thread Exports](https://docs.mindroom.chat/thread-exports/) for exporting thread history.

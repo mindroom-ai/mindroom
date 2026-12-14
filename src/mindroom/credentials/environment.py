@@ -21,6 +21,8 @@ from mindroom.runtime_env_policy import CREDENTIAL_SEEDS_FILE_ENV, CREDENTIAL_SE
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
+__all__ = ["EMBEDDER_CREDENTIAL_SERVICE", "DeclaredCredential", "declared_credentials", "get_secret_from_env"]
+
 logger = get_logger(__name__)
 
 # Dedicated credential service for the semantic-search embedder, declared by EMBEDDER_API_KEY.

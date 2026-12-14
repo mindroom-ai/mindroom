@@ -28,6 +28,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = ["ComputerRuntimeCoordinator"]
+
 
 async def _authorize_computer(
     requester_id: str,

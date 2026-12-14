@@ -19,12 +19,13 @@ import pytest
 from mindroom.agent_cli.client import AgentCliUnavailableError
 from mindroom.agent_cli.main import main
 from mindroom.agent_cli.shell_contract import AGENT_CLI_WINDOW_HEADER
-from mindroom.agent_cli.turn import ToolKey
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.shell.output import format_shell_completion
 from mindroom.shell.supervisor import SHELL_SUPERVISOR_SOCKET_ENV
-from mindroom.tool_system.catalog import builtin_tool_registry, get_tool_by_name
+from mindroom.tool_system.metadata import get_tool_by_name
+from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.sandbox_proxy import WorkerStandIns
+from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.workers.models import WorkerHandle
 from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION, ExecuteRequest
@@ -376,7 +377,6 @@ async def test_item10_server_cancel_in_flight_leaves_cancel_outcome_none(
 
     owner, token = await _make_owner(tmp_path, run_shell_command)
     app = _make_app(owner)
-    headers = {"Authorization": f"Bearer {token}", AGENT_CLI_WINDOW_HEADER: "outer-1"}
 
     try:
         async with response_cli_lifetime():
@@ -386,6 +386,7 @@ async def test_item10_server_cancel_in_flight_leaves_cancel_outcome_none(
             )
             async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
                 await outer_entered.wait()
+                headers = {"Authorization": f"Bearer {token}", AGENT_CLI_WINDOW_HEADER: next(iter(owner._windows))}
                 async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
                     call_id = str(uuid4())
                     resp = await http.post(

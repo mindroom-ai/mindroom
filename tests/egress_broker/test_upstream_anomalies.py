@@ -16,6 +16,7 @@ import pytest
 
 from mindroom.egress_broker import _relay
 from mindroom.egress_broker._relay import Peer
+from mindroom.egress_broker.dial import open_upstream
 from tests.egress_broker.conftest import assert_audited, single_rule_config
 from tests.egress_broker.raw_http import (
     OK,
@@ -222,7 +223,7 @@ async def test_upstream_answering_an_upload_from_its_head(
     """An upstream that answers a large upload from its head and closes has that answer relayed; silence is a 502."""
     broker_read = asyncio.Event()
     received = bytearray()
-    dial = _relay.open_upstream
+    dial = open_upstream
 
     async def dial_telling_reads(
         host: str,

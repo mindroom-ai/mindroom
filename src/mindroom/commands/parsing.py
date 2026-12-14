@@ -5,10 +5,28 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.constants import VOICE_PREFIX
 from mindroom.logging_config import get_logger
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator, Sequence
+
+__all__ = [
+    "BUILTIN_HELP_TOPICS",
+    "COMMAND_TYPES_WITH_SIDE_EFFECTS",
+    "BuiltinCommandSpec",
+    "Command",
+    "CommandType",
+    "builtin_command_specs",
+    "command_input",
+    "command_parser",
+    "format_command_entry",
+    "get_command_help",
+    "get_compact_command_entries",
+    "parse_goal_text",
+]
 
 logger = get_logger(__name__)
 
@@ -36,6 +54,8 @@ class CommandType(Enum):
     ENCRYPT = "encrypt"  # Room encryption enablement command
     E2EE = "e2ee"  # Encryption diagnostics command
     HI = "hi"  # Welcome message command
+    GOAL = "goal"
+    PLUGIN = "plugin"
     UNKNOWN = "unknown"  # Special type for unrecognized commands
 
 
@@ -58,7 +78,11 @@ _COMMAND_DOCS = {
     CommandType.HELP: ("/help [topic]", "Get help"),
     CommandType.RELOAD_PLUGINS: ("/reload-plugins", "Reload configured plugins (admin only)"),
     CommandType.CONFIG: ("/config <operation>", "Manage configuration"),
-    CommandType.DESKTOP: ("/desktop [setup|status|confirm|rotate|disconnect]", "Manage your Desktop target"),
+    CommandType.DESKTOP: (
+        "/desktop [setup|status|list|confirm|rotate|rename|disconnect]",
+        "Add computers with `setup`; `list` shows `pair:<ref>` selectors for `--computer <selector>` "
+        "on `rotate`, `rename`, and `disconnect`",
+    ),
     CommandType.MODEL: ("/model [name|name@level|list|reset]", "Show or switch the model used in the current thread"),
     CommandType.ROOM_MODEL: (
         "/room_model [name|name@level|list|reset]",
@@ -82,6 +106,30 @@ _COMMAND_DOCS = {
     ),
     CommandType.E2EE: ("/e2ee", "Show encryption diagnostics for this room"),
     CommandType.HI: ("/hi", "Show welcome message"),
+    CommandType.GOAL: ("/goal <task>", "Start a persistent goal, or use /goal to inspect it"),
+}
+# Every noncanonical spelling the parser accepts; the first word of each syntax is the canonical spelling.
+_COMMAND_ALIASES = {
+    CommandType.RELOAD_PLUGINS: ("reload_plugins",),
+    CommandType.LIST_SCHEDULES: (
+        "list_schedule",
+        "inspect_schedules",
+        "inspect_schedule",
+        "list-schedules",
+        "list-schedule",
+        "listschedules",
+        "listschedule",
+        "inspect-schedules",
+        "inspect-schedule",
+        "inspectschedules",
+        "inspectschedule",
+    ),
+    CommandType.CANCEL_SCHEDULE: ("cancel-schedule", "cancelschedule"),
+    CommandType.CANCEL_JOB: ("cancel-job", "canceljob"),
+    CommandType.ROOM_MODEL: ("room-model", "roommodel"),
+    CommandType.THREAD_MODE: ("thread-mode", "threadmode"),
+    CommandType.REPLY_MODE: ("reply-mode", "replymode"),
+    CommandType.AUTO_APPROVE: ("auto-approve", "autoapprove"),
 }
 _WELCOME_COMMAND_TYPES = (CommandType.HI, CommandType.LIST_SCHEDULES, CommandType.HELP)
 _MAX_LEADING_MENTIONS = 16
@@ -91,38 +139,40 @@ _COMPACT_COMMAND_DOC_OVERRIDES = {
 }
 
 
-def _format_command_entry(syntax: str, description: str, *, format_code: bool = False, bullet: str = "-") -> str:
-    command = f"`{syntax}`" if format_code else syntax
-    return f"{bullet} {command} - {description}"
+def format_command_entry(syntax: str, description: str, *, bullet: str = "") -> str:
+    """Format one command for either a help topic or a command list."""
+    entry = f"`{syntax}` - {description}"
+    return f"{bullet} {entry}" if bullet else entry
 
 
-def _get_command_entries(format_code: bool = False) -> list[str]:
-    """Get command entries as a list of formatted strings.
+@dataclass(frozen=True, slots=True)
+class BuiltinCommandSpec:
+    """A documented built-in."""
 
-    Args:
-        format_code: If True, wrap commands in backticks for markdown
-
-    Returns:
-        List of formatted command strings
-
-    """
-    return [
-        _format_command_entry(*_COMMAND_DOCS[cmd_type], format_code=format_code)
-        for cmd_type in CommandType
-        if cmd_type in _COMMAND_DOCS and cmd_type != CommandType.UNKNOWN
-    ]
+    type: CommandType
+    name: str
+    syntax: str
+    description: str
+    aliases: tuple[str, ...] = ()
 
 
-def get_compact_command_entries(
-    command_types: tuple[CommandType, ...] | None = None,
-    *,
-    format_code: bool = False,
-) -> list[str]:
+def _builtin_name(syntax: str) -> str:
+    return syntax[1:].split(maxsplit=1)[0]
+
+
+def builtin_command_specs() -> Iterator[BuiltinCommandSpec]:
+    """Yield built-ins in help order."""
+    for kind in CommandType:
+        if (doc := _COMMAND_DOCS.get(kind)) is not None:
+            syntax, description = doc
+            yield BuiltinCommandSpec(kind, _builtin_name(syntax), syntax, description, _COMMAND_ALIASES.get(kind, ()))
+
+
+def get_compact_command_entries(command_types: tuple[CommandType, ...] | None = None) -> list[str]:
     """Get compact command entries for welcome and other short command lists."""
     return [
-        _format_command_entry(
+        format_command_entry(
             *_COMPACT_COMMAND_DOC_OVERRIDES.get(cmd_type, _COMMAND_DOCS[cmd_type]),
-            format_code=format_code,
             bullet="\u2022",
         )
         for cmd_type in (command_types or _WELCOME_COMMAND_TYPES)
@@ -169,29 +219,60 @@ def _without_leading_mentions(text: str, names: tuple[str, ...]) -> str:
     return rest if rest.startswith(("!", "/")) else text
 
 
+def command_input(message: str, mention_names: tuple[str, ...]) -> str:
+    """Normalize an authored command or modifier candidate without recognizing it."""
+    return _without_leading_mentions(message.strip().removeprefix(VOICE_PREFIX).lstrip(), mention_names)
+
+
+def parse_goal_text(text: str) -> tuple[Literal["status", "pause", "clear", "usage", "resume", "start"], str] | None:
+    """Classify normalized goal text, preserving the authored objective."""
+    parts = text.split(maxsplit=1)
+    if not parts or parts[0].lower() not in {f"/{CommandType.GOAL.value}", f"!{CommandType.GOAL.value}"}:
+        return None
+    if len(parts) == 1:
+        return "status", ""
+    body = parts[1].strip()
+    if (action := body.lower()) in ("pause", "clear", "resume"):
+        return action, ""
+    if body.split(maxsplit=1)[0].lower() in {"pause", "clear", "resume", "edit", "done"}:
+        return "usage", ""
+    return "start", body
+
+
+def _builtin_pattern(
+    kind: CommandType,
+    args_pattern: str = "",
+    *,
+    flags: re.RegexFlag = re.IGNORECASE,
+) -> re.Pattern[str]:
+    names = (_builtin_name(_COMMAND_DOCS[kind][0]), *_COMMAND_ALIASES.get(kind, ()))
+    alternatives = "|".join(map(re.escape, names))
+    return re.compile(rf"^!(?:{alternatives}){args_pattern}$", flags)
+
+
 class _CommandParser:
     """Parser for user commands in messages."""
 
-    HELP_PATTERN = re.compile(r"^!help(?:\s+(.+))?$", re.IGNORECASE)
-    RELOAD_PLUGINS_PATTERN = re.compile(r"^!reload(?:-|_)plugins$", re.IGNORECASE)
-    LIST_SCHEDULES_PATTERN = re.compile(r"^!(?:list|inspect)[_-]?schedules?$", re.IGNORECASE)
-    CANCEL_SCHEDULE_PATTERN = re.compile(r"^!cancel[_-]?schedule\s+(.+)$", re.IGNORECASE)
-    JOBS_PATTERN = re.compile(r"^!jobs$", re.IGNORECASE)
-    CANCEL_JOB_PATTERN = re.compile(r"^!cancel[_-]?job\s+(\S+)$", re.IGNORECASE)
-    ANSWER_PATTERN = re.compile(r"^!answer\s+(.+)$", re.IGNORECASE | re.DOTALL)
-    WORKFLOWS_PATTERN = re.compile(r"^!workflows$", re.IGNORECASE)
-    CONFIG_PATTERN = re.compile(r"^!config(?:\s+(.+))?$", re.IGNORECASE)
-    DESKTOP_PATTERN = re.compile(r"^!desktop(?:\s+(.+))?$", re.IGNORECASE)
-    MODE_PATTERN = re.compile(r"^!mode(?:\s+(.+))?$", re.IGNORECASE)
-    COMPACT_PATTERN = re.compile(r"^!compact(?:\s+(.+))?$", re.IGNORECASE)
-    MODEL_PATTERN = re.compile(r"^!model(?:\s+(.+))?$", re.IGNORECASE)
-    ROOM_MODEL_PATTERN = re.compile(r"^!room[_-]?model(?:\s+(.+))?$", re.IGNORECASE)
-    THREAD_MODE_PATTERN = re.compile(r"^!thread[_-]?mode(?:\s+(.+))?$", re.IGNORECASE)
-    REPLY_MODE_PATTERN = re.compile(r"^!reply[_-]?mode(?:\s+(.+))?$", re.IGNORECASE)
-    AUTO_APPROVE_PATTERN = re.compile(r"^!auto[_-]?approve(?:\s+(.+))?$", re.IGNORECASE)
-    ENCRYPT_PATTERN = re.compile(r"^!encrypt(?:\s+(.+))?$", re.IGNORECASE)
-    E2EE_PATTERN = re.compile(r"^!e2ee$", re.IGNORECASE)
-    HI_PATTERN = re.compile(r"^!hi$", re.IGNORECASE)
+    HELP_PATTERN = _builtin_pattern(CommandType.HELP, r"(?:\s+(.+))?")
+    RELOAD_PLUGINS_PATTERN = _builtin_pattern(CommandType.RELOAD_PLUGINS)
+    LIST_SCHEDULES_PATTERN = _builtin_pattern(CommandType.LIST_SCHEDULES)
+    CANCEL_SCHEDULE_PATTERN = _builtin_pattern(CommandType.CANCEL_SCHEDULE, r"\s+(.+)")
+    JOBS_PATTERN = _builtin_pattern(CommandType.JOBS)
+    CANCEL_JOB_PATTERN = _builtin_pattern(CommandType.CANCEL_JOB, r"\s+(\S+)")
+    ANSWER_PATTERN = _builtin_pattern(CommandType.ANSWER, r"\s+(.+)", flags=re.IGNORECASE | re.DOTALL)
+    WORKFLOWS_PATTERN = _builtin_pattern(CommandType.WORKFLOWS)
+    CONFIG_PATTERN = _builtin_pattern(CommandType.CONFIG, r"(?:\s+(.+))?")
+    DESKTOP_PATTERN = _builtin_pattern(CommandType.DESKTOP, r"(?:\s+(.+))?")
+    MODE_PATTERN = _builtin_pattern(CommandType.MODE, r"(?:\s+(.+))?")
+    COMPACT_PATTERN = _builtin_pattern(CommandType.COMPACT, r"(?:\s+(.+))?")
+    MODEL_PATTERN = _builtin_pattern(CommandType.MODEL, r"(?:\s+(.+))?")
+    ROOM_MODEL_PATTERN = _builtin_pattern(CommandType.ROOM_MODEL, r"(?:\s+(.+))?")
+    THREAD_MODE_PATTERN = _builtin_pattern(CommandType.THREAD_MODE, r"(?:\s+(.+))?")
+    REPLY_MODE_PATTERN = _builtin_pattern(CommandType.REPLY_MODE, r"(?:\s+(.+))?")
+    AUTO_APPROVE_PATTERN = _builtin_pattern(CommandType.AUTO_APPROVE, r"(?:\s+(.+))?")
+    ENCRYPT_PATTERN = _builtin_pattern(CommandType.ENCRYPT, r"(?:\s+(.+))?")
+    E2EE_PATTERN = _builtin_pattern(CommandType.E2EE)
+    HI_PATTERN = _builtin_pattern(CommandType.HI)
 
     _ARGS_TEXT_COMMANDS = (
         (CONFIG_PATTERN, CommandType.CONFIG),
@@ -206,18 +287,30 @@ class _CommandParser:
         (ENCRYPT_PATTERN, CommandType.ENCRYPT),
     )
 
-    def parse(self, message: str, mention_names: tuple[str, ...] = ()) -> Command | None:  # noqa: C901, PLR0911, PLR0912
+    def parse(  # noqa: C901, PLR0911, PLR0912
+        self,
+        message: str,
+        mention_names: tuple[str, ...] = (),
+        *,
+        resolve_plugin_name: Callable[[str], str | None] | None = None,
+    ) -> Command | None:
         """Parse a message for commands.
 
         Args:
             message: The message text to parse
             mention_names: The names the agents and teams the message mentions can read as in its text
+            resolve_plugin_name: A generation snapshot lookup returning the command's canonical name
 
         Returns:
             Parsed command or None if no command found
 
         """
-        raw_text = _without_leading_mentions(message.strip().removeprefix(VOICE_PREFIX), mention_names)
+        raw_text = command_input(message, mention_names)
+        if goal := parse_goal_text(raw_text):
+            action = goal[0]
+            if action in {"resume", "start"}:
+                return None  # Authored, model-bearing dispositions.
+            return Command(CommandType.GOAL, {"action": action}, raw_text)
         # `/cmd` parses like `!cmd`, but only a known command: other `/` text (paths, `/s`) is conversation.
         is_slash = raw_text.startswith("/")
         message = f"!{raw_text[1:]}" if is_slash else raw_text
@@ -285,6 +378,9 @@ class _CommandParser:
         if self.E2EE_PATTERN.match(message):
             return Command(type=CommandType.E2EE, args={}, raw_text=raw_text)
 
+        token, *args = message.split(maxsplit=1)
+        if resolve_plugin_name is not None and (name := resolve_plugin_name(token[1:])) is not None:
+            return Command(CommandType.PLUGIN, {"name": name, "args_text": args[0] if args else ""}, raw_text)
         if is_slash:
             return None
         logger.debug("unknown_command", command=message)
@@ -295,18 +391,8 @@ class _CommandParser:
         )
 
 
-def get_command_help(topic: str | None = None) -> str:  # noqa: C901, PLR0911
-    """Get help text for commands.
-
-    Args:
-        topic: Specific topic to get help for (optional)
-
-    Returns:
-        Help text
-
-    """
-    if topic == "schedule":
-        return """**Scheduling**
+_BUILTIN_HELP_SECTIONS = {
+    ("schedule",): """**Scheduling**
 
 Ask any agent with the `scheduler` tool in natural language to create or edit one-time or recurring schedules.
 
@@ -323,10 +409,8 @@ Ask any agent with the `scheduler` tool in natural language to create or edit on
 How it works:
 - Agents schedule one-time tasks (by timestamp or delay) and recurring 5-field cron tasks in local time (DST-safe)
 - Agents can configure per-run history limits, silent delivery, fresh threads per fire, and per-schedule model overrides
-- Use `/list_schedules` to find task IDs before editing with an agent or cancelling"""
-
-    if topic in {"reload-plugins", "reload_plugins"}:
-        return """**Reload Plugins Command**
+- Use `/list_schedules` to find task IDs before editing with an agent or cancelling""",
+    ("reload-plugins", "reload_plugins"): """**Reload Plugins Command**
 
 Usage: `/reload-plugins` - Force-reload all configured plugins from disk
 
@@ -335,19 +419,15 @@ Alternative syntax: `/reload_plugins`
 Notes:
 - Admin only: platform administrators.
 - Use this when you want to force a plugin reload immediately instead of waiting for the file watcher.
-- The reply shows the active plugin set and the count of cancelled background tasks."""
-
-    if topic in {"list_schedules", "inspect_schedules"}:
-        return """**List Schedules Command**
+- The reply shows the active plugin set and the count of cancelled background tasks.""",
+    ("list_schedules", "inspect_schedules"): """**List Schedules Command**
 
 Usage: `/list_schedules`
 
 Alternative syntax: `/listschedules`, `/list-schedules`, `/list_schedule`, `/listschedule`, `/list-schedule`, `/inspect_schedules`
 
-Shows pending scheduled tasks. When used in a thread, shows tasks for that thread. When used in the main room, shows all tasks in the room."""
-
-    if topic in {"cancel", "cancel_schedule"}:
-        return """**Cancel Schedule Command**
+Shows pending scheduled tasks. When used in a thread, shows tasks for that thread. When used in the main room, shows all tasks in the room.""",
+    ("cancel", "cancel_schedule"): """**Cancel Schedule Command**
 
 Usage: `/cancel_schedule <id>` - Cancel a scheduled task
        `/cancel_schedule all` - Cancel ALL scheduled tasks in this room
@@ -358,10 +438,8 @@ Examples:
 - `/cancel_schedule abc123` - Cancel the task with ID abc123
 - `/cancel_schedule all` - Cancel all scheduled tasks
 
-Use `/list_schedules` to see task IDs."""
-
-    if topic == "config":
-        return """**Config Command**
+Use `/list_schedules` to see task IDs.""",
+    ("config",): """**Config Command**
 
 Usage: `/config <operation>` - View and modify MindRoom configuration
 
@@ -387,10 +465,8 @@ Usage: `/config <operation>` - View and modify MindRoom configuration
 **Permission:** Disabled by default.
 Set `authorization.config_command_enabled: true`; the caller must also be a platform administrator.
 
-**Note:** Configuration changes are immediately saved to config.yaml and affect all new agent interactions."""
-
-    if topic == "mode":
-        return """**Agent Mode Command**
+**Note:** Configuration changes are immediately saved to config.yaml and affect all new agent interactions.""",
+    ("mode",): """**Agent Mode Command**
 
 Usage: `/mode <agent> minimal|standard|show|reset`
 
@@ -405,10 +481,8 @@ How it works:
 - Private agents keep a separate choice for each requester; other agents and conversations are unaffected
 - Teams and OpenAI-compatible API requests do not use this selection
 - Minimal mode requires existing run/check/kill shell permissions and MindRoom's API server, reachable from wherever the agent's shell runs; a refusal lists everything missing
-- If deployment settings change and minimal mode becomes unavailable, use `/mode <agent> standard` in the same conversation"""
-
-    if topic == "model":
-        return """**Model Command**
+- If deployment settings change and minimal mode becomes unavailable, use `/mode <agent> standard` in the same conversation""",
+    ("model",): """**Model Command**
 
 Usage: `/model [name|name@level|list|reset]` - Show or switch the model used in the current thread
 
@@ -423,10 +497,8 @@ How it works:
 - Every other entity keeps its own thread override or room-level model
 - Model names come from the `models:` section of config.yaml; `/model list` shows each model's reasoning levels
 - The override is scoped to one thread and survives restarts; other threads and rooms are unaffected
-- Use `/room_model` for a room default set in the room, or `room_models` in config.yaml for an authored room default"""
-
-    if topic in {"room_model", "room-model", "roommodel"}:
-        return """**Room Model Command**
+- Use `/room_model` for a room default set in the room, or `room_models` in config.yaml for an authored room default""",
+    ("room_model", "room-model", "roommodel"): """**Room Model Command**
 
 Usage: `/room_model [name|name@level|list|reset]` - Show or switch the default model used in the current room
 
@@ -441,10 +513,8 @@ How it works:
 - It applies from the next model run and survives restarts without changing config.yaml
 - Thread overrides take precedence over this room default
 - The override takes precedence over `room_models` in config.yaml
-- Only Matrix room admins can set or reset the override with this command"""
-
-    if topic in {"encrypt", "e2ee", "encryption"}:
-        return """**Encryption Commands**
+- Only Matrix room admins can set or reset the override with this command""",
+    ("encrypt", "e2ee", "encryption"): """**Encryption Commands**
 
 Usage: `/encrypt [confirm]` - Enable end-to-end encryption for the current room
        `/e2ee` - Show encryption diagnostics for the current room
@@ -458,10 +528,8 @@ How it works:
 - Enabling encryption is **irreversible**; a room can never go back to unencrypted
 - People joining later cannot read messages sent before they joined
 - Managed rooms can also be encrypted from config via `room_defaults.encrypted: true`
-  or `rooms.<key>.encrypted: true`"""
-
-    if topic in {"thread_mode", "thread-mode", "threadmode"}:
-        return """**Thread Mode Command**
+  or `rooms.<key>.encrypted: true`""",
+    ("thread_mode", "thread-mode", "threadmode"): """**Thread Mode Command**
 
 Usage: `/thread_mode [room|thread|reset|show]` - Show or switch the thread mode used in the current room
 
@@ -474,10 +542,8 @@ Usage: `/thread_mode [room|thread|reset|show]` - Show or switch the thread mode 
 How it works:
 - The override applies to future agent replies in the current Matrix room
 - The override is the room's `thread_mode` setting, which a client's room settings can change too, not config.yaml
-- Only Matrix room admins can set or reset the override with this command"""
-
-    if topic in {"reply_mode", "reply-mode", "replymode"}:
-        return """**Reply Mode Command**
+- Only Matrix room admins can set or reset the override with this command""",
+    ("reply_mode", "reply-mode", "replymode"): """**Reply Mode Command**
 
 Usage: `/reply_mode [auto|mentions|reset|show]` - Show or switch whether agents need a mention to start a conversation
 
@@ -490,10 +556,8 @@ Usage: `/reply_mode [auto|mentions|reset|show]` - Show or switch whether agents 
 How it works:
 - The override applies to future messages in the current Matrix room
 - The override is the room's `reply_mode` setting, which a client's room settings can change too, and takes precedence over config.yaml
-- Only Matrix room admins can set or reset the override with this command"""
-
-    if topic in {"auto_approve", "auto-approve", "autoapprove"}:
-        return """**Auto-Approve Command**
+- Only Matrix room admins can set or reset the override with this command""",
+    ("auto_approve", "auto-approve", "autoapprove"): """**Auto-Approve Command**
 
 Usage: `/auto_approve [<minutes>|<hours>h|off]` - Run your tool calls in this thread without approval for a while
 
@@ -508,14 +572,30 @@ How it works:
 - In a room without threads, the window covers the whole room
 - Approval cards already waiting for you in this thread are approved when you turn it on
 - Other people in the thread still approve their own calls
-- `/auto_approve off` does not stop auto-approval started from an approval card; stop that on the card"""
+- `/auto_approve off` does not stop auto-approval started from an approval card; stop that on the card""",
+    (CommandType.GOAL.value,): """**Conversation goals**
 
-    # General help - dynamically generated from COMMAND_DOCS
-    commands_text = "\n".join(_get_command_entries(format_code=True))
+Use `/goal <task>` to start a persistent goal, or `/goal` for status. `!goal` works too.
+The owner works until `complete_goal`, or parks for an event with `wait_goal`.
+Use `/goal pause` to stop work, `/goal resume` to continue, or `/goal clear` before starting a different task.
+Only the requester can resume. Admins can also pause or clear.""",
+}
+_BUILTIN_HELP_BY_TOPIC = {topic: text for topics, text in _BUILTIN_HELP_SECTIONS.items() for topic in topics}
+BUILTIN_HELP_TOPICS = frozenset(_BUILTIN_HELP_BY_TOPIC)
+
+
+def get_command_help(topic: str | None = None, *, plugin_entries: Sequence[str] = ()) -> str:
+    """Return a built-in topic's help or the command index, including any plugin entries."""
+    if topic is not None and (help_text := _BUILTIN_HELP_BY_TOPIC.get(topic.lower())) is not None:
+        return help_text
+
+    commands = builtin_command_specs()
+    commands_text = "\n".join(format_command_entry(cmd.syntax, cmd.description, bullet="-") for cmd in commands)
+    plugin_section = "\n\n**Plugin commands**\n" + "\n".join(plugin_entries) if plugin_entries else ""
 
     return f"""**Available Commands**
 
-{commands_text}
+{commands_text}{plugin_section}
 
 **Scheduling:**
 - Ask any agent in natural language to create or edit one-time or recurring schedules (via the `scheduler` tool)

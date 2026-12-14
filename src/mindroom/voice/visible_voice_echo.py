@@ -22,14 +22,17 @@ from mindroom.delivery_gateway import SendTextRequest
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.event_journal import turn_rows
 from mindroom.matrix.guarded_rooms import send_refused
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 
 if TYPE_CHECKING:
     from mindroom.bot_runtime_view import BotRuntimeView
     from mindroom.delivery_gateway import DeliveryGateway
     from mindroom.dispatch_handoff import PreparedIngress
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.message_target import MessageTarget
     from mindroom.turn_store import TurnStore
+
+__all__ = ["VisibleVoiceEchoLifecycle"]
 
 # How long a bot waits for the receipt of another bot that posts the transcript and has failed or not run yet.
 _OWNER_RECEIPT_GRACE_SECONDS = 0.25
@@ -71,6 +74,7 @@ class VisibleVoiceEchoLifecycle:
                 return
             event_id = await self.delivery_gateway.send_text(
                 SendTextRequest(
+                    provenance=UNRESTRICTED_OUTPUT,
                     target=target,
                     response_text=transcript.body,
                     skip_mentions=True,

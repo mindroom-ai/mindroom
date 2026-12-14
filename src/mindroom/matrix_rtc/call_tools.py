@@ -25,12 +25,18 @@ import math
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NoReturn
 from uuid import uuid4
 
 from mindroom.agent_loop.build import prompt_for_turn
 from mindroom.agent_run_context import append_knowledge_availability_enrichment
 from mindroom.agents import create_agent, non_resumable_alias_refusal_message
+from mindroom.ai_policy import (
+    agent_ai_policy_scope,
+    restricted_ai_policy_scope,
+    with_agent_ai_policy_scope,
+    with_ai_policy_scope,
+)
 from mindroom.approval.tool_approval import tool_may_require_approval, toolkit_approval_alias
 from mindroom.background_tasks import (
     drain_tasks,
@@ -49,9 +55,12 @@ from mindroom.history.interrupted_replay import (
 from mindroom.history.storage import new_scope_session
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import EnrichmentItem, render_system_enrichment_block
+from mindroom.hooks.enrichment import render_system_enrichment_block
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.knowledge.utils import knowledge_runtime_identity, resolve_agent_knowledge_access_async
-from mindroom.llm.messages import ModelProvenance, system_text
+from mindroom.llm.message_meta import ModelProvenance
+from mindroom.llm.messages import system_text
+from mindroom.llm.provider import Capabilities, ModelIdentity, TokenCounter
 from mindroom.llm.runs import RunStatus
 from mindroom.llm.usage import HelperUsage, MessageMetrics, ModelMetrics, RequestUsage, RunMetrics, VoiceDuration
 from mindroom.logging_config import get_logger
@@ -66,13 +75,13 @@ from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.session_storage.types import ConversationSession
 from mindroom.shell.background_scope import ShellBackgroundScope, bind_shell_background_scope
 from mindroom.tool_jobs.execution import agent_tool_middleware
-from mindroom.tool_system.agent_tools import room_turn_offers
 from mindroom.tool_system.invocation import CallResult, ToolCallContext, client_tool_result, run_tool_call
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import (
     AdaptedToolkit,
     ToolFunction,
     ToolGate,
+    ToolOutcome,
     close_toolkits,
     connect_toolkits,
 )
@@ -90,7 +99,6 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.knowledge.search import AgentKnowledge
-    from mindroom.llm.provider import TokenCounter
     from mindroom.matrix_rtc.voice_agent import LiveVoiceUsage, RealtimeCallUsage
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.declarations import ApprovalAlias
@@ -101,6 +109,13 @@ if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolkitClose
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = [
+    "CallAgentTooling",
+    "build_call_tools",
+    "call_helper_usage",
+    "record_call_token_usage",
+    "record_call_voice_usage",
+]
 
 type _CallAuthorizationGuard = Callable[[], AbstractAsyncContextManager[bool]]
 
@@ -115,6 +130,27 @@ _MAX_TOOL_RESULT_CHARS = 8000
 _CALL_UNAVAILABLE_COMPOSITE_FUNCTIONS = frozenset({"run_workflow"})
 _ROOM_INSTRUCTIONS_TIMEOUT_SECONDS = 5.0
 _SET_SPEAKING_RATE_TOOL_NAME = "set_speaking_rate"
+
+
+class _ToolsOnlyModel:
+    """A model-free agent surface must never run a chat request."""
+
+    identity = ModelIdentity(id="", provider="none")
+    capabilities = Capabilities()
+    cache_route_key = ""  # No model requests or prompt cache.
+    native_history_route = None
+    token_counter = TokenCounter(estimate=lambda _text: None)
+    model_params: ClassVar[dict[str, Any]] = {}
+
+    @staticmethod
+    def _unavailable(*_args: object, **_kwargs: object) -> NoReturn:
+        msg = "A tools-only agent has no chat model"
+        raise RuntimeError(msg)
+
+    stream = request_tokens = context_key = _unavailable
+
+
+_TOOLS_ONLY_MODEL = _ToolsOnlyModel()
 
 
 def _speaking_rate_tool_function(
@@ -334,6 +370,7 @@ class CallAgentTooling:
     finalize_spoken_response: Callable[[str | None, str, bool], Awaitable[None] | None] | None = None
     close: Callable[[], Awaitable[None]] | None = None
     get_system_prompt: Callable[[], Awaitable[str]] | None = None
+    matrix_message_available: bool = False
 
 
 @dataclass(frozen=True)
@@ -411,6 +448,7 @@ class _CallResponseTracker:
                     self.execution_identity,
                 ),
                 functools.partial(self._persist, state, spoken_text, original_status),
+                session_id=state.session_id,
             )
 
     def _pop(self, token: str | None) -> _CallAgentRunState | None:
@@ -447,7 +485,7 @@ class _CallResponseTracker:
 
 @dataclass
 class _CallAgentCache:
-    """Own one serially reused agent build for the lifetime of a call."""
+    """Own one serially reused agent build and its nested-tool refusals for the lifetime of a call."""
 
     agent_name: str
     config: Config
@@ -456,11 +494,13 @@ class _CallAgentCache:
     active_model_name: str | None
     instructions_room_id: str | None = None
     extra_toolkits: tuple[AdaptedToolkit, ...] = ()
-    build: AgentBuild | None = None
+    build: tuple[AgentBuild, frozenset[str]] | None = None
     knowledge_identity: tuple[int, ...] = ()
+    ai_tag_cap: frozenset[str] | None = None
     refresh_scheduler: KnowledgeRefreshScheduler | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
+    @with_ai_policy_scope(lambda *, self: agent_ai_policy_scope(self.context.current_config, self.agent_name))
     async def get_system_prompt(self) -> str:
         """Render the full caller-bound prompt and retain its build for the call's turns."""
         scheduler = (
@@ -483,7 +523,7 @@ class _CallAgentCache:
         )
         room_enrichment = render_system_enrichment_block((instructions_item,)) if instructions_item is not None else ""
 
-        async def render(build: AgentBuild) -> str:
+        async def render(build: AgentBuild, _refused: frozenset[str]) -> str:
             return _call_instructions(build, room_enrichment)
 
         return await self.run(
@@ -499,10 +539,12 @@ class _CallAgentCache:
         knowledge: AgentKnowledge | None,
         refresh_scheduler: KnowledgeRefreshScheduler | None,
         active_model_name: str | None,
-        operation: Callable[[AgentBuild], Awaitable[T]],
+        operation: Callable[[AgentBuild, frozenset[str]], Awaitable[T]],
     ) -> T:
         """Run one turn, rebuilding only when call dependencies or the turn's model change."""
         knowledge_identity = knowledge_runtime_identity(knowledge)
+        scope = restricted_ai_policy_scope()
+        cap = scope.allowed if scope else None
         async with self.lock:
             build = self.build
             if (
@@ -510,6 +552,7 @@ class _CallAgentCache:
                 or self.knowledge_identity != knowledge_identity
                 or self.refresh_scheduler is not refresh_scheduler
                 or self.active_model_name != active_model_name
+                or self.ai_tag_cap != cap
             ):
                 self.build = None
                 self.active_model_name = active_model_name
@@ -521,30 +564,32 @@ class _CallAgentCache:
                 )
                 self.build = build
                 self.knowledge_identity = knowledge_identity
+                self.ai_tag_cap = cap
                 self.refresh_scheduler = refresh_scheduler
-            return await operation(build)
+            return await operation(*build)
 
     def _build(
         self,
         *,
         knowledge: AgentKnowledge | None,
         refresh_scheduler: KnowledgeRefreshScheduler | None,
-    ) -> AgentBuild:
+    ) -> tuple[AgentBuild, frozenset[str]]:
         """Build the call's agent."""
         from mindroom.ai import run_delegated_child_response  # noqa: PLC0415 - heavy optional call path
 
+        config = self.context.current_config
         # Build the same tools and system prompt as text chat, less its Markdown output format, which a call speaks,
         # and the background-job guidance, which its calls cannot use: they all finish inside the call's turn.
         # The shell's mindroom-agent CLI stays off: call turns answer no inbound message to own it.
         build = create_agent(
             self.agent_name,
-            self.config,
+            config,
             self.runtime_paths,
             execution_identity=self.context.execution_identity,
             knowledge=knowledge,
             plugins=self.context.plugins,
             model=resolve_turn_model(
-                self.config,
+                config,
                 self.runtime_paths,
                 ModelScope(entity=self.agent_name, explicit=self.active_model_name),
                 None,
@@ -553,7 +598,7 @@ class _CallAgentCache:
             supports_native_tool_approval=True,
             eager_deferred_tools=True,
             inline_tools=True,
-            include_tool_output_lookup=False,
+            owns_run_tools=False,
             delegation_executor=DelegationExecutor(
                 run_child=run_delegated_child_response,
                 run_direct_child=run_delegated_child_response,
@@ -563,12 +608,13 @@ class _CallAgentCache:
             build = _append_call_toolkit(build, toolkit)
         return _refuse_text_chat_functions(
             _spoken(build),
-            self.config,
+            config,
             agent_name=self.agent_name,
             tools=self.context.plugins.tools,
         )
 
 
+@with_agent_ai_policy_scope
 async def build_call_tools(
     *,
     agent_name: str,
@@ -579,11 +625,13 @@ async def build_call_tools(
     requester_id: str,
     authorize_operation: _CallAuthorizationGuard,
     session_id: str | None = None,
+    thread_id: str | None = None,
     enable_responder: bool = False,
     reconcile_spoken_response: bool = True,
     voice_instructions: str | None = None,
     active_model_name: str | None = None,
     origin_brief: Callable[[TokenCounter], str] | None = None,
+    handoff_note: str | None = None,
     instructions_room_id: str | None = None,
     set_speaking_rate: Callable[[float], None] | None = None,
     speaking_rate_bounds: tuple[float, float] = REALTIME_SPEAKING_RATE_BOUNDS,
@@ -594,12 +642,12 @@ async def build_call_tools(
     ``origin_brief`` renders the call's origin for the responder, sized as the responder's model counts tokens.
     """
     session_id = session_id or create_session_id(room_id, None)
-    scope = ModelScope(entity=agent_name, room_id=room_id, explicit=active_model_name)
+    scope = ModelScope(entity=agent_name, room_id=room_id, thread_id=thread_id, explicit=active_model_name)
     requested_model_name = (await asyncio.to_thread(resolve_turn_model, config, runtime_paths, scope, None)).model_name
     target = MessageTarget(
         room_id=room_id,
-        source_thread_id=None,
-        resolved_thread_id=None,
+        source_thread_id=thread_id,
+        resolved_thread_id=thread_id,
         reply_to_event_id=None,
         session_id=session_id,
     )
@@ -620,15 +668,8 @@ async def build_call_tools(
         TurnBudget(monitor=context.budget_monitor, requester_id=requester_id),
     )
     active_model_name = turn_model.model_name
-    context = replace(
-        context,
-        active_model_name=active_model_name,
-        tool_function_filter=functools.partial(
-            _function_available_during_call,
-            config=config,
-            agent_name=agent_name,
-        ),
-    )
+    call_function_filter = functools.partial(_function_available_during_call, config=config, agent_name=agent_name)
+    context = replace(context, active_model_name=active_model_name, tool_function_filter=call_function_filter)
     execution_identity = context.execution_identity
     resolved_instructions_room_id = instructions_room_id or room_id
     speaking_rate_toolkit = _speaking_rate_toolkit(
@@ -642,13 +683,7 @@ async def build_call_tools(
             voice_enrichment_items = (EnrichmentItem(key="voice_call", text=voice_instructions, cache_policy="stable"),)
         brief = ""
         if origin_brief is not None:
-            counter = await asyncio.to_thread(
-                model_token_counter,
-                config,
-                runtime_paths,
-                active_model_name,
-                execution_identity=execution_identity,
-            )
+            counter = await asyncio.to_thread(model_token_counter, config, runtime_paths, active_model_name)
             # Fitting the brief counts it several times, which stays off the event loop.
             brief = await asyncio.to_thread(origin_brief, counter)
         if brief:
@@ -682,6 +717,7 @@ async def build_call_tools(
             requester_id=requester_id,
             session_id=session_id,
             voice_enrichment_items=voice_enrichment_items,
+            handoff_note=handoff_note,
             response_tracker=response_tracker,
             agent_cache=agent_cache,
             active_model_name=requested_model_name,
@@ -728,12 +764,13 @@ async def build_call_tools(
                 knowledge=knowledge_resolution.knowledge,
                 plugins=context.plugins,
                 include_interactive_questions=False,
-                tool_function_filter=context.tool_function_filter,
+                tool_function_filter=lambda fn: not fn.requires_native_run and call_function_filter(fn),
                 refresh_scheduler=refresh_scheduler,
                 eager_deferred_tools=True,
                 inline_tools=True,
-                include_tool_output_lookup=False,
+                owns_run_tools=False,
                 model=turn_model,
+                provider=_TOOLS_ONLY_MODEL,
                 delegation_executor=DelegationExecutor(
                     run_child=run_delegated_child_response,
                     run_direct_child=run_delegated_child_response,
@@ -757,8 +794,9 @@ async def build_call_tools(
     connections = _CallConnections()
     middleware = agent_tool_middleware(build)
     tools: list[RawFunctionTool] = []
-    for toolkit in build.spec.toolkits:
-        for function in toolkit.functions:
+    # Realtime provider tools dispatch directly, outside the native agent run.
+    for toolkit in (toolkit for toolkit in build.spec.toolkits if toolkit.model_visible):
+        for function in (fn for fn in toolkit.functions if not fn.requires_native_run):
             # The build applied the call's function filter to the functions it built, not to ones added beside them.
             if _function_requires_text_chat(function, config, agent_name=agent_name):
                 logger.info("call_tool_hidden_needs_text_chat", tool=function.name, agent=agent_name)
@@ -783,6 +821,7 @@ async def build_call_tools(
         instructions=_call_instructions(build, room_enrichment),
         execution_identity=execution_identity,
         close=connections.close,
+        matrix_message_available=_matrix_message_available_during_call(build),
     )
 
 
@@ -832,6 +871,7 @@ async def _run_call_agent(
     requester_id: str,
     session_id: str,
     voice_enrichment_items: tuple[EnrichmentItem, ...],
+    handoff_note: str | None,
     response_tracker: _CallResponseTracker,
     agent_cache: _CallAgentCache,
     active_model_name: str | None,
@@ -856,6 +896,7 @@ async def _run_call_agent(
             requester_id=requester_id,
             session_id=session_id,
             voice_enrichment_items=voice_enrichment_items,
+            handoff_note=handoff_note,
             response_tracker=response_tracker,
             agent_cache=agent_cache,
             active_model_name=active_model_name,
@@ -863,6 +904,7 @@ async def _run_call_agent(
         )
 
 
+@with_ai_policy_scope(lambda *, agent_name, context, **_: agent_ai_policy_scope(context.current_config, agent_name))
 async def _run_authorized_call_agent(
     transcript: str,
     on_tools_executed: Callable[[list[str]], None] | None = None,
@@ -875,6 +917,7 @@ async def _run_authorized_call_agent(
     requester_id: str,
     session_id: str,
     voice_enrichment_items: tuple[EnrichmentItem, ...],
+    handoff_note: str | None,
     response_tracker: _CallResponseTracker,
     agent_cache: _CallAgentCache,
     active_model_name: str | None,
@@ -885,12 +928,14 @@ async def _run_authorized_call_agent(
     from mindroom.ai import ai_response  # noqa: PLC0415 - heavy optional call path
     from mindroom.response_turn import ResponseTurnContext, TurnSinks  # noqa: PLC0415 - heavy optional call path
 
+    config = context.current_config
+    thread_id = context.target.resolved_thread_id
     if active_model_name is not None:
         # Spend can cross the cap during a call, so each reply checks the budget again.
         active_model_name = resolve_turn_model(
             config,
             runtime_paths,
-            ModelScope(entity=context.agent_name, room_id=room_id, explicit=active_model_name),
+            ModelScope(entity=context.agent_name, room_id=room_id, thread_id=thread_id, explicit=active_model_name),
             TurnBudget(monitor=context.budget_monitor, requester_id=requester_id),
         ).model_name
         context = replace(context, active_model_name=active_model_name)
@@ -932,7 +977,7 @@ async def _run_authorized_call_agent(
             correlation_id=uuid4().hex,
             reply_to_event_id=None,
             room_id=room_id,
-            thread_id=None,
+            thread_id=thread_id,
             requester_id=requester_id,
             matrix_run_metadata=None,
             active_model_name=active_model_name,
@@ -947,24 +992,31 @@ async def _run_authorized_call_agent(
             eager_deferred_tools=True,
         )
 
-        async def _respond(build: AgentBuild) -> TurnResult:
-            return await ai_response(
-                replace(turn, reusable_build=build),
-                runtime_paths,
-                config,
-                # The call stores what it spoke of an interrupted reply itself.
-                sinks=TurnSinks(turn_recorder=recorder, persist_interrupted=False),
+        async def _respond(build: AgentBuild, refused: frozenset[str]) -> TurnResult:
+            # Nested calls still exclude the tools whose gates were cleared for direct voice refusals.
+            available = context.tool_function_filter
+            runtime = replace(
+                context,
+                tool_function_filter=lambda fn: fn.name not in refused and (available is None or available(fn)),
             )
-
-        async def _run_with_build(build: AgentBuild) -> TurnResult:
-            with tool_runtime_context(context):
-                return await _respond(build)
+            prepared = replace(turn, reusable_build=build)
+            if handoff_note and _matrix_message_available_during_call(build, native_responder=True, refused=refused):
+                note = EnrichmentItem(key="call_origin_handoff", text=handoff_note, cache_policy="stable")
+                prepared = replace(prepared, system_enrichment_items=(*system_enrichment_items, note))
+            with tool_runtime_context(runtime):
+                return await ai_response(
+                    prepared,
+                    runtime_paths,
+                    config,
+                    # The call stores what it spoke of an interrupted reply itself.
+                    sinks=TurnSinks(turn_recorder=recorder, persist_interrupted=False),
+                )
 
         result = await agent_cache.run(
             knowledge=knowledge_resolution.knowledge,
             refresh_scheduler=refresh_scheduler,
             active_model_name=active_model_name,
-            operation=_run_with_build,
+            operation=_respond,
         )
     except asyncio.CancelledError:
         # A turn that raises returns no result, so its row has no run metadata of an attempt that ended the turn.
@@ -1105,10 +1157,10 @@ def _refuse_text_chat_functions(
     build: AgentBuild,
     config: Config,
     *,
-    agent_name: str | None = None,
-    tools: ToolRegistry | None = None,
-) -> AgentBuild:
-    """Keep functions that need text chat visible, as chat offers them, but refuse them when called."""
+    agent_name: str,
+    tools: ToolRegistry,
+) -> tuple[AgentBuild, frozenset[str]]:
+    """Keep text-chat placeholders in the build and return the names they always refuse."""
     refused: set[str] = set()
     passthrough_aliases: dict[str, ApprovalAlias] = {}
 
@@ -1119,8 +1171,7 @@ def _refuse_text_chat_functions(
         if not _function_requires_text_chat(function, config, agent_name=agent_name):
             return function
         if (
-            tools is not None
-            and function.gate in {ToolGate.POLICY, ToolGate.JOB}
+            function.gate in {ToolGate.POLICY, ToolGate.JOB}
             and function.name not in _CALL_UNAVAILABLE_COMPOSITE_FUNCTIONS
             and not tool_may_require_approval(config, function.name, agent_name=agent_name)
             and (
@@ -1154,7 +1205,7 @@ def _refuse_text_chat_functions(
             is not None
         ):
             logger.info("call_tool_blocked_needs_text_chat", tool=call.function.name)
-            return _TEXT_CHAT_REQUIRED_MESSAGE
+            return ToolOutcome(content=_TEXT_CHAT_REQUIRED_MESSAGE, is_error=True, counts_as_tool_failure=False)
         return await call_next(call.arguments)
 
     toolkits = tuple(
@@ -1163,15 +1214,27 @@ def _refuse_text_chat_functions(
     )
     # A call's turns run their tools inline, so job admission runs every call in place; the refusal answers before
     # the rest of the policy sees the call.
-    return replace(build, spec=replace(build.spec, toolkits=toolkits), tool_policy=(refuse, *build.tool_policy))
+    build = replace(build, spec=replace(build.spec, toolkits=toolkits), tool_policy=(refuse, *build.tool_policy))
+    return build, frozenset(refused)
 
 
-def matrix_message_available_during_call(config: Config, agent_name: str) -> bool:
-    """Return whether the call agent can send Matrix messages; tools that may need approval are unavailable in calls."""
-    return room_turn_offers(config, agent_name, "matrix_message") and not tool_may_require_approval(
-        config,
-        "matrix_message",
-        agent_name=agent_name,
+def _matrix_message_available_during_call(
+    build: AgentBuild,
+    *,
+    native_responder: bool = False,
+    refused: frozenset[str] = frozenset(),
+) -> bool:
+    """Check the built call tools, including the native responder's Monty route but not voice refusals."""
+    functions = build.spec.model_functions
+    message = build.spec.functions.get("matrix_message")
+    if message is None or message.registered_toolkit != "matrix_message" or "matrix_message" in refused:
+        return False
+    code_mode = functions.get("code_mode")
+    return "matrix_message" in functions or (
+        native_responder
+        and code_mode is not None
+        and code_mode.registered_toolkit == "code_mode"
+        and "code_mode" not in refused
     )
 
 
@@ -1223,18 +1286,19 @@ def _wrap_tool_function(
                 return "Call access was revoked before this tool could run."
             logger.info("call_tool_executing", tool=function.name, agent=agent_name, room_id=context.room_id)
             try:
-                await connect()
-                with (
-                    tool_runtime_context(context),
-                    helper_usage_owner_context(usage_owner),
-                    bind_shell_background_scope(shell_scope),
-                ):
-                    result = await run_tool_call(function, raw_arguments, call_context, middleware=middleware)
+                with agent_ai_policy_scope(context.current_config, agent_name):
+                    await connect()
+                    with (
+                        tool_runtime_context(context),
+                        helper_usage_owner_context(usage_owner),
+                        bind_shell_background_scope(shell_scope),
+                    ):
+                        result = await run_tool_call(function, raw_arguments, call_context, middleware=middleware)
             except Exception as error:
                 result = CallResult("failed", error=error)
             if result.error is not None:
                 logger.warning("call_tool_failed", tool=function.name, agent=agent_name, error=str(result.error))
                 return f"Tool {function.name} failed: {result.failure_text}"
-        return _normalize_tool_result(client_tool_result(result.value))
+        return _normalize_tool_result(client_tool_result(result.value, structured=False))
 
     return llm.function_tool(_handler, raw_schema=raw_schema)

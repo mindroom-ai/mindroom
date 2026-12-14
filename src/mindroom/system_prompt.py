@@ -11,6 +11,8 @@ from mindroom.prompt_templates import render_prompt_template
 if TYPE_CHECKING:
     from mindroom.config.main import Config
 
+__all__ = ["render_session_context"]
+
 
 def render_session_context(config: Config, timezone: str) -> str:
     """Return the session context that opens the turn part of the system prompt.

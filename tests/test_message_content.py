@@ -11,13 +11,7 @@ from nio import crypto
 import mindroom.matrix.message_content as message_content_module
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.constants import (
-    AGENT_AUTHORED_KEY,
-    ROUTE_REVISION_KEY,
-    STREAM_STATUS_KEY,
-    STREAM_WARMUP_SUFFIX_KEY,
-    RuntimePaths,
-)
+from mindroom.constants import ACTING_REQUESTER_KEY, AGENT_AUTHORED_KEY, TURN_RESTRICTIONS_KEY, RuntimePaths
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.matrix.client_visible_messages import (
     extract_visible_edit_body,
@@ -39,16 +33,17 @@ from mindroom.matrix.visible_body import (
     visible_body_from_event_source,
     visible_content_from_content,
 )
+from mindroom.matrix_content_keys import ROUTE_REVISION_KEY, STREAM_STATUS_KEY, STREAM_WARMUP_SUFFIX_KEY
 from mindroom.tool_system.events import ToolTraceEntry, build_tool_trace_content
-from tests.conftest import (
+from tests.identity_helpers import persist_entity_accounts
+from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import (
     FakeMediaResponse,
     bind_runtime_paths,
     make_matrix_client_mock,
     runtime_paths_for,
     test_runtime_paths,
 )
-from tests.identity_helpers import persist_entity_accounts
-from tests.matrix_state_helpers import save_matrix_state
 
 
 def _trusted_entity_sender_ids(config: Config, runtime_paths: RuntimePaths) -> frozenset[str]:
@@ -143,6 +138,44 @@ async def test_sidecar_chain_has_a_bounded_download_budget() -> None:
     resolved = await resolve_event_source_content({"content": preview(0)}, client)
     assert client.download.await_count == 8
     assert holds_unresolved_sidecar(resolved["content"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("placement", ["none", "message", "outer-edit", "inner-edit", "both-edit"])
+async def test_sidecar_hydration_trusts_only_wire_provenance(placement: str) -> None:
+    """Reusing a sidecar cannot lose wire denials or give an event an old acting requester."""
+    denial = {"denied": ["slack:write"]}
+    forged = {ACTING_REQUESTER_KEY: "@forged:server", TURN_RESTRICTIONS_KEY: {"denied": []}}
+    full = {"msgtype": "m.text", "body": "full", **(forged if placement != "message" else {})}
+    preview = {
+        "msgtype": "m.file",
+        "body": "preview",
+        "url": "mxc://server/sidecar",
+        "io.mindroom.long_text": {"version": 2, "encoding": "matrix_event_content_json"},
+    }
+    expected: dict[str, object] = {}
+    if placement == "message":
+        # A forwarded preview can carry stricter provenance than its original upload.
+        preview[TURN_RESTRICTIONS_KEY] = denial
+        expected = {TURN_RESTRICTIONS_KEY: denial}
+    elif placement.endswith("edit"):
+        relation = {"rel_type": "m.replace", "event_id": "$root"}
+        full = {**full, "m.relates_to": relation, "m.new_content": full}
+        preview = {"msgtype": "m.text", "body": "* preview", "m.relates_to": relation, "m.new_content": preview}
+        expected = {TURN_RESTRICTIONS_KEY: denial, ACTING_REQUESTER_KEY: "@real:server"}
+        if placement == "outer-edit":
+            preview.update(expected)
+        else:
+            preview["m.new_content"].update(expected)
+            if placement == "both-edit":
+                preview.update(forged)
+    client = _make_client()
+    client.download.return_value = nio.DownloadResponse(json.dumps(full).encode(), "application/json", None)
+    resolved = (await resolve_event_source_content({"content": preview}, client))["content"]
+    client.download.assert_awaited_once()
+    for layer in [resolved, resolved["m.new_content"]] if "m.new_content" in full else [resolved]:
+        assert layer["body"] == "full"
+        assert {key: layer[key] for key in forged if key in layer} == expected
 
 
 class TestResolvedMessageExtraction:
@@ -1045,7 +1078,7 @@ class TestResolvedMessageExtraction:
 
         with (
             patch(
-                "mindroom.matrix.client_visible_messages.bundled_replacement_body",
+                "mindroom.matrix.client_visible_messages._bundled_replacement_body",
                 new=AsyncMock(return_value=None),
             ) as mock_bundled,
             patch(
@@ -1068,6 +1101,7 @@ class TestResolvedMessageExtraction:
             config=config,
             runtime_paths=runtime_paths,
             trusted_sender_ids=trusted_sender_ids,
+            allows_timestamp=None,
         )
         mock_resolve.assert_awaited_once_with(
             event.source,

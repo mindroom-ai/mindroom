@@ -33,6 +33,8 @@ if TYPE_CHECKING:
     from mindroom.desktop.protocol import DesktopCommand
     from mindroom.desktop.shell import DesktopShell, DesktopShellResult
 
+__all__ = ["caller_shell_status", "execute_shell", "shell_status"]
+
 logger = get_logger(__name__)
 
 _MAX_WARNING_DETAIL = 500

@@ -13,6 +13,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, cast
 
 import httpx
@@ -44,10 +45,13 @@ from mindroom.oauth.credential_lifecycle import (
     load_oauth_credentials_snapshot,
     refresh_oauth_credentials_sync,
     refresh_oauth_credentials_with_result,
+    verify_oauth_access,
 )
 from mindroom.oauth.credential_store import OAuthCredentialTransaction, _oauth_credential_database_path
 from mindroom.oauth.google import google_oauth_provider
 from mindroom.oauth.providers import (
+    OAuthAccessVerificationContext,
+    OAuthAccessVerificationResult,
     OAuthClientConfig,
     OAuthConsentGroup,
     OAuthProvider,
@@ -109,9 +113,12 @@ class _FakeOAuthProvider:
     credential_service = "demo_oauth"
     requester_scoped_credentials = False
     scopes: tuple[str, ...] = ()
+    required_scopes = scopes
+    optional_scopes: Mapping[str, str] = MappingProxyType({})
     claim_validator = None
     token_url = "https://oauth.example.test/token"  # noqa: S105
     legacy_credentials = None
+    access_verifier = None
 
     def __init__(self, refresh: Callable[[Mapping[str, Any]], Awaitable[dict[str, Any] | None]]) -> None:
         self._refresh = refresh
@@ -143,8 +150,10 @@ class _FakeOAuthProvider:
         *,
         token_url: str,
         code_verifier: str | None = None,
+        include_optional_scopes: bool = False,
     ) -> OAuthTokenResult:
         assert code_verifier is None
+        assert not include_optional_scopes
         assert token_url == self.token_url
         return OAuthTokenResult(
             token_data={
@@ -1123,20 +1132,31 @@ async def test_group_exchange_stores_each_member_under_its_own_provider(tmp_path
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("unreadable", [False, True], ids=["new-member", "unreadable-prior-grant"])
 async def test_group_exchange_skips_a_member_whose_scopes_were_not_granted(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    unreadable: bool,
 ) -> None:
-    """A member whose scope the user unticked stays unconnected, and the others still connect."""
+    """A skipped member doesn't block the group or replace an existing connection."""
     logger = _CapturingLogger()
     monkeypatch.setattr(credential_lifecycle, "logger", logger)
     group = _consent_group(tmp_path, granted_scopes=(GROUP_SCOPE_A,))
+    context_b = group.member_b.context
+    if unreadable:
+        _save(context_b, {"token": ACCESS_0})
+        group.member_b = replace(group.member_b, expected_connection_generation=_connection_generation(context_b))
+        corrupt_oauth_credential_payload(_oauth_credential_database_path(context_b), b"not-a-readable-credential")
 
     result = await _connect_group(group)
 
     assert result == OAuthGroupConnectResult(connected=("a",), skipped=(("b", "scopes_not_granted"),))
     assert _load(group.member_a.context) is not None
-    assert _load(group.member_b.context) is None
+    if unreadable:
+        with pytest.raises(credential_store.OAuthCredentialUnreadableError):
+            _load(context_b)
+    else:
+        assert _load(context_b) is None
     assert logger.info_calls == [("oauth_group_member_skipped", {"provider_id": "b", "reason": "scopes_not_granted"})]
 
 
@@ -1150,6 +1170,58 @@ async def test_group_exchange_skips_a_member_that_rejects_the_account(tmp_path: 
     assert result == OAuthGroupConnectResult(connected=("a",), skipped=(("b", "account_not_allowed"),))
     assert _load(group.member_a.context) is not None
     assert _load(group.member_b.context) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["destination_mismatch", "reauth_required", "temporarily_unavailable"])
+async def test_group_exchange_verifies_each_member_before_publishing(
+    tmp_path: Path,
+    status: providers.OAuthConnectionIssue,
+) -> None:
+    """Deterministic refusals skip just that member without changing its grant; transient failures keep the new grant."""
+    group = _consent_group(tmp_path)
+    context = group.member_b.context
+    _save(context, _credentials(ACCESS_0, CHAIN_0, expires_at=1.0))
+    prior = _load(context)
+    generation = _connection_generation(context)
+    checks: list[OAuthAccessVerificationContext] = []
+
+    async def verify(verification: OAuthAccessVerificationContext) -> OAuthAccessVerificationResult:
+        checks.append(verification)
+        return OAuthAccessVerificationResult(status)
+
+    group.member_b = OAuthGroupMember(
+        replace(context, provider=replace(context.provider, access_verifier=verify)),
+        expected_connection_generation=generation,
+    )
+
+    result = await _connect_group(group)
+
+    assert checks == [OAuthAccessVerificationContext("group-access", is_callback=True)]
+    assert group.exchanges == ["test-code"]
+    assert _load(group.member_a.context) is not None
+    if status == "temporarily_unavailable":
+        assert result == OAuthGroupConnectResult(connected=("a", "b"), skipped=())
+        assert _connection_generation(context) != generation
+    else:
+        assert result == OAuthGroupConnectResult(connected=("a",), skipped=(("b", "access_not_verified"),))
+        assert _load(context) == prior
+        assert _connection_generation(context) == generation
+
+
+@pytest.mark.asyncio
+async def test_cancelled_access_verifier_propagates_and_releases_the_adapter_guard(tmp_path: Path) -> None:
+    """A live verifier cannot re-enter the lifecycle, and cancellation does not poison subsequent calls."""
+    context = _consent_group(tmp_path).member_a.context
+
+    async def verify(_: OAuthAccessVerificationContext) -> OAuthAccessVerificationResult:
+        with pytest.raises(RuntimeError, match="cannot re-enter the credential lifecycle"):
+            await load_oauth_credentials_snapshot(context)
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await verify_oauth_access(replace(context.provider, access_verifier=verify), {"access_token": "test-access"})
+    assert (await load_oauth_credentials_snapshot(context)).credentials is None
 
 
 @pytest.mark.asyncio

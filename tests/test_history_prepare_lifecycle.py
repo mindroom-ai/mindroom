@@ -35,13 +35,11 @@ from mindroom.history.session_context import (
     ScopeSessionContext,
     load_scope_session,
 )
-from mindroom.history.storage import (
-    read_chunk_basis,
-    read_scope_state,
-    with_force_compaction,
-)
+from mindroom.history.storage import read_chunk_basis, read_scope_state
 from mindroom.history.summary_input import build_summary_input
 from mindroom.history.types import (
+    COMPACTION_SUMMARY_MIN_INPUT_TOKENS,
+    CompactionFallbackCandidate,
     CompactionLifecycleFailure,
     CompactionLifecycleProgress,
     CompactionLifecycleStart,
@@ -53,22 +51,16 @@ from mindroom.history.types import (
     ResolvedHistoryExecutionPlan,
     ResolvedHistorySettings,
     ScopeSummary,
+    with_force_compaction,
 )
 from mindroom.llm.errors import ModelSafeguardRefusal
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import Capabilities, ModelIdentity, ModelRequest, NativeCompactionReplay, TokenCounter
 from mindroom.llm.usage import MessageMetrics, TokenCounts
-from mindroom.providers.assistant_turn import stamp_model
+from mindroom.providers.assistant_turn import _stamp_model
 from mindroom.session_ids import create_session_id
 from mindroom.session_storage.agent_storage import create_session_storage
-from tests.conftest import (
-    delete_runs,
-    install_model_providers,
-    prepare_history_for_run_for_test,
-    request_frame,
-    seed_session,
-)
 from tests.fakes.scripted_model import ScriptedModel, estimate_only_model
 from tests.fakes.summary_model import ScriptedSummaryModel, summary_model
 from tests.fakes.token_counter import fake_token_counter, quarter_tokens
@@ -88,6 +80,9 @@ from tests.history_helpers import (
     summary_rows_of,
 )
 from tests.providers.openai_family_support import responses_adapter
+from tests.support.sessions import delete_runs, seed_session
+from tests.support.turn_mocks import install_model_providers
+from tests.support.turn_preparation import prepare_history_for_run_for_test, request_frame
 
 if TYPE_CHECKING:
     from mindroom.config.main import Config
@@ -323,7 +318,7 @@ async def test_prepare_history_for_run_required_compaction_edits_failure_when_mo
     seed_session(storage, session)
     lifecycle = RecordingCompactionLifecycle()
 
-    with patch("mindroom.providers.registry.build_model_provider", side_effect=ValueError("bad summary model")):
+    with patch("mindroom.providers.registry.build_single_model_provider", side_effect=ValueError("bad summary model")):
         prepared = await prepare_history_for_run_for_test(
             agent_name="test_agent",
             full_prompt="Current prompt",
@@ -1422,15 +1417,15 @@ async def test_prepare_history_for_run_failure_notice_reports_serving_fallback_m
             _completed_run(
                 "run-1",
                 messages=[
-                    Message(role="user", content="u" * 200),
-                    Message(role="assistant", content="a" * 200),
+                    Message(role="user", content="u" * 5_000),
+                    Message(role="assistant", content="a" * 5_000),
                 ],
             ),
             _completed_run(
                 "run-2",
                 messages=[
-                    Message(role="user", content="v" * 200),
-                    Message(role="assistant", content="b" * 200),
+                    Message(role="user", content="v" * 5_000),
+                    Message(role="assistant", content="b" * 5_000),
                 ],
             ),
         ],
@@ -1442,7 +1437,7 @@ async def test_prepare_history_for_run_failure_notice_reports_serving_fallback_m
 
     summary_input_budget = next(
         budget
-        for budget in range(1, 10_000)
+        for budget in range(COMPACTION_SUMMARY_MIN_INPUT_TOKENS, 10_000)
         if len(
             build_summary_input(
                 previous_summary=None,
@@ -1469,8 +1464,7 @@ async def test_prepare_history_for_run_failure_notice_reports_serving_fallback_m
         # Holds each summary message.
         limit_history=100,
         summary_input_budget=summary_input_budget,
-        compaction_fallback_model_name="fallback-model",
-        compaction_fallback_summary_input_budget_tokens=summary_input_budget,
+        compaction_fallbacks=(CompactionFallbackCandidate("fallback-model", summary_input_budget),),
     )
     # Chunk 1: primary refuses, the fallback serves the retry; chunk 2 then
     # fails hard on the fallback.
@@ -1485,7 +1479,7 @@ async def test_prepare_history_for_run_failure_notice_reports_serving_fallback_m
 
     with (
         patch(
-            "mindroom.providers.registry.build_model_provider",
+            "mindroom.providers.registry.build_single_model_provider",
             side_effect=lambda _config, _paths, name, **_kwargs: summary_model(model_id=f"{name}-id"),
         ),
         patch(
@@ -1521,10 +1515,10 @@ async def test_prepare_history_for_run_failure_notice_reports_serving_fallback_m
 
 
 @pytest.mark.asyncio
-async def test_prepare_history_for_run_compacts_on_primary_when_fallback_construction_fails(
+async def test_prepare_history_for_run_skips_a_fallback_that_fails_to_load(
     tmp_path: Path,
 ) -> None:
-    """A fallback that fails to load is logged and unavailable; the healthy primary still compacts."""
+    """A reached fallback that fails to load is logged, and the next route still compacts."""
     config, runtime_paths = _make_config(
         tmp_path,
         compaction=CompactionOverrideConfig(enabled=True),
@@ -1539,23 +1533,25 @@ async def test_prepare_history_for_run_compacts_on_primary_when_fallback_constru
         # Holds the summary message.
         limit_history=100,
         summary_input_budget=16_000,
-        compaction_fallback_model_name="fallback-model",
-        compaction_fallback_summary_input_budget_tokens=16_000,
+        compaction_fallbacks=(
+            CompactionFallbackCandidate("missing-sdk", 16_000),
+            CompactionFallbackCandidate("fallback-model", 16_000),
+        ),
     )
 
     def _load_model(_config: object, _paths: object, name: str = "default", **_kwargs: object) -> ScriptedSummaryModel:
-        if name == "fallback-model":
+        if name == "missing-sdk":
             message = "fallback provider SDK unavailable"
             raise RuntimeError(message)
         return summary_model(model_id=f"{name}-id")
 
     summary_mock = AsyncMock(
-        return_value="primary summary",
+        side_effect=[ModelSafeguardRefusal(provider="fake"), "fallback summary"],
     )
     lifecycle = RecordingCompactionLifecycle()
 
     with (
-        patch("mindroom.providers.registry.build_model_provider", side_effect=_load_model),
+        patch("mindroom.providers.registry.build_single_model_provider", side_effect=_load_model),
         patch("mindroom.history.summarizer.generate_compaction_summary", new=summary_mock),
         patch("mindroom.history.summarizer.logger.warning") as warning_mock,
     ):
@@ -1573,21 +1569,23 @@ async def test_prepare_history_for_run_compacts_on_primary_when_fallback_constru
         )
 
     assert prepared.compaction_reply_outcome == "success"
-    assert completed_outcome(lifecycle).summary_model == "summary-model"
-    assert summary_mock.await_count == 1
-    assert summary_mock.await_args.kwargs["model"].identity.id == "summary-model-id"
+    assert completed_outcome(lifecycle).summary_model == "fallback-model"
+    assert [call.kwargs["model"].identity.id for call in summary_mock.await_args_list] == [
+        "summary-model-id",
+        "fallback-model-id",
+    ]
     fallback_warnings = [
         call
         for call in warning_mock.call_args_list
-        if call.args[0] == "Compaction fallback model failed to load; continuing without a fallback"
+        if call.args[0] == "Compaction model failed to load; trying any remaining candidates"
     ]
     assert len(fallback_warnings) == 1
-    assert fallback_warnings[0].kwargs["fallback_model"] == "fallback-model"
+    assert fallback_warnings[0].kwargs["model_name"] == "missing-sdk"
     assert not any(isinstance(event, CompactionLifecycleFailure) for event in lifecycle.events)
     persisted = storage.load_session("session-1")
     assert persisted is not None
     assert persisted.summary is not None
-    assert persisted.summary.text == "primary summary"
+    assert persisted.summary.text == "fallback summary"
 
 
 @pytest.mark.asyncio
@@ -2072,7 +2070,7 @@ def _reported_run(
                 },
             ],
         }
-    stamp_model(answer, identity)
+    _stamp_model(answer, identity)
     run = _completed_run(run_id, messages=[Message(role="user", content="u" * 2_000, images=images), answer])
     run.model = identity.id
     run.model_provider = identity.provider
@@ -2107,7 +2105,7 @@ async def _prepare_reply(
     sizer = _RecordingSizer(model=model, configured_provider=None)
     with (
         patch(
-            "mindroom.providers.registry.build_model_provider",
+            "mindroom.providers.registry.build_single_model_provider",
             return_value=summary_model(),
         ),
         patch(

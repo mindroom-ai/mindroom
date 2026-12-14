@@ -19,6 +19,8 @@ if TYPE_CHECKING:
     from mindroom.api.auth_user import SignedMatrixUser
     from mindroom.mcp_gateway.oauth import GatewayOAuthProvider
 
+__all__ = ["resolve_gateway_browser_owner", "resolve_gateway_connections_owner"]
+
 
 class _GatewayAccountRequiredError(HTTPException):
     """A signed browser user does not have an active provisioned MCP account."""

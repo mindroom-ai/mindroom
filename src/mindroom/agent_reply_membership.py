@@ -22,6 +22,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = ["AgentReplyMembershipIndex", "RefreshOutcome", "agent_reply_membership_policy_changed"]
+
 logger = get_logger(__name__)
 
 # Every bot syncs on its own, so the bot answering a message can see its sender join before the room's

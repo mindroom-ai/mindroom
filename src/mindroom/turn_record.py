@@ -6,6 +6,7 @@ import json
 import typing
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from enum import StrEnum
 from types import MappingProxyType
 
 from mindroom.history.types import HistoryScope
@@ -15,6 +16,20 @@ from mindroom.timestamp_formatting import normalize_timestamp_ms
 
 if typing.TYPE_CHECKING:
     from collections.abc import Collection, Sequence
+
+__all__ = [
+    "FixedReply",
+    "PreparedVoiceSource",
+    "RevisionReplay",
+    "RevisionSnapshotChangedError",
+    "SourceDisposition",
+    "SourceEventMetadata",
+    "SourceEventRevision",
+    "TurnRecord",
+    "canonical_optional_string",
+    "canonical_source_event_ids",
+    "canonicalize_turn_record",
+]
 
 
 @dataclass(frozen=True)
@@ -122,6 +137,31 @@ class SourceEventMetadata:
 SourceEventRevision = tuple[int, str]
 
 
+@dataclass(frozen=True, slots=True)
+class FixedReply:
+    """A terminal answer that needs a reply claim but no model."""
+
+    text: str
+
+
+class SourceDisposition(StrEnum):
+    """Authorized interpretations of one authored revision, not inferred on replay."""
+
+    GOAL = "goal"
+    GOAL_RESUME = "goal_resume"
+    GOAL_USAGE = "goal_usage"
+
+    @classmethod
+    def from_value(cls, value: object) -> SourceDisposition | None:
+        """Ignore absent, unknown, or malformed disposition proof."""
+        return next((disposition for disposition in cls if isinstance(value, str) and disposition == value), None)
+
+    @property
+    def fixed_reply(self) -> FixedReply | None:
+        """The usage reply when a modifier has no task."""
+        return FixedReply("Usage: /goal <task>.") if self is self.GOAL_USAGE else None
+
+
 class RevisionSnapshotChangedError(RuntimeError):
     """A stale request must retain its callback and retry canonical preparation."""
 
@@ -147,6 +187,7 @@ class TurnRecord:
     completed: bool = True
     source_event_prompts: Mapping[str, str] | None = None
     source_event_revisions: Mapping[str, SourceEventRevision] | None = None
+    source_dispositions: Mapping[str, SourceDisposition] | None = None
     revision_replay: Mapping[str, RevisionReplay] | None = None
     source_event_metadata: Mapping[str, SourceEventMetadata] | None = None
     prepared_voice_sources: Mapping[str, PreparedVoiceSource] | None = None
@@ -161,6 +202,8 @@ class TurnRecord:
     turn_key: str | None = None
     # The echo published for each voice source, a publication fact apart from the turn's answer.
     visible_echoes: Mapping[str, str] | None = None
+    # None means no media provenance was recorded, not that the turn was text-only.
+    has_media: bool | None = None
 
     @classmethod
     def create(
@@ -173,6 +216,7 @@ class TurnRecord:
         completed: bool = True,
         source_event_prompts: Mapping[str, str] | None = None,
         source_event_revisions: Mapping[str, object] | None = None,
+        source_dispositions: Mapping[str, SourceDisposition] | None = None,
         revision_replay: Mapping[str, RevisionReplay] | None = None,
         source_event_metadata: Mapping[str, SourceEventMetadata] | None = None,
         prepared_voice_sources: Mapping[str, object] | None = None,
@@ -185,6 +229,7 @@ class TurnRecord:
         conversation_target: MessageTarget | None = None,
         turn_key: str | None = None,
         visible_echoes: Mapping[str, str] | None = None,
+        has_media: bool | None = None,
     ) -> TurnRecord:
         """Create a canonical record from permissive runtime inputs."""
         sources = canonical_source_event_ids(source_event_ids)
@@ -199,13 +244,16 @@ class TurnRecord:
         }
         echoes = {event_id: echo for event_id in sources if (echo := (visible_echoes or {}).get(event_id)) is not None}
         result_text = canonical_optional_string(command_result_text)
+        prompts = _immutable_prompt_map(sources, source_event_prompts)
+        dispositions = {key: value for key, value in (source_dispositions or {}).items() if key in (prompts or {})}
         return cls(
             source_event_ids=sources,
             discovery_event_ids=aliases,
             anchor_event_id=canonical_optional_string(anchor_event_id) or (sources[-1] if sources else None),
             response_event_id=canonical_optional_string(response_event_id),
             completed=completed,
-            source_event_prompts=_immutable_prompt_map(sources, source_event_prompts),
+            source_event_prompts=prompts,
+            source_dispositions=MappingProxyType(dispositions) if dispositions else None,
             source_event_revisions=_immutable_source_event_revisions((*sources, *aliases), source_event_revisions),
             revision_replay=MappingProxyType(dict(revision_replay)) if revision_replay else None,
             source_event_metadata=_immutable_source_event_metadata(sources, source_event_metadata),
@@ -221,6 +269,26 @@ class TurnRecord:
             conversation_target=conversation_target if isinstance(conversation_target, MessageTarget) else None,
             turn_key=canonical_optional_string(turn_key),
             visible_echoes=MappingProxyType(echoes) if echoes else None,
+            has_media=has_media,
+        )
+
+    def disposition_for(self, sources: Sequence[str] | None = None) -> SourceDisposition | None:
+        """Reduce the surviving selected revisions; a sibling task can satisfy a bare modifier."""
+        dispositions = self.source_dispositions or {}
+        if not dispositions:
+            return None
+        live = self.source_event_ids if sources is None else sources
+        if any(dispositions.get(source) is SourceDisposition.GOAL_RESUME for source in live):
+            return SourceDisposition.GOAL_RESUME
+        if any(dispositions.get(source) is SourceDisposition.GOAL for source in live):
+            return SourceDisposition.GOAL
+        if not any(dispositions.get(source) is SourceDisposition.GOAL_USAGE for source in live):
+            return None
+        prompts = self.source_event_prompts or {}
+        return (
+            SourceDisposition.GOAL
+            if any(source not in dispositions and prompts.get(source, "").strip() for source in live)
+            else SourceDisposition.GOAL_USAGE
         )
 
     @property
@@ -285,6 +353,7 @@ class _TurnRecordChanges(typing.TypedDict, total=False):
     completed: bool
     source_event_prompts: Mapping[str, str] | None
     source_event_revisions: Mapping[str, object] | None
+    source_dispositions: Mapping[str, SourceDisposition] | None
     revision_replay: Mapping[str, RevisionReplay] | None
     source_event_metadata: Mapping[str, SourceEventMetadata] | None
     prepared_voice_sources: Mapping[str, object] | None
@@ -297,6 +366,7 @@ class _TurnRecordChanges(typing.TypedDict, total=False):
     conversation_target: MessageTarget | None
     turn_key: str | None
     visible_echoes: Mapping[str, str] | None
+    has_media: bool | None
 
 
 def canonicalize_turn_record(
@@ -313,6 +383,7 @@ def canonicalize_turn_record(
         completed=candidate.completed,
         source_event_prompts=candidate.source_event_prompts,
         source_event_revisions=candidate.source_event_revisions,
+        source_dispositions=candidate.source_dispositions,
         revision_replay=candidate.revision_replay,
         source_event_metadata=candidate.source_event_metadata,
         prepared_voice_sources=candidate.prepared_voice_sources,
@@ -325,6 +396,7 @@ def canonicalize_turn_record(
         conversation_target=candidate.conversation_target,
         turn_key=candidate.turn_key,
         visible_echoes=candidate.visible_echoes,
+        has_media=candidate.has_media,
     )
 
 

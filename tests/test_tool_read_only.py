@@ -60,7 +60,7 @@ def test_reads_that_update_durable_state_do_not_provide_proof() -> None:
     """Reading a skill updates usage; reading script status can reconcile a live script."""
     (skill,) = adapt_toolkit(SkillsToolkit({}, workspace_roots={})).functions
     script = next(function for function in adapt_toolkit(ScriptTools()).functions if function.name == "script_read")
-    assert not skill.is_read_only_call({"action": "instructions", "name": "lookup"})
+    assert not skill.is_read_only_call({"name": "lookup"})
     assert not script.is_read_only_call({"action": "get", "run_id": "example"})
 
 

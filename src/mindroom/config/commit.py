@@ -29,6 +29,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = ["ConfigCommit", "ConfigComposedFromIncludesError", "write_config_commit"]
+
 
 class ConfigComposedFromIncludesError(ConfigRuntimeValidationError):
     """A structured write would replace a config composed from include files with one flat file."""

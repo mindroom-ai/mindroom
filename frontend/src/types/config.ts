@@ -2,7 +2,7 @@ import type { PROVIDERS } from "@/lib/providers";
 import { toolNames, type ToolEntry } from "@/lib/toolEntry";
 
 export type ProviderType = keyof typeof PROVIDERS;
-export type MemoryBackend = "mem0" | "file" | "none";
+export type MemoryBackend = "mem0" | "file" | "none" | `plugin:${string}`;
 export type MemorySearchMode = "keyword" | "semantic";
 export type WorkerScope = "shared" | "user" | "user_agent";
 export type PrivateWorkerScope = Exclude<WorkerScope, "shared">;
@@ -17,6 +17,13 @@ export interface ModelPricing {
   output?: number; // USD per million output tokens (required by the backend)
   cache_read?: number | null; // Defaults to the input price
   cache_write?: number | null; // Defaults to the input price
+  tiers?: ModelPricingTier[];
+}
+
+export interface ModelPricingTier extends Omit<ModelPricing, "tiers"> {
+  above_input_tokens: number;
+  input: number;
+  output: number;
 }
 
 export interface BudgetsConfig {
@@ -30,6 +37,7 @@ export type ReasoningLevel =
 export interface ModelConfig {
   provider: ProviderType;
   id: string;
+  tags?: string[];
   display_name?: string | null;
   icon?: string | null;
   api?: "responses" | "chat_completions" | null;
@@ -47,6 +55,7 @@ export interface MemoryConfig {
   backend?: MemoryBackend;
   embedder: {
     provider: string;
+    tags?: string[];
     config: {
       model: string;
       credentials_service?: string;
@@ -140,15 +149,13 @@ export interface CompactionConfig {
   reserve_tokens?: number;
   timeout_seconds?: number | null;
   model?: string | null;
-  fallback_model?: string | null;
 }
 
 const DEFAULT_INHERITED_TOOLS = ["scheduler"] as const;
 
-// Every authored compaction field except the model names, which carry their own
-// clear semantics. Keep in sync with CompactionOverrideConfig in the backend:
-// authoring any of these marks the override as authored, which the backend
-// resolves to enabled compaction.
+// Authored required-compaction fields except model names, which have their own
+// clear semantics. Like the backend, ignore idle settings when determining
+// whether required compaction is enabled.
 const COMPACTION_NON_MODEL_FIELDS: readonly (keyof CompactionConfig)[] = [
   "enabled",
   "threshold_tokens",
@@ -167,18 +174,14 @@ function hasAuthoredNonModelCompactionField(
 }
 
 function isPureCompactionModelClear(compaction: CompactionConfig): boolean {
-  const modelFields = [compaction.model, compaction.fallback_model];
   return (
-    modelFields.some((value) => value === null) &&
-    modelFields.every((value) => value === null || value === undefined) &&
-    !hasAuthoredNonModelCompactionField(compaction)
+    compaction.model === null && !hasAuthoredNonModelCompactionField(compaction)
   );
 }
 
 function isEmptyCompactionOverride(compaction: CompactionConfig): boolean {
   return (
     compaction.model === undefined &&
-    compaction.fallback_model === undefined &&
     !hasAuthoredNonModelCompactionField(compaction)
   );
 }
@@ -271,6 +274,7 @@ export interface Agent {
   num_history_messages?: number | null; // Max messages from history (mutually exclusive with num_history_runs)
   max_tool_calls_from_history?: number | null; // Max tool call messages replayed from history
   max_tool_calls_per_turn?: number | null; // Max tool calls one turn may execute
+  allow_ai_tags?: string[] | "any" | null; // Optional further restriction on AI destinations
   allow_self_config?: boolean; // Allow agent to modify its own configuration via a tool
 }
 
@@ -330,6 +334,7 @@ export interface RoomDefaultsConfig {
 export interface VoiceSTTConfig {
   provider: "openai" | "openai_compatible";
   model: string;
+  tags?: string[];
   api_key?: string;
   host?: string;
   extra_kwargs?: Record<string, unknown>;
@@ -354,6 +359,7 @@ export interface Config {
   memory: MemoryConfig;
   knowledge_bases?: Record<string, KnowledgeBaseConfig>;
   models: Record<string, ModelConfig>;
+  judgments?: Record<string, unknown>;
   agents: Record<string, AgentConfig>;
   defaults?: {
     markdown: boolean;
@@ -459,7 +465,6 @@ function normalizeCompactionConfig(
   const normalizedCompaction: CompactionConfig = {
     ...compaction,
     model: normalizeModelName(compaction.model),
-    fallback_model: normalizeModelName(compaction.fallback_model),
   };
 
   if (
@@ -471,6 +476,7 @@ function normalizeCompactionConfig(
 
   if (
     normalizedCompaction.enabled === undefined &&
+    !isEmptyCompactionOverride(normalizedCompaction) &&
     !isPureCompactionModelClear(normalizedCompaction)
   ) {
     normalizedCompaction.enabled = true;

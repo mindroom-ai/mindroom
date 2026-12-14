@@ -3,24 +3,30 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import os
 import time
 from datetime import timedelta
 from typing import TYPE_CHECKING, Literal
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from structlog.testing import capture_logs
 
+from mindroom.ai_policy import AIPolicyScope, _reset_reported_blocks, current_ai_policy_scope
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
-from mindroom.config.calls import CallsConfig, RealtimeCallProfile
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
+from mindroom.config.memory import MemoryConfig
 from mindroom.matrix_rtc import transcript as transcript_module
 from mindroom.matrix_rtc.call_writeback import format_call_writeback
 from mindroom.matrix_rtc.transcript import CallTranscript
+from mindroom.path_confinement import read_regular_file_within_root
 from mindroom.runtime_resolution import resolve_agent_runtime
+from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, build_tool_execution_identity
-from tests.conftest import test_runtime_paths
+from tests.memory_plugin_support import memory_provider, memory_turn
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -38,22 +44,7 @@ def _config(
 ) -> Config:
     private = AgentPrivateConfig(per=private_scope) if private_scope is not None else None
     agent = AgentConfig(display_name="Helper", memory_backend=memory_backend, private=private)
-    return Config(
-        agents={AGENT: agent},
-        models={},
-        calls=CallsConfig(
-            enabled=True,
-            profiles={
-                "voice": RealtimeCallProfile(
-                    backend="realtime",
-                    model="gpt-realtime",
-                    credentials_service="openai",
-                    voice="marin",
-                ),
-            },
-            agents={AGENT: "voice"},
-        ),
-    )
+    return Config(agents={AGENT: agent}, models={})
 
 
 def _execution_identity(
@@ -271,6 +262,56 @@ def test_spoken_turns_keep_finalized_speech_in_order(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_plugin_rtc_receives_reference_and_live_reader_not_full_transcript(tmp_path: Path) -> None:
+    """Call references use add even without conversation storage, outside the turn's ambient scope."""
+    async with memory_turn(tmp_path) as turn:
+        identity = _execution_identity(turn.runtime_paths)
+        transcript = _transcript(tmp_path, turn.config, execution_identity=identity)
+        transcript.record("user", "private spoken phrase", time.time())
+        reader = AsyncMock(return_value={})
+        snapshot = AsyncMock(return_value={"notes": {}})
+        with tool_runtime_context(None):
+            await transcript.finalize(
+                config=turn.config,
+                runtime_paths=turn.runtime_paths,
+                plugins=turn.plugins,
+                room_state_events_querier=reader,
+                room_state_snapshot_querier=snapshot,
+            )
+        [(action, ctx, content, metadata)] = memory_provider(turn.plugins).calls
+        assert action == "add"
+        assert ctx.operation == "add"
+        assert ctx.identity is identity
+        assert ctx.room_id == ROOM_ID
+        assert ctx.requester_id == identity.requester_id
+        assert await ctx.query_room_state_events(ctx.room_id, "notes") == {}
+        reader.assert_awaited_once_with(ROOM_ID, "notes")
+        assert ctx.turn_id is ctx.exposures is ctx._exposures is None
+        assert await ctx.query_room_state_snapshot(ctx.room_id, ["notes"]) == {"notes": {}}
+        snapshot.assert_awaited_once_with(ROOM_ID, ("notes",))
+        relative = f"calls/{AGENT}/{transcript.path.name}"
+        assert metadata == {"source": "matrix_rtc_call", "transcript_path": relative}
+        assert relative in content
+        assert "private spoken phrase" not in content
+
+
+@pytest.mark.asyncio
+async def test_finalize_logs_reference_failure_without_exception_text(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Failure diagnostics name the backend and exception type, never its private details."""
+    monkeypatch.setattr(transcript_module, "add_agent_memory", AsyncMock(side_effect=OSError("private-value")))
+    transcript = _transcript(tmp_path)
+    transcript.record("user", "Ping", time.time())
+    with capture_logs() as logs:
+        await transcript.finalize(config=_config(), runtime_paths=test_runtime_paths(tmp_path))
+    [failure] = [log for log in logs if log["event"] == "call_memory_reference_failed"]
+    assert (failure["selector"], failure["operation"], failure["error_type"]) == ("mem0", "add", "OSError")
+    assert "private-value" not in str(failure)
+
+
+@pytest.mark.asyncio
 async def test_finalize_stores_relative_transcript_memory_reference(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -316,22 +357,192 @@ async def test_finalize_removes_credentials_from_the_transcript_sent_to_mem0(
 
 
 @pytest.mark.asyncio
+async def test_finalize_checks_mem0_policy_after_reading_the_transcript(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A policy update during local I/O suppresses extraction without losing the transcript."""
+    config = _config()
+    live_config = config
+    denied = config.model_copy(update={"ai_policy": AIPolicyConfig(default=[])})
+    transcript = _transcript(tmp_path, config)
+    transcript.record("user", "Ping", time.time())
+    read = read_regular_file_within_root
+
+    def read_then_deny(root: Path | int, relative_path: str | Path, *, truncate: bool) -> bytes:
+        nonlocal live_config
+        data = read(root, relative_path, truncate=truncate)
+        live_config = denied
+        return data
+
+    monkeypatch.setattr(transcript_module, "read_regular_file_within_root", read_then_deny)
+    add_memory = AsyncMock()
+    monkeypatch.setattr(transcript_module, "add_agent_memory", add_memory)
+
+    await transcript.finalize(
+        config=config,
+        runtime_paths=test_runtime_paths(tmp_path),
+        policy_config_provider=lambda: live_config,
+    )
+
+    assert live_config is denied
+    assert transcript.path.read_text(encoding="utf-8").endswith("**user**: Ping\n")
+    add_memory.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_reload", [False, True], ids=["hang-up", "reload-teardown"])
+async def test_finalize_reports_mem0_policy_denials_without_extracting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    during_reload: bool,
+) -> None:
+    """Normal and reload hang-ups flush locally and report the refused destination once per policy."""
+    config = _config()
+    if during_reload:
+        # Only the replacement embedder has live trust; it cannot authorize the call's retained host.
+        config.memory.embedder.tags = ["trusted"]
+        incoming = config.model_copy(deep=True)
+        incoming.memory.embedder.config.host = "https://new-embedder.example.test"
+        incoming.ai_policy = AIPolicyConfig(default="any", purposes={"embedding": ["trusted"]})
+
+        def incoming_policy() -> Config:
+            return incoming
+
+        policy_config_provider = incoming_policy
+        expected_denial = ("memory.embedder", "embedding")
+    else:
+        config.ai_policy = AIPolicyConfig(default="any", purposes={"memory": []})
+        policy_config_provider = None
+        expected_denial = ("memory.llm", "memory")
+
+    add_memory = AsyncMock()
+    monkeypatch.setattr(transcript_module, "add_agent_memory", add_memory)
+    with capture_logs() as logs:
+        for _ in range(2):
+            transcript = _transcript(tmp_path, config)
+            transcript.record("user", "Ping", time.time())
+            await transcript.finalize(
+                config=config,
+                runtime_paths=test_runtime_paths(tmp_path),
+                policy_config_provider=policy_config_provider,
+            )
+            assert transcript.path.read_text(encoding="utf-8").endswith("**user**: Ping\n")
+
+    add_memory.assert_not_awaited()
+    assert [(log["destination"], log["purpose"]) for log in logs if log["event"] == "ai_policy_blocked"] == [
+        expected_denial,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_finalize_binds_incoming_agent_zone_for_mem0_eligibility_and_extraction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reload tightening an agent's zone to [] blocks Mem0 without a global policy; allowed zones bind extraction."""
+    config = _config()
+    config.memory = MemoryConfig.model_validate({"embedder": {"tags": ["local"]}, "llm": {"tags": ["local"]}})
+    assert config.ai_policy is None
+
+    denied_incoming = config.model_copy(deep=True)
+    denied_incoming.agents[AGENT].allow_ai_tags = []
+    assert denied_incoming.ai_policy is None
+
+    add_memory = AsyncMock()
+    monkeypatch.setattr(transcript_module, "add_agent_memory", add_memory)
+    _reset_reported_blocks()
+    try:
+        with capture_logs() as logs:
+            transcript = _transcript(tmp_path, config)
+            transcript.record("user", "Ping", time.time())
+            await transcript.finalize(
+                config=config,
+                runtime_paths=test_runtime_paths(tmp_path),
+                policy_config_provider=lambda: denied_incoming,
+            )
+            assert transcript.path.read_text(encoding="utf-8").endswith("**user**: Ping\n")
+    finally:
+        _reset_reported_blocks()
+
+    add_memory.assert_not_awaited()
+    blocked = [log for log in logs if log["event"] == "ai_policy_blocked"]
+    assert [(log["destination"], log["purpose"], log["scope"], log["allowed_tags"]) for log in blocked] == [
+        ("memory.embedder", "embedding", f"agents.{AGENT}", ()),
+    ]
+
+    allowed_incoming = config.model_copy(deep=True)
+    allowed_incoming.agents[AGENT].allow_ai_tags = ["local"]
+    assert allowed_incoming.ai_policy is None
+
+    seen_scopes: list[AIPolicyScope | None] = []
+
+    async def capture_scope(*_args: object, **_kwargs: object) -> None:
+        seen_scopes.append(current_ai_policy_scope())
+
+    monkeypatch.setattr(transcript_module, "add_agent_memory", capture_scope)
+    allowed_transcript = _transcript(tmp_path, config)
+    allowed_transcript.record("user", "Pong", time.time())
+    await allowed_transcript.finalize(
+        config=config,
+        runtime_paths=test_runtime_paths(tmp_path),
+        policy_config_provider=lambda: allowed_incoming,
+    )
+
+    assert seen_scopes == [AIPolicyScope(frozenset({"local"}), f"agents.{AGENT}", (AGENT,))]
+
+
+@pytest.mark.asyncio
 async def test_file_memory_stores_workspace_relative_reference(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """File memory points at the transcript without duplicating its contents."""
+    """File memory points at the transcript without duplicating its contents, even under a deny-all policy."""
     add_memory = AsyncMock()
     monkeypatch.setattr("mindroom.matrix_rtc.transcript.add_agent_memory", add_memory)
     config = _config(memory_backend="file")
     transcript = _transcript(tmp_path, config)
     transcript.record("user", "Ping", time.time())
 
-    await transcript.finalize(config=config, runtime_paths=test_runtime_paths(tmp_path))
+    denied = config.model_copy(update={"ai_policy": AIPolicyConfig(default=[])})
+    await transcript.finalize(
+        config=config,
+        runtime_paths=test_runtime_paths(tmp_path),
+        policy_config_provider=lambda: denied,
+    )
 
     memory_content = add_memory.await_args.args[0]
     assert f"Transcript: calls/{transcript.path.name}" in memory_content
     assert "**user**: Ping" not in memory_content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("live_tags", [["local"], []], ids=["retained", "revoked"])
+async def test_finalize_file_memory_uses_incoming_embedder_tags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    live_tags: list[str],
+) -> None:
+    """Teardown writes the reference to the pinned workspace but honors live embedder tags before scheduling."""
+    config = _config(memory_backend="file")
+    config.agents[AGENT].allow_ai_tags = ["local"]
+    config.memory = MemoryConfig.model_validate({"search": {"mode": "semantic"}, "embedder": {"tags": ["local"]}})
+    incoming = config.model_copy(deep=True)
+    incoming.memory.embedder.tags = live_tags
+    schedule = Mock()
+    monkeypatch.setattr("mindroom.memory.file_backend.schedule_semantic_file_memory_refresh", schedule)
+
+    transcript = _transcript(tmp_path, config)
+    transcript.record("user", "Ping", time.time())
+    await transcript.finalize(
+        config=config,
+        runtime_paths=test_runtime_paths(tmp_path),
+        policy_config_provider=lambda: incoming,
+    )
+
+    memory = (transcript.reference_root / "MEMORY.md").read_text(encoding="utf-8")
+    assert f"Transcript: calls/{transcript.path.name}" in memory
+    assert schedule.call_count == int(bool(live_tags))
 
 
 @pytest.mark.asyncio
@@ -510,8 +721,10 @@ async def test_private_transcripts_and_memory_are_requester_scoped(
     bob_runtime = resolve_agent_runtime(AGENT, config, runtime_paths, execution_identity=bob_identity)
 
     assert alice.path.parent != bob.path.parent
-    assert alice.path.is_relative_to(alice_runtime.state_root)
-    assert bob.path.is_relative_to(bob_runtime.state_root)
+    alice_root = alice_runtime.workspace.root if memory_backend == "file" else alice_runtime.state_root
+    bob_root = bob_runtime.workspace.root if memory_backend == "file" else bob_runtime.state_root
+    assert alice.path.is_relative_to(alice_root)
+    assert bob.path.is_relative_to(bob_root)
     alice.record("user", "private ping", time.time())
     await alice.finalize(config=config, runtime_paths=runtime_paths)
 
@@ -528,7 +741,7 @@ async def test_finalize_keeps_the_memory_of_a_transcript_above_the_read_cap(
     """A transcript longer than the read cap is stored truncated instead of losing the memory entry."""
     add_memory = AsyncMock()
     monkeypatch.setattr("mindroom.matrix_rtc.transcript.add_agent_memory", add_memory)
-    read = transcript_module.read_regular_file_within_root
+    read = read_regular_file_within_root
     monkeypatch.setattr(
         transcript_module,
         "read_regular_file_within_root",
@@ -575,8 +788,12 @@ async def test_file_memory_transcript_never_follows_planted_workspace_entries(
             os.mkfifo(transcript.path)
     transcript._pending.append("- attacker-controlled line\n")
 
-    with pytest.raises((OSError, ValueError), match=r"Too many levels|Not a directory|No such device|hard link"):
+    with pytest.raises((OSError, ValueError)) as refused:
         await transcript._flush()
+    if isinstance(refused.value, OSError):
+        assert refused.value.errno in {errno.ELOOP, errno.ENOTDIR, errno.ENXIO}
+    else:
+        assert "hard link" in str(refused.value)
 
     assert victim_memory.read_text(encoding="utf-8") == "victim-only note\n"
     assert sorted(path.name for path in victim.iterdir()) == ["MEMORY.md"]

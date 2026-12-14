@@ -12,13 +12,23 @@ import contextlib
 import json
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, TypedDict
+from functools import partial
+from typing import TYPE_CHECKING, NotRequired, TypedDict
 
+from mindroom.ai_policy import agent_ai_policy_scope
 from mindroom.automations.threads import automation_threads
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.contacts.turns import contact_session_check
 from mindroom.durable_write import write_json_file_durable
 from mindroom.entity_resolution import prepared_entity_names_by_user_id
-from mindroom.history.session_runs import Cursor, back_off, caught_up, due_conversations, start_seq, unredacted
+from mindroom.history.session_runs import (
+    Cursor,
+    back_off,
+    caught_up,
+    due_conversations,
+    start_seq,
+    unredacted,
+)
 from mindroom.knowledge_graph.async_support import UnusableExtractionError
 from mindroom.knowledge_graph.episodes import (
     RUN_DONE,
@@ -27,10 +37,10 @@ from mindroom.knowledge_graph.episodes import (
     newest_display_names,
     render_episodes,
 )
-from mindroom.knowledge_graph.legacy_ingestion import released_ingestion_markers
+from mindroom.knowledge_graph.legacy_ingestion import has_legacy_ingestion_markers, migrate_ingestion_progress
 from mindroom.knowledge_graph.names import entity_names
 from mindroom.knowledge_graph.scope import graph_scopes
-from mindroom.knowledge_graph.store import record_knowledge_graph_failure
+from mindroom.knowledge_graph.store import StaleGraphScopeError, record_knowledge_graph_failure
 from mindroom.knowledge_graph.usage import UsageTarget
 from mindroom.logging_config import get_logger
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -45,7 +55,14 @@ if TYPE_CHECKING:
     from mindroom.knowledge_graph.names import EntityNames
     from mindroom.knowledge_graph.scope import GraphScope
     from mindroom.knowledge_graph.store import GraphStore
-    from mindroom.session_storage.store import LoggedRun
+    from mindroom.session_storage.store import ConversationStore, LoggedRun
+
+__all__ = [
+    "IngestionSessionState",
+    "KnowledgeGraphIngestionWorker",
+    "migrate_legacy_knowledge_graph_ingestion_state",
+    "wake_knowledge_graph_ingestion",
+]
 
 logger = get_logger(__name__)
 
@@ -68,7 +85,9 @@ _WAKE_EVENTS: set[asyncio.Event] = set()
 _LISTING = ""
 
 
-class _SessionState(Cursor):
+class IngestionSessionState(Cursor):
+    """Persisted ingestion progress for one conversation."""
+
     # Where each episode kind has ingested to, as `[seq, lines]`, so a failing kind never repeats the other; empty
     # until the conversation is first read.
     markers: dict[str, list[int]]
@@ -80,7 +99,8 @@ class _SessionState(Cursor):
 
 class _GraphState(TypedDict):
     started_at: float
-    sessions: dict[str, _SessionState]
+    sessions: dict[str, IngestionSessionState]
+    postgres_sessions: NotRequired[dict[str, dict[str, IngestionSessionState]]]
 
 
 def wake_knowledge_graph_ingestion(*, after_seconds: float = 0) -> None:
@@ -93,7 +113,7 @@ def wake_knowledge_graph_ingestion(*, after_seconds: float = 0) -> None:
     asyncio.get_running_loop().call_later(after_seconds, wake)
 
 
-def _new_session_state() -> _SessionState:
+def _new_session_state() -> IngestionSessionState:
     return {
         "updated_at": 0,
         "markers": {},
@@ -105,44 +125,45 @@ def _new_session_state() -> _SessionState:
     }
 
 
+async def migrate_legacy_knowledge_graph_ingestion_state(
+    runtime_paths: RuntimePaths,
+    config: Config,
+    *,
+    blockers: list[str] | None = None,
+    defer: bool = False,
+) -> int:
+    """Convert old progress for every resolvable graph, or report pending conversions without writing."""
+    return await run_blocking_until_complete(
+        partial(migrate_ingestion_progress, kinds=_EPISODE_KINDS, run_done=RUN_DONE, blockers=blockers, defer=defer),
+        runtime_paths,
+        config,
+        _new_session_state,
+    )
+
+
 def _progress(
-    sessions: dict[str, _SessionState],
+    sessions: dict[str, IngestionSessionState],
     session_id: str,
     turns: list[LoggedRun],
     *,
     cutoff: float,
-) -> _SessionState:
+) -> IngestionSessionState:
     """Return the conversation's progress, with where each kind starts fixed when it is first read."""
     entry = sessions.setdefault(session_id, _new_session_state())
-    markers = released_ingestion_markers(entry["markers"], turns, kinds=_EPISODE_KINDS, run_done=RUN_DONE)
-    if markers is None:
-        if entry["markers"]:
-            return entry
-        # A conversation nothing was ingested from yet starts after the backfill window, so a long conversation adds
-        # only its recent turns, however it was first recorded.
+    if not entry["markers"]:
+        # A conversation nothing was ingested from yet starts after the backfill window.
         start = start_seq(turns, older=lambda run: run.created_at < cutoff)
-        markers = {kind: [start, RUN_DONE] for kind in _EPISODE_KINDS}
-    # Rebuilt rather than updated, so a released entry's `recheck_at` leaves the file.
-    current: _SessionState = {
-        "updated_at": entry["updated_at"],
-        "markers": markers,
-        "failures": entry["failures"],
-        "bad_outputs": entry["bad_outputs"],
-        "failing_since": entry["failing_since"],
-        "failing_piece": entry["failing_piece"],
-        "retry_at": entry["retry_at"],
-    }
-    sessions[session_id] = current
-    return current
+        entry["markers"] = {kind: [start, RUN_DONE] for kind in _EPISODE_KINDS}
+    return entry
 
 
-def _finish(entry: _SessionState, updated_at: int) -> None:
+def _finish(entry: IngestionSessionState, updated_at: int) -> None:
     """Record every new turn as done, so the conversation waits for news."""
     caught_up(entry, updated_at)
     entry.update(bad_outputs=0, failing_piece=[])
 
 
-def _back_off(entry: _SessionState, now: float) -> None:
+def _back_off(entry: IngestionSessionState, now: float) -> None:
     """Count one more consecutive failure and wait longer before trying the conversation again."""
     back_off(entry, now, first_seconds=_FIRST_RETRY_SECONDS, max_seconds=_MAX_RETRY_SECONDS)
 
@@ -261,11 +282,26 @@ class KnowledgeGraphIngestionWorker:
             names = entity_names(config, agent_keys)
             budget = config.knowledge_graph.ingest.max_sessions_per_cycle
             state = await asyncio.to_thread(self._load_state, scope.graph_name, now)
+            storage = await asyncio.to_thread(
+                create_session_storage,
+                scope.agent_name,
+                config,
+                self.runtime_paths,
+                execution_identity=scope.execution_identity,
+            )
+            namespace = storage.sequence_namespace
+            sessions = (
+                state["sessions"]
+                if namespace is None
+                else state.setdefault("postgres_sessions", {}).setdefault(namespace, {})
+            )
             due, changed, unreadable = await asyncio.to_thread(
                 self._due_sessions,
                 config,
                 scope,
-                state,
+                storage,
+                sessions,
+                state["started_at"],
                 now,
                 budget,
             )
@@ -275,16 +311,23 @@ class KnowledgeGraphIngestionWorker:
                 await self._persist(scope.graph_name, state)
                 # A conversation finished while listing is a clean outcome; one it could not read saved its failure.
                 outcomes.append(True)
-            results = [
-                await self._ingest(config, scope, state, session, automation_thread_ids, names, now) for session in due
-            ]
+            results = []
+            for session in due:
+                if self.config_provider() is not config:
+                    break
+                results.append(
+                    await self._ingest(config, scope, state, sessions, session, automation_thread_ids, names, now),
+                )
             # A conversation that added nothing, such as one whose agent is not running or whose first episode
             # failed, is looked at again later and is not counted.
             progressed = [result for result in results if result is not None]
             outcomes.extend(progressed)
             # A conversation's failure is saved with it, so health stays failing until it succeeds, even across
             # passes in which it is not due.
-            if any(entry["failures"] for entry in state["sessions"].values()):
+            if any(
+                entry and not has_legacy_ingestion_markers(entry.get("markers")) and entry["failures"]
+                for entry in sessions.values()
+            ):
                 outcomes.append(False)
         except Exception as exc:
             self._hold_failure(scope, "Knowledge graph ingestion failed for an agent", exc)
@@ -305,7 +348,9 @@ class KnowledgeGraphIngestionWorker:
         self,
         config: Config,
         scope: GraphScope,
-        state: _GraphState,
+        storage: ConversationStore,
+        sessions: dict[str, IngestionSessionState],
+        started_at: float,
         now: float,
         limit: int,
     ) -> tuple[list[DueConversation], bool, list[Exception]]:
@@ -314,22 +359,19 @@ class KnowledgeGraphIngestionWorker:
         The caller reports each conversation it could not read on the event loop, where its graph's health is held.
         """
         settings = config.knowledge_graph.ingest
-        storage = create_session_storage(
-            scope.agent_name,
-            config,
-            self.runtime_paths,
-            execution_identity=scope.execution_identity,
-        )
-        sessions = state["sessions"]
+        in_contact_room = contact_session_check(config, self.runtime_paths, scope.agent_name)
         scan = due_conversations(
             storage,
             sessions,
             agent_name=scope.agent_name,
-            since=int(state["started_at"]) - settings.backfill_days * _DAY_SECONDS,
+            since=int(started_at) - settings.backfill_days * _DAY_SECONDS,
             now=now,
             idle_seconds=settings.idle_seconds,
             limit=limit,
-            skip=contact_session_check(config, self.runtime_paths, scope.agent_name),
+            skip=lambda session_id: (
+                in_contact_room(session_id)
+                or has_legacy_ingestion_markers((sessions.get(session_id) or {}).get("markers"))
+            ),
         )
         for session_id, updated_at in scan.empty:
             _finish(sessions.setdefault(session_id, _new_session_state()), updated_at)
@@ -346,6 +388,7 @@ class KnowledgeGraphIngestionWorker:
         config: Config,
         scope: GraphScope,
         state: _GraphState,
+        sessions: dict[str, IngestionSessionState],
         session: DueConversation,
         automation_thread_ids: set[str],
         names: EntityNames,
@@ -353,8 +396,8 @@ class KnowledgeGraphIngestionWorker:
     ) -> bool | None:
         """Ingest a bounded number of one conversation's new episodes and return whether none failed or was dropped.
 
-        Return None when nothing was added because its agent cannot say yet what was redacted, the check failed, or the
-        first episode failed and waits for its retry, which leaves the conversation for a later pass.
+        Return None when nothing was added because a reload superseded the pass, redactions could not be checked,
+        or the first episode failed and waits for its retry.
         """
         settings = config.knowledge_graph.ingest
         try:
@@ -362,13 +405,13 @@ class KnowledgeGraphIngestionWorker:
         except Exception as exc:
             # One conversation whose redactions cannot be checked must not stop the agent's others.
             self._hold_failure(scope, "Knowledge graph ingestion could not check a conversation for redactions", exc)
-            _back_off(state["sessions"].setdefault(session.session_id, _new_session_state()), now)
+            _back_off(sessions.setdefault(session.session_id, _new_session_state()), now)
             await self._persist(scope.graph_name, state)
-            return None
+            kept = None
         if kept is None:
             return None
         entry = _progress(
-            state["sessions"],
+            sessions,
             session.session_id,
             session.turns,
             cutoff=state["started_at"] - settings.backfill_days * _DAY_SECONDS,
@@ -394,16 +437,20 @@ class KnowledgeGraphIngestionWorker:
                 names=names,
                 display_names=display_names,
             )
-            for rendered in episodes:
-                if rendered.progress <= marker:
-                    continue
+            for rendered in (episode for episode in episodes if episode.progress > marker):
+                if self.config_provider() is not config:
+                    return clean if added else None
                 usage = UsageTarget(
                     scope.agent_name,
                     session.session_id,
                     scope.execution_identity,
                     rendered.requester_id,
                 )
-                outcome = await self._add(scope, state, entry, kind, rendered, usage, now)
+                try:
+                    with agent_ai_policy_scope(config, scope.agent_name):
+                        outcome = await self._add(scope, state, entry, kind, rendered, usage, now)
+                except StaleGraphScopeError:
+                    return clean if added else None
                 if outcome is None:
                     return False if added else None
                 clean = clean and outcome
@@ -421,7 +468,7 @@ class KnowledgeGraphIngestionWorker:
         self,
         scope: GraphScope,
         state: _GraphState,
-        entry: _SessionState,
+        entry: IngestionSessionState,
         kind: str,
         rendered: RenderedEpisode,
         usage: UsageTarget,
@@ -432,6 +479,8 @@ class KnowledgeGraphIngestionWorker:
         try:
             await self.store.add_episode(scope, rendered.episode, usage)
             dropped = False
+        except StaleGraphScopeError:
+            raise
         except Exception as exc:
             if entry["failing_piece"] != piece:
                 # The counts belong to one episode, so another kind's successes never reset them.

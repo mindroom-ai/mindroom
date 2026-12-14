@@ -5,10 +5,10 @@ from __future__ import annotations
 import base64
 import hmac
 import re
-import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from functools import partial
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -26,11 +26,15 @@ from mindroom.tool_system.worker_routing import runtime_tenant_id
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
+__all__ = ["GOOGLE_SHARED_OAUTH_CLIENT_SERVICE", "PLATFORM_RELAY_MARKER", "PlatformGoogleOAuthRelay"]
+
 logger = get_logger(__name__)
 
 GOOGLE_SHARED_OAUTH_CLIENT_SERVICE = "google_oauth_client"
 PLATFORM_RELAY_MARKER = "_oauth_platform_relay"
 _RELAY_URL_ENV = "MINDROOM_PLATFORM_GOOGLE_OAUTH_URL"
+_METADATA_BACKOFF_SECONDS = 60
+_metadata_retry_after: dict[tuple[str, str], float] = {}
 
 
 def _client_metadata(payload: object) -> dict[str, Any] | None:
@@ -138,33 +142,18 @@ class PlatformGoogleOAuthRelay:
 
     def endpoints(self, provider_id: str, authorization_url: str) -> OAuthRuntimeEndpoints:
         """Wrap browser state and pin token requests to the relay, not to Google directly."""
+        prepare_state = None
+        if self.key is not None:
+            # The slim plugin API imports the Google provider definitions, not the hosted JWT stack.
+            from mindroom.oauth.google_platform_relay_state import sign_google_relay_state  # noqa: PLC0415
+
+            prepare_state = partial(sign_google_relay_state, self.iid, self.key, provider_id)
         return OAuthRuntimeEndpoints(
             authorization_url=authorization_url,
             token_url=self._token_url,
             token_endpoint_auth_method="client_secret_post",  # noqa: S106
-            prepare_authorization_state=partial(self._wrap_state, self.key, provider_id)
-            if self.key is not None
-            else None,
+            prepare_authorization_state=prepare_state,
             extra_auth_params_overrides={"include_granted_scopes": None},
-        )
-
-    def _wrap_state(self, key: str, provider_id: str, state: str) -> str:
-        import jwt  # noqa: PLC0415 - Only needed for hosted authorization.
-
-        now = int(time.time())
-        return jwt.encode(
-            {
-                "typ": "platform_google_oauth_state",
-                "aud": "platform_google_oauth_callback",
-                "iid": self.iid,
-                "pid": provider_id,
-                "iat": now,
-                "exp": now + 900,
-                "st": state,
-            },
-            key,
-            algorithm="HS256",
-            headers={"kid": self.iid},
         )
 
     async def fetch_client_metadata(self) -> dict[str, Any] | None:
@@ -172,6 +161,9 @@ class PlatformGoogleOAuthRelay:
         secret = self._client_secret
         if secret is None:
             logger.warning("google_oauth_relay_credentials_unavailable")
+            return None
+        cache_key = (self.url, self.iid)
+        if monotonic() < _metadata_retry_after.get(cache_key, 0):
             return None
         try:
             async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
@@ -183,8 +175,9 @@ class PlatformGoogleOAuthRelay:
             metadata = _client_metadata(response.json())
         except (httpx.HTTPError, ValueError) as exc:
             if isinstance(exc, httpx.RequestError) or (
-                isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 503
+                isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in {429, 503}
             ):
+                _metadata_retry_after[cache_key] = monotonic() + _METADATA_BACKOFF_SECONDS
                 logger.warning("google_oauth_relay_metadata_unavailable", error_type=type(exc).__name__)
                 return None
             msg = "Could not fetch the Google OAuth client configuration from the platform relay."
@@ -192,4 +185,5 @@ class PlatformGoogleOAuthRelay:
         if metadata is None:
             msg = "The platform relay returned invalid Google OAuth client metadata."
             raise OAuthProviderError(msg)
+        _metadata_retry_after.pop(cache_key, None)
         return {**metadata, **self._cache_binding()}

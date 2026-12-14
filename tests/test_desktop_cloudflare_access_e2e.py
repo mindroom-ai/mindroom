@@ -35,13 +35,13 @@ from aiohttp import web
 from nio.store import SqliteMemoryStore
 
 from mindroom.desktop.client import DesktopResponseRouter
-from mindroom.desktop.pairing import confirm_desktop_pairing, create_desktop_pairing
-from mindroom.desktop.pairing_receiver import DesktopPairingReceiver
+from mindroom.desktop.credentials import pair_desktop_computer
+from mindroom.desktop.pairing import create_desktop_pairing
+from mindroom.desktop.pairing_receiver import _DesktopPairingReceiver
 from mindroom.desktop.protocol import DesktopCommand, DesktopResponse, desktop_pairing_verification
 from mindroom.desktop.session import load_desktop_session
 from mindroom.matrix.client_session import MindRoomAsyncClient, matrix_client_config
-from mindroom.matrix.olm_to_device import PinnedMatrixDevice
-from tests.conftest import test_runtime_paths as make_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths as make_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine, Iterator
@@ -285,7 +285,7 @@ def _cloud_side(tmp_path: Path, access_token: str) -> Iterator[_CloudSide]:
         )
         controller.restore_login(CONTROLLER, CONTROLLER_DEVICE, "controller-access-token")
         await controller.keys_upload()
-        receiver = DesktopPairingReceiver(client=controller, agent_name=AGENT, runtime_paths=runtime_paths)
+        receiver = _DesktopPairingReceiver(client=controller, agent_name=AGENT, runtime_paths=runtime_paths)
         controller.add_to_device_callback(receiver.on_event, nio.AuthenticatedToDeviceEvent)  # type: ignore[arg-type]
         task = asyncio.create_task(_serve_controller(homeserver, controller, stop))
         return app_runner, url, controller, task
@@ -353,10 +353,7 @@ if os.environ.get("MINDROOM_TEST_STATUS_ONLY_DESKTOP") == "1":
         def status(self):
             return {"screen": {"width": 1440, "height": 900}}
 
-        def set_all_apps(self, enabled):
-            del enabled
-
-    provider.PyAutoGuiDesktopProvider = StatusOnlyProvider
+    provider.LocalDesktopProvider = StatusOnlyProvider
     provider.request_macos_desktop_permissions = lambda: ()
     desktop_cli._ensure_desktop_dependencies = lambda _runtime_paths: None
 """
@@ -481,7 +478,7 @@ def test_desktop_setup_pairs_through_cloudflare_access(tmp_path: Path) -> None:
         paired = _pair_through_setup(cloud, local)
         homeserver = cloud.homeserver
         verification = desktop_pairing_verification(paired.token, paired.ed25519)
-        confirmed = confirm_desktop_pairing(
+        confirmed = pair_desktop_computer(
             cloud.runtime_paths,
             token=paired.token,
             requester_id=REQUESTER,
@@ -492,7 +489,7 @@ def test_desktop_setup_pairs_through_cloudflare_access(tmp_path: Path) -> None:
     assert f"!desktop confirm {paired.token} {verification}" in paired.output
     assert homeserver.rejected == []
     assert homeserver.unhandled == []
-    assert (confirmed.device_user_id, confirmed.device_id, confirmed.device_ed25519) == (
+    assert (confirmed.pin.user_id, confirmed.pin.device_id, confirmed.pin.ed25519) == (
         REQUESTER,
         DESKTOP_DEVICE,
         paired.ed25519,
@@ -586,7 +583,7 @@ def test_desktop_bridge_answers_controller_through_cloudflare_access(tmp_path: P
 
     with _cloud_side(tmp_path, access_token) as cloud:
         paired = _pair_through_setup(cloud, local)
-        confirm_desktop_pairing(
+        computer = pair_desktop_computer(
             cloud.runtime_paths,
             token=paired.token,
             requester_id=REQUESTER,
@@ -607,9 +604,8 @@ def test_desktop_bridge_answers_controller_through_cloudflare_access(tmp_path: P
 
         async def request_status() -> DesktopResponse:
             router = DesktopResponseRouter(cloud.controller)
-            target = PinnedMatrixDevice(REQUESTER, DESKTOP_DEVICE, paired.ed25519)
             # Below the 30 s cloud-loop wait so the router's own timeout message is reported.
-            return await router.request(target, command, timeout_seconds=20)
+            return await router.request(computer.pin, command, timeout_seconds=20)
 
         with _running_bridge(local) as output:
             response = cloud.run(request_status())

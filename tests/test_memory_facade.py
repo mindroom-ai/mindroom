@@ -14,28 +14,31 @@ from openai import AuthenticationError
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
-from mindroom.embeddings.embedder_health import capture_embedder_health_recorder, get_embedder_failure
 from mindroom.embeddings.errors import EmbedderRequestError, openai_embedder_error
-from mindroom.memory import MemoryPromptParts
-from mindroom.memory import add_agent_memory as public_add_agent_memory
-from mindroom.memory import build_memory_prompt_parts as public_build_memory_prompt_parts
-from mindroom.memory import delete_agent_memory as public_delete_agent_memory
-from mindroom.memory import get_agent_memory as public_get_agent_memory
-from mindroom.memory import list_all_agent_memories as public_list_all_agent_memories
-from mindroom.memory import search_agent_memories as public_search_agent_memories
-from mindroom.memory import store_conversation_memory as public_store_conversation_memory
-from mindroom.memory import update_agent_memory as public_update_agent_memory
-from mindroom.memory._prompting import format_memories_as_context
+from mindroom.embeddings.health_state import capture_embedder_health_recorder, get_embedder_failure
+from mindroom.memory import functions as memory
 from mindroom.memory.config import _Mem0Embedder, _Mem0StrictOpenAIEmbedder, mem0_chroma_path
+from mindroom.memory.contracts import MemoryCapabilities
+from mindroom.memory.functions import MemoryPromptParts
+from mindroom.memory.functions import add_agent_memory as public_add_agent_memory
+from mindroom.memory.functions import build_memory_prompt_parts as public_build_memory_prompt_parts
+from mindroom.memory.functions import delete_agent_memory as public_delete_agent_memory
+from mindroom.memory.functions import get_agent_memory as public_get_agent_memory
+from mindroom.memory.functions import list_all_agent_memories as public_list_all_agent_memories
+from mindroom.memory.functions import search_agent_memories as public_search_agent_memories
+from mindroom.memory.functions import store_conversation_memory as public_store_conversation_memory
+from mindroom.memory.functions import update_agent_memory as public_update_agent_memory
+from mindroom.memory.prompting import format_memories_as_context
 from mindroom.prompts import MEMORY_CONTEXT_PROMPT_TEMPLATE
-from mindroom.tool_system.worker_routing import agent_state_root_path, agent_workspace_root_path
-from tests.conftest import bind_runtime_paths, make_visible_message, runtime_paths_for
+from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_scope_root_path, agent_workspace_root_path
 from tests.memory_test_support import MockTeamConfig
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
+from tests.support.turn_mocks import make_visible_message
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.memory._shared import MemoryResult
+    from mindroom.memory.shared import MemoryResult
 
 
 async def add_agent_memory(
@@ -219,10 +222,10 @@ class TestMemoryFacade:
     async def test_memory_instance_creation(self, mock_memory: AsyncMock, storage_path: Path, config: Config) -> None:
         with patch("mindroom.memory._backend.create_memory_instance", return_value=mock_memory) as mock_create:
             await add_agent_memory("Test content", "test_agent", config)
-            assert mock_create.call_args[0][0] == agent_state_root_path(storage_path, "test_agent")
+            assert mock_create.call_args[0][0] == agent_scope_root_path(storage_path / "agent_state", "test_agent")
 
             await search_agent_memories("query", "test_agent", config)
-            assert mock_create.call_args[0][0] == agent_state_root_path(storage_path, "test_agent")
+            assert mock_create.call_args[0][0] == agent_scope_root_path(storage_path / "agent_state", "test_agent")
 
     @pytest.mark.asyncio
     async def test_add_agent_memory(self, mock_memory: AsyncMock, config: Config) -> None:
@@ -514,7 +517,7 @@ class TestMemoryFacade:
         assert result["id"] == "mem-team"
         # The agent's own store holds no such scope, so the team's one store answers.
         assert [call.args[0] for call in mock_create.call_args_list] == [
-            agent_state_root_path(storage_path, "test_agent"),
+            agent_scope_root_path(storage_path / "agent_state", "test_agent"),
             _mem0_team_store_root(config),
         ]
 
@@ -706,6 +709,55 @@ class TestMemoryFacade:
         assert agent_call[1]["metadata"]["type"] == "conversation"
 
     @pytest.mark.asyncio
+    async def test_memory_context_keeps_handoff_identity_separate_from_history(self, config: Config) -> None:
+        identity = ToolExecutionIdentity(
+            channel="matrix",
+            agent_name="calculator",
+            requester_id="@bot:example.org",
+            room_id="!room:example.org",
+            thread_id="$thread",
+            resolved_thread_id="$resolved",
+            session_id="original",
+        )
+        history = [make_visible_message(sender="@bot:example.org", body="Previous answer")]
+        with patch("mindroom.memory._mem0_backend.Mem0MemoryBackend.store_conversation", autospec=True) as store:
+            await store_conversation_memory(
+                "Team turn",
+                ["finance", "calculator"],
+                "handoff",
+                config,
+                execution_identity=identity,
+                team_name="pair",
+                user_id="@alice:example.org",
+                thread_history=history,
+            )
+            await store_conversation_memory(
+                "Solo turn",
+                "calculator",
+                "solo",
+                config,
+                execution_identity=identity,
+                team_name="pair",
+                thread_history=history,
+            )
+        team, solo = store.await_args_list
+        _, ctx, messages = team.args
+        assert ctx.backend == "mem0"
+        assert ctx.caller == ("calculator", "finance")
+        assert ctx.team_name == "pair"
+        assert ctx.agent_name is None
+        assert ctx.identity is identity
+        assert ctx.session_id == "handoff"
+        assert ctx.requester_id == "@alice:example.org"
+        assert messages[0] == {"role": "assistant", "content": "Previous answer"}
+        _, other, messages = solo.args
+        assert other is not ctx
+        assert other.agent_name == "calculator"
+        assert other.team_name is None
+        assert other.requester_id == identity.requester_id
+        assert messages == [{"role": "user", "content": "Solo turn"}]
+
+    @pytest.mark.asyncio
     async def test_store_conversation_memory_no_prompt(
         self,
         mock_memory: AsyncMock,
@@ -728,6 +780,7 @@ class TestMemoryFacade:
             "mindroom.memory._backend.create_memory_instance",
             side_effect=AssertionError("disabled memory must not create Mem0"),
         ) as mock_create:
+            assert await public_add_agent_memory("No write", "calculator", config, runtime_paths_for(config)) is None
             await store_conversation_memory("Remember this", "calculator", "session123", config)
             await store_conversation_memory(
                 "Team should also stay stateless",
@@ -815,7 +868,7 @@ class TestMemoryFacade:
             await store_conversation_memory("What is 2+2?", "calculator", "session123", config)
 
         mock_create.assert_called_once_with(
-            agent_state_root_path(storage_path, "calculator"),
+            agent_scope_root_path(storage_path / "agent_state", "calculator"),
             config,
             runtime_paths=runtime_paths_for(config),
         )
@@ -845,6 +898,12 @@ class TestMemoryFacade:
         )
         mock_memory.add.assert_called_once()
         assert not (_team_file_dir(config, "team_calculator+finance") / "MEMORY.md").exists()
+
+    @pytest.mark.asyncio
+    async def test_unbound_plugin_memory_fails_instead_of_saving_to_mem0(self, config: Config) -> None:
+        config.memory.backend = "plugin:notes"
+        with pytest.raises(RuntimeError, match="Memory backend unavailable"):
+            await add_agent_memory("Remember this", "general", config)
 
     @pytest.mark.asyncio
     async def test_disabled_backend_crud_facade_does_not_fall_through_to_mem0(
@@ -938,7 +997,7 @@ class TestMemoryFacade:
             await add_agent_memory("Remember this", "general", config)
 
         mock_create.assert_called_once_with(
-            agent_state_root_path(storage_path, "general"),
+            agent_scope_root_path(storage_path / "agent_state", "general"),
             config,
             runtime_paths=runtime_paths_for(config),
         )
@@ -972,3 +1031,23 @@ class TestMemoryFacade:
         assert "Quarterly numbers are due Friday" in team_file.read_text(encoding="utf-8")
         assert from_general is not None
         assert from_general["memory"] == "Quarterly numbers are due Friday"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selector", ["file", "mem0", "none"])
+async def test_builtin_capabilities_and_scope_rejection_need_no_store_or_view(tmp_path: Path, selector: str) -> None:
+    config = _test_config(tmp_path)
+    config.memory.backend = selector
+    paths = runtime_paths_for(config)
+    with (
+        patch("mindroom.memory._backend.create_memory_instance") as store,
+        patch.object(memory, "current_plugins") as view,
+    ):
+        assert memory.memory_capabilities("general", config, paths) == MemoryCapabilities(
+            stores_conversations=selector != "none",
+            supports_entrypoint_context=selector == "file",
+        )
+        with pytest.raises(ValueError, match="scope"):
+            await public_search_agent_memories("question", "general", config, paths, scope="notes")
+        store.assert_not_called()
+        view.assert_not_called()

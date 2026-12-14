@@ -17,12 +17,15 @@ from mcp.types import (
     TextResourceContents,
 )
 
+from mindroom.json_utils import object_with_unique_keys
 from mindroom.llm.media import Audio, Image
 from mindroom.mcp.errors import MCPToolCallError
 from mindroom.tool_system.tool_function import ToolValue
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
+
+__all__ = ["tool_value_from_call_result"]
 
 
 def _summarize_embedded_resource(block: EmbeddedResource) -> str:
@@ -46,21 +49,60 @@ def _summarize_resource_link(block: ResourceLink) -> str:
     return " | ".join(details)
 
 
-def _compact_structured_content(result: CallToolResult) -> str | None:
-    if result.structured_content is None:
-        return None
-    return json.dumps(result.structured_content, sort_keys=True, ensure_ascii=True)
+def _compact_json(value: object) -> str:
+    text = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    # Keep normal Unicode readable, but escape lone surrogates so the result can still be written as UTF-8.
+    return text.encode("utf-8", errors="backslashreplace").decode("utf-8")
 
 
-def _text_lines_from_blocks(content_blocks: Iterable[object]) -> list[str]:
+def _number_token(text: str) -> tuple[str]:
+    # Keep the exact lexeme, including precision, -0, or exponent notation. JSON arrays decode to lists, not tuples.
+    return (text,)
+
+
+def _reject_json_constant(text: str) -> object:
+    msg = f"{text} is not JSON"
+    raise ValueError(msg)
+
+
+_EXACT_JSON = json.JSONDecoder(
+    parse_float=_number_token,
+    parse_int=_number_token,
+    parse_constant=_reject_json_constant,
+    object_pairs_hook=object_with_unique_keys,
+)
+
+
+def _mirrors_structured_content(text: str, structured: object) -> bool:
+    try:
+        return _EXACT_JSON.decode(text) == structured
+    except (ValueError, RecursionError):
+        return False
+
+
+def _text_lines_from_blocks(
+    content_blocks: Iterable[object],
+    structured_line: str | None,
+    comparison: object,
+) -> list[str]:
     lines: list[str] = []
     for block in content_blocks:
         if isinstance(block, TextContent):
-            lines.append(block.text)
+            if (
+                structured_line is not None
+                and comparison is not None
+                and _mirrors_structured_content(block.text, comparison)
+            ):
+                lines.append(structured_line)
+                structured_line = None
+            else:
+                lines.append(block.text)
         elif isinstance(block, EmbeddedResource):
             lines.append(_summarize_embedded_resource(block))
         elif isinstance(block, ResourceLink):
             lines.append(_summarize_resource_link(block))
+    if structured_line is not None:
+        lines.append(structured_line)
     return lines
 
 
@@ -71,44 +113,31 @@ def _mcp_block_data_as_bytes(data: str) -> bytes:
         return data.encode("utf-8")
 
 
-def _image_artifacts_from_blocks(content_blocks: Iterable[object]) -> list[Image]:
-    images: list[Image] = []
-    for block in content_blocks:
-        if not isinstance(block, ImageContent):
-            continue
-        images.append(Image(content=_mcp_block_data_as_bytes(block.data), mime_type=block.mime_type))
-    return images
-
-
-def _audio_artifacts_from_blocks(content_blocks: Iterable[object]) -> list[Audio]:
-    audios: list[Audio] = []
-    for block in content_blocks:
-        if not isinstance(block, AudioContent):
-            continue
-        audios.append(Audio(content=_mcp_block_data_as_bytes(block.data), mime_type=block.mime_type))
-    return audios
-
-
-def _raise_for_mcp_call_error(server_id: str, result: CallToolResult) -> None:
-    """Raise a structured tool error when the server reports failure."""
-    if not result.is_error:
-        return
-    lines = _text_lines_from_blocks(result.content)
-    structured = _compact_structured_content(result)
-    if structured:
-        lines.append(f"structuredContent={structured}")
-    message = "\n".join(line for line in lines if line) or "MCP tool call failed"
-    raise MCPToolCallError(server_id, message)
-
-
 def tool_value_from_call_result(server_id: str, result: CallToolResult) -> ToolValue:
     """Convert one MCP call result into a tool value."""
-    _raise_for_mcp_call_error(server_id, result)
-    lines = _text_lines_from_blocks(result.content)
-    structured = _compact_structured_content(result)
-    if structured and (not lines or structured not in lines):
-        lines.append(structured)
+    structured = _compact_json(result.structured_content) if result.structured_content is not None else None
+    try:
+        comparison = _EXACT_JSON.decode(structured) if structured is not None else None
+    except (ValueError, RecursionError):
+        # An invalid structured document must not cause any text to be discarded.
+        comparison = None
+    structured_line = f"structuredContent={structured}" if result.is_error and structured is not None else structured
+    lines = _text_lines_from_blocks(result.content, structured_line, comparison)
+    if result.is_error:
+        message = "\n".join(line for line in lines if line) or "MCP tool call failed"
+        raise MCPToolCallError(server_id, message)
     content = "\n\n".join(line for line in lines if line).strip() or "MCP tool completed successfully."
-    images = _image_artifacts_from_blocks(result.content)
-    audios = _audio_artifacts_from_blocks(result.content)
-    return ToolValue(content=content, images=tuple(images), audios=tuple(audios))
+    return ToolValue(
+        content=content,
+        structured_content=result.structured_content,
+        images=tuple(
+            Image(content=_mcp_block_data_as_bytes(block.data), mime_type=block.mime_type)
+            for block in result.content
+            if isinstance(block, ImageContent)
+        ),
+        audios=tuple(
+            Audio(content=_mcp_block_data_as_bytes(block.data), mime_type=block.mime_type)
+            for block in result.content
+            if isinstance(block, AudioContent)
+        ),
+    )

@@ -4,6 +4,15 @@ from __future__ import annotations
 
 from typing import Any
 
+__all__ = [
+    "MCPConnectionError",
+    "MCPError",
+    "MCPProtocolError",
+    "MCPTimeoutError",
+    "MCPToolCallError",
+    "MCPToolUnavailableError",
+]
+
 
 class MCPError(RuntimeError):
     """Base class for MindRoom MCP failures."""

@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import textwrap
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock, Mock
+from urllib.parse import parse_qs, urlparse
 
 import jwt
 import pytest
 import yaml
 from fastapi import HTTPException
-from fastapi.routing import APIRoute
+from fastapi.routing import APIRoute, iter_route_contexts
 
 from mindroom.api import auth, egress_status, oauth
 from mindroom.api import egress_broker as egress_broker_api
@@ -19,9 +22,11 @@ from mindroom.config.egress_broker import EgressService
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.egress_broker import secrets
 from mindroom.egress_broker.audit import AuditLog, AuditRecord
-from mindroom.egress_broker.oauth_source import resolve_oauth_token
+from mindroom.egress_broker.oauth_source import resolve_oauth_token, shared_worker_oauth
 from mindroom.egress_broker.tokens import WorkerClaims
 from mindroom.egress_broker.user_services import save_user_service
+from mindroom.oauth import discovery as oauth_discovery
+from mindroom.oauth import google as google_oauth
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, WorkerScope, resolve_worker_target
 from tests.api.conftest import (
     trusted_upstream_env,
@@ -38,6 +43,7 @@ from tests.api.test_egress_credentials_api import (
 )
 from tests.api.test_oauth_api import _fail_connection_status
 from tests.runtime_fakes import bind_test_embedded_runtime
+from tests.support.plugins import publish_test_plugins
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterator
@@ -396,8 +402,8 @@ def test_routes_require_dashboard_auth() -> None:
 
     routes = [
         route
-        for route in main.app.routes
-        if isinstance(route, APIRoute) and route.path.startswith("/api/egress-broker/")
+        for route in iter_route_contexts(main.app.routes)
+        if isinstance(route.original_route, APIRoute) and route.path and route.path.startswith("/api/egress-broker/")
     ]
     assert "/api/egress-broker/presets" in {route.path for route in routes}
     for route in routes:
@@ -419,9 +425,9 @@ def test_every_route_is_a_404_while_the_broker_is_off(
     )
     routes = sorted(
         (method, route.path)
-        for route in main.app.routes
-        if isinstance(route, APIRoute) and route.path.startswith("/api/egress-broker/")
-        for method in route.methods
+        for route in iter_route_contexts(main.app.routes)
+        if isinstance(route.original_route, APIRoute) and route.path and route.path.startswith("/api/egress-broker/")
+        for method in route.methods or ()
     )
     assert {("GET", "/api/egress-broker/presets"), ("GET", "/api/egress-broker/ca.pem")} <= set(routes)
 
@@ -768,6 +774,115 @@ def test_services_status_has_key_and_oauth_parts(oauth_broker_client: TestClient
     assert _service(oauth_broker_client, "ghost")["oauth"] is None
 
 
+def test_dashboard_agent_keys_offers_connect_before_provisioning_an_oauth_client(
+    egress_config_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Show Connect for a paired localhost Drive service, but only provision when it is clicked."""
+    _add_services(egress_config_file, drive=_oauth_services()["drive"])
+    client = _admin_client(egress_config_file, MINDROOM_PROVISIONING_URL="https://provisioning.example.org")
+    monkeypatch.setattr(
+        google_oauth,
+        "local_provisioning_client_credentials_from_env",
+        Mock(return_value=("test-pairing-id", "test-pairing-proof")),
+    )
+    provision = AsyncMock(return_value={"client_id": "test-client", "client_secret": "test-secret"})
+    monkeypatch.setattr(google_oauth, "_fetch_paired_desktop_client", provision)
+
+    drive = _service(client, "drive")["oauth"]
+    provision.assert_not_awaited()
+    assert not drive["connected"]
+    assert drive["can_connect"]
+
+    response = client.post("/api/egress-broker/services/drive/connect")
+    assert response.status_code == 200, response.text
+    assert parse_qs(urlparse(response.json()["auth_url"]).query)["client_id"] == ["test-client"]
+    provision.assert_awaited_once()
+
+
+def test_dashboard_agent_keys_offers_connect_for_discoverable_oauth_plugin(
+    egress_config_file: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The documented plugin bootstrapper offers Connect without discovering or registering during listing."""
+    from mindroom.api import main  # noqa: PLC0415
+
+    plugin = tmp_path / "acme-drive"
+    plugin.mkdir()
+    (plugin / "mindroom.plugin.json").write_text(
+        '{"name": "acme_drive", "oauth_module": "oauth_provider.py"}',
+        encoding="utf-8",
+    )
+    (plugin / "oauth_provider.py").write_text(
+        textwrap.dedent("""\
+            from mindroom.plugin_api import OAuthDiscoveryConfig, OAuthProvider, oauth_runtime_bootstrapper
+
+            def register_oauth_providers(settings, runtime_paths):
+                return [OAuthProvider(
+                    id="acme_drive",
+                    display_name="Acme Drive",
+                    authorization_url="",
+                    token_url="",
+                    scopes=("files.read",),
+                    credential_service="acme_drive_oauth",
+                    client_config_services=("acme_drive_oauth_client",),
+                    token_endpoint_auth_method="none",
+                    pkce_code_challenge_method="S256",
+                    runtime_bootstrapper=oauth_runtime_bootstrapper(OAuthDiscoveryConfig(
+                        resource="https://api.acme.example",
+                        token_endpoint_auth_method="none",
+                        pkce_code_challenge_method="S256",
+                    )),
+                )]
+            """),
+        encoding="utf-8",
+    )
+    config = yaml.safe_load(egress_config_file.read_text(encoding="utf-8"))
+    config["plugins"] = [{"path": str(plugin)}]
+    egress_config_file.write_text(yaml.safe_dump(config), encoding="utf-8")
+    _add_services(
+        egress_config_file,
+        acme_drive={
+            "oauth_provider": "acme_drive",
+            "rules": [{"host": "api.acme.example", "auth": {"type": "bearer"}}],
+        },
+    )
+    client = _admin_client(egress_config_file)
+    snapshot = main._app_context(main.app)
+    assert snapshot.runtime_config is not None
+    publish_test_plugins(snapshot.runtime_config, snapshot.runtime_paths)
+    discover = AsyncMock(
+        return_value=oauth_discovery._DiscoveredOAuthMetadata(
+            authorization_url="https://auth.acme.example/authorize",
+            token_url="https://auth.acme.example/token",  # noqa: S106
+            registration_url="https://auth.acme.example/register",
+            token_endpoint_auth_method="none",  # noqa: S106
+            client_id_metadata_document_supported=False,
+        ),
+    )
+    register = AsyncMock(
+        side_effect=lambda provider, _config, _url, paths, **_kwargs: {
+            "client_id": "test-registered-client",
+            "redirect_uris": [provider.default_redirect_uri(paths)],
+        },
+    )
+    monkeypatch.setattr(oauth_discovery, "_discover_metadata", discover)
+    monkeypatch.setattr(oauth_discovery, "_post_registration", register)
+
+    status = _service(client, "acme_drive")["oauth"]
+    discover.assert_not_awaited()
+    register.assert_not_awaited()
+    assert not status["connected"]
+    assert status["can_connect"]
+
+    response = client.post("/api/egress-broker/services/acme_drive/connect")
+    assert response.status_code == 200, response.text
+    assert parse_qs(urlparse(response.json()["auth_url"]).query)["client_id"] == ["test-registered-client"]
+    discover.assert_awaited()
+    register.assert_awaited_once()
+
+
 @pytest.mark.parametrize("agent_name", [None, "test_agent"])
 def test_connect_stores_the_account_and_a_key_takes_precedence(
     oauth_broker_client: TestClient,
@@ -1080,7 +1195,7 @@ def test_an_unreadable_worker_backend_degrades_one_service_without_failing_the_p
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The shared-sandbox check can fail on its own, and that costs only the service that needs it."""
-    real = egress_status.shared_worker_oauth
+    real = shared_worker_oauth
 
     def broken(provider: Any, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
         if provider.requester_scoped_credentials:

@@ -17,7 +17,9 @@ from structlog.testing import capture_logs
 from mindroom import reply_lifecycle as rl
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks
 from mindroom.agent_loop.run import run_agent
+from mindroom.ai_policy import _narrow_ai_policy_scope, current_ai_policy_scope
 from mindroom.ai_runtime import queued_message_signal_context, queued_notice_after_tool_batch
+from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.bot_runtime_view import BotRuntimeState
 from mindroom.coalescing.batch import (
     CoalescingKey,
@@ -26,14 +28,15 @@ from mindroom.coalescing.batch import (
     active_follow_up_coalescing_key,
     build_prepared_turn,
 )
-from mindroom.coalescing.gate import CoalescingGate, ReadyPendingEvent
+from mindroom.coalescing.cleanup import ReadyPendingEvent
+from mindroom.coalescing.gate import CoalescingGate
 from mindroom.config.agent import AgentConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.main import Config
 from mindroom.config.mid_turn import MidTurnConfig
 from mindroom.config.models import ModelConfig
 from mindroom.config.participation import ParticipationConfig
-from mindroom.constants import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.conversation_resolver import MessageContext
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import (
@@ -45,7 +48,7 @@ from mindroom.dispatch_source import (
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
     VOICE_SOURCE_KIND,
 )
-from mindroom.event_journal import EventClass, EventKind, InboundEvent
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.final_delivery import (
     Cancelled,
     Completed,
@@ -58,18 +61,20 @@ from mindroom.final_delivery import (
 )
 from mindroom.history.request_messages import TurnMessages, build_request, scope_history_messages
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import MessageEnvelope
+from mindroom.hooks.context import MessageEnvelope
 from mindroom.interactive import InteractiveMetadata
 from mindroom.interactive_models import InteractivePrompt
 from mindroom.llm.media import Image
+from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message as OwnedMessage
-from mindroom.llm.messages import MessageMeta, is_queued_notice_message
+from mindroom.llm.messages import is_queued_notice_message
 from mindroom.llm.runs import AnyRunRecord, RunRecord
 from mindroom.llm.runs import RunStatus as OwnedRunStatus
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.conversation_hydration import HYDRATED_PROMPT_WINDOW_MESSAGES
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.matrix_content_keys import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.media_inputs import MediaInputs
 from mindroom.message_target import MessageTarget, ResponseLifecycleKey
 from mindroom.mid_turn import MidTurnGate, MidTurnMode, QueuedMessage
@@ -103,44 +108,39 @@ from mindroom.turns.dispatch import TurnDispatcher
 from tests.access_schema_support import with_current_room_member_access
 from tests.agent_loop.helpers import collect, context, spec, toolkit
 from tests.bot_helpers import make_test_agent_bot, unique_room_send_responses
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    install_model_providers,
-    install_runtime_journal_support,
-    loop_runs_while_blocked,
-    make_conversation_reader_mock,
-    make_ingress_facts,
-    make_matrix_client_mock,
-    make_membership_stub,
-    make_pending_event,
-    message_origin,
-    patch_response_runner_module,
-    request_envelope,
-    runtime_paths_for,
-    seed_session,
-    serve_conversation_reader,
-    summarized_lines,
-    test_runtime_paths,
-    unwrap_extracted_collaborator,
-    wrap_extracted_collaborators,
-)
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.response_runner_helpers import _noop_typing, streamed_answer
 from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_conversation_reader_mock,
+    make_matrix_client_mock,
+    runtime_paths_for,
+    test_runtime_paths,
+)
+from tests.support.common import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD, loop_runs_while_blocked
+from tests.support.delivery import make_membership_stub, serve_conversation_reader, summarized_lines
+from tests.support.sessions import seed_session
+from tests.support.turn_deps import (
+    install_runtime_journal_support,
+    unwrap_extracted_collaborator,
+    wrap_extracted_collaborators,
+)
+from tests.support.turn_inputs import make_ingress_facts, make_pending_event, message_origin, request_envelope
+from tests.support.turn_mocks import install_model_providers, patch_response_runner_module
 from tests.turn_dispatch_helpers import dispatch_test_turn, nothing_else_queued, prepared_turn_recorder
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+    from contextvars import Context
     from pathlib import Path
 
-    from mindroom.ai import ResponseTurnContext
     from mindroom.bot import AgentBot
     from mindroom.delivery_gateway import FinalDeliveryRequest
     from mindroom.judgment.state import JudgmentRequest
     from mindroom.matrix.conversation_reads import ConversationReader
     from mindroom.response_lifecycle import QueuedHumanNoticeReservation
+    from mindroom.response_turn import ResponseTurnContext
     from mindroom.turn_origin import TurnOrigin
 
 
@@ -259,6 +259,7 @@ def _message_context() -> MessageContext:
 def _payload_preparation(target: MessageTarget) -> ResponsePayloadPreparation:
     """Build a minimal under-lock preparation carrier bound to ``target``."""
     return ResponsePayloadPreparation(
+        room=nio.MatrixRoom(target.room_id, "@test:localhost"),
         dispatch=PreparedDispatch(
             requester_user_id="@user:localhost",
             context=_message_context(),
@@ -438,6 +439,9 @@ class _StaticQueuedState:
 
     def requester_steer_snapshot(self) -> tuple[QueuedMessage, ...]:
         return ()
+
+    async def wait_for_requester_steer(self) -> None:
+        await asyncio.Event().wait()
 
 
 def test_queued_message_state_tracks_source_event_ids_idempotently() -> None:
@@ -885,10 +889,10 @@ async def _run_queued_summary(
         coro: Coroutine[object, object, None],
         *,
         name: str,
-        error_handler: object | None = None,  # noqa: ARG001
         owner: object | None = None,  # noqa: ARG001
+        context: Context | None = None,
     ) -> asyncio.Task[None]:
-        task = asyncio.create_task(coro, name=name)
+        task = asyncio.create_task(coro, name=name, context=context)
         scheduled_tasks.append(task)
         return task
 
@@ -950,9 +954,14 @@ async def test_retitling_a_thread_summarizes_it_now_counting_the_message_just_po
     serve_conversation_reader(conversation_reader, [row])
     tasks: list[asyncio.Task[None]] = []
 
-    with patch(
-        "mindroom.post_response_effects.create_background_task",
-        side_effect=lambda coro, **_: tasks.append(asyncio.create_task(coro)),
+    def schedule(coro: Coroutine[object, object, None], *, context: Context | None = None, **_: object) -> None:
+        assert context is not None
+        assert context.run(current_ai_policy_scope) is None
+        tasks.append(asyncio.create_task(coro, context=context))
+
+    with (
+        _narrow_ai_policy_scope([], label="another execution"),
+        patch("mindroom.post_response_effects.create_background_task", side_effect=schedule),
     ):
         support.retitle_thread("!room:localhost", "$thread", event_id="$notes", body="We planned the launch.")
         await asyncio.gather(*tasks)
@@ -966,6 +975,66 @@ async def test_retitling_a_thread_summarizes_it_now_counting_the_message_just_po
     assert sent["body"] == "Launch plan call"
     assert sent["m.relates_to"]["event_id"] == "$thread"
     assert sent[THREAD_SUMMARY_CONTENT_KEY]["message_count"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("thread_summary_baselines")
+@pytest.mark.parametrize(
+    ("agent_tag", "use_global_ai_policy", "blocked"),
+    [
+        pytest.param("remote", False, False, id="agent-allows-model"),
+        pytest.param("local", False, True, id="agent-blocks-model"),
+        pytest.param("local", True, False, id="global-allows-model"),
+    ],
+)
+async def test_retitle_new_call_transcript_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    agent_tag: str,
+    use_global_ai_policy: bool,
+    blocked: bool,
+) -> None:
+    """Title an unechoed transcript under the selected policy, without inheriting an ambient agent scope."""
+    model = ScriptedModel([answer('{"title": "Launch plan call"}')])
+    monkeypatch.setattr("mindroom.providers.registry._build_adapter", lambda *_, **__: model)
+    config = _config(tmp_path)
+    config.ai_policy = AIPolicyConfig(default=["remote"])
+    config.models["default"].tags = ["remote"]
+    config.agents["general"].allow_ai_tags = [agent_tag]
+    runtime_paths = runtime_paths_for(config)
+    client = make_matrix_client_mock()
+    room_id, root_id, body = "!room:localhost", "$transcript", "We planned the launch."
+    client.room_send.return_value = nio.RoomSendResponse(event_id="$summary", room_id=room_id)
+    runtime = BotRuntimeState(orchestrator=ready_runtime(config, runtime_paths), client=client)
+    support = PostResponseEffectsSupport(
+        runtime=runtime,
+        logger=MagicMock(),
+        runtime_paths=runtime_paths,
+        conversation_reader=make_conversation_reader_mock(),
+        membership=make_membership_stub(),
+        agent_name="general",
+    )
+
+    with _narrow_ai_policy_scope([], label="another execution"), capture_logs() as logs:
+        support.retitle_thread(room_id, root_id, event_id=root_id, body=body, use_global_ai_policy=use_global_ai_policy)
+        assert await wait_for_background_tasks(owner=runtime)
+
+    if blocked:
+        assert not model.requests
+        client.room_send.assert_not_awaited()
+        (denial,) = [log for log in logs if log["event"] == "ai_policy_blocked"]
+        assert (denial["purpose"], denial["destination"], denial["scope"]) == (
+            "summary",
+            "models.default",
+            "agents.general",
+        )
+    else:
+        (request,) = model.requests
+        assert summarized_lines(request) == [f"{client.user_id}: {body}"]
+        (sent,) = [call.kwargs["content"] for call in client.room_send.await_args_list]
+        assert sent["body"] == "Launch plan call"
+        assert sent["m.relates_to"]["event_id"] == root_id
+        assert sent[THREAD_SUMMARY_CONTENT_KEY]["message_count"] == 1
 
 
 @pytest.mark.asyncio
@@ -1267,24 +1336,33 @@ async def test_forced_compaction_placeholder_check_does_not_block_event_loop(tmp
 
 
 @pytest.mark.asyncio
-async def test_generate_response_sets_queued_signal_for_trusted_router_relay(tmp_path: Path) -> None:
-    """A trusted router relay carrying a human requester should notify the active turn."""
+@pytest.mark.parametrize("route_ids", [(), ("$human", "$caption")], ids=["visible-relay", "hidden-route"])
+async def test_generate_response_sets_queued_signal_for_trusted_router_relay(
+    tmp_path: Path,
+    route_ids: tuple[str, ...],
+) -> None:
+    """A trusted relay notifies the active turn, but a hidden route projects its human sources."""
     bot = _bot(tmp_path)
-    response_envelope = _envelope(
-        sender_id="@mindroom_router:localhost",
-        requester_id="@user:localhost",
-        source_kind=TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
-        origin=message_origin(
-            sender_id="@mindroom_router:localhost",
-            requester_id="@user:localhost",
-            sender_entity_name="router",
-            requester_entity_name=None,
+    source_id = "$route" if route_ids else "$relay"
+    facts = replace(
+        make_ingress_facts(
+            "@mindroom_router:localhost",
+            requester_user_id="@user:localhost",
             source_kind=TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
             original_sender="@user:localhost",
-            trusted_user_relay=True,
+            original_sender_is_human=True,
+            sender_entity_name="router",
         ),
+        routed_event_ids=route_ids,
     )
+    response_envelope = _envelope(source_event_id=source_id, origin=facts.origin)
     response_target = response_envelope.target
+    request = _request(
+        response_envelope,
+        # Pending turn records sort these aliases, independent of the route's order.
+        sources=ResponseSources((source_id,), (source_id,), tuple(sorted(route_ids)) or ("$human",)),
+        prompt_source_event_ids=route_ids,
+    )
     coordinator = unwrap_extracted_collaborator(bot._response_runner)
     lifecycle = coordinator.lifecycle_coordinator
     lifecycle_lock = lifecycle._conversation_for(response_target).lock
@@ -1298,12 +1376,12 @@ async def test_generate_response_sets_queued_signal_for_trusted_router_relay(tmp
             "_run_locked_turn",
             new=AsyncMock(return_value=Owned()),
         ):
-            task = asyncio.create_task(
-                bot._response_runner.generate_response(
-                    _request(response_envelope),
-                ),
-            )
+            task = asyncio.create_task(bot._response_runner.generate_response(request))
             await asyncio.wait_for(queued_signal.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+            assert [message.event_id for message in queued_signal.pending_message_snapshot()] == [source_id]
+            assert queued_signal.pending_mid_turn_snapshot() == tuple(
+                {"event_id": event_id, "state": "queued"} for event_id in route_ids or (source_id,)
+            )
             lifecycle_lock.release()
             assert await task == Owned()
     finally:
@@ -1469,6 +1547,7 @@ async def test_refresh_model_history_after_lock_refreshes_empty_thread_history(t
         "!room:localhost",
         "$thread",
         requester_id="@user:localhost",
+        include_cross_room_forks=True,
     )
     assert request.thread_history == fresh_history
 
@@ -1489,9 +1568,7 @@ async def test_refresh_model_history_after_lock_does_not_reprove_room_target(
         "fetch_thread_history",
         new=AsyncMock(side_effect=AssertionError("room targets have no model thread history to refresh")),
     ):
-        request = await coordinator.locked.refresh_model_history(
-            _request(envelope, requires_model_history_refresh=True),
-        )
+        request = await coordinator.locked.refresh_model_history(_request(envelope))
 
     assert request.thread_id is None
     assert request.thread_history == []
@@ -3162,7 +3239,6 @@ async def test_prior_notice_survives_actual_next_provider_request_and_tool_round
 @pytest.mark.asyncio
 @pytest.mark.parametrize("pending_media", [False, True])
 @pytest.mark.parametrize("selection", [False, True])
-@pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize("reaction", [None, "👀"])
 async def test_response_runner_binds_agent_mid_turn_judge(  # noqa: PLR0915
     tmp_path: Path,
@@ -3170,21 +3246,15 @@ async def test_response_runner_binds_agent_mid_turn_judge(  # noqa: PLR0915
     *,
     pending_media: bool,
     selection: bool,
-    enabled: bool,
     reaction: str | None,
 ) -> None:
-    """Agent opt-in reaches the real tool loop while unprepared media keeps wrap-up."""
+    """Inherited mid-turn judgment reaches the real tool loop while unprepared media keeps wrap-up."""
     bot = _bot(tmp_path)
     bot.client.room_send.return_value = nio.RoomSendResponse.from_dict({"event_id": "$reaction"}, "!room:localhost")
     runner = unwrap_extracted_collaborator(bot._response_runner)
-    runner.deps.runtime.config.agents[bot.agent_name].mid_turn = (
-        MidTurnConfig(
-            judgment=LLMJudgmentConfig(provider="llm", model="default"),
-            defer_reaction=reaction,
-        )
-        if enabled
-        else None
-    )
+    config = runner.deps.runtime.config
+    config.judgments["default"] = LLMJudgmentConfig(provider="llm", model="default")
+    config.defaults.mid_turn = MidTurnConfig(defer_reaction=reaction)
     judge = ScriptedModel([answer('{"decision": false}')])
     install_model_providers(monkeypatch, {"default": judge})
     envelope = _envelope(target=MessageTarget.resolve("!room:localhost", "$thread", "$event"))
@@ -3217,9 +3287,8 @@ async def test_response_runner_binds_agent_mid_turn_judge(  # noqa: PLR0915
 
     def note_progress(text: str) -> None:
         progress = runner.lifecycle_coordinator.visible_progress_callback(envelope.target)
-        assert (progress is not None) is enabled
-        if progress is not None:
-            progress(text, ())
+        assert progress is not None
+        progress(text, ())
 
     def queue_followup() -> str:
         """Queue a follow-up while the turn works."""
@@ -3266,15 +3335,13 @@ async def test_response_runner_binds_agent_mid_turn_judge(  # noqa: PLR0915
         ]
         assert reactions == (
             [{"m.relates_to": {"rel_type": "m.annotation", "event_id": "$queued", "key": "👀"}}]
-            if enabled and not pending_media and reaction
+            if not pending_media and reaction
             else []
         )
-        assert any(message.content == "WRAP UP NOW" for message in model.requests[-1].messages) is (
-            pending_media or not enabled
-        )
-        assert len(judge.requests) == (1 if enabled and not pending_media else 0)
+        assert any(message.content == "WRAP UP NOW" for message in model.requests[-1].messages) is pending_media
+        assert len(judge.requests) == (1 if not pending_media else 0)
         assert runner.lifecycle_coordinator.visible_progress_callback(envelope.target) is None
-        if enabled and not pending_media:
+        if not pending_media:
             evidence = "\n".join(str(message.content) for message in judge.requests[0].messages)
             assert "I have located the requested file" in evidence
             assert "Later text" not in evidence
@@ -3301,8 +3368,8 @@ async def _judge_a_completed_batch() -> None:
 
 
 @pytest.mark.asyncio
-async def test_explicit_steer_mark_survives_notice_release_and_edit_but_auto_verdict_does_not() -> None:  # noqa: PLR0915
-    """A requester's Steer keeps its bypass through release and edits; a judge's verdict covers only the text it read.
+async def test_explicit_steer_mark_survives_disarm_and_edit_but_auto_verdict_does_not() -> None:  # noqa: PLR0915
+    """A requester's Steer keeps its bypass through disarm and edits; a judge's verdict covers only the text it read.
 
     The kept reason belongs to the follow-up alone: another requester's later reply is not interrupted by it.
     """
@@ -3375,29 +3442,29 @@ async def test_explicit_steer_mark_survives_notice_release_and_edit_but_auto_ver
     steer = reserve("$steer", alice, MidTurnMode.STEER)
     auto = reserve("$auto", alice, MidTurnMode.AUTO)
     kept = reserve("$kept", alice, MidTurnMode.STEER)
-    assert queue.requester_steer_event_ids == {"$steer", "$kept"}
+    assert (steer.stopped_reply, auto.stopped_reply, kept.stopped_reply) == (True, False, True)
     judge.set()
     await asyncio.wait_for(judged.wait(), SETTLE_TIMEOUT_SECONDS)
-    assert queue.stopped_reply_event_ids == {"$steer", "$auto", "$kept"}
+    assert all(entry.stopped_reply for entry in queue._waiting_entries.values())
     assert (steer.stopped_reply, auto.stopped_reply, kept.stopped_reply) == (True, True, True)
 
     # An edit drops a verdict on the old text, but not the requester's explicit choice to Steer.
     edit(steer, "$steer")
     edit(kept, "$kept")
-    assert queue.stopped_reply_event_ids == {"$auto"}
+    assert not any(queue._waiting_entries[event_id].stopped_reply for event_id in ("$steer", "$kept"))
     assert (steer.stopped_reply, kept.stopped_reply) == (True, True)
-    steer.release()
-    auto.release()
+    steer.disarm()
+    auto.disarm()
     assert (steer.stopped_reply, auto.stopped_reply) == (True, True)
     edit(steer, "$steer")
     edit(auto, "$auto")
     assert (steer.stopped_reply, auto.stopped_reply) == (True, False)
-    assert queue.stopped_reply_event_ids == set()
-    assert queue.requester_steer_event_ids == {"$kept"}
+    assert [message.event_id for message in queue.requester_steer_snapshot()] == ["$kept"]
 
     finish.set()
     await asyncio.wait_for(reply, SETTLE_TIMEOUT_SECONDS)
     assert queue.active_requester_id is None
+    assert queue.requester_steer_snapshot() == ()
     assert kept.stopped_reply
     await asyncio.wait_for(
         lifecycle.run_locked_response(
@@ -3411,8 +3478,9 @@ async def test_explicit_steer_mark_survives_notice_release_and_edit_but_auto_ver
     )
     kept.release()
     assert kept.stopped_reply
-    assert (queue.stopped_reply_event_ids, queue.requester_steer_event_ids) == (set(), set())
-    assert not queue.has_pending_human_messages()
+    steer.release()
+    auto.release()
+    assert queue.pending_mid_turn_snapshot() == ()
 
 
 async def _prepare_split_follow_up_turn(
@@ -3599,11 +3667,11 @@ async def _run_pre_lock_exit_case(
         "cancelled",
     ],
 )
-async def test_pre_lock_early_exits_release_turn_notices_and_queued_follow_ups_release_at_gate_exit(
+async def test_pre_lock_early_exits_close_turn_notices_but_hold_queued_follow_ups(
     tmp_path: Path,
     exit_kind: str,
 ) -> None:
-    """Held-back follow-up notices release on gate exit, while turn notices stay held across prep and release on pre-lock exits."""
+    """Dispatch closes its own notices on pre-lock exits without dropping held follow-up badges."""
     bot = _bot(tmp_path)
     await bot._take_over_replies()
     runner = unwrap_extracted_collaborator(bot._response_runner)
@@ -3632,7 +3700,9 @@ async def test_pre_lock_early_exits_release_turn_notices_and_queued_follow_ups_r
         assert not queued_notice.active
         assert not lifecycle.has_waiting_messages_from(alice_target, "@alice:localhost")
         assert not lifecycle.has_waiting_messages_from(bob_target, "@bob:localhost")
+        assert conversation.pending_mid_turn_snapshot() == ({"event_id": "$bob", "state": "queued"},)
     finally:
+        queued_notice.release()
         assert not conversation.has_pending_human_messages()
 
 
@@ -3669,9 +3739,9 @@ async def test_lock_acquisition_releases_turn_notices_before_binding_requester()
     async def locked_op() -> str:
         assert conversation.active_requester_id == alice
         assert conversation.pending_human_messages == 0
-        assert conversation.requester_steer_event_ids == set()
         assert conversation.requester_steer_snapshot() == ()
         assert not turn_notice.active
+        assert not turn_notice.stopped_reply
         return "ok"
 
     with patch.object(conversation, "bind_active_requester", side_effect=spy_bind):
@@ -3686,7 +3756,6 @@ async def test_lock_acquisition_releases_turn_notices_before_binding_requester()
     assert result == "ok"
     assert pending_when_binding == [(alice, 0), (None, 0)]
     assert not conversation.has_pending_human_messages()
-    assert conversation.requester_steer_event_ids == set()
 
 
 @pytest.mark.asyncio
@@ -4046,7 +4115,7 @@ async def test_held_back_message_edited_away_and_back_during_prep_does_not_rearm
         dispatch_task = asyncio.create_task(bot._turn_dispatcher.handle_prepared_turn(turn))
         await asyncio.wait_for(prep_entered.wait(), timeout=2.0)
         try:
-            # Held-back notice is already released on gate exit, so editing away keeps it non-None and inactive.
+            # The held notice is already disarmed, so editing away keeps it non-None and inactive.
             assert not bob_notice.active
             with patch.object(TurnPolicy, "not_for_this_agent", return_value=True):
                 bot._turn_ingress._renew_queued_notice(room, key, bob_pending)
@@ -4067,6 +4136,7 @@ async def test_held_back_message_edited_away_and_back_during_prep_does_not_rearm
             resume_prep.set()
             await asyncio.wait_for(dispatch_task, timeout=2.0)
     assert not conversation.has_pending_human_messages()
+    bob_notice.release()
 
 
 @pytest.mark.asyncio
@@ -4106,6 +4176,7 @@ async def test_late_latched_steer_under_lock_bypasses_participation_and_adds_car
     assert notice.stopped_reply
 
     payload_preparation = ResponsePayloadPreparation(
+        room=nio.MatrixRoom(target.room_id, "@test:localhost"),
         dispatch=PreparedDispatch(
             requester_user_id=alice,
             context=MessageContext(
@@ -4233,7 +4304,7 @@ async def test_held_notice_hitting_busy_lock_preserves_rich_queued_message_and_r
     )
     await asyncio.wait_for(bob_entered.wait(), timeout=2.0)
 
-    alice_state_in_lock: list[tuple[int, bool, bool, set[str]]] = []
+    alice_state_in_lock: list[tuple[int, bool, bool, bool]] = []
 
     async def alice_reply() -> None:
         alice_state_in_lock.append(
@@ -4241,7 +4312,7 @@ async def test_held_notice_hitting_busy_lock_preserves_rich_queued_message_and_r
                 conversation.pending_human_messages,
                 notice_v1.active,
                 notice_v2.active,
-                set(conversation.requester_steer_event_ids),
+                notice_v1.stopped_reply or notice_v2.stopped_reply,
             ),
         )
 
@@ -4266,7 +4337,7 @@ async def test_held_notice_hitting_busy_lock_preserves_rich_queued_message_and_r
     release_bob.set()
     await asyncio.wait_for(asyncio.gather(bob_task, alice_task), timeout=2.0)
 
-    assert alice_state_in_lock == [(0, False, False, set())]
+    assert alice_state_in_lock == [(0, False, False, False)]
     assert not notice_v1.active
     assert not notice_v2.active
     assert not conversation.has_pending_human_messages()

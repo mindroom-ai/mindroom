@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import asyncio
 from contextvars import copy_context
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from collections.abc import Coroutine
-    from concurrent.futures import Future as ConcurrentFuture
 
 
 class UnusableExtractionError(ValueError):
@@ -19,7 +18,7 @@ async def run_on_loop[T](loop: asyncio.AbstractEventLoop, coroutine: Coroutine[A
     """Await ``coroutine`` on ``loop`` with the caller's context variables; cancelling the caller cancels it."""
     if loop is asyncio.get_running_loop():
         return await coroutine
-    future = cast("ConcurrentFuture[T]", copy_context().run(asyncio.run_coroutine_threadsafe, coroutine, loop))
+    future = copy_context().run(asyncio.run_coroutine_threadsafe, coroutine, loop)
     try:
         return await asyncio.wrap_future(future)
     except asyncio.CancelledError:

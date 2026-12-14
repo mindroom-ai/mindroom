@@ -34,11 +34,12 @@ from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolFunction
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
-from tests.conftest import install_model_providers, seed_session
-from tests.delegation_helpers import default_delegation_executor
+from tests.delegation_helpers import default_delegation_executor, direct_failure_text
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.history_helpers import compact_runs
 from tests.identity_helpers import persist_entity_accounts
+from tests.support.sessions import seed_session
+from tests.support.turn_mocks import install_model_providers
 from tests.test_agent_cli_authority import _runtime_context, _turn_context
 from tests.turn_model_helpers import turn_model
 
@@ -579,7 +580,9 @@ def test_minimal_persona_reads_its_skills_as_context_documents(tmp_path: Path) -
 
     assert build.surface.mode == "minimal"
     documents = _minimal(build).context_documents
-    assert documents["skill:scripted"].endswith("scripted body")
+    read_scripted = documents["skill:scripted"]
+    assert callable(read_scripted)
+    assert read_scripted().endswith("---\nname: scripted\ndescription: The scripted skill\n---\n\nscripted body\n")
     assert "skill:other" not in documents
 
 
@@ -833,5 +836,7 @@ async def test_persona_delegate_tool_keeps_its_cap_without_runtime_context(tmp_p
     unauthored = await run_subagent(task="Plain copy.")
     widened = await run_subagent(task="Add.", system_prompt="Q", tools=["calculator"])
 
-    assert "pass system_prompt or profile so the copy stays within your tools" in unauthored
-    assert widened == "Cannot delegate: unknown tool 'calculator'. Your tools: delegate, filesystem."
+    assert "pass system_prompt or profile so the copy stays within your tools" in direct_failure_text(unauthored)
+    assert (
+        direct_failure_text(widened) == "Cannot delegate: unknown tool 'calculator'. Your tools: delegate, filesystem."
+    )

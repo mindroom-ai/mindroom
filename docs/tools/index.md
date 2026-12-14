@@ -131,11 +131,12 @@ The built-in usage instructions that `daytona`, `gmail`, `google_calendar`, and 
 ## Browse By Topic
 
 - [Execution & Coding](execution-and-coding.md) - Local files, shell, Python, coding helpers, and worker-routed execution tools.
-- [Background Python Scripts](background-scripts.md) - Long-running Python scripts that call the agent's tools and wake it when something changes.
-- [Workflows](workflows.md) - Python scripts that run in the background, run agents, call the agent's tools, and return one report.
+- [Background Python Scripts](background-scripts.md) - Keep a Python process alive after the reply to monitor streams or sockets and wake the agent.
+- [Workflows](workflows.md) - Run multi-step Python jobs that call tools and agents and reuse completed steps after interruptions.
 - [Worker Computer](worker-computer.md) - A visible browser in the agent's worker that the user can watch and control.
 - [Desktop Bridge](desktop.md) - Operate allowlisted apps, read selected folders, and run approved commands on a local computer.
-- [Minimal Agent Mode](agent-cli.md) - One Bash tool instead of full tool schemas, to cut tokens per request.
+- [Code Mode](code-mode.md) - Batch and filter tool calls in inline Python in standard or minimal mode.
+- [Minimal Agent Mode](agent-cli.md) - Replace full tool schemas with a minimal Bash interface that uses the agent CLI.
 - [Data & Databases](data-and-databases.md) - SQL, databases, Google Docs and Drive files, spreadsheets, tabular analysis, and financial/business datasets.
 - [Web Search](web-search.md) - Search engines and search APIs.
 - [Web Scraping & Browser](web-scraping-and-browser.md) - Crawlers, extractors, browser automation, and page-reading tools.
@@ -144,6 +145,7 @@ The built-in usage instructions that `daytona`, `gmail`, `google_calendar`, and 
 - [Media & Content](media-and-content.md) - Media processing, brand/media retrieval, and Spotify.
 - [Matrix & Attachments](matrix-and-attachments.md) - Matrix-native messaging and voice messages, thread tags, resolution, snoozing, moves, summaries, stopping other agents' replies, model overrides, low-level Matrix API access, a personal agent reading Matrix as its owner, and attachment-aware workflows.
 - [Matrix Message Tool](matrix-message.md) - Send, read, edit, and react to messages with `matrix_message`.
+- [Matrix Polls](polls.md) - Create, read, edit, and close native Matrix polls.
 - [Agent Chat UI Actions](chat-ui.md) - Bounded requests to reveal an agent computer, open Settings, open Members, or show an [interactive canvas](../canvases.md) in MindRoom Chat.
 - [Messaging & Social](messaging-and-social.md) - Email, chat, and social/community integrations.
 - [Project Management](project-management.md) - Git hosting, issue trackers, docs platforms, per-thread work plans, and task managers.

@@ -11,20 +11,20 @@ from structlog.testing import capture_logs
 from mindroom.config.egress_broker import EgressBrokerConfig, EgressService
 from mindroom.credentials.manager import CredentialsManager
 from mindroom.egress_broker import user_services
-from mindroom.egress_broker.rules import EgressRules, host_has_rules, route_request
+from mindroom.egress_broker.rules import EgressRules, _host_has_rules, route_request
 from mindroom.egress_broker.secrets import load_secret, save_secret
 from mindroom.egress_broker.user_services import (
+    _MAX_USER_SERVICES,
+    _USER_SERVICES_CREDENTIAL_SERVICE,
     MAX_RULES_PER_SERVICE,
-    MAX_USER_SERVICES,
-    USER_SERVICES_CREDENTIAL_SERVICE,
     UserServiceConflictError,
+    _user_service_hosts_not_allowed,
     add_user_service,
     delete_user_service,
     effective_config,
     inactive_user_services,
     load_user_services,
     save_user_service,
-    user_service_hosts_not_allowed,
 )
 from tests.egress_broker.conftest import worker_target
 
@@ -63,7 +63,7 @@ def _delete(manager: CredentialsManager, target: ResolvedWorkerTarget | None, na
 def _store_raw(manager: CredentialsManager, services: object) -> None:
     """Write `services` as Alice's stored document as is, without `save_user_service`'s checks."""
     manager.for_primary_runtime_scope(_ALICE, "code").save_credentials(
-        USER_SERVICES_CREDENTIAL_SERVICE,
+        _USER_SERVICES_CREDENTIAL_SERVICE,
         {"services": services},
     )
 
@@ -145,7 +145,7 @@ def test_saved_service_is_stored_in_authored_form_in_the_primary_only_scope_stor
     assert list(loaded) == ["work-github"]
     assert loaded["work-github"].oauth_provider == "github"
     assert [rule.host for rule in loaded["work-github"].rules] == ["api.github.com", "uploads.github.com", "github.com"]
-    stored = manager.for_primary_runtime_scope(_ALICE, "code").load_credentials(USER_SERVICES_CREDENTIAL_SERVICE)
+    stored = manager.for_primary_runtime_scope(_ALICE, "code").load_credentials(_USER_SERVICES_CREDENTIAL_SERVICE)
     assert stored is not None
     assert stored["services"] == {"work-github": {"preset": "github", "display_name": "Work"}}
 
@@ -218,15 +218,15 @@ def test_operator_fields_stay_operator_only(manager: CredentialsManager, field: 
 
 def test_service_count_is_capped_per_scope(manager: CredentialsManager) -> None:
     """A scope holds at most 50 services; replacing one of them still works at the cap."""
-    for index in range(MAX_USER_SERVICES):
+    for index in range(_MAX_USER_SERVICES):
         _save(manager, worker_target(), f"svc-{index}", _service())
 
-    with pytest.raises(ValueError, match=f"at most {MAX_USER_SERVICES} services"):
+    with pytest.raises(ValueError, match=f"at most {_MAX_USER_SERVICES} services"):
         _save(manager, worker_target(), "one-too-many", _service())
     _save(manager, worker_target(), "svc-0", _service("replaced.example.com"))
 
     loaded = load_user_services(manager, worker_target())
-    assert len(loaded) == MAX_USER_SERVICES
+    assert len(loaded) == _MAX_USER_SERVICES
     assert loaded["svc-0"].rules[0].host == "replaced.example.com"
     # Another scope has its own allowance.
     _save(manager, worker_target(_BOB), "svc-0", _service())
@@ -358,7 +358,7 @@ def test_delete_removes_one_service_and_the_document_with_the_last(manager: Cred
     assert list(load_user_services(manager, worker_target())) == ["two"]
     assert _delete(manager, worker_target(), "two") is True
     store = manager.for_primary_runtime_scope(_ALICE, "code")
-    assert store.load_credentials(USER_SERVICES_CREDENTIAL_SERVICE) is None
+    assert store.load_credentials(_USER_SERVICES_CREDENTIAL_SERVICE) is None
 
 
 def test_effective_config_puts_config_services_first_and_ignores_shadowed_user_services(
@@ -381,7 +381,7 @@ def test_effective_config_puts_config_services_first_and_ignores_shadowed_user_s
     assert list(effective.services) == ["github", "mine"]
     assert effective.services["github"] is _CONFIG.services["github"]
     assert effective.unmatched_hosts == "deny"
-    assert not host_has_rules(effective, "evil.example.com", 443)
+    assert not _host_has_rules(effective, "evil.example.com", 443)
     assert _CONFIG.services.keys() == {"github"}
 
 
@@ -514,8 +514,8 @@ def test_hosts_outside_deny_are_reported_for_a_save_check() -> None:
     )
     passthrough = EgressBrokerConfig.model_validate({"services": {"github": {"preset": "github"}}})
 
-    assert user_service_hosts_not_allowed(_CONFIG, service) == ["evil.example.com", "*.github.com"]
-    assert user_service_hosts_not_allowed(passthrough, service) == []
+    assert _user_service_hosts_not_allowed(_CONFIG, service) == ["evil.example.com", "*.github.com"]
+    assert _user_service_hosts_not_allowed(passthrough, service) == []
 
 
 def test_a_limit_under_deny_may_name_hosts_the_operator_does_not_cover() -> None:
@@ -536,7 +536,7 @@ def test_a_limit_under_deny_may_name_hosts_the_operator_does_not_cover() -> None
         },
     )
 
-    assert user_service_hosts_not_allowed(config, limit) == []
+    assert _user_service_hosts_not_allowed(config, limit) == []
 
 
 def test_a_new_service_never_inherits_a_stored_key(manager: CredentialsManager) -> None:
@@ -621,7 +621,7 @@ def test_a_separate_account_is_refused_outside_personal_scopes(
     with pytest.raises(ValueError, match="oauth_provider is only available"):
         _save(manager, worker_target(scope=scope), "mine", separate)
     manager.for_primary_runtime_agent_scope("code").save_credentials(
-        USER_SERVICES_CREDENTIAL_SERVICE,
+        _USER_SERVICES_CREDENTIAL_SERVICE,
         {"services": {"team": separate.authored_model_dump()}},
     )
 
@@ -636,7 +636,7 @@ def test_stored_oauth_provider_is_ignored_outside_personal_scopes(manager: Crede
     """An OAuth provider stored for a shared agent anyway is dropped on load, so nothing resolves or reports a token."""
     store = manager.for_primary_runtime_agent_scope("code")
     store.save_credentials(
-        USER_SERVICES_CREDENTIAL_SERVICE,
+        _USER_SERVICES_CREDENTIAL_SERVICE,
         {"services": {"team": {"preset": "github"}}},
     )
 

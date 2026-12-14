@@ -15,6 +15,15 @@ if TYPE_CHECKING:
     from mindroom.config.agent import AgentConfig
     from mindroom.config.main import Config
 
+__all__ = [
+    "SlackAnsweringAgent",
+    "SlackConfig",
+    "drop_slack_room",
+    "has_personal_slack",
+    "slack_answering_agents",
+    "validate_slack_agents",
+]
+
 _SLACK_TOOL_NAME = "slack"
 # Must match `SLACK_CHANNEL_ID_RE` in `mindroom.slack.api`, which config cannot import without the HTTP client.
 _CHANNEL_ID = re.compile(r"[CG][A-Z0-9]{8,}")

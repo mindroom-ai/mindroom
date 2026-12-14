@@ -16,8 +16,10 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.hooks import MessageEnvelope
+    from mindroom.hooks.context import MessageEnvelope
     from mindroom.reactive_triggers.service import ReactiveTriggerService
+
+__all__ = ["bind_integrations", "integration_routers", "reply_mirror_for", "unbind_integrations"]
 
 
 @dataclass(frozen=True)

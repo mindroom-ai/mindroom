@@ -56,6 +56,7 @@
       "host.docker.internal": "host-gateway"
     },
     "runtime": "runsc",
+    "network": "<WORKER_NETWORK>",
     "cap_drop": [
       "ALL"
     ],

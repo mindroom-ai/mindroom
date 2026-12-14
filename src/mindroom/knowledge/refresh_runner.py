@@ -78,6 +78,16 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.knowledge.availability import KnowledgeAvailability
 
+__all__ = [
+    "KnowledgeRefreshResult",
+    "RefreshChildResult",
+    "SubprocessGitHubAppToken",
+    "SubprocessRefreshRequest",
+    "child_result_adapter",
+    "github_app_refresh_binding",
+    "knowledge_binding_mutation_lock",
+    "refresh_knowledge_binding_in_subprocess",
+]
 
 logger = get_logger(__name__)
 
@@ -336,7 +346,7 @@ def _schedule_refresh_health_check(
     error: str | None,
 ) -> None:
     """Restore the runtime's provider health after a refresh child failed on, or worked with, the embedder."""
-    if embedder_in_use(config):
+    if key.indexing_settings.mode != "files" and embedder_in_use(config):
         create_background_task(
             _check_embedder_after_refresh(config, runtime_paths, health_recorder, error=error),
             name=f"embedder_refresh_health_check:{key.base_id}",

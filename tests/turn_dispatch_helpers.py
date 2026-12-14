@@ -12,7 +12,7 @@ from mindroom.dispatch_handoff import DispatchPayloadMetadata, PreparedIngress, 
 from mindroom.matrix.event_info import EventInfo
 from mindroom.turn_record import TurnRecord
 from mindroom.turn_store import TurnClaim
-from tests.conftest import make_ingress_facts
+from tests.support.turn_inputs import make_ingress_facts
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -27,6 +27,32 @@ if TYPE_CHECKING:
 def nothing_else_queued(_run_identity: RunIdentity) -> bool:
     """Stand in for the queue of a turn built outside the gate: it holds no other run."""
     return False
+
+
+def mentioned_voice_event(
+    room: nio.MatrixRoom,
+    *,
+    sender: str = "@user:localhost",
+    mention: str,
+) -> nio.RoomMessageAudio:
+    """Build a voice note mentioning one agent."""
+    event = nio.Event.parse_event(
+        {
+            "type": "m.room.message",
+            "event_id": "$voice:localhost",
+            "room_id": room.room_id,
+            "sender": sender,
+            "origin_server_ts": 1_000_000,
+            "content": {
+                "msgtype": "m.audio",
+                "body": "note.ogg",
+                "url": "mxc://localhost/audio",
+                "m.mentions": {"user_ids": [mention]},
+            },
+        },
+    )
+    assert isinstance(event, nio.RoomMessageAudio)
+    return event
 
 
 def _prepared_ingress(

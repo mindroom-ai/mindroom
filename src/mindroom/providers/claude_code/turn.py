@@ -23,15 +23,15 @@ from claude_agent_sdk import (
 
 from mindroom.llm.errors import QUOTA_EXHAUSTED, AuthenticationFailed, ProviderError, ProviderUnavailable
 from mindroom.llm.messages import stored_tool_call
-from mindroom.llm.provider import ReasoningDelta, TextDelta, ToolCallReady, UsageReported
+from mindroom.llm.provider import ReasoningDelta, StreamProgress, TextDelta, ToolCallReady, UsageReported
 from mindroom.llm.usage import add_usage
 from mindroom.logging_config import get_logger
 from mindroom.providers.anthropic.wire import parse_claude_usage, stop_reason_of
 from mindroom.providers.assistant_turn import finished_turn
-from mindroom.providers.claude_code.prompt import answer_of
 from mindroom.providers.claude_code.session import NOT_SIGNED_IN
 from mindroom.providers.claude_code.tool_naming import TOOL_PREFIX
 from mindroom.providers.errors import classify_provider_error
+from mindroom.providers.session_prompt import answer_of
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -41,7 +41,7 @@ if TYPE_CHECKING:
 
     from mindroom.llm.provider import ModelIdentity, StopReason
     from mindroom.llm.provider import StreamEvent as ModelEvent
-    from mindroom.llm.usage import MessageMetrics
+    from mindroom.llm.usage import MessageMetrics, TokenCounts
     from mindroom.providers.assistant_turn import TurnTimer
     from mindroom.providers.claude_code.session import LiveSession
 
@@ -75,7 +75,8 @@ class _Step:
 
     ``usage`` sums the model messages that ended and ``current`` is the usage of the one still streaming. ``seen``
     holds each model message's id with whether it streams, ``streaming`` the id of the one that streams now, ``ended``
-    why it ended, and ``spoke`` the id of the one whose text came last. ``error`` is a failed request's kind, and
+    why it ended, and ``spoke`` the id of the one whose text came last. ``tool_ids`` maps the current message's block
+    indexes to tool-use IDs. ``error`` is a failed request's kind, and
     ``unoffered_rounds`` counts model messages with unoffered tool calls, grouped by ``unoffered_message``.
     """
 
@@ -83,19 +84,29 @@ class _Step:
     reasoning: list[str] = field(default_factory=list)
     calls: list[dict[str, Any]] = field(default_factory=list)
     usage: MessageMetrics | None = None
+    request_tokens: list[TokenCounts] = field(default_factory=list)
     current: dict[str, Any] | None = None
     seen: dict[str | None, bool] = field(default_factory=dict)
     streaming: str | None = None
+    tool_ids: dict[int, str] = field(default_factory=dict)
     ended: str | None = None
     spoke: str | None = None
     error: str | None = None
     stop_reason: StopReason | None = None
+    raw_stop_reason: str | None = None
+    reusable: bool = False
     unoffered_rounds: int = 0
     unoffered_message: str | None = None
+    has_ledger_output: bool = False
+    saw_thinking: bool = False
 
     def _reported(self) -> list[ModelEvent]:
-        partial = add_usage(self.usage, None if self.current is None else _metrics(self.current))
-        return [] if partial is None else [UsageReported(partial, final=False)]
+        current = None if self.current is None else _metrics(self.current)
+        partial = add_usage(self.usage, current)
+        if partial is None:
+            return []
+        requests = tuple(self.request_tokens) if current is None else (*self.request_tokens, current.tokens)
+        return [UsageReported(partial, final=False, request_tokens=requests)]
 
     def _say(self, text: str, message_id: str | None) -> list[ModelEvent]:
         """Keep a piece of the answer's text, a blank line after the text of an earlier model message."""
@@ -111,7 +122,9 @@ class _Step:
 
     def _count(self, usage: dict[str, Any], session: LiveSession) -> None:
         """Add the usage of a model message that ended."""
-        self.usage = add_usage(self.usage, _metrics(usage))
+        metrics = _metrics(usage)
+        self.usage = add_usage(self.usage, metrics)
+        self.request_tokens.append(metrics.tokens)
         for counter in _COUNTERS:
             session.counted[counter] = session.counted.get(counter, 0) + (usage.get(counter) or 0)
 
@@ -159,9 +172,12 @@ class _Step:
         before, counted = session.ledger, session.counted
         extra = {key: max(0, used - before.get(key, 0) - counted.get(key, 0)) for key, used in ledger.items()}
         session.ledger = ledger
+        self.has_ledger_output = extra["output_tokens"] > 0
         if any(extra.values()):
             self.usage = add_usage(replace(_metrics(extra), context=None), self.usage)
-        self.stop_reason = stop_reason_of(result.stop_reason) or "end"
+        self.raw_stop_reason = result.stop_reason
+        self.stop_reason = stop_reason_of(self.raw_stop_reason) or "end"
+        self.reusable = True
 
     def _stream_event(self, event: dict[str, Any], session: LiveSession) -> list[ModelEvent]:
         """Return the events of one piece of a model message as it streams."""
@@ -169,6 +185,7 @@ class _Step:
         if kind == "message_start":
             message = event["message"]
             self.streaming = message["id"]
+            self.tool_ids.clear()
             self.seen[self.streaming] = True
             self.current, self.error, self.ended = dict(message["usage"]), None, None
             return self._reported()
@@ -178,24 +195,42 @@ class _Step:
             self.ended = (event.get("delta") or {}).get("stop_reason") or self.ended
             return self._reported()
         if kind == "message_stop":
-            if self.current is not None:
-                self._count(self.current, session)
-            self.current = self.streaming = None
-            if self.calls and self.ended != "tool_use":
-                # Claude Code ends a model message it gave up without that reason, and its calls are not made.
-                msg = "Claude Code gave up the model message that called MindRoom's tools."
-                raise ProviderUnavailable(msg, provider=session.provider)
-            if self.calls:
-                # The model message that called MindRoom's tools has ended: MindRoom's loop runs them now.
-                self.stop_reason = "tool_use"
+            self._stop_message(session)
         # A block can start with its first piece, and its deltas bring the rest.
         piece = event.get("content_block" if kind == "content_block_start" else "delta") or {}
         if kind in {"content_block_start", "content_block_delta"}:
-            if piece.get("type") in {"text", "text_delta"} and piece.get("text"):
+            piece_type = piece.get("type")
+            if piece_type in {"text", "text_delta"} and piece.get("text"):
                 return self._say(piece["text"], self.streaming)
-            if piece.get("type") in {"thinking", "thinking_delta"} and piece.get("thinking"):
-                return self._think(piece["thinking"])
+            if piece_type == "tool_use" and (tool_id := piece.get("id")):
+                self.tool_ids[event["index"]] = tool_id
+            if piece_type == "input_json_delta" and (partial_json := piece.get("partial_json")):
+                index = event["index"]
+                # A rejected call has no ToolCallReady, so a bare index could mix it with the next message's call.
+                key = self.tool_ids.get(index) or f"{self.streaming}:{index}"
+                return [StreamProgress(produced_work=True, tool_args=partial_json, tool_call_key=key)]
+            if piece_type in {"thinking", "thinking_delta", "redacted_thinking"}:
+                self.saw_thinking = True
+                if piece_type != "redacted_thinking" and piece.get("thinking"):
+                    return self._think(piece["thinking"])
         return []
+
+    def _stop_message(self, session: LiveSession) -> None:
+        if self.current is not None:
+            self._count(self.current, session)
+        self.current = self.streaming = None
+        if self.calls and self.ended != "tool_use":
+            # Claude Code ends a model message it gave up without that reason, and its calls are not made.
+            msg = "Claude Code gave up the model message that called MindRoom's tools."
+            raise ProviderUnavailable(msg, provider=session.provider)
+        if self.calls:
+            # The model message that called MindRoom's tools has ended: MindRoom's loop runs them now.
+            self.stop_reason = "tool_use"
+            self.reusable = True
+        elif self.ended == "max_tokens":
+            # Don't wait for Claude Code's internal output-token recovery attempts.
+            self.stop_reason = "output_limit"
+            self.raw_stop_reason = self.ended
 
     def _keep_call(self, block: ToolUseBlock, session: LiveSession) -> bool:
         if (call := _tool_call(block, session)) is None:
@@ -216,13 +251,15 @@ class _Step:
             # The text of a request that failed is Claude Code's diagnostic, not an answer.
             self.error = message.error
             return []
+        events: list[ModelEvent] = []
         if message.message_id not in self.seen:
             self.seen[message.message_id] = False
             if message.usage is not None:
                 self._count(message.usage, session)
-        events: list[ModelEvent] = []
+                events = self._reported()
         unoffered = False
         for block in message.content:
+            self.saw_thinking |= isinstance(block, ThinkingBlock)
             if isinstance(block, ToolUseBlock):
                 unoffered |= not self._keep_call(block, session)
             elif not self.seen[message.message_id]:
@@ -315,7 +352,7 @@ def _only_mindrooms_tools(init: dict[str, Any], session: LiveSession) -> bool:
 async def read_step(session: LiveSession, identity: ModelIdentity, timer: TurnTimer) -> AsyncIterator[ModelEvent]:
     """Yield the events of the next model step of ``session``; the finished turn is the last one.
 
-    ``session.answer`` then holds the step's answer, whose tool calls the process is parked on.
+    ``session.answer`` holds the step's answer if the process can be reused, otherwise None.
     """
     step = _Step()
     while step.stop_reason is None:
@@ -329,8 +366,18 @@ async def read_step(session: LiveSession, identity: ModelIdentity, timer: TurnTi
         raise ProviderUnavailable(failure, provider=identity.provider)
     for call in step.calls:
         yield timer.output(ToolCallReady(call))
+    timer.decode_unreliable |= (
+        step.has_ledger_output or step.saw_thinking or len(step.seen) != 1 or not all(step.seen.values())
+    )
     content = "".join(step.text) or None
-    session.answer = answer_of(content, step.calls)
+    session.answer = answer_of(content, step.calls) if step.reusable else None
+    if step.stop_reason == "output_limit":
+        logger.warning(
+            "claude_output_limit_reached",
+            model_id=identity.id,
+            stop_reason=step.raw_stop_reason,
+            tool_calls=len(step.calls),
+        )
     for event in finished_turn(
         identity,
         timer,
@@ -339,5 +386,7 @@ async def read_step(session: LiveSession, identity: ModelIdentity, timer: TurnTi
         tool_calls=step.calls,
         usage=step.usage,
         stop_reason=step.stop_reason,
+        raw_stop_reason=step.raw_stop_reason,
+        request_tokens=tuple(step.request_tokens),
     ):
         yield event

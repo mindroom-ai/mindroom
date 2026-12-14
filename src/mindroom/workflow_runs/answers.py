@@ -1,8 +1,9 @@
 """Workflow notices, question cards, and answers (client answer events and `!answer`).
 
 The one way a run's card and its questions reach the room. Every notice is content a homeserver signs, so it
-holds no float, and it is measured as the edit it is or will get, which carries its content twice. Also covers
-a question card's text and edits, which answers count, a client's answer event, and `!answer`.
+holds no float, and it is measured as the edit it is or will get. An edit repeats its fallback text, but its
+workflow graph is only in the replacement. Also covers a question card's text and edits, a client's answer event,
+and `!answer`.
 """
 
 from __future__ import annotations
@@ -10,14 +11,15 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import re
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.budgets.pricing import format_cost_usd
 from mindroom.matrix.client_delivery import build_edit_event_content, edit_message_result, send_message_result
 from mindroom.matrix.event_types import WORKFLOW_ANSWER_REJECTED_EVENT_TYPE, WORKFLOW_QUESTION_CONTENT_KEY
 from mindroom.matrix.large_messages import fits_one_event
 from mindroom.matrix.message_builder import build_message_content
-from mindroom.workflow_runs.models import WorkflowNodeState
+from mindroom.matrix.provenance import TurnOutput, stamped
+from mindroom.workflow_runs.models import WorkflowNodeState, validated_workflow_run_id
 from mindroom.workflow_runs.store import WorkflowRunNotFoundError
 
 if TYPE_CHECKING:
@@ -27,6 +29,22 @@ if TYPE_CHECKING:
 
     from mindroom.workflow_runs.engine import WorkflowEngine
     from mindroom.workflow_runs.models import WorkflowNode, WorkflowRun
+
+__all__ = [
+    "MAX_OPTIONS",
+    "MAX_OPTION_BYTES",
+    "RETRY_SECONDS",
+    "answer_command",
+    "answer_question",
+    "clip",
+    "handle_workflow_answer",
+    "notice",
+    "notice_fits",
+    "options_text",
+    "question_id",
+    "send_notice",
+    "show_question",
+]
 
 type _AnswerOutcome = Literal[
     "accepted",
@@ -88,7 +106,10 @@ def notice(run: WorkflowRun, text: str, key: str, content: dict[str, Any]) -> di
         text,
         thread_event_id=run.thread_root_event_id,
         latest_thread_event_id=run.thread_root_event_id,
-        extra_content={"msgtype": "m.notice", key: _signable(content)},
+        extra_content={
+            "msgtype": "m.notice",
+            key: _signable(content),
+        },
     )
 
 
@@ -107,7 +128,12 @@ def notice_fits(
         if as_edit
         else message
     )
-    return fits_one_event(client, run.room_id, payload, room_encrypted=room is None or bool(room.encrypted))
+    return fits_one_event(
+        client,
+        run.room_id,
+        stamped(payload, TurnOutput(run.turn_restrictions)),
+        room_encrypted=room is None or bool(room.encrypted),
+    )
 
 
 async def send_notice(
@@ -130,11 +156,19 @@ async def send_notice(
                 client,
                 run.room_id,
                 message,
+                provenance=TurnOutput(run.turn_restrictions),
                 operation="send_workflow_notice",
                 transaction_id=transaction_id,
             )
         else:
-            sent = await edit_message_result(client, run.room_id, event_id, message, message["body"])
+            sent = await edit_message_result(
+                client,
+                run.room_id,
+                event_id,
+                message,
+                message["body"],
+                provenance=TurnOutput(run.turn_restrictions),
+            )
         if sent is not None:
             return event_id or sent.event_id
         if wait is not None:
@@ -173,8 +207,7 @@ def _question_content(
     The card shows the first *chars* characters of the question and the start of a long answer; the call keeps
     both whole. A closed edit may also clip its repeated options to fit one encrypted event.
     """
-    given = node.request.get("options")
-    raw_options = [str(option) for option in given] if isinstance(given, list | tuple) else []
+    raw_options = _options(node)
     return {
         "run": run.run_id,
         "node": f"n{node.seq}",
@@ -271,10 +304,10 @@ async def answer_question(
     while the call waits. A question with options takes one of them as *option*, any other one free *text*.
     """
     try:
-        run = engine.store.get_run(run_id)
+        run = await asyncio.to_thread(engine.store.get_run, run_id)
     except WorkflowRunNotFoundError:
         return "no_longer_open"
-    node = engine.store.node_by_id(run_id, node_id)
+    node = await asyncio.to_thread(engine.store.node_by_id, run_id, node_id)
     if sender != run.owner_user_id or (room_id, thread_id) != (run.room_id, run.thread_root_event_id):
         return "not_for_you" if sender != run.owner_user_id else "wrong_place"
     if node is None or node.kind != "ask" or card_event_id != node.links.get("event_id"):
@@ -301,11 +334,19 @@ async def handle_workflow_answer(
     the room gets it: only the bot that serves the run acts (the others return None), and sends `{run, node, reason}`
     as a reply to an answer that was not accepted.
     """
-    content, sender, workflows = event.source.get("content"), event.source.get("sender"), engine()
+    content, sender = event.source.get("content"), event.source.get("sender")
     if not isinstance(content, dict) or not isinstance(sender, str):
         return None
+    raw_run_id = content.get("run")
+    if not isinstance(raw_run_id, str):
+        return None
     try:
-        run = workflows.store.get_run(str(content.get("run")))
+        run_id = validated_workflow_run_id(raw_run_id)
+    except ValueError:
+        return None
+    workflows = engine()
+    try:
+        run = await asyncio.to_thread(workflows.store.get_run, run_id)
     except WorkflowRunNotFoundError:
         return None
     if workflows.served_by(run) != agent_name:
@@ -336,6 +377,7 @@ async def handle_workflow_answer(
             client,
             room.room_id,
             rejection,
+            provenance=TurnOutput(run.turn_restrictions),
             message_type=WORKFLOW_ANSWER_REJECTED_EVENT_TYPE,
             operation="reject_answer",
         )
@@ -353,11 +395,17 @@ async def answer_command(engine: WorkflowEngine, *, room_id: str, thread_id: str
     probe = _ANSWER.fullmatch(f"{answer} x") if named is None and answer else None
     if not answer or (probe is not None and probe.group(1)):
         return "Use !answer <id> <answer>."
+    runs = await asyncio.to_thread(
+        engine.store.list_runs,
+        owner_user_id=sender,
+        room_id=room_id,
+        include_finished=False,
+    )
     matches = [
-        (qid, run.run_id, node.key)
-        for run in engine.store.list_runs(owner_user_id=sender, room_id=room_id, include_finished=False)
+        (qid, run.run_id, node.key, node.generation)
+        for run in runs
         if run.thread_root_event_id == thread_id
-        for node in engine.store.nodes(run.run_id, light=True)
+        for node in await asyncio.to_thread(engine.store.nodes, run.run_id, light=True)
         if _open(node) and named in {None, (qid := question_id(run.run_id, node.seq, node.generation))}
     ]
     if not matches:
@@ -368,14 +416,15 @@ async def answer_command(engine: WorkflowEngine, *, room_id: str, thread_id: str
             if named is None
             else "Several questions are open. Answer on the card of the one you mean."
         )
-    qid, run_id, key = matches[0]
-    node = cast("WorkflowNode", engine.store.get_node(run_id, key))
+    qid, run_id, key, generation = matches[0]
+    node = await asyncio.to_thread(engine.store.get_node, run_id, key)
+    if node is None or node.generation != generation:
+        return f"Question {qid} is no longer open."
     options = _options(node)
     if options:
         number = int(answer) if len(answer) <= 6 and answer.isdecimal() else 0
         answer = options[number - 1] if 0 < number <= len(options) else answer
         if answer not in options:
             return f"Answer with one of: {options_text(options)}"
-    if not await engine.answer(run_id, node.key, node.generation, answer):
-        return f"Question {qid} is no longer open."
-    return f"Answered {qid}: {answer}."
+    accepted = await engine.answer(run_id, node.key, node.generation, answer)
+    return f"Answered {qid}: {answer}." if accepted else f"Question {qid} is no longer open."

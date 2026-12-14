@@ -39,9 +39,7 @@ def application_outputs(artwork: dict[str, bytes]) -> dict[str, bytes]:
     }
     return {
         "frontend/public/logo.svg": mark,
-        "frontend/public/logo.png": png[1024],
         "frontend/public/favicon.png": png[64],
-        "frontend/public/logo-square.png": artwork["preview.png"],
         "macos/MindRoom/Sources/MindRoom/Resources/logo.svg": mark,
         "macos/MindRoom/Sources/MindRoom/Resources/logo.png": png[1024],
         "docs/assets/logo.svg": mark,

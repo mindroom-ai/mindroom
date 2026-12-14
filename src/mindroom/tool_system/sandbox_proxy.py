@@ -11,45 +11,53 @@ import inspect
 import math
 import secrets
 import weakref
-from contextlib import suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 
+from mindroom.ai_policy import narrowed_ai_policy
 from mindroom.browser.call_limit import browser_request_budget_seconds
 from mindroom.constants import (
-    DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES,
     EXECUTION_ENV_TOOL_NAMES,
     RETAINED_MEDIA_MAX_BYTES,
     build_execution_tool_env,
 )
 from mindroom.egress_broker.agent_scope import egress_agent_scope
 from mindroom.egress_broker.env import egress_broker_enabled
-from mindroom.runtime_env_policy import KUBERNETES_POD_LIMIT_ENV_NAMES
+from mindroom.runtime_env_policy import (
+    KUBERNETES_POD_LIMIT_ENV_NAMES,
+    scrub_active_service_venv_env,
+    scrub_active_service_venv_path_prepends,
+)
 from mindroom.shell.background_scope import current_shell_background_scope
-from mindroom.shell.output_capture import format_named_shell_spill
 from mindroom.shell.policy import shell_request_budget_seconds
 from mindroom.timing import reply_timing_binding
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.declarations import SupportsPrimaryCallPlacement
 from mindroom.tool_system.dedicated_threads import WORKER_PROXY_CALL_EXECUTOR
 from mindroom.tool_system.media_transport import decode_media_result, is_media_result_envelope
-from mindroom.tool_system.output_files import OUTPUT_PATH_ARGUMENT, normalize_output_path_argument
 from mindroom.tool_system.placement import primary_owns_tool_settings, sandbox_proxy_config
-from mindroom.tool_system.progress import report_tool_metadata, structured_result_requested
+from mindroom.tool_system.progress import report_tool_metadata, structured_result_requested, structured_tool_result
 from mindroom.tool_system.runtime_context import (
     WorkerProgressEvent,
     WorkerProgressPump,
     get_call_output_stream,
     get_call_progress_sink,
-    get_tool_runtime_context,
     get_worker_progress_pump,
     note_call_cancelled_never_ran,
     note_call_refusal,
 )
 from mindroom.tool_system.tool_environment import ToolEnvironment, current_tool_environment
-from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
+from mindroom.tool_system.tool_function import (
+    OUTPUT_PATH_ARGUMENT,
+    ToolOutcome,
+    ToolValue,
+    normalize_output_path_argument,
+)
 from mindroom.tool_system.worker_proxy_client import (
     STOP_CONFIRMATION_SECONDS,
     WorkerCallCancellation,
@@ -98,7 +106,7 @@ from mindroom.workers.protocol import (
 from mindroom.workers.runtime import lease_primary_worker_manager, worker_config_snapshot
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Iterator
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -517,13 +525,17 @@ def _route_base_dir(base_dir: str | None, *, shared_storage_root: Path, keyed: b
 def runner_config_snapshot(runtime_paths: RuntimePaths, runtime_config: Config | None) -> dict[str, object] | None:
     """Return the live config fields runners resolve, for one runner or worker request.
 
-    The static runner and Kubernetes workers mount no config and resolve agents only from this
-    snapshot.  Docker workers read a per-worker projection of the same fields whose config-relative
-    paths are rewritten for the container, so they get no request snapshot.
+    Static and Kubernetes runners resolve agents from this snapshot. Docker workers read their
+    projected startup file with paths rewritten for the container and only need the per-call AI policy.
     """
-    if runtime_config is None or worker_backend_kind(runtime_paths) is WorkerBackendKind.DOCKER:
+    if runtime_config is None:
         return None
-    return worker_config_snapshot(runtime_config)
+    policy = narrowed_ai_policy(runtime_config.ai_policy)
+    if worker_backend_kind(runtime_paths) is WorkerBackendKind.DOCKER:
+        return {"ai_policy": policy.model_dump(mode="json", exclude_unset=True)} if policy is not None else None
+    if policy is not runtime_config.ai_policy:
+        runtime_config = runtime_config.model_copy(update={"ai_policy": policy})
+    return worker_config_snapshot(runtime_config, include_ai_policy=True)
 
 
 def lease_worker_manager(runtime_paths: RuntimePaths, proxy_config: SandboxProxyConfig) -> PrimaryWorkerManagerLease:
@@ -797,25 +809,11 @@ def _format_named_worker_result(
     *,
     header: str,
     admitted_sandbox: WorkerSandboxConfig | None,
-    auto_save_threshold_bytes: int = DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES,
 ) -> object:
     """Prepend the named-worker header and rewrite sandboxed saved-output paths."""
     if isinstance(result, str) or (isinstance(result, ToolOutcome) and result.saved_output is None):
         content = result if isinstance(result, str) else result.content
-        shown = None
-        if not structured_result_requested():
-            shown = format_named_shell_spill(
-                content,
-                worker_header=header,
-                mount_dir=(
-                    admitted_sandbox.mount_dir
-                    if admitted_sandbox is not None and not admitted_sandbox.mount_read_only
-                    else None
-                ),
-                auto_save_threshold_bytes=auto_save_threshold_bytes,
-            )
-        if shown is None:
-            shown = f"{header}\n{content}"
+        shown = f"{header}\n{content}"
         return shown if isinstance(result, str) else replace(result, content=shown)
     if isinstance(result, ToolOutcome):
         updated = _format_named_worker_result(result.saved_output, header=header, admitted_sandbox=admitted_sandbox)
@@ -835,10 +833,12 @@ def _format_named_worker_result(
     updated_saved = dict(saved)
     if isinstance(preview := saved.get("preview"), str):
         updated_saved["preview"] = f"{header}\n{preview}"
+    else:
+        updated_saved["worker"] = header
     mount_dir = admitted_sandbox.mount_dir if admitted_sandbox is not None else None
     if mount_dir is not None and isinstance(saved_path := saved.get("path"), str):
         updated_saved["path"] = _sandbox_agent_workspace_output_path(saved_path, mount_dir)
-    return {**result, "mindroom_tool_output": updated_saved} if updated_saved != saved else result
+    return {**result, "mindroom_tool_output": updated_saved}
 
 
 def _build_execute_request(
@@ -936,6 +936,10 @@ def _build_execute_request(
                     call_env=execution_env,
                 ),
             }
+    if tool_name == "shell" and execution_env:
+        # Call passthrough can restore the primary venv; ambient UV_ACTIVE is already filtered.
+        # The worker may still supply VIRTUAL_ENV for an explicit UV_ACTIVE override.
+        execution_env = scrub_active_service_venv_env(execution_env, require_venv_for_uv_active=False)
     request = ExecuteRequest(
         **dict(route),
         tool_name=tool_name,
@@ -951,10 +955,10 @@ def _build_execute_request(
             set_names=sorted(
                 name
                 for name, value in call_environment.values.items()
-                if value is not None and name not in KUBERNETES_POD_LIMIT_ENV_NAMES
+                if value is not None and name in execution_env and name not in KUBERNETES_POD_LIMIT_ENV_NAMES
             ),
             unset_names=sorted(call_environment.removed),
-            path_prepend=list(call_environment.path_prepend),
+            path_prepend=list(scrub_active_service_venv_path_prepends(call_environment.path_prepend)),
         ),
         extra_env_passthrough=extra_env_passthrough,
         sandbox=sandboxed,
@@ -962,7 +966,20 @@ def _build_execute_request(
     return request, worker_handle, admitted_sandbox
 
 
-def _call_proxy_sync(
+@contextmanager
+def _forward_worker_metadata() -> Iterator[None]:
+    """Forward the worker exchange's facts, except those only the primary can report."""
+    metadata: dict[str, object] = {}
+    try:
+        with structured_tool_result() as metadata:
+            yield
+    finally:
+        for key in ("worker_wait_ms", "sandbox"):
+            metadata.pop(key, None)
+        report_tool_metadata(**metadata)
+
+
+def _call_proxy_sync(  # noqa: C901
     *,
     stand_ins: WorkerStandIns,
     function_name: str,
@@ -996,17 +1013,25 @@ def _call_proxy_sync(
         if pump is not None or reply_timing is not None or call_progress is not None
         else None
     )
+    structured = structured_result_requested()
     with lease_worker_manager(runtime_paths, proxy_config) as worker_manager:
-        request, worker_handle, admitted_sandbox = _build_execute_request(
-            stand_ins,
-            worker_manager=worker_manager,
-            function_name=function_name,
-            wire_args=wire_args,
-            wire_kwargs=wire_kwargs,
-            progress_sink=progress_sink,
-            named=named,
-            required_placement=required_placement,
-        )
+        started_at = monotonic() if structured else None
+        try:
+            request, worker_handle, admitted_sandbox = _build_execute_request(
+                stand_ins,
+                worker_manager=worker_manager,
+                function_name=function_name,
+                wire_args=wire_args,
+                wire_kwargs=wire_kwargs,
+                progress_sink=progress_sink,
+                named=named,
+                required_placement=required_placement,
+            )
+        finally:
+            if started_at is not None and (wait_ms := round((monotonic() - started_at) * 1000)) >= 1000:
+                report_tool_metadata(worker_wait_ms=wait_ms)
+        if request.sandbox:
+            report_tool_metadata(sandbox=True)
         # A CLI call that asked for its command's raw output (`workers run`) gets it as frames while it runs.
         stream = get_call_output_stream() if tool_name == "shell" else None
         shell_scope = (
@@ -1028,47 +1053,49 @@ def _call_proxy_sync(
                     frame = {**frame, "header": header}
                 stream.put(frame)
 
-        result = execute_worker_proxy_request(
-            config=worker_proxy_client_config(
-                proxy_config,
-                runtime_paths,
-                request_budget_seconds=max(
-                    shell_request_budget_seconds(
-                        tool_name,
-                        function_name,
-                        wire_kwargs,
-                        auto_background=shell_scope is not None,
+        scrape_budget = trafilatura_request_budget_seconds(tool_name, function_name, args=wire_args, kwargs=wire_kwargs)
+        with _forward_worker_metadata() if structured else nullcontext():
+            result = execute_worker_proxy_request(
+                config=worker_proxy_client_config(
+                    proxy_config,
+                    runtime_paths,
+                    request_budget_seconds=max(
+                        shell_request_budget_seconds(
+                            tool_name,
+                            function_name,
+                            wire_kwargs,
+                            auto_background=shell_scope is not None,
+                        ),
+                        browser_request_budget_seconds(tool_name, function_name),
+                        scrape_budget,
                     ),
-                    browser_request_budget_seconds(tool_name, function_name),
-                    trafilatura_request_budget_seconds(tool_name, function_name, args=wire_args, kwargs=wire_kwargs),
                 ),
-            ),
-            request=request,
-            credentials_manager=None if request.sandbox else stand_ins.credentials_manager,
-            worker_target=stand_ins.worker_target,
-            worker_handle=worker_handle,
-            worker_manager=worker_manager,
-            client_factory=httpx.Client,
-            # Leased tool settings come from the primary stores the dashboard saves them to.
-            primary_built_service=functools.partial(
-                primary_owns_tool_settings,
-                tools=stand_ins.tools,
-                runtime_paths=runtime_paths,
-            ),
-            worker_grantable_credentials=(
-                None
-                if request.sandbox
-                else (
-                    stand_ins.runtime_config.get_worker_grantable_credentials()
-                    if stand_ins.runtime_config is not None
-                    else None
-                )
-            ),
-            cancellation=cancellation,
-            stream=stream,
-            on_frame=on_frame,
-            shell_scope=shell_scope,
-        )
+                request=request,
+                credentials_manager=None if request.sandbox else stand_ins.credentials_manager,
+                worker_target=stand_ins.worker_target,
+                worker_handle=worker_handle,
+                worker_manager=worker_manager,
+                client_factory=httpx.Client,
+                # Leased tool settings come from the primary stores the dashboard saves them to.
+                primary_built_service=functools.partial(
+                    primary_owns_tool_settings,
+                    tools=stand_ins.tools,
+                    runtime_paths=runtime_paths,
+                ),
+                worker_grantable_credentials=(
+                    None
+                    if request.sandbox
+                    else (
+                        stand_ins.runtime_config.get_worker_grantable_credentials()
+                        if stand_ins.runtime_config is not None
+                        else None
+                    )
+                ),
+                cancellation=cancellation,
+                stream=stream,
+                on_frame=on_frame,
+                shell_scope=shell_scope,
+            )
         # Deferred: it loads the attachment store and the provider registry, which the slim tool registry must not.
         from mindroom.tool_system.media_attachments import finalize_tool_media  # noqa: PLC0415
 
@@ -1078,16 +1105,11 @@ def _call_proxy_sync(
         elif tool_name == "browser_mcp" or is_media_result_envelope(result):
             decoded = decode_media_result(result)
             return finalize_tool_media(decoded) if isinstance(decoded, ToolValue) else decoded
-        if named is not None and worker_handle is not None and not structured_result_requested():
+        if named is not None and worker_handle is not None and not structured:
             return _format_named_worker_result(
                 result,
                 header=header or named.header(worker_handle),
                 admitted_sandbox=admitted_sandbox,
-                auto_save_threshold_bytes=(
-                    stand_ins.runtime_config.defaults.tool_output_auto_save_threshold_bytes
-                    if stand_ins.runtime_config is not None
-                    else DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES
-                ),
             )
         return result
 
@@ -1340,7 +1362,6 @@ __all__ = [
     "lease_worker_manager",
     "runner_config_snapshot",
     "save_attachment_to_worker",
-    "to_json_compatible",
     "view_file_from_worker",
     "worker_call",
     "worker_proxy_client_config",

@@ -20,25 +20,42 @@ import httpx
 import nio
 import pytest
 import structlog
+from httpx2 import _utils as model_proxy
 
 from mindroom import headless, logging_config
+from mindroom.budgets.run_budget import current_run_cost_budget, current_wall_time_budget
 from mindroom.constants import resolve_runtime_paths
-from mindroom.headless import HeadlessConfigError, HeadlessRun, run_turn, validate_config
+from mindroom.headless import (
+    HeadlessConfigError,
+    HeadlessRun,
+    HeadlessSession,
+    RunCostBudget,
+    WallTimeBudget,
+    run_turn,
+    validate_config,
+)
+from mindroom.history.run_checkpoint import FAILED_TURN_NOTE
+from mindroom.llm.errors import ProviderError
 from mindroom.llm.media import File
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import ModelRequest, complete
+from mindroom.llm.provider import ModelIdentity, ModelRequest, TurnCompleted, complete
 from mindroom.llm.request_context import bind_request_headers
 from mindroom.matrix.state import matrix_state_for_runtime
 from mindroom.providers import model_http_client
 from mindroom.providers.errors import missing_api_key_error
 from mindroom.shell.output_capture import ShellOutputDestination
-from tests.conftest import install_model_providers, requires_linux
-from tests.fakes.scripted_model import Await, ScriptedModel, answer, tool_call
+from mindroom.tool_system.context_scope import get_detached_requester_context
+from mindroom.tool_system.output_files import current_tool_workdir
+from tests.budget_helpers import COUNT_SCHEMA, priced_model
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.identity_helpers import persist_entity_accounts
 from tests.minimal_agent_fixtures import ScriptedProvider, offered_tools
 from tests.providers.anthropic_family_support import claude_message
-from tests.providers.family_support import FAMILIES
-from tests.providers.golden_support import Wire, pipeline_provider, streamed_reply
+from tests.providers.family_support import FAMILIES, gemini_chunk
+from tests.providers.golden_support import Wire, pipeline_provider, sse_response, streamed_reply
+from tests.public_fetch_helpers import public_dns, serve_routes
+from tests.support.common import requires_linux
+from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -56,6 +73,17 @@ def _config(**agent: object) -> dict[str, Any]:
         "defaults": {"allow_shell_without_worker": True},
         "agents": {"coder": {"display_name": "Coder", "tools": ["shell", "file"], **agent}},
     }
+
+
+def _path_options(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, form: str) -> dict[str, str | Path]:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    paths = {"storage": tmp_path / "storage", "config_dir": tmp_path / "cfg", "workdir": tmp_path}
+    if form == "relative":
+        return {key: str(path.relative_to(tmp_path)) for key, path in paths.items()}
+    if form == "tilde":
+        return {key: f"~/{path.relative_to(tmp_path)}" for key, path in paths.items()}
+    return {key: str(path) if form in ("absolute", key) else path for key, path in paths.items()}
 
 
 def _install(monkeypatch: pytest.MonkeyPatch, *steps: object) -> ScriptedProvider:
@@ -180,12 +208,14 @@ async def test_run_turn_delegates_to_itself(tmp_path: Path, workdir: Path, monke
         prompt="go",
         storage=storage,
         workdir=workdir,
+        max_model_calls=2,
     )
 
     assert (result.text, result.tool_calls) == ("done", 1)
+    assert (result.stop_reason, result.model_calls) == ("completed", 2)
     assert len(provider.requests) == 4
     assert _last_tool_result(provider.requests[2]).splitlines()[-1] == str(workdir)
-    assert _last_tool_result(provider.requests[3]).startswith("the child's answer")
+    assert json.loads(_last_tool_result(provider.requests[3]))["result"] == "the child's answer"
     assert _files(workdir) == []
     assert any(name.endswith("/run.json") for name in _files(storage))
 
@@ -213,7 +243,7 @@ async def test_cancellation_stops_shell_children(
 ) -> None:
     """Cancelling the call during a long shell command raises promptly and leaves no process running."""
     marker = f"sleep 613.{int(in_subagent)}25"
-    shell = [("run_shell_command", {"args": marker, "timeout": 900})]
+    shell = [("run_shell_command", {"args": marker, "kill_after": 900})]
     steps = [[("run_subagent", {"agent_name": "coder", "task": "wait"})], shell] if in_subagent else [shell]
     _install(monkeypatch, *steps)
     turn = asyncio.create_task(
@@ -302,7 +332,6 @@ def _credentialed_storage(tmp_path: Path, config: dict[str, Any]) -> None:
             "semantic memory_search needs a running MindRoom",
             id="semantic-memory",
         ),
-        pytest.param(lambda c, p: c.update(plugins=[_plugin(p)]), "plugins need a running MindRoom", id="plugins"),
         pytest.param(
             lambda c, _p: (
                 c.update(knowledge_graph={"model": "default"}) or c["agents"]["coder"].update(knowledge_graph=True)
@@ -371,7 +400,7 @@ async def test_workdir_is_shell_cwd_and_file_base(
     shell_result = next(message for message in provider.requests[1].messages if message.role == "tool")
     assert str(shell_result.content).splitlines()[-1] == str(workdir)
     assert _files(workdir) == ["a.txt"]
-    assert (storage / "agents" / "coder" / "sessions" / "coder.db").is_file()
+    assert (storage / "agent_state" / "agents" / "coder" / "sessions" / "coder.db").is_file()
     # The system prompt leaves out its notes on writing into the workspace, since the tools resolve relative paths in
     # the workdir; the shell's description is checked beside a profile it writes.
     system = _sent(provider.requests[0], "system")
@@ -517,7 +546,7 @@ async def test_shell_redirect_receipt_names_the_saved_file(
     storage = tmp_path / "storage"
     await run_turn(_config(), agent="coder", prompt="go", storage=storage, workdir=workdir)
 
-    receipt = json.loads(_last_tool_result(provider.requests[1]))["mindroom_tool_output"]
+    receipt = ast.literal_eval(_last_tool_result(provider.requests[1]))["mindroom_tool_output"]
     saved = storage / "agents" / "coder" / "workspace" / "mindroom_tool_outputs" / "out.txt"
     assert receipt["path"] == str(saved.resolve())
     assert saved.read_text().endswith("1\n2\n3\n")
@@ -529,6 +558,53 @@ def test_shell_output_destination_keeps_the_workdir_flag_across_the_supervisor()
     destination = ShellOutputDestination(workspace_root="/w", path="out.txt", max_bytes=1, tools_use_workdir=True)
 
     assert ShellOutputDestination.from_payload(dataclasses.asdict(destination)) == destination
+
+
+@pytest.mark.parametrize("form", ["path", "absolute", "relative", "tilde", "storage", "config_dir", "workdir"])
+def test_validate_config_accepts_path_forms(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, form: str) -> None:
+    """Validation accepts path spellings interchangeably, including for a config-relative plugin."""
+    config_dir = tmp_path / "cfg"
+    config_dir.mkdir()
+    _plugin(config_dir)
+    config = _config()
+    config["plugins"] = [{"path": "./plugin", "required": True}]
+    validated = validate_config(config, agent="coder", **_path_options(tmp_path, monkeypatch, form))
+    assert set(validated.agents) == {"coder"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entrypoint", ["run_turn", "run_agent", "run_team", "session"])
+@pytest.mark.parametrize("form", ["path", "relative", "tilde"])
+async def test_headless_turn_accepts_path_forms(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    entrypoint: str,
+    form: str,
+) -> None:
+    """Each SDK turn binds the same canonical paths for its tools and runtime."""
+
+    async def check_paths() -> None:
+        context = get_detached_requester_context()
+        assert context is not None
+        assert context.runtime_paths.config_path == tmp_path / "cfg" / "config.yaml"
+        assert context.runtime_paths.config_dir == tmp_path / "cfg"
+        assert context.runtime_paths.storage_root == tmp_path / "storage"
+        assert current_tool_workdir() == tmp_path
+
+    install_model_providers(monkeypatch, {"default": ScriptedModel([[Await(check_paths), *answer("done")]])})
+    options = _path_options(tmp_path, monkeypatch, form)
+    config = _config()
+    if entrypoint == "run_turn":
+        result = await run_turn(config, agent="coder", prompt="go", **options)
+    elif entrypoint == "run_agent":
+        result = await headless.run_agent("go", model="scripted", **options)
+    elif entrypoint == "run_team":
+        config["teams"] = {"crew": {"display_name": "Crew", "role": "Plan", "agents": ["coder"]}}
+        result = await headless.run_team(config, team="crew", prompt="go", **options)
+    else:
+        async with HeadlessSession(config, agent="coder", **options) as session:
+            result = await session.send("go")
+    assert (result.completed, result.text) == (True, "done")
 
 
 def test_validate_config_returns_the_config_or_names_every_problem(tmp_path: Path) -> None:
@@ -545,6 +621,19 @@ def test_validate_config_returns_the_config_or_names_every_problem(tmp_path: Pat
     ]
 
 
+def test_validate_config_preserves_postgres_settings_without_storage() -> None:
+    """Only a running invocation may override storage; preflight preserves the configured target."""
+    session_storage = {
+        "backend": "postgres",
+        "postgres_schema": "headless_sessions",
+        "expected_generation": "12345678-1234-5678-9abc-0123456789ab",
+    }
+
+    validated = validate_config(_config() | {"session_storage": session_storage}, agent="coder")
+
+    assert validated.session_storage.model_dump(exclude_unset=True) == session_storage
+
+
 # A program that imports MindRoom as a library: argv is its structlog setup, a plugin directory, and a storage.
 _LIBRARY_PROGRAM = """
 import sys
@@ -555,7 +644,7 @@ import structlog
 if sys.argv[1] == "structlog":
     structlog.configure(wrapper_class=structlog.stdlib.BoundLogger, logger_factory=structlog.stdlib.LoggerFactory())
 
-from mindroom.headless import HeadlessConfigError, validate_config
+from mindroom.headless import validate_config
 from mindroom.logging_config import get_logger
 
 config = {
@@ -564,10 +653,7 @@ config = {
     "agents": {"coder": {"display_name": "Coder"}},
     "plugins": [sys.argv[2]],
 }
-try:
-    validate_config(config, agent="coder", storage=Path(sys.argv[3]))
-except HeadlessConfigError:
-    pass
+validate_config(config, agent="coder", storage=Path(sys.argv[3]))
 
 
 def fail(extra_header):
@@ -703,6 +789,48 @@ async def test_subagent_redirect_receipt_names_the_saved_file(
     assert _files(workdir) == []
 
 
+@pytest.mark.asyncio
+async def test_failed_subagent_keeps_requested_output_file(
+    tmp_path: Path,
+    workdir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The parent sees a failed direct child's error and ID, not a receipt for its requested report."""
+
+    async def fail_child() -> None:
+        message = "Could not generate the report."
+        raise ProviderError(message, provider="Synthetic")
+
+    call = tool_call(
+        "run_subagent",
+        "report",
+        agent_name="coder",
+        task="Write report",
+        mindroom_output_path="report.txt",
+    )
+    model = ScriptedModel([calls(call), [Await(fail_child)], answer("done")])
+    install_model_providers(monkeypatch, {"default": model})
+    storage = tmp_path / "storage"
+    report = storage / "agents" / "coder" / "workspace" / "mindroom_tool_outputs" / "report.txt"
+    report.parent.mkdir(parents=True)
+    report.write_text("existing report")
+
+    result = await run_turn(
+        _config(delegate_to=["coder"]),
+        agent="coder",
+        prompt="go",
+        storage=storage,
+        workdir=workdir,
+    )
+
+    assert result.completed
+    assert report.read_text() == "existing report"
+    [reply] = [message for message in model.requests[-1].messages if message.role == "tool"]
+    assert reply.tool_call_error is True
+    assert "Could not generate the report." in str(reply.content)
+    assert "Subagent ID: " in str(reply.content)
+
+
 _PROFILE = "---\ndescription: A helper\n---\nYou are HELPER-PROFILE.\n"
 
 
@@ -722,7 +850,7 @@ class _FollowsTheWorkspacePath(ScriptedProvider):
             path = f"{self.root}subagents/helper.md"
             self.steps = [[("write_file", {"path": path, "content": _PROFILE})], *self.steps]
         if len(self.requests) == 3:
-            record = re.search(r"record: (?:\w+:)?(\S+)", _last_tool_result(request))
+            record = re.search(r"record: (?:\w+:)?(\S+)", json.loads(_last_tool_result(request))["receipt"])
             self.steps.insert(0, [("read_file", {"path": f"{record.group(1) if record else ''}/run.json"})])
         async for event in super().stream(request):
             yield event
@@ -743,7 +871,7 @@ async def test_a_profile_and_a_record_are_found_where_the_prompt_says(
 
     assert provider.root == f"{storage.resolve() / 'agents' / 'coder' / 'workspace'}/"
     assert "You are HELPER-PROFILE." in _sent(provider.requests[2], "system")
-    assert _last_tool_result(provider.requests[3]).startswith("ran")
+    assert json.loads(_last_tool_result(provider.requests[3]))["result"] == "ran"
     assert json.loads(_unnumbered(_last_tool_result(provider.requests[4])))["status"] == "completed"
     assert _files(workdir) == []
 
@@ -775,7 +903,7 @@ async def test_a_profile_the_shell_writes_to_its_workspace_variable_runs_beside_
     workspace = storage.resolve() / "agents" / "coder" / "workspace"
     assert _last_tool_result(provider.requests[1]).splitlines()[-2:] == [str(workdir.resolve()), str(workspace)]
     assert "You are HELPER-PROFILE." in _sent(provider.requests[2], "system")
-    assert _last_tool_result(provider.requests[3]).startswith("ran")
+    assert json.loads(_last_tool_result(provider.requests[3]))["result"] == "ran"
     assert _files(workdir) == []
 
 
@@ -785,7 +913,7 @@ class _ReadsTheReceiptRecord(ScriptedProvider):
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         if len(self.requests) == 2:
-            record = re.search(r"record: (?:\w+:)?(\S+)", _last_tool_result(request))
+            record = re.search(r"record: (?:\w+:)?(\S+)", json.loads(_last_tool_result(request))["receipt"])
             self.steps.insert(0, [("read_file", {"path": f"{record.group(1) if record else ''}/run.json"})])
         async for event in super().stream(request):
             yield event
@@ -858,6 +986,7 @@ async def test_an_authored_matrix_identity_still_opens_the_headless_one(
     assert "I am Coder (not available in a headless run)." in system
     assert "You are Coder, the MindRoom agent `coder`, answering a prompt from another program." in system
     assert "OpenAI-compatible" not in system
+    assert "`role: body`" not in system
 
 
 @pytest.mark.asyncio
@@ -977,6 +1106,96 @@ def _model_server(monkeypatch: pytest.MonkeyPatch, route: str, *replies: _Reply 
     return wire
 
 
+@pytest.mark.asyncio
+async def test_a_headless_cutoff_on_the_last_model_request_is_a_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An empty cutoff must fail the reply when there is no request left to correct it."""
+    cutoff = TurnCompleted(
+        message=Message(role="assistant", reasoning_content="Thinking..."),
+        stop_reason="output_limit",
+    )
+    model = ScriptedModel([[cutoff]])
+    install_model_providers(monkeypatch, {"default": model})
+
+    async with HeadlessSession(_config(), agent="coder", storage=tmp_path / "storage", workdir=tmp_path) as session:
+        result = await session.send("Check the result.", max_model_calls=1)
+
+    assert result.failed
+    assert not result.completed
+    assert result.stop_reason == "error"
+    assert result.model_calls == len(model.requests) == 1
+    assert result.error is not None
+    assert "while reasoning" in result.error.message
+    assert result.run_metadata["io.mindroom.ai_run"]["error"]["code"] == "output_limit"
+
+
+@pytest.mark.asyncio
+async def test_a_headless_failure_replays_the_exact_claude_prefix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An error after a corrective request keeps that request's wire prefix, including its earlier signed thought."""
+    completed_call = claude_message(
+        [
+            {"type": "thinking", "thinking": "Check first.", "signature": "test-signature"},
+            {"type": "tool_use", "id": "toolu_check", "name": "run_shell_command", "input": {"args": "printf ready"}},
+        ],
+        stop_reason="tool_use",
+    )
+    cut_off = claude_message(
+        [
+            {"type": "thinking", "thinking": "Too long.", "signature": "discarded-signature"},
+        ],
+        stop_reason="max_tokens",
+    )
+    failed = sse_response(
+        [
+            {"type": "message_start", "message": claude_message([]) | {"stop_reason": None}},
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Still checking."}},
+            {"type": "error", "error": {"type": "api_error", "message": "Server failed"}},
+        ],
+        named=True,
+    )
+    wire = Wire(
+        streamed_reply(completed_call),
+        streamed_reply(cut_off),
+        failed,
+        _wire_reply("anthropic", "Continued.", 4),
+    )
+    monkeypatch.setattr(model_http_client, "_loop_client", lambda: wire.client)
+    config = _config()
+    model = _HEADER_ROUTES["anthropic"]
+    # Cache breakpoint placement changes with the request; compare the wire prompt without those hints.
+    config["models"]["default"] = {
+        **model,
+        "extra_kwargs": {**model["extra_kwargs"], "cache_system_prompt": False},
+    }
+
+    async with HeadlessSession(config, agent="coder", storage=tmp_path / "storage", workdir=tmp_path) as session:
+        first = await session.send("Check the result.")
+        second = await session.send("Continue.")
+
+    assert first.failed
+    assert not first.completed
+    assert first.stop_reason == "error"
+    assert first.run_metadata["io.mindroom.ai_run"]["status"] == "error"
+    assert first.run_metadata["io.mindroom.ai_run"]["usage"]["input_tokens"] == 120
+    assert first.error is not None
+    assert first.error.type == "provider_unavailable"
+    assert second.text == "Continued."
+    assert len(wire.requests) == 4
+    sent, replayed = wire.body(2)["messages"], wire.body(3)["messages"]
+    assert "test-signature" in json.dumps(sent)
+    assert "discarded-signature" not in json.dumps(sent)
+    assert "Keep reasoning brief" in json.dumps(sent)
+    assert json.dumps(replayed[: len(sent)]) == json.dumps(sent)
+    assert [turn["role"] for turn in replayed[len(sent) :]] == ["assistant", "user"]
+    assert FAILED_TURN_NOTE in json.dumps(replayed[-2])
+
+
 def _continue_first_subagent(body: str) -> _Reply:
     """Continue the subagent whose receipt the lead's request holds."""
     match = re.search(r"Subagent ID: (\w+)", body)
@@ -1070,6 +1289,36 @@ async def test_requests_carry_the_authored_headers_without_request_headers(
 
 
 @pytest.mark.asyncio
+async def test_gemini_headless_headers_overlay_client_and_generation_options(tmp_path: Path) -> None:
+    """A bound turn overrides both authored layers without changing the unbound turn's headers."""
+    wire = Wire(lambda _: sse_response([gemini_chunk({"text": "done"}, finish=True)]))
+    async with httpx.AsyncClient(transport=wire.transport) as client:
+        config = _config()
+        config["models"]["default"] = {
+            **FAMILIES["gemini"].config,
+            "extra_kwargs": {
+                "client_params": {
+                    "http_options": {
+                        "httpx_async_client": client,
+                        "headers": {"X-Run": "client", "x-static": "kept"},
+                    },
+                },
+                "generation_config": {"http_options": {"headers": {"x-dropped": "old"}}},
+                "generative_model_kwargs": {"httpOptions": {"headers": {"x-RUN": "authored", "X-Extra": "kept"}}},
+            },
+        }
+        storage = tmp_path / "storage"
+        bound = await run_turn(config, agent="coder", prompt="go", storage=storage, request_headers=_run_headers)
+        unbound = await run_turn(config, agent="coder", prompt="go", storage=storage)
+    assert bound.text == unbound.text == "done"
+    assert [request.headers.get_list("x-run") for request in wire.requests] == [["lead"], ["authored"]]
+    assert [request.headers.get("x-agent") for request in wire.requests] == ["coder", None]
+    for request in wire.requests:
+        assert (request.headers["x-static"], request.headers["x-extra"]) == ("kept", "kept")
+        assert "x-dropped" not in request.headers
+
+
+@pytest.mark.asyncio
 async def test_compaction_request_carries_headers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A subagent that calls compact_context sends its mid-turn summary request with that subagent's headers."""
     wire = _model_server(
@@ -1100,19 +1349,420 @@ async def test_compaction_request_carries_headers(tmp_path: Path, monkeypatch: p
 @pytest.mark.asyncio
 async def test_headers_not_sent_to_other_hosts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A media URL the route does not send is downloaded without the run's headers, which only the model request reads."""
-    media = Wire(httpx.Response(200, headers={"content-type": "application/pdf"}, content=b"%PDF-1.4\n%%EOF\n"))
-    monkeypatch.setattr(model_http_client, "_loop_client", lambda: media.client)
+    public_dns(monkeypatch)
+    monkeypatch.setattr(model_proxy, "get_environment_proxies", dict)
+    monkeypatch.setattr(model_http_client, "_loop_client", lambda: pytest.fail("Unexpected use of the model client"))
+    media_url = "https://media.example/report.pdf"
+    media_requests = serve_routes(
+        monkeypatch,
+        {media_url: httpx.Response(200, headers={"content-type": "application/pdf"}, content=b"%PDF-1.4\n%%EOF\n")},
+    )
     family = FAMILIES["openai_chat"]
     wire = Wire(family.reply())
     headers = Mock(return_value={"x-run": "lead"})
-    file = File(url="https://media.example/report.pdf")
+    file = File(url=media_url)
     with bind_request_headers(headers):
         await complete(
             pipeline_provider(family.adapter(tmp_path, wire)),
             ModelRequest(messages=[Message(role="user", content="Read it.", files=[file])]),
         )
 
-    (download,) = media.requests
+    (download,) = media_requests
     assert (download.url.host, download.headers.get("x-run")) == ("media.example", None)
     assert [request.headers.get("x-run") for request in wire.requests] == ["lead"]
     headers.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("output", ["valid", "invalid", "partial"])
+async def test_structured_reply_at_the_cost_cap(monkeypatch: pytest.MonkeyPatch, output: str) -> None:
+    """An accepted final answer still needs validation; a tool-batch cutoff is not a final answer."""
+    config = _config()
+    config["models"]["default"] = priced_model()
+    text = '{"count":2}' if output == "valid" else '{"count":"draft"}'
+    metrics = usage(100_000, 0)
+    turn = (
+        calls(tool_call("run_shell_command", "work", args="echo 2"), content=text, metrics=metrics)
+        if output == "partial"
+        else answer(text, metrics)
+    )
+    model = ScriptedModel([turn], identity=ModelIdentity(id="scripted", provider="OpenAI"))
+    install_model_providers(monkeypatch, {"default": model})
+    result = await run_turn(config, agent="coder", prompt="Count", max_cost_usd=0.1, schema=COUNT_SCHEMA)
+
+    assert result.text == text
+    assert result.model_calls == 1
+    if output == "invalid":
+        assert (result.failed, result.completed, result.stop_reason) == (True, False, "error")
+        assert result.error is not None
+        assert result.error.type == "invalid_structured_output"
+        assert result.parsed is None
+    else:
+        assert (result.completed, result.stop_reason) == (True, "max_cost_usd")
+        assert result.parsed == ({"count": 2} if output == "valid" else None)
+
+
+@pytest.mark.asyncio
+async def test_structured_reply_at_cost_cap_ignores_earlier_draft(monkeypatch: pytest.MonkeyPatch) -> None:
+    """At the cost cap, parse the final answer without losing the earlier streamed text."""
+    config = _config()
+    config["models"]["default"] = priced_model()
+    draft = '```json\n{"count": 1}\n```'
+    final = '{"count": 2}'
+    metrics = usage(50_000, 0)
+    model = ScriptedModel(
+        [
+            calls(tool_call("run_shell_command", "work", args="echo 2"), content=draft, metrics=metrics),
+            answer(final, metrics),
+        ],
+        identity=ModelIdentity(id="scripted", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    result = await run_turn(config, agent="coder", prompt="Count", max_cost_usd=0.1, schema=COUNT_SCHEMA)
+
+    assert (result.stop_reason, result.model_calls, result.tool_calls) == ("max_cost_usd", 2, 1)
+    assert result.parsed == {"count": 2}
+    assert result.text == f"{draft}\n\n{final}"
+
+
+@pytest.mark.asyncio
+async def test_parallel_subagents_stop_at_the_child_pool_and_leave_root_synthesis(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent siblings get tool-free wrap-ups; a follow-up cannot run after spending their pool."""
+    config = _config(delegate_to=["a", "b"])
+    config["models"] = {"default": priced_model(), "a": priced_model("a"), "b": priced_model("b")}
+    config["agents"].update({name: {"display_name": name, "model": name, "tools": ["shell"]} for name in ("a", "b")})
+    marker = tmp_path / "wrap-up-tool-ran"
+    meet = asyncio.Barrier(2)
+    left_wrap = asyncio.Event()
+
+    async def siblings_admitted() -> None:
+        async with asyncio.timeout(5):
+            await meet.wait()
+
+    async def left_wrapping() -> None:
+        left_wrap.set()
+
+    left = ScriptedModel(
+        [
+            [
+                Await(siblings_admitted),
+                *calls(tool_call("run_shell_command", "left", args="printf left"), metrics=usage(380_000, 0)),
+            ],
+            [
+                Await(left_wrapping),
+                *calls(
+                    tool_call("run_shell_command", "wrap", args=f"echo ran > {shlex.quote(str(marker))}"),
+                    content="left partial",
+                    metrics=usage(40_000, 0),
+                ),
+            ],
+        ],
+        identity=ModelIdentity(id="a", provider="OpenAI"),
+    )
+    right = ScriptedModel(
+        [
+            [
+                Await(siblings_admitted),
+                Await(left_wrap.wait),
+                # Even before left's wrap-up is charged, the siblings have spent their shared pool.
+                *calls(tool_call("run_shell_command", "right", args="printf right"), metrics=usage(380_000, 0)),
+            ],
+            answer("right partial", usage(10_000, 0)),
+        ],
+        identity=ModelIdentity(id="b", provider="OpenAI"),
+    )
+    lead = ScriptedModel(
+        [
+            calls(
+                *(
+                    tool_call("run_subagent", name, agent_name=name, task="Investigate", title="Investigate task")
+                    for name in ("a", "b")
+                ),
+                metrics=usage(20_000, 0),
+            ),
+            calls(tool_call("continue_subagent", "follow", subagent_id="a" * 32, message="More")),
+            answer("Combined findings", usage(100_000, 0)),
+        ],
+        identity=ModelIdentity(id="scripted", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": lead, "a": left, "b": right})
+
+    result = await run_turn(config, agent="coder", prompt="Investigate", max_cost_usd=1)
+
+    assert (result.stop_reason, result.text) == ("completed", "Combined findings")
+    assert len(left.requests) == len(right.requests) == 2
+    assert "run_shell_command" in offered_tools(left.requests[0])
+    assert not marker.exists()
+    for request in (left.requests[1], right.requests[1]):
+        assert not request.tools
+        assert "synthesize your partial findings" in _sent(request, "user")
+    assert "left partial" in _sent(lead.requests[1], "tool")
+    refusal = json.loads(_last_tool_result(lead.requests[-1]))["budget_stopped"]
+    assert refusal["limiting_scope"] == "child_pool"
+    assert refusal["can_admit_children"] is False
+    assert "guidance" not in refusal
+    status = result.run_metadata["run_cost_budget"]
+    assert status["child_spend_usd"] == pytest.approx(0.81)
+    assert status["run_spend_usd"] == pytest.approx(0.93)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("standalone_child", [False, True])
+async def test_child_request_is_charged_before_grandchild_admission(
+    monkeypatch: pytest.MonkeyPatch,
+    standalone_child: bool,
+) -> None:
+    """A completed request cannot spend the pool and then start another agent from its tool batch."""
+    config = _config(delegate_to=["child"])
+    config["models"] = {name: priced_model(name) for name in ("default", "child", "grandchild")}
+    config["agents"].update(
+        child={"display_name": "Child", "model": "child", "delegate_to": ["grandchild"]},
+        grandchild={"display_name": "Grandchild", "model": "grandchild"},
+    )
+    lead = ScriptedModel(
+        [
+            calls(
+                tool_call(
+                    "run_subagent",
+                    "child",
+                    agent_name="child",
+                    task="Look",
+                    max_cost_usd=0.1 if standalone_child else None,
+                ),
+                metrics=usage(50_000, 0),
+            ),
+            answer("Synthesized", usage(30_000, 0)),
+        ],
+        identity=ModelIdentity(id="default", provider="OpenAI"),
+    )
+    child = ScriptedModel(
+        [
+            calls(
+                tool_call("run_subagent", "grandchild", agent_name="grandchild", task="Look"),
+                metrics=usage(110_000 if standalone_child else 800_000, 0),
+            ),
+            answer("Partial findings"),
+        ],
+        identity=ModelIdentity(id="child", provider="OpenAI"),
+    )
+    grandchild = ScriptedModel(
+        [answer("Grandchild answer", usage(200_000, 0))],
+        identity=ModelIdentity(id="grandchild", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": lead, "child": child, "grandchild": grandchild})
+
+    result = await run_turn(config, agent="coder", prompt="Go", max_cost_usd=None if standalone_child else 1)
+
+    assert not grandchild.requests
+    assert (result.stop_reason, result.text) == ("completed", "Synthesized")
+    if standalone_child:
+        assert len(child.requests) == 1
+        assert json.loads(_last_tool_result(lead.requests[-1]))["budget_stopped"]["child_spend_usd"] == pytest.approx(
+            0.11,
+        )
+        return
+    refusal = json.loads(_last_tool_result(child.requests[-1]))["budget_stopped"]
+    assert refusal["child_spend_usd"] == pytest.approx(0.8)
+    assert refusal["run_remaining_usd"] == pytest.approx(0.15)
+    assert refusal["limiting_scope"] == "child_pool"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("tokens", "wraps"), [(95_000, True), (100_000, False)])
+@pytest.mark.parametrize("lead_limit", [None, 1.0], ids=["standalone", "shared"])
+async def test_standalone_child_wraps_only_below_its_hard_cap(
+    monkeypatch: pytest.MonkeyPatch,
+    tokens: int,
+    wraps: bool,
+    lead_limit: float | None,
+) -> None:
+    """An uncapped lead's $0.10 child can synthesize tool-free at $0.095 but cannot request again at $0.10."""
+    config = _config(delegate_to=["coder"])
+    config["models"]["worker"] = priced_model("worker")
+    lead = ScriptedModel(
+        [calls(tool_call("run_subagent", "child", task="Look", model="worker", max_cost_usd=0.10)), answer("Done")],
+        identity=ModelIdentity(id="default", provider="OpenAI"),
+    )
+    worker = ScriptedModel(
+        [
+            calls(tool_call("run_shell_command", "probe", args="echo probe"), metrics=usage(tokens, 0)),
+            answer("Partial", usage(3_000, 0)),
+        ],
+        identity=ModelIdentity(id="worker", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": lead, "worker": worker})
+
+    assert (await run_turn(config, agent="coder", prompt="Look", max_cost_usd=lead_limit)).text == "Done"
+
+    assert [bool(request.tools) for request in worker.requests] == ([True, False] if wraps else [True])
+    report = json.loads(_last_tool_result(lead.requests[-1]))
+    stop = report["budget_stopped"]
+    assert stop["limiting_scope"] == "explicit_cap"
+    assert stop["explicit_cap_usd"] == 0.10
+    assert stop["explicit_spend_usd"] == pytest.approx(tokens / 1_000_000)
+    assert stop["explicit_remaining_usd"] == pytest.approx(max(0, 0.10 - tokens / 1_000_000))
+    assert stop["can_admit_children"] is True
+    settled = (tokens + (3_000 if wraps else 0)) / 1_000_000
+    assert stop["child_spend_usd"] == pytest.approx(settled)
+    if lead_limit is None:
+        assert stop["child_remaining_usd"] is None
+        assert not {"run_cap_usd", "run_spend_usd", "run_remaining_usd", "child_pool_cap_usd"} & stop.keys()
+    else:
+        assert stop["run_cap_usd"] == lead_limit
+        assert stop["run_spend_usd"] == pytest.approx(settled)
+        assert stop["run_remaining_usd"] == pytest.approx(lead_limit - settled)
+        assert stop["child_remaining_usd"] == pytest.approx(0.75 * lead_limit - settled)
+    assert ("Partial" in report["result"]) is wraps
+
+
+@pytest.mark.asyncio
+async def test_session_and_per_send_cost_limits_both_apply(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The final text is kept at the cap, and a spent session cannot launch another model request."""
+    model = ScriptedModel(
+        [answer("First", usage(200_000, 0)), answer("Second", usage(300_000, 0))],
+        identity=ModelIdentity(id="scripted", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    async with HeadlessSession.from_agent(model=priced_model(), max_cost_usd=0.5) as session:
+        first = await session.send("First", max_cost_usd=0.1)
+        second = await session.send("Second", max_cost_usd=1)
+        stopped = await session.send("Do not start")
+
+    assert (first.text, first.stop_reason) == ("First", "max_cost_usd")
+    assert (second.text, second.stop_reason) == ("Second", "max_cost_usd")
+    assert (stopped.stop_reason, stopped.model_calls) == ("max_cost_usd", 0)
+    assert stopped.run_metadata["run_cost_budget"]["run_spend_usd"] == pytest.approx(0.5)
+    assert len(model.requests) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("session_fraction", "send_limit", "send_fraction"),
+    [(0.75, None, 0.1), (0.1, None, 1.0), (0.75, 10, 0.1)],
+)
+async def test_send_fraction_applies_under_the_session_cap(
+    monkeypatch: pytest.MonkeyPatch,
+    session_fraction: float,
+    send_limit: float | None,
+    send_fraction: float,
+) -> None:
+    """A send can tighten the child reserve, but neither a larger cap nor a larger fraction loosens it."""
+    config = _config(delegate_to=["coder"])
+    config["models"]["default"] = priced_model()
+    model = ScriptedModel(
+        [
+            calls(tool_call("run_subagent", "child", task="Look")),
+            calls(tool_call("run_shell_command", "work", args="echo work"), metrics=usage(250_000, 0)),
+            answer("Child findings"),
+            answer("Final synthesis"),
+        ],
+        identity=ModelIdentity(id="scripted", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    async with HeadlessSession(
+        config,
+        agent="coder",
+        max_cost_usd=1,
+        child_budget_fraction=session_fraction,
+    ) as session:
+        result = await session.send("Go", max_cost_usd=send_limit, child_budget_fraction=send_fraction)
+
+    assert not model.requests[2].tools
+    assert result.text == "Final synthesis"
+    assert "budget_stopped" in _last_tool_result(model.requests[-1])
+
+
+@pytest.mark.asyncio
+async def test_unpriced_model_warns_and_reports_unknown_spend(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A budget does not crash unpriced mock models or report their cost as known."""
+    _install(monkeypatch, "Unpriced answer")
+    result = await run_turn(_config(), agent="coder", prompt="Hi", max_cost_usd=1)
+    assert result.text == "Unpriced answer"
+    assert result.run_metadata["run_cost_budget"]["cost_unknown"] is True
+    assert "headless_cost_budget_unpriced_model" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_headless_session_uses_the_supplied_budgets(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Passing a ledger shares its cap and fraction; an already expired wall window remains advisory."""
+    budget = RunCostBudget(1, 0.35)
+    wall = WallTimeBudget(time.monotonic() - 2, 1)
+    with pytest.raises(ValueError, match="either max_cost_usd or cost_budget"):
+        HeadlessSession.from_agent(model=priced_model(), max_cost_usd=1, cost_budget=budget)
+
+    async def check_scope() -> None:
+        assert current_run_cost_budget() is budget
+        assert current_wall_time_budget() is wall
+
+    model = ScriptedModel(
+        [[Await(check_scope), *answer("Done")]],
+        identity=ModelIdentity(id="scripted", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    async with HeadlessSession.from_agent(model=priced_model(), cost_budget=budget, wall_budget=wall) as session:
+        assert (await session.send("First")).text == "Done"
+        budget.record_observed_total_usd(1.1)
+        stopped = await session.send("Second")
+    assert (stopped.model_calls, stopped.stop_reason) == (0, "max_cost_usd")
+    assert current_run_cost_budget() is current_wall_time_budget() is None
+
+
+@pytest.mark.asyncio
+async def test_capped_send_stops_its_child_when_the_host_ledger_is_exhausted(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A child in a capped send honors the host cap beyond the supplied session ledger."""
+    config = _config(delegate_to=["coder"])
+    config["models"] = {"default": priced_model(), "worker": priced_model("worker")}
+    host = RunCostBudget(1)
+    session_budget = host.for_send(0.8, 0.75)
+
+    async def observe_host_spend() -> None:
+        send_budget = current_run_cost_budget()
+        assert send_budget is not None
+        assert send_budget is not session_budget
+        send_budget.record_observed_total_usd(1.1)
+
+    lead = ScriptedModel([calls(tool_call("run_subagent", "child", task="Look", model="worker"))])
+    worker = ScriptedModel(
+        [
+            [Await(observe_host_spend), *calls(tool_call("run_shell_command", "work", args="echo work"))],
+            answer("Unnecessary request", usage(50_000, 0)),
+        ],
+        identity=ModelIdentity(id="worker", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": lead, "worker": worker})
+    async with HeadlessSession(config, agent="coder", cost_budget=session_budget) as session:
+        result = await session.send("Go", max_cost_usd=0.5)
+
+    assert len(worker.requests) == 1
+    assert (result.model_calls, result.stop_reason) == (1, "max_cost_usd")
+    assert host.total_spend_usd == pytest.approx(1.1)
+
+
+@pytest.mark.asyncio
+async def test_budget_hard_stops_child_without_spending_a_wrap_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The lead's tool-request charge counts before delegation; at 90% there is no wrap-up."""
+    config = _config(delegate_to=["coder"])
+    config["models"]["default"] = priced_model()
+    model = ScriptedModel(
+        [
+            calls(tool_call("run_subagent", "child", task="Look", max_cost_usd=0.01), metrics=usage(890_000, 0)),
+            calls(tool_call("run_shell_command", "probe", args="echo probe"), metrics=usage(20_000, 0)),
+            answer("Synthesized", usage(20_000, 0)),
+        ],
+        identity=ModelIdentity(id="scripted", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": model})
+
+    result = await run_turn(config, agent="coder", prompt="Go", max_cost_usd=1)
+
+    assert (result.stop_reason, result.text, result.model_calls) == ("completed", "Synthesized", 2)
+    assert len(model.requests) == 3
+    refusal = json.loads(_last_tool_result(model.requests[-1]))["budget_stopped"]
+    assert refusal["limiting_scope"] == "explicit_cap"
+    assert "guidance" not in refusal

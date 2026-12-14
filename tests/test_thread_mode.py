@@ -21,7 +21,6 @@ from mindroom.config.models import ModelConfig, RouterConfig
 from mindroom.constants import (
     PER_FIRE_THREAD_ROOT_EVENT_ID_KEY,
     PER_FIRE_THREAD_ROOT_KEY,
-    ROUTE_EVENT_TYPE,
     ROUTER_AGENT_NAME,
     SOURCE_KIND_KEY,
     resolve_runtime_paths,
@@ -31,22 +30,27 @@ from mindroom.delivery_gateway import SendTextRequest
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_source import HOOK_DISPATCH_SOURCE_KIND, SCHEDULED_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
-from mindroom.event_journal import EventClass, EventKind
+from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.conversation_hydration import HYDRATED_PROMPT_WINDOW_MESSAGES
 from mindroom.matrix.conversation_reads import ConversationReader
 from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE
 from mindroom.message_target import MessageTarget
 from mindroom.room_settings import MODEL, THREAD_MODE, refresh_room_setting, resolve_room_setting
 from mindroom.router.relay import execute_router_relay
 from mindroom.routing_judgment import ResponderSelection
 from mindroom.session_ids import create_session_id
-from mindroom.streaming import StreamingResponse, send_streaming_response
-from mindroom.tool_jobs.conversation import ConversationKey
+from mindroom.streaming import _StreamingResponse, send_streaming_response
+from mindroom.thread_utils import RoomMentionAnalysis
+from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.follow_ups import follow_up_event
 from mindroom.turn_record import TurnRecord
+from mindroom.turn_restrictions import TurnRestrictions
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
@@ -58,23 +62,25 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
     from mindroom.bot import AgentBot
-    from mindroom.event_journal import ConversationPage
+    from mindroom.event_journal.models import ConversationPage
 
-from tests.conftest import (
-    TEST_PASSWORD,
+from tests.room_settings_helpers import RoomStateHomeserver, set_room_model_override
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
-    delivered_matrix_event,
-    install_runtime_journal_support,
-    install_send_response_mock,
     make_conversation_reader_mock,
     make_relation_lookup,
     runtime_paths_for,
+)
+from tests.streaming_helpers import FakeReplyRecords
+from tests.support.common import TEST_PASSWORD
+from tests.support.delivery import delivered_matrix_event
+from tests.support.turn_deps import (
+    install_runtime_journal_support,
     sync_bot_runtime_state,
     unwrap_extracted_collaborator,
     wrap_extracted_collaborators,
 )
-from tests.room_settings_helpers import RoomStateHomeserver, set_room_model_override
-from tests.streaming_helpers import FakeReplyRecords
+from tests.support.turn_mocks import install_send_response_mock
 from tests.threading_helpers import seed_thread_history
 
 
@@ -165,9 +171,10 @@ def _streaming_response(
     room_mode: bool = False,
     latest_thread_event_id: str | None = None,
     records: FakeReplyRecords | None = None,
-) -> StreamingResponse:
+) -> _StreamingResponse:
     """Construct a streaming response with the explicit runtime bound to the test config."""
-    return StreamingResponse(
+    return _StreamingResponse(
+        provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve(room_id, thread_id, reply_to_event_id, room_mode=room_mode),
         config=config,
         runtime_paths=runtime_paths_for(config),
@@ -475,7 +482,10 @@ class TestRouterHandoffThreadMode:
             captured_content.update(content)
             return delivered_matrix_event("$reply", content)
 
-        room = _matrix_room("!room:localhost")
+        room = _matrix_room(
+            "!room:localhost",
+            members=("@mindroom_assistant:localhost", "@mindroom_coder:localhost"),
+        )
 
         # Mixed agent modes keep the router itself in thread mode.
         assert _entity_thread_mode(bot.config, ROUTER_AGENT_NAME, room_id=room.room_id) == "thread"
@@ -498,11 +508,13 @@ class TestRouterHandoffThreadMode:
                 [],
                 "$thread_root",
                 requester_user_id="@user:localhost",
+                restrictions=TurnRestrictions(),
             )
         mock_get_latest.assert_not_called()
         assert captured_content[ROUTE_EVENT_TYPE] == {
             "entity": "@mindroom_assistant:localhost",
             "event_ids": ["$user_event"],
+            "has_media": False,
         }
         # An agent that answers in the room reads no conversation, so its route brings the person's text.
         assert captured_content["body"] == "Help me"
@@ -523,7 +535,10 @@ class TestRouterHandoffThreadMode:
             captured_content.update(content)
             return delivered_matrix_event("$reply", content)
 
-        room = _matrix_room("!room:localhost")
+        room = _matrix_room(
+            "!room:localhost",
+            members=("@mindroom_assistant:localhost", "@mindroom_coder:localhost"),
+        )
 
         with (
             patch(
@@ -544,11 +559,13 @@ class TestRouterHandoffThreadMode:
                 [],
                 "$thread_root",
                 requester_user_id="@user:localhost",
+                restrictions=TurnRestrictions(),
             )
         mock_get_latest.assert_not_called()
         assert captured_content[ROUTE_EVENT_TYPE] == {
             "entity": "@mindroom_coder:localhost",
             "event_ids": ["$user_event"],
+            "has_media": False,
             "thread_id": "$thread_root",
         }
         # The route carries the steward's prompt for the turn, whatever the thread shows its responder.
@@ -685,7 +702,7 @@ class TestRoomModeThreadDecision:
             "type": "m.room.message",
         }
 
-        with patch("mindroom.conversation_resolver.check_agent_mentioned", return_value=([], False, False)):
+        with patch("mindroom.conversation_resolver.analyze_message_mentions", return_value=RoomMentionAnalysis.empty()):
             thread_id = await bot._conversation_resolver.coalescing_thread_id(room, event)
             ctx = await bot._conversation_resolver.extract_dispatch_context(room, event, thread_id=thread_id)
 
@@ -1352,6 +1369,7 @@ class TestSendResponseRoomMode:
             )
             event_id = await bot._delivery_gateway.send_text(
                 SendTextRequest(
+                    provenance=SYSTEM_OUTPUT,
                     target=target,
                     response_text="Hello!",
                 ),
@@ -1411,7 +1429,7 @@ class TestStreamingResponseRoomMode:
         sr.accumulated_text = "Hello!"
 
         client = AsyncMock()
-        await sr.finalize(client)
+        await sr._send_or_edit_message(client)
 
         assert captured["m.relates_to"] == {"io.mindroom.in_reply_to": {"event_id": "$event123"}}
 
@@ -1436,7 +1454,7 @@ class TestStreamingResponseRoomMode:
         sr.accumulated_text = "Hello!"
 
         client = AsyncMock()
-        await sr.finalize(client)
+        await sr._send_or_edit_message(client)
 
         assert "m.relates_to" in captured
         assert captured["m.relates_to"]["rel_type"] == "m.thread"
@@ -1487,7 +1505,8 @@ class TestSendStreamingResponseRoomMode:
                 config,
                 runtime_paths_for(config),
                 empty_stream(),
-                **FakeReplyRecords(send=mock_send, edit=mock_edit).hooks(),
+                provenance=UNRESTRICTED_OUTPUT,
+                **FakeReplyRecords(send=mock_send).hooks(),
             )
 
         assert captured["m.relates_to"] == {
@@ -1660,8 +1679,8 @@ class TestExtractedModuleLoggerRebinding:
         }
 
         with patch(
-            "mindroom.conversation_resolver.check_agent_mentioned",
-            return_value=([assistant_user.matrix_id], True, False),
+            "mindroom.conversation_resolver.analyze_message_mentions",
+            return_value=RoomMentionAnalysis([assistant_user.matrix_id], [], [assistant_user.matrix_id], True, False),
         ):
             await bot._conversation_resolver.extract_dispatch_context(room, event, thread_id=None)
 

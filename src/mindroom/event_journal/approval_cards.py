@@ -15,12 +15,12 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from mindroom.constants import DURABLE_DELIVERY_ID_KEY
+from mindroom.matrix_content_keys import DURABLE_DELIVERY_ID_KEY
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.tool_approval_grants import ApprovalGrantScope
 
 from . import approval_calls, approval_continuations, approval_grants, approval_signals, membership_state, outbox
 from .identity import decode_thread_id, encode_thread_id
-from .models import DeliveryStage
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -29,6 +29,34 @@ if TYPE_CHECKING:
 
     from .approval_calls import CallKey, DecisionStatus, OwnerKind
     from .backend import Row, Transaction
+
+__all__ = [
+    "TIMEOUT_REASON",
+    "ApprovalCardReservation",
+    "ApprovalCardView",
+    "ApprovalDecisionMetadata",
+    "RecordedApprovalDecision",
+    "card_event_of",
+    "card_for_delivery",
+    "card_for_event",
+    "decode_object_payload",
+    "deny_for_departed_card_owner",
+    "expire_for_departed_responder",
+    "pending_cards",
+    "pending_room_ids",
+    "queue_terminal_edit",
+    "remember_alias",
+    "request_card",
+    "reserve",
+    "reserve_detached_card",
+    "reserve_reply_cards",
+    "retire",
+    "retire_completed_for_departure",
+    "retire_receipts",
+    "sender_of",
+    "terminal_content",
+    "terminal_resolution",
+]
 
 type _CardKind = Literal["request", "grant_receipt", "scheduled_receipt"]
 
@@ -71,14 +99,19 @@ class RecordedApprovalDecision:
     # just offered: a decided call keeps its first decision. None when no card
     # shows the call.
     resolution: dict[str, Any] | None
-    # Whether this attempt is what decided the call.
-    recorded: bool
+    # The decision this attempt committed, after applying the journal's deadline and failure fences.
+    recorded_status: DecisionStatus | None = None
     delivery_id: str | None = None
     card_event_id: str | None = None
     continuation_ready: bool = False
     continuation_entity_name: str | None = None
     continuation_room_id: str | None = None
     source_event_ids: tuple[str, ...] = ()
+
+    @property
+    def recorded(self) -> bool:
+        """Whether this attempt is what decided the call."""
+        return self.recorded_status is not None
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,6 +161,7 @@ class _RequestCard:
     membership_epoch: int
     payload_json: str
     card_event_id: str | None
+    sender_principal_id: str | None
 
 
 def decode_object_payload(value: object, *, description: str) -> dict[str, Any]:
@@ -429,7 +463,7 @@ def request_card(transaction: Transaction, call: CallKey) -> _RequestCard | None
     row = transaction.fetchone(
         f"""
         SELECT cards.principal_id, cards.delivery_id, initial.event_type, initial.room_id, initial.thread_id,
-               initial.membership_epoch, initial.payload_json,
+               initial.membership_epoch, initial.payload_json, cards.sender_principal_id,
                {card_event_of("cards")} AS card_event_id
         FROM approval_cards AS cards
         JOIN matrix_delivery_outbox AS initial
@@ -452,6 +486,7 @@ def request_card(transaction: Transaction, call: CallKey) -> _RequestCard | None
         membership_epoch=int(row["membership_epoch"]),
         payload_json=str(row["payload_json"]),
         card_event_id=cast("str | None", row["card_event_id"]),
+        sender_principal_id=cast("str | None", row["sender_principal_id"]),
     )
 
 
@@ -744,6 +779,24 @@ def card_for_event(
         (principal_id, card_event_id, room_id),
     )
     return None if row is None else _view(row, card_event_id)
+
+
+def card_for_delivery(transaction: Transaction, principal_id: str, *, delivery_id: str) -> ApprovalCardView | None:
+    """Return the card one delivery carries, with the Matrix event that first showed it."""
+    row = transaction.fetchone(
+        f"""
+        SELECT {_VIEW_COLUMNS}, {card_event_of("cards")} AS card_event_id
+        FROM approval_cards AS cards
+        LEFT JOIN matrix_delivery_outbox AS initial
+          ON initial.principal_id = cards.principal_id
+         AND initial.delivery_id = cards.delivery_id
+         AND initial.stage = 'initial'
+        {_VIEW_JOINS}
+        WHERE cards.principal_id = ? AND cards.delivery_id = ?
+        """,  # noqa: S608 - a fixed column list and joins, not input
+        (principal_id, delivery_id),
+    )
+    return None if row is None else _view(row, cast("str | None", row["card_event_id"]))
 
 
 _LIVE_REQUESTS = f"""

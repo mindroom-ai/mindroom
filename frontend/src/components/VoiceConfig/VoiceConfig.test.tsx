@@ -121,47 +121,77 @@ describe("VoiceConfig", () => {
     expect(hostInput).toHaveValue("http://localhost:8080");
   });
 
-  it("uses default openai endpoint when base url is cleared", async () => {
+  it.each([
+    ["http://localhost:9292", "http://localhost:9292/v1/audio/transcriptions"],
+    ["", "https://api.openai.com/v1/audio/transcriptions"],
+  ])(
+    "updates the Base URL to %j and clears the previous endpoint's tags",
+    async (host, endpoint) => {
+      const config = createConfig();
+      if (!config.voice) throw new Error("Expected voice config");
+      config.voice.stt.provider = "openai";
+      config.voice.stt.tags = ["local"];
+      setMockStore(config);
+
+      render(<VoiceConfig />);
+
+      const hostInput = document.getElementById(
+        "stt-base-url",
+      ) as HTMLInputElement;
+      fireEvent.change(hostInput, { target: { value: host } });
+
+      await waitFor(() => {
+        expect(mockUpdateConfigValue).toHaveBeenCalledWith(["voice"], {
+          enabled: true,
+          visible_router_echo: true,
+          stt: {
+            provider: "openai",
+            model: "whisper-1",
+            host,
+            api_key: "",
+          },
+          intelligence: {
+            model: "default",
+          },
+        });
+        expect(screen.getByText(endpoint)).toBeInTheDocument();
+      });
+    },
+  );
+
+  it("clears the old speech-to-text provider's trust tags on switch", async () => {
     const config = createConfig();
     if (!config.voice) throw new Error("Expected voice config");
-    config.voice.stt.provider = "openai";
+    config.voice.stt.tags = ["local"];
     setMockStore(config);
-
     render(<VoiceConfig />);
 
-    const hostInput = document.getElementById(
-      "stt-base-url",
-    ) as HTMLInputElement;
-    fireEvent.change(hostInput, { target: { value: "" } });
+    fireEvent.click(document.getElementById("stt-provider")!);
+    fireEvent.click(await screen.findByText("OpenAI", { exact: true }));
 
-    await waitFor(() => {
-      expect(mockUpdateConfigValue).toHaveBeenCalledWith(["voice"], {
-        enabled: true,
-        visible_router_echo: true,
-        stt: {
-          provider: "openai",
-          model: "whisper-1",
-          host: "",
-          api_key: "",
-        },
-        intelligence: {
-          model: "default",
-        },
-      });
-      expect(
-        screen.getByText("https://api.openai.com/v1/audio/transcriptions"),
-      ).toBeInTheDocument();
+    expect(mockUpdateConfigValue).toHaveBeenLastCalledWith(["voice"], {
+      ...config.voice,
+      stt: {
+        provider: "openai",
+        model: "whisper-1",
+        host: "http://localhost:8080",
+        api_key: "",
+      },
     });
   });
 
-  it("normalizes and saves voice settings without rewriting the provider", async () => {
+  it("normalizes the STT host and clears tags on a model edit", async () => {
     const config = createConfig();
     if (!config.voice) throw new Error("Expected voice config");
     config.voice.stt.host = "http://localhost:8080/";
+    config.voice.stt.tags = ["local"];
     setMockStore(config);
 
     render(<VoiceConfig />);
 
+    fireEvent.change(document.getElementById("stt-model")!, {
+      target: { value: "local-whisper" },
+    });
     const saveButton = screen.getByRole("button", {
       name: "Save Voice Configuration",
     });
@@ -174,7 +204,7 @@ describe("VoiceConfig", () => {
         visible_router_echo: true,
         stt: {
           provider: "openai_compatible",
-          model: "whisper-1",
+          model: "local-whisper",
           host: "http://localhost:8080",
         },
         intelligence: {

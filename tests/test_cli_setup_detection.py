@@ -5,8 +5,10 @@ from __future__ import annotations
 import base64
 import json
 import stat
+import subprocess
 import sys
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import Mock, patch
 
@@ -30,21 +32,18 @@ from mindroom.cli.setup_detection import (
     run_inline_cli_login,
     verify_provider_api_key,
 )
+from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.model_defaults import OLLAMA_HOST_DEFAULT, OPENAI_BASE_URL_DEFAULT
-from tests.conftest import load_config_yaml
+from mindroom.providers.openai.codex_auth import resolve_shared_codex_home, shared_codex_home, write_codex_auth
+from tests.support.common import normalize_console_output
+from tests.support.config_reload import load_config_yaml
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
-    from pathlib import Path
+
+from tests.providers.openai_family_support import unsigned_jwt
 
 runner = CliRunner()
-
-
-def _make_jwt(payload: dict[str, Any]) -> str:
-    """Build an unsigned JWT token with base64url-encoded JSON header and payload."""
-    header = base64.urlsafe_b64encode(json.dumps({"alg": "none"}).encode()).rstrip(b"=").decode()
-    body = base64.urlsafe_b64encode(json.dumps(payload).encode()).rstrip(b"=").decode()
-    return f"{header}.{body}.sig"
 
 
 def _runtime(tmp_path: Path, env: dict[str, str] | None = None) -> constants_module.RuntimePaths:
@@ -86,6 +85,12 @@ def _claude_status_cli(bin_dir: Path, payload: dict[str, Any], *, assert_scrubbe
 
 def _snapshot(*providers: DetectedProvider) -> DetectionSnapshot:
     return DetectionSnapshot(providers={item.preset: item for item in providers})
+
+
+def _write_copilot_config(content: bytes) -> None:
+    path = Path.home() / ".copilot" / "config.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
 
 
 class _FakeOllamaClient:
@@ -130,12 +135,16 @@ def _mock_ollama_client(
 
 
 @pytest.fixture(autouse=True)
-def _isolate_host_env(monkeypatch: pytest.MonkeyPatch) -> None:
+def _isolate_host_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Prevent the developer's shell environment from leaking into setup detection tests."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     for env_key in (
         *constants_module.PROVIDER_ENV_KEYS.values(),
         constants_module.OWNER_MATRIX_USER_ID_ENV,
         "CODEX_HOME",
+        "COPILOT_GITHUB_TOKEN",
+        "COPILOT_CLI_PATH",
+        "COPILOT_HOME",
         "KIMI_CODE_HOME",
         "OLLAMA_HOST",
         "OPENAI_BASE_URL",
@@ -146,8 +155,163 @@ def _isolate_host_env(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(f"{env_key}_FILE", raising=False)
 
 
+def test_setup_detects_the_shared_dashboard_login(tmp_path: Path) -> None:
+    """Detection recognizes an encrypted dashboard login without requiring the Codex CLI."""
+    paths = _runtime(tmp_path, {"MINDROOM_CREDENTIALS_ENCRYPTION_KEY": base64.b64encode(b"x" * 32).decode()})
+    shared = shared_codex_home(paths.storage_root)
+    write_codex_auth(
+        shared,
+        {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 4102444800})}},
+        credentials_manager=get_runtime_credentials_manager(paths),
+    )
+    detected = detect_single_provider("codex", runtime_paths=paths)
+    assert detected is not None
+    assert detected.ready
+
+
+def test_blank_codex_home_is_ignored(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A blank home is neither selected nor passed through to the CLI subprocess."""
+    paths = _runtime(tmp_path, {"CODEX_HOME": " \t"})
+    monkeypatch.setenv("CODEX_HOME", " \t")
+    assert resolve_shared_codex_home(paths, allow_dashboard=False).codex_home is None
+    with patch.object(subprocess, "run", return_value=Mock(returncode=0)) as run:
+        assert run_inline_cli_login("codex", "/usr/bin/codex", runtime_paths=paths)
+    assert "CODEX_HOME" not in run.call_args.kwargs["env"]
+
+
+@pytest.mark.parametrize("bad_encryption_key", [False, True])
+def test_setup_points_to_dashboard_when_shared_codex_blocks_host_login(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    *,
+    bad_encryption_key: bool,
+) -> None:
+    """Even when host Codex works, its CLI cannot fix an unusable dashboard login."""
+    paths = _runtime(tmp_path, {"MINDROOM_CREDENTIALS_ENCRYPTION_KEY": "invalid"} if bad_encryption_key else None)
+    write_codex_auth(
+        tmp_path / "codex-home",
+        {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 4102444800})}},
+    )
+    cli = _write_fake_cli(tmp_path / "bin", "codex", "pass")
+    monkeypatch.setenv("PATH", str(cli.parent))
+    home = shared_codex_home(paths.storage_root)
+    home.mkdir(parents=True)
+    (home / "auth.json").write_text("unreadable login", encoding="utf-8")
+    detected = detect_single_provider("codex", runtime_paths=paths)
+    assert detected == DetectedProvider("codex", False, "Reconnect or disconnect shared Codex in the Admin Dashboard")
+
+    with (
+        patch.object(config_cli, "select", return_value="mindroom.chat"),
+        patch.object(setup_detection, "run_inline_cli_login") as login,
+    ):
+        config_cli.create_first_run_config(paths, provider="codex", interactive=True)
+    login.assert_not_called()
+    output = " ".join(capsys.readouterr().out.split())
+    assert detected.status_detail in output
+    assert "codex login" not in output
+
+
 class TestProviderDetection:
     """Unit and subprocess tests for local provider detection."""
+
+    @pytest.mark.parametrize("name", ["COPILOT_GITHUB_TOKEN", "COPILOT_GITHUB_TOKEN_FILE"])
+    def test_copilot_token(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+        """A direct token or a file relative to config.yaml works without the Copilot CLI."""
+        monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+        (tmp_path / "token.txt").write_text("test-copilot-token\n", encoding="utf-8")
+        rt = _runtime(tmp_path, env={name: "token.txt" if name.endswith("_FILE") else "test-copilot-token"})
+
+        detected = detect_single_provider("github_copilot", rt)
+
+        assert detected == DetectedProvider("github_copilot", True, "COPILOT_GITHUB_TOKEN set")
+        assert setup_wizard._detected_provider_badge(detected) == "✓ COPILOT_GITHUB_TOKEN set"
+
+    @pytest.mark.parametrize(
+        ("name", "value"),
+        [("COPILOT_GITHUB_TOKEN", ""), ("COPILOT_GITHUB_TOKEN_FILE", ""), ("COPILOT_GITHUB_TOKEN_FILE", "missing.txt")],
+    )
+    @pytest.mark.parametrize("interactive", [True, False], ids=["interactive", "non-interactive"])
+    def test_copilot_invalid_token_blocks_host_login(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        name: str,
+        value: str,
+        interactive: bool,
+    ) -> None:
+        """Both setup modes warn when an explicit token blocks host login, without offering inline login."""
+        _write_copilot_config(b'{"last_logged_in_user":{"host":"github.com","login":"octocat"}}')
+        bin_dir = tmp_path / "bin"
+        _write_fake_cli(bin_dir, "copilot", "raise AssertionError('unexpected login')")
+        monkeypatch.setenv("PATH", str(bin_dir))
+        rt = _runtime(tmp_path, env={name: value})
+
+        detail = f"{name} is empty or unreadable"
+        detected = detect_single_provider("github_copilot", rt)
+        assert detected == DetectedProvider("github_copilot", False, detail)
+        assert setup_wizard._detected_provider_badge(detected) == f"○ {detail}"
+        confirm = Mock(side_effect=AssertionError("unexpected inline login prompt"))
+        monkeypatch.setattr(config_cli, "confirm", confirm)
+        selection, _ = setup_wizard.resolve_interactive_setup(
+            rt,
+            explicit_preset="github_copilot",
+            interactive=interactive,
+            io=config_cli._wizard_io(),
+        )
+        assert not selection.ready
+        confirm.assert_not_called()
+        output = normalize_console_output(capsys.readouterr().out)
+        assert f"{detail}; fix or unset it before starting MindRoom." in output
+
+    @pytest.mark.parametrize(
+        ("content", "signed_in"),
+        [
+            (b'{"last_logged_in_user":{"host":"github.com","login":"octocat"}}', True),
+            (b'{"logged_in_users":[{"login":""},{"host":"github.com","login":"octocat"}]}', True),
+            (b'{"lastLoggedInUser":{"host":"github.com","login":"octocat"}}', True),
+            (
+                b"// User settings belong in settings.json.\n"
+                b"// This file is managed automatically.\n"
+                b'{"lastLoggedInUser":{"host":"github.com","login":"octocat"}}',
+                True,
+            ),
+            (b'{"loggedInUsers":[{"host":"github.com","login":"octocat"}]}', True),
+            (
+                b'{"lastLoggedInUser":{"host":"github.com"},"loggedInUsers":[],"logged_in_users":[{"host":"github.com","login":"octocat"}]}',
+                True,
+            ),
+            (b'{"last_logged_in_user":{},"logged_in_users":[]}', False),
+            (b'{"lastLoggedInUser":{},"loggedInUsers":[]}', False),
+            (b'{"last_logged_in_user":{"host":"github.com","login":3},"logged_in_users":["octocat"]}', False),
+            (b'{"last_logged_in_user":', False),
+            (b"[]", False),
+            (b"\xff", False),
+            (None, False),
+        ],
+    )
+    def test_copilot_login_metadata(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        content: bytes | None,
+        signed_in: bool,
+    ) -> None:
+        """Only valid Copilot metadata is a ready host login, even if `gh` is signed in."""
+        bin_dir = tmp_path / "bin"
+        _write_fake_cli(bin_dir, "gh", "import sys; sys.exit(0)")
+        monkeypatch.setenv("PATH", str(bin_dir))
+        if content is not None:
+            _write_copilot_config(content)
+
+        detected = detect_single_provider("github_copilot", _runtime(tmp_path))
+
+        if signed_in:
+            assert detected == DetectedProvider("github_copilot", True, "signed in")
+            assert setup_wizard._detected_provider_badge(detected) == "✓ signed in"
+        else:
+            assert detected is None
 
     def test_codex_detection_variants(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """Codex detects valid/refreshable ChatGPT logins, enforces access_token parity, and detects CLI-only."""
@@ -166,8 +330,8 @@ class TestProviderDetection:
                 {
                     "auth_mode": "chatgpt",
                     "tokens": {
-                        "access_token": _make_jwt({"exp": int(time.time()) + 3600}),
-                        "id_token": _make_jwt({"https://api.openai.com/auth": {"chatgpt_plan_type": "pro"}}),
+                        "access_token": unsigned_jwt({"exp": int(time.time()) + 3600}),
+                        "id_token": unsigned_jwt({"https://api.openai.com/auth": {"chatgpt_plan_type": "pro"}}),
                     },
                 },
             ),
@@ -181,7 +345,7 @@ class TestProviderDetection:
                 {
                     "auth_mode": "chatgpt",
                     "tokens": {
-                        "access_token": _make_jwt({"exp": int(time.time()) - 3600}),
+                        "access_token": unsigned_jwt({"exp": int(time.time()) - 3600}),
                         "refresh_token": "rt_valid_token",
                     },
                 },
@@ -321,7 +485,7 @@ class TestProviderDetection:
                 ],
             },
         )
-        with patch.object(setup_detection.httpx, "Client", side_effect=_mock_ollama_client(mixed_resp, calls)):
+        with patch.object(httpx, "Client", side_effect=_mock_ollama_client(mixed_resp, calls)):
             detected = detect_single_provider("ollama", rt)
         assert detected is not None
         assert detected.ready is True
@@ -344,7 +508,7 @@ class TestProviderDetection:
             json={"models": [{"name": "nomic-embed-text:latest"}, {"name": "all-minilm:latest"}, {"name": "e5-large"}]},
         )
         bare_rt = _runtime(tmp_path, env={"OLLAMA_HOST": "localhost"})
-        with patch.object(setup_detection.httpx, "Client", side_effect=_mock_ollama_client(embed_only, calls)):
+        with patch.object(httpx, "Client", side_effect=_mock_ollama_client(embed_only, calls)):
             detected_embed = detect_single_provider("ollama", bare_rt)
         assert detected_embed == DetectedProvider("ollama", False, "running (no chat models pulled)")
         assert calls == [("http://localhost:11434/api/tags", False)]
@@ -353,7 +517,7 @@ class TestProviderDetection:
         calls.clear()
         empty_resp = httpx.Response(200, json={"models": []})
         port_only_rt = _runtime(tmp_path, env={"OLLAMA_HOST": ":11435"})
-        with patch.object(setup_detection.httpx, "Client", side_effect=_mock_ollama_client(empty_resp, calls)):
+        with patch.object(httpx, "Client", side_effect=_mock_ollama_client(empty_resp, calls)):
             assert detect_single_provider("ollama", port_only_rt) == DetectedProvider(
                 "ollama",
                 False,
@@ -364,7 +528,7 @@ class TestProviderDetection:
         # Explicit non-loopback custom OLLAMA_HOST with 0 models -> trust_env=True, no models pulled.
         calls.clear()
         remote_rt = _runtime(tmp_path, env={"OLLAMA_HOST": "http://ollama.lan:11434/"})
-        with patch.object(setup_detection.httpx, "Client", side_effect=_mock_ollama_client(empty_resp, calls)):
+        with patch.object(httpx, "Client", side_effect=_mock_ollama_client(empty_resp, calls)):
             assert detect_single_provider("ollama", remote_rt) == DetectedProvider(
                 "ollama",
                 False,
@@ -374,7 +538,7 @@ class TestProviderDetection:
 
         # Connection timeout -> fails open to None.
         with patch.object(
-            setup_detection.httpx,
+            httpx,
             "Client",
             side_effect=_mock_ollama_client(httpx.ConnectTimeout("timeout"), []),
         ):
@@ -395,14 +559,14 @@ class TestProviderDetection:
                 {
                     "auth_mode": "chatgpt",
                     "tokens": {
-                        "access_token": _make_jwt({"exp": int(time.time()) - 60}),
+                        "access_token": unsigned_jwt({"exp": int(time.time()) - 60}),
                         "refresh_token": "rt-ok",
                     },
                 },
             ),
             encoding="utf-8",
         )
-        rt = _runtime(tmp_path, env={"OPENAI_API_KEY": "sk-test"})
+        rt = _runtime(tmp_path, env={"OPENAI_API_KEY": "sk-test", "COPILOT_GITHUB_TOKEN": "test-copilot-token"})
 
         with patch.object(setup_detection, "_probe_ollama", side_effect=RuntimeError("boom")):
             snapshot = detect_available_providers(rt)
@@ -411,12 +575,14 @@ class TestProviderDetection:
         assert [preset for preset, info in snapshot.providers.items() if info.ready] == [
             "claude_code",
             "codex",
+            "github_copilot",
             "openai",
         ]
         summary = snapshot.summary_line()
         assert summary is not None
         assert "Claude (Claude Pro)" in summary
         assert "Codex (signed in)" in summary
+        assert "GitHub Copilot (COPILOT_GITHUB_TOKEN set)" in summary
         assert "OpenAI (OPENAI_API_KEY set)" in summary
 
 
@@ -426,25 +592,25 @@ class TestLiveApiKeyVerification:
     def test_verify_provider_api_key_statuses_invalid_chars_and_custom_endpoint(self, tmp_path: Path) -> None:
         """Validates 2xx/401/5xx/network, rejects non-ASCII/control chars, and skips HTTP when base URL is custom."""
         sample_key = "sk-super-secret-value"
-        with patch.object(setup_detection.httpx, "get", return_value=httpx.Response(200)) as mock_get:
+        with patch.object(httpx, "get", return_value=httpx.Response(200)) as mock_get:
             res = verify_provider_api_key("openai", sample_key)
         assert res == KeyCheckResult(status="valid")
         assert mock_get.call_args.kwargs["headers"]["Authorization"] == f"Bearer {sample_key}"
         assert mock_get.call_args.kwargs["follow_redirects"] is False
 
-        with patch.object(setup_detection.httpx, "get", return_value=httpx.Response(401)):
+        with patch.object(httpx, "get", return_value=httpx.Response(401)):
             res = verify_provider_api_key("anthropic", sample_key)
         assert res.status == "rejected"
         assert sample_key not in res.detail
 
-        with patch.object(setup_detection.httpx, "get", return_value=httpx.Response(403)):
+        with patch.object(httpx, "get", return_value=httpx.Response(403)):
             forbidden_res = verify_provider_api_key("openai", sample_key)
         assert forbidden_res == KeyCheckResult(status="inconclusive", detail="HTTP 403")
 
-        with patch.object(setup_detection.httpx, "get", return_value=httpx.Response(503)):
+        with patch.object(httpx, "get", return_value=httpx.Response(503)):
             assert verify_provider_api_key("openrouter", sample_key).status == "inconclusive"
 
-        with patch.object(setup_detection.httpx, "get", side_effect=httpx.ConnectError("offline")):
+        with patch.object(httpx, "get", side_effect=httpx.ConnectError("offline")):
             assert verify_provider_api_key("openai", sample_key).status == "inconclusive"
 
         # Missing optional proxy backend (e.g. socksio with ALL_PROXY) or unreadable SSL_CERT_FILE fail open.
@@ -452,13 +618,13 @@ class TestLiveApiKeyVerification:
             ImportError("Using SOCKS proxy, but the 'socksio' package is not installed."),
             FileNotFoundError("missing CA"),
         ):
-            with patch.object(setup_detection.httpx, "get", side_effect=exc):
+            with patch.object(httpx, "get", side_effect=exc):
                 assert verify_provider_api_key("openai", sample_key).status == "inconclusive"
 
         assert verify_provider_api_key("unknown_provider", sample_key).status == "inconclusive"
 
         # Non-ASCII (smart quote, zero-width space) and control chars are rejected before HTTP without echoing.
-        with patch.object(setup_detection.httpx, "get", side_effect=AssertionError("must not send HTTP")):
+        with patch.object(httpx, "get", side_effect=AssertionError("must not send HTTP")):
             for bad_key in ("sk-smart\u2019quote", "sk-zero\u200bwidth", "sk-ctrl\x07char"):
                 bad_res = verify_provider_api_key("openai", bad_key)
                 assert bad_res.status == "rejected"
@@ -467,7 +633,7 @@ class TestLiveApiKeyVerification:
 
         # Stock provider base URL (even with trailing slash) still runs live verification.
         stock_rt = _runtime(tmp_path, env={"OPENAI_BASE_URL": f"{OPENAI_BASE_URL_DEFAULT}/"})
-        with patch.object(setup_detection.httpx, "get", return_value=httpx.Response(200)) as stock_get:
+        with patch.object(httpx, "get", return_value=httpx.Response(200)) as stock_get:
             stock_res = verify_provider_api_key("openai", sample_key, runtime_paths=stock_rt)
         assert stock_res == KeyCheckResult(status="valid")
         assert stock_res.custom_endpoint is False
@@ -475,7 +641,7 @@ class TestLiveApiKeyVerification:
 
         # Custom provider endpoint env var skips stock key check with zero HTTP calls.
         custom_rt = _runtime(tmp_path, env={"OPENAI_BASE_URL": "https://gateway.internal/v1"})
-        with patch.object(setup_detection.httpx, "get", side_effect=AssertionError("must not send HTTP")):
+        with patch.object(httpx, "get", side_effect=AssertionError("must not send HTTP")):
             custom_res = verify_provider_api_key("openai", sample_key, runtime_paths=custom_rt)
         assert custom_res.status == "inconclusive"
         assert custom_res.custom_endpoint is True
@@ -493,7 +659,7 @@ class TestLiveApiKeyVerification:
             patch.object(setup_detection, "detect_single_provider", return_value=None),
             patch.object(config_cli, "select", return_value="mindroom.chat"),
             patch.object(config_cli, "secret", side_effect=lambda _msg: next(keys)),
-            patch.object(setup_detection.httpx, "get", return_value=httpx.Response(200)) as mock_get,
+            patch.object(httpx, "get", return_value=httpx.Response(200)) as mock_get,
         ):
             config_cli.create_first_run_config(rt, provider="openai", interactive=True)
 
@@ -553,7 +719,7 @@ class TestLiveApiKeyVerification:
             patch.object(setup_detection, "detect_single_provider", return_value=None),
             patch.object(config_cli, "select", return_value="mindroom.chat"),
             patch.object(config_cli, "secret", return_value="sk-proxy-key"),
-            patch.object(setup_detection.httpx, "get", side_effect=AssertionError("must not send HTTP")),
+            patch.object(httpx, "get", side_effect=AssertionError("must not send HTTP")),
         ):
             config_cli.create_first_run_config(rt_custom, provider="openai", interactive=True)
         assert "OPENAI_BASE_URL" in capsys.readouterr().out
@@ -637,7 +803,7 @@ class TestCombinedClaudeCodexSetup:
             captured.append(list(choices))
             return next(c[0] for c in choices if not isinstance(c, Separator))
 
-        setup_wizard.prompt_provider_choice(DetectionSnapshot(), select_fn=fake_select)
+        setup_wizard._prompt_provider_choice(DetectionSnapshot(), select_fn=fake_select)
         assert [c[0] for c in captured[0]] == list(setup_wizard.PROVIDER_PRESETS)
         assert not any(isinstance(c, Separator) for c in captured[0])
 
@@ -648,7 +814,7 @@ class TestCombinedClaudeCodexSetup:
             DetectedProvider("openai", True, "OPENAI_API_KEY set"),
             DetectedProvider("ollama", True, "gemma4:latest"),
         )
-        setup_wizard.prompt_provider_choice(snapshot, select_fn=fake_select)
+        setup_wizard._prompt_provider_choice(snapshot, select_fn=fake_select)
         entries = captured[1]
         sep_idx = next(i for i, c in enumerate(entries) if isinstance(c, Separator))
         assert entries[sep_idx] == Separator("Other providers")
@@ -664,8 +830,70 @@ class TestCombinedClaudeCodexSetup:
         ]
 
 
+@pytest.mark.parametrize("auth", ["token", "login", "unconfigured"])
+def test_non_interactive_copilot_setup_readiness(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    auth: str,
+) -> None:
+    """Scripted first run detects Copilot auth without prompting or pinning a login CLI."""
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+    rt = _runtime(tmp_path, env={"COPILOT_GITHUB_TOKEN": "test-copilot-token"} if auth == "token" else None)
+    if auth == "login":
+        _write_copilot_config(b'{"lastLoggedInUser":{"host":"github.com","login":"octocat"}}')
+
+    config_cli.create_first_run_config(rt, provider="copilot", interactive=False)
+
+    output = normalize_console_output(capsys.readouterr().out)
+    if auth == "unconfigured":
+        assert f"or set `COPILOT_GITHUB_TOKEN` in {rt.env_path} and restart `mindroom run`" in output
+    else:
+        assert "Setup ready" in output
+        assert "your agents can answer once you" not in output
+
+
 class TestInlineCliLogin:
-    """Tests for inline `codex login` / `claude auth login` during interactive setup."""
+    """Tests for provider CLI login during interactive setup."""
+
+    @pytest.mark.parametrize("last_user_key", ["lastLoggedInUser", "last_logged_in_user"])
+    def test_copilot_login_scrubs_overrides_and_reprobes(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        last_user_key: str,
+    ) -> None:
+        """The login child uses the host home and never pins the login CLI as the SDK runtime."""
+        bin_dir = tmp_path / "bin"
+        overrides = ("COPILOT_HOME", "COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "COPILOT_DISABLE_KEYTAR")
+        for name in overrides:
+            monkeypatch.setenv(name, "override")
+        monkeypatch.setenv("PATH", str(bin_dir))
+        metadata = json.dumps({last_user_key: {"host": "github.com", "login": "octocat"}})
+        cli = _write_fake_cli(
+            bin_dir,
+            "copilot",
+            "import os, sys\nfrom pathlib import Path\n"
+            "assert sys.argv[1:] == ['login']\n"
+            f"assert not any(name in os.environ for name in {overrides!r})\n"
+            "path = Path.home() / '.copilot' / 'config.json'\n"
+            "path.parent.mkdir(parents=True)\n"
+            f"path.write_text({metadata!r})",
+        )
+        rt = _runtime(tmp_path)
+        detected = detect_single_provider("github_copilot", rt)
+        assert detected == DetectedProvider("github_copilot", False, "CLI installed", cli_path=str(cli))
+        assert setup_wizard._detected_provider_badge(detected) == "○ CLI installed · sign in now"
+
+        monkeypatch.setattr(config_cli, "select", lambda _msg, _choices: "mindroom.chat")
+        confirm = Mock(return_value=True)
+        monkeypatch.setattr(config_cli, "confirm", confirm)
+        config_cli.create_first_run_config(rt, provider="copilot", interactive=True)
+
+        confirm.assert_called_once_with("Not signed in yet. Run `copilot login` now?", default=True)
+        assert "Signed in to GitHub Copilot (signed in)." in capsys.readouterr().out
+        assert "extra_kwargs" not in yaml.safe_load(rt.config_path.read_text(encoding="utf-8"))["models"]["default"]
 
     def test_run_inline_cli_login_scrubs_claude_env_and_forwards_only_codex_home(
         self,
@@ -718,7 +946,7 @@ class TestInlineCliLogin:
             json.dumps(
                 {
                     "auth_mode": "chatgpt",
-                    "tokens": {"access_token": _make_jwt({"exp": int(time.time()) + 3600})},
+                    "tokens": {"access_token": unsigned_jwt({"exp": int(time.time()) + 3600})},
                 },
             ),
             encoding="utf-8",
@@ -775,16 +1003,17 @@ class TestInlineCliLogin:
                 "select",
                 side_effect=lambda msg, _c: "mindroom.chat" if "Matrix server" in msg else "codex",
             ),
-            patch.object(config_cli, "confirm", return_value=False),
+            patch.object(config_cli, "confirm", return_value=False) as confirm,
             patch.object(setup_detection, "run_inline_cli_login") as mock_login_no,
         ):
             config_cli.create_first_run_config(rt_no, provider=None, interactive=True)
 
         mock_login_no.assert_not_called()
+        confirm.assert_any_call("Use the optional host fallback (`codex login`) now?", default=False)
         out_no = capsys.readouterr().out
         assert "Setup created" in out_no
         assert "MindRoom keeps starting; your agents can answer once you:" in out_no
-        assert "codex login" in out_no
+        assert "choose Connect Codex" in " ".join(out_no.split())
 
 
 class TestOllamaModelDiscoverySetup:
@@ -908,8 +1137,11 @@ class TestInteractiveConfigInit:
         assert "Setup ready" in result.output
         assert "Run `claude auth login`" not in result.output
         assert "Set your Matrix homeserver" not in result.output
+        env_text = (tmp_path / ".env").read_text(encoding="utf-8")
+        assert "# Claude Code: `claude auth login`" in env_text
+        assert "Shared Model Connections and choose Connect Codex" in env_text
+        assert "Optional host fallback: run `codex login`" in env_text
         if matrix_server == "self-hosted":
-            env_text = (tmp_path / ".env").read_text(encoding="utf-8")
             assert "MATRIX_HOMESERVER=https://matrix.corp.example\n" in env_text
             assert "MATRIX_SERVER_NAME=corp.example\n" in env_text
 
@@ -921,14 +1153,22 @@ class TestInteractiveConfigInit:
         """`config init --force` ignores an API key only in the old `.env` so it prompts instead of wiping silently."""
         target = tmp_path / "config.yaml"
         env_path = tmp_path / ".env"
-        env_path.write_text("OPENAI_API_KEY=sk-old-dotenv-key\n", encoding="utf-8")
+        old_env = "OPENAI_API_KEY=sk-old-dotenv-key\nCOPILOT_GITHUB_TOKEN=old-copilot-token\n"
+        env_path.write_text(old_env, encoding="utf-8")
         monkeypatch.setattr(config_cli, "terminal_is_interactive", lambda: True)
         monkeypatch.delenv("MATRIX_HOMESERVER", raising=False)
+        monkeypatch.setenv("PATH", str(tmp_path / "bin"))
         seen_snapshots: list[DetectionSnapshot] = []
+        assert detect_single_provider("github_copilot", _runtime(tmp_path)) == DetectedProvider(
+            "github_copilot",
+            True,
+            "COPILOT_GITHUB_TOKEN set",
+        )
 
         def detect_using_runtime(rt: constants_module.RuntimePaths, **_kwargs: object) -> DetectionSnapshot:
             # Verify the old `.env` key is NOT visible to detection when overwriting `.env`.
             assert rt.env_value("OPENAI_API_KEY") is None
+            assert detect_single_provider("github_copilot", rt) is None
             snap = DetectionSnapshot()
             seen_snapshots.append(snap)
             return snap
@@ -947,6 +1187,7 @@ class TestInteractiveConfigInit:
         assert len(seen_snapshots) == 1
         assert "OPENAI_API_KEY=sk-fresh-key\n" in env_path.read_text(encoding="utf-8")
         assert "sk-old-dotenv-key" not in env_path.read_text(encoding="utf-8")
+        assert "old-copilot-token" not in env_path.read_text(encoding="utf-8")
 
     def test_piped_self_hosted_prompts_without_detection_and_no_input_defaults_openai(
         self,

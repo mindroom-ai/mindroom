@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import asyncio
 import ssl
+import sys
+import time
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -21,6 +23,7 @@ from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.llm.errors import (
     CONNECTION_ERROR,
     QUOTA_EXHAUSTED,
+    STREAM_DEGENERATE,
     STREAM_STALLED,
     TLS_CERTIFICATE_ERROR,
     TRANSPORT_TIMEOUT,
@@ -36,6 +39,7 @@ from mindroom.llm.provider import (
     Capabilities,
     ModelIdentity,
     ModelRequest,
+    ModelSelected,
     ReasoningDelta,
     RequestOverrides,
     StreamProgress,
@@ -57,9 +61,10 @@ from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.tool_system.runtime_context import current_plugins
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.turn_model import TurnModel
-from tests.conftest import bind_runtime_paths
+from tests.fakes.request_sizing import PlainRequestSizing
 from tests.identity_helpers import persist_entity_accounts
 from tests.providers.bare_adapter import drain
+from tests.runtime_fixture_helpers import bind_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -74,7 +79,7 @@ _REMOTE_HS = "https://matrix.example.com"
 
 
 @dataclass
-class _Scripted:
+class _Scripted(PlainRequestSizing):
     identity: ModelIdentity
     outcomes: list[list[StreamEvent | BaseException]]
     requests: list[ModelRequest] = field(default_factory=list)
@@ -83,12 +88,9 @@ class _Scripted:
     token_counter: Any = None
     model_params: dict[str, Any] = field(default_factory=dict)
 
-    def request_tokens(self, _request: ModelRequest, *, start: int = 0) -> int:
-        del start
+    def request_tokens(self, request: ModelRequest, *, start: int = 0) -> int:
+        del request, start
         return 10
-
-    def context_key(self, _request: ModelRequest) -> str:
-        return self.identity.id
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         self.requests.append(request)
@@ -294,6 +296,7 @@ async def test_homeserver_probe_coalesces_ssl_verify_and_classifies_responses(
     [
         AuthenticationFailed("bad key", provider="openai", status_code=401),
         ProviderUnavailable("quota", provider="openai", code=QUOTA_EXHAUSTED),
+        ProviderUnavailable("model repeating", provider="openai", code=STREAM_DEGENERATE),
         RateLimited("slow down", provider="openai", status_code=429),
         ContextWindowExceeded("too big", provider="openai", status_code=400),
         ProviderUnavailable("503 overloaded", provider="openai", status_code=503, code=None),
@@ -372,6 +375,16 @@ async def test_committed_attempt_never_retries(
     with pytest.raises(ProviderUnavailable):
         await drain(WrappedProvider(inner, _stage(runtime_paths)), _req())
     assert len(inner.requests) == 1
+
+
+def test_selecting_a_fallback_clears_the_previous_attempt_commitment() -> None:
+    attempt = connectivity_stage._AttemptState(model_id="primary", provider="openai")
+    attempt.observe(ReasoningDelta("Abandoned thought"))
+    assert attempt.committed
+
+    attempt.observe(ModelSelected(ModelIdentity(id="fallback", provider="anthropic"), "backup", Capabilities()))
+
+    assert not attempt.committed
 
 
 @pytest.mark.asyncio
@@ -465,12 +478,12 @@ async def test_deadline_expiry_suspend_cap_and_immediate_cancellation(
     # 1. Deadline expiry (including jump past deadline on suspend/wake before reissue) re-raises original error.
     now = 100.0
     with monkeypatch.context() as mp:
-        mp.delattr(connectivity_stage.time, "CLOCK_BOOTTIME", raising=False)
-        mp.setattr(connectivity_stage.sys, "platform", "darwin")
-        mp.setattr(connectivity_stage.time, "CLOCK_MONOTONIC", 99, raising=False)
+        mp.delattr(time, "CLOCK_BOOTTIME", raising=False)
+        mp.setattr(sys, "platform", "darwin")
+        mp.setattr(time, "CLOCK_MONOTONIC", 99, raising=False)
         seen_clocks: list[int] = []
         mp.setattr(
-            connectivity_stage.time,
+            time,
             "clock_gettime",
             lambda cid: (seen_clocks.append(cid), 42.0)[1],
             raising=False,
@@ -579,17 +592,15 @@ async def test_opt_in_and_opt_out_builders(tmp_path: Path, monkeypatch: pytest.M
         knowledge=None,
         model=model,
         plugins=plugins,
-        outside_matrix=False,
     )
     headless_build = create_agent(
         "helper",
         config,
         runtime_paths,
-        None,
+        ToolExecutionIdentity("headless", "helper", "@user:example.org", None, None, None, "headless-1"),
         knowledge=None,
         model=model,
         plugins=plugins,
-        outside_matrix=True,
     )
     mcp_build = create_agent(
         "helper",
@@ -599,7 +610,6 @@ async def test_opt_in_and_opt_out_builders(tmp_path: Path, monkeypatch: pytest.M
         knowledge=None,
         model=model,
         plugins=plugins,
-        outside_matrix=False,
     )
     assert matrix_build.request_template.overrides.wait_for_connectivity is True
     assert headless_build.request_template.overrides.wait_for_connectivity is False

@@ -36,6 +36,10 @@ Unless the call passes explicit IDs, they act on the current room and thread, ex
 `matrix_message`, `matrix_voice_message`, `thread_tags`, `thread_resolution`, `thread_snooze`, `thread_move`, and `thread_summary` accept a reply event ID as `thread_id` and act on its thread root.
 `thread_tags`, `thread_resolution`, `thread_snooze`, `thread_move`, and `thread_summary` refuse a thread target with `Failed to resolve a canonical thread root for the target event.` when the agent cannot read the target message or its thread, for example because it cannot decrypt them, and a `matrix_api` send into such a thread is refused with `Failed to resolve threaded Matrix message send target.`; target a thread whose messages the agent can read.
 `room_id` takes a room ID, alias, or configured room name; `matrix_api` takes only a room ID.
+`matrix_room`, `matrix_message`, `matrix_voice_message`, `thread_tags`, `thread_move`, and `thread_summary` also accept the display name of a room the agent has joined.
+IDs, aliases, and configured names take precedence; among accessible display names, an exact-case match wins over a case-insensitive match.
+If a display name is ambiguous or cannot be verified, pass a room ID or alias instead.
+Display-name lookup is unavailable in contact turns.
 Except [`matrix_user`], tools that accept `room_id` can target another room only when the requester has access to the agent and is currently joined to that room.
 `matrix_api` is the exception: it defaults `room_id` to the current room but never infers event IDs, thread IDs, or state keys from the conversation.
 Attachment IDs (`att_*`) are limited to the current conversation and IDs registered earlier in the same tool run; see [Attachments](../attachments.md#attachment-ids).
@@ -50,8 +54,14 @@ Use `matrix_message` or `matrix_api` for writes.
 | `room_info` | Room name, topic, encryption, member count, join rule, canonical alias, room version, guest access, creator, power-level summary, and the current `thread_id`, `reply_to_event_id`, `requester_id`, and `agent_name` (the thread is omitted when inspecting another room) |
 | `members` | Joined users with display names, avatar URLs, and power levels |
 | `agents` | Agents that can currently answer this requester in the room, each with `name`, `matrix_user_id`, `description`, and `thread_mode` (`thread` or `room`) |
-| `threads` | Thread-root previews with sender, timestamp, reply count, and latest activity; `limit` defaults to 20 (range 1-50), and `next_token` plus `has_more` support paging through `page_token`; `include_summaries=True` adds each thread's current `summary` (or `null`) and `summary_pinned`, at the cost of reading every listed thread; `workflow` (`needs_you`, `working`, `later` or `all`) labels each row with its `workflow` group as MindRoom Chat computes it (`done` for resolved threads, unless a foreground approval asked after the resolve still waits), adds `why` (`approval`, `question` or `your_turn`) to `needs_you` rows and `back_at` (ms) to `later` rows when known, and keeps only the named group, so a filtered page can hold fewer rows than `limit`; `room_id="all"` lists one page of threads from every room the requester is a member of and shares with the agent, each row with its `room_id`, waiting rows first, without `page_token` |
+| `threads` | Thread-root previews with sender, timestamp, reply count, and latest activity; `limit` defaults to 20 (range 1-50), and `next_token` plus `has_more` support paging through `page_token`; `include_summaries=True` adds each thread's current `summary` (or `null`) and `summary_pinned`, at the cost of reading every listed thread; `workflow` (`needs_you`, `working`, `later` or `all`) labels each row with its approximate `workflow` group (`done` for resolved threads, even with pending foreground approvals), adds `why` (`approval`, `question` or `your_turn`) to `needs_you` rows and `back_at` (ms) to `later` rows when known, and keeps only the named group; `room_id="all"` searches across all rooms the requester is a member of and shares with the agent, each row with its `room_id`, waiting rows first, without `page_token` |
 | `state` | Without `event_type`, a summary of up to 100 non-member state events; with `event_type` alone, all matching state events with full `content`; with `event_type` and `state_key` (including `""`), that single state event |
+
+Workflow labels use this runtime's view and do not account for the requester's unread state or active reactive and external triggers.
+Workflow filters search past the first page, but can return fewer than `limit` matches while `has_more` is still true.
+Follow `next_token` with the same `workflow` to continue the search; with `room_id="all"`, name a room to page through its results.
+A filtered or combined thread listing `page_token` expires after about 10 minutes or a process restart.
+If it expires, restart from page 1 without a `page_token`.
 
 Pass an `agents` result's `name` as `recipient` in [`matrix_message`](matrix-message.md#agent-conversations) to address that agent.
 The list covers conversation targets only; the `run_subagent` tool describes the caller's allowed subagents.
@@ -114,7 +124,7 @@ Without `thread_id`, `action="tag"` and `action="untag"` use the current thread;
 Without `thread_id`, `action="list"` lists the current thread only when no `room_id`, tag filter, or `include_untagged=True` is given; passing any of those without `thread_id` (or calling outside a thread) lists the whole room.
 
 Tag names that are already valid IDs of up to 50 characters are kept; other input is lowercased and hyphenated into a tag of at most 25 characters.
-The `thread_tags()` description shows the agent up to 20 of the room's most-used tags, refreshed daily, so it reuses existing vocabulary.
+Use `thread_tags(action="list")` to discover tags you can read. Automatic thread enrichment can reuse a daily vocabulary only after checking the room’s current history visibility.
 Some tags validate their `data`: `blocked.data.blocked_by` must be a list of strings, `waiting.data.waiting_on` a non-empty string, `priority.data.level` one of `high`, `medium`, or `low`, and `due.data.deadline` an ISO-8601 timestamp.
 
 `resolved` is thread lifecycle state, so `action="tag"` and `action="untag"` reject it; use [`thread_resolution`] instead.
@@ -126,7 +136,8 @@ Filters for `action="list"`:
 - `tag` keeps only that tag in the output.
 - `include_tag` returns only threads that have the tag, and `exclude_tag` returns only threads without it; they can be combined.
 - `include_untagged=True` lists the whole room, including threads that have no tags, and cannot be combined with `thread_id`.
-  It reads at most 2,000 thread roots, so check the `truncated` field before treating the list as complete.
+  It reads at most 2,000 native thread roots and, outside `room` mode, scans up to 2,000 recent room-history events for reply-less roots.
+  The `truncated` field reflects both caps; check it before treating the list as complete.
 
 ```python
 thread_tags(action="tag", tag="blocked", data={"blocked_by": ["$otherThread"]})
@@ -165,7 +176,7 @@ It is not in default tool sets, so other agents cannot snooze threads unless an 
 `thread_snooze(action="snooze", until=..., note=None, thread_id=None)` adds the `snoozed` state, and `thread_snooze(action="unsnooze", thread_id=None)` removes it.
 `until` is an ISO-8601 datetime with a time part, such as `2026-11-14T09:00:00+01:00`; a value without an offset is UTC, and a date alone, an unparsable value, or a time that is not in the future returns an error and changes nothing.
 `note` is a reminder the wake message quotes; it is stored unencrypted in room state, even in an encrypted room.
-`thread_snooze(action="unsnooze")` returns `Thread is not snoozed.` when the thread has no snooze.
+If the thread has no valid snooze to remove, `thread_snooze(action="unsnooze")` succeeds with `snoozed=False` and `already_unsnoozed=True` without writing room state.
 Without `thread_id`, both require an active thread; pass a thread root or reply event ID to target another thread in the current room.
 
 When the time comes, the `snoozed` state ends and a message in the thread quotes the note.
@@ -186,8 +197,8 @@ agents:
 `thread_move` lets an agent move a thread from the current room into another room, for example to file a conversation under the room of the project it belongs to.
 It is not in starter configs or default tool sets.
 
-Matrix cannot move messages between rooms, so `move_thread(room_id, thread_id=None)` copies the thread into a new thread in the target room and copies its tags.
-The original thread gets a `Moved to <link>` notice and is marked `resolved`.
+Matrix cannot move messages between rooms, so `move_thread(room_id, thread_id=None)` copies the messages into a new thread in the target room, without copying any tags.
+The tool posts a `Moved to <link>` notice in the original thread, marks it `resolved`, and ends any active snooze there. Other tags stay on the original thread.
 Without `thread_id`, it moves the active thread.
 
 The agent doing the move re-posts every message, so the agents in the thread continue the conversation in the new thread with its earlier messages as context.
@@ -202,6 +213,7 @@ agents:
 ```
 
 A move is refused when the requester is not joined to the target room, when the agent doing the move is not in it, when the original room is end-to-end encrypted and the target room is not, or when the thread cannot be read in full.
+The whole source thread must be readable under the requester's room history visibility, even if the agent can see more.
 Copies have new timestamps and keep only the latest edit of each message.
 Reactions, notices such as thread summaries, and replies still being written are not copied.
 Earlier tool-call results, per-thread model choices, agent modes, todos, scheduled tasks, and pending approvals stay with the original thread.
@@ -403,6 +415,12 @@ personal_agents:
 MindRoom starts a background title for a new thread from its first prompt, using the transcription for voice messages, without waiting for the agent's reply.
 It only does so when the first threshold below is 1 or 2, so the first reply would already title the thread. This provisional title does not change the summary or topic-tag refresh schedule below.
 MindRoom generates a thread's title after a response brings it to `defaults.thread_summary_first_threshold` ordinary messages (default `1`), then runs one final title check and initial tagging pass after `defaults.thread_summary_subsequent_interval` further ordinary messages (default `4`), after which automatic retitling stops.
+
+Set `defaults.thread_summary_passive: true` to also title threads in joined rooms where no agent answers, such as bridged or human-only rooms where the room steward is present.
+Only native Matrix thread replies (`m.thread`) trigger this mode, including in rooms configured for room-level agent replies. Standalone posts, ordinary replies, and replies more than an hour old do not trigger it.
+The steward generates the first title at the configured threshold or two ordinary messages, whichever is higher. The final title and tagging pass follows the same schedule as for threads with an agent reply.
+In rooms with available responders, passive titles only run in `mentions` reply mode when no agent is mentioned or has already replied in the thread.
+
 MindRoom meta notices such as compaction, skill-review, and canvas UI-action notices do not count as ordinary messages.
 Threads that are pinned with [`thread_summary`] or marked `resolved` are skipped, as are threads whose full history cannot be read, which always includes threads longer than 2,000 messages or 16 MiB of content.
 For threads with more than 50 ordinary messages with non-empty text after tool-marker removal, the summary model sees the first 5, 12 evenly spaced messages from the middle, and the last 5 (with omission notes for each gap), and overlong message bodies in that sample are clipped to 600 characters while keeping both head and tail.

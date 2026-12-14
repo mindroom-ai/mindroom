@@ -29,10 +29,10 @@ from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.event_journal import turn_rows
 from mindroom.event_journal.legacy_ledger import import_legacy_ledger_file, legacy_responses_file_path
 from mindroom.event_journal.opening import (
+    _event_journal_binding_path,
+    _read_event_journal_binding,
     bind_event_journal,
-    event_journal_binding_path,
     open_event_journal,
-    read_event_journal_binding,
 )
 
 if TYPE_CHECKING:
@@ -156,7 +156,7 @@ async def test_a_storage_root_with_no_binding_is_adopted_rather_than_refused(
     revision could never start anywhere except a fresh directory.
     """
     storage, runtime_paths = pre_journal_storage
-    assert read_event_journal_binding(storage) is None
+    assert _read_event_journal_binding(storage) is None
 
     journal_config = load_config(runtime_paths).event_journal
     opened = open_event_journal(journal_config, runtime_paths=runtime_paths, storage_path=storage)
@@ -170,10 +170,10 @@ async def test_a_storage_root_with_no_binding_is_adopted_rather_than_refused(
     finally:
         await opened.close()
 
-    binding = read_event_journal_binding(storage)
+    binding = _read_event_journal_binding(storage)
     assert binding is not None
     assert binding.generation == generation
-    assert event_journal_binding_path(storage).exists()
+    assert _event_journal_binding_path(storage).exists()
 
 
 @pytest.mark.asyncio

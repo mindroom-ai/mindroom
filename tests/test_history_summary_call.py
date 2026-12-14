@@ -16,17 +16,9 @@ import mindroom.background_tasks as background_tasks_module
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.main import Config
 from mindroom.config.models import CompactionOverrideConfig, ModelConfig, ReasoningConfig
-from mindroom.constants import (
-    AI_RUN_METADATA_KEY,
-    DEFAULT_COMPACTION_TIMEOUT_SECONDS,
-    MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY,
-    PRIOR_USAGE_RUN_METADATA_KEY,
-)
+from mindroom.constants import DEFAULT_COMPACTION_TIMEOUT_SECONDS
 from mindroom.history.conversation_text import own_thread_message
-from mindroom.history.storage import (
-    read_scope_state,
-    with_force_compaction,
-)
+from mindroom.history.storage import read_scope_state
 from mindroom.history.summarizer import load_summarizer
 from mindroom.history.summary_call import (
     SummaryRetryPolicy,
@@ -35,26 +27,27 @@ from mindroom.history.summary_call import (
     is_summary_timeout,
 )
 from mindroom.history.summary_input import _compaction_replay_messages, build_summary_input
-from mindroom.history.types import HistoryScope, ResolvedHistoryExecutionPlan
+from mindroom.history.types import HistoryScope, ResolvedHistoryExecutionPlan, with_force_compaction
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import RequestOverrides
+from mindroom.llm.runs import PROVIDER_CALLS_INCOMPLETE, RUN_LOOP_STOP_DETAIL
 from mindroom.llm.usage import MessageMetrics
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.prompts import COMPACTION_SUMMARY_PROMPT
 from mindroom.providers.errors import classify_provider_error, provider_failure
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
+from mindroom.run_metadata_keys import (
+    AI_RUN_METADATA_KEY,
+    CONTINUED_RUNS_METADATA_KEY,
+    GOAL_START_INVOCATION_METADATA_KEY,
+    MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY,
+    OWNER_RUN_METADATA_KEY,
+    PRIOR_USAGE_RUN_METADATA_KEY,
+)
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.schema import TableNames
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    bind_runtime_paths,
-    install_model_providers,
-    prepare_history_for_run_for_test,
-    seed_session,
-    test_runtime_paths,
-)
 from tests.fakes.scripted_model import Await
 from tests.fakes.summary_model import summary_model, summary_steps, summary_turn
 from tests.fakes.token_counter import quarter_tokens
@@ -66,7 +59,12 @@ from tests.history_helpers import (
     replay_settings,
 )
 from tests.providers.golden_support import Wire
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 from tests.session_storage.agno_layout import converted_store
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.sessions import seed_session
+from tests.support.turn_mocks import install_model_providers
+from tests.support.turn_preparation import prepare_history_for_run_for_test
 
 if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord
@@ -124,6 +122,7 @@ async def test_the_summary_request_is_one_call_without_provider_retries_a_thinki
     assert request.tool_choice is None
     assert request.overrides == RequestOverrides(
         transient_retries="caller",
+        allow_fallbacks=False,
         prompt_cache=False,
         omit_thinking_setting=True,
     )
@@ -167,9 +166,11 @@ async def test_a_compaction_model_at_off_keeps_its_thinking_switch(
         on_usage=None,
     )
 
+    provider = summarizer.model.model
+    assert provider is not None
     with pytest.raises(ProviderError):
         await generate_compaction_summary(
-            model=summarizer.model.model,
+            model=provider,
             summary_input="Current prompt",
             summary_prompt=COMPACTION_SUMMARY_PROMPT,
             timeout_seconds=42.0,
@@ -501,6 +502,7 @@ def test_build_summary_input_oversized_run_preserves_messages_before_omitted_met
 
     assert [included_run.run_id for included_run in included_runs] == ["run-big-metadata"]
     assert root_request in summary_input
+    assert OWNER_RUN_METADATA_KEY not in summary_input
     assert MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY not in summary_input
 
 
@@ -580,8 +582,18 @@ def test_build_summary_input_normal_run_omits_non_summary_metadata() -> None:
         "matrix_event_id": "$request",
         "started_at": "2026-07-17T20:00:00Z",
         "durable_outcome": {"state": "delivered"},
+        OWNER_RUN_METADATA_KEY: {"option": "goal", "invocation": "$request", "fulfilled": True},
+        GOAL_START_INVOCATION_METADATA_KEY: "$request:revision-hash",
+        CONTINUED_RUNS_METADATA_KEY: ["earlier-attempt-id"],
+        "mindroom_received_delegations": ["not-for-summary"],
+        "mindroom_direct_child_runs": {"child": {"execution_identity": {}, "storage_bindings": {}}},
+        "workflow_peer_ack_seqs": [1, 2],
+        "workflow_peer_continued": True,
+        RUN_LOOP_STOP_DETAIL: "Runtime-only failure diagnostic",
+        "workflow_peer_continued_answer": "Internal copy of the final answer",
         "model_params": {"temperature": 0.2},
         PRIOR_USAGE_RUN_METADATA_KEY: {"input_tokens": 100, "output_tokens": 5},
+        PROVIDER_CALLS_INCOMPLETE: True,
     }
     run.metadata = metadata.copy()
 
@@ -595,10 +607,20 @@ def test_build_summary_input_normal_run_omits_non_summary_metadata() -> None:
 
     assert included_runs == [run]
     assert run.metadata == metadata
+    assert "mindroom_received_delegations" not in summary_input
+    assert "mindroom_direct_child_runs" not in summary_input
+    assert "workflow_peer_" not in summary_input
+    assert RUN_LOOP_STOP_DETAIL not in summary_input
+    assert "Runtime-only failure diagnostic" not in summary_input
+    assert "Internal copy of the final answer" not in summary_input
+    assert "storage_bindings" not in summary_input
     assert "model_params" not in summary_input
     assert PRIOR_USAGE_RUN_METADATA_KEY not in summary_input
+    assert PROVIDER_CALLS_INCOMPLETE not in summary_input
     assert AI_RUN_METADATA_KEY not in summary_input
     assert MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY not in summary_input
+    assert GOAL_START_INVOCATION_METADATA_KEY not in summary_input
+    assert CONTINUED_RUNS_METADATA_KEY not in summary_input
     assert "$request" in summary_input
     assert "2026-07-17T20:00:00Z" in summary_input
     assert "durable_outcome" in summary_input

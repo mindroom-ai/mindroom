@@ -8,9 +8,12 @@ from pydantic import BaseModel, Field
 
 from mindroom.agent_descriptions import describe_agent
 from mindroom.agent_loop.helper import complete_prompt
+from mindroom.ai_policy import AIPolicyError
+from mindroom.config.judgment_resolution import router_judgment
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.helper_usage import record_system_usage
+from mindroom.llm.provider import RequestOverrides
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage, replace_visible_message
 from mindroom.providers import registry as provider_registry
@@ -54,7 +57,7 @@ async def suggest_responder(
     fit), or None if routing fails.
     """
     try:
-        if config.router.judgment is not None:
+        if router_judgment(config) is not None:
             selection = await judge_responder(message, available_entity_names, config, runtime_paths, thread_context)
             if selection is not None:
                 return selection
@@ -82,7 +85,12 @@ async def suggest_responder(
             None,
         ).model_name
 
-        provider = provider_registry.build_model_provider(config, runtime_paths, router_model_name)
+        provider = await provider_registry.abuild_model_provider(
+            config,
+            runtime_paths,
+            router_model_name,
+            purpose="routing",
+        )
         logger.info("using_router_model", model_name=router_model_name, model_id=provider.identity.id)
 
         result = await complete_prompt(
@@ -90,6 +98,7 @@ async def suggest_responder(
             prompt,
             instructions=["Route messages to appropriate agents or teams"],
             schema=_RoutingSuggestion,
+            overrides=RequestOverrides(prompt_cache=False),
         )
         await record_system_usage(result.usage, runtime_paths=runtime_paths, kind="routing")
         suggestion = result.content
@@ -110,6 +119,8 @@ async def suggest_responder(
             return None
 
         logger.info("Routing decision", entity=suggestion.entity_name, reason=suggestion.reasoning)
+    except AIPolicyError:
+        return None
     except Exception as e:
         logger.exception("Routing failed", error=str(e))
         return None
@@ -161,7 +172,6 @@ async def suggest_responder_for_message(
 
 
 __all__ = [
-    "ResponderSelection",
     "suggest_responder",
     "suggest_responder_for_message",
 ]

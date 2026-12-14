@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.bot_runtime_view import RunPhase
-from mindroom.orchestration.runtime import request_task_cancel
+from mindroom.cancellation import request_task_cancel
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.response_shutdown_diagnostics import (
     ResponseShutdownPhase,
@@ -28,6 +28,8 @@ if TYPE_CHECKING:
     from mindroom.reply_scope import ReplyRuntime
     from mindroom.runtime_shutdown import RuntimeShutdownIntent
     from mindroom.turn_store import TurnClaim
+
+__all__ = ["InboxResponses"]
 
 _PROCESS_SHUTDOWN_CANCEL_RETRY_SECONDS = 0.01
 

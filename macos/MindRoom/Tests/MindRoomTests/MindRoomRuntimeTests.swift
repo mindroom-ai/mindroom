@@ -21,8 +21,7 @@ final class MindRoomRuntimeTests: XCTestCase {
         XCTAssertEqual(runtime.command(for: .checkSetup).environment["MINDROOM_STORAGE_PATH"], storage.path)
         XCTAssertEqual(runtime.command(for: .pairHosted).environment["MINDROOM_CONFIG_PATH"], config.path)
         XCTAssertTrue(runtime.localSetupSnapshot().configurationExists)
-        // Computer access keeps its independent configuration binding.
-        XCTAssertEqual(runtime.desktopHelperInvocation().arguments, ["--config", home.appendingPathComponent(".mindroom/config.yaml").path])
+        XCTAssertEqual(runtime.dashboardHelperInvocation().arguments, ["--config", config.path, "--storage-path", "/dev/null"])
     }
 
     func testDefaultPathsUseHomeMindroom() {
@@ -36,6 +35,12 @@ final class MindRoomRuntimeTests: XCTestCase {
         XCTAssertEqual(runtime.configPathURL.path, "/Users/example/.mindroom/config.yaml")
         XCTAssertEqual(runtime.envPathURL.path, "/Users/example/.mindroom/.env")
         XCTAssertEqual(runtime.logsDirectoryURL.path, "/Users/example/Library/Logs/mindroom")
+
+        let dashboard = runtime.dashboardHelperInvocation()
+        XCTAssertEqual(dashboard.executableURL.path,
+                       "/Applications/MindRoom.app/Contents/Helpers/MindRoom Desktop Helper.app/Contents/MacOS/MindRoom Desktop Helper")
+        XCTAssertEqual(dashboard.arguments, ["--config", "/Users/example/.mindroom/config.yaml", "--storage-path", "/dev/null"])
+        XCTAssertEqual(dashboard.environment["MINDROOM_BROWSER_RELAY_SOCKET"], "/dev/null/mindroom-dashboard.sock")
     }
 
     func testRuntimeInstallUsesBundledUVAndDoesNotRedirectMindRoomConfig() {

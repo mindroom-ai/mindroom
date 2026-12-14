@@ -58,32 +58,37 @@ from typing import TYPE_CHECKING
 import nio
 from nio.api import RelationshipType
 
-from mindroom.constants import UNREADABLE_EDIT_NOTICE, UNREADABLE_SIDECAR_NOTICE
-from mindroom.event_journal import (
-    HistoryRecoveryOutcome,
-    HistoryRecoveryState,
-    HydrationPolicy,
+from mindroom.event_journal.history_recovery import HistoryRecoveryOutcome, HistoryRecoveryState
+from mindroom.event_journal.models import HydrationPolicy, RefreshRequest
+from mindroom.event_journal.projection import (
     ProjectedEvent,
-    RefreshRequest,
+    is_newer_revision,
     replacement_target,
     thread_root,
     visible_content,
 )
-from mindroom.event_journal.projection import is_newer_revision
 from mindroom.event_journal.reads import PAGE_CONTENT_BUDGET_BYTES
 from mindroom.logging_config import get_logger
+from mindroom.matrix.event_types import POLL_START_EVENT_TYPES, VISIBLE_MESSAGE_EVENT_TYPES, is_timeline_event
 from mindroom.matrix.legacy_media_edits import readable_legacy_file_edit
 from mindroom.matrix.message_content import resolve_event_source_content
+from mindroom.matrix.polls import parse_poll_start_event_content
+from mindroom.matrix.provenance import PROVENANCE_CONTENT_KEYS
 from mindroom.matrix.sidecar_content import holds_unresolved_sidecar, without_sidecar_reference
 from mindroom.matrix.transport_progress import is_transport_progress_revision, is_unfinished_reply
-from mindroom.matrix_identifiers import has_agent_username
+from mindroom.matrix_content_keys import UNREADABLE_EDIT_NOTICE, UNREADABLE_SIDECAR_NOTICE
+from mindroom.matrix_identifiers import has_agent_username, storable_matrix_id
 from mindroom.runtime_protocols import SupportsClientConfig  # noqa: TC001
 from mindroom.tool_system.events import tool_markers_in_text
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Coroutine, Mapping, Sequence
 
-    from mindroom.event_journal import HydrationView, RefreshRequest, RoomHistoryRecovery
+    from mindroom.event_journal.history_recovery import RoomHistoryRecovery
+    from mindroom.event_journal.models import RefreshRequest
+    from mindroom.event_journal.views import HydrationView
+
+__all__ = ["HYDRATED_PROMPT_WINDOW_MESSAGES", "ConversationHydrator", "ConversationReadError", "readable_event"]
 
 logger = get_logger(__name__)
 
@@ -189,6 +194,16 @@ class ConversationReadError(RuntimeError):
     """A conversation's complete content could not be read from the server, so no page was returned."""
 
 
+def _is_hidden_relations_error(error: nio.RemoteProtocolError) -> bool:
+    """Match the errcode in nio's stringified RoomEventRelationsError, not its message body."""
+    message = str(error)
+    for code in _HIDDEN_EVENT_ERRCODES:
+        prefix = f"RoomEventRelationsError: {code}"
+        if message == prefix or message.startswith(f"{prefix} "):
+            return True
+    return False
+
+
 def _is_redacted(source: Mapping[str, object]) -> bool:
     unsigned = source.get("unsigned")
     return isinstance(unsigned, dict) and "redacted_because" in unsigned
@@ -217,8 +232,8 @@ def _redaction_target(event: nio.Event) -> str | None:
     """
     if isinstance(event, nio.RedactionEvent):
         # A redaction is never encrypted, so a decrypted one is a sender's claim the homeserver never checked.
-        return None if event.decrypted else event.redacts
-    if event.source.get("type") != "m.room.message":
+        return None if event.decrypted else storable_matrix_id(event.redacts)
+    if event.source.get("type") not in VISIBLE_MESSAGE_EVENT_TYPES:
         return None
     return event.event_id if _is_redacted(event.source) else None
 
@@ -251,7 +266,9 @@ def readable_event(
 
     ``unreadable``, when given, records each event that stayed unreadable.
     """
-    if isinstance(event, nio.MegolmEvent) and client.olm is not None:
+    if isinstance(event, nio.MegolmEvent) and not is_timeline_event(event.source):
+        return None
+    if isinstance(event, nio.MegolmEvent) and client.olm is not None and event.sender_key and event.session_id:
         with contextlib.suppress(nio.EncryptionError):
             event = client.decrypt_event(event)
     if isinstance(event, nio.MegolmEvent):
@@ -279,9 +296,12 @@ def _projected_from_event(room_id: str, event: nio.Event, *, self_sender: str) -
     live admission, because a cold read fetches the whole relation tree and
     would otherwise reinstall every progress edit the live path just declined.
     """
+    event_type = event.source.get("type")
+    if not isinstance(event_type, str) or not is_timeline_event(event.source):
+        return None
     content = event.source.get("content")
     content = content if isinstance(content, dict) else {}
-    if has_agent_username(event.sender):
+    if event_type not in POLL_START_EVENT_TYPES and has_agent_username(event.sender):
         # A fetch stores what sync stores: an agent's reply with its tool markers in its text.
         content = tool_markers_in_text(content)
     redacts = _redaction_target(event)
@@ -296,8 +316,9 @@ def _projected_from_event(room_id: str, event: nio.Event, *, self_sender: str) -
             replaces_event_id=None,
             redacts_event_id=redacts,
             transaction_id=event.transaction_id,
+            event_type=event_type,
         )
-    if not content or event.source.get("type") != "m.room.message":
+    if not content or event_type not in VISIBLE_MESSAGE_EVENT_TYPES:
         return None
     projected = ProjectedEvent(
         event_id=event.event_id,
@@ -309,7 +330,10 @@ def _projected_from_event(room_id: str, event: nio.Event, *, self_sender: str) -
         replaces_event_id=replacement_target(content),
         redacts_event_id=None,
         transaction_id=event.transaction_id,
+        event_type=event_type,
     )
+    if event_type in POLL_START_EVENT_TYPES:
+        return projected if parse_poll_start_event_content(content, event_type) else None
     if is_transport_progress_revision(projected, self_sender=self_sender):
         return None
     return projected
@@ -435,10 +459,10 @@ class _Walk:
     an unreadable event forces ``complete`` down as well. Only the relation
     walk sets it.
 
-    ``stopped_early`` says a bound -- the prompt window, the event ceiling, or
-    the request ceiling -- ended the walk before the conversation did. An
-    unreadable event never stops a walk, so a walk that met one and kept going
-    is incomplete without having stopped early. Only thread walks set it.
+    ``stopped_early`` says a bound or a refusal of the thread root's relations
+    ended the walk before the conversation did. An unreadable event never stops
+    a walk, so a walk that met one and kept going is incomplete without having
+    stopped early. Only thread walks set it.
     """
 
     events: tuple[ProjectedEvent, ...]
@@ -495,10 +519,19 @@ class _Revision:
     """The revision of a logical message that is currently on the server."""
 
     event_id: str
+    event_type: str
     origin_server_ts: int
     sender: str
     transaction_id: str | None
     content: Mapping[str, object]
+
+
+def _is_replacement_of(relation: ProjectedEvent, original: ProjectedEvent) -> bool:
+    return (
+        relation.replaces_event_id == original.event_id
+        and relation.sender == original.sender
+        and relation.event_type == original.event_type
+    )
 
 
 def _reduce_current_revision(
@@ -512,9 +545,7 @@ def _reduce_current_revision(
     """
     winner = original
     for relation in relations:
-        if relation.replaces_event_id != original.event_id:
-            continue
-        if relation.sender != original.sender:
+        if not _is_replacement_of(relation, original):
             continue
         if not is_newer_revision(
             (relation.origin_server_ts, relation.event_id),
@@ -522,20 +553,24 @@ def _reduce_current_revision(
         ):
             continue
         winner = relation
+    content = visible_content(winner.content)
+    # Legacy edits may carry wire provenance only on the wrapper. Keep it when resolving the visible sidecar.
+    fallback = {
+        key: winner.content[key] for key in PROVENANCE_CONTENT_KEYS if key not in content and key in winner.content
+    }
     return _Revision(
         event_id=winner.event_id,
+        event_type=winner.event_type,
         origin_server_ts=winner.origin_server_ts,
         sender=winner.sender,
         transaction_id=winner.transaction_id,
-        content=visible_content(winner.content),
+        content={**content, **fallback} if fallback else content,
     )
 
 
 def _edited_by_sender(original: ProjectedEvent, relations: Sequence[ProjectedEvent]) -> bool:
-    """Return whether the relations hold an edit of one message by its own sender."""
-    return any(
-        relation.replaces_event_id == original.event_id and relation.sender == original.sender for relation in relations
-    )
+    """Return whether the relations hold an eligible edit of one message by its sender."""
+    return any(_is_replacement_of(relation, original) for relation in relations)
 
 
 @dataclass
@@ -789,7 +824,7 @@ class ConversationHydrator:
         decrypt means for "whole". A caller proving that a thread holds no such
         event counts it as missing; a caller that reads only what it can see,
         as the projection's own readers do, counts it as absent and asks only
-        that no bound ended the walk early.
+        that the walk did not stop early.
         """
         for _ in range(_HYDRATION_EPOCH_ATTEMPTS):
             walk = await self._walk_and_install(room_id=room_id, thread_id=thread_id, edits_of=edits_of)
@@ -1033,6 +1068,7 @@ class ConversationHydrator:
         root = await self._client().room_get_event(room_id, thread_id)
         events: list[ProjectedEvent] = []
         unreadable = _UnreadableHistory()
+        root_hidden = False
         if isinstance(root, nio.RoomGetEventResponse):
             readable_root = readable_event(self._client(), root.event, unreadable)
         elif isinstance(root, nio.RoomGetEventError) and root.status_code in _HIDDEN_EVENT_ERRCODES:
@@ -1042,6 +1078,7 @@ class ConversationHydrator:
             # one is.
             logger.info("conversation_thread_root_hidden", room_id=room_id, thread_id=thread_id)
             readable_root = None
+            root_hidden = True
         else:
             msg = f"Could not fetch thread root {thread_id!r}: {root}"
             raise ConversationReadError(msg)
@@ -1057,6 +1094,7 @@ class ConversationHydrator:
             thread_id,
             window_messages=self.prompt_window_messages,
             unreadable=unreadable,
+            root_hidden=root_hidden,
         )
         events.extend(relations.events)
         edits_fetched: frozenset[str] = frozenset()
@@ -1096,6 +1134,7 @@ class ConversationHydrator:
             edits_fetched=edits_fetched,
             edits_of=edits_of,
             unreadable=unreadable,
+            root_hidden=root_hidden,
         )
         events.extend(missed_edits.events)
         # A thread whose root could not be read is missing the message the whole
@@ -1118,6 +1157,7 @@ class ConversationHydrator:
         edits_fetched: frozenset[str],
         edits_of: Collection[str],
         unreadable: _UnreadableHistory,
+        root_hidden: bool,
     ) -> _Walk:
         """Fetch the direct edits of the messages a thread walk may hold at an old revision.
 
@@ -1174,7 +1214,12 @@ class ConversationHydrator:
         replies = [
             message for message in messages if message.event_id not in unfinished_ids and message.event_id != thread_id
         ]
-        reached_reply_edits = not replies or await self._walk_reached_reply_edits(room_id, thread_id, events)
+        reached_reply_edits = not replies or await self._walk_reached_reply_edits(
+            room_id,
+            thread_id,
+            events,
+            root_hidden=root_hidden,
+        )
         requested = [message for message in replies if message.event_id in edits_of]
         others = [] if reached_reply_edits else [message for message in replies if message.event_id not in edits_of]
         lookups = [*unfinished, *requested, *others]
@@ -1217,6 +1262,8 @@ class ConversationHydrator:
         room_id: str,
         thread_id: str,
         events: Sequence[ProjectedEvent],
+        *,
+        root_hidden: bool,
     ) -> bool:
         """Return whether a thread walk reached the depth its replies' edits sit at.
 
@@ -1248,7 +1295,8 @@ class ConversationHydrator:
         except nio.InsufficientRecursionDepthError:
             return False
         except nio.RemoteProtocolError as error:
-            # nio raises an error response to a relations request from its iterator.
+            if root_hidden and _is_hidden_relations_error(error):
+                return False
             msg = f"Could not fetch the relations of {thread_id!r} in {room_id!r}: {error}"
             raise ConversationReadError(msg) from error
         return True
@@ -1261,6 +1309,8 @@ class ConversationHydrator:
         window_messages: int | None,
         unreadable: _UnreadableHistory,
         edits_only: bool = False,
+        edit_event_type: str | None = None,
+        root_hidden: bool = False,
     ) -> _Walk:
         """Walk the relation tree newest first, filtering by type only for ``edits_only``.
 
@@ -1290,7 +1340,12 @@ class ConversationHydrator:
 
         ``edits_only`` walks just the event's direct ``m.replace`` relations.
         That is every relation a reduction of one message reads, and a lookup
-        a recursive walk can neither reorder nor drop edits from.
+        a recursive walk can neither reorder nor drop edits from. If the root's
+        ``edit_event_type`` is known, discard replacements of another wire type
+        after decryption, not via a server filter that would skip Megolm edits.
+
+        ``root_hidden`` marks a thread root the server already refused to serve.
+        A matching relations refusal stops the walk early but preserves any events already read.
         """
         events: list[ProjectedEvent] = []
         admitted = 0
@@ -1343,7 +1398,7 @@ class ConversationHydrator:
                         complete = False
                     else:
                         projected = _projected_from_event(room_id, readable, self_sender=self.self_sender)
-                        if projected is not None:
+                        if projected is not None and edit_event_type in (None, projected.event_type):
                             events.append(projected)
                             if _is_logical_message(projected):
                                 admitted += 1
@@ -1377,6 +1432,9 @@ class ConversationHydrator:
             raise ConversationReadError(msg) from error
         except nio.RemoteProtocolError as error:
             # nio raises an error response to a relations request from its iterator.
+            if root_hidden and _is_hidden_relations_error(error):
+                logger.info("conversation_thread_relations_hidden", room_id=room_id, thread_id=event_id)
+                return _Walk(events=tuple(events), complete=False, unreadable=unreadable, stopped_early=True)
             msg = f"Could not fetch the relations of {event_id!r} in {room_id!r}: {error}"
             raise ConversationReadError(msg) from error
         return _Walk(
@@ -1523,6 +1581,7 @@ class ConversationHydrator:
             window_messages=None,
             unreadable=unreadable,
             edits_only=True,
+            edit_event_type=projected.event_type,
         )
         revision = _reduce_current_revision(projected, relations.events)
         content = await self._resolved_content(revision.event_id, revision.sender, revision.content)
@@ -1555,6 +1614,7 @@ class ConversationHydrator:
         return await self.store.install_refetched_revision(
             request,
             revision_event_id=revision.event_id,
+            revision_event_type=revision.event_type,
             revision_ts=revision.origin_server_ts,
             revision_sender=revision.sender,
             revision_transaction_id=revision.transaction_id,

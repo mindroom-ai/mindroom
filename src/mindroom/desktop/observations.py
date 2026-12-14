@@ -11,9 +11,13 @@ from mindroom.desktop.accessibility import (
     MAX_RETAINED_STATES,
     PRIMARY_SCREEN_APP_ID,
     STATE_TTL_SECONDS,
+    AccessibilityElement,
     AccessibilityState,
+    DesktopWindowInfo,
+    InputDestination,
     state_fingerprint,
 )
+from mindroom.desktop.os_safety import redact_sensitive_text
 from mindroom.desktop.protocol import DESKTOP_CONTROL_ACTIONS, DesktopCommand, DesktopProtocolError
 
 if TYPE_CHECKING:
@@ -34,10 +38,7 @@ class ResolvedBatchStep:
 
     action: str
     parameters: dict[str, object]
-    state_id: str | None = None
-    allow_window_fallback: bool = False
-    pinned_window_id: int | None = None
-    window_id: int | None = None
+    destination: InputDestination | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,7 +52,25 @@ class _Observation:
     pinned_window_id: int | None = None
     rendered_full: bool = True
     diff_base_eligible: bool = True
+    delivered: bool = False
     include_bounds: bool = False
+    raw_fingerprint: str | None = None
+
+    def input_destination(self) -> InputDestination:
+        state = self.state
+        window_fallback = (
+            state.app_id != PRIMARY_SCREEN_APP_ID
+            and not state.filtered
+            and self.screenshot_captured
+            and (not self.tree_captured or state.truncated or state.stability != "stable")
+        )
+        return InputDestination(
+            state.app_id,
+            state.state_id,
+            window_id=state.window_id,
+            pinned_window_id=self.pinned_window_id,
+            validation="same_window" if window_fallback else "fresh_state",
+        )
 
 
 @dataclass
@@ -72,18 +91,32 @@ class DesktopObservations:
         pinned_window_id: int | None = None,
         rendered_full: bool = True,
         include_bounds: bool = False,
+        raw_fingerprint: str | None = None,
     ) -> None:
-        """Retain an observed state without extending existing reference lifetimes."""
+        """Retain a redacted observed state without extending existing reference lifetimes."""
         self._prune()
         scope = _scope(command, controller_key)
-        previous = self._states.get(state.state_id)
+        sanitized = redact_accessibility_state(state)
+        previous = self._states.get(sanitized.state_id)
         if previous is not None:
-            if previous.scope != scope or previous.state != state:
+            if previous.scope != scope or previous.state != sanitized:
                 msg = "Desktop observation reused a state ID with a different scope or content."
                 raise DesktopProtocolError(msg)
             return
-        self._states[state.state_id] = _Observation(
-            state,
+        fingerprint = (
+            raw_fingerprint
+            if raw_fingerprint is not None
+            else (
+                state_fingerprint(state)
+                if tree_captured
+                and not sanitized.truncated
+                and not sanitized.filtered
+                and sanitized.app_id != PRIMARY_SCREEN_APP_ID
+                else None
+            )
+        )
+        self._states[sanitized.state_id] = _Observation(
+            sanitized,
             scope,
             self.clock() + STATE_TTL_SECONDS,
             screenshot_captured=screenshot_captured,
@@ -93,11 +126,12 @@ class DesktopObservations:
             diff_base_eligible=(
                 rendered_full
                 and tree_captured
-                and not state.truncated
-                and not state.filtered
-                and state.stability == "stable"
+                and not sanitized.truncated
+                and not sanitized.filtered
+                and sanitized.stability == "stable"
             ),
             include_bounds=include_bounds,
+            raw_fingerprint=fingerprint,
         )
         while len(self._states) > MAX_RETAINED_STATES:
             self._states.popitem(last=False)
@@ -130,19 +164,20 @@ class DesktopObservations:
             if step_action == "wait":
                 resolved_steps.append(ResolvedBatchStep(action="wait", parameters={"ms": step["ms"]}))
                 continue
+            if step_action == "wait_for":
+                has_non_wait_step = True
+                wait_for_body = {key: value for key, value in step.items() if key != "action"}
+                resolved_steps.append(ResolvedBatchStep(action="wait_for", parameters=wait_for_body))
+                continue
             has_non_wait_step = True
             step_state_id = step.get("state_id", batch_state_id)
             observed = self._observed_state(command, step_state_id, controller_key=controller_key)
-            assert isinstance(step_state_id, str)
             step_body = {key: value for key, value in step.items() if key not in {"action", "state_id"}}
             resolved_steps.append(
                 ResolvedBatchStep(
                     action=step_action,
                     parameters=_resolve_target_parameters(observed, step_action, step_body),
-                    state_id=step_state_id,
-                    allow_window_fallback=self.allows_window_fallback(step_state_id),
-                    pinned_window_id=observed.pinned_window_id,
-                    window_id=observed.state.window_id,
+                    destination=observed.input_destination(),
                 ),
             )
         if batch_state_id is None and not has_non_wait_step:
@@ -184,6 +219,12 @@ class DesktopObservations:
         msg = "Desktop root_ref is unknown or expired; request get_app_state again."
         raise DesktopProtocolError(msg)
 
+    def mark_delivered(self, state_id: str, *, controller_key: str = "") -> None:
+        """Allow a retained full tree to become a diff base only once sent to its controller."""
+        observation = self._states.get(state_id)
+        if observation is not None and observation.scope[0] == controller_key and observation.diff_base_eligible:
+            self._states[state_id] = replace(observation, delivered=True)
+
     def invalidate_diff_bases(self, app_id: str) -> None:
         """Mark all retained observations for ``app_id`` ineligible as future diff bases."""
         for state_id, observation in list(self._states.items()):
@@ -200,7 +241,7 @@ class DesktopObservations:
         window_id: int | None = None,
         pinned_window_id: int | None = None,
     ) -> AccessibilityState | None:
-        """Return the newest eligible full-rendered, complete, unfiltered, stable retained state for ``app_id`` and window."""
+        """Return the newest delivered diff base for the same app and window."""
         self._prune()
         expected_scope = _scope(command, controller_key) if command is not None else None
         for observation in reversed(self._states.values()):
@@ -210,27 +251,11 @@ class DesktopObservations:
                 and (expected_scope is None or observation.scope == expected_scope)
                 and state.window_id == window_id
                 and observation.pinned_window_id == pinned_window_id
-                and observation.rendered_full
                 and observation.diff_base_eligible
-                and observation.tree_captured
-                and not state.truncated
-                and not state.filtered
-                and state.stability == "stable"
+                and observation.delivered
             ):
                 return state if (not include_bounds or observation.include_bounds) else None
         return None
-
-    def allows_window_fallback(self, state_id: object) -> bool:
-        """Return whether this retained returned observation should use window-level screenshot fallback."""
-        if not isinstance(state_id, str):
-            return False
-        observed = self._states.get(state_id)
-        return (
-            observed is not None
-            and not observed.state.filtered
-            and observed.screenshot_captured
-            and (not observed.tree_captured or observed.state.truncated or observed.state.stability != "stable")
-        )
 
     def state_fingerprint(self, state_id: object) -> str | None:
         """Return the structural fingerprint for an unmutated complete unfiltered retained tree observation.
@@ -265,7 +290,7 @@ class DesktopObservations:
             or target.state.app_id == PRIMARY_SCREEN_APP_ID
         ):
             return None
-        return state_fingerprint(target.state)
+        return target.raw_fingerprint or state_fingerprint(target.state)
 
     def invalidate_fingerprints(self, app_id: str) -> None:
         """Mark retained fingerprints for ``app_id`` stale after a mutating control action runs."""
@@ -273,12 +298,10 @@ class DesktopObservations:
             if observed.state.app_id == app_id and observed.fingerprint_valid:
                 self._states[state_id] = replace(observed, fingerprint_valid=False)
 
-    def pinned_window_id(self, state_id: object) -> int | None:
-        """Return the explicit window_id pinned to this retained observation, if any."""
-        if not isinstance(state_id, str):
-            return None
-        observed = self._states.get(state_id)
-        return None if observed is None else observed.pinned_window_id
+    def input_destination(self, state_id: object) -> InputDestination | None:
+        """Return the input binding for a previously validated observation ID, if supplied."""
+        observed = self._states.get(state_id) if isinstance(state_id, str) else None
+        return None if observed is None else observed.input_destination()
 
     def _observed_state(
         self,
@@ -362,8 +385,51 @@ def _resolve_target_parameters(
     }
 
 
+def _redact_element(element: AccessibilityElement) -> AccessibilityElement:
+    name = redact_sensitive_text(element.name) if element.name is not None else None
+    description = redact_sensitive_text(element.description) if element.description is not None else None
+    placeholder = redact_sensitive_text(element.placeholder) if element.placeholder is not None else None
+    value = element.value
+    if isinstance(value, str):
+        # Preserve AXSecureTextField masking (already None or bullet glyphs) while still scrubbing any leaked secrets.
+        is_secure = element.role == "AXSecureTextField" or element.subrole == "AXSecureTextField"
+        if not (is_secure and value and set(value) <= {"•", "*", "●"}):
+            value = redact_sensitive_text(value)
+    if (
+        name == element.name
+        and value == element.value
+        and description == element.description
+        and placeholder == element.placeholder
+    ):
+        return element
+    return replace(element, name=name, value=value, description=description, placeholder=placeholder)
+
+
+def _redact_window(window: DesktopWindowInfo) -> DesktopWindowInfo:
+    if window.title is None:
+        return window
+    title = redact_sensitive_text(window.title)
+    return window if title == window.title else replace(window, title=title)
+
+
+def redact_accessibility_state(state: AccessibilityState) -> AccessibilityState:
+    """Scrub credentials and sensitive tokens from AX state text fields before sending to the model."""
+    app_name = redact_sensitive_text(state.app_name)
+    window_title = redact_sensitive_text(state.window_title) if state.window_title is not None else None
+    windows = tuple(_redact_window(window) for window in state.windows)
+    elements = tuple(_redact_element(element) for element in state.elements)
+    if (
+        app_name == state.app_name
+        and window_title == state.window_title
+        and all(new is old for new, old in zip(windows, state.windows, strict=True))
+        and all(new is old for new, old in zip(elements, state.elements, strict=True))
+    ):
+        return state
+    return replace(state, app_name=app_name, window_title=window_title, windows=windows, elements=elements)
+
+
 def _scope(command: DesktopCommand, controller_key: str = "") -> tuple[str, str, str, str]:
     return controller_key, command.requester_id, command.agent_name, command.session_id
 
 
-__all__ = ["DesktopObservations", "ObservedRootRef", "ResolvedBatchStep"]
+__all__ = ["DesktopObservations", "ObservedRootRef", "ResolvedBatchStep", "redact_accessibility_state"]

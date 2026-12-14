@@ -21,12 +21,13 @@ from starlette.requests import Request
 
 from mindroom import constants, yaml_io
 from mindroom.api import config_lifecycle
+from mindroom.api.app_state import app_state
 from mindroom.config import runtime as config_runtime
-from mindroom.config.load_attempt import ConfigLoad
+from mindroom.config.load_attempt import ConfigLoad, load_config_attempt
 from mindroom.config.main import Config, ConfigRuntimeValidationError
 from mindroom.config.personal_agents import read_personal_agent_roster
 from mindroom.config.runtime import load_config
-from mindroom.event_journal.opening import record_opened_event_journal
+from mindroom.event_journal.opening import _record_opened_event_journal
 from mindroom.personal_agents import _append_personal_agent_roster_entry
 from tests.api.conftest import (
     api_snapshot,
@@ -37,7 +38,8 @@ from tests.api.conftest import (
     save_edited_config,
     save_raw_config,
 )
-from tests.conftest import test_runtime_paths
+from tests.runtime_fakes import bind_test_embedded_runtime
+from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.test_generated_agents import BASE as GENERATED_BASE
 from tests.test_generated_agents import _created as created_entry
 from tests.test_generated_agents import _load as load_generated
@@ -81,6 +83,44 @@ def loaded_app(runtime_paths: constants.RuntimePaths) -> FastAPI:
     api_app = make_api_app(runtime_paths)
     assert config_lifecycle.load_config_into_app(runtime_paths, api_app).loaded
     return api_app
+
+
+def test_embedded_room_api_app_requires_one_ready_app_on_the_runtime(runtime_paths: constants.RuntimePaths) -> None:
+    """Only a registered embedded app with config state and room membership counts toward a match."""
+    lookup = config_lifecycle.embedded_room_api_app
+    assert lookup(runtime_paths) is None
+    uninitialized = FastAPI()
+    config_lifecycle.register_api_app(uninitialized)
+    assert lookup(runtime_paths) is None
+
+    async def room_members(_room_id: str) -> dict[str, str | None]:
+        return {}
+
+    app = make_api_app(runtime_paths)
+    state = app_state(app)
+    state.room_members = room_members
+    assert lookup(runtime_paths) is None  # Not embedded.
+
+    bind_test_embedded_runtime(app)
+    assert lookup(runtime_paths) is app
+    state.room_members = None
+    assert lookup(runtime_paths) is None
+    state.room_members = room_members
+    api_state = config_lifecycle.require_api_state(app)
+    state.api_state = None
+    assert lookup(runtime_paths) is None
+    state.api_state = api_state
+
+    other_paths = test_runtime_paths(runtime_paths.config_path.parent / "other")
+    assert lookup(other_paths) is None
+
+    other_app = make_api_app(runtime_paths)
+    bind_test_embedded_runtime(other_app)
+    app_state(other_app).room_members = room_members
+    assert lookup(runtime_paths) is None  # Ambiguous, regardless of registry iteration order.
+    assert config_lifecycle.publish_runtime_paths(api_state, other_paths)
+    assert lookup(runtime_paths) is other_app
+    assert lookup(other_paths) is app
 
 
 @pytest.mark.parametrize("writer", ["tool", "api"])
@@ -452,7 +492,7 @@ class TestFileWatcherReload:
         """A reload that loses the race to a concurrent commit is discarded entirely."""
         state = config_lifecycle.require_api_state(loaded_app)
         runtime_paths = state.snapshot.runtime_paths
-        real_load = config_lifecycle.load_config_attempt
+        real_load = load_config_attempt
 
         def load_then_lose_race(paths: constants.RuntimePaths) -> ConfigLoad:
             attempt = real_load(paths)
@@ -527,7 +567,7 @@ class TestEventJournalPendingRestart:
         """A flag is only meaningful if it is quiet by default."""
         snapshot = api_snapshot(loaded_app)
         assert snapshot.runtime_config is not None
-        record_opened_event_journal(snapshot.runtime_config.event_journal, runtime_paths=snapshot.runtime_paths)
+        _record_opened_event_journal(snapshot.runtime_config.event_journal, runtime_paths=snapshot.runtime_paths)
 
         assert config_lifecycle.config_pending_restart(request_for(loaded_app)) is False
 
@@ -535,7 +575,7 @@ class TestEventJournalPendingRestart:
         """The dashboard shows the saved value, so it has to be told the value is not live yet."""
         before = api_snapshot(loaded_app)
         assert before.runtime_config is not None
-        record_opened_event_journal(before.runtime_config.event_journal, runtime_paths=before.runtime_paths)
+        _record_opened_event_journal(before.runtime_config.event_journal, runtime_paths=before.runtime_paths)
 
         moved = copy.deepcopy(VALID_CONFIG)
         moved["event_journal"] = {"backend": "postgres", "database_url": "postgresql://journal.invalid/moved"}

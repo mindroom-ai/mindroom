@@ -9,6 +9,8 @@ import httpx
 
 from mindroom.tool_system.authoring import Toolkit
 
+__all__ = ["SearxngTools"]
+
 _SearxngCategory = Literal["images", "it", "map", "music", "news", "science", "videos"]
 
 

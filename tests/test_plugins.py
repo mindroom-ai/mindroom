@@ -27,7 +27,7 @@ from mindroom.config import runtime as config_runtime
 from mindroom.config.main import Config, ConfigRuntimeValidationError
 from mindroom.config.runtime import load_config, validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
-from mindroom.hooks import EVENT_MESSAGE_RECEIVED
+from mindroom.hooks.types import EVENT_MESSAGE_RECEIVED
 from mindroom.oauth.registry import oauth_provider_registry
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.tool_system.agent_tools import resolve_agent_tools
@@ -43,7 +43,8 @@ from mindroom.tool_system.plugins import (
     publish_plugins,
 )
 from mindroom.tool_system.registry import PLUGIN_MODULE_PREFIX, ToolMetadataValidationError
-from tests.conftest import bind_runtime_paths, cached_plugin_module, publish_test_plugins, runtime_paths_for
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
+from tests.support.plugins import cached_plugin_module, publish_test_plugins
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -320,10 +321,10 @@ def test_validate_with_runtime_does_not_mask_unexpected_tool_validation_errors(
     """Unexpected internal type and value errors escape instead of becoming 422-style config errors."""
     runtime_paths = _minimal_runtime_paths(tmp_path)
 
-    def _raise(_config: Config, _runtime_paths: object, **_kwargs: object) -> None:
+    def _raise(_config: Config, _tools: ToolRegistry, **_kwargs: object) -> None:
         raise error_type(message)
 
-    monkeypatch.setattr(config_runtime, "_validate_authored_tool_entries", _raise)
+    monkeypatch.setattr(config_runtime, "_validate_tool_registry", _raise)
 
     with pytest.raises(error_type, match=message):
         validate_config_with_runtime(
@@ -421,7 +422,7 @@ def test_validating_a_candidate_plugin_changes_nothing_live(tmp_path: Path) -> N
     config_with_plugin = _bind_runtime_paths(Config(plugins=["./plugins/demo"]), config_path)
 
     published = plugins_module._PUBLISHED
-    module_cache = dict(plugin_module._MODULE_IMPORT_CACHE)
+    module_cache = dict(plugin_module.MODULE_IMPORT_CACHE)
     modules = set(sys.modules)
 
     candidate, skipped = candidate_tool_registry(config_with_plugin, runtime_paths_for(config_with_plugin))
@@ -430,7 +431,7 @@ def test_validating_a_candidate_plugin_changes_nothing_live(tmp_path: Path) -> N
     assert skipped == ()
     assert "demo_plugin" not in _tools(config_with_plugin)
     assert plugins_module._PUBLISHED is published
-    assert module_cache == plugin_module._MODULE_IMPORT_CACHE
+    assert module_cache == plugin_module.MODULE_IMPORT_CACHE
     assert set(sys.modules) == modules
 
 
@@ -636,7 +637,7 @@ def test_resolve_plugin_root_relative_to_config_dir_not_cwd(tmp_path: Path) -> N
     other_cwd.mkdir(parents=True, exist_ok=True)
     os.chdir(other_cwd)
     try:
-        resolved = plugin_module._resolve_plugin_root("./plugins/demo", resolve_runtime_paths(config_path=config_path))
+        resolved = plugin_module.resolve_plugin_root("./plugins/demo", resolve_runtime_paths(config_path=config_path))
     finally:
         os.chdir(original_cwd)
 
@@ -659,14 +660,14 @@ def test_get_configured_plugin_roots_memoizes_resolved_roots(
     config = _bind_runtime_paths(Config(plugins=["./plugins/demo"]), config_path)
     runtime_paths = runtime_paths_for(config)
     resolve_calls: list[str] = []
-    original_resolve_plugin_root = plugin_module._resolve_plugin_root
+    original_resolve_plugin_root = plugin_module.resolve_plugin_root
 
     def counted_resolve_plugin_root(plugin_path: str, runtime_paths: RuntimePaths) -> Path:
         resolve_calls.append(plugin_path)
         return original_resolve_plugin_root(plugin_path, runtime_paths)
 
     plugins_module._clear_configured_plugin_roots_cache()
-    monkeypatch.setattr(plugin_module, "_resolve_plugin_root", counted_resolve_plugin_root)
+    monkeypatch.setattr(plugin_module, "resolve_plugin_root", counted_resolve_plugin_root)
     try:
         first_roots = get_configured_plugin_roots(config, runtime_paths)
         second_roots = get_configured_plugin_roots(config, runtime_paths)
@@ -874,7 +875,7 @@ def test_plugin_loading_warns_once_for_repeated_non_bundled_plugin_loads(
         encoding="utf-8",
     )
     (plugin_root / "hooks.py").write_text(
-        "from mindroom.hooks import hook\n"
+        "from mindroom.plugin_api import hook\n"
         "\n"
         "@hook(event='message:received')\n"
         "async def demo_hook(context):\n"
@@ -1004,11 +1005,11 @@ def test_validate_with_runtime_does_not_mutate_live_tool_registry_on_success(tmp
         "plugins": ["./plugins/demo"],
     }
 
-    module_cache = dict(plugin_module._MODULE_IMPORT_CACHE)
+    module_cache = dict(plugin_module.MODULE_IMPORT_CACHE)
     validated = validate_config_with_runtime(authored_config, runtime_paths)
     assert validated.get_agent("assistant").tool_names == ["validated_plugin_tool"]
     assert "validated_plugin_tool" not in config_plugins(validated, runtime_paths).tools
-    assert module_cache == plugin_module._MODULE_IMPORT_CACHE
+    assert module_cache == plugin_module.MODULE_IMPORT_CACHE
 
 
 def test_validate_with_runtime_rejects_invalid_dedicated_hooks_module(tmp_path: Path) -> None:
@@ -1095,7 +1096,7 @@ def test_validate_with_runtime_does_not_mutate_live_registry_for_package_helper_
     runtime_paths = _runtime_paths(config_path)
 
     with _forgetting_modules("demo_pkg"):
-        module_cache = dict(plugin_module._MODULE_IMPORT_CACHE)
+        module_cache = dict(plugin_module.MODULE_IMPORT_CACHE)
         validated = validate_config_with_runtime(
             {
                 "models": {"default": {"provider": "openai", "id": "gpt-6-astra"}},
@@ -1113,7 +1114,7 @@ def test_validate_with_runtime_does_not_mutate_live_registry_for_package_helper_
         )
         assert validated.get_agent("assistant").tool_names == ["helper_tool"]
         assert "helper_tool" not in config_plugins(validated, runtime_paths).tools
-        assert module_cache == plugin_module._MODULE_IMPORT_CACHE
+        assert module_cache == plugin_module.MODULE_IMPORT_CACHE
         # Validation leaves no helper it imported, so loading the plugin imports and registers it again.
         assert "demo_pkg.helpers" not in sys.modules
         assert "helper_tool" in _load(validated, runtime_paths).tools
@@ -1484,6 +1485,7 @@ def test_removing_a_package_plugin_drops_its_modules_package_names(
 ) -> None:
     """Once a config no longer loads the plugin, neither its package name nor the loader holds its modules."""
     plugin_root, config = _write_package_state_plugin(tmp_path, monkeypatch)
+    resolved_root = plugin_root.resolve()
     runtime_paths = runtime_paths_for(config)
 
     with _forgetting_modules("state_pkg"):
@@ -1494,9 +1496,50 @@ def test_removing_a_package_plugin_drops_its_modules_package_names(
         assert [name for name in sys.modules if name.partition(".")[0] == "state_pkg"] == []
         assert [
             entry
-            for entry in plugin_module._MODULE_IMPORT_CACHE.values()
-            if plugins_module._module_within(entry.module, plugin_root)
+            for entry in plugin_module.MODULE_IMPORT_CACHE.values()
+            if (module_file := entry.module.__file__) is not None
+            and Path(module_file).resolve().is_relative_to(resolved_root)
         ] == []
+
+
+@pytest.mark.parametrize("installed", [False, True])
+def test_candidate_imports_follow_symlinks_and_leave_other_modules_alone(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    installed: bool,
+) -> None:
+    """Candidate imports execute afresh via either kind of symlink, then leave no candidate modules behind."""
+    root = tmp_path / "plugin"
+    root.mkdir()
+    linked = tmp_path / "linked"
+    linked.symlink_to(root, target_is_directory=True)
+    neighbor = tmp_path / "plugin-neighbor"
+    neighbor.mkdir()
+    (root / "parent_helper.py").write_text("VALUE = 'fresh'\n")
+    (root / "target.py").write_text("VALUE = 'fresh'\n")
+    (neighbor / "file_helper.py").symlink_to(root / "target.py")
+    (neighbor / "outside_helper.py").write_text("VALUE = 'fresh'\n")
+    (root / "mindroom.plugin.json").write_text('{"name": "linked-test", "hooks_module": "hooks.py"}')
+    (root / "hooks.py").write_text(
+        "import parent_helper, file_helper, outside_helper\n"
+        "assert parent_helper.VALUE == file_helper.VALUE == 'fresh'\n"
+        "assert outside_helper.VALUE == 'untouched'\n",
+    )
+    monkeypatch.syspath_prepend(str(neighbor))
+    monkeypatch.syspath_prepend(str(linked))
+    config = Config.model_validate({"plugins": [str(root)]})
+    with _forgetting_modules("parent_helper", "file_helper", "outside_helper"):
+        outside = importlib.import_module("outside_helper")
+        vars(outside)["VALUE"] = "untouched"
+        previous = {name: importlib.import_module(name) for name in ("parent_helper", "file_helper") if installed}
+        for module in previous.values():
+            vars(module)["VALUE"] = "installed"
+
+        assert candidate_tool_registry(config, _minimal_runtime_paths(tmp_path))[1] == ()
+        assert sys.modules["outside_helper"] is outside
+        for name in ("parent_helper", "file_helper"):
+            assert sys.modules.get(name) is previous.get(name)
 
 
 def _prepare_unpublished(config: Config, runtime_paths: RuntimePaths) -> None:
@@ -3071,7 +3114,7 @@ def test_plugin_loading_skips_system_exit_during_plugin_module_execution(tmp_pat
         encoding="utf-8",
     )
     (good_root / "hooks.py").write_text(
-        "from mindroom.hooks import hook\n\n@hook('message:received')\nasync def audit(ctx):\n    del ctx\n",
+        "from mindroom.plugin_api import hook\n\n@hook('message:received')\nasync def audit(ctx):\n    del ctx\n",
         encoding="utf-8",
     )
     (bad_root / "hooks.py").write_text("raise SystemExit('plugin exit')\n", encoding="utf-8")
@@ -3189,7 +3232,7 @@ def test_plugin_loading_discovers_hooks_from_tools_module_when_hooks_module_miss
         encoding="utf-8",
     )
     (plugin_root / "plugin.py").write_text(
-        "from mindroom.hooks import hook\n"
+        "from mindroom.plugin_api import hook\n"
         "\n"
         "@hook('message:received')\n"
         "async def audit(ctx):\n"
@@ -3221,7 +3264,7 @@ def test_plugin_loading_discovers_hooks_from_dedicated_hooks_module(tmp_path: Pa
     )
     (plugin_root / "tools.py").write_text("TOOLS_IMPORTED = True\n", encoding="utf-8")
     (plugin_root / "hooks.py").write_text(
-        "from mindroom.hooks import hook\n"
+        "from mindroom.plugin_api import hook\n"
         "\n"
         "@hook('message:received', name='from-hooks-module')\n"
         "async def audit(ctx):\n"
@@ -3280,8 +3323,8 @@ def test_failed_nested_plugin_module_reload_preserves_each_owner_s_installed_mod
     config, runtime_paths, module_path = _nested_module_plugins(tmp_path, capability)
     module_path = module_path.resolve()
     module_names = (
-        plugin_module._module_name("outer", module_path.parent.parent, module_path),
-        plugin_module._module_name("inner", module_path.parent, module_path),
+        plugin_module.module_name("outer", module_path.parent.parent, module_path),
+        plugin_module.module_name("inner", module_path.parent, module_path),
     )
     assert "nested_root_tool" in plugins_module.refresh_plugins(config, runtime_paths).tools
     installed = [sys.modules[module_name] for module_name in module_names]
@@ -3304,8 +3347,8 @@ def test_nested_plugin_roots_reuse_each_owners_module_across_loads(tmp_path: Pat
     config, runtime_paths, module_path = _nested_module_plugins(tmp_path, "hooks")
     module_path = module_path.resolve()
     module_names = (
-        plugin_module._module_name("outer", module_path.parent.parent, module_path),
-        plugin_module._module_name("inner", module_path.parent, module_path),
+        plugin_module.module_name("outer", module_path.parent.parent, module_path),
+        plugin_module.module_name("inner", module_path.parent, module_path),
     )
 
     plugins_module.refresh_plugins(config, runtime_paths)
@@ -3333,7 +3376,7 @@ def test_plugin_loading_reuses_same_module_when_tools_and_hooks_share_file(tmp_p
     counter_path = plugin_root / "imports.txt"
     (plugin_root / "plugin.py").write_text(
         "from pathlib import Path\n"
-        "from mindroom.hooks import hook\n"
+        "from mindroom.plugin_api import hook\n"
         "\n"
         "_COUNTER = Path(__file__).with_name('imports.txt')\n"
         "count = int(_COUNTER.read_text() or '0') if _COUNTER.exists() else 0\n"
@@ -3367,7 +3410,7 @@ async def test_reload_plugins_invalidates_helper_modules_under_plugin_root(tmp_p
     (plugin_root / "helper.py").write_text("VALUE = 'before'\n", encoding="utf-8")
     (plugin_root / "hooks.py").write_text(
         "from .helper import VALUE\n"
-        "from mindroom.hooks import hook\n"
+        "from mindroom.plugin_api import hook\n"
         "\n"
         "@hook('message:received', name='helper-value')\n"
         "async def audit(ctx):\n"
@@ -3400,7 +3443,7 @@ def test_a_plugin_publication_refreshes_oauth_providers(tmp_path: Path) -> None:
     display_path.write_text("before\n", encoding="utf-8")
     (plugin_root / "oauth_provider.py").write_text(
         "from pathlib import Path\n"
-        "from mindroom.oauth import OAuthProvider\n"
+        "from mindroom.oauth.providers import OAuthProvider\n"
         "\n"
         "def register_oauth_providers(settings, runtime_paths):\n"
         "    del settings, runtime_paths\n"
@@ -3496,7 +3539,7 @@ async def test_reload_plugins_cancels_module_global_tasks_once(tmp_path: Path) -
     (plugin_root / "helper.py").write_text("MARKER = True\n", encoding="utf-8")
     (plugin_root / "hooks.py").write_text(
         "from . import helper\n"
-        "from mindroom.hooks import hook\n"
+        "from mindroom.plugin_api import hook\n"
         "\n"
         "@hook('message:received')\n"
         "async def audit(ctx):\n"
@@ -3540,7 +3583,7 @@ async def test_reload_plugins_cancels_tasks_for_removed_plugins(tmp_path: Path) 
         encoding="utf-8",
     )
     (plugin_root / "hooks.py").write_text(
-        "from mindroom.hooks import hook\n"
+        "from mindroom.plugin_api import hook\n"
         "\n"
         "@hook('message:received')\n"
         "async def audit(ctx):\n"
@@ -3583,7 +3626,7 @@ def _write_task_hooks_plugin(plugin_root: Path, *, plugin_name: str) -> Path:
     )
     hooks_path = (plugin_root / "hooks.py").resolve()
     hooks_path.write_text(
-        "from mindroom.hooks import hook\n"
+        "from mindroom.plugin_api import hook\n"
         "\n"
         "VERSION = 1\n"
         "\n"
@@ -3853,7 +3896,7 @@ def test_a_reload_skips_a_plugin_that_became_invalid(tmp_path: Path) -> None:
     )
     hooks_path = plugin_root / "hooks.py"
     hooks_path.write_text(
-        "from mindroom.hooks import hook\n"
+        "from mindroom.plugin_api import hook\n"
         "\n"
         "@hook('message:received')\n"
         "async def audit(ctx):\n"
@@ -3920,7 +3963,7 @@ def test_reload_plugins_skip_broken_plugins_keeps_healthy_plugin_when_explicit_p
         encoding="utf-8",
     )
     (plugin_root / "hooks.py").write_text(
-        "from mindroom.hooks import hook\n"
+        "from mindroom.plugin_api import hook\n"
         "\n"
         "@hook('message:received')\n"
         "async def audit(ctx):\n"

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import asdict, replace
 from typing import TYPE_CHECKING, ClassVar
 from unittest.mock import MagicMock
 
 import pytest
 
+from mindroom.ai_policy import _narrow_ai_policy_scope, allowed_tags
 from mindroom.config.agent import AgentConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.delegate import DelegateTools
@@ -27,6 +29,7 @@ from tests.delegation_helpers import (
     ScriptedAgents,
     _delegate_runtime_context,
     default_delegation_executor,
+    direct_failure_text,
     native_delegation_config,
     respond,
 )
@@ -166,7 +169,7 @@ def test_dedicated_options_are_offered_only_where_they_work(
         & {"dedicated_worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only"}
         == offered
     )
-    assert ("dedicated_worker" in (function.description or "")) == bool(offered)
+    assert "dedicated_worker" not in (function.description or "")
 
 
 @pytest.mark.usefixtures("no_idle_cleanup")
@@ -370,6 +373,36 @@ async def test_an_attempt_follows_the_live_setting_not_its_responses_snapshot(tm
                 assert placement_for_session(child.session_id) == DedicatedWorkerPlacement(child.subagent_id)
 
 
+@pytest.mark.asyncio
+async def test_child_execution_uses_live_caller_and_target_zones(tmp_path: Path) -> None:
+    """Even a resumed attempt uses the current caller/target intersection and respects an in-process parent."""
+    paths = _paths(tmp_path, _KUBERNETES)
+    snapshot, live = _config(paths), _config(paths)
+    live.agents["leader"].allow_ai_tags = ["local", "private"]
+    live.agents["code"].allow_ai_tags = ["local", "remote"]
+    child = _child(snapshot, paths)
+    await start_child_turn(
+        child,
+        parent_run_id="parent",
+        config=snapshot,
+        runtime_paths=paths,
+        caller_execution_identity=_identity(),
+    )
+    runtime = replace(
+        _delegate_runtime_context(snapshot, paths, execution_identity=_identity()),
+        config_provider=lambda: live,
+    )
+    with tool_runtime_context(runtime):
+        async with child_run_context(child, config=snapshot, runtime_paths=paths):
+            assert allowed_tags(None, "chat") == {"local"}
+        with _narrow_ai_policy_scope(["remote"], label="outer delegation"):
+            async with child_run_context(child, config=snapshot, runtime_paths=paths):
+                assert allowed_tags(None, "chat") == set()
+        live.agents["leader"].allow_ai_tags = "any"
+        async with child_run_context(child, config=snapshot, runtime_paths=paths):
+            assert allowed_tags(None, "chat") == {"local", "remote"}
+
+
 def test_child_snapshot_without_worker_fields_runs_on_its_normal_worker(tmp_path: Path) -> None:
     """A child an earlier release stored reads as running on its normal worker."""
     paths = _paths(tmp_path, _KUBERNETES)
@@ -440,7 +473,7 @@ async def test_a_direct_child_runs_placed_in_its_own_worker(tmp_path: Path) -> N
             dedicated_worker=True,
         )
 
-    assert result.startswith("done")
+    assert "Partial text (not a final answer):\ndone" in json.loads(direct_failure_text(result))["result"]
     [placement] = seen
     assert placement is not None
     assert placement.resource_profile is None

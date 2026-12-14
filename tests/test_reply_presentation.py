@@ -2,20 +2,22 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
-from mindroom.constants import (
-    STREAM_STATUS_CANCELLED,
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_ERROR,
-)
 from mindroom.delivery_gateway import _with_note
+from mindroom.matrix_content_keys import STREAM_STATUS_CANCELLED, STREAM_STATUS_COMPLETED, STREAM_STATUS_ERROR
+from mindroom.reply_lifecycle import NoteKind
 from mindroom.reply_presentation import (
+    _CANCELLED_RESPONSE_NOTE,
+    _RESTART_INTERRUPTED_RESPONSE_NOTE,
     AGENT_PLACEHOLDER,
+    INTERRUPTED_RESPONSE_NOTE,
     TEAM_PLACEHOLDER,
-    NoteKind,
     Presentation,
     Segment,
+    _format_stream_error_note,
     after_restart,
     continued_by,
     decode_presentation,
@@ -27,14 +29,14 @@ from mindroom.reply_presentation import (
     with_answer,
     with_trailing_note,
 )
-from mindroom.streaming import (
-    CANCELLED_RESPONSE_NOTE,
-    INTERRUPTED_RESPONSE_NOTE,
-    RESTART_INTERRUPTED_RESPONSE_NOTE,
-    build_restart_interrupted_body,
-    format_stream_error_note,
-)
 from mindroom.tool_system.events import ToolTraceEntry
+from mindroom.turn_restrictions import (
+    _MALFORMED_TURN_RESTRICTIONS,
+    AUTOMATION_WRITE_CAPABILITY,
+    UNRESTRICTED,
+    GitHubPRScope,
+    TurnRestrictions,
+)
 
 
 def _trace(name: str, *, call_id: str | None = None) -> ToolTraceEntry:
@@ -87,6 +89,32 @@ def test_codec_rejects_unknown_versions_and_malformed_segments() -> None:
         )
 
 
+def test_codec_stores_only_derived_denials() -> None:
+    """Absent policy is unrestricted; no stored presentation can grant a scoped allowance."""
+    empty = json.loads(encode_presentation(Presentation()))
+    assert "turn_restrictions" not in empty
+    assert decode_presentation(json.dumps(empty)).turn_restrictions == UNRESTRICTED
+
+    policy = TurnRestrictions(
+        frozenset({AUTOMATION_WRITE_CAPABILITY, "plugin:charge"}),
+        GitHubPRScope("github", "@user:localhost", "general", "!room:localhost", "$thread", "1" * 64),
+    )
+    presentation = Presentation(turn_restrictions=policy)
+    assert presentation.turn_restrictions == policy.derived()
+    assert json.loads(encode_presentation(presentation))["turn_restrictions"] == policy.derived().to_dict()
+    assert decode_presentation(json.dumps({**empty, "turn_restrictions": policy.to_dict()})) == presentation
+
+
+@pytest.mark.parametrize("invalid", [None, {}, {"denied": []}, {"denied": [1]}])
+def test_codec_fails_closed_on_present_malformed_restrictions(invalid: object) -> None:
+    """A malformed stored restriction cannot be interpreted as no restrictions."""
+    stored = json.loads(encode_presentation(Presentation()))
+    stored["turn_restrictions"] = invalid
+    denials = decode_presentation(json.dumps(stored)).turn_restrictions
+    assert denials == _MALFORMED_TURN_RESTRICTIONS
+    assert denials.denies("plugin:charge")
+
+
 @pytest.mark.parametrize(
     "visible",
     ["partial answer", "partial answer\n\n🔧 `search` [1]", ""],
@@ -94,7 +122,7 @@ def test_codec_rejects_unknown_versions_and_malformed_segments() -> None:
 def test_cancel_and_interruption_bodies_match_main(visible: str) -> None:
     """A trailing cancel or interruption note renders exactly main's terminal text."""
     for kind, note in (
-        (NoteKind.CANCELLED, CANCELLED_RESPONSE_NOTE),
+        (NoteKind.CANCELLED, _CANCELLED_RESPONSE_NOTE),
         (NoteKind.INTERRUPTED, INTERRUPTED_RESPONSE_NOTE),
     ):
         presentation = Presentation(segments=(_answer(visible),) if visible else ())
@@ -105,13 +133,13 @@ def test_cancel_and_interruption_bodies_match_main(visible: str) -> None:
 def test_error_note_matches_main() -> None:
     """An error note uses main's wording and truncation."""
     long_error = "x" * 400
-    assert format_error_note(long_error) == format_stream_error_note(long_error)
-    assert format_error_note("") == format_stream_error_note("")
+    assert format_error_note(long_error) == _format_stream_error_note(long_error)
+    assert format_error_note("") == _format_stream_error_note("")
     presentation = with_trailing_note(
         Presentation(segments=(_answer("text"),)),
         note_segment(NoteKind.ERROR, format_error_note("boom")),
     )
-    assert render_body(presentation)[0] == f"text\n\n{format_stream_error_note('boom')}"
+    assert render_body(presentation)[0] == f"text\n\n{_format_stream_error_note('boom')}"
 
 
 def test_restart_continuation_matches_main_and_numbers_tools_across_segments() -> None:
@@ -123,7 +151,7 @@ def test_restart_continuation_matches_main_and_numbers_tools_across_segments() -
     body, trace = render_body(resumed)
 
     # As main continued: below what the stopped attempt showed and the restart note.
-    assert body == f"before\n\n🔧 `search` [1]\n\n{RESTART_INTERRUPTED_RESPONSE_NOTE}\n\n🔧 `fetch` [2]\n\nafter"
+    assert body == f"before\n\n🔧 `search` [1]\n\n{_RESTART_INTERRUPTED_RESPONSE_NOTE}\n\n🔧 `fetch` [2]\n\nafter"
     assert [entry.tool_name for entry in trace] == ["search", "fetch"]
 
 
@@ -131,7 +159,6 @@ def test_restart_of_a_placeholder_replaces_it() -> None:
     """A reply that showed only its placeholder is replaced, not annotated."""
     assert after_restart(Presentation()) == Presentation()
     assert after_restart(Presentation(segments=(_answer(AGENT_PLACEHOLDER),))).segments == ()
-    assert build_restart_interrupted_body(AGENT_PLACEHOLDER).startswith("**[")
 
 
 def test_approval_wait_note_shows_only_without_an_answer() -> None:
@@ -151,6 +178,18 @@ def test_continued_by_hands_the_paused_answer_to_the_resume() -> None:
     assert resumed.trailing_note is None
     assert resumed.segments[-1].span_id == "span-2"
     assert resumed.segments[-1].text == "partial"
+
+
+def test_with_answer_leaves_a_continued_answer_until_the_span_has_output() -> None:
+    """An empty span cannot replace a resumed answer; team state and nonblank text can."""
+    presentation = continued_by(Presentation(segments=(_answer("partial"),)), "resume")
+    for text in ("", " \t\n"):
+        assert with_answer(presentation, _answer(text, span_id="resume")) is presentation
+
+    team_answer = Segment(kind="answer", text="", span_id="resume", team_state={})
+    assert with_answer(presentation, team_answer).segments == (team_answer,)
+    answer = _answer("continued  ", span_id="resume")
+    assert with_answer(presentation, answer).segments == (answer,)
 
 
 @pytest.mark.parametrize(
@@ -203,7 +242,7 @@ def test_a_restart_no_longer_shows_the_stopped_attempts_running_call_as_running(
 
     body, trace = render_body(with_answer(after_restart(shown), _answer("after", span_id="span-2")))
 
-    assert body == f"before\n\n🔧 `search` [1]\n\n🔧 `counter` [2]\n\n{RESTART_INTERRUPTED_RESPONSE_NOTE}\n\nafter"
+    assert body == f"before\n\n🔧 `search` [1]\n\n🔧 `counter` [2]\n\n{_RESTART_INTERRUPTED_RESPONSE_NOTE}\n\nafter"
     assert [(entry.type, entry.tool_call_id) for entry in trace] == [
         ("tool_call_completed", None),
         ("tool_call_completed", "call-1"),

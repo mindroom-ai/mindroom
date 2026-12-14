@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from mindroom.durable_write import write_json_file_durable
 from mindroom.file_locks import advisory_file_lock
+from mindroom.turn_restrictions import TurnRestrictions, parse_turn_restrictions
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -18,11 +19,30 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "PRIORITY_ORDER",
+    "TERMINAL_STATUSES",
+    "VALID_STATUSES",
+    "NoWriteResult",
+    "TodoItemSnapshot",
+    "is_actionable",
+    "is_blocked",
+    "locked_update_json",
+    "no_write",
+    "parse_todo_item",
+    "read_json",
+    "require_string",
+    "state_root",
+    "todo_item",
+    "todo_turn_restrictions",
+    "todos_path",
+]
+
 _T = TypeVar("_T")
 
 TERMINAL_STATUSES = frozenset({"done", "cancelled"})
 PRIORITY_ORDER: dict[str, int] = {"critical": 0, "high": 1, "medium": 2, "low": 3}
-VALID_STATUSES = frozenset({"open", *TERMINAL_STATUSES})
+VALID_STATUSES = frozenset({"open", "waiting", *TERMINAL_STATUSES})
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,12 +80,13 @@ def todo_item(
     assigned_agent: str,
     requester_id: str,
     now: str,
+    status: str = "open",
 ) -> dict[str, Any]:
-    """Return one new open todo item in its stored shape."""
+    """Return one new todo item in its stored shape."""
     return {
         "id": item_id,
         "title": title,
-        "status": "open",
+        "status": status,
         "priority": priority,
         "depends_on": depends_on,
         "assigned_agent": assigned_agent,
@@ -169,6 +190,11 @@ def read_json(path: Path) -> dict[str, Any]:
         if not path.exists():
             return {}
         return json.loads(path.read_text(encoding="utf-8"))
+
+
+def todo_turn_restrictions(data: Mapping[str, Any]) -> TurnRestrictions:
+    """Read the thread's deferred denials; only a missing field is unrestricted."""
+    return parse_turn_restrictions(data.get("turn_restrictions"), allow_none="turn_restrictions" not in data).derived()
 
 
 def locked_update_json(

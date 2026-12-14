@@ -681,8 +681,14 @@ async def test_pruning_and_refresh_queries_use_indexes_without_history_summation
     statements: list[str] = []
     connect = sqlite3.connect
 
-    def traced(database: str | Path, *, timeout: float = 5, isolation_level: str | None = "") -> sqlite3.Connection:
-        connection = connect(database, timeout=timeout, isolation_level=isolation_level)
+    def traced(
+        database: str | Path,
+        *,
+        timeout: float = 5,
+        isolation_level: str | None = "",
+        uri: bool = False,
+    ) -> sqlite3.Connection:
+        connection = connect(database, timeout=timeout, isolation_level=isolation_level, uri=uri)
         connection.set_trace_callback(statements.append)
         return connection
 

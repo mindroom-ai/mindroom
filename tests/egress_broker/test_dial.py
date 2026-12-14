@@ -12,7 +12,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from mindroom import server_fetch_url
 from mindroom.config.egress_broker import EgressBrokerConfig
 from mindroom.egress_broker.dial import (
     DestinationBlockedError,
@@ -213,7 +212,7 @@ async def test_private_networks_open_only_their_own_addresses(
     policy = DialPolicy(private_networks=(ipaddress.ip_network("192.168.1.0/24"),))
     _lookups, getaddrinfo = _answers(answer)
 
-    with patch.object(server_fetch_url.socket, "getaddrinfo", side_effect=getaddrinfo):
+    with patch.object(socket, "getaddrinfo", side_effect=getaddrinfo):
         if opened:
             await open_upstream("nas.lab.example", 443, policy=policy, ssl_context=None)
         else:
@@ -231,7 +230,7 @@ async def test_dns_rebinding_dials_exactly_the_checked_address(dialed: _Attempts
     """
     lookups, getaddrinfo = _answers([_PUBLIC], ["127.0.0.1"])
 
-    with patch.object(server_fetch_url.socket, "getaddrinfo", side_effect=getaddrinfo):
+    with patch.object(socket, "getaddrinfo", side_effect=getaddrinfo):
         await open_upstream("rebind.example", 443, policy=DialPolicy(), ssl_context=ssl.create_default_context())
 
     assert lookups == ["rebind.example"]
@@ -244,7 +243,7 @@ async def test_dns_rebinding_after_a_private_answer_stays_refused(dialed: _Attem
     lookups, getaddrinfo = _answers(["127.0.0.1"], [_PUBLIC])
 
     with (
-        patch.object(server_fetch_url.socket, "getaddrinfo", side_effect=getaddrinfo),
+        patch.object(socket, "getaddrinfo", side_effect=getaddrinfo),
         pytest.raises(DestinationBlockedError),
     ):
         await open_upstream("rebind.example", 443, policy=DialPolicy(), ssl_context=None)
@@ -263,7 +262,7 @@ async def test_one_private_address_in_the_answer_refuses_the_name(
     _lookups, getaddrinfo = _answers([_PUBLIC, private])
 
     with (
-        patch.object(server_fetch_url.socket, "getaddrinfo", side_effect=getaddrinfo),
+        patch.object(socket, "getaddrinfo", side_effect=getaddrinfo),
         pytest.raises(DestinationBlockedError),
     ):
         await open_upstream("mixed.example", 443, policy=DialPolicy(), ssl_context=None)
@@ -285,7 +284,7 @@ async def test_fallback_dials_the_next_checked_address_without_resolving_again()
         return AsyncMock(spec=asyncio.StreamReader), MagicMock(spec=asyncio.StreamWriter)
 
     with (
-        patch.object(server_fetch_url.socket, "getaddrinfo", side_effect=getaddrinfo),
+        patch.object(socket, "getaddrinfo", side_effect=getaddrinfo),
         patch("mindroom.egress_broker.dial.asyncio.open_connection", side_effect=open_connection),
     ):
         await open_upstream("rebind.example", 443, policy=DialPolicy(), ssl_context=None)
@@ -413,7 +412,7 @@ async def test_a_primary_shell_token_resolves_local_lan_names_and_checks_what_th
     lookups, getaddrinfo = _answers(answer)
 
     with (
-        patch.object(server_fetch_url.socket, "getaddrinfo", side_effect=getaddrinfo),
+        patch.object(socket, "getaddrinfo", side_effect=getaddrinfo),
         patch("mindroom.egress_broker.dial._dial", new_callable=AsyncMock, side_effect=OSError("refused")) as dial,
     ):
         from_worker = await raw_proxy(broker_default_policy.port, send("homeassistant.local:443", authorization=worker))

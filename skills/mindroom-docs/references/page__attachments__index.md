@@ -149,8 +149,8 @@ Registered files are limited to 64 MiB.
 Paths, including the targets of symbolic links, follow the agent's [`file_access`](https://docs.mindroom.chat/architecture/security-posture/#file-access) setting:
 
 - With the default `workspace`, paths resolve from the agent workspace and must stay inside it, so pass workspace-relative paths such as `incoming/file.txt`.
-  `~` expands to the MindRoom process home, not the worker workspace, so `~/incoming/file.txt` is rejected.
-- With `unrestricted`, any file the MindRoom process can read is accepted, including absolute paths.
+  Leading `~` is treated literally inside the workspace rather than expanding to the host home directory.
+- With `unrestricted`, any file the MindRoom process can read is accepted, including absolute paths and leading `~` home paths.
 
 ## Retention
 

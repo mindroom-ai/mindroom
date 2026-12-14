@@ -13,23 +13,17 @@ import pytest
 
 from mindroom.constants import resolve_runtime_paths
 from mindroom.history.types import HistoryScope
-from mindroom.tool_system.authoring import (
-    CurrentCall,
-    Toolkit,
-    current_call,
-    passthrough_tool,
-    tool,
-    tool_mark,
-)
+from mindroom.tool_system.authoring import Toolkit, passthrough_tool, tool, tool_mark
 from mindroom.tool_system.construction import ToolConstruction
+from mindroom.tool_system.context_scope import CurrentCall, current_call
 from mindroom.tool_system.declarations import ToolCategory, ToolFileAccess
 from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
 from mindroom.tool_system.metadata import get_tool_by_name
-from mindroom.tool_system.output_files import OUTPUT_PATH_ARGUMENT, ToolOutputFilePolicy
+from mindroom.tool_system.output_files import ToolOutputFilePolicy
 from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
-from mindroom.tool_system.tool_function import ToolGate
+from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, ToolGate
 from mindroom.tool_system.tool_schema import closed_parameters
 from mindroom.tool_system.toolkits import (
     adapt_toolkit,
@@ -40,7 +34,7 @@ from mindroom.tool_system.toolkits import (
     toolkit_functions,
     toolkit_worker_stand_ins,
 )
-from tests.conftest import preserved_builtin_tools
+from tests.support.plugins import preserved_builtin_tools
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator

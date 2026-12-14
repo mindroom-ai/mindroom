@@ -17,13 +17,18 @@ from typing import cast
 
 import yaml
 
+if sys.version_info >= (3, 14):
+    from compression import zstd
+else:
+    from backports import zstd
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_ROOT = REPO_ROOT / "src"
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
 from mindroom.config.models import ModelConfig  # noqa: E402
-from mindroom.constants import RuntimePaths, resolve_runtime_paths, runtime_env_path  # noqa: E402
+from mindroom.constants import RuntimePaths, llm_request_log_dir, resolve_runtime_paths, runtime_env_path  # noqa: E402
 from mindroom.llm.messages import Message  # noqa: E402
 from mindroom.llm.provider import ModelRequest, ModelTurn, complete  # noqa: E402
 from mindroom.providers.anthropic.messages import ClaudeProvider, build_provider  # noqa: E402
@@ -318,12 +323,16 @@ def resolve_storage_root(explicit_root: Path | None) -> Path:
 
 def find_latest_jsonl(storage_root: Path) -> Path:
     """Return the newest LLM request JSONL file under the storage root."""
-    log_dir = storage_root / "logs" / "llm_requests"
-    jsonl_paths = sorted(log_dir.glob("*.jsonl"))
-    if not jsonl_paths:
+    log_dir = llm_request_log_dir(None, storage_root)
+    latest = max(
+        [*log_dir.glob("*.jsonl.zst"), *log_dir.glob("*.jsonl")],
+        key=lambda path: (path.name.removesuffix(".zst"), path.suffix != ".zst"),
+        default=None,
+    )
+    if latest is None:
         msg = f"No JSONL files found in {log_dir}"
         raise SystemExit(msg)
-    return jsonl_paths[-1]
+    return latest
 
 
 def resolve_probe_config_path(explicit_config: Path | None, storage_root: Path) -> Path:
@@ -352,7 +361,11 @@ def load_request_rows(
     concatenated_document_count = 0
     decode_error_count = 0
 
-    with jsonl_path.open(encoding="utf-8", errors="replace") as handle:
+    with (
+        zstd.open(jsonl_path, "rt", encoding="utf-8", errors="replace")
+        if jsonl_path.suffix == ".zst"
+        else jsonl_path.open(encoding="utf-8", errors="replace")
+    ) as handle:
         for _line_count, raw_line in enumerate(handle, start=1):
             line_count = _line_count
             stripped_line = raw_line.strip()

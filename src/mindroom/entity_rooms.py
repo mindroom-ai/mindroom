@@ -9,6 +9,8 @@ from mindroom.constants import ROUTER_AGENT_NAME
 if TYPE_CHECKING:
     from mindroom.config.main import Config
 
+__all__ = ["get_rooms_for_entity"]
+
 
 def get_rooms_for_entity(entity_name: str, config: Config) -> list[str]:
     """Return the room references an entity should join and treat as configured."""

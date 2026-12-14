@@ -20,6 +20,8 @@ if TYPE_CHECKING:
     from mindroom.knowledge.rerank import Reranker
     from mindroom.tool_system.tool_function import ToolFunction
 
+__all__ = ["KNOWLEDGE_SEARCH_TOOL_NAME", "AgentKnowledge", "KnowledgeSource", "KnowledgeSourceDescription"]
+
 logger = get_logger(__name__)
 
 KNOWLEDGE_SEARCH_TOOL_NAME = "search_knowledge_base"

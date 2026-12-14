@@ -19,9 +19,13 @@ _RAW_READERS = {
     "bot_room_lifecycle.py": "looks for the router's own welcome, which has no tool calls",
     "custom_tools/chat_ui.py": "reads a canvas's metadata and the state a person's Chat shared",
     "custom_tools/matrix_conversation_operations.py": "hands its page to resolve_latest_visible_messages",
+    "custom_tools/room_read_history.py": "reads the original fork marker to authorize derived titles",
     "matrix/client_delivery.py": "the write boundary: its request sends content and answers with an event ID",
+    "matrix/client_visible_messages.py": "hands one point read to resolve_latest_visible_messages",
     "matrix/history_visibility.py": "walks membership events",
     "matrix/relation_lookup.py": "reads an event's relations",
+    "matrix/room_thread_pages.py": "classifies thread roots by metadata and passes through wire events",
+    "matrix/room_thread_reads.py": "hands roots to thread_root_body_preview and replies to workflow metadata readers",
     "model_selection_scope.py": "reads a thread root's relations and whether it was redacted",
 }
 

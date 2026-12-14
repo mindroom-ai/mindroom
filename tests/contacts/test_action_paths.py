@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from mindroom.contacts import flow
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from tests.contacts.test_accept import _matrix, _portal, _thread_posts
 from tests.contacts.test_tools import BOB_ROOM, _context, _delivered, _pending, _runtime, _setup, _stored
 from tests.test_generated_agents import CO_OWNER, OWNER, STRANGER
@@ -77,9 +78,9 @@ async def test_each_owner_takes_on_each_path_only_the_actions_the_table_allows(
     async def act() -> None:
         actor = _actor(config, paths, runtime, via, owner)
         if action == "accept":
-            await flow.accept_contact(actor, record.id, rules=None, tools=None)
+            await flow.accept_contact(actor, record.id, rules=None, tools=None, provenance=SYSTEM_OUTPUT)
         elif action == "decline":
-            await flow.decline_contact(actor, record.id)
+            await flow.decline_contact(actor, record.id, provenance=SYSTEM_OUTPUT)
         elif action == "update":
             await flow.update_contact(actor, record.id, rules="Be brief.", tools=None)
         else:

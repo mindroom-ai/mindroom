@@ -6,20 +6,25 @@ import asyncio
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
+from uuid import NAMESPACE_URL, uuid5
 
+from mindroom.ai_policy import AIPolicyError
 from mindroom.coalescing.batch import PendingEvent, requester_coalescing_key
-from mindroom.coalescing.gate import ReadyPendingEvent
+from mindroom.coalescing.cleanup import ReadyPendingEvent
 from mindroom.coalescing.ingress_lanes import IngressRetryError
-from mindroom.coalescing.policy import submission_marker_from_source
-from mindroom.constants import VOICE_RAW_AUDIO_FALLBACK_KEY
+from mindroom.constants import VOICE_RAW_AUDIO_FALLBACK_KEY, VOICE_STT_POLICY_BLOCKED_MESSAGE
+from mindroom.delivery_gateway import SendTextRequest
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_active
+from mindroom.matrix.guarded_rooms import send_refused
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.mid_turn import mid_turn_mode
 from mindroom.thread_utils import mentions_another_participant
 from mindroom.turns.queued_notice import mark_waiting_for_approval
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from contextlib import AbstractContextManager
 
     import nio
     import structlog
@@ -39,6 +44,7 @@ if TYPE_CHECKING:
     from mindroom.turns.facts import IngressFacts
     from mindroom.voice.readiness import VoiceReadiness
 
+__all__ = ["VoiceIngress", "VoiceIngressDeps"]
 
 _VOICE_HANDOFF_GRACE_SECONDS = 3.0
 
@@ -60,6 +66,7 @@ class VoiceIngressDeps:
     delivery_gateway: DeliveryGateway
     readiness: VoiceReadiness
     turn_policy: TurnPolicy
+    room_send_guard: Callable[[str], AbstractContextManager[None]]
     active_runs: ActiveRunPublisher | None = None
     can_publish_active_run: Callable[[str], bool] = _allow_active_run
 
@@ -98,7 +105,6 @@ class VoiceIngress:
         if prepared is not None:
             voice_target = voice_target.with_thread_root(prepared.thread_id)
         admission_key = requester_coalescing_key(room.room_id, coalescing_thread_id, facts.lane_requester_id)
-        marker = submission_marker_from_source(event.source)
 
         ready_task = asyncio.create_task(
             self._ready_voice_event(
@@ -112,12 +118,7 @@ class VoiceIngress:
             ),
             name=f"voice_ready:{room.room_id}:{event.event_id}",
         )
-        ticket.admit_ready(
-            admission_key,
-            ready_task,
-            source_event_id=event.event_id,
-            submission_id=marker.submission_id if marker is not None else None,
-        )
+        ticket.admit_ready(admission_key, ready_task, source_event_id=event.event_id)
         return TurnDispatchOutcome.DEFERRED
 
     async def _ready_voice_event(
@@ -130,7 +131,7 @@ class VoiceIngress:
         coalescing_thread_id: str | None,
         dispatch_timing: DispatchPipelineTiming | None,
         already_prepared: bool = False,
-    ) -> ReadyPendingEvent:
+    ) -> ReadyPendingEvent | None:
         """Normalize a raw voice event after its conversation key is fixed; its lane holds the turn claim."""
         queued_notice_reservation = None
         lease_cm = (
@@ -165,6 +166,9 @@ class VoiceIngress:
                     self.deps.runtime.config,
                     self.deps.runtime_paths,
                     room=room,
+                    requester_user_id=envelope.requester_id,
+                    membership_index=self.deps.runtime.agent_reply_memberships,
+                    trust_skip_mentions=facts.sender_is_managed,
                 )
                 # A running response hears of a voice message only once it is transcribed, so its judge reads the
                 # transcript. Without one, what the message says and whom it mentions stay unknown.
@@ -192,6 +196,11 @@ class VoiceIngress:
                 )
                 if lease is not None and may_be_for_me:
                     lease.release_delay_seconds = _VOICE_HANDOFF_GRACE_SECONDS
+        except AIPolicyError:
+            # Unlike the approval-wait reaction, this notice must not go straight to a contact room.
+            with self.deps.room_send_guard(room.room_id):
+                await self._notice_policy_block(room, event, facts, voice_target)
+            return None
         except IngressRetryError:
             raise
         except Exception as exc:
@@ -210,3 +219,34 @@ class VoiceIngress:
         finally:
             if queued_notice_reservation is not None:
                 queued_notice_reservation.release()
+
+    async def _notice_policy_block(
+        self,
+        room: nio.MatrixRoom,
+        event: AudioMessageEvent,
+        facts: IngressFacts,
+        target: MessageTarget,
+    ) -> None:
+        if send_refused(target.room_id):
+            return
+        envelope = self.deps.resolver.build_envelope(event=event, facts=facts, target=target)
+        if self.deps.turn_policy.not_for_this_agent(room, event.source, target, envelope):
+            return
+        journal = self.deps.runtime.orchestrator.event_journal_store()
+        owner = self.deps.matrix_id.full_id
+        room_id, source_event_id = target.room_id, event.event_id
+        if await journal.claim_room_event(room_id, source_event_id, "voice_policy_blocked", owner) != owner:
+            return
+        notice_id = await self.deps.delivery_gateway.send_text(
+            SendTextRequest(
+                provenance=UNRESTRICTED_OUTPUT,
+                target=target,
+                response_text=f"Audio wasn't processed because {VOICE_STT_POLICY_BLOCKED_MESSAGE}",
+                skip_mentions=True,
+                extra_content={"msgtype": "m.notice"},
+                # A retry after a lost acknowledgement resends the same Matrix transaction.
+                transaction_id=str(uuid5(NAMESPACE_URL, f"mindroom-voice-policy-blocked:{room_id}:{source_event_id}")),
+            ),
+        )
+        if notice_id is None:
+            raise IngressRetryError

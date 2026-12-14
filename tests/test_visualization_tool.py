@@ -12,7 +12,7 @@ from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tools.visualization import visualization_tools
 from tests.agent_tool_helpers import toolkit_offers
-from tests.conftest import test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path

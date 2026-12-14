@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from time import perf_counter
 from typing import TYPE_CHECKING
 
+from mindroom.ai_policy import AIPolicyError
 from mindroom.judgment.answers import JudgmentError
 from mindroom.logging_config import get_logger
 from mindroom.token_counting.counts import count
@@ -17,6 +18,8 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from mindroom.knowledge.rerank import Reranker
+
+__all__ = ["Candidate", "Selection", "o200k_tokens", "retrieve"]
 
 logger = get_logger(__name__)
 
@@ -87,6 +90,9 @@ async def retrieve[T](
         if len(scores) != len(candidates) or not all(_valid(score, unit_interval=unit_interval) for score in scores):
             msg = f"reranker returned {len(scores)} scores for {len(candidates)} candidates, or an invalid one"
             raise _InvalidScoresError(msg)  # noqa: TRY301 - one fallback for every way reranking fails
+    except AIPolicyError:
+        # The gate already reported the reason, without a traceback.
+        return _select(candidates, selection, reranked=False)
     except (JudgmentError, TimeoutError, _InvalidScoresError) as exc:
         # Known failures can repeat every turn, such as a lasting outage; their cause needs no traceback.
         detail = str(exc)

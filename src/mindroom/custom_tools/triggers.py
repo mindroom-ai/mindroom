@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Mapping
+from dataclasses import dataclass, field
 from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
@@ -18,6 +19,8 @@ from mindroom.authorization import (
     is_sender_allowed_for_agent_reply_in_room,
 )
 from mindroom.background_tasks import run_blocking_until_complete
+from mindroom.config.judgment_resolution import resolve_judgment
+from mindroom.config.resolution import agent_policy
 from mindroom.config.triggers import (
     Ed25519EventSourceConfig,
     GitHubEventSourceConfig,
@@ -36,7 +39,6 @@ from mindroom.entity_rooms import get_rooms_for_entity
 from mindroom.event_sources import (
     EventSourceContext,
     delivery_pause_reason,
-    is_event_source_watch_turn,
     safe_describe_event_source,
 )
 from mindroom.external_triggers.policy import is_external_trigger_administrator, is_source_subscriber_allowed
@@ -49,23 +51,31 @@ from mindroom.external_triggers.store import (
     ExternalTriggerTarget,
 )
 from mindroom.logging_config import get_logger
+from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
 from mindroom.matrix.room_reconciliation import read_room_state
 from mindroom.matrix.state import resolve_room_id
 from mindroom.oauth.providers import OAuthConnectionRequired, oauth_connection_required_payload
 from mindroom.reactive_triggers import github_pr as ghpr
+from mindroom.reactive_triggers.authoring import has_script_source, is_script_check_write
 from mindroom.reactive_triggers.external_sources import (
     check_external_event_source_access,
     validate_subscription_against_source,
 )
 from mindroom.reactive_triggers.management import (
+    EXPIRED_TRIGGER_REENABLE_ERROR,
     can_view_reactive_trigger,
     delete_trigger_sync,
+    effective_trigger_state,
     get_trigger_record,
+    is_trigger_owner,
     read_thread_tag_present,
-    refresh_reactive_state_on_reenable,
     set_trigger_enabled_sync,
 )
-from mindroom.reactive_triggers.matching import matches_external_event, matches_room_message
+from mindroom.reactive_triggers.matching import (
+    is_human_room_trigger_actor,
+    matches_external_event,
+    matches_room_message,
+)
 from mindroom.reactive_triggers.models import (
     TRIGGER_ID_PATTERN,
     ExternalEventSourceSpec,
@@ -91,10 +101,11 @@ from mindroom.reactive_triggers.script_check import (
     build_script_check_dry_run_event,
     check_script_check_access,
     clamp_script_check_poll_interval,
-    script_check_health_summary,
 )
+from mindroom.reactive_triggers.script_check_health import script_check_health_summary
 from mindroom.reactive_triggers.store import (
     ReactiveTriggerDuplicateError,
+    ReactiveTriggerLimitError,
     ReactiveTriggerStore,
     ReactiveTriggerStoreError,
     trigger_id_creation_lock,
@@ -102,26 +113,41 @@ from mindroom.reactive_triggers.store import (
 from mindroom.reactive_triggers.triage import evaluate_triage
 from mindroom.requester_identity import (
     equivalent_requester_ids,
-    is_human_requester_id,
+    is_persisted_managed_entity_id,
     managed_entity_user_ids,
+    mindroom_user_id,
 )
 from mindroom.thread_tags import ThreadTagsError, normalize_tag_name
 from mindroom.tool_system.authoring import Toolkit, tool
-from mindroom.tool_system.invocation import DETACHED_SESSION_ID, current_tool_call
+from mindroom.tool_system.context_scope import current_tool_call
+from mindroom.tool_system.invocation import DETACHED_SESSION_ID
+from mindroom.tool_system.runtime_context import require_tool_runtime_context
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from mindroom.tools.native_helpers import validate_action_params
 from mindroom.turn_origin import TurnIntent
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    SCRIPT_CHECK_WRITE_CAPABILITY,
+    default_capability_denial_message,
+    github_allowed_repos_digest,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from mindroom.bot import AgentBot
+    from mindroom.config.main import Config
     from mindroom.config.triggers import ExternalEventSourceConfig, TriggersConfig
+    from mindroom.constants import RuntimePaths
     from mindroom.event_sources import EventSource, EventSourceDescriptor, EventSourceRegistry
     from mindroom.matrix.conversation_reads import ConversationReader
     from mindroom.matrix.room_reconciliation import RoomStateSnapshot
+    from mindroom.reactive_triggers.management import TriggerRecord
     from mindroom.script_runs.manager import ScriptRunManager
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.turn_restrictions import GitHubPRScope, TurnRestrictions
+
+__all__ = ["TriggersTools"]
 
 logger = get_logger(__name__)
 
@@ -148,14 +174,17 @@ _UPDATABLE_FIELDS: tuple[str, ...] = (
     "include_bots",
     "match",
     "poll_interval_seconds",
+    "source",
+    "path",
     "triage_instructions",
-    "triage_model",
-    "triage_provider",
+    "triage_judgment",
     "triage_threshold",
     "cooldown_seconds",
     "max_fires_per_hour",
     "expires_in_hours",
     "reopen_on_fire",
+    "silent",
+    "draft_only",
     "once",
     "enabled",
     "heartbeat_interval_seconds",
@@ -171,6 +200,8 @@ _COMMON_REACTIVE_PARAMS: frozenset[str] = frozenset(
         "new_thread",
         "thread_key",
         "reopen_on_fire",
+        "silent",
+        "draft_only",
         "once",
         "max_fires_per_hour",
         "cooldown_seconds",
@@ -180,8 +211,7 @@ _COMMON_REACTIVE_PARAMS: frozenset[str] = frozenset(
 _TRIAGE_PARAMS: frozenset[str] = frozenset(
     {
         "triage_instructions",
-        "triage_model",
-        "triage_provider",
+        "triage_judgment",
         "triage_threshold",
     },
 )
@@ -207,6 +237,8 @@ _WRITE_ALLOWED_PARAMS: dict[str, frozenset[str]] = {
             "include_bots",
             "auto_disable_on_close",
             "reopen_on_fire",
+            "silent",
+            "draft_only",
             "poll_interval_seconds",
             "target_agent",
             "target_room_id",
@@ -229,6 +261,8 @@ _WRITE_ALLOWED_PARAMS: dict[str, frozenset[str]] = {
             "target_thread_id",
             "new_thread",
             "reopen_on_fire",
+            "silent",
+            "draft_only",
             "allowed_kinds",
             "replay_window_seconds",
             "max_body_bytes",
@@ -242,9 +276,263 @@ _WRITE_ALLOWED_PARAMS: dict[str, frozenset[str]] = {
 }
 _DEFAULT_MAX_FIRES_PER_HOUR = 10
 _WATCH_TURN_MUTATION_ERROR = "Ask me in a new message to change your triggers."
+_WATCH_PR_THREAD_ERROR = "A watch turn can only watch a PR in the current thread."
+_DEFAULT_PR_WATCH_HOURS = 720.0
 
 
 type _TriggerParams = Mapping[str, Any]
+type _RoomStateCache = dict[str, RoomStateSnapshot | None]
+
+
+@dataclass(frozen=True)
+class _TriggerCall:
+    context: ToolRuntimeContext
+    room_state_cache: _RoomStateCache
+    in_scope: Callable[[TriggerRecord], bool] | None
+    source_descriptors: dict[tuple[str, str], tuple[EventSource, EventSourceDescriptor | None]] = field(
+        default_factory=dict,
+    )
+
+    @property
+    def scoped(self) -> bool:
+        return self.in_scope is not None
+
+    @property
+    def store_authorizer(self) -> Callable[[TriggerRecord], None] | None:
+        return self.authorize if self.scoped else None
+
+    async def allows(self, record: TriggerRecord) -> bool:
+        if self.in_scope is None:
+            return True
+        if not self.in_scope(record):
+            return False
+        if isinstance(record, ReactiveTriggerRecord) and (
+            registered := _registered_source_for_rule(self.context, record)
+        ):
+            key = (record.owner_user_id, registered.source_id)
+            cached = self.source_descriptors.get(key)
+            if cached is None or cached[0] is not registered:
+                ctx = await _build_event_source_context(
+                    self.context,
+                    owner_user_id=record.owner_user_id,
+                    target_room_id=record.target.room_id,
+                    target_agent=record.target.agent,
+                    read_calling_state=True,
+                    room_state_cache=self.room_state_cache,
+                )
+                descriptor = await _describe_subscription_source(
+                    registered,
+                    ctx,
+                    room_scoped=True,
+                )
+                self.source_descriptors[key] = (registered, descriptor)
+        return self._allows_checked(record)
+
+    def _allows_checked(self, record: TriggerRecord) -> bool:
+        # Containment has already been checked. The cached descriptor must still match the current registration.
+        if (
+            isinstance(record, ReactiveTriggerRecord)
+            and isinstance(record.source, ExternalEventSourceSpec)
+            and record.source.is_registered
+        ):
+            registered = _registered_source_for_rule(self.context, record)
+            return (
+                registered is not None and self.cached_source_descriptor(record.owner_user_id, registered) is not None
+            )
+        return True
+
+    def cached_source_descriptor(self, owner_user_id: str, registered: EventSource) -> EventSourceDescriptor | None:
+        cached = self.source_descriptors.get((owner_user_id, registered.source_id))
+        if cached is None or cached[0] is not registered or _private_room_only(registered=registered):
+            return None
+        return cached[1]
+
+    async def load(self, trigger_id: str, *, reactive_lookup: bool = False) -> TriggerRecord | None:
+        record = await run_blocking_until_complete(get_trigger_record, self.context.runtime_paths, trigger_id)
+        if self.scoped and (record is None or not await self.allows(record)):
+            raise _trigger_not_found(trigger_id, reactive_lookup=reactive_lookup)
+        return record
+
+    def authorize(self, record: TriggerRecord, *, reactive_lookup: bool = False) -> None:
+        if self.in_scope is not None and (not self.in_scope(record) or not self._allows_checked(record)):
+            raise _trigger_not_found(record.trigger_id, reactive_lookup=reactive_lookup)
+
+
+def _trigger_not_found(trigger_id: str, *, reactive_lookup: bool) -> ExternalTriggerStoreError:
+    label = "Reactive trigger" if reactive_lookup else "external trigger"
+    return ExternalTriggerStoreError(f"{label} not found: {trigger_id}")
+
+
+async def _cached_room_state(
+    client: nio.AsyncClient | None,
+    room_id: str,
+    cache: _RoomStateCache,
+) -> RoomStateSnapshot | None:
+    if room_id not in cache:
+        cache[room_id] = (
+            await read_room_state(client, room_id) if client is not None and hasattr(client, "room_get_state") else None
+        )
+    return cache[room_id]
+
+
+async def _is_room_scoped(context: ToolRuntimeContext, *, room_state_cache: _RoomStateCache) -> bool:
+    config, paths = context.config, context.runtime_paths
+    # A shared worker is always scoped, regardless of the room's current membership.
+    if (
+        context.agent_name in config.agents
+        and agent_policy(config, context.agent_name).effective_execution_scope == "shared"
+    ):
+        return True
+    if not context.room_id:
+        return True
+    room_id = resolve_room_id(context.room_id, paths)
+    client = _client_for_room(context, room_id, preferred_agent=context.agent_name)
+    state = await _cached_room_state(client, room_id, room_state_cache)
+    if state is None:
+        return True
+    owner_ids = equivalent_requester_ids(context.requester_id, config, paths)
+    if (
+        not _owner_joined(state, owner_ids)
+        or state.events.get(("m.room.history_visibility", ""), {}).get("history_visibility") == "world_readable"
+        or state.events.get(("m.room.join_rules", ""), {}).get("join_rule") not in (None, "invite", "knock", "private")
+    ):
+        return True
+    other_users = state.present_user_ids() - owner_ids
+    if not other_users:
+        return False
+    internal_id = mindroom_user_id(config, paths)
+    return any(
+        uid in config.bot_accounts or (uid != internal_id and not is_persisted_managed_entity_id(uid, config, paths))
+        for uid in other_users
+    )
+
+
+def _owner_joined(state: RoomStateSnapshot, owner_ids: set[str]) -> bool:
+    return any(state.events.get(("m.room.member", uid), {}).get("membership") == "join" for uid in owner_ids)
+
+
+def _trigger_in_room_scope(
+    context: ToolRuntimeContext,
+    current_room_id: str,
+    owner_ids: set[str],
+    record: TriggerRecord,
+) -> bool:
+    if (
+        not current_room_id.startswith("!")
+        or record.owner_user_id not in owner_ids
+        or record.target.agent != context.agent_name
+        or resolve_room_id(record.target.room_id, context.runtime_paths) != current_room_id
+    ):
+        return False
+    if isinstance(record, ExternalTriggerRecord):
+        return True
+    source = record.source
+    if isinstance(source, (RoomMessageSourceSpec, ThreadTagSourceSpec, ScriptCheckSourceSpec)):
+        return (
+            bool(source.room_id)
+            and resolve_room_id(source.room_id, context.runtime_paths) == current_room_id
+            and (not isinstance(source, ScriptCheckSourceSpec) or source.agent == context.agent_name)
+        )
+    if isinstance(source, ExternalEventSourceSpec):
+        registered = _registered_source_for_rule(context, record)
+        return not _private_room_only(saved=source, registered=registered) and (
+            registered is not None
+            if source.is_registered
+            else source.source_id in context.config.triggers.event_sources
+        )
+    return isinstance(source, GitHubPRSourceSpec)
+
+
+def _verify_watch_pr_restriction(
+    context: ToolRuntimeContext,
+    args: _TriggerParams,
+    restrictions: TurnRestrictions,
+    *,
+    target: TriggerTargetSpec | None = None,
+) -> str | None:
+    """Verify a direct GitHub delivery's bound PR watch exception against live policy."""
+    if (
+        args.get("action") != "watch_pr"
+        or (scope := restrictions.github_pr_scope) is None
+        or context.is_delegated_child
+        or context.parent_turn_id is not None
+        or scope.thread_id is None
+        or context.resolved_thread_id != scope.thread_id
+        or context.requester_id != scope.requester_id
+        or context.agent_name != scope.agent_name
+        or resolve_room_id(context.room_id, context.runtime_paths) != scope.room_id
+    ):
+        return _WATCH_TURN_MUTATION_ERROR
+    config = (
+        context.orchestrator.config
+        if context.config_provider is None and context.orchestrator is not None
+        else context.current_config
+    )
+    source = config.triggers.event_sources.get(scope.source_id)
+    registry = _event_sources_registry(context)
+    if (
+        not config.triggers.is_reactive_active
+        or not isinstance(source, GitHubEventSourceConfig)
+        or (registry is not None and registry.get(scope.source_id) is not None)
+        or github_allowed_repos_digest(source.allowed_repos) != scope.allowed_repos_digest
+        or not is_source_subscriber_allowed(source, scope.requester_id, config, context.runtime_paths)
+    ):
+        return _WATCH_TURN_MUTATION_ERROR
+    if target is not None and (
+        target.new_thread
+        or (target.agent, target.room_id, target.thread_id) != (scope.agent_name, scope.room_id, scope.thread_id)
+    ):
+        return _WATCH_PR_THREAD_ERROR
+    return _watch_pr_arguments_error(args, scope, source.allowed_repos, config, context.runtime_paths)
+
+
+def _watch_pr_arguments_error(
+    args: _TriggerParams,
+    scope: GitHubPRScope,
+    allowed_repos: list[str],
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> str | None:
+    repo = args.get("repo")
+    if repo is not None and (
+        not isinstance(repo, str)
+        or _normalize_watch_pr_repo(repo).lower() not in {allowed.lower() for allowed in allowed_repos}
+    ):
+        return "This watch turn's GitHub source does not allow that repository."
+    auto_disable = args.get("auto_disable_on_close")
+    expires = args.get("expires_in_hours")
+    if (auto_disable is not None and auto_disable is not True) or (
+        expires is not None and (not isinstance(expires, (int, float)) or not 0 < expires <= _DEFAULT_PR_WATCH_HOURS)
+    ):
+        return (
+            "A PR watch created by a watch turn requires auto_disable_on_close=True and expires within "
+            f"{_DEFAULT_PR_WATCH_HOURS:g} hours."
+        )
+    new_thread = args.get("new_thread")
+    if (new_thread is not None and new_thread is not False) or args.get("target_thread_id") not in (
+        None,
+        scope.thread_id,
+    ):
+        return _WATCH_PR_THREAD_ERROR
+    if args.get("target_agent") not in (None, scope.agent_name):
+        return "A watch turn can only watch a PR for the current agent."
+    if (room := args.get("target_room_id")) is not None and (
+        not isinstance(room, str)
+        or not names_room(config, room, runtime_paths)
+        or resolve_room_id(room, runtime_paths) != scope.room_id
+    ):
+        return "A watch turn can only watch a PR in the current room."
+    return None
+
+
+def _require_watch_pr_commit_scope(
+    args: _TriggerParams,
+    target: TriggerTargetSpec,
+) -> None:
+    # The owner-check helper freezes config for tool execution. Re-read the original, live runtime instead.
+    context = require_tool_runtime_context()
+    if error := _verify_watch_pr_restriction(context, args, context.turn_restrictions, target=target):
+        raise ReactiveTriggerStoreError(error)
 
 
 class TriggersTools(Toolkit):
@@ -307,8 +595,7 @@ class TriggersTools(Toolkit):
             _build_triage_spec(
                 context,
                 triage_instructions=args["triage_instructions"],
-                triage_model=args["triage_model"],
-                triage_provider="llm" if args["triage_provider"] is None else args["triage_provider"],
+                triage_judgment=args["triage_judgment"],
                 triage_threshold=args["triage_threshold"],
             )
             if allow_triage
@@ -322,7 +609,8 @@ class TriggersTools(Toolkit):
         target_room_id = args["target_room_id"]
         target_thread_id = args["target_thread_id"]
         new_thread = False if args["new_thread"] is None else args["new_thread"]
-        reopen_on_fire = False if args["reopen_on_fire"] is None else args["reopen_on_fire"]
+        draft_only = bool(args["draft_only"])
+        reopen_on_fire = draft_only if args["reopen_on_fire"] is None else args["reopen_on_fire"]
         is_admin = cls._is_admin(context)
         if not is_admin and target_agent not in (None, context.agent_name):
             msg = "Only external trigger admins can target a different agent or team."
@@ -358,6 +646,8 @@ class TriggersTools(Toolkit):
             agent=target_agent or context.agent_name,
             new_thread=new_thread,
             reopen_on_fire=reopen_on_fire,
+            silent=bool(args["silent"]),
+            draft_only=draft_only,
         )
 
     @classmethod
@@ -367,6 +657,7 @@ class TriggersTools(Toolkit):
         args: _TriggerParams,
         *,
         prompt: str,
+        room_state_cache: _RoomStateCache,
         default_thread_id: Callable[[str], str | None] | None = None,
         allow_origin: bool = False,
         defaults: EventSourceDescriptor | None = None,
@@ -390,8 +681,9 @@ class TriggersTools(Toolkit):
         thread_key_from_event = bool(
             defaults and defaults.default_thread_key_from_event and new_thread and thread_key is None,
         )
+        draft_only = bool(args["draft_only"])
         reopen_on_fire = (
-            (defaults.default_reopen_on_fire if defaults is not None else False)
+            (draft_only or (defaults is not None and defaults.default_reopen_on_fire))
             if args["reopen_on_fire"] is None
             else args["reopen_on_fire"]
         )
@@ -441,6 +733,7 @@ class TriggersTools(Toolkit):
             context,
             room_id=resolved_target_room_id,
             preferred_agent=resolved_agent,
+            room_state_cache=room_state_cache,
         )
 
         resolved_thread_id: str | None
@@ -473,6 +766,8 @@ class TriggersTools(Toolkit):
             thread_key=thread_key,
             thread_key_from_event=thread_key_from_event,
             reopen_on_fire=reopen_on_fire,
+            silent=bool(args["silent"]),
+            draft_only=draft_only,
             prompt=prompt,
         )
 
@@ -484,6 +779,7 @@ class TriggersTools(Toolkit):
         raw_room_id: str,
         resolved_room_id: str,
         preferred_agent: str | None,
+        room_state_cache: _RoomStateCache,
         require_live_membership: bool = False,
     ) -> None:
         if resolved_room_id == resolve_room_id(context.room_id, context.runtime_paths) and not require_live_membership:
@@ -493,6 +789,7 @@ class TriggersTools(Toolkit):
             room_id=resolved_room_id,
             preferred_agent=preferred_agent,
             require_live=require_live_membership,
+            room_state_cache=room_state_cache,
         )
         candidate_entities = _watch_room_candidate_entities(
             context,
@@ -529,6 +826,7 @@ class TriggersTools(Toolkit):
         *,
         room_id: str | None,
         preferred_agent: str | None,
+        room_state_cache: _RoomStateCache,
     ) -> str:
         raw_watch_room = room_id or context.room_id
         if not names_room(context.config, raw_watch_room, context.runtime_paths):
@@ -540,6 +838,7 @@ class TriggersTools(Toolkit):
             raw_room_id=raw_watch_room,
             resolved_room_id=resolved_watch_room_id,
             preferred_agent=preferred_agent,
+            room_state_cache=room_state_cache,
         )
         return resolved_watch_room_id
 
@@ -550,13 +849,14 @@ class TriggersTools(Toolkit):
         rule: ReactiveTriggerRecord,
         *,
         room_access_cache: dict[str, bool],
-        room_state_cache: dict[str, RoomStateSnapshot | None] | None = None,
+        room_state_cache: _RoomStateCache,
     ) -> bool:
         if isinstance(rule.source, (RoomMessageSourceSpec, ThreadTagSourceSpec)):
             return await cls._has_room_source_access_for_history(
                 context,
                 rule,
                 room_access_cache=room_access_cache,
+                room_state_cache=room_state_cache,
             )
 
         if isinstance(rule.source, GitHubPRSourceSpec):
@@ -566,6 +866,7 @@ class TriggersTools(Toolkit):
                 context,
                 rule.source,
                 room_access_cache=room_access_cache,
+                room_state_cache=room_state_cache,
             )
         if rule.source.is_registered:
             return await _check_registered_history_access(
@@ -595,6 +896,7 @@ class TriggersTools(Toolkit):
         rule: ReactiveTriggerRecord,
         *,
         room_access_cache: dict[str, bool],
+        room_state_cache: _RoomStateCache,
     ) -> bool:
         assert isinstance(rule.source, (RoomMessageSourceSpec, ThreadTagSourceSpec))
         resolved_room_id = resolve_room_id(rule.source.room_id, context.runtime_paths)
@@ -608,6 +910,7 @@ class TriggersTools(Toolkit):
                 resolved_room_id=resolved_room_id,
                 preferred_agent=rule.target.agent,
                 require_live_membership=True,
+                room_state_cache=room_state_cache,
             )
             allowed = True
         except ReactiveTriggerStoreError:
@@ -622,6 +925,7 @@ class TriggersTools(Toolkit):
         source: ScriptCheckSourceSpec,
         *,
         room_access_cache: dict[str, bool],
+        room_state_cache: _RoomStateCache,
     ) -> bool:
         if (
             check_script_check_access(
@@ -645,6 +949,7 @@ class TriggersTools(Toolkit):
                 room_id=resolved_room_id,
                 preferred_agent=source.agent,
                 require_live=True,
+                room_state_cache=room_state_cache,
             )
             allowed = cls._script_check_reply_allowed_for_history(context, context.requester_id, source)
         except ReactiveTriggerStoreError:
@@ -682,7 +987,7 @@ class TriggersTools(Toolkit):
         rule: ReactiveTriggerRecord,
         firing: FiringRecord,
         *,
-        room_state_cache: dict[str, RoomStateSnapshot | None] | None = None,
+        room_state_cache: _RoomStateCache,
     ) -> bool:
         if firing.rule_uid != rule.rule_uid:
             return False
@@ -741,19 +1046,23 @@ class TriggersTools(Toolkit):
             "created_at": record.created_at,
             "updated_at": record.updated_at,
             "last_fired_at": record.last_fired_at,
+            "expires_at": record.expires_at,
             "heartbeat_interval_seconds": record.heartbeat_interval_seconds,
             "last_heartbeat_at": record.last_heartbeat_at,
             "heartbeat_alerted_at": record.heartbeat_alerted_at,
         }
 
     @staticmethod
-    def _reactive_record_payload(record: ReactiveTriggerRecord) -> dict[str, object]:
+    def _reactive_record_payload(record: ReactiveTriggerRecord, *, now: float) -> dict[str, object]:
+        enabled, disabled_reason = effective_trigger_state(record, now=now)
         return {
             "trigger_kind": "reactive",
             **record.model_dump(
                 mode="json",
                 exclude={"rule_uid": True, "source": {"binding", "source_origin", "private_room_only"}},
             ),
+            "enabled": enabled,
+            "disabled_reason": disabled_reason,
         }
 
     @staticmethod
@@ -800,14 +1109,15 @@ class TriggersTools(Toolkit):
         initial_script_check_checkpoint: ScriptCheckCheckpoint | None = None,
         max_github_pr_per_owner: int | None = None,
         max_script_check_per_owner: int | None = None,
+        verify_before_create: Callable[[], None] | None = None,
     ) -> ReactiveTriggerRecord:
         validated_trigger_id, triage, expires_at, max_fires_per_hour, cooldown_seconds = common
         external_store = ExternalTriggerStore(context.runtime_paths)
-        reactive_store = ReactiveTriggerStore(context.runtime_paths)
 
         def _create() -> ReactiveTriggerRecord:
+            reactive_store = ReactiveTriggerStore(context.runtime_paths)
             with trigger_id_creation_lock(context.runtime_paths):
-                resolved_trigger_id = _resolve_unique_reactive_trigger_id(
+                resolved_trigger_id = _resolve_unique_trigger_id(
                     validated_trigger_id,
                     external_store=external_store,
                     reactive_store=reactive_store,
@@ -826,6 +1136,8 @@ class TriggersTools(Toolkit):
                     created_at=now,
                     updated_at=now,
                 )
+                if verify_before_create is not None:
+                    verify_before_create()
                 return reactive_store.create_trigger(
                     record,
                     initial_cursor=initial_cursor,
@@ -848,9 +1160,11 @@ class TriggersTools(Toolkit):
         args: _TriggerParams,
         *,
         allowed_by_action: Mapping[str, frozenset[str]],
-        handlers: Mapping[str, Callable[[TriggersTools, ToolRuntimeContext, _TriggerParams], Awaitable[str]]],
+        handlers: Mapping[
+            str,
+            Callable[[TriggersTools, ToolRuntimeContext, _TriggerParams, _TriggerCall], Awaitable[str]],
+        ],
         sibling: tuple[str, Mapping[str, frozenset[str]]],
-        write: bool,
     ) -> str:
         try:
             context = require_external_trigger_owner_context(self._CONTEXT_LABEL)
@@ -858,9 +1172,15 @@ class TriggersTools(Toolkit):
                 error := validate_action_params(function_name, action, allowed_by_action, args, sibling=sibling)
             ) is not None:
                 return self._payload("error", message=error)
-            if write and is_event_source_watch_turn(context.hook_source):
-                return self._payload("error", message=_WATCH_TURN_MUTATION_ERROR)
-            return await handlers[action](self, context, args)
+            room_state_cache: _RoomStateCache = {}
+            in_scope = None
+            if await _is_room_scoped(context, room_state_cache=room_state_cache):
+                current_room = resolve_room_id(context.room_id or "", context.runtime_paths)
+                owner_ids = equivalent_requester_ids(context.requester_id, context.config, context.runtime_paths)
+                in_scope = partial(_trigger_in_room_scope, context, current_room, owner_ids)
+                if action in {"watch_room", "watch_thread", "watch_pr", "watch_script", "subscribe_event", "create"}:
+                    args = _scoped_creation_args(context, args, current_room)
+            return await handlers[action](self, context, args, _TriggerCall(context, room_state_cache, in_scope))
         except OAuthConnectionRequired as exc:
             return self._payload("error", **oauth_connection_required_payload(exc))
         except _TOOL_ERRORS as exc:
@@ -880,8 +1200,10 @@ class TriggersTools(Toolkit):
     ) -> str:
         """Inspect triggers, recent firing history, or dry-run a trigger.
 
+        In shared rooms, read only your own triggers for the current room and agent.
         Actions (pass only parameters for the chosen action):
-        - `list`: list triggers and authorized `event_sources` (optional `include_disabled`, default true).
+        - `list`: list triggers (optional `include_disabled`, default true). Outside shared rooms, also list authorized
+          `event_sources` and your own `unreadable_trigger_ids` (which can only be deleted).
         - `history`: recent firings (optional `trigger_id`, `limit` 1..100 default 20).
         - `test`: dry-run matching/triage for `trigger_id` with sample `text`, `actor`, `kind`, `sample_data`.
         """
@@ -893,10 +1215,19 @@ class TriggersTools(Toolkit):
             allowed_by_action=_READ_ALLOWED_PARAMS,
             handlers=self._READ_HANDLERS,
             sibling=("triggers_write", _WRITE_ALLOWED_PARAMS),
-            write=False,
         )
 
-    @tool(offer_background_after=False, offer_output_path=False)
+    @tool(
+        offer_background_after=False,
+        offer_output_path=False,
+        required_capability=lambda args: (
+            (AUTOMATION_WRITE_CAPABILITY, SCRIPT_CHECK_WRITE_CAPABILITY)
+            if is_script_check_write(args)
+            else AUTOMATION_WRITE_CAPABILITY
+        ),
+        capability_verifier=_verify_watch_pr_restriction,
+        capability_error_formatter=lambda message: custom_tool_payload("triggers", "error", message=message),
+    )
     async def triggers_write(
         self,
         action: Literal[
@@ -933,8 +1264,7 @@ class TriggersTools(Toolkit):
         kind: str | None = None,
         match: dict[str, str | bool | int | list[str]] | None = None,
         triage_instructions: str | None = None,
-        triage_model: str | None = None,
-        triage_provider: Literal["llm", "typesafe", "openai_decisions"] | None = None,
+        triage_judgment: str | None = None,
         triage_threshold: float | None = None,
         target_agent: str | None = None,
         target_room_id: str | None = None,
@@ -942,6 +1272,8 @@ class TriggersTools(Toolkit):
         new_thread: bool | None = None,
         thread_key: str | None = None,
         reopen_on_fire: bool | None = None,
+        silent: bool | None = None,
+        draft_only: bool | None = None,
         once: bool | None = None,
         max_fires_per_hour: int | None = None,
         cooldown_seconds: int | None = None,
@@ -956,21 +1288,25 @@ class TriggersTools(Toolkit):
     ) -> str:
         """Manage reactive triggers and Ed25519 webhooks (`/api/triggers/{trigger_id}`).
 
+        In shared rooms, manage only your own triggers for the current room and agent. Omit `trigger_id` on creation;
+        the server generates it.
         Pass only parameters for the chosen action:
         - `watch_room` (`prompt`): messages (`room_id`, `thread_id`, `senders`, case-insensitive regex `pattern`, `include_bots`=False, never self; `once`=False).
         - `watch_thread` (`prompt`): tag transition (`room_id`, `thread_id`, `tag`='resolved', `transition`='added', `once`=True).
-        - `watch_pr` (`repo` 'owner/repo', PR `number`): open GitHub PR and Check Runs (`events`, `ignore_actors`, `include_bots`=False, `auto_disable_on_close`=True, `reopen_on_fire`=True, `expires_in_hours`=720, `poll_interval_seconds`).
-        - `watch_script` (`prompt`, Python `source` or workspace `.py` `path`): `def check():` uses `tool()`/`state`, returns `None` or dict to wake (`poll_interval_seconds`=300, `once`=False).
-        - `subscribe_event` (`source_id` from `triggers_read(action="list")`, `kind`, `prompt`): `match` exact `event.data` dot-paths; source defaults apply, `once=True` for one notification.
-        - `create` (`trigger_id`, `public_key`): raw base64/OpenSSH/PEM; `key_id`='default', `allowed_kinds`, `replay_window_seconds`, `max_body_bytes`, `heartbeat_interval_seconds` (30-604800; send `trigger.heartbeat` once per interval, not per poll).
+        - `watch_pr` (`repo` 'owner/repo' or GitHub repository URL, PR `number`): open GitHub PR and Check Runs (`events`, `ignore_actors`, `include_bots`=False, `auto_disable_on_close`=True, `reopen_on_fire`=True, `expires_in_hours`=720, `poll_interval_seconds`).
+        - `watch_script` (`prompt`, Python `source` or workspace `.py` `path`): `def check():` uses `tool(toolkit, function, **kwargs)` or `tool('toolkit.function', **kwargs)` and dict-like `state` (`state[k] = v`; in Monty, use `state.keys()` for iteration, size, or emptiness, `state.copy()` instead of `dict(state)`, and `state.pop(...)` instead of `del`), returns `None` or a JSON dict to wake (`poll_interval_seconds`=300, `once`=False). All dicts reserve optional string/`None` keys `title`, `summary`, `text`, `actor`, `dedupe_key` (non-blank if set). Without extra keys, unwrap optional `data` (dict or `None` for empty data); otherwise keep `data` and extras in `event.data`. Tools may return JSON strings; `json` is pre-imported.
+        - `subscribe_event` (`source_id`, listed by `triggers_read` outside shared rooms, `kind`, `prompt`): `match` exact `event.data` dot-paths; source defaults apply, `once=True` for one notification.
+        - `create` (`public_key`, and `trigger_id` outside shared rooms): raw base64/OpenSSH/PEM; `key_id`='default', `allowed_kinds`, `replay_window_seconds`, `max_body_bytes`, `heartbeat_interval_seconds` (30-604800; send `trigger.heartbeat` once per interval, not per poll).
         For polling, prefer `watch_script`; use `create` only for senders that can't run inside MindRoom.
         Before reporting success, have the real watcher process send a test delivery, not your shell.
-        - `update` (`trigger_id`, owner only): patch reactive rule (`enabled` supported; `''` clears `pattern`/`triage_instructions`, `[]` clears `senders`) or direct `heartbeat_interval_seconds` (`0` clears).
+        - `update` (`trigger_id`, owner only): patch reactive rule (`enabled` supported; `''` clears `pattern`/`triage_instructions`, `[]` clears `senders`) or direct `heartbeat_interval_seconds` (`0` clears); either can update `silent`, `draft_only`, or `reopen_on_fire`. For `watch_script`, pass `source` or `path` to replace code in place from a human turn in the source room with the executing agent.
         - `set_enabled` (`trigger_id`, `enabled`=False), `delete` (`trigger_id`), `rotate_key` (`trigger_id`, `public_key`, optional `key_id`).
 
         Reactive IDs auto-generate; `room_id`, `target_room_id`, and `target_agent` default to current. `target_thread_id` defaults to current thread in current room (same-room `watch_room`: `'origin'`); `'room'` means main timeline. `new_thread=True` starts a thread (group via `thread_key`); `reopen_on_fire` clears `resolved`.
+        A standalone `NO_REPLY` skips the reply even for a visible wake. `silent=True` hides the wake too; it cannot be combined with `new_thread=True`.
+        `draft_only=True` disables all tools for the wake. It requires a visible wake and defaults `reopen_on_fire=True`. `watch_pr` defaults to draft-only when polling, not with a configured webhook. A silent polled PR watch requires explicit `draft_only=False`.
         Limits: `once`, `max_fires_per_hour` (10), `cooldown_seconds` (0), `expires_in_hours` (<=8760).
-        Tool-less triage: `triage_instructions`, `triage_provider`, `triage_model` (required for `llm`), `triage_threshold` (0..1).
+        Tool-less triage: `triage_instructions`, `triage_judgment` (alias in `judgments`; omit on create or pass `''` to use `judgments.default`), `triage_threshold` (0..1; default 0.8).
         """
         args: _TriggerParams = {key: value for key, value in locals().items() if key not in {"self", "action"}}
         return await self._dispatch(
@@ -980,10 +1316,9 @@ class TriggersTools(Toolkit):
             allowed_by_action=_WRITE_ALLOWED_PARAMS,
             handlers=self._WRITE_HANDLERS,
             sibling=("triggers_read", _READ_ALLOWED_PARAMS),
-            write=True,
         )
 
-    async def _watch_room(self, context: ToolRuntimeContext, args: _TriggerParams) -> str:
+    async def _watch_room(self, context: ToolRuntimeContext, args: _TriggerParams, call: _TriggerCall) -> str:
         resolved_prompt = _require_non_empty_arg(args["prompt"], "prompt", "watch_room")
         policy = self._require_reactive_policy(context)
         now = time.time()
@@ -992,6 +1327,7 @@ class TriggersTools(Toolkit):
             context,
             room_id=args["room_id"],
             preferred_agent=args["target_agent"] or context.agent_name,
+            room_state_cache=call.room_state_cache,
         )
         resolved_watch_thread_id = (
             await explicit_thread_root(context, room_id=resolved_watch_room_id, thread_id=args["thread_id"])
@@ -1002,6 +1338,7 @@ class TriggersTools(Toolkit):
             context,
             args,
             prompt=resolved_prompt,
+            room_state_cache=call.room_state_cache,
             default_thread_id=lambda dest_room: "origin" if dest_room == resolved_watch_room_id else None,
             allow_origin=True,
         )
@@ -1029,9 +1366,9 @@ class TriggersTools(Toolkit):
             now=now,
             initial_cursor=initial_cursor,
         )
-        return self._payload("ok", action="watch_room", trigger=self._reactive_record_payload(created))
+        return self._payload("ok", action="watch_room", trigger=self._reactive_record_payload(created, now=now))
 
-    async def _watch_thread(self, context: ToolRuntimeContext, args: _TriggerParams) -> str:
+    async def _watch_thread(self, context: ToolRuntimeContext, args: _TriggerParams, call: _TriggerCall) -> str:
         resolved_prompt = _require_non_empty_arg(args["prompt"], "prompt", "watch_thread")
         policy = self._require_reactive_policy(context)
         now = time.time()
@@ -1042,6 +1379,7 @@ class TriggersTools(Toolkit):
             context,
             room_id=args["room_id"],
             preferred_agent=args["target_agent"] or context.agent_name,
+            room_state_cache=call.room_state_cache,
         )
         current_room_id = resolve_room_id(context.room_id, context.runtime_paths)
         raw_watch_thread_id = args["thread_id"]
@@ -1055,7 +1393,12 @@ class TriggersTools(Toolkit):
             room_id=resolved_watch_room_id,
             thread_id=raw_watch_thread_id,
         )
-        target = await self._resolve_reactive_target(context, args, prompt=resolved_prompt)
+        target = await self._resolve_reactive_target(
+            context,
+            args,
+            prompt=resolved_prompt,
+            room_state_cache=call.room_state_cache,
+        )
         source = ThreadTagSourceSpec(
             room_id=resolved_watch_room_id,
             thread_id=resolved_watch_thread_id,
@@ -1084,11 +1427,11 @@ class TriggersTools(Toolkit):
         return self._payload(
             "ok",
             action="watch_thread",
-            trigger=self._reactive_record_payload(created),
+            trigger=self._reactive_record_payload(created, now=now),
             **extra,
         )
 
-    async def _watch_pr(self, context: ToolRuntimeContext, args: _TriggerParams) -> str:
+    async def _watch_pr(self, context: ToolRuntimeContext, args: _TriggerParams, call: _TriggerCall) -> str:
         resolved_repo = _require_non_empty_arg(args["repo"], "repo", "watch_pr")
         raw_number = args["number"]
         if raw_number is None:
@@ -1099,30 +1442,42 @@ class TriggersTools(Toolkit):
             raise ValueError(msg)
         pol, now = self._require_reactive_policy(context), time.time()
         tid = _validate_optional_trigger_id(args["trigger_id"])
-        raw_expires = 720.0 if args["expires_in_hours"] is None else args["expires_in_hours"]
+        raw_expires = _DEFAULT_PR_WATCH_HOURS if args["expires_in_hours"] is None else args["expires_in_hours"]
         exp = _validate_expires_in_hours(raw_expires, now=now)
         src = _build_github_pr_source_spec(args, repo=resolved_repo, number=raw_number, policy=pol)
-        wh_id = ghpr.find_covering_github_webhook_source(
-            context.requester_id,
-            src.repo,
-            src.events,
-            context.config,
-            context.runtime_paths,
-        )
+        webhook_lookup = (context.requester_id, src.repo, src.events, context.config, context.runtime_paths)
+        wh_id = ghpr.find_covering_github_webhook_source(*webhook_lookup)
         src = src.model_copy(update={"webhook_source_id": wh_id})
-        p_def = f"GitHub PR {src.repo}#{src.number} had new activity. Inspect the event data below and take any needed action."
+        draft_only = (wh_id is None) if args["draft_only"] is None else args["draft_only"]
+        review = (
+            "Draft recommended replies or next steps for human confirmation without taking external action."
+            if draft_only
+            else "Take action only if already explicitly authorized for that action; otherwise ask for confirmation first."
+        )
+        p_def = (
+            f"GitHub PR {src.repo}#{src.number} had new activity. Summarize the update from the event data. {review}"
+        )
         p_text = p_def if args["prompt"] is None else _require_non_empty_arg(args["prompt"], "prompt", "watch_pr")
         desc = f"Watch PR {src.repo}#{src.number}" if args["description"] is None else args["description"]
         ta: dict[str, Any] = {
             **args,
             "thread_key": None,
+            "draft_only": draft_only,
             "reopen_on_fire": True if args["reopen_on_fire"] is None else args["reopen_on_fire"],
             "description": desc,
         }
-        target = await self._resolve_reactive_target(context, ta, prompt=p_text)
-        if wh_id is None and not pol.github_pr_polling_enabled:
-            msg = f"GitHub PR polling is disabled and no webhook source covers {src.repo}."
-            raise ReactiveTriggerStoreError(msg)
+        target = await self._resolve_reactive_target(context, ta, prompt=p_text, room_state_cache=call.room_state_cache)
+        verify_before_create = None
+        if context.turn_restrictions.denies(AUTOMATION_WRITE_CAPABILITY):
+            verify_before_create = partial(_require_watch_pr_commit_scope, {"action": "watch_pr", **args}, target)
+            verify_before_create()
+        fallback_hint = None
+        if wh_id is None:
+            if not call.scoped:
+                fallback_hint = ghpr.missing_github_webhook_coverage_hint(*webhook_lookup)
+            if not pol.github_pr_polling_enabled:
+                msg = f"GitHub PR polling is disabled and no webhook source covers {src.repo}."
+                raise ReactiveTriggerStoreError(f"{msg} {fallback_hint}" if fallback_hint is not None else msg)
         seeded = await ghpr.seed_github_pr_watch(
             src.repo,
             src.number,
@@ -1145,20 +1500,24 @@ class TriggersTools(Toolkit):
             now=now,
             initial_github_pr_checkpoint=seeded.checkpoint,
             max_github_pr_per_owner=pol.max_github_pr_watches_per_owner,
+            verify_before_create=verify_before_create,
         )
         cp = seeded.checkpoint
         return self._payload(
             "ok",
             action="watch_pr",
-            trigger=self._reactive_record_payload(created),
+            trigger=self._reactive_record_payload(created, now=now),
             delivery_mode="webhook" if wh_id is not None else "poll",
             webhook_source_id=wh_id,
             auth_mode=seeded.auth_mode,
             pr_state=cp.pr_state,
             head_sha=cp.head_sha,
+            **({"webhook_fallback_hint": fallback_hint} if fallback_hint is not None else {}),
+            **({"ci": seeded.ci} if seeded.ci is not None else {}),
+            **({"note": seeded.note} if seeded.note is not None else {}),
         )
 
-    async def _watch_script(self, context: ToolRuntimeContext, args: _TriggerParams) -> str:
+    async def _watch_script(self, context: ToolRuntimeContext, args: _TriggerParams, call: _TriggerCall) -> str:
         resolved_prompt = _require_non_empty_arg(args["prompt"], "prompt", "watch_script")
         policy = self._require_reactive_policy(context)
         script_manager = _require_script_check_authoring(context)
@@ -1180,6 +1539,7 @@ class TriggersTools(Toolkit):
             context,
             args,
             prompt=resolved_prompt,
+            room_state_cache=call.room_state_cache,
             default_thread_id=lambda dest_room: current_thread_id if dest_room == current_room_id else None,
             allow_origin=False,
         )
@@ -1211,9 +1571,9 @@ class TriggersTools(Toolkit):
             initial_script_check_checkpoint=checkpoint,
             max_script_check_per_owner=policy.max_script_checks_per_owner,
         )
-        return self._payload("ok", action="watch_script", trigger=self._reactive_record_payload(created))
+        return self._payload("ok", action="watch_script", trigger=self._reactive_record_payload(created, now=now))
 
-    async def _subscribe_event(self, context: ToolRuntimeContext, args: _TriggerParams) -> str:
+    async def _subscribe_event(self, context: ToolRuntimeContext, args: _TriggerParams, call: _TriggerCall) -> str:
         resolved_source_id = _require_non_empty_arg(args["source_id"], "source_id", "subscribe_event")
         resolved_kind = _require_non_empty_arg(args["kind"], "kind", "subscribe_event")
         resolved_prompt = _require_non_empty_arg(args["prompt"], "prompt", "subscribe_event")
@@ -1221,11 +1581,20 @@ class TriggersTools(Toolkit):
         now = time.time()
         current_room_id = resolve_room_id(context.room_id, context.runtime_paths)
         match = dict(args["match"]) if args["match"] is not None else {}
-        source_config, registered = _resolve_event_source(context, resolved_source_id)
+        room_scoped = call.scoped
+        source_config, registered = _resolve_event_source(context, resolved_source_id, room_scoped=room_scoped)
         descriptor = (
-            await safe_describe_event_source(
+            await _describe_subscription_source(
                 registered,
-                await _build_event_source_context(context, owner_user_id=context.requester_id),
+                await _build_event_source_context(
+                    context,
+                    owner_user_id=context.requester_id,
+                    target_room_id=current_room_id if room_scoped else None,
+                    target_agent=context.agent_name if room_scoped else None,
+                    read_calling_state=room_scoped,
+                    room_state_cache=call.room_state_cache,
+                ),
+                room_scoped=room_scoped,
             )
             if source_config is None and registered is not None
             else None
@@ -1236,7 +1605,12 @@ class TriggersTools(Toolkit):
             else descriptor is not None
         )
         if not available:
-            raise ValueError(await _unavailable_event_source_message(context, resolved_source_id))
+            msg = (
+                f"Event source {resolved_source_id!r} is unavailable."
+                if room_scoped
+                else await _unavailable_event_source_message(context, resolved_source_id)
+            )
+            raise ValueError(msg)
 
         default_max_fires = (
             min(descriptor.default_max_fires_per_hour, policy.max_fires_per_hour)
@@ -1258,7 +1632,13 @@ class TriggersTools(Toolkit):
                 source_origin="yaml",
             )
             validate_subscription_against_source(source_config, kind=source_spec.kind, match=source_spec.match)
-        target = await self._resolve_reactive_target(context, args, prompt=resolved_prompt, defaults=descriptor)
+        target = await self._resolve_reactive_target(
+            context,
+            args,
+            prompt=resolved_prompt,
+            defaults=descriptor,
+            room_state_cache=call.room_state_cache,
+        )
         if source_config is None:
             assert registered is not None
             assert descriptor is not None
@@ -1266,8 +1646,10 @@ class TriggersTools(Toolkit):
                 await _build_event_source_context(
                     context,
                     owner_user_id=context.requester_id,
-                    target=target,
+                    target_room_id=target.room_id,
+                    target_agent=target.agent,
                     read_calling_state=target.room_id == current_room_id,
+                    room_state_cache=call.room_state_cache,
                 ),
                 kind=resolved_kind,
                 match=match,
@@ -1280,7 +1662,7 @@ class TriggersTools(Toolkit):
                     match=validated.match,
                     binding=validated.binding,
                     source_origin="registered",
-                    private_room_only=descriptor.private_room_only,
+                    private_room_only=_private_room_only(registered=registered, descriptor=descriptor),
                 )
             except ValidationError as exc:
                 if any(err.get("loc", (None,))[0] == "binding" for err in exc.errors()):
@@ -1303,24 +1685,29 @@ class TriggersTools(Toolkit):
             default_once=True if descriptor is None else descriptor.default_once,
             now=now,
         )
-        return self._payload("ok", action="subscribe_event", trigger=self._reactive_record_payload(created))
+        return self._payload("ok", action="subscribe_event", trigger=self._reactive_record_payload(created, now=now))
 
-    async def _create_trigger(self, context: ToolRuntimeContext, args: _TriggerParams) -> str:
-        resolved_trigger_id = _require_non_empty_arg(args["trigger_id"], "trigger_id", "create")
+    async def _create_trigger(self, context: ToolRuntimeContext, args: _TriggerParams, call: _TriggerCall) -> str:
+        requested_id = _require_non_empty_arg(args["trigger_id"], "trigger_id", "create") if not call.scoped else None
         resolved_public_key = _require_non_empty_arg(args["public_key"], "public_key", "create")
         resolved_key_id = "default" if args["key_id"] is None else args["key_id"]
         interval = _validate_heartbeat_interval(args["heartbeat_interval_seconds"])
         external_store = ExternalTriggerStore(context.runtime_paths)
-        reactive_store = ReactiveTriggerStore(context.runtime_paths)
         target = await self._direct_target(context, args)
 
         def _create_direct() -> ExternalTriggerRecord:
+            reactive_store = ReactiveTriggerStore(context.runtime_paths)
             with trigger_id_creation_lock(context.runtime_paths):
-                if reactive_store.get_trigger(resolved_trigger_id) is not None:
-                    msg = f"external trigger already exists: {resolved_trigger_id}"
+                if requested_id is not None and reactive_store.get_trigger_row_identity(requested_id) is not None:
+                    msg = f"external trigger already exists: {requested_id}"
                     raise ExternalTriggerStoreError(msg)
                 return external_store.create_record(
-                    trigger_id=resolved_trigger_id,
+                    trigger_id=requested_id
+                    or _resolve_unique_trigger_id(
+                        None,
+                        external_store=external_store,
+                        reactive_store=reactive_store,
+                    ),
                     owner_user_id=context.requester_id,
                     created_by_agent_name=context.agent_name,
                     created_in_room_id=context.room_id,
@@ -1345,44 +1732,52 @@ class TriggersTools(Toolkit):
             public_key_fingerprint=record.public_key_fingerprint,
         )
 
-    async def _list_triggers(self, context: ToolRuntimeContext, args: _TriggerParams) -> str:
+    async def _list_triggers(self, context: ToolRuntimeContext, args: _TriggerParams, call: _TriggerCall) -> str:
+        now = time.time()
         include_disabled = True if args["include_disabled"] is None else args["include_disabled"]
         owner_ids = equivalent_requester_ids(context.requester_id, context.config, context.runtime_paths)
-        is_admin = self._is_admin(context)
+        is_admin = not call.scoped and self._is_admin(context)
+        visible = call.in_scope or (lambda record: is_admin or record.owner_user_id in owner_ids)
 
         def _load_records() -> tuple[
             list[ExternalTriggerRecord],
             list[ReactiveTriggerRecord],
             dict[str, ScriptCheckCheckpoint],
+            list[str],
         ]:
             reactive_store = ReactiveTriggerStore(context.runtime_paths)
             ext = [
                 r
-                for r in ExternalTriggerStore(context.runtime_paths).list_records()
-                if (is_admin or r.owner_user_id in owner_ids) and (include_disabled or r.enabled)
+                for r in ExternalTriggerStore(context.runtime_paths).list_records(now=int(now))
+                if visible(r) and (include_disabled or r.enabled)
             ]
             reactive = [
                 r
                 for r in reactive_store.list_triggers(include_disabled=include_disabled)
-                if is_admin or r.owner_user_id in owner_ids
+                if visible(r) and (include_disabled or effective_trigger_state(r, now=now)[0])
             ]
             checkpoints: dict[str, ScriptCheckCheckpoint] = {}
             for r in reactive:
                 if r.owner_user_id in owner_ids and isinstance(r.source, ScriptCheckSourceSpec):
-                    cp = reactive_store.get_script_check_checkpoint(r.trigger_id)
+                    cp = reactive_store.get_script_check_checkpoint(r.trigger_id, expected_rule_uid=r.rule_uid)
                     if cp is not None:
                         checkpoints[r.trigger_id] = cp
-            return ext, reactive, checkpoints
+            unreadable_ids = (
+                reactive_store.list_unreadable_trigger_ids(owner_user_ids=owner_ids) if not call.scoped else []
+            )
+            return ext, reactive, checkpoints, unreadable_ids
 
-        external_records, reactive_records, checkpoints = await run_blocking_until_complete(_load_records)
+        external_records, reactive_records, checkpoints, unreadable_ids = await run_blocking_until_complete(
+            _load_records,
+        )
         external_payloads = [self._record_payload(record) for record in external_records]
         event_sources = _event_sources_registry(context)
-        room_state_cache: dict[str, RoomStateSnapshot | None] = {}
         reactive_payloads: list[dict[str, object]] = []
         for record in reactive_records:
-            if not can_view_reactive_trigger(record, owner_ids, event_sources=event_sources):
+            in_scope = await call.allows(record)
+            if not in_scope or not can_view_reactive_trigger(record, owner_ids, event_sources=event_sources):
                 continue
-            payload = self._reactive_record_payload(record)
+            payload = self._reactive_record_payload(record, now=now)
             if record.owner_user_id in owner_ids and isinstance(record.source, ScriptCheckSourceSpec):
                 health = script_check_health_summary(checkpoints.get(record.trigger_id))
                 if health is not None:
@@ -1394,8 +1789,9 @@ class TriggersTools(Toolkit):
                 ctx = await _build_event_source_context(
                     context,
                     owner_user_id=record.owner_user_id,
-                    target=record.target,
-                    room_state_cache=room_state_cache,
+                    target_room_id=record.target.room_id,
+                    target_agent=record.target.agent,
+                    room_state_cache=call.room_state_cache,
                 )
                 payload["paused_reason"] = await delivery_pause_reason(registered, ctx, record)
             reactive_payloads.append(payload)
@@ -1406,29 +1802,34 @@ class TriggersTools(Toolkit):
             triggers=[*external_payloads, *reactive_payloads],
             external_triggers=external_payloads,
             reactive_triggers=reactive_payloads,
-            event_sources=await _visible_event_sources_payload(context),
+            event_sources=[] if call.scoped else await _visible_event_sources_payload(context),
+            **({"unreadable_trigger_ids": unreadable_ids} if unreadable_ids else {}),
         )
 
-    async def _update_trigger(self, context: ToolRuntimeContext, args: _TriggerParams) -> str:
+    async def _update_trigger(self, context: ToolRuntimeContext, args: _TriggerParams, call: _TriggerCall) -> str:
         resolved_trigger_id = _validate_update_args(args)
-        record = await run_blocking_until_complete(
-            partial(get_trigger_record, context.runtime_paths, resolved_trigger_id),
-        )
+        record = await call.load(resolved_trigger_id, reactive_lookup=True)
         interval = args["heartbeat_interval_seconds"]
         if isinstance(record, ExternalTriggerRecord):
-            if interval is None or any(
-                args[name] is not None for name in _UPDATABLE_FIELDS if name != "heartbeat_interval_seconds"
+            if any(
+                args[name] is not None
+                for name in _UPDATABLE_FIELDS
+                if name not in {"heartbeat_interval_seconds", "silent", "draft_only", "reopen_on_fire"}
             ):
-                msg = "Only heartbeat_interval_seconds can be updated on direct triggers."
+                msg = "Only heartbeat_interval_seconds, silent, draft_only, and reopen_on_fire can be updated on direct triggers."
                 raise ValueError(msg)
             interval = _validate_heartbeat_interval(interval, allow_clear=True)
             updated_direct = await run_blocking_until_complete(
                 partial(
-                    ExternalTriggerStore(context.runtime_paths).update_heartbeat,
+                    ExternalTriggerStore(context.runtime_paths).update_settings,
                     resolved_trigger_id,
-                    heartbeat_interval_seconds=None if interval == 0 else interval,
+                    heartbeat_interval_seconds=... if interval is None else None if interval == 0 else interval,
+                    silent=args["silent"],
+                    draft_only=args["draft_only"],
+                    reopen_on_fire=args["reopen_on_fire"],
                     actor_user_id=context.requester_id,
                     config=context.config,
+                    authorize=call.store_authorizer,
                 ),
             )
             return self._payload("ok", action="update", trigger=self._record_payload(updated_direct))
@@ -1438,28 +1839,44 @@ class TriggersTools(Toolkit):
             msg = "heartbeat_interval_seconds is only supported for direct triggers."
             raise ValueError(msg)
         self._require_reactive_owner_or_admin(context, existing, allow_admin=False)
-        reactive_store = ReactiveTriggerStore(context.runtime_paths)
 
         now = time.time()
-        reenabling = args["enabled"] is True and not existing.enabled
-        if reenabling and isinstance(existing.source, ScriptCheckSourceSpec):
-            _require_script_check_reenable(context, existing.source)
-        validated = await _build_updated_reactive_record(context, existing=existing, args=args, now=now)
+        validated = await _build_updated_reactive_record(context, existing=existing, args=args, now=now, call=call)
+        source_text = None
+        if has_script_source(args):
+            source = validated.source
+            assert isinstance(source, ScriptCheckSourceSpec)
+            current_room_id = resolve_room_id(context.room_id, context.runtime_paths)
+            if context.agent_name != source.agent or current_room_id != source.room_id:
+                msg = "Replace script_check code from a turn with the executing agent in its source room."
+                raise ValueError(msg)
+            script_manager = _require_script_check_authoring(context)
+            source_text, digest, runtime = await resolve_script_check_source(
+                context.config,
+                context.runtime_paths,
+                source.agent,
+                partial(script_manager.resolve_source, context, source=args["source"], path=args["path"]),
+            )
+            source = source.model_copy(update={"source_digest": digest, "runtime": runtime})
+            validated = validated.model_copy(update={"source": source})
+        reenabling = (
+            not effective_trigger_state(existing, now=now)[0] and effective_trigger_state(validated, now=now)[0]
+        )
+        if reenabling and isinstance(validated.source, ScriptCheckSourceSpec):
+            _require_script_check_reenable(context, validated.source)
         refreshed_tag_present = await _read_reenable_tag_state(context, existing, enabling=reenabling)
 
         def _persist() -> ReactiveTriggerRecord:
-            if not isinstance(existing.source, ScriptCheckSourceSpec) and reenabling:
-                refresh_reactive_state_on_reenable(
-                    reactive_store,
-                    existing,
-                    now=now,
-                    refreshed_tag_present=refreshed_tag_present,
-                )
+            reactive_store = ReactiveTriggerStore(context.runtime_paths)
             pol = context.config.triggers
             updated = reactive_store.update_trigger(
                 validated,
                 expected_rule_uid=existing.rule_uid,
+                authorize=(partial(call.authorize, reactive_lookup=True) if call.scoped else None),
                 update_enabled=args["enabled"] is not None,
+                script_check_source_utf8=source_text,
+                refresh_state_on_reenable=True,
+                refreshed_tag_present=refreshed_tag_present,
                 max_per_owner=pol.max_reactive_triggers_per_owner,
                 max_github_pr_per_owner=pol.max_github_pr_watches_per_owner,
                 max_script_check_per_owner=pol.max_script_checks_per_owner,
@@ -1471,21 +1888,22 @@ class TriggersTools(Toolkit):
 
         updated = await run_blocking_until_complete(_persist)
         self._notify_reactive_service(context)
-        return self._payload("ok", action="update", trigger=self._reactive_record_payload(updated))
+        return self._payload("ok", action="update", trigger=self._reactive_record_payload(updated, now=now))
 
-    async def _set_enabled(self, context: ToolRuntimeContext, args: _TriggerParams) -> str:
+    async def _set_enabled(self, context: ToolRuntimeContext, args: _TriggerParams, call: _TriggerCall) -> str:
         resolved_trigger_id = _require_non_empty_arg(args["trigger_id"], "trigger_id", "set_enabled")
         target_enabled = False if args["enabled"] is None else args["enabled"]
         refreshed_tag_present: bool | None = None
-        if target_enabled:
-            record = await run_blocking_until_complete(
-                partial(get_trigger_record, context.runtime_paths, resolved_trigger_id),
-            )
-            if isinstance(record, ReactiveTriggerRecord) and not record.enabled:
+        if target_enabled or call.scoped:
+            record = await call.load(resolved_trigger_id)
+            if target_enabled and isinstance(record, ReactiveTriggerRecord):
                 self._require_reactive_owner_or_admin(context, record)
-                if isinstance(record.source, ScriptCheckSourceSpec):
-                    _require_script_check_reenable(context, record.source)
-                refreshed_tag_present = await _read_reenable_tag_state(context, record, enabling=True)
+                if record.expires_at is not None and time.time() >= record.expires_at:
+                    raise ReactiveTriggerLimitError(EXPIRED_TRIGGER_REENABLE_ERROR)
+                if not record.enabled:
+                    if isinstance(record.source, ScriptCheckSourceSpec):
+                        _require_script_check_reenable(context, record.source)
+                    refreshed_tag_present = await _read_reenable_tag_state(context, record, enabling=True)
         updated = await run_blocking_until_complete(
             partial(
                 set_trigger_enabled_sync,
@@ -1495,17 +1913,36 @@ class TriggersTools(Toolkit):
                 enabled=target_enabled,
                 actor_user_id=context.requester_id,
                 refreshed_tag_present=refreshed_tag_present,
-                authorize_reactive=partial(self._require_reactive_owner_or_admin, context),
+                authorize_reactive=call.store_authorizer or partial(self._require_reactive_owner_or_admin, context),
+                authorize_external=call.store_authorizer,
             ),
         )
         if isinstance(updated, ExternalTriggerRecord):
             return self._payload("ok", action="set_enabled", trigger=self._record_payload(updated))
         if target_enabled:
             self._notify_reactive_service(context)
-        return self._payload("ok", action="set_enabled", trigger=self._reactive_record_payload(updated))
+        return self._payload(
+            "ok",
+            action="set_enabled",
+            trigger=self._reactive_record_payload(updated, now=time.time()),
+        )
 
-    async def _delete_trigger(self, context: ToolRuntimeContext, args: _TriggerParams) -> str:
+    async def _delete_trigger(self, context: ToolRuntimeContext, args: _TriggerParams, call: _TriggerCall) -> str:
         resolved_trigger_id = _require_non_empty_arg(args["trigger_id"], "trigger_id", "delete")
+        if call.scoped:
+            await call.load(resolved_trigger_id)
+
+        def _authorize_unreadable_owner(owner_user_id: str) -> None:
+            # Without the spec, we cannot tell whether the trigger is private.
+            if not is_trigger_owner(
+                context.requester_id,
+                owner_user_id,
+                context.config,
+                context.runtime_paths,
+            ):
+                msg = f"external trigger not found: {resolved_trigger_id}"
+                raise ReactiveTriggerStoreError(msg)
+
         await run_blocking_until_complete(
             partial(
                 delete_trigger_sync,
@@ -1513,18 +1950,21 @@ class TriggersTools(Toolkit):
                 context.config,
                 resolved_trigger_id,
                 actor_user_id=context.requester_id,
-                authorize_reactive=partial(self._require_reactive_owner_or_admin, context),
+                authorize_reactive=call.store_authorizer or partial(self._require_reactive_owner_or_admin, context),
+                authorize_external=call.store_authorizer,
+                authorize_unreadable_owner=_authorize_unreadable_owner if not call.scoped else None,
             ),
         )
         return self._payload("ok", action="delete", trigger_id=resolved_trigger_id)
 
-    async def _rotate_key(self, context: ToolRuntimeContext, args: _TriggerParams) -> str:
+    async def _rotate_key(self, context: ToolRuntimeContext, args: _TriggerParams, call: _TriggerCall) -> str:
         resolved_trigger_id = _require_non_empty_arg(args["trigger_id"], "trigger_id", "rotate_key")
         resolved_public_key = _require_non_empty_arg(args["public_key"], "public_key", "rotate_key")
         resolved_key_id = "default" if args["key_id"] is None else args["key_id"]
 
+        existing = await call.load(resolved_trigger_id)
+
         def _rotate() -> str:
-            existing = get_trigger_record(context.runtime_paths, resolved_trigger_id)
             if isinstance(existing, ReactiveTriggerRecord) and can_view_reactive_trigger(
                 existing,
                 equivalent_requester_ids(context.requester_id, context.config, context.runtime_paths),
@@ -1538,6 +1978,7 @@ class TriggersTools(Toolkit):
                 key_id=resolved_key_id,
                 actor_user_id=context.requester_id,
                 config=context.config,
+                authorize=call.store_authorizer,
             )
             return self._payload(
                 "ok",
@@ -1548,7 +1989,7 @@ class TriggersTools(Toolkit):
 
         return await run_blocking_until_complete(_rotate)
 
-    async def _history(self, context: ToolRuntimeContext, args: _TriggerParams) -> str:
+    async def _history(self, context: ToolRuntimeContext, args: _TriggerParams, call: _TriggerCall) -> str:
         raw_limit = args["limit"]
         if raw_limit is None:
             clamped_limit = _DEFAULT_HISTORY_LIMIT
@@ -1558,11 +1999,11 @@ class TriggersTools(Toolkit):
         else:
             clamped_limit = max(1, min(raw_limit, _MAX_HISTORY_LIMIT))
 
-        reactive_store = ReactiveTriggerStore(context.runtime_paths)
+        reactive_store = await run_blocking_until_complete(ReactiveTriggerStore, context.runtime_paths)
         owner_ids = equivalent_requester_ids(context.requester_id, context.config, context.runtime_paths)
-        is_admin = self._is_admin(context)
+        is_admin = not call.scoped and self._is_admin(context)
         room_access_cache: dict[str, bool] = {}
-        room_state_cache: dict[str, RoomStateSnapshot | None] = {}
+        room_state_cache = call.room_state_cache
 
         record: ReactiveTriggerRecord | None = None
         if args["trigger_id"] is not None:
@@ -1570,13 +2011,11 @@ class TriggersTools(Toolkit):
             if not stripped_id:
                 msg = "trigger_id must be a non-empty string when provided."
                 raise ValueError(msg)
-            record = await run_blocking_until_complete(
-                partial(
-                    _load_reactive_or_error,
-                    context,
-                    stripped_id,
-                    direct_error="Firing history is only available for reactive triggers.",
-                ),
+            record = await _load_reactive_or_error(
+                context,
+                stripped_id,
+                call,
+                direct_error="Firing history is only available for reactive triggers.",
             )
             self._require_reactive_owner_or_admin(context, record, verb="viewed")
             if not is_admin and not await self._has_source_access_for_history(
@@ -1602,6 +2041,7 @@ class TriggersTools(Toolkit):
             firings = await self._list_owner_history(
                 context,
                 reactive_store,
+                call=call,
                 owner_ids=owner_ids,
                 limit=clamped_limit,
                 room_access_cache=room_access_cache,
@@ -1620,7 +2060,7 @@ class TriggersTools(Toolkit):
         owner_ids: set[str],
         limit: int,
         room_access_cache: dict[str, bool],
-        room_state_cache: dict[str, RoomStateSnapshot | None],
+        room_state_cache: _RoomStateCache,
         trigger_record: ReactiveTriggerRecord | None = None,
     ) -> list[dict[str, object]]:
         if trigger_record is not None:
@@ -1678,8 +2118,9 @@ class TriggersTools(Toolkit):
         owner_ids: set[str],
         limit: int,
         room_access_cache: dict[str, bool],
-        room_state_cache: dict[str, RoomStateSnapshot | None],
+        room_state_cache: _RoomStateCache,
         trigger_record: ReactiveTriggerRecord | None = None,
+        call: _TriggerCall,
     ) -> list[FiringRecord]:
         query_owner_ids = None if trigger_record is not None else owner_ids
         if trigger_record is not None:
@@ -1691,7 +2132,8 @@ class TriggersTools(Toolkit):
             allowed_rules = {
                 candidate.trigger_id: candidate
                 for candidate in candidate_rules
-                if await self._has_source_access_for_history(
+                if await call.allows(candidate)
+                and await self._has_source_access_for_history(
                     context,
                     candidate,
                     room_access_cache=room_access_cache,
@@ -1730,19 +2172,17 @@ class TriggersTools(Toolkit):
             before_id = batch[-1].id
         return visible
 
-    async def _test_trigger(self, context: ToolRuntimeContext, args: _TriggerParams) -> str:
+    async def _test_trigger(self, context: ToolRuntimeContext, args: _TriggerParams, call: _TriggerCall) -> str:
         resolved_trigger_id = _require_non_empty_arg(args["trigger_id"], "trigger_id", "test")
         if args["sample_data"] is not None and not isinstance(args["sample_data"], dict):
             msg = "sample_data must be a JSON object."
             raise ValueError(msg)
 
-        rule = await run_blocking_until_complete(
-            partial(
-                _load_reactive_or_error,
-                context,
-                resolved_trigger_id,
-                direct_error="Dry-run testing is only supported for reactive triggers.",
-            ),
+        rule = await _load_reactive_or_error(
+            context,
+            resolved_trigger_id,
+            call,
+            direct_error="Dry-run testing is only supported for reactive triggers.",
         )
         self._require_reactive_owner_or_admin(context, rule, verb="tested")
 
@@ -1756,13 +2196,11 @@ class TriggersTools(Toolkit):
             triage_decision = outcome.act
             triage_reason = outcome.reason if outcome.act else (outcome.failure or outcome.reason)
 
-        expired = rule.expires_at is not None and now >= rule.expires_at
-        if not rule.enabled:
+        enabled, disabled_reason = effective_trigger_state(rule, now=now)
+        if not enabled:
             would_fire = False
-            note = "Dry run only (no state changed or message sent); trigger is currently disabled."
-        elif expired:
-            would_fire = False
-            note = "Dry run only (no state changed or message sent); trigger is currently expired."
+            state = "expired" if disabled_reason == "expired" else "disabled"
+            note = f"Dry run only (no state changed or message sent); trigger is currently {state}."
         elif skip_note is not None:
             would_fire = False
             note = skip_note
@@ -1777,8 +2215,18 @@ class TriggersTools(Toolkit):
             else:
                 note = "Dry run only: no state changed, no rate-limit/once quota consumed, and no Matrix message sent."
 
+        health = None
         if isinstance(rule.source, ScriptCheckSourceSpec):
             note = f"Dry run evaluates triage on sample data without executing the script or mutating state. {note}"
+            owner_ids = equivalent_requester_ids(context.requester_id, context.config, context.runtime_paths)
+            if rule.owner_user_id in owner_ids:
+                checkpoint = await run_blocking_until_complete(
+                    lambda: ReactiveTriggerStore(context.runtime_paths).get_script_check_checkpoint(
+                        rule.trigger_id,
+                        expected_rule_uid=rule.rule_uid,
+                    ),
+                )
+                health = script_check_health_summary(checkpoint)
         return self._payload(
             "ok",
             action="test",
@@ -1788,17 +2236,18 @@ class TriggersTools(Toolkit):
             triage_reason=triage_reason,
             would_fire=would_fire,
             note=note,
+            **({"health": health} if health is not None else {}),
         )
 
     _READ_HANDLERS: ClassVar[
-        dict[str, Callable[[TriggersTools, ToolRuntimeContext, _TriggerParams], Awaitable[str]]]
+        dict[str, Callable[[TriggersTools, ToolRuntimeContext, _TriggerParams, _TriggerCall], Awaitable[str]]]
     ] = {
         "list": _list_triggers,
         "history": _history,
         "test": _test_trigger,
     }
     _WRITE_HANDLERS: ClassVar[
-        dict[str, Callable[[TriggersTools, ToolRuntimeContext, _TriggerParams], Awaitable[str]]]
+        dict[str, Callable[[TriggersTools, ToolRuntimeContext, _TriggerParams, _TriggerCall], Awaitable[str]]]
     ] = {
         "watch_room": _watch_room,
         "watch_thread": _watch_thread,
@@ -1813,13 +2262,32 @@ class TriggersTools(Toolkit):
     }
 
 
-def _load_reactive_or_error(
+def _scoped_creation_args(context: ToolRuntimeContext, args: _TriggerParams, current_room_id: str) -> _TriggerParams:
+    if (
+        not current_room_id.startswith("!")
+        or args["target_agent"] not in (None, context.agent_name)
+        or any(
+            room and resolve_room_id(room, context.runtime_paths) != current_room_id
+            for room in (args["target_room_id"], args["room_id"])
+        )
+    ):
+        msg = "In shared rooms, triggers must stay in the current room and agent."
+        raise ExternalTriggerStoreError(msg)
+    if args["trigger_id"] is not None:
+        # A caller-selected ID in the global namespace could reveal a private trigger by collision.
+        msg = "Omit trigger_id when creating a trigger in a shared room; an ID will be generated."
+        raise ExternalTriggerStoreError(msg)
+    return {**args, "target_room_id": current_room_id, "room_id": current_room_id}
+
+
+async def _load_reactive_or_error(
     context: ToolRuntimeContext,
     trigger_id: str,
+    call: _TriggerCall,
     *,
     direct_error: str,
 ) -> ReactiveTriggerRecord:
-    record = get_trigger_record(context.runtime_paths, trigger_id)
+    record = await call.load(trigger_id, reactive_lookup=True)
     if isinstance(record, ExternalTriggerRecord):
         raise ReactiveTriggerStoreError(direct_error)
     return _require_visible_reactive_record(context, trigger_id, record)
@@ -1858,6 +2326,9 @@ def _validate_heartbeat_interval(interval: object, *, allow_clear: bool = False)
 
 def _validate_update_args(args: _TriggerParams) -> str:
     resolved_trigger_id = _require_non_empty_arg(args["trigger_id"], "trigger_id", "update")
+    if args["source"] is not None and args["path"] is not None:
+        msg = "Provide exactly one of source or path."
+        raise ValueError(msg)
     if all(args[name] is None for name in _UPDATABLE_FIELDS):
         msg = "Provide at least one field to update."
         raise ValueError(msg)
@@ -1869,6 +2340,13 @@ def _require_non_empty_arg(value: str | None, name: str, action: str) -> str:
         msg = f"{name} is required for action={action!r}."
         raise ValueError(msg)
     return value.strip()
+
+
+def _normalize_watch_pr_repo(repo: str) -> str:
+    """Accept a GitHub HTTPS repository URL as well as an owner/repo slug."""
+    prefix = "https://github.com/"
+    repo = repo.strip()
+    return repo[len(prefix) :].removesuffix("/") if repo.lower().startswith(prefix) else repo
 
 
 def _build_github_pr_source_spec(
@@ -1897,7 +2375,7 @@ def _build_github_pr_source_spec(
     )
     return GitHubPRSourceSpec.model_validate(
         {
-            "repo": repo,
+            "repo": _normalize_watch_pr_repo(repo),
             "number": number,
             "events": evs,
             "ignore_bots": not bool(raw_include_bots),
@@ -1942,14 +2420,15 @@ async def _check_registered_history_access(
     rule: ReactiveTriggerRecord,
     *,
     event: TriggerEvent | None,
-    room_state_cache: dict[str, RoomStateSnapshot | None] | None = None,
+    room_state_cache: _RoomStateCache | None = None,
 ) -> bool:
     if (registered := _registered_source_for_rule(context, rule)) is None:
         return False
     ctx = await _build_event_source_context(
         context,
         owner_user_id=context.requester_id,
-        target=rule.target,
+        target_room_id=rule.target.room_id,
+        target_agent=rule.target.agent,
         read_calling_state=True,
         room_state_cache=room_state_cache,
     )
@@ -1965,16 +2444,41 @@ def _registered_source_for_rule(context: ToolRuntimeContext, rule: ReactiveTrigg
     return None if registry is None else registry.for_rule(rule)
 
 
+def _private_room_only(
+    *,
+    saved: ExternalEventSourceSpec | None = None,
+    registered: EventSource | None = None,
+    descriptor: EventSourceDescriptor | None = None,
+) -> bool:
+    return any(source is not None and source.private_room_only for source in (saved, registered, descriptor))
+
+
+async def _describe_subscription_source(
+    registered: EventSource,
+    ctx: EventSourceContext,
+    *,
+    room_scoped: bool,
+) -> EventSourceDescriptor | None:
+    if room_scoped and _private_room_only(registered=registered):
+        return None
+    descriptor = await safe_describe_event_source(registered, ctx)
+    return None if room_scoped and _private_room_only(descriptor=descriptor) else descriptor
+
+
 def _resolve_event_source(
     context: ToolRuntimeContext,
     source_id: str,
     *,
     expect_registered: bool = False,
+    room_scoped: bool = False,
 ) -> tuple[ExternalEventSourceConfig | None, EventSource | None]:
     yaml_config = context.config.triggers.event_sources.get(source_id)
     registry = _event_sources_registry(context)
     registered = registry.get(source_id) if registry is not None else None
-    if yaml_config is not None and (registered is not None or expect_registered):
+    conflict = yaml_config is not None and (registered is not None or expect_registered)
+    if room_scoped and conflict:
+        return None, None
+    if conflict:
         msg = (
             f"Event source {source_id!r} conflicts between YAML triggers.event_sources "
             "and a registered EventSource; remove the duplicate YAML event source."
@@ -1987,32 +2491,25 @@ async def _build_event_source_context(
     context: ToolRuntimeContext,
     *,
     owner_user_id: str,
-    target: TriggerTargetSpec | None = None,
+    target_room_id: str | None = None,
+    target_agent: str | None = None,
     read_calling_state: bool = False,
-    room_state_cache: dict[str, RoomStateSnapshot | None] | None = None,
+    room_state_cache: _RoomStateCache | None = None,
 ) -> EventSourceContext:
     cache = room_state_cache if room_state_cache is not None else {}
 
-    async def _room_state(room_id: str, room_client: nio.AsyncClient | None) -> RoomStateSnapshot | None:
-        if room_id not in cache:
-            cache[room_id] = (
-                await read_room_state(room_client, room_id)
-                if room_client is not None and hasattr(room_client, "room_get_state")
-                else None
-            )
-        return cache[room_id]
-
-    target_room_id = resolve_room_id(target.room_id, context.runtime_paths) if target is not None else None
-    target_agent = target.agent if target is not None else None
-    target_client = (
-        _client_for_room(context, target_room_id, preferred_agent=target_agent) if target_room_id is not None else None
-    )
-    target_room_state = await _room_state(target_room_id, target_client) if target_room_id is not None else None
+    target_client = None
+    target_room_state = None
+    if target_room_id is not None:
+        target_room_id = resolve_room_id(target_room_id, context.runtime_paths)
+        target_client = _client_for_room(context, target_room_id, preferred_agent=target_agent)
+        target_room_state = await _cached_room_state(target_client, target_room_id, cache)
     calling_room_id = resolve_room_id(context.room_id, context.runtime_paths) if read_calling_state else None
     calling_room_state = (
-        await _room_state(
-            calling_room_id,
+        await _cached_room_state(
             _client_for_room(context, calling_room_id, preferred_agent=context.agent_name),
+            calling_room_id,
+            cache,
         )
         if calling_room_id is not None
         else None
@@ -2128,20 +2625,25 @@ async def _build_updated_reactive_record(
     existing: ReactiveTriggerRecord,
     args: _TriggerParams,
     now: float,
+    call: _TriggerCall,
 ) -> ReactiveTriggerRecord:
-    policy = context.config.triggers
-    new_source = await _resolve_updated_source(context, existing=existing, args=args)
-    new_triage = _resolve_updated_triage(context, existing=existing, args=args)
-    if args["max_fires_per_hour"] is not None:
-        _validate_max_fires_per_hour(args["max_fires_per_hour"], policy=policy)
-    if args["cooldown_seconds"] is not None:
-        _validate_cooldown_seconds(args["cooldown_seconds"])
     new_expires_at = (
         existing.expires_at
         if args["expires_in_hours"] is None
         else _validate_expires_in_hours(args["expires_in_hours"], now=now)
     )
-    target_updates = {k: args[k] for k in ("prompt", "reopen_on_fire") if args[k] is not None}
+    if args["enabled"] is True and new_expires_at is not None and now >= new_expires_at:
+        raise ValueError(EXPIRED_TRIGGER_REENABLE_ERROR)
+    policy = context.config.triggers
+    new_source = await _resolve_updated_source(context, existing=existing, args=args, call=call)
+    new_triage = _resolve_updated_triage(context, existing=existing, args=args)
+    if args["max_fires_per_hour"] is not None:
+        _validate_max_fires_per_hour(args["max_fires_per_hour"], policy=policy)
+    if args["cooldown_seconds"] is not None:
+        _validate_cooldown_seconds(args["cooldown_seconds"])
+    target_updates = {k: args[k] for k in ("prompt", "reopen_on_fire", "silent", "draft_only") if args[k] is not None}
+    if args["draft_only"] is True:
+        target_updates.setdefault("reopen_on_fire", True)
     new_target = (
         TriggerTargetSpec.model_validate(existing.target.model_dump() | target_updates)
         if target_updates
@@ -2153,13 +2655,13 @@ async def _build_updated_reactive_record(
         new_enabled, new_disabled_reason = True, None
     else:
         new_enabled = False
-        new_disabled_reason = existing.disabled_reason if not existing.enabled else "manual"
+        new_disabled_reason = "pr_closed" if existing.disabled_reason == "pr_closed" else "manual"
     return ReactiveTriggerRecord.model_validate(
         {
             **existing.model_dump(),
             "description": existing.description if args["description"] is None else args["description"],
             "source": new_source.model_dump(),
-            "triage": new_triage.model_dump() if new_triage is not None else None,
+            "triage": new_triage,
             "target": new_target.model_dump(),
             "enabled": new_enabled,
             "disabled_reason": new_disabled_reason,
@@ -2186,6 +2688,9 @@ def _validate_source_update_field_compatibility(source: TriggerSourceSpec, args:
     if args["match"] is not None and not isinstance(source, ExternalEventSourceSpec):
         msg = "match is only valid for external_event triggers."
         raise ValueError(msg)
+    if has_script_source(args) and not isinstance(source, ScriptCheckSourceSpec):
+        msg = "source or path is only valid for script_check triggers."
+        raise ValueError(msg)
     if args["poll_interval_seconds"] is not None and not isinstance(source, ScriptCheckSourceSpec):
         msg = "poll_interval_seconds is only valid for script_check triggers."
         raise ValueError(msg)
@@ -2196,6 +2701,7 @@ async def _resolve_updated_source(
     *,
     existing: ReactiveTriggerRecord,
     args: _TriggerParams,
+    call: _TriggerCall,
 ) -> TriggerSourceSpec:
     _validate_source_update_field_compatibility(existing.source, args)
 
@@ -2228,17 +2734,33 @@ async def _resolve_updated_source(
             context,
             source_id,
             expect_registered=existing.source.is_registered,
+            room_scoped=call.scoped,
         )
         if existing.source.is_registered:
+            unavailable_error = (
+                _trigger_not_found(existing.trigger_id, reactive_lookup=True)
+                if call.scoped
+                else ValueError(unavailable)
+            )
             if registered is None:
-                raise ValueError(unavailable)
+                raise unavailable_error
             ctx = await _build_event_source_context(
                 context,
                 owner_user_id=existing.owner_user_id,
-                target=existing.target,
+                target_room_id=existing.target.room_id,
+                target_agent=existing.target.agent,
+                read_calling_state=call.scoped,
+                room_state_cache=call.room_state_cache,
             )
-            if (descriptor := await safe_describe_event_source(registered, ctx)) is None:
-                raise ValueError(unavailable)
+            if call.scoped:
+                call.authorize(existing, reactive_lookup=True)
+            descriptor = (
+                call.cached_source_descriptor(existing.owner_user_id, registered)
+                if call.scoped
+                else await safe_describe_event_source(registered, ctx)
+            )
+            if descriptor is None:
+                raise unavailable_error
             validated = await registered.validate_subscription(
                 ctx,
                 kind=existing.source.kind,
@@ -2249,7 +2771,11 @@ async def _resolve_updated_source(
                 existing.source.model_dump()
                 | {
                     "match": validated.match,
-                    "private_room_only": existing.source.private_room_only or descriptor.private_room_only,
+                    "private_room_only": _private_room_only(
+                        saved=existing.source,
+                        registered=registered,
+                        descriptor=descriptor,
+                    ),
                 },
             )
 
@@ -2273,55 +2799,32 @@ def _resolve_updated_triage(
     existing: ReactiveTriggerRecord,
     args: _TriggerParams,
 ) -> TriageSpec | None:
-    if all(
-        args[name] is None for name in ("triage_instructions", "triage_model", "triage_provider", "triage_threshold")
-    ):
+    if all(args[name] is None for name in _TRIAGE_PARAMS):
         return existing.triage
     if existing.source.source_type == "thread_tag":
         msg = "Triage is not supported for thread_tag triggers."
         raise ValueError(msg)
-    if args["triage_instructions"] == "":
-        if args["triage_model"] is not None or args["triage_threshold"] is not None:
-            msg = "Cannot set triage_model or triage_threshold while clearing triage_instructions."
+
+    instructions = args["triage_instructions"]
+    judgment = args["triage_judgment"]
+    threshold = args["triage_threshold"]
+    if instructions == "":
+        if judgment is not None or threshold is not None:
+            msg = "Cannot set triage_judgment or triage_threshold while clearing triage_instructions."
             raise ValueError(msg)
         return None
-    if args["triage_instructions"] is not None:
-        effective_instructions = args["triage_instructions"]
-    elif existing.triage is not None:
-        effective_instructions = existing.triage.instructions
-    else:
-        msg = "triage_instructions is required when configuring triage."
-        raise ValueError(msg)
-
-    effective_provider: Literal["llm", "typesafe", "openai_decisions"] = (
-        args["triage_provider"]
-        if args["triage_provider"] is not None
-        else (existing.triage.provider if existing.triage is not None else "llm")
-    )
-    effective_model = (
-        args["triage_model"]
-        if args["triage_model"] is not None
-        else (
-            existing.triage.model
-            if effective_provider == "llm" and existing.triage is not None and existing.triage.provider == "llm"
-            else None
-        )
-    )
-    effective_threshold = (
-        args["triage_threshold"]
-        if args["triage_threshold"] is not None
-        else (
-            existing.triage.threshold
-            if effective_provider != "llm" and existing.triage is not None and existing.triage.provider != "llm"
-            else None
-        )
-    )
+    if existing.triage is not None:
+        if instructions is None:
+            instructions = existing.triage.instructions
+        if judgment is None:
+            judgment = existing.triage.judgment
+        if threshold is None:
+            threshold = existing.triage.threshold
     return _build_triage_spec(
         context,
-        triage_instructions=effective_instructions,
-        triage_model=effective_model,
-        triage_provider=effective_provider,
-        triage_threshold=effective_threshold,
+        triage_instructions=instructions,
+        triage_judgment=judgment,
+        triage_threshold=threshold,
     )
 
 
@@ -2360,10 +2863,11 @@ def _build_dry_run_event_and_match(
                 False,
                 "Dry run only (no state changed or message sent); messages from the target agent or team are always skipped.",
             )
-        if not rule.source.include_bots and not is_human_requester_id(
+        if not rule.source.include_bots and not is_human_room_trigger_actor(
             sample_actor,
             context.config,
             context.runtime_paths,
+            room_id=rule.source.room_id,
         ):
             return (
                 event,
@@ -2566,7 +3070,7 @@ async def _read_reenable_tag_state(
     *,
     enabling: bool,
 ) -> bool | None:
-    if not enabling or record.enabled or not isinstance(record.source, ThreadTagSourceSpec):
+    if not enabling or not isinstance(record.source, ThreadTagSourceSpec):
         return None
     return await _read_thread_tag_present(context, record.source, preferred_agent=record.target.agent)
 
@@ -2589,7 +3093,7 @@ def _normalize_watch_thread_tag(tag: str) -> str:
     return normalize_tag_name(tag.strip().replace("_", "-"))
 
 
-def _resolve_unique_reactive_trigger_id(
+def _resolve_unique_trigger_id(
     trigger_id: str | None,
     *,
     external_store: ExternalTriggerStore,
@@ -2600,14 +3104,17 @@ def _resolve_unique_reactive_trigger_id(
         if not stripped or TRIGGER_ID_PATTERN.fullmatch(stripped) is None:
             msg = "trigger_id must match ^[A-Za-z0-9_-]{1,64}$"
             raise ValueError(msg)
-        if external_store.get_record(stripped) is not None or reactive_store.get_trigger(stripped) is not None:
+        if (
+            external_store.get_record(stripped) is not None
+            or reactive_store.get_trigger_row_identity(stripped) is not None
+        ):
             msg = f"Trigger already exists: {stripped}"
             raise ReactiveTriggerDuplicateError(msg)
         return stripped
 
     for _ in range(10):
         candidate = generate_trigger_id()
-        if external_store.get_record(candidate) is None and reactive_store.get_trigger(candidate) is None:
+        if external_store.get_record(candidate) is None and reactive_store.get_trigger_row_identity(candidate) is None:
             return candidate
     msg = "Failed to generate a unique trigger_id."
     raise ReactiveTriggerStoreError(msg)
@@ -2617,27 +3124,29 @@ def _build_triage_spec(
     context: ToolRuntimeContext,
     *,
     triage_instructions: str | None,
-    triage_model: str | None,
-    triage_provider: Literal["llm", "typesafe", "openai_decisions"],
+    triage_judgment: str | None,
     triage_threshold: float | None,
 ) -> TriageSpec | None:
+    judgment = None if triage_judgment == "" else triage_judgment
     if triage_instructions is None:
-        if triage_model is not None or triage_threshold is not None:
-            msg = "triage_instructions is required when triage_model or triage_threshold is specified."
+        if judgment is not None or triage_threshold is not None:
+            msg = "triage_instructions is required when triage_judgment or triage_threshold is specified."
             raise ValueError(msg)
         return None
-    spec = TriageSpec(
-        instructions=triage_instructions,
-        provider=triage_provider,
-        model=triage_model,
-        threshold=triage_threshold,
-    )
-    if spec.provider == "llm":
-        assert spec.model is not None
-        if spec.model not in context.config.models:
-            available = ", ".join(sorted(context.config.models)) or "(none)"
-            msg = f"Unknown triage_model {spec.model!r}. Available model aliases: {available}"
-            raise ValueError(msg)
+    values: dict[str, str | float | None] = {
+        "instructions": triage_instructions,
+        "judgment": judgment,
+    }
+    if triage_threshold is not None:
+        values["threshold"] = triage_threshold
+    spec = TriageSpec.model_validate(values)
+    if resolve_judgment(context.config, spec.judgment) is None:
+        available = ", ".join(sorted(context.config.judgments)) or "(none)"
+        if spec.judgment is None:
+            msg = f"No triage_judgment specified and judgments.default is not configured. Available judgment aliases: {available}"
+        else:
+            msg = f"Unknown triage_judgment {spec.judgment!r}. Available judgment aliases: {available}"
+        raise ValueError(msg)
     return spec
 
 
@@ -2649,11 +3158,12 @@ def _require_target_room_configured_for_entity(
     resolved_room_id: str,
     current_room_id: str,
 ) -> None:
-    entity_rooms = get_rooms_for_entity(agent_name, context.config)
+    config = context.current_config
+    entity_rooms = get_rooms_for_entity(agent_name, config)
     if raw_room_id in entity_rooms or resolved_room_id in entity_rooms:
         return
     configured_entities = configured_routable_entity_names_for_room(
-        context.config,
+        config,
         resolved_room_id,
         context.runtime_paths,
         room_aliases=(raw_room_id,),
@@ -2662,6 +3172,7 @@ def _require_target_room_configured_for_entity(
         return
     if not configured_entities and _targets_own_dynamic_current_room(
         context,
+        config=config,
         agent_name=agent_name,
         resolved_room_id=resolved_room_id,
         current_room_id=current_room_id,
@@ -2674,16 +3185,17 @@ def _require_target_room_configured_for_entity(
 def _targets_own_dynamic_current_room(
     context: ToolRuntimeContext,
     *,
+    config: Config,
     agent_name: str,
     resolved_room_id: str,
     current_room_id: str,
 ) -> bool:
     if agent_name != context.agent_name or resolved_room_id != current_room_id:
         return False
-    agent_config = context.config.agents.get(agent_name)
+    agent_config = config.agents.get(agent_name)
     if agent_config is None:
         return False
-    return agent_config.private is not None or context.config.generated_agent(agent_name) is not None
+    return agent_config.private is not None or config.generated_agent(agent_name) is not None
 
 
 def _bot_joined_room(bot: AgentBot, room_id: str) -> bool:
@@ -2773,12 +3285,11 @@ async def _live_room_membership(
     client: nio.AsyncClient,
     room_id: str,
     owner_ids: set[str],
+    room_state_cache: _RoomStateCache,
 ) -> bool | None:
     if hasattr(client, "room_get_state"):
-        room_state = await read_room_state(client, room_id)
-        if room_state is None:
-            return None
-        return any(room_state.events.get(("m.room.member", uid), {}).get("membership") == "join" for uid in owner_ids)
+        room_state = await _cached_room_state(client, room_id, room_state_cache)
+        return None if room_state is None else _owner_joined(room_state, owner_ids)
     if hasattr(client, "joined_members"):
         response = await client.joined_members(room_id)
         if isinstance(response, nio.JoinedMembersResponse):
@@ -2790,6 +3301,7 @@ async def _verify_owner_joined_room(
     context: ToolRuntimeContext,
     *,
     room_id: str,
+    room_state_cache: _RoomStateCache,
     preferred_agent: str | None = None,
     require_live: bool = False,
 ) -> None:
@@ -2798,7 +3310,7 @@ async def _verify_owner_joined_room(
     owner_ids = equivalent_requester_ids(context.requester_id, context.config, context.runtime_paths)
     client = _client_for_room(context, room_id, preferred_agent=preferred_agent)
     if client is not None:
-        live_joined = await _live_room_membership(client, room_id, owner_ids)
+        live_joined = await _live_room_membership(client, room_id, owner_ids, room_state_cache)
         if live_joined is True:
             return
         if live_joined is False:
@@ -2839,7 +3351,7 @@ async def _read_initial_room_cursor(
     started = RoomCursor(created_ts=int(now * 1000), logical_event_id="")
     if reader is not None and hasattr(reader, "latest_room_cursor"):
         try:
-            latest = await reader.latest_room_cursor(room_id)
+            latest = await reader.latest_room_cursor(room_id, exclude_event_types=POLL_START_EVENT_TYPES)
         except Exception:
             logger.warning(
                 "Failed to read latest room cursor for reactive trigger; falling back to current timestamp",
@@ -2866,11 +3378,12 @@ def _require_script_check_authoring(context: ToolRuntimeContext) -> ScriptRunMan
     ):
         raise ReactiveTriggerStoreError(failure.message)
     if (
-        is_automation_source_kind(context.source_kind)
+        context.turn_restrictions.denies(SCRIPT_CHECK_WRITE_CAPABILITY)
+        or is_automation_source_kind(context.source_kind)
         or is_automation_source_kind(context.automation_origin)
         or context.automation_origin == TurnIntent.JOB_FOLLOW_UP
     ):
-        msg = "script_check authoring is not allowed from unattended automation turns."
+        msg = default_capability_denial_message(SCRIPT_CHECK_WRITE_CAPABILITY)
         raise ReactiveTriggerStoreError(msg)
     if context.tool_function_filter is not None:
         msg = "script_check authoring is not allowed during a tool-filtered turn."

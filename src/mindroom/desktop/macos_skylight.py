@@ -88,7 +88,8 @@ def _pyobjc_ptr(obj: object) -> int | None:
     try:
         import objc  # noqa: PLC0415
 
-        return int(objc.pyobjc_id(obj)) or None
+        # PyObjC exports pyobjc_id from its extension, but its stubs omit it.
+        return int(objc.pyobjc_id(obj)) or None  # ty: ignore[missing-attribute]
     except (ImportError, AttributeError, TypeError, ValueError):
         return None
 
@@ -139,7 +140,7 @@ def _resolve_psn(pid: int, window_id: int) -> Any:
     return psn if get_process and get_process(c_int32(pid), ctypes.byref(psn)) == 0 else None
 
 
-def is_available() -> bool:
+def _is_available() -> bool:
     """Return whether SkyLight PID-targeted event posting resolved."""
     return _sym("SLEventPostToPid") is not None
 
@@ -244,7 +245,6 @@ __all__ = [
     "activate_without_raise",
     "ax_window_id",
     "hw_capture_window",
-    "is_available",
     "post_to_pid",
     "set_integer_field",
     "set_window_location",

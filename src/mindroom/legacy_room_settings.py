@@ -26,6 +26,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.durable_write import OverrideRecord
 
+__all__ = ["drop_legacy_room_override", "legacy_room_override"]
+
 logger = get_logger(__name__)
 # Each override file that held no JSON object when it had to be read, which is logged once.
 _undecodable_logged: set[Path] = set()

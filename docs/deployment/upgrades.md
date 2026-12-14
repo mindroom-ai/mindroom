@@ -8,6 +8,110 @@ Use this page when upgrading an existing deployment across a release that needs 
 Each section names the change, what to do before or after the upgrade, and what does not carry over.
 Always back up configuration and persistent storage before replacing the running version, and never run two backend versions against the same storage at once.
 
+## Room Files, share queue, and standing sharing rules removal
+
+Before upgrading or recovering data, stop all writers and make offline copies of the full `tracking/room_files/` and `sharing/` directories from the storage root, including the index, blobs, and any SQLite companion files.
+Recover from the copies. Do not restart the old backend against the original data to recover files: startup maintenance can purge expired Trash.
+The upgrade leaves both stores untouched; the new backend no longer serves or cleans them up, and standing rules no longer send anything automatically.
+For offline file recovery, use the copied `index.sqlite3`: join `entries` and `versions` on `room_id` and `entry_id`, and use `versions.sha256` to find the file at `blobs/<first two hex digits>/<full digest>`.
+For drafts, open the copied `sharing.db` with `sqlite3 -readonly` and read `title`, `content_markdown`, `status`, `shared_event_id`, `target_room_id`, and `target_thread_id` from `share_items`, filtering `owner_user_id` by the verified owner's Matrix ID and any aliases configured for that owner.
+Both `sending` and `failed` can mean delivery is unconfirmed: `failed` can indicate an expired deduplication window, not a failed delivery.
+Check the original Matrix room or thread for delivery before resending; never replay an unconfirmed send.
+Remove `room_files` and `sharing` from toolkit lists and delete approval rules specific to their functions.
+In each agent's `listen.tools`, remove both toolkit IDs and any `room_files.<function>` or `sharing.<function>` entries.
+If `listen.tools` becomes empty, remove the whole `listen` block to stop listening in all its configured rooms, or explicitly list another permitted tool the agent already has to keep listening. Omitting just `listen.tools` defaults to `memory` and `react`.
+If `defaults.tools` becomes empty, keep `tools: []` under `defaults`; omitting it restores `scheduler`.
+Remove the `room-files` and `sharing` package extras if used, then run the new release's `mindroom config validate`.
+Per-agent workspace files, Matrix attachments, and message forwarding are unaffected.
+
+## Automatic startup migrations and upgrade hops
+
+MindRoom migrates storage automatically when it starts. There is no migration command to run and nothing to click.
+When a future release declares a higher supported upgrade floor, it will direct older deployments to the designated bridge release. Start MindRoom once on that bridge release and let startup finish before upgrading further. Follow the same hop when restoring a backup from before the floor.
+
+Startup adopts eligible local attachments, Slack watches, Git checkouts, and Docker worker records without requiring those features to run.
+Legacy knowledge indexes, including verified private knowledge and file-memory indexes, are queued for conversion at startup and can finish in the background.
+Private knowledge bases created before v2026.10.53 lack the primary's owner mirror; MindRoom adopts them on the requester's next verified turn rather than trusting worker-writable storage at startup.
+Per-room overrides from v2026.11.511 or earlier (`tracking/room_*.json`) move to Matrix room state on each room's first turn.
+
+Before upgrading beyond the bridge, watch the `knowledge_refresh` completion logs (`Knowledge refresh subprocess completed`) and confirm every semantic `publication.json` has a nonempty `settings.vector_store`.
+If multiple configured agents share a workspace, startup logs unresolved legacy cursors that depend on conversation history and leaves them unchanged rather than guessing which agent's history they track.
+Keep the pre-upgrade backup and investigate these warnings before advancing past the bridge.
+
+The bridge moves legacy Spotify tokens out of the `spotify` credential document and into the OAuth database, leaving tool settings in place. If you roll back to a release that reads tokens from that document, the Spotify connection will need to be re-established there unless you restore its pre-bridge credentials backup.
+
+## Storage format and upgrade hops
+
+MindRoom records each storage volume's format in `tracking/storage_format.json`. The stamp records the format, the MindRoom release that wrote it, and the time it was written. A separate `MINDROOM_SESSION_STORAGE_PATH` has its own stamp; mount both volumes before starting and back up and restore them together.
+
+- **Fresh storage** has no MindRoom runtime state. Logs, configuration and agent workspaces alone do not make a primary volume an existing install. MindRoom stamps fresh storage after startup migrations and the journal import finish without blockers.
+- **Existing storage without a stamp** is pre-v1 (v0). This release accepts it and stamps it after the startup migrations converge. If a conversion is skipped or pending, `storage_format_stamp_withheld` lists the blockers. Resolve them and restart before proceeding with the upgrade. Background Chroma knowledge conversion is separate and does not delay the stamp.
+- **Storage older than the release supports** stops startup before migration. Stop all writers and back up the volumes. Follow the [bridge steps below](#running-a-bridge-release) for both upgrades and restored backups.
+- **Storage newer than the release supports** also stops startup. Install a release that supports the stored version or restore the coordinated backup from before the upgrade. Downgrading in place is unsupported, even if the older binary predates the format check.
+
+The format gate protects `mindroom run` and headless sessions and workflows that use persistent storage. Offline utilities such as `mindroom journal adopt` are not covered. A storage root configured as a broken symlink is reported as corrupt rather than silently recreated.
+
+Run `mindroom doctor` to see each volume's format and any needed upgrade hops. It does not write format stamps and skips checks that could modify storage when a volume is incompatible or corrupt. Do not delete or edit a stamp to bypass a refusal. Fix inaccessible paths or invalid symlinks, or restore a known-good backup.
+
+### Moving primary agent state (storage format v2)
+
+Back up storage and stop the old primary and runners before upgrading. The v2 bridge copies sessions, memory databases, primary browser state, and other known primary-owned agent data into `agent_state/` before removing the legacy copies. Workspaces, including former private workspace roots, stay in place. Separate session volumes and workspace mounts do not move. Allow space for copies of the files being migrated and any pending database conversions. Files with hardlinks into workspaces can continue to use space at their old locations.
+
+An operator-linked `agents/` directory must point to a disjoint directory outside the primary storage root. The migration stops before moving files if the link points into the root, to the root itself, or to an ancestor. For a supported link, workspaces stay in place while legacy primary state is copied into `agent_state/`. The migration refuses links at other workspace namespace boundaries, such as individual agent directories, and refuses nested mounts and special files in state being moved or its destination. Symlinks within workspace contents stay in place. The primary waits for prerequisite record migrations and relocation to finish before opening v2 stores. If startup reports a blocker, inspect the named legacy entry with the old writers stopped and repair it or restore from a known-good backup before retrying. An interrupted copy resumes on restart. Once the migration completes, MindRoom does not import data later added to the workspace trees.
+
+Rollback is unsafe as soon as relocation starts, even if the v1 stamp is still present. Do not use `helm upgrade --atomic` for this transition: an automatic rollback can start an older primary against partially relocated storage. To roll back, stop all writers and restore a coordinated pre-upgrade backup of the affected volumes and databases. Swapping individual `.pre-storage-v2` files cannot undo relocation.
+
+### Running a bridge release
+
+Run the bridge releases named in the error in order, using the same configuration and storage volumes.
+Replace the example version `2026.12.300` below with the release named for each hop.
+PyPI uses bare CalVer; GHCR image tags have a leading `v`.
+
+**CLI (`uvx`):** Stop the current process, keep your usual `.env` beside `config.yaml`, and use the existing storage path and `MINDROOM_SESSION_STORAGE_PATH` if you have a separate session volume.
+
+```bash
+uvx mindroom==2026.12.300 run --config /path/to/config.yaml --storage-path /path/to/mindroom_data
+```
+
+For optional extras such as `postgres`, use `uvx --from 'mindroom[postgres]==2026.12.300' mindroom run ...` with the same flags.
+
+**Docker / Docker Compose:** Stop the existing container before starting the bridge with the same volumes, env file, and other options.
+For example, if you use the default bind mounts:
+
+```bash
+docker stop mindroom
+docker run --rm -d --name mindroom-bridge -p 8765:8765 \
+  -v ./config.yaml:/app/config.yaml:ro -v ./mindroom_data:/app/mindroom_data \
+  --env-file .env ghcr.io/mindroom-ai/mindroom:v2026.12.300
+```
+
+Follow `docker logs -f mindroom-bridge` to verify that startup and any background conversions finish cleanly before running `docker stop mindroom-bridge`.
+
+For Compose, run `docker compose stop mindroom`, change the service's `image` to `ghcr.io/mindroom-ai/mindroom:v2026.12.300` without changing its volumes or `env_file`, then run `docker compose up -d mindroom`.
+
+**Kubernetes / Helm:** Upgrade the existing `mindroom-runtime` release using the chart from the bridge release (or a compatible chart) with your existing values, pinning `image.tag` and clearing any pinned `image.digest`:
+
+```bash
+helm upgrade mindroom-runtime ./cluster/k8s/runtime --namespace mindroom -f runtime-values.yaml \
+  --set-string image.tag=v2026.12.300 --set-string image.digest= --wait --timeout 10m
+```
+
+For each hop, wait for startup and any release-specific background conversions noted [above](#automatic-startup-migrations-and-upgrade-hops) (such as `knowledge_refresh` for vector-store conversion) to finish cleanly.
+Confirm the expected `format_version` in `tracking/storage_format.json` on every volume before stopping or replacing the bridge.
+Only then proceed to the next hop or upgrade to the target release.
+
+## Upgrading to the top-level `judgments` registry
+
+Inline `judgment:` backend blocks on `router`, `participation`, `mid_turn`, `cold_cache`, `contacts`, and reactive trigger triage are removed with no compatibility shim.
+Move backend plumbing into the top-level [`judgments`](../configuration/judgments.md#judgment-backends) map and leave only the alias name and task `threshold` at each use site:
+
+- Move `provider`, `model` (for `llm`), `timeout_seconds`, and `credentials_service` (for `openai_decisions`) under `judgments.<alias>:`. Registry entries do not accept `threshold`.
+- Replace each per-site `judgment:` object with a string alias and move `threshold` to a sibling key at that site (defaults: `router` `0.65`, `participation` `0.5`, `mid_turn` / `cold_cache` / `contacts` / trigger triage `0.8`; ignored by `llm` backends).
+- Naming an entry `judgments.default` makes active sites (`router`, `contacts`, enabled `participation` / `mid_turn` / `cold_cache`, and reactive trigger triage when `triage_judgment` is omitted) inherit it automatically, without enabling opt-in agent features. Name entries something else (such as `fast` or `classifier`) if you do not want `router` or `contacts` to opt in automatically, or set `judgment: disabled` on fallback-capable sites (`router`, `participation`, `cold_cache`, `contacts`).
+- Agent-wide defaults are now available under `defaults.participation`, `defaults.mid_turn`, and `defaults.cold_cache`; individual agents override only the fields they set, clear inherited nullable fields with explicit `null` (or inherited guidance with `instructions: ""`), and opt out with `enabled: false`.
+- `reranker:` stays separate and never inherits `judgments.default`.
+- **Reactive triggers with old inline triage:** stored trigger rules in `reactive_triggers.db` that used the old inline `provider` / `model` triage format become unreadable after upgrading. Save their definitions before upgrading if you want to recreate them; afterward they are skipped with warnings, fail any firing with `unreadable_rule`, appear under `unreadable_trigger_ids` in `triggers_read(action="list")` for their owner only, and can be deleted by their owner with `triggers_write(action="delete")`.
+
 ## Upgrading from retired browser, Atlassian, and Python toolkits
 
 Remove the old names from `tools` and `worker_tools` before upgrading. MindRoom does not grant replacement capabilities automatically.
@@ -17,6 +121,13 @@ Remove the old names from `tools` and `worker_tools` before upgrading. MindRoom 
 - Run Python through a worker-routed [`shell`](../tools/execution-and-coding.md#shell), and use [`filesystem`](../tools/execution-and-coding.md#filesystem) to read and write files.
 
 Recheck approval rules and any saved scripts that called the old functions.
+
+## Upgrading the knowledge graph store to RelateDB
+
+Upgrading from FalkorDB starts an empty RelateDB store for each scope under `knowledge_graph/relate/`.
+The stores rebuild from conversations active within `knowledge_graph.ingest.backfill_days`, with repeated extraction charged to each conversation's requester.
+The upgrade leaves the old FalkorDB graph files and ingestion cursors untouched under `knowledge_graph/`.
+See [Knowledge Graph](../knowledge-graph.md) for details.
 
 ## Upgrading to the `filesystem` toolkit
 
@@ -62,7 +173,7 @@ That start also checks again every copy a `Left` warning named, so first remove 
 
 ## Upgrading to progress kept in conversation order
 
-This upgrade needs no action: conversation databases convert at the first start without a backup, and memory auto-flush, knowledge-graph ingestion, and the `exploration` automation convert their progress when they next read each conversation.
+This upgrade needs no action: conversation databases convert at the first start without a backup. Memory auto-flush and knowledge-graph ingestion then convert progress at startup, leaving history-dependent cursors untouched if their conversation database is missing, not ready, or ambiguous because multiple agents share a workspace. The `exploration` automation still converts its progress on its next check.
 
 ### Going back from progress kept in conversation order
 
@@ -235,6 +346,8 @@ Each old directory name stays behind as a relative symlink to its new directory,
 Keep these links when backing up and restoring the volumes; they are not recreated if lost.
 Worker credential directories are not moved.
 
+If a private scope has only a legacy in-scope owner record, the move preserves its paths but does not grant primary ownership. Discovery and thread exports resume when the matching requester next materializes that scope on an authenticated turn.
+
 Private scopes without an owner record, which older releases could create, are left in place with the warning `Preserving private scope without an owner record; not migrating`.
 They are not attached to the requester's new private scope.
 Recover that history manually only after independently verifying its owner, with all writers stopped.
@@ -293,7 +406,7 @@ Smaller changes that need operator action:
 - **Unknown config keys**: every section of `config.yaml` except free-form maps, such as a plugin's `settings` and `memory.llm.config`, rejects keys MindRoom does not define, so a misspelled or leftover key, such as one under `memory`, `models`, `knowledge_bases`, `voice`, `router`, `plugins`, `authorization`, or an agent's `private` or `compaction`, fails config load with `Unknown key` even when nothing uses it; before upgrading, run the new release's `mindroom config validate` and delete or correct each key it names.
 - **Sandbox runner release**: a `static_runner` sandbox runner from a release with another worker protocol, such as a Compose `sandbox-runner` service that was not pulled again, is refused and the calls routed to it fail, so upgrade it together with the primary (see [Keeping worker versions matched](sandbox-proxy.md#keeping-worker-versions-matched)).
 - **Model providers**: a model whose `provider` is not one of the [supported providers](../configuration/models.md#supported-providers) fails config load, even when no agent uses it, so `mindroom run` and the dashboard do not start until you fix or delete that model in `config.yaml`; this includes models saved earlier with Together, Mistral, Perplexity, Cohere, or xAI.
-- **Model names**: a model key under `models` may contain only letters, digits, `:`, `_`, and `-`, so a key such as `gpt-6.1` fails config load even when no agent uses it, and `mindroom run` and the dashboard do not start until you rename it, as [Model Config Fields](../configuration/models.md#model-config-fields) describes, and update every reference to it.
+- **Model names**: a model key under `models` may contain only letters, digits, `:`, `_`, and `-`, so a key such as `gpt-6.2` fails config load even when no agent uses it, and `mindroom run` and the dashboard do not start until you rename it, as [Model Config Fields](../configuration/models.md#model-config-fields) describes, and update every reference to it.
 - **Restart resume setting**: `defaults.auto_resume_after_restart` is removed and fails validation, so delete it from `config.yaml`; a reply interrupted by a restart always continues in the same message.
 - **Delegation records**: a delegation still running during the upgrade finishes normally, but its workspace `run.json`, `events.jsonl`, and `transcript.md` stop updating.
 - **Background tool jobs on by default**: a config without `background_tool_jobs` turns on [background jobs](../tools/agent-orchestration.md#background-jobs), so a tool call can continue in the background and most gated calls ask from their job instead of pausing the reply until the decision; to keep replies waiting for every call and pausing for approvals, set `background_tool_jobs.enabled: false` and restart MindRoom.

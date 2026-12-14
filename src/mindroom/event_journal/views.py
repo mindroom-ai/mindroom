@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING
 from . import interactive_questions, journal, matrix_delivery_rows, membership_hooks, outbox, projection, reads
 from .approval_store import ApprovalStore
 from .matrix_delivery_rows import ReplyRowRefusedError
-from .membership_state import current_active_membership_epoch, projection_generation
+from .membership_state import current_active_membership_epoch, current_membership_epoch, projection_generation
 from .principal_rows import PrincipalRows
 from .replies import ReplyStore
 
@@ -33,15 +33,15 @@ if TYPE_CHECKING:
         HistoryRecoveryOutcome,
         RoomHistoryRecovery,
     )
+    from mindroom.interactive_models import InteractiveSelection
+    from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
     from .approval_signals import ApprovalSignals
-    from .interactive_questions import InteractiveSelection
     from .models import (
         AdmissionFacts,
         ConversationCursor,
         ConversationPage,
         DeliveryAcknowledgement,
-        DeliveryStage,
         FinalAnswerEnqueue,
         HydrationCoverage,
         IngestionBatchAdmission,
@@ -55,7 +55,7 @@ if TYPE_CHECKING:
         UnreadableMatrixDelivery,
     )
     from .projection import ProjectedEvent
-    from .replies import PreparedReplyRow, ReplyRowEnqueue, ReplyRowRequest
+    from .replies import AppliedTransition, Decide, PreparedReplyRow, ReplyRowEnqueue, ReplyRowRequest
 
 _DEFAULT_PENDING_LIMIT = 256
 _DEFAULT_UNACKNOWLEDGED_LIMIT = 256
@@ -71,9 +71,18 @@ class IngestionBatchAdmissionView(PrincipalRows):
 
     __slots__ = ()
 
-    async def admit_ingestion_batch(self, admission: IngestionBatchAdmission) -> AdmissionFacts:
+    async def admit_ingestion_batch(
+        self,
+        admission: IngestionBatchAdmission,
+        *,
+        allow_unresolved_prompt_delivery: bool | frozenset[str] = False,
+    ) -> AdmissionFacts:
         """Atomically persist one trusted nio batch."""
-        return await self._write(journal.admit_ingestion_batch, admission)
+        return await self._write(
+            journal.admit_ingestion_batch,
+            admission,
+            allow_unresolved_prompt_delivery=allow_unresolved_prompt_delivery,
+        )
 
 
 class ReplayView(PrincipalRows):
@@ -101,6 +110,10 @@ class ReplayView(PrincipalRows):
     async def is_pending(self, event_id: str) -> bool:
         """Return whether one event still owes semantic work."""
         return await self._read(journal.is_pending, event_id)
+
+    async def has_pending_for_conversation(self, *, room_id: str, thread_id: str | None) -> bool:
+        """Return whether a room or thread still owes journal work; None means the whole room."""
+        return await self._read(journal.has_pending_for_conversation, room_id=room_id, thread_id=thread_id)
 
     async def is_settled(self, event_id: str) -> bool:
         """Return whether one event has already settled."""
@@ -221,7 +234,7 @@ class _MembershipEpochView(PrincipalRows):
 
     async def membership_epoch(self, room_id: str) -> int:
         """Return the current membership epoch for one room."""
-        return await self._read(journal.current_membership_epoch, room_id)
+        return await self._read(current_membership_epoch, room_id)
 
     async def active_membership_epoch(self, room_id: str) -> int | None:
         """Return the room's epoch only while it is not departure-fenced."""
@@ -258,6 +271,7 @@ class ConversationReadView(_HydrationMarkerView):
         thread_id: str | None,
         limit: int,
         before: ConversationCursor | None = None,
+        exclude_event_types: tuple[str, ...] = (),
     ) -> ConversationPage:
         """Return one bounded page of a conversation."""
         return await self._read(
@@ -266,6 +280,7 @@ class ConversationReadView(_HydrationMarkerView):
             thread_id=thread_id,
             limit=limit,
             before=before,
+            exclude_event_types=exclude_event_types,
         )
 
     async def read_room_after(
@@ -275,13 +290,26 @@ class ConversationReadView(_HydrationMarkerView):
         after: ConversationCursor | None,
         limit: int,
         until_ts: int | None = None,
+        exclude_event_types: tuple[str, ...] = (),
     ) -> RoomPage:
         """Return one bounded page of a whole room after a cursor, oldest first, stamped no later than ``until_ts``."""
-        return await self._read(reads.read_room_after, room_id=room_id, after=after, limit=limit, until_ts=until_ts)
+        return await self._read(
+            reads.read_room_after,
+            room_id=room_id,
+            after=after,
+            limit=limit,
+            until_ts=until_ts,
+            exclude_event_types=exclude_event_types,
+        )
 
-    async def latest_room_cursor(self, *, room_id: str) -> ConversationCursor | None:
-        """Return the position of a room's newest visible message, or nothing."""
-        return await self._read(reads.latest_room_cursor, room_id=room_id)
+    async def latest_room_cursor(
+        self,
+        *,
+        room_id: str,
+        exclude_event_types: tuple[str, ...] = (),
+    ) -> ConversationCursor | None:
+        """Return the position of a room's newest visible message of a non-excluded type."""
+        return await self._read(reads.latest_room_cursor, room_id=room_id, exclude_event_types=exclude_event_types)
 
     async def room_thread_activity(
         self,
@@ -444,6 +472,7 @@ class HydrationView(_MembershipEpochView, _HydrationMarkerView):
         revision_event_id: str,
         revision_ts: int,
         revision_sender: str,
+        revision_event_type: str = "m.room.message",
         revision_transaction_id: str | None = None,
         content: Mapping[str, object],
     ) -> int | None:
@@ -452,6 +481,7 @@ class HydrationView(_MembershipEpochView, _HydrationMarkerView):
             projection.install_refetched_revision,
             request,
             revision_event_id=revision_event_id,
+            revision_event_type=revision_event_type,
             revision_ts=revision_ts,
             revision_sender=revision_sender,
             revision_transaction_id=revision_transaction_id,
@@ -510,7 +540,8 @@ class MatrixDeliveryView(_MembershipEpochView):
         stage: DeliveryStage,
         room_id: str,
         thread_id: str | None,
-        payload: Mapping[str, object],
+        payload: Mapping[str, object] | None = None,
+        response_intent: Mapping[str, object] | None = None,
         result: Mapping[str, object] | None = None,
         event_type: str = "m.room.message",
         edits_event_id: str | None = None,
@@ -532,6 +563,7 @@ class MatrixDeliveryView(_MembershipEpochView):
             room_id=room_id,
             thread_id=thread_id,
             payload=payload,
+            response_intent=response_intent,
             result=result,
             edits_event_id=edits_event_id,
             permanent_failure_reason=permanent_failure_reason,
@@ -543,7 +575,8 @@ class MatrixDeliveryView(_MembershipEpochView):
         delivery_id: str,
         room_id: str,
         thread_id: str | None,
-        payload: Mapping[str, object],
+        payload: Mapping[str, object] | None = None,
+        response_intent: Mapping[str, object] | None = None,
         turn_key: str | None,
         result: Mapping[str, object] | None = None,
         event_type: str = "m.room.message",
@@ -566,10 +599,32 @@ class MatrixDeliveryView(_MembershipEpochView):
             room_id=room_id,
             thread_id=thread_id,
             payload=payload,
+            response_intent=response_intent,
             result=result,
             edits_event_id=edits_event_id,
             permanent_failure_reason=permanent_failure_reason,
             turn_key=turn_key,
+        )
+
+    async def settle_silent_run(
+        self,
+        *,
+        reply_id: str,
+        span_id: str,
+        author_generation: str,
+        decide: Decide,
+        delivery_id: str,
+        payload: Mapping[str, object],
+    ) -> tuple[AppliedTransition, bool]:
+        """Settle a suppressed reply and atomically enqueue its audit if it showed nothing."""
+        return await self._write(
+            matrix_delivery_rows.settle_silent_run,
+            reply_id=reply_id,
+            span_id=span_id,
+            author_generation=author_generation,
+            decide=decide,
+            delivery_id=delivery_id,
+            payload=payload,
         )
 
     async def enqueue_reply_row(self, request: ReplyRowRequest, prepared: PreparedReplyRow) -> ReplyRowEnqueue | None:
@@ -630,12 +685,40 @@ class MatrixDeliveryView(_MembershipEpochView):
         """Return one delivery without claiming it."""
         return await self._read(outbox.load, delivery_id=delivery_id, stage=stage)
 
+    async def acknowledged_response_outcomes(self, source_event_ids: tuple[str, ...]) -> dict[str, bool]:
+        """Return recorded run outcomes only when the source's final answer was confirmed."""
+        return await self._read(matrix_delivery_rows.acknowledged_response_outcomes, source_event_ids)
+
+    async def materialize_matrix_delivery(
+        self,
+        *,
+        delivery_id: str,
+        stage: DeliveryStage,
+        expected_response_intent: Mapping[str, object],
+        expected_result: Mapping[str, object] | None,
+        payload: Mapping[str, object],
+        result: Mapping[str, object] | None,
+        edits_event_id: str | None = None,
+    ) -> bool:
+        """Install a wire payload only if the intent and result read before preparation are unchanged."""
+        return await self._write(
+            outbox.materialize_intent,
+            delivery_id=delivery_id,
+            stage=stage,
+            expected_response_intent=expected_response_intent,
+            expected_result=expected_result,
+            payload=payload,
+            result=result,
+            edits_event_id=edits_event_id,
+        )
+
     async def record_permanent_matrix_delivery_failure(
         self,
         *,
         delivery_id: str,
         stage: DeliveryStage,
         reason: str,
+        expected_response_intent: Mapping[str, object] | None = None,
     ) -> PermanentDeliveryFailure:
         """Stop retrying one definitively refused immutable payload, or report its ACK.
 
@@ -647,6 +730,16 @@ class MatrixDeliveryView(_MembershipEpochView):
             delivery_id=delivery_id,
             stage=stage,
             reason=reason,
+            expected_response_intent=expected_response_intent,
+        )
+
+    async def retire_unattempted_intent(self, delivery: MatrixDelivery) -> bool:
+        """Retire a stale intent unless another worker materialized it."""
+        return await self._write(
+            outbox.retire_unattempted_intent,
+            delivery_id=delivery.delivery_id,
+            stage=delivery.stage,
+            membership_epoch=delivery.membership_epoch,
         )
 
     async def retire_matrix_delivery(

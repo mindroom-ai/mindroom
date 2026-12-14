@@ -517,7 +517,7 @@
     "functions": [
       {
         "name": "browserbase",
-        "description": "Control a remote Browserbase headless browser session.\n- `navigate`: Open `url` (optional `connect_url`).\n- `get_page_content`: Return current page text or HTML (optional `connect_url`).\n- `close_session`: Close and clean up the active browser session.",
+        "description": "Control a remote Browserbase headless browser session.\n- `navigate`: Open `url`.\n- `get_page_content`: Return current page text or HTML.\n- `close_session`: Close and clean up the active browser session.",
         "parameters": {
           "type": "object",
           "properties": {
@@ -530,9 +530,6 @@
               ]
             },
             "url": {
-              "type": "string"
-            },
-            "connect_url": {
               "type": "string"
             },
             "mindroom_output_path": {
@@ -556,7 +553,7 @@
       },
       {
         "name": "browserbase_screenshot",
-        "description": "Capture a screenshot of the current Browserbase page and save it to `path` (`full_page`, optional `connect_url`).",
+        "description": "Capture a screenshot of the current Browserbase page and save it to `path` (`full_page`).",
         "parameters": {
           "type": "object",
           "properties": {
@@ -565,9 +562,6 @@
             },
             "full_page": {
               "type": "boolean"
-            },
-            "connect_url": {
-              "type": "string"
             },
             "mindroom_output_path": {
               "anyOf": [
@@ -3288,64 +3282,6 @@
       }
     ]
   },
-  "openbb": {
-    "overrides": {
-      "all": true,
-      "enable_get_company_news": true,
-      "enable_get_company_profile": true,
-      "enable_get_price_targets": true,
-      "enable_get_stock_price": true,
-      "enable_search_company_symbol": true
-    },
-    "instructions": null,
-    "guidance": null,
-    "functions": [
-      {
-        "name": "openbb_get",
-        "description": "Fetch equity data from the configured OpenBB provider.\nActions:\n- `stock_price`: quotes for `symbol` (comma-separated allowed, e.g. `AAPL,MSFT`).\n- `search_symbol`: search ticker symbols matching `company_name`.\n- `company_news`: recent news for `symbol` (up to `num_stories`).\n- `company_profile`: company overview for `symbol`.\n- `price_targets`: consensus price targets and recommendations for `symbol`.",
-        "parameters": {
-          "type": "object",
-          "properties": {
-            "action": {
-              "type": "string",
-              "enum": [
-                "stock_price",
-                "search_symbol",
-                "company_news",
-                "company_profile",
-                "price_targets"
-              ]
-            },
-            "symbol": {
-              "type": "string"
-            },
-            "company_name": {
-              "type": "string"
-            },
-            "num_stories": {
-              "type": "integer"
-            },
-            "mindroom_output_path": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            }
-          },
-          "required": [
-            "action"
-          ]
-        },
-        "strict": false,
-        "gate": null,
-        "stop_after_tool_call": false
-      }
-    ]
-  },
   "openweather": {
     "overrides": {
       "all": true,
@@ -4049,7 +3985,7 @@
     "functions": [
       {
         "name": "run_shell_command",
-        "description": "Run a command via non-login Bash (prepared env; pass ``[\"bash\", \"-lc\", cmd]`` only if login startup is needed).\nReturns last ``tail`` lines of stdout then stderr (all stderr on non-zero exit). Waits up to 120s in foreground:\n``timeout`` <= 120 stops the process group inline and returns output so far; if still running at 120s, calls\nwith ``background_after`` (unset) return a job handle (runs until done, ``timeout``, or cancel), while other\ncalls (including subagents) background with PID/log/wait/stop commands and stop at ``timeout`` or turn end.\nSet ``timeout`` on commands that may hang; detach servers meant to outlive the turn via\n``nohup cmd > out.log 2>&1 &``; poll in one command (``until <check>; do sleep 10; done`` + ``timeout``)\ninstead of repeated ``sleep`` turns. With ``mindroom_output_path``, saves full output (up to byte limit)\nignoring ``tail`` (managed top-level jobs save on completion; stopped/in-turn-backgrounded calls save none).\n\nCWD is your agent workspace. Always use relative paths or `$MINDROOM_AGENT_WORKSPACE` instead of `~` (worker-routed execution maps `~` to the workspace; local execution maps it to the host home).\n\nWorking method: sample large inputs first (head/tail/grep/wc) rather than dumping them, but compute over full input. Filter on the extracted field value, not the whole line, and sanity-check samples. Never raw-concat text files (missing trailing newlines merge boundary tokens/records): process separately or insert a separator and test without trailing newlines (except byte-for-byte split chunks). For single-value edits, replace only that span preserving all other bytes/comments/spacing. Verify outputs back, grep for leftover old names after renames, run tests, and recheck suspicious results (e.g. zero counts).",
+        "description": "Run a command via non-login Bash (prepared env; pass ``[\"bash\", \"-lc\", cmd]`` only if login startup is needed).\nReturns stdout then stderr (all retained stderr on failure).\n\nOutside a managed shell job, turn-scoped calls wait up to 120s in the foreground. If still running with `kill_after` omitted or >120s, the command moves to the background with PID/log/wait/stop commands and stops at `kill_after` (if set) or when the turn ends. For these calls: Omit `kill_after` (null) unless the command may hang; setting it hard-kills the command. Detach servers meant to outlive the turn with `nohup cmd > out.log 2>&1 &`. With neither a turn scope nor an enclosing job, there is no handoff and omitting `kill_after` stops the command at 120s; set `kill_after` above 120s for longer calls in this case. Wait in one command (`until <check>; do sleep 10; done`), not in repeated tool calls. `mindroom_output_path` saves full output (up to the byte limit, ignoring `tail`) on completion. Stopped or backgrounded commands save no file.\n\nCWD is your agent workspace. Always use relative paths or `$MINDROOM_AGENT_WORKSPACE` instead of `~` (worker-routed execution maps `~` to the workspace; local execution maps it to the host home).\n\nWorking method: sample large inputs first (head/tail/grep/wc) rather than dumping them, but compute over full input. Filter on the extracted field value, not the whole line, and sanity-check samples. Never raw-concat text files (missing trailing newlines merge boundary tokens/records): process separately or insert a separator and test without trailing newlines (except byte-for-byte split chunks). For single-value edits, replace only that span preserving all other bytes/comments/spacing. Verify outputs back, grep for leftover old names after renames, run tests, and recheck suspicious results (e.g. zero counts).",
         "parameters": {
           "type": "object",
           "properties": {
@@ -4069,11 +4005,11 @@
             },
             "tail": {
               "type": "integer",
-              "description": "Output lines to return."
+              "description": "Omit (null) to let large output auto-spill to writable storage with a preview.\nSet only for the last N lines of each stream."
             },
-            "timeout": {
+            "kill_after": {
               "type": "integer",
-              "description": "Stop command + process group after N seconds (<= 120 inline; null/> 120 backgrounds at 120s)."
+              "description": "Hard-kill the command and its process group after this many seconds."
             },
             "workdir": {
               "type": "string",

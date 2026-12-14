@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path, PurePosixPath
 
+__all__ = ["matches_root_glob", "validate_safe_relative_pattern"]
+
 
 def _split_posix_parts(value: str) -> tuple[str, ...]:
     """Split one slash-separated path or glob into normalized POSIX parts."""

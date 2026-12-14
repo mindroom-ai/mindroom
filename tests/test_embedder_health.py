@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
@@ -10,18 +11,17 @@ import httpx
 import pytest
 from openai import APIConnectionError, APIStatusError, AuthenticationError, PermissionDeniedError
 
+import mindroom.knowledge.refresh_runner as refresh_runner_module
 from mindroom.background_tasks import wait_for_background_tasks
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.models import RouterConfig
 from mindroom.constants import resolve_primary_runtime_paths
-from mindroom.embeddings import embedder_health
+from mindroom.embeddings import embedder_health, health_state
 from mindroom.embeddings import errors as embedding_errors
 from mindroom.embeddings.embedder_health import (
-    EmbedderHealthRecorder,
-    capture_embedder_health_recorder,
     check_embedder_health,
     embedder_in_use,
-    get_embedder_failure,
     handle_embedder_config_reload,
     probe_embedder,
 )
@@ -30,9 +30,15 @@ from mindroom.embeddings.errors import (
     is_embedder_auth_failure_detail,
 )
 from mindroom.embeddings.factory import create_configured_embedder
-from mindroom.embeddings.health_state import reset_embedder_health_generation
+from mindroom.embeddings.health_state import (
+    EmbedderHealthRecorder,
+    capture_embedder_health_recorder,
+    get_embedder_failure,
+    reset_embedder_health_generation,
+)
 from mindroom.embeddings.openai_embedder import OpenAIEmbedder
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
+from tests.knowledge_test_support import run_refresh_child_in_process
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -223,6 +229,15 @@ def test_mem0_backend_uses_embedder() -> None:
     assert embedder_in_use(_config(memory={"backend": "mem0"}))
 
 
+def test_plugin_backend_only_embeds_for_independent_consumers(tmp_path: Path) -> None:
+    """File search preferences do not turn a plugin into a core embedder consumer."""
+    memory = {"backend": "plugin:notes", "search": {"mode": "semantic"}}
+    assert not embedder_in_use(_config(memory=memory))
+    assert embedder_in_use(
+        _config(memory=memory, knowledge_bases={"docs": {"mode": "semantic", "path": str(tmp_path)}}),
+    )
+
+
 def test_file_backend_keyword_mode_does_not_use_embedder() -> None:
     """Keyword-only file memory never embeds."""
     assert not embedder_in_use(_config(memory={"backend": "file"}))
@@ -231,6 +246,29 @@ def test_file_backend_keyword_mode_does_not_use_embedder() -> None:
 def test_file_backend_semantic_mode_uses_embedder() -> None:
     """Semantic file memory embeds."""
     assert embedder_in_use(_config(memory={"backend": "file", "search": {"mode": "semantic"}}))
+
+
+def test_knowledge_graph_uses_embedder_with_keyword_file_memory() -> None:
+    """A graph-only deployment needs the embedder probe even without semantic search or knowledge bases."""
+    config = Config.model_validate(
+        {
+            "models": {"default": {"provider": "openai", "id": "test"}},
+            "memory": {"embedder": {"provider": "openai"}},
+            "agents": {
+                "helper": {
+                    "display_name": "Helper",
+                    "memory_backend": "file",
+                    "memory_search": {"mode": "keyword"},
+                    "knowledge_graph": True,
+                },
+            },
+            "knowledge_graph": {"model": "default"},
+        },
+    )
+
+    assert embedder_in_use(config)
+    config.agents["helper"].knowledge_graph = False
+    assert not embedder_in_use(config)
 
 
 def test_semantic_knowledge_base_uses_embedder(tmp_path: Path) -> None:
@@ -396,6 +434,33 @@ async def test_check_embedder_health_skips_probe_when_not_in_use(
 
 
 @pytest.mark.asyncio
+async def test_files_refresh_does_not_probe_after_embedder_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Publishing a file listing doesn't exercise the embedder used by other features."""
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "note.md").write_text("A file to list", encoding="utf-8")
+    config = _config(memory={"backend": "mem0"}, knowledge_bases={"docs": {"path": str(docs), "mode": "files"}})
+    capture_embedder_health_recorder().record(EMBEDDER_AUTH_FAILED_DETAIL)
+    probe = MagicMock(return_value=None)
+    monkeypatch.setattr(embedder_health, "probe_embedder", probe)
+    monkeypatch.setattr(refresh_runner_module, "_run_refresh_child", run_refresh_child_in_process)
+
+    result = await refresh_runner_module.refresh_knowledge_binding_in_subprocess(
+        "docs",
+        config=config,
+        runtime_paths=_runtime_paths(tmp_path),
+    )
+
+    assert result.index_published
+    assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS)
+    probe.assert_not_called()
+    assert get_embedder_failure() == EMBEDDER_AUTH_FAILED_DETAIL
+
+
+@pytest.mark.asyncio
 async def test_reload_with_embedder_change_resets_health_and_reprobes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -441,12 +506,14 @@ async def test_reload_without_embedder_change_keeps_recorded_failure(
     assert get_embedder_failure() == EMBEDDER_AUTH_FAILED_DETAIL
 
 
+@pytest.mark.parametrize("change", ["consumer", "policy"])
 @pytest.mark.asyncio
-async def test_reload_enabling_embedder_use_probes_without_embedder_change(
+async def test_reload_reprobes_when_use_or_policy_changes(
+    change: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Turning on the first semantic consumer probes even with an identical embedder block."""
+    """An unchanged embedder block still re-probes when use or the embedding allowlist changes."""
     probes: list[str] = []
 
     async def fake_check(_config: Config, _runtime_paths: RuntimePaths, *, reason: str) -> None:
@@ -454,11 +521,13 @@ async def test_reload_enabling_embedder_use_probes_without_embedder_change(
 
     monkeypatch.setattr(embedder_health, "check_embedder_health", fake_check)
 
-    handle_embedder_config_reload(
-        _config(memory="none"),
-        _config(memory={"backend": "mem0"}),
-        _runtime_paths(tmp_path),
-    )
+    new = _config(memory={"backend": "mem0"})
+    if change == "consumer":
+        current = _config(memory="none")
+    else:
+        current = new.model_copy(deep=True)
+        new.ai_policy = AIPolicyConfig(default="any", purposes={"embedding": []})
+    handle_embedder_config_reload(current, new, _runtime_paths(tmp_path))
     await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS)
 
     assert probes == ["config_reload"]
@@ -497,7 +566,7 @@ async def test_stale_probe_result_is_discarded_after_generation_bump(
     def slow_probe(
         _config: Config,
         _runtime_paths: RuntimePaths,
-        _recorder: embedder_health.EmbedderHealthRecorder,
+        _recorder: health_state.EmbedderHealthRecorder,
     ) -> str:
         # A reload lands while this probe is still in flight.
         reset_embedder_health_generation()
@@ -536,12 +605,12 @@ async def test_probe_captures_health_generation_before_thread_dispatch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A reload between scheduling and worker execution invalidates all probe writes."""
-    captured_recorders: list[embedder_health.EmbedderHealthRecorder] = []
+    captured_recorders: list[health_state.EmbedderHealthRecorder] = []
 
     def fake_probe(
         _config: Config,
         _runtime_paths: RuntimePaths,
-        recorder: embedder_health.EmbedderHealthRecorder,
+        recorder: health_state.EmbedderHealthRecorder,
     ) -> str:
         captured_recorders.append(recorder)
         recorder.record(EMBEDDER_AUTH_FAILED_DETAIL)
@@ -552,7 +621,7 @@ async def test_probe_captures_health_generation_before_thread_dispatch(
         return function(*args)  # type: ignore[operator]
 
     monkeypatch.setattr(embedder_health, "probe_embedder", fake_probe)
-    monkeypatch.setattr(embedder_health.asyncio, "to_thread", fake_to_thread)
+    monkeypatch.setattr(asyncio, "to_thread", fake_to_thread)
 
     await check_embedder_health(_config(memory={"backend": "mem0"}), _runtime_paths(tmp_path), reason="reload")
 

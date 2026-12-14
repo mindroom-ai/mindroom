@@ -25,14 +25,17 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from mindroom.llm.errors import (
+    DLP_BLOCKED,
     ENCRYPTED_REPLAY_REJECTED,
     MALFORMED_TOOL_CALL,
     QUOTA_EXHAUSTED,
     SAFEGUARD_REFUSAL,
     TLS_CERTIFICATE_ERROR,
+    AuthenticationFailed,
     ContextWindowExceeded,
     InvalidRequest,
     ProviderError,
+    ToolFreeRequestUnsupported,
 )
 from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, File, rendered_label
 from mindroom.llm.messages import media_items
@@ -51,12 +54,12 @@ if TYPE_CHECKING:
 
     type _Media = Image | Audio | Video | File
 
-__all__ = ["ANSWERED_AUDIO_MARKER", "FALLBACK_MARKER", "media_fallback_projection", "media_fallback_stream"]
+__all__ = ["media_fallback_projection", "media_fallback_stream"]
 
 logger = get_logger(__name__)
 
-FALLBACK_MARKER = "[Inline media unavailable for this model]"
-ANSWERED_AUDIO_MARKER = "[Earlier inline audio omitted]"
+_FALLBACK_MARKER = "[Inline media unavailable for this model]"
+_ANSWERED_AUDIO_MARKER = "[Earlier inline audio omitted]"
 _ANSWERED_AUDIO_PROMPT = 'Already sent in an earlier request; call attachment(action="get", attachment_id=..., view=True) to hear it again if needed.'
 _UNSUPPORTED_VIEW_MESSAGE = (
     "The active model rejected the viewed image input; the retained attachment is still available."
@@ -66,7 +69,14 @@ _ATTACHMENT_ID_PREFIX = "att_"
 _IMAGES: frozenset[MediaKind] = frozenset({"image"})
 # A retried media-free request must not repeat a failure the media cannot have caused.
 _NOT_MEDIA_RELATED_CODES = frozenset(
-    {SAFEGUARD_REFUSAL, MALFORMED_TOOL_CALL, QUOTA_EXHAUSTED, ENCRYPTED_REPLAY_REJECTED, TLS_CERTIFICATE_ERROR},
+    {
+        DLP_BLOCKED,
+        SAFEGUARD_REFUSAL,
+        MALFORMED_TOOL_CALL,
+        QUOTA_EXHAUSTED,
+        ENCRYPTED_REPLAY_REJECTED,
+        TLS_CERTIFICATE_ERROR,
+    },
 )
 # Rejections naming one input's size or type prove only that this input failed, not the whole media kind.
 _INPUT_SPECIFIC_ERROR_MARKERS = ("exceed", "too large", "size", "format", "media_type", "media type", "mime", "webp")
@@ -107,7 +117,7 @@ def _note(
     named: Sequence[tuple[MediaKind, _Media]],
     prompt: str,
     *,
-    marker: str = FALLBACK_MARKER,
+    marker: str = _FALLBACK_MARKER,
 ) -> str:
     """Return a media-omission note, which names the ``named`` items when there are any."""
     if not named:
@@ -130,7 +140,7 @@ def _without_answered_audio(messages: Sequence[Message]) -> list[Message]:
                 _note(
                     [("audio", clip) for clip in message.audio],
                     _ANSWERED_AUDIO_PROMPT,
-                    marker=ANSWERED_AUDIO_MARKER,
+                    marker=_ANSWERED_AUDIO_MARKER,
                 ),
             ),
         )
@@ -376,6 +386,7 @@ async def media_fallback_stream(
             request.overrides.transient_retries != "pipeline"
             or state.sent_broad
             or not remaining
+            or isinstance(error, AuthenticationFailed | ToolFreeRequestUnsupported)
             or error.retryable
             or error.already_retried
             or error.code in _NOT_MEDIA_RELATED_CODES

@@ -19,6 +19,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
+__all__ = ["GoogleBigQueryTools"]
+
 _SERVICE_NAME = "Google BigQuery"
 _BigQueryInspectAction = Literal["list_tables", "describe_table"]
 _INSPECT_ACTION_FIELDS: dict[str, str] = {

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import secrets
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -14,10 +15,13 @@ if TYPE_CHECKING:
     import nio
     from fastapi import FastAPI
 
+    from mindroom.agent_activity.store import ActivityStore
+    from mindroom.agent_activity.visibility import RedactionReader
     from mindroom.agent_cli.session import TurnToolRegistry
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
     from mindroom.api.auth import ApiAuthState
     from mindroom.api.client_sessions import ClientSessionStore
+    from mindroom.api.composer import ComposerLimiter
     from mindroom.api.computers import ComputerRuntime
     from mindroom.api.config_lifecycle import ApiState
     from mindroom.api.dictation import DictationLimiter
@@ -31,6 +35,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.history_visibility import RoomHistory
     from mindroom.matrix.room_reconciliation import RoomStateSnapshot
     from mindroom.reactive_triggers.service import ReactiveTriggerService
+    from mindroom.reminders.runtime import ReminderRuntimeService
     from mindroom.response_activity import ActiveResponseIdentity, ActiveScriptRunInfo
     from mindroom.response_admission import ResponseAdmissionGate
     from mindroom.scheduling.runtime import ScheduledTaskRuntime
@@ -40,6 +45,15 @@ if TYPE_CHECKING:
     from mindroom.worker_computer.sessions import ComputerSessionStore
     from mindroom.workers.backend import WorkerBackend
     from mindroom.workflow_runs.engine import WorkflowEngine
+
+__all__ = [
+    "EmbeddedRuntime",
+    "ExternalTriggerRuntime",
+    "app_state",
+    "ensure_app_state",
+    "notify_reactive_event_loop",
+    "share_app_state",
+]
 
 logger = get_logger(__name__)
 
@@ -63,6 +77,8 @@ class EmbeddedRuntime:
     leave_matrix_room: Callable[[str, str], Awaitable[bool]]
     # The current bot of a configured agent, running or not, for contact changes made on the Connections page.
     agent_bot: Callable[[str], AgentBot | None]
+    # True only when the fleet stopped retrying an entity's startup until its config changes.
+    agent_is_disabled: Callable[[str], bool]
     active_calls: Callable[[], list[ActiveResponseIdentity]]
     active_script_runs: Callable[[], Awaitable[list[ActiveScriptRunInfo]]]
     config_reload_status: Callable[[], ConfigReloadStatus]
@@ -75,7 +91,10 @@ class EmbeddedRuntime:
     # A room as the agent answering calls in it reads it, with that agent's call there; None if no agent answers there.
     agent_call_room: Callable[[str], AgentCallRoom | None]
     reactive_triggers: ReactiveTriggerService
+    reminders: ReminderRuntimeService
     owner_client: Callable[[], nio.AsyncClient | None] | None = None
+    activity_store: ActivityStore | None = None
+    redacted_event_ids: RedactionReader | None = None
 
 
 @dataclass(frozen=True)
@@ -94,6 +113,7 @@ class ExternalTriggerRuntime:
 class _MindroomAppState:
     """Single typed namespace for FastAPI ``app.state`` attributes used across the API."""
 
+    boot_epoch: str = field(default_factory=lambda: f"ep_{secrets.token_hex(16)}")
     api_state: ApiState | None = None
     # The auth clients of the runtime the app last authenticated a request for.
     api_auth_state: ApiAuthState | None = None
@@ -106,6 +126,7 @@ class _MindroomAppState:
     integration_runtimes: dict[str, object] = field(default_factory=dict)
     # The runtime's registry for the primary app, and the gateway listener app's own binding of the same registry.
     agent_cli_registry: TurnToolRegistry | None = None
+    agent_cli_gateway: bool = False
     openai_responses: set[ActiveResponseIdentity] = field(default_factory=set)
     mcp_gateway_runtime: GatewayRuntime | None = None
     computer_sessions: ComputerSessionStore | None = None
@@ -117,6 +138,7 @@ class _MindroomAppState:
     # member's view of its history begins, None once that member is not joined.
     room_members: Callable[[str], Awaitable[Mapping[str, str | None]]] | None = None
     room_state: Callable[[str], Awaitable[RoomStateSnapshot]] | None = None
+    room_power_state: Callable[[str], Awaitable[RoomStateSnapshot]] | None = None
     room_direct: Callable[[str], Awaitable[bool]] | None = None
     room_history: Callable[[str, str], Awaitable[RoomHistory | None]] | None = None
     # The runtime's live bots, among which plugin routes pick a room's steward and poster.
@@ -124,6 +146,7 @@ class _MindroomAppState:
     usage_export_runner: UsageExportRunner | None = None
     dictation_http_client: httpx.AsyncClient | None = None
     dictation_limiter: DictationLimiter | None = None
+    composer_limiter: ComposerLimiter | None = None
 
     @property
     def runtime(self) -> EmbeddedRuntime:
@@ -142,6 +165,11 @@ def ensure_app_state(api_app: FastAPI) -> _MindroomAppState:
     state = _MindroomAppState()
     api_app.state.mindroom_app_state = state
     return state
+
+
+def share_app_state(source: FastAPI, target: FastAPI) -> None:
+    """Use the same live state for both views of the API."""
+    target.state.mindroom_app_state = ensure_app_state(source)
 
 
 def app_state(api_app: FastAPI) -> _MindroomAppState:

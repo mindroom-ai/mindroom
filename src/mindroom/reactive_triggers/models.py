@@ -7,7 +7,44 @@ from typing import Annotated, Any, Literal
 from uuid import uuid4
 
 import regex
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationInfo, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictInt,
+    StringConstraints,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
+
+from mindroom.config.judgment import JudgmentAlias, JudgmentThreshold, reject_disabled_judgment
+
+__all__ = [
+    "TRIGGER_ID_PATTERN",
+    "DisabledReason",
+    "ExternalEventSourceSpec",
+    "FiringRecord",
+    "FiringStatus",
+    "GitHubPRCheckpoint",
+    "GitHubPREventType",
+    "GitHubPRSourceSpec",
+    "ReactiveTriggerRecord",
+    "RoomCursor",
+    "RoomMessageSourceSpec",
+    "ScriptCheckCheckpoint",
+    "ScriptCheckRuntime",
+    "ScriptCheckSourceSpec",
+    "SourceType",
+    "ThreadCheckpoint",
+    "ThreadTagSourceSpec",
+    "TriageSpec",
+    "TriggerEvent",
+    "TriggerHealthNoticeRecord",
+    "TriggerSourceSpec",
+    "TriggerTargetSpec",
+    "generate_trigger_id",
+]
 
 TRIGGER_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _GITHUB_REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -234,41 +271,16 @@ class TriageSpec(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    instructions: str = Field(min_length=1, max_length=1000)
-    provider: Literal["llm", "typesafe", "openai_decisions"] = "llm"
-    model: str | None = None
-    threshold: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
-    timeout_seconds: float | None = Field(default=None, gt=0.0, le=30.0, allow_inf_nan=False)
+    instructions: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]
+    judgment: JudgmentAlias | None = None
+    threshold: JudgmentThreshold = 0.8
 
-    @field_validator("instructions")
+    @field_validator("judgment")
     @classmethod
-    def validate_instructions(cls, value: str) -> str:
-        """Require non-empty triage instructions."""
-        return _strip_non_empty(value, field_name="instructions")
-
-    @field_validator("model")
-    @classmethod
-    def validate_model(cls, value: str | None) -> str | None:
-        """Reject empty model strings."""
-        return _strip_optional_non_empty(value, field_name="model")
-
-    @model_validator(mode="after")
-    def validate_provider_options(self) -> TriageSpec:
-        """Enforce provider-specific model and threshold rules."""
-        if self.provider == "llm":
-            if self.model is None:
-                msg = "model is required when triage provider is 'llm'"
-                raise ValueError(msg)
-            if self.threshold is not None:
-                msg = "threshold is not supported when triage provider is 'llm'"
-                raise ValueError(msg)
-        else:
-            if self.model is not None:
-                msg = "model must be None when triage provider is not 'llm'"
-                raise ValueError(msg)
-            if self.threshold is None:
-                self.threshold = 0.8
-        return self
+    def validate_judgment(cls, value: str | None) -> str | None:
+        """Triage must evaluate a judgment whenever it is configured."""
+        alias = None if value is None else value.strip()
+        return reject_disabled_judgment(alias, message="Triage judgment cannot be 'disabled'.")
 
 
 class TriggerTargetSpec(BaseModel):
@@ -283,6 +295,8 @@ class TriggerTargetSpec(BaseModel):
     thread_key: str | None = Field(default=None, max_length=256)
     thread_key_from_event: bool = False
     reopen_on_fire: bool = False
+    silent: bool = False
+    draft_only: bool = False
     prompt: str = Field(min_length=1, max_length=4000)
 
     @field_validator("agent", "room_id", "prompt")
@@ -300,6 +314,12 @@ class TriggerTargetSpec(BaseModel):
     @model_validator(mode="after")
     def validate_thread_placement(self) -> TriggerTargetSpec:
         """Reject conflicting thread placement options."""
+        if self.draft_only and (self.silent or not self.reopen_on_fire):
+            msg = "Draft-only triggers require silent=False and reopen_on_fire=True."
+            raise ValueError(msg)
+        if self.silent and self.new_thread:
+            msg = "Silent triggers cannot use new_thread=True; target a fixed thread or the room timeline instead."
+            raise ValueError(msg)
         if self.new_thread and self.thread_id is not None:
             msg = "thread_id and new_thread are mutually exclusive"
             raise ValueError(msg)
@@ -391,6 +411,11 @@ class TriggerEvent(BaseModel):
     summary: str | None = None
     text: str | None = None
     data: dict[str, Any] = Field(default_factory=dict)
+    # Server-owned proof of the YAML verifier used before the event was queued, not a payload field.
+    verified_source_kind: Literal["github", "hmac", "ed25519"] | None = None
+    # Only denials cross the queue, never a GitHub scope from an observed message.
+    denied_capabilities: tuple[str, ...] = ()
+    no_tools: bool = False
 
     @field_validator("thread_key")
     @classmethod
@@ -430,6 +455,7 @@ class GitHubPRCheckpoint(BaseModel):
     seeded: bool = False
     next_poll_at: float | None = Field(default=None, allow_inf_nan=False)
     consecutive_errors: int = Field(default=0, ge=0)
+    active_error_streak_id: str | None = None
     state: dict[str, Any] = Field(default_factory=dict)
     updated_at: float = Field(allow_inf_nan=False)
 
@@ -445,9 +471,32 @@ class ScriptCheckCheckpoint(BaseModel):
     state: dict[str, Any] = Field(default_factory=dict)
     next_poll_at: float | None = Field(default=None, allow_inf_nan=False)
     consecutive_errors: int = Field(default=0, ge=0)
+    auto_wake_count: int = Field(default=0, ge=0)
     last_error_code: str | None = None
+    last_error_message: str | None = None
+    active_error_streak_id: str | None = None
     last_run_at: float | None = Field(default=None, allow_inf_nan=False)
     updated_at: float = Field(allow_inf_nan=False)
+
+
+class TriggerHealthNoticeRecord(BaseModel):
+    """Durable failure and recovery notices for one polling error streak."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: int
+    trigger_id: str
+    rule_uid: str
+    streak_id: str
+    error_code: str
+    error_message: str | None
+    delivery_mode: Literal["passive", "auto_wake", "passive_capped"] = "passive"
+    failure_sent_at: float | None
+    recovered_at: float | None
+    attempt_count: int
+    next_retry_at: float | None
+    created_at: float
+    updated_at: float
 
 
 class FiringRecord(BaseModel):

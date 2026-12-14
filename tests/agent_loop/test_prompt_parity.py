@@ -13,11 +13,12 @@ import pytest
 
 from mindroom.agent_loop.build import prompt_for_turn
 from mindroom.agent_loop.prompt import (
+    _MATRIX_MARKDOWN_OUTPUT_FORMAT,
+    _MATRIX_TOOL_FOLDING_FORMAT,
+    CONTEXT_METER_INSTRUCTIONS,
     MARKDOWN_OUTPUT_FORMAT,
-    MATRIX_MARKDOWN_OUTPUT_FORMAT,
-    MATRIX_TOOL_FOLDING_FORMAT,
     PromptSpec,
-    render_instructions,
+    _render_instructions,
     render_system_messages,
 )
 from mindroom.agents import create_agent
@@ -25,7 +26,9 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
 from mindroom.llm.messages import Message, system_text
+from mindroom.prompts import AGENT_IDENTITY_CONTEXT_TEMPLATE
 from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.agno_parity.golden_files import render
 from tests.agno_parity.prompt_scenarios import (
     FIXTURE_DIR,
@@ -35,8 +38,9 @@ from tests.agno_parity.prompt_scenarios import (
     record_scenario,
     regenerated_golden,
 )
-from tests.conftest import bind_runtime_paths, install_model_providers, test_runtime_paths
 from tests.fakes.scripted_model import ScriptedModel
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
+from tests.support.turn_mocks import install_model_providers
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
@@ -76,12 +80,12 @@ def test_instructions_render_as_bullets_unless_one_is_a_block() -> None:
 
     Each is stripped, so a block that ends with a newline is still one blank line from the next.
     """
-    assert render_instructions(["Answer briefly.\n"]) == "Answer briefly.\n"
-    assert render_instructions(["Answer briefly.", " Cite sources. "]) == "- Answer briefly.\n- Cite sources."
-    assert render_instructions(["Answer briefly.", "When unsure:\n- say so\n"]) == (
+    assert _render_instructions(["Answer briefly.\n"]) == "Answer briefly.\n"
+    assert _render_instructions(["Answer briefly.", " Cite sources. "]) == "- Answer briefly.\n- Cite sources."
+    assert _render_instructions(["Answer briefly.", "When unsure:\n- say so\n"]) == (
         "- Answer briefly.\n\nWhen unsure:\n- say so"
     )
-    assert render_instructions(["When unsure:\n- say so\n", "Then:\n- stop\n"]) == (
+    assert _render_instructions(["When unsure:\n- say so\n", "Then:\n- stop\n"]) == (
         "When unsure:\n- say so\n\nThen:\n- stop"
     )
 
@@ -93,6 +97,7 @@ def test_sections_render_as_a_stable_part_and_a_turn_part() -> None:
         role="Role.",
         instructions=("One.", "Two."),
         markdown=True,
+        meter_enabled=True,
         tool_instructions=("Toolkit guidance.\n", "More guidance."),
         turn_context="<context>\n",
         skills_block="<skills_system>\n</skills_system>",
@@ -102,7 +107,7 @@ def test_sections_render_as_a_stable_part_and_a_turn_part() -> None:
     stable, turn = render_system_messages(spec)
     assert stable.content == (
         f"Persona.\n\n<your_role>\nRole.\n</your_role>\n\n{MARKDOWN_OUTPUT_FORMAT}\n\n- One.\n- Two.\n\n"
-        "Toolkit guidance.\n\nMore guidance.\n\n<skills_system>\n</skills_system>\n\n"
+        f"{CONTEXT_METER_INSTRUCTIONS}\n\nToolkit guidance.\n\nMore guidance.\n\n<skills_system>\n</skills_system>\n\n"
         "<knowledge_base>\n</knowledge_base>"
     )
     assert (stable.role, turn.role, turn.content) == ("system", "system", "<context>")
@@ -125,6 +130,25 @@ def test_empty_sections_and_parts_add_nothing() -> None:
     assert stable.content == "<your_role>\nRole.\n</your_role>"
     [turn] = render_system_messages(PromptSpec(role=" ", instructions=(), turn_context="Today."))
     assert turn.content == "Today."
+
+
+def test_matrix_prompt_examples_are_unbackticked() -> None:
+    """Show links, math, and mentions the way models should emit them, not as inline code."""
+    examples = (
+        "<https://matrix.to/#/!room_id>",
+        "[label](https://matrix.to/#/!room_id/$event_id)",
+        "<https://matrix.to/#/!room_id/$event_id>",
+        "[label](url)",
+        "<url>",
+        "$inline$",
+        "$$display$$",
+    )
+    for example in examples:
+        assert example in _MATRIX_MARKDOWN_OUTPUT_FORMAT
+        assert f"`{example}`" not in _MATRIX_MARKDOWN_OUTPUT_FORMAT
+
+    assert "@alice:example.org" in AGENT_IDENTITY_CONTEXT_TEMPLATE
+    assert "`@alice:example.org`" not in AGENT_IDENTITY_CONTEXT_TEMPLATE
 
 
 def test_agent_markdown_format_uses_matrix_rules_only_inside_matrix(
@@ -167,17 +191,15 @@ def test_agent_markdown_format_uses_matrix_rules_only_inside_matrix(
         model=turn_model(config, runtime_paths, "general"),
         knowledge=None,
         plugins=plugins,
-        outside_matrix=False,
     )
     outside_build = create_agent(
         "general",
         config,
         runtime_paths,
-        execution_identity=None,
+        execution_identity=ToolExecutionIdentity("openai_compat", "general", None, None, None, None, None),
         model=turn_model(config, runtime_paths, "general"),
         knowledge=None,
         plugins=plugins,
-        outside_matrix=True,
     )
     plain_build = create_agent(
         "plain",
@@ -187,35 +209,37 @@ def test_agent_markdown_format_uses_matrix_rules_only_inside_matrix(
         model=turn_model(config, runtime_paths, "plain"),
         knowledge=None,
         plugins=plugins,
-        outside_matrix=False,
     )
 
     matrix_text = system_text(prompt_for_turn(matrix_build))
     outside_text = system_text(prompt_for_turn(outside_build))
     plain_text = system_text(prompt_for_turn(plain_build))
 
-    assert MATRIX_MARKDOWN_OUTPUT_FORMAT in matrix_text
+    assert _MATRIX_MARKDOWN_OUTPUT_FORMAT in matrix_text
     assert "add a language tag to fenced code blocks" in matrix_text
     assert "GFM tables" in matrix_text
     assert "Mermaid fences (```mermaid)" in matrix_text
-    assert "GitHub callouts (`> [!NOTE]`, `TIP`, `IMPORTANT`, `WARNING`, `CAUTION`)" in matrix_text
+    assert "GitHub callouts (`> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`, `> [!CAUTION]`)" in matrix_text
     assert "footnotes (`[^1]` / `[^1]: ...`)" in matrix_text
-    assert "External image URLs (`![](https://...)`) are not rendered; link to external URLs instead." in matrix_text
+    assert (
+        "External image URLs (`![](https://...)`) are not rendered; link to them with [label](url) or <url> instead."
+        in matrix_text
+    )
     assert "blank lines around inner Markdown" in matrix_text
     assert "<span data-mx-spoiler>...</span>" in matrix_text
     assert "<https://matrix.to/#/!room_id>" in matrix_text
     assert "<https://matrix.to/#/!room_id/$event_id>" in matrix_text
-    assert "unbackticked" in matrix_text
+    assert r"(not `\(...\)`/`\[...\]`)." in matrix_text
     # Tool-less Matrix agents omit the tool-folding rule.
-    assert MATRIX_TOOL_FOLDING_FORMAT not in matrix_text
+    assert _MATRIX_TOOL_FOLDING_FORMAT not in matrix_text
     assert MARKDOWN_OUTPUT_FORMAT in outside_text
-    assert MATRIX_MARKDOWN_OUTPUT_FORMAT not in outside_text
+    assert _MATRIX_MARKDOWN_OUTPUT_FORMAT not in outside_text
     assert "Mermaid fences" not in outside_text
     assert "<span data-mx-spoiler>" not in outside_text
     assert "<https://matrix.to/#/!room_id>" not in outside_text
-    assert MATRIX_TOOL_FOLDING_FORMAT not in outside_text
+    assert _MATRIX_TOOL_FOLDING_FORMAT not in outside_text
     assert MARKDOWN_OUTPUT_FORMAT not in plain_text
-    assert MATRIX_TOOL_FOLDING_FORMAT not in plain_text
+    assert _MATRIX_TOOL_FOLDING_FORMAT not in plain_text
 
     config.agents["general"].tools = ["calculator"]
     tool_build = create_agent(
@@ -226,9 +250,8 @@ def test_agent_markdown_format_uses_matrix_rules_only_inside_matrix(
         model=turn_model(config, runtime_paths, "general"),
         knowledge=None,
         plugins=plugins,
-        outside_matrix=False,
     )
     tool_text = system_text(prompt_for_turn(tool_build))
-    assert MATRIX_MARKDOWN_OUTPUT_FORMAT in tool_text
-    assert MATRIX_TOOL_FOLDING_FORMAT in tool_text
+    assert _MATRIX_MARKDOWN_OUTPUT_FORMAT in tool_text
+    assert _MATRIX_TOOL_FOLDING_FORMAT in tool_text
     assert "self-contained final answer after your last tool call" not in plain_text

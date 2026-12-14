@@ -13,7 +13,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.agent_policy import PRIVATE_KNOWLEDGE_BASE_ID_PREFIX
+from mindroom.ai_policy import AIPolicyError
 from mindroom.background_tasks import run_blocking_until_complete
+from mindroom.config.resolution import agent_policy
 from mindroom.embeddings.factory import create_configured_embedder, embedder_client_signature
 from mindroom.knowledge.availability import KnowledgeAvailability
 from mindroom.knowledge.index_metadata import (
@@ -33,16 +35,47 @@ from mindroom.knowledge.indexing_config import (
 )
 from mindroom.knowledge.vector_store import KnowledgeCollection
 from mindroom.logging_config import get_logger
+from mindroom.requester_identity import agent_execution_instances
 from mindroom.runtime_resolution import resolve_knowledge_binding
 from mindroom.tool_system.dependencies import ensure_optional_deps
-from mindroom.tool_system.worker_routing import shared_storage_root, written_by_other_workers
+from mindroom.tool_system.worker_routing import (
+    shared_storage_root,
+    written_by_other_workers,
+)
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+
+    from mindroom.config.knowledge import KnowledgeBaseConfig
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.knowledge.index_reader import PublishedIndexReader
     from mindroom.runtime_resolution import ResolvedKnowledgeBinding
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+
+__all__ = [
+    "KnowledgeRefreshState",
+    "KnowledgeRefreshTarget",
+    "KnowledgeSourceRoot",
+    "PublishedIndexKey",
+    "PublishedIndexResolution",
+    "configured_knowledge_instances",
+    "get_published_index",
+    "index_availability",
+    "index_refresh_state",
+    "mark_knowledge_source_changed_async",
+    "mark_published_index_stale",
+    "published_index_storage_path",
+    "record_refresh_failed",
+    "record_refresh_succeeded",
+    "refresh_reason_generation",
+    "refresh_target_for_published_index_key",
+    "reported_refresh_status",
+    "resolve_published_index_key",
+    "resolve_refresh_target",
+    "source_root_for_published_index_key",
+    "source_root_for_refresh_target",
+]
 
 logger = get_logger(__name__)
 # Identity levels:
@@ -145,6 +178,33 @@ def _published_index_key_from_binding(
             knowledge_path,
         ),
     )
+
+
+def configured_knowledge_instances(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    *,
+    include: Callable[[KnowledgeBaseConfig], bool],
+) -> Iterator[tuple[str, ToolExecutionIdentity | None]]:
+    """List shared bases and generated private bases for primary-verified owners only."""
+    for base_id, base in config.knowledge_bases.items():
+        try:
+            if config.get_private_knowledge_base_agent(base_id) is None and include(base):
+                yield base_id, None
+        except Exception as exc:
+            logger.warning("Could not enumerate a configured knowledge base", base_id=base_id, error=str(exc))
+    private_bases: dict[str, str] = {}
+    for agent in config.agents:
+        try:
+            if (base_id := agent_policy(config, agent).private_knowledge_base_id) is not None and include(
+                config.get_knowledge_base_config(base_id),
+            ):
+                private_bases[agent] = base_id
+        except Exception as exc:
+            logger.warning("Could not enumerate a private knowledge base", agent=agent, error=str(exc))
+    for agent, identity in agent_execution_instances(config, runtime_paths, private_bases):
+        if identity is not None:
+            yield private_bases[agent], identity
 
 
 def _resolve_published_index_key_and_binding(
@@ -291,6 +351,7 @@ def _build_published_index_reader(
         path=published_index_storage_path(key),
         embedder=create_configured_embedder(config, runtime_paths),
         settings=key.indexing_settings,
+        memory_config=config.memory,
         max_matrix_bytes=(
             _WORKER_WRITTEN_BASE_MATRIX_BYTES
             if _workers_write_sources(Path(key.knowledge_path), shared_storage_root(runtime_paths.storage_root))
@@ -368,8 +429,9 @@ def get_published_index(
         if collection_exists:
             try:
                 reader = _cached_reader(key, config=config, runtime_paths=runtime_paths)
-            except Exception:
-                logger.warning("Published knowledge index handle could not be opened", base_id=base_id, exc_info=True)
+            except Exception as exc:
+                if not isinstance(exc, AIPolicyError):
+                    logger.warning("Could not open published knowledge index", base_id=base_id, exc_info=True)
                 availability = KnowledgeAvailability.REFRESH_FAILED
         elif availability is KnowledgeAvailability.READY:
             availability = KnowledgeAvailability.REFRESH_FAILED
@@ -387,7 +449,11 @@ def get_published_index(
 def _cached_reader(key: PublishedIndexKey, *, config: Config, runtime_paths: RuntimePaths) -> PublishedIndexReader:
     signature = embedder_client_signature(config, runtime_paths)
     handle = _published_indexes.get(key)
-    if handle is None or handle.embedder_client_signature != signature:
+    if (
+        handle is None
+        or handle.embedder_client_signature != signature
+        or handle.reader.memory_config.embedder != config.memory.embedder
+    ):
         handle = _PublishedIndexHandle(
             reader=_build_published_index_reader(key, config=config, runtime_paths=runtime_paths),
             embedder_client_signature=signature,

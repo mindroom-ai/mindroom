@@ -11,7 +11,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from mindroom.external_triggers.auth import (
     TriggerAuthError,
     TriggerSignatureHeaders,
-    canonical_trigger_signing_payload,
+    _canonical_trigger_signing_payload,
     mint_trigger_capability,
     sign_trigger_request,
     trigger_capability_matches,
@@ -68,7 +68,7 @@ def test_exact_signed_request_verifies() -> None:
 
 def test_canonical_payload_covers_method_path_timestamp_nonce_and_body_hash() -> None:
     """Canonical signing payload includes all request identity fields."""
-    payload = canonical_trigger_signing_payload(
+    payload = _canonical_trigger_signing_payload(
         method="post",
         path="/hooks/campground?dry_run=1",
         timestamp="1710000000",

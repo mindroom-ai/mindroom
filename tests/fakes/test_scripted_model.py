@@ -5,8 +5,8 @@ import asyncio
 import pytest
 
 from mindroom.llm.provider import ModelRequest, StreamEvent, TextDelta
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.fakes.scripted_model import ScriptedModel
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 
 
 @pytest.mark.asyncio

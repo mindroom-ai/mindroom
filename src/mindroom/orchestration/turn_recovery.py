@@ -17,6 +17,8 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
 
+__all__ = ["TurnJournalRecovery"]
+
 logger = get_logger(__name__)
 
 

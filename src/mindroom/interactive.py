@@ -17,9 +17,19 @@ from mindroom.interactive_models import (
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import send_room_event_result
 from mindroom.matrix.message_builder import build_reaction_content
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+
+__all__ = [
+    "InteractiveMetadata",
+    "add_reaction_buttons",
+    "build_prompt_content",
+    "build_selection_prompt",
+    "hide_unfinished_interactive",
+    "parse_and_format_interactive",
+]
 
 logger = get_logger(__name__)
 
@@ -170,8 +180,9 @@ _DEFAULT_QUESTION = "Please choose an option:"
 _INSTRUCTION_TEXT = "React with an emoji or type the number to respond."
 
 
-def _preview_text(text: str, max_length: int = 160) -> str:
+def _preview_text(text: str) -> str:
     """Return a compact preview for warning logs."""
+    max_length = 160
     compact = " ".join(text.split())
     if len(compact) <= max_length:
         return compact
@@ -570,6 +581,7 @@ async def add_reaction_buttons(
             room_id,
             "m.reaction",
             build_reaction_content(event_id, emoji_char),
+            provenance=UNRESTRICTED_OUTPUT,
             operation="add_interactive_reaction",
         )
         if not isinstance(reaction_response, nio.RoomSendResponse):

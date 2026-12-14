@@ -16,35 +16,53 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from mindroom.attachments.ids import merge_attachment_ids
-from mindroom.constants import UNREADABLE_EDIT_NOTICE, UNREADABLE_SIDECAR_NOTICE
 from mindroom.inbound_turn_normalizer import (
     BatchMediaAttachmentRequest,
     DispatchPayloadWithAttachmentsRequest,
 )
+from mindroom.matrix.agent_authored import carries_agent_authored_marker
+from mindroom.matrix.client_visible_messages import latest_visible_sources
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
+from mindroom.reply_turn.enrichment import absent_mentioned_entities_items
 from mindroom.reply_turn.request import correlation_id_for_request
 from mindroom.room_settings import room_instructions_item
+from mindroom.thread_utils import unjoined_mentions_in_sources
 from mindroom.timing import elapsed_ms_between, emit_elapsed_timing
+from mindroom.turn_restrictions import TurnRestrictions
+from mindroom.turns.facts import source_disposition_for
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
 
+    import nio
     import structlog
 
     from mindroom.dispatch_handoff import MediaDispatchEvent
     from mindroom.hooks.ingress import IngressHookRunner
     from mindroom.inbound_turn_normalizer import DispatchPayload, InboundTurnNormalizer
+    from mindroom.ingress_validation import IngressValidator
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.turn_policy import PreparedDispatch
+    from mindroom.turn_record import SourceDisposition, SourceEventRevision
 
+    class _CommitRoutedEdit(Protocol):
+        def __call__(
+            self,
+            *,
+            prompt: str,
+            revision: SourceEventRevision,
+            disposition: SourceDisposition | None,
+        ) -> Awaitable[Mapping[str, Any] | None]: ...
+
+
+__all__ = ["DispatchPayloadInputs", "ResponsePayloadPreparation", "ResponsePayloadPreparer"]
 
 _STEER_CONTINUATION_LINE = (
-    "Your previous reply was cut short by this message after its last tool calls; carry on with the task, taking "
-    "this message into account."
+    "Your previous reply was cut short by this message; carry on with the task, taking this message into account."
 )
 
 
@@ -74,6 +92,13 @@ class DispatchPayloadInputs:
     raw_audio_fallback: bool = False
     voice_transcript: bool = False
 
+    @property
+    def has_media(self) -> bool:
+        """Return whether these inputs contain media, even if the model eventually omits it."""
+        return bool(
+            self.media_events or self.message_attachment_ids or self.trusted_attachment_ids or self.raw_audio_fallback,
+        )
+
 
 @dataclass(frozen=True)
 class ResponsePayloadPreparation:
@@ -86,6 +111,7 @@ class ResponsePayloadPreparation:
     """
 
     dispatch: PreparedDispatch
+    room: nio.MatrixRoom
     prompt: str
     action_kind: str
     payload_inputs: DispatchPayloadInputs
@@ -94,6 +120,10 @@ class ResponsePayloadPreparation:
     context_ready_monotonic: float
     # A route's ``ROUTE_REVISION_KEY`` as it arrived: which edit of its lone message its prompt is.
     routed_revision: Any = None
+    human_route: bool = False
+    commit_routed_edit: _CommitRoutedEdit | None = None
+    on_model_response_selected: Callable[[], Awaitable[None]] | None = None
+    select_team_mode: bool = False
 
 
 @dataclass
@@ -104,6 +134,82 @@ class ResponsePayloadPreparer:
     ingress_hook_runner: IngressHookRunner
     agent_name: str
     logger: structlog.stdlib.BoundLogger
+    ingress: IngressValidator
+
+    async def refresh_route(self, request: ResponseRequest) -> ResponseRequest:
+        """Select the same authorized revision for the prompt and disposition before choosing a response path."""
+        preparation = request.payload_preparation
+        assert preparation is not None
+        deps = self.normalizer.deps
+        runtime = deps.runtime
+        route_ids = request.prompt_source_event_ids
+        sources = await latest_visible_sources(runtime.client, request.room_id, route_ids, request.thread_history)
+        if len(route_ids) == 1 and (source := sources.get(route_ids[0])) is not None:
+            revision = (source.edited_timestamp or 0, source.latest_event_id)
+            selected = preparation.routed_revision
+            read = (
+                tuple(selected)
+                if isinstance(selected, list) and [type(part) for part in selected] == [int, str]
+                else (0, "")
+            )
+            if revision < read:
+                sources.clear()  # Never describe stale mentions beside the newer text the steward supplied.
+            elif source.edited_timestamp and revision > read and source.content.get("msgtype") == "m.text":
+                request, preparation = await self._with_routed_edit(request, preparation, source, revision)
+        dispatch = preparation.dispatch
+        unjoined = unjoined_mentions_in_sources(sources.values(), preparation.room, runtime.config, deps.runtime_paths)
+        return replace(
+            request,
+            payload_preparation=replace(
+                preparation,
+                dispatch=replace(
+                    dispatch,
+                    context=replace(dispatch.context, unjoined_mentioned_agents=unjoined),
+                ),
+            ),
+        )
+
+    async def _with_routed_edit(
+        self,
+        request: ResponseRequest,
+        preparation: ResponsePayloadPreparation,
+        source: ResolvedVisibleMessage,
+        revision: SourceEventRevision,
+    ) -> tuple[ResponseRequest, ResponsePayloadPreparation]:
+        if carries_agent_authored_marker(source.content):
+            return request, preparation
+        facts = self.ingress.classify_source(source.sender, {"content": source.content}, room_id=request.room_id)
+        if (
+            facts.run_requester_id != request.response_envelope.requester_id
+            or facts.acts_for_requester
+            or (preparation.human_route and not facts.physical_sender_is_human)
+        ):
+            return request, preparation
+        disposition = source_disposition_for(facts, source.body) if preparation.human_route else None
+        metadata = request.matrix_run_metadata
+        if preparation.commit_routed_edit is not None:
+            metadata = await preparation.commit_routed_edit(
+                prompt=source.body,
+                revision=revision,
+                disposition=disposition,
+            )
+        dispatch = preparation.dispatch
+        return (
+            replace(
+                request,
+                prompt=source.body,
+                mention_names=facts.mention_names,
+                disposition=disposition,
+                response_envelope=replace(request.response_envelope, body=source.body),
+                current_prompt_is_structured=False,
+                matrix_run_metadata=metadata,
+            ),
+            replace(
+                preparation,
+                prompt=source.body,
+                dispatch=replace(dispatch, envelope=replace(dispatch.envelope, body=source.body)),
+            ),
+        )
 
     async def prepare(self, request: ResponseRequest) -> ResponseRequest:
         """Return ``request`` with its payload built from refreshed history.
@@ -117,19 +223,32 @@ class ResponsePayloadPreparer:
         if pipeline_timing is not None:
             pipeline_timing.mark("response_payload_start")
 
-        # A lone routed message is answered as this thread holds it, when that is a whole edit newer than the route's.
-        lone = request.prompt_source_event_ids if len(request.prompt_source_event_ids) == 1 else ()
-        read = preparation.routed_revision
-        read = tuple(read) if isinstance(read, list) and [type(part) for part in read] == [int, str] else (0, "")
-        text = [m for m in request.thread_history if m.event_id in lone and m.content.get("msgtype") == "m.text"]
-        # An edit whose long-text file, or own later edit, could not be read ends in the notice its read appended.
-        whole = [m for m in text if not m.body.endswith((UNREADABLE_SIDECAR_NOTICE, UNREADABLE_EDIT_NOTICE))]
-        newer = [m.body for m in whole if m.edited_timestamp and (m.edited_timestamp, m.latest_event_id) > read]
-        preparation = replace(preparation, prompt=newer[0]) if newer else preparation
+        # Claiming a replay may have tightened the envelope with its saved reply denials.
+        dispatch = preparation.dispatch
+        restrictions = TurnRestrictions.combine(
+            (dispatch.envelope.origin.restrictions, request.response_envelope.origin.restrictions),
+        )
+        if restrictions != dispatch.envelope.origin.restrictions:
+            dispatch = replace(
+                dispatch,
+                envelope=replace(
+                    dispatch.envelope,
+                    origin=replace(dispatch.envelope.origin, restrictions=restrictions),
+                ),
+            )
+        deps = self.normalizer.deps
+        runtime = deps.runtime
+        absent_items = absent_mentioned_entities_items(
+            dispatch.context.unjoined_mentioned_agents,
+            envelope=dispatch.envelope,
+            config=runtime.config,
+            runtime_paths=deps.runtime_paths,
+            membership_index=runtime.agent_reply_memberships,
+        )
         payload = await self._build_payload(preparation, thread_history=request.thread_history)
 
         prepared_payload = await self.ingress_hook_runner.apply_message_enrichment(
-            preparation.dispatch,
+            dispatch,
             payload,
             target_entity_name=self.agent_name,
             target_member_names=preparation.target_member_names,
@@ -156,9 +275,35 @@ class ResponsePayloadPreparer:
             media=prepared_payload.payload.media,
             attachment_ids=tuple(prepared_payload.payload.attachment_ids or ()),
             response_envelope=prepared_payload.envelope,
-            transient_enrichment_items=prepared_payload.transient_enrichment_items,
+            transient_enrichment_items=(
+                *request.transient_enrichment_items,
+                *absent_items,
+                *prepared_payload.transient_enrichment_items,
+            ),
             requires_model_history_refresh=False,
             payload_preparation=None,
+        )
+
+    async def prepare_selection(self, request: ResponseRequest) -> ResponseRequest:
+        """Build a selection's attachment context from the refreshed thread that asked the question."""
+        target = request.response_envelope.target
+        payload = await self.normalizer.build_dispatch_payload_with_attachments(
+            DispatchPayloadWithAttachmentsRequest(
+                room_id=target.room_id,
+                prompt=request.prompt,
+                current_attachment_ids=[],
+                thread_id=request.selection_thread_id,
+                media_thread_id=target.resolved_thread_id,
+                thread_history=request.thread_history,
+            ),
+        )
+        attachment_ids = tuple(payload.attachment_ids or ())
+        return replace(
+            request,
+            prompt=payload.prompt,
+            model_prompt=payload.model_prompt,
+            attachment_ids=attachment_ids or None,
+            response_envelope=replace(request.response_envelope, attachment_ids=attachment_ids),
         )
 
     async def with_system_enrichment(

@@ -14,10 +14,13 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Never
 from uuid import uuid4
 
+import httpx
 import pytest
+from fastapi import FastAPI
 
 from mindroom.agent_cli import turn
-from mindroom.agent_cli.json_io import canonical_json
+from mindroom.agent_cli.client import AgentCliClient, AgentCliRefusedError, AgentCliUnavailableError
+from mindroom.agent_cli.json_io import MAX_RAW_RESULT_BYTES, canonical_json
 from mindroom.agent_cli.lifetime import current_cli_lifetime, response_cli_lifetime
 from mindroom.agent_cli.main import main as cli_main
 from mindroom.agent_cli.protocol import (
@@ -32,30 +35,59 @@ from mindroom.agent_cli.protocol import (
 from mindroom.agent_cli.session import (
     CliAuthenticationError,
     CliBashWindowRequiredError,
+    CliCallConflictError,
     CliOperationError,
     CliTurnOwner,
     TurnToolRegistry,
 )
-from mindroom.agent_cli.shell_contract import AgentCliShellEnv, current_agent_cli_shell_env
+from mindroom.agent_cli.shell_contract import (
+    AGENT_CLI_WINDOW_HEADER,
+    AgentCliShellEnv,
+    current_agent_cli_shell_env,
+)
 from mindroom.api.agent_cli import bind_agent_cli_registry, router
 from mindroom.cancellation import request_task_cancel
-from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, HookBindings, HookRegistry, ToolBeforeCallContext, hook
+from mindroom.custom_tools.calculator import CalculatorTools
+from mindroom.custom_tools.sleep import SleepTools
+from mindroom.history.storage import remove_history_of_redacted_events
+from mindroom.history.tool_output_lookup import bind_tool_output_reader
+from mindroom.history.types import HistoryScope
+from mindroom.hooks.context import HookBindings, ToolBeforeCallContext
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL
 from mindroom.llm.media import Image
+from mindroom.llm.messages import Message
+from mindroom.memory.contracts import MemoryExposure
+from mindroom.redaction import REDACTED
+from mindroom.run_metadata_keys import MATRIX_EVENT_ID_METADATA_KEY
+from mindroom.run_storage import RunStorage
+from mindroom.runtime_state import get_api_server_address
 from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.store import ConversationStore
 from mindroom.tool_jobs.control import JobControl, job_control_context, job_owns_execution
+from mindroom.tool_jobs.execution import with_job_admission
+from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_system.agent_tool_calls import DeferredAgentToolkit
-from mindroom.tool_system.authoring import Toolkit, current_call, passthrough_tool
+from mindroom.tool_system.authoring import Toolkit, passthrough_tool
+from mindroom.tool_system.context_scope import current_call
 from mindroom.tool_system.output_files import ToolOutputFilePolicy
+from mindroom.tool_system.owner_tools import tool_output_offer
+from mindroom.tool_system.progress import report_tool_progress
 from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.tool_function import ToolGate, ToolOutcome, ToolValue
-from mindroom.tool_system.toolkits import adapt_toolkit
-from tests.agent_tool_helpers import detached_policy
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, live_turn_tools_for_test, stored_session_state
+from mindroom.tool_system.toolkits import adapt_toolkit, configure_toolkit_functions
+from tests.agent_tool_helpers import detached_policy, pause_final_progress
+from tests.history_helpers import seed_folded_tool_output
 from tests.minimal_agent_fixtures import capture_bash_batch, cli_window, run_bash_batch, settled_receipt
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.sessions import stored_session_state
+from tests.support.turn_inputs import live_turn_tools_for_test
+from tests.test_agent_cli_shell_access import running_api  # noqa: F401 - pytest fixture
 from tests.test_agent_tool_calls import _catalog, _function, _toolkit
 from tests.test_tool_hooks import _plugin
+from tests.tool_job_helpers import job_actor, tool_job_runtime, toolkit_job_tools
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -73,10 +105,15 @@ async def test_outer_shell_cli_nested_shell_cli_mutation_and_late_rejection(
 ) -> None:
 
     hooks = []
+    windows: list[str] = []
 
     async def run_shell_command(args: str) -> str:
+        window = cli_window()
+        assert window is not None
+        windows.append(window)
         # The nested command runs inside the outer command's window.
-        assert current_agent_cli_shell_env() == replace(owner.shell_env, window="outer-1")
+        assert current_agent_cli_shell_env() == replace(_SHELL_ENV, window=windows[0])
+        assert windows[0].startswith("mrwin_")
         if args == "outer":
             queued = await owner.operation(
                 window=cli_window(),
@@ -149,7 +186,7 @@ async def test_outer_shell_cli_nested_shell_cli_mutation_and_late_rejection(
     assert catalog.run.session_state["count"] == 1
     late = ToolCallOperation(operation="tools.call", call_id=uuid4(), toolkit="state", function="mutate")
     with pytest.raises(CliBashWindowRequiredError, match="Bash call has ended"):
-        await owner.operation(window="outer-1", operation=late)
+        await owner.operation(window=windows[0], operation=late)
     with pytest.raises(CliBashWindowRequiredError, match="Bash call has ended"):
         await owner.operation(
             window="outer-1",
@@ -305,7 +342,14 @@ async def _call_receipt(owner: LiveTurnTools, function: str) -> dict:
     return await settled_receipt(owner, queued["call_id"])
 
 
-async def _start_call(owner: LiveTurnTools, toolkit: str, function: str, **arguments: object) -> dict[str, object]:
+async def _start_call(
+    owner: LiveTurnTools,
+    toolkit: str,
+    function: str,
+    *,
+    raw_result: bool = False,
+    **arguments: object,
+) -> dict[str, object]:
     return await owner.operation(
         window=cli_window(),
         operation=ToolCallOperation(
@@ -314,12 +358,129 @@ async def _start_call(owner: LiveTurnTools, toolkit: str, function: str, **argum
             toolkit=toolkit,
             function=function,
             arguments=arguments,
+            raw_result=raw_result,
         ),
     )
 
 
 async def _allow(key, arguments) -> None:
     return None
+
+
+@pytest.mark.asyncio
+async def test_nested_shell_receipt_masks_progress_before_keeping_its_latest_tail(tmp_path: Path) -> None:
+    secret = "top-secret-token-" + "a" * 10_000
+    lead = "old output\n" + "x" * 300 + "\nAuthorization: Bearer "
+    latest = "\nlatest output"
+    release = asyncio.Event()
+
+    async def run_shell_command() -> str:
+        report_tool_progress(lead + secret + latest)
+        await release.wait()
+        return "done"
+
+    owner = await _native_owner(tmp_path, [], _allow, extra_toolkits=(_toolkit("shell", run_shell_command),))
+
+    async def outer_shell() -> dict[str, object]:
+        queued = await _start_call(owner, "shell", "run_shell_command")
+        try:
+            return await owner.get_call(str(queued["call_id"]), wait=SETTLE_TIMEOUT_SECONDS, after_progress=0)
+        finally:
+            release.set()
+
+    try:
+        receipt = await owner.run_native_shell(outer_shell)
+    finally:
+        await owner.close()
+
+    assert receipt["status"] == "running"
+    assert receipt["progress"] == (lead + REDACTED + latest)[-256:]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed", [False, True], ids=["completed", "failed"])
+async def test_cancelling_cli_final_progress_keeps_the_observed_outcome(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    failed: bool,
+) -> None:
+    """Cancelling a draining receipt does not change its observed terminal status or deliver stale progress."""
+
+    async def finish() -> ToolOutcome:
+        report_tool_progress("last update")
+        return ToolOutcome(content="finished", is_error=failed)
+
+    owner = await _native_owner(tmp_path, [finish], _allow)
+    with pause_final_progress(monkeypatch) as wait_for_drain:
+
+        async def outer_shell() -> dict[str, object]:
+            queued = await _start_call(owner, "calls", "finish")
+            await wait_for_drain()
+            return await owner.cancel_call(str(queued["call_id"]), window=cli_window())
+
+        try:
+            receipt = await owner.run_native_shell(outer_shell)
+        finally:
+            await owner.close()
+
+    assert receipt["status"] == ("failed" if failed else "completed")
+    assert receipt["outcome"] == "finished"
+    assert receipt["progress_revision"] == 0
+
+
+@pytest.mark.asyncio
+async def test_cli_keyword_hint_preserves_job_and_output_arguments(tmp_path: Path) -> None:
+    """The CLI hints on actual keyword errors and leaves reserved arguments to their middleware."""
+
+    def room_info(room_id: str = "") -> str:
+        pytest.fail(f"room_info ran with {room_id=}")
+
+    sleep = SleepTools()
+    workspace = tmp_path / "workspace"
+    calculator = configure_toolkit_functions(CalculatorTools(), output_files=ToolOutputFilePolicy(workspace))
+    actor = job_actor(*toolkit_job_tools(sleep, authored_name="sleep").values(), name="helper")
+    owner = await _native_owner(
+        tmp_path,
+        [room_info],
+        _allow,
+        with_job_admission(actor, ()),
+        extra_toolkits=(adapt_toolkit(sleep, key="sleep"), adapt_toolkit(calculator, key="calculator")),
+    )
+    runtime = await tool_job_runtime(tmp_path)
+
+    async def command() -> None:
+        for raw_result in (False, True):
+            typo = await _start_call(owner, "calls", "room_info", roomd="room", raw_result=raw_result)
+            failed = await owner.get_call(str(typo["call_id"]), wait=SETTLE_TIMEOUT_SECONDS, window=cli_window())
+            assert failed["status"] == "failed"
+            assert (
+                failed["outcome"] == 'Invalid tool arguments: Unexpected property "roomd" at $; did you mean "room_id"?'
+            )
+
+        queued = await _start_call(owner, "sleep", "sleep", seconds=0, background_after=None)
+        result = await settled_receipt(owner, queued["call_id"])
+        assert (result["status"], result["outcome"]) == ("completed", "Slept for 0 seconds")
+
+        queued = await _start_call(
+            owner,
+            "calculator",
+            "calculate",
+            action="add",
+            a=1,
+            b=2,
+            mindroom_output_path="sum.json",
+        )
+        assert (await settled_receipt(owner, queued["call_id"]))["status"] == "completed"
+        assert json.loads((workspace / "sum.json").read_text())["result"] == 3
+
+    try:
+        with background_runtime_scope(owner.catalog.runtime_paths, runtime):
+            async with execution_resources():
+                await owner.run_native_shell(command)
+    finally:
+        await owner.close()
+        await runtime.shutdown()
 
 
 @pytest.mark.asyncio
@@ -353,7 +514,7 @@ async def test_a_cli_call_approved_after_its_commands_timeout_still_runs(tmp_pat
     effects: list[str] = []
     call_ids: list[str] = []
 
-    async def run_shell_command(args: str, timeout: float | None = None) -> str:  # noqa: ASYNC109
+    async def run_shell_command(args: str, kill_after: float | None = None) -> str:
         receipt = await _start_call(owner, "actions", "action", value="sent")
         call_ids.append(str(receipt["call_id"]))
         # The CLI client reports the call as waiting and exits, well before the command's timeout.
@@ -391,7 +552,7 @@ async def test_a_cli_call_approved_after_its_commands_timeout_still_runs(tmp_pat
         async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
             result = await owner.execute_bash(
                 ToolKey("shell", "run_shell_command"),
-                {"args": "work", "timeout": 0.2},
+                {"args": "work", "kill_after": 0.2},
                 "outer",
             )
     assert result.content == "waiting"
@@ -405,7 +566,7 @@ async def test_a_cli_approval_pause_records_its_run_and_that_run_s_model(tmp_pat
     """The approval a CLI call waits on names its run and that run's model, which the approved call's recovery resumes."""
     pauses: list[tuple[str | None, str | None, str | None]] = []
 
-    async def run_shell_command(args: str, timeout: float | None = None) -> str:  # noqa: ASYNC109
+    async def run_shell_command(args: str, kill_after: float | None = None) -> str:
         await _start_call(owner, "actions", "action", value="sent")
         return "waiting"
 
@@ -419,7 +580,12 @@ async def test_a_cli_approval_pause_records_its_run_and_that_run_s_model(tmp_pat
     catalog.store = create_agent_state_storage("helper", tmp_path)
     catalog.run = replace(catalog.run, model_name="run-model")
 
+    recall = MemoryExposure("plugin:notes", "recall")
+    exposures = [recall, recall]
+
     async def approve(paused):
+        exposures.clear()
+        assert paused.memory_exposures == (recall, recall)
         pauses.append((paused.session_id, paused.run_id, paused.runtime_model_name))
         requirement = paused.requirements[0]
         requirement.confirm()
@@ -430,6 +596,7 @@ async def test_a_cli_approval_pause_records_its_run_and_that_run_s_model(tmp_pat
         catalog.runtime_context,
         cli_approval_handler=approve,
         active_model_name="ambient-model",
+        _memory_exposures=exposures,
     )
     owner = live_turn_tools_for_test(
         CliTurnOwner(catalog.runtime_context.execution_identity, "turn", "run"),
@@ -724,14 +891,14 @@ async def test_calls_naming_no_closed_or_unknown_window_are_rejected_while_anoth
             opened.set()
             await leave.wait()
 
-    async with owner._window("closed"):
+    async with owner._window("closed") as closed:
         pass
     holder = asyncio.create_task(hold_open_window())
     await opened.wait()
     try:
         for window, message in (
             (None, "sent no window"),
-            ("closed", "Bash call has ended"),
+            (closed, "Bash call has ended"),
             ("unknown", "Bash call has ended"),
         ):
             with pytest.raises(CliBashWindowRequiredError, match=message):
@@ -793,7 +960,8 @@ async def test_overlapping_native_shells_each_keep_their_own_cli_calls(tmp_path:
         second_result = await owner.run_native_shell(second)
         first_result = await first_task
 
-    assert windows["first call"] == windows["first"] != windows["second"]
+    assert str(windows["first call"]).startswith("native-")
+    assert len(set(windows.values())) == 3
     assert isinstance(first_result, ToolValue)
     assert [image.content for image in first_result.images or []] == [b"png"]
     assert second_result == "second output"
@@ -868,7 +1036,7 @@ async def test_response_lifetime_keeps_its_owner_until_its_background_jobs_settl
 
 @pytest.mark.asyncio
 async def test_a_shell_job_calls_its_tools_after_its_reply_finished(tmp_path: Path) -> None:
-    """A shell job released from its reply keeps calling tools through the CLI until the job settles."""
+    """A surviving shell job keeps its CLI, but no longer has the ended run's private fold buffer."""
 
     async def ping() -> str:
         return "pong"
@@ -876,14 +1044,40 @@ async def test_a_shell_job_calls_its_tools_after_its_reply_finished(tmp_path: Pa
     async def authorize(key, arguments) -> None:
         return None
 
-    owner = await _native_owner(tmp_path, [ping], authorize)
+    owner = await _native_owner(tmp_path, [ping], authorize, extra_toolkits=(tool_output_offer().project(),))
+    store = owner.catalog.store
+    assert store is not None
+    scope = HistoryScope(kind="agent", scope_id="helper")
+    result = Message(role="tool", tool_name="read_file", tool_call_id="old", content="retired copper marker")
+    session = seed_folded_tool_output(
+        store,
+        owner.catalog.run.session_id,
+        scope,
+        result,
+        metadata={MATRIX_EVENT_ID_METADATA_KEY: "$redacted"},
+    )
+    reader = bind_tool_output_reader(RunStorage(store, session, scope), include_folded=True)
+    reader.remember_folded([result])
+    owner.catalog.run = replace(owner.catalog.run, tool_output_reader=reader)
+
+    async def recall() -> str:
+        queued = await _start_call(owner, "read_tool_output", "read_tool_output", query="copper marker")
+        receipt = await settled_receipt(owner, queued["call_id"])
+        assert receipt["status"] == "completed"
+        return str(receipt["outcome"])
+
+    async def redactions(_ids: tuple[str, ...]) -> dict[str, str | None]:
+        return {"$redacted": None}
+
     reply_finished = asyncio.Event()
     running = asyncio.Event()
     statuses = []
 
     async def command() -> str:
+        assert "retired copper marker" in await recall()
         running.set()
         await reply_finished.wait()
+        assert await recall() == "No matches in retained tool output."
         statuses.append((await _call_receipt(owner, "ping"))["status"])
         return "job done"
 
@@ -896,10 +1090,13 @@ async def test_a_shell_job_calls_its_tools_after_its_reply_finished(tmp_path: Pa
                 await running.wait()
                 # Every reply attempt ends by retiring its catalog, as the response driver does.
                 await lifetime.retire_attempt()
+        assert await remove_history_of_redacted_events(store, session, redactions) == ["$redacted"]
         reply_finished.set()
-        assert await shell_job == "job done"
+        try:
+            assert await shell_job == "job done"
+        finally:
+            await job.release()
         assert statuses == ["completed"]
-        await job.release()
 
     with pytest.raises(CliAuthenticationError):
         await owner.operation(
@@ -996,7 +1193,12 @@ async def test_a_shell_window_keeps_its_cli_while_its_reply_rebuilds_the_catalog
         window = asyncio.create_task(owner.run_native_shell(command))
         await running.wait()
         await owner.retire_binding()
-        assert (await owner.operation(window=None, operation=ToolListOperation(operation="tools.list")))["items"]
+        assert (
+            await owner.operation(
+                window=next(iter(owner._windows)),
+                operation=ToolListOperation(operation="tools.list"),
+            )
+        )["items"]
         new = await _catalog(tmp_path, [_toolkit("calls", ping)])
         new.store = create_agent_state_storage("helper", tmp_path)
         owner.bind_catalog(new)
@@ -1184,7 +1386,9 @@ async def test_real_cli_call_wait_completes_inside_outer_bash(
 
     async def run_shell_command(args: str) -> str:
         shell_env = current_agent_cli_shell_env()
-        assert shell_env == replace(owner.shell_env, window="bash-http")
+        assert shell_env is not None
+        assert shell_env.window is not None
+        assert shell_env.window.startswith("mrwin_")
         env = os.environ | shell_env.env()
         receipt = await asyncio.to_thread(_cli_call_until_settled, env, separate_wait=separate_wait)
         assert receipt["outcome"] == "completed-via-http"
@@ -1390,7 +1594,7 @@ async def test_retirement_joins_active_bash_fences_new_calls_and_keeps_shell_env
         assert (await active).content == "old"
     with pytest.raises(RuntimeError, match="closed"):
         await old.bind(key)
-    with pytest.raises(CliOperationError, match="being rebuilt"):
+    with pytest.raises(CliBashWindowRequiredError, match="sent no window"):
         await owner.operation(window=None, operation=ToolListOperation(operation="tools.list"))
     with pytest.raises(CliBashWindowRequiredError, match="Bash call has ended"):
         await owner.operation(
@@ -1506,8 +1710,9 @@ async def test_admission_closes_at_quiescence_and_rejects_later_submission(
 
     window = asyncio.create_task(first_window())
     await asyncio.sleep(0)
+    old_window = next(iter(owner._windows))
     old = await owner.operation(
-        window="old-bash",
+        window=old_window,
         operation=ToolCallOperation(
             operation="tools.call",
             call_id=uuid4(),
@@ -1520,7 +1725,7 @@ async def test_admission_closes_at_quiescence_and_rejects_later_submission(
     leave.set()
     await asyncio.sleep(0)
     late = await owner.operation(
-        window="old-bash",
+        window=old_window,
         operation=ToolCallOperation(
             operation="tools.call",
             call_id=uuid4(),
@@ -1537,7 +1742,7 @@ async def test_admission_closes_at_quiescence_and_rejects_later_submission(
     assert (await owner.get_call(old["call_id"]))["parent_bash_call_id"] == "old-bash"
     with pytest.raises(CliBashWindowRequiredError, match="Bash call has ended"):
         await owner.operation(
-            window="old-bash",
+            window=old_window,
             operation=ToolCallOperation(
                 operation="tools.call",
                 call_id=uuid4(),
@@ -1553,8 +1758,15 @@ async def test_admission_closes_at_quiescence_and_rejects_later_submission(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("query", "toolkit"),
+    [("Metadata", "tool12"), ("TOOL12 unrelated", None)],
+    ids=["toolkit-filter", "ranked"],
+)
 async def test_cursor_discovery_and_deferred_describe_require_window(
     tmp_path: Path,
+    query: str,
+    toolkit: str | None,
 ) -> None:
 
     loaded = []
@@ -1584,31 +1796,31 @@ async def test_cursor_discovery_and_deferred_describe_require_window(
         authorize=authorize,
         output_file_policy=ToolOutputFilePolicy(tmp_path / "workspace"),
     )
-    names = []
-    cursor = None
-    while True:
-        page = await owner.operation(
-            window=None,
-            operation=ToolListOperation(operation="tools.list", cursor=cursor, limit=4),
-        )
-        names.extend(item["toolkit"] for item in page["items"])
-        assert all("input_schema" not in item for item in page["items"])
-        cursor = page["next_cursor"]
-        if cursor is None:
-            break
-    assert names == [f"tool{index}" for index in range(15)]
-    assert loaded == []
-    search = await owner.operation(
-        window=None,
-        operation=ToolSearchOperation(operation="tools.search", query="Metadata", toolkit="tool12", limit=1),
-    )
-    assert [item["toolkit"] for item in search["items"]] == ["tool12"]
     operation = ToolDescribeOperation(operation="tools.describe", toolkit="tool12", function="selected")
     with pytest.raises(CliBashWindowRequiredError, match="Bash call has ended"):
         await owner.operation(window="describe-bash", operation=operation)
     assert loaded == []
-    async with owner._window("describe-bash"):
-        descriptor = await owner.operation(window="describe-bash", operation=operation)
+    async with owner._window("describe-bash") as window:
+        names = []
+        cursor = None
+        while True:
+            page = await owner.operation(
+                window=window,
+                operation=ToolListOperation(operation="tools.list", cursor=cursor, limit=4),
+            )
+            names.extend(item["toolkit"] for item in page["items"])
+            assert all("input_schema" not in item for item in page["items"])
+            cursor = page["next_cursor"]
+            if cursor is None:
+                break
+        assert names == [f"tool{index}" for index in range(15)]
+        assert loaded == []
+        search = await owner.operation(
+            window=window,
+            operation=ToolSearchOperation(operation="tools.search", query=query, toolkit=toolkit, limit=1),
+        )
+        assert [item["toolkit"] for item in search["items"]] == ["tool12"]
+        descriptor = await owner.operation(window=window, operation=operation)
         assert descriptor == {
             "toolkit": "tool12",
             "function": "selected",
@@ -1618,17 +1830,17 @@ async def test_cursor_discovery_and_deferred_describe_require_window(
         }
         with pytest.raises(CliOperationError, match=r"^No toolkit 'unassigned'$"):
             await owner.operation(
-                window="describe-bash",
+                window=window,
                 operation=ToolDescribeOperation(operation="tools.describe", toolkit="unassigned", function="selected"),
             )
         unknown = "Toolkit 'tool3' has no function 'send'; its functions: selected"
         with pytest.raises(CliOperationError, match=f"^{unknown}$"):
             await owner.operation(
-                window="describe-bash",
+                window=window,
                 operation=ToolDescribeOperation(operation="tools.describe", toolkit="tool3", function="send"),
             )
         receipt = await owner.operation(
-            window="describe-bash",
+            window=window,
             operation=ToolCallOperation(operation="tools.call", call_id=uuid4(), toolkit="tool3", function="send"),
         )
         receipt = await settled_receipt(owner, receipt["call_id"])
@@ -1639,11 +1851,11 @@ async def test_cursor_discovery_and_deferred_describe_require_window(
 
 
 @pytest.mark.asyncio
-async def test_refused_describe_is_a_caller_safe_rejection(tmp_path: Path) -> None:
-    """Revoked authority on describe reads like a refused call, not an internal error."""
+async def test_refused_tool_requests_are_caller_safe_rejections(tmp_path: Path) -> None:
+    """Revoked authority cannot expose the denial reason or disclose argument validation details."""
 
-    def selected() -> str:
-        return "selected"
+    def selected(value: int) -> str:
+        pytest.fail(f"Unauthorized tool must not run: {value}")
 
     async def authorize(key, arguments):
         msg = "Current configuration no longer permits this CLI catalog"
@@ -1656,12 +1868,23 @@ async def test_refused_describe_is_a_caller_safe_rejection(tmp_path: Path) -> No
         authorize=authorize,
         output_file_policy=ToolOutputFilePolicy(tmp_path / "workspace"),
     )
-    async with owner._window("bash"):
+    async with owner._window("bash") as window:
         with pytest.raises(CliOperationError, match="Tool is unavailable"):
             await owner.operation(
-                window="bash",
+                window=window,
                 operation=ToolDescribeOperation(operation="tools.describe", toolkit="state", function="selected"),
             )
+        receipt = await owner.operation(
+            window=window,
+            operation=ToolCallOperation(
+                operation="tools.call",
+                call_id=uuid4(),
+                toolkit="state",
+                function="selected",
+            ),
+        )
+        receipt = await settled_receipt(owner, receipt["call_id"])
+        assert (receipt["status"], receipt["outcome"]) == ("failed", "Tool is unavailable or arguments are invalid")
     await owner.close()
 
 
@@ -1693,15 +1916,15 @@ async def test_live_turn_bounds_receipts_and_concurrent_operations(
     def call() -> ToolCallOperation:
         return ToolCallOperation(operation="tools.call", call_id=uuid4(), toolkit="state", function="slow")
 
-    async with owner._window("bash"):
-        first = await owner.operation(window="bash", operation=call())
+    async with owner._window("bash") as window:
+        first = await owner.operation(window=window, operation=call())
         with pytest.raises(CliOperationError, match="at once"):
-            await owner.operation(window="bash", operation=call())
+            await owner.operation(window=window, operation=call())
         release.set()
         assert (await settled_receipt(owner, first["call_id"]))["status"] == "completed"
-        await owner.operation(window="bash", operation=call())
+        await owner.operation(window=window, operation=call())
         with pytest.raises(CliOperationError, match="already holds 2"):
-            await owner.operation(window="bash", operation=call())
+            await owner.operation(window=window, operation=call())
     await owner.close()
 
 
@@ -1747,23 +1970,24 @@ async def test_context_page_caps_complete_unicode_envelope(tmp_path: Path) -> No
         output_file_policy=ToolOutputFilePolicy(tmp_path / "workspace"),
         context={"instructions": context},
     )
-    first = await owner.operation(
-        window=None,
-        operation=ContextReadOperation(operation="context.read", name="instructions", limit=65536),
-    )
-    assert len(canonical_json(first).encode()) <= 65536
-    assert first["next_offset"] is not None
-    second = await owner.operation(
-        window=None,
-        operation=ContextReadOperation(
-            operation="context.read",
-            name="instructions",
-            offset=first["next_offset"],
-            limit=65536,
-        ),
-    )
-    assert first["text"] + second["text"] == context
-    assert second["next_offset"] is None
+    async with owner._window("context") as window:
+        first = await owner.operation(
+            window=window,
+            operation=ContextReadOperation(operation="context.read", name="instructions", limit=65536),
+        )
+        assert len(canonical_json(first).encode()) <= 65536
+        assert first["next_offset"] is not None
+        second = await owner.operation(
+            window=window,
+            operation=ContextReadOperation(
+                operation="context.read",
+                name="instructions",
+                offset=first["next_offset"],
+                limit=65536,
+            ),
+        )
+        assert first["text"] + second["text"] == context
+        assert second["next_offset"] is None
     await owner.close()
 
 
@@ -1808,8 +2032,8 @@ async def test_live_call_retains_frozen_arguments_and_bounds_terminal_output(
         arguments={"value": "original"},
     )
     original = operation.model_copy(deep=True)
-    async with owner._window("bash"):
-        await owner.operation(window="bash", operation=operation)
+    async with owner._window("bash") as window:
+        await owner.operation(window=window, operation=operation)
         operation.arguments["value"] = "mutated"
     receipt = await owner.operation(window=None, operation=original)
     assert called == ["original"]
@@ -1838,10 +2062,11 @@ async def test_live_call_retains_frozen_arguments_and_bounds_terminal_output(
 async def test_live_call_without_output_files_retains_parent_media(tmp_path: Path, raw_result: bool) -> None:
     """Opted-out CLI calls return media to the shell without writing text or media to its workspace."""
     text = "x" * (64 * 1024)
+    payload = {"report": text}
     image = Image(content=b"png", mime_type="image/png")
 
     async def produce() -> ToolValue:
-        return ToolValue(content=text, images=(image,))
+        return ToolValue(content=text, structured_content=payload, images=(image,))
 
     toolkit = _toolkit("state", produce)
     (function,) = toolkit.functions
@@ -1864,7 +2089,7 @@ async def test_live_call_without_output_files_retains_parent_media(tmp_path: Pat
         if raw_result:
             assert receipt["result_ref"] is True
             assert json.loads(owner.get_call_result(call_id, window=window)) == {
-                "content": text,
+                "content": payload,
                 "attachments": [{"kind": "image", "mime_type": "image/png"}],
             }
         else:
@@ -1907,9 +2132,9 @@ async def test_cli_preserves_plugin_result_fields_beside_a_saved_output(tmp_path
         output_file_policy=ToolOutputFilePolicy(tmp_path / "workspace"),
     )
     try:
-        async with owner._window("bash"):
+        async with owner._window("bash") as window:
             queued = await owner.operation(
-                window="bash",
+                window=window,
                 operation=ToolCallOperation(
                     operation="tools.call",
                     call_id=uuid4(),
@@ -2049,10 +2274,10 @@ async def test_admitted_describe_waiter_settles_when_its_task_is_cancelled(
         output_file_policy=ToolOutputFilePolicy(tmp_path / "workspace"),
     )
     try:
-        async with owner._window("bash"):
+        async with owner._window("bash") as window:
             describe = asyncio.create_task(
                 owner.operation(
-                    window="bash",
+                    window=window,
                     operation=ToolDescribeOperation(
                         operation="tools.describe",
                         toolkit="deferred",
@@ -2197,11 +2422,11 @@ async def test_minimal_bash_propagates_shell_outcome_and_breaker_flags(tmp_path:
                 ("fail", {"args": "echo bad >&2; exit 4"}, (True, False), "Exit code 4\nStderr:\nbad"),
                 (
                     "to",
-                    {"args": "echo slow; sleep 30", "timeout": 1},
+                    {"args": "echo slow; sleep 30", "kill_after": 1},
                     (True, False),
                     "Stopped after 1s.\nOutput:\nslow",
                 ),
-                ("bad-to", {"args": "echo hi", "timeout": 0}, (True, True), "Error: timeout"),
+                ("bad-to", {"args": "echo hi", "kill_after": 0}, (True, True), "Error: kill_after"),
                 ("ok", {"args": "echo hi; echo note >&2"}, (False, True), "hi\nStderr:\nnote"),
             ):
                 await capture_bash_batch(owner, (cid, {"command": str(args["args"])}))
@@ -2220,7 +2445,8 @@ async def test_minimal_bash_delivers_cli_media_on_nonzero_exit_and_drops_when_wi
 ) -> None:
     """Minimal bash delivers inner CLI media to the model on non-zero exit and drops it when withheld."""
     from mindroom.agent_loop.tools import tool_result_message  # noqa: PLC0415
-    from mindroom.hooks import EVENT_TOOL_RESULT_TRANSFORM, ToolResultTransformContext  # noqa: PLC0415
+    from mindroom.hooks.context import ToolResultTransformContext  # noqa: PLC0415
+    from mindroom.hooks.types import EVENT_TOOL_RESULT_TRANSFORM  # noqa: PLC0415
     from mindroom.llm.runs import ToolExecution  # noqa: PLC0415
 
     async def produce() -> ToolValue:
@@ -2278,7 +2504,7 @@ async def test_describe_without_function_resolves_singletons_and_dedups_overflow
         [_toolkit("eager", _named_tool("solo")), adapt_toolkit(Toolkit(name="big", tools=[big_fn]))],
     )
     catalog.add_deferred(_deferred_toolkit("attachments", [_named_tool("attachment")], loaded))
-    catalog.add_deferred(_deferred_toolkit("workflow", [_named_tool("run_workflow")], loaded))
+    catalog.add_deferred(_deferred_toolkit("workflow", [_named_tool("workflow_write")], loaded))
     owner = live_turn_tools_for_test(
         CliTurnOwner(catalog.runtime_context.execution_identity, "turn", "run"),
         catalog=catalog,
@@ -2286,22 +2512,30 @@ async def test_describe_without_function_resolves_singletons_and_dedups_overflow
         output_file_policy=ToolOutputFilePolicy(tmp_path / "workspace"),
     )
     try:
-        async with owner._window("bash"):
+        async with owner._window("bash") as window:
             for toolkit, expected in (
                 ("eager", ("eager", "solo")),
                 ("attachments", ("attachments", "attachment")),
-                ("dynamic_workflow", ("workflow", "run_workflow")),
+                ("workflow", ("workflow", "workflow_write")),
             ):
                 op = ToolDescribeOperation(operation="tools.describe", toolkit=toolkit)
-                described = await owner.operation(window="bash", operation=op)
+                described = await owner.operation(window=window, operation=op)
                 assert (described["toolkit"], described["function"]) == expected
+                assert "output_schema" not in described
+                assert "returns" not in described
+
+            with pytest.raises(CliOperationError, match=r"^No toolkit 'dynamic_workflow'$"):
+                await owner.operation(
+                    window=window,
+                    operation=ToolDescribeOperation(operation="tools.describe", toolkit="dynamic_workflow"),
+                )
 
             short = await owner.operation(
-                window="bash",
+                window=window,
                 operation=ToolDescribeOperation(operation="tools.describe", toolkit="big"),
             )
             explicit = await owner.operation(
-                window="bash",
+                window=window,
                 operation=ToolDescribeOperation(operation="tools.describe", toolkit="big", function="huge"),
             )
             assert (short["toolkit"], short["function"]) == ("big", "huge")
@@ -2313,7 +2547,42 @@ async def test_describe_without_function_resolves_singletons_and_dedups_overflow
 
 
 @pytest.mark.asyncio
-async def test_describe_without_function_rejects_ambiguous_missing_and_empty_toolkits(tmp_path: Path) -> None:
+@pytest.mark.parametrize("paged", [False, True], ids=["inline", "paged"])
+async def test_describe_includes_output_metadata(tmp_path: Path, *, paged: bool) -> None:
+    # Only the output schema pushes this descriptor past the inline limit.
+    output_schema = {"type": "object", "description": "Item data. " * (3000 if paged else 1)}
+    returns = "The selected item."
+    toolkit = _toolkit("data", _named_tool("read_item"))
+    (function,) = toolkit.functions
+    toolkit = replace(toolkit, functions=(replace(function, output_schema=output_schema, returns=returns),))
+    owner = await _native_owner(tmp_path, [], _allow, extra_toolkits=(toolkit,))
+
+    try:
+        async with owner._window("bash") as window:
+            descriptor = await owner.operation(
+                window=window,
+                operation=ToolDescribeOperation(operation="tools.describe", toolkit="data"),
+            )
+            assert ("context" in descriptor) is paged
+            if paged:
+                page = await owner.operation(
+                    window=window,
+                    operation=ContextReadOperation(
+                        operation="context.read",
+                        name=descriptor["context"]["name"],
+                        limit=65536,
+                    ),
+                )
+                assert page["next_offset"] is None
+                descriptor = json.loads(page["text"])
+            assert descriptor["output_schema"] == output_schema
+            assert descriptor["returns"] == returns
+    finally:
+        await owner.close()
+
+
+@pytest.mark.asyncio
+async def test_single_function_resolution_rejects_ambiguous_missing_and_empty_toolkits(tmp_path: Path) -> None:
     loaded: list[str] = []
     catalog = await _catalog(
         tmp_path,
@@ -2327,7 +2596,7 @@ async def test_describe_without_function_rejects_ambiguous_missing_and_empty_too
         output_file_policy=ToolOutputFilePolicy(tmp_path / "workspace"),
     )
     try:
-        async with owner._window("bash"):
+        async with owner._window("bash") as window:
             for toolkit, pattern in (
                 ("multi", r"^Toolkit 'multi' has multiple functions: alpha, multi; specify TOOLKIT\.FUNCTION$"),
                 ("missing", r"^No toolkit 'missing'$"),
@@ -2336,12 +2605,86 @@ async def test_describe_without_function_rejects_ambiguous_missing_and_empty_too
             ):
                 with pytest.raises(CliOperationError, match=pattern):
                     await owner.operation(
-                        window="bash",
-                        operation=ToolDescribeOperation(operation="tools.describe", toolkit=toolkit),
+                        window=window,
+                        operation=ToolDescribeOperation(
+                            operation="tools.describe",
+                            toolkit=toolkit,
+                            require_single=toolkit == "multi",
+                        ),
                     )
     finally:
         await owner.close()
     assert loaded == ["empty"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("paged", [False, True], ids=["inline", "paged"])
+async def test_cli_and_python_discover_multi_function_toolkits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+    *,
+    paged: bool,
+) -> None:
+    def hidden() -> None:
+        pytest.fail("describing a tool must not invoke it")
+
+    async def authorize(key: ToolKey | str, arguments: dict[str, object]) -> None:
+        if key == ToolKey("desktop", "hidden"):
+            raise PermissionError
+
+    loaded: list[str] = []
+    large_text = "📄" * (19000 if paged else 1)
+    parameters = {"type": "object", "description": large_text}
+    read = passthrough_tool(name="read", parameters=parameters)(lambda **_: None)
+    other = _toolkit("other", _named_tool("solo"))
+    owner = await _native_owner(tmp_path, [], authorize, extra_toolkits=(other,))
+    owner.catalog.add_deferred(_deferred_toolkit("desktop", [read, _named_tool("control"), hidden], loaded))
+    running_api.register(owner)
+    grant = owner.issue(now_ns=time.time_ns(), expires_at_ns=time.time_ns() + 10**12)
+    address = get_api_server_address()
+    assert address is not None
+    try:
+        async with owner._window("bash") as window:
+            for key, value in AgentCliShellEnv(address.base_url, grant.raw_token, window=window).env().items():
+                monkeypatch.setenv(key, value)
+            cli_list = ["tools", "list", "desktop", "--limit", "1"]
+            assert await asyncio.to_thread(cli_main, cli_list) == 0
+            listing = json.loads(capsys.readouterr().out)
+            assert listing["items"][0]["deferred"] is True
+            assert listing["next_cursor"] is None
+            assert loaded == []
+
+            assert await asyncio.to_thread(cli_main, ["tools", "describe", "desktop"]) == 0
+            described = json.loads(capsys.readouterr().out)
+            assert described["toolkit"] == "desktop"
+            if paged:
+                assert described["context"]["operation"] == "context.read"
+            else:
+                assert [entry["function"] for entry in described["functions"]] == ["control", "read"]
+            assert loaded == ["desktop"]
+
+            assert await asyncio.to_thread(cli_main, cli_list) == 0
+            first = json.loads(capsys.readouterr().out)
+            assert first["items"][0]["function"] == "read"
+            assert await asyncio.to_thread(cli_main, [*cli_list, "--cursor", first["next_cursor"]]) == 0
+            assert json.loads(capsys.readouterr().out)["items"][0]["function"] == "control"
+
+            code = """assert any(row["toolkit"] == "other" for row in list_tools())
+assert any(row["toolkit"] == "other" for row in list_tools(limit=50))
+assert [row["function"] for row in list_tools("desktop", limit=1)] == ["read"]
+assert all(row["toolkit"] == "desktop" for row in list_tools(toolkit="desktop", limit=50))
+assert describe_tool("other")["function"] == "solo"
+entries = describe_tool("desktop")
+assert [row["function"] for row in entries] == ["control", "read"]
+assert describe_tool("desktop.read") == describe_tool("desktop", "read") == entries[1]
+len(entries[1]["input_schema"]["description"])
+"""
+            assert await asyncio.to_thread(cli_main, ["python", "-c", code]) == 0
+            assert json.loads(capsys.readouterr().out) == len(large_text)
+    finally:
+        await owner.close()
 
 
 @pytest.mark.asyncio
@@ -2368,7 +2711,7 @@ async def test_shorthand_call_and_explicit_retry_with_same_call_id_execute_once(
 
     class LocalClient:
         def operation(self, payload: dict[str, object]) -> dict[str, object]:
-            coro = owner.operation(window="bash", operation=parse_operation(payload))
+            coro = owner.operation(window=window, operation=parse_operation(payload))
             return asyncio.run_coroutine_threadsafe(coro, loop).result(timeout=SETTLE_TIMEOUT_SECONDS)
 
         def receipt(self, call_id: str, **_kwargs: object) -> dict[str, object]:
@@ -2379,7 +2722,7 @@ async def test_shorthand_call_and_explicit_retry_with_same_call_id_execute_once(
     monkeypatch.setattr("mindroom.agent_cli.main.AgentCliClient", LocalClient)
     call_id = str(uuid4())
     try:
-        async with owner._window("bash"):
+        async with owner._window("bash") as window:
             assert (
                 await asyncio.to_thread(
                     cli_main,
@@ -2437,7 +2780,7 @@ async def test_shorthand_describe_and_nonblocking_call_do_not_wait_on_running_to
 
     class LocalClient:
         def operation(self, payload: dict[str, object]) -> dict[str, object]:
-            coro = owner.operation(window="bash", operation=parse_operation(payload))
+            coro = owner.operation(window=window, operation=parse_operation(payload))
             return asyncio.run_coroutine_threadsafe(coro, loop).result(timeout=SETTLE_TIMEOUT_SECONDS)
 
         def receipt(self, call_id: str, **_kwargs: object) -> dict[str, object]:
@@ -2445,10 +2788,10 @@ async def test_shorthand_describe_and_nonblocking_call_do_not_wait_on_running_to
 
     monkeypatch.setattr("mindroom.agent_cli.main.AgentCliClient", LocalClient)
     try:
-        async with owner._window("bash"):
+        async with owner._window("bash") as window:
             try:
                 slow_receipt = await owner.operation(
-                    window="bash",
+                    window=window,
                     operation=ToolCallOperation(
                         operation="tools.call",
                         call_id=uuid4(),
@@ -2459,7 +2802,7 @@ async def test_shorthand_describe_and_nonblocking_call_do_not_wait_on_running_to
                 async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
                     await started.wait()
                     described = await owner.operation(
-                        window="bash",
+                        window=window,
                         operation=ToolDescribeOperation(operation="tools.describe", toolkit="fast"),
                     )
                     assert (described["toolkit"], described["function"]) == ("fast", "ping")
@@ -2478,3 +2821,182 @@ async def test_shorthand_describe_and_nonblocking_call_do_not_wait_on_running_to
 
     assert (slow_done["status"], slow_done["outcome"]) == ("completed", "unblocked")
     assert (fast_done["status"], fast_done["outcome"]) == ("completed", "pong")
+
+
+@pytest.mark.asyncio
+async def test_tool_submission_waits_for_terminal_receipt_without_resubmitting(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(turn, "_MAX_LONG_POLL_WAITERS", 1)
+    release = asyncio.Event()
+    executions = []
+
+    async def query(block: bool) -> str:
+        executions.append(block)
+        if block:
+            await release.wait()
+        return "done"
+
+    owner = await _native_owner(tmp_path, [query], _allow)
+    registry = TurnToolRegistry()
+    registry.register(owner)
+    grant = owner.issue(now_ns=time.time_ns(), expires_at_ns=time.time_ns() + 10**12)
+    app = FastAPI()
+    app.include_router(router)
+    bind_agent_cli_registry(app, registry)
+    request = {"operation": "tools.call", "toolkit": "calls", "function": "query", "wait": 1}
+    try:
+        async with (
+            owner._window("batch") as window,
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://test",
+                headers={"Authorization": f"Bearer {grant.raw_token}", AGENT_CLI_WINDOW_HEADER: window},
+            ) as client,
+        ):
+            try:
+                fast = {**request, "call_id": str(uuid4()), "arguments": {"block": False}}
+                response = await client.post("/api/agent-cli/operations", json=fast)
+                response.raise_for_status()
+                assert (response.json()["status"], response.json()["outcome"]) == ("completed", "done")
+
+                slow = {**request, "call_id": str(uuid4()), "arguments": {"block": True}, "wait": 0.01}
+                response = await client.post("/api/agent-cli/operations", json=slow)
+                response.raise_for_status()
+                assert response.json()["status"] == "running"
+                with pytest.raises(CliCallConflictError):
+                    await owner.operation(parse_operation({**slow, "arguments": {"block": False}}), window=window)
+                async with asyncio.TaskGroup() as group:
+                    retry = group.create_task(owner.operation(parse_operation({**slow, "wait": 1}), window=window))
+                    await asyncio.sleep(0)  # Let the second submit enter its wait before the tool settles.
+                    assert not retry.done()
+                    # The in-flight POST uses the one waiter, so GET returns immediately without waiting.
+                    async with asyncio.timeout(0.1):
+                        assert (await owner.get_call(slow["call_id"], wait=1, window=window))["status"] == "running"
+                    release.set()
+                assert retry.result()["status"] == "completed"
+            finally:
+                release.set()
+    finally:
+        await owner.close()
+    assert executions == [False, True]
+
+
+@pytest.mark.asyncio
+async def test_raw_result_ack_releases_cap_without_forgetting_call_id(tmp_path: Path) -> None:
+    executions = 0
+
+    async def export() -> str:
+        nonlocal executions
+        executions += 1
+        return "x" * (MAX_RAW_RESULT_BYTES - 2)  # Including the surrounding quotes, exactly 8 MiB.
+
+    owner = await _native_owner(tmp_path, [export], _allow)
+
+    def operation() -> ToolCallOperation:
+        return ToolCallOperation(
+            operation="tools.call",
+            call_id=uuid4(),
+            toolkit="calls",
+            function="export",
+            raw_result=True,
+        )
+
+    async def submit(call: ToolCallOperation, window: str) -> dict[str, object]:
+        await owner.operation(call, window=window)
+        return await owner.get_call(str(call.call_id), wait=SETTLE_TIMEOUT_SECONDS, window=window)
+
+    try:
+        async with owner._window("first") as first_window, owner._window("second") as second_window:
+            first = operation()
+            receipt = await submit(first, first_window)
+            for _ in range(3):
+                assert (await submit(operation(), first_window))["result_ref"] is True
+            assert "live turn limit" in str((await submit(operation(), second_window))["outcome"])
+
+            call_id = str(first.call_id)
+            payload = owner.get_call_result(call_id, window=first_window)
+            assert len(payload) == MAX_RAW_RESULT_BYTES
+            assert owner.get_call_result(call_id, window=first_window) == payload
+            ack = parse_operation({"operation": "calls.result.ack", "call_id": call_id})
+            with pytest.raises(CliAuthenticationError):
+                await owner.operation(ack, window=second_window)
+            assert await owner.operation(ack, window=first_window) == await owner.operation(ack, window=first_window)
+            with pytest.raises(CliAuthenticationError):
+                owner.get_call_result(call_id, window=first_window)
+            assert await owner.operation(first, window=first_window) == receipt
+            assert (await submit(operation(), second_window))["result_ref"] is True
+            assert "live turn limit" in str((await submit(operation(), second_window))["outcome"])
+            assert executions == 7
+    finally:
+        await owner.close()
+
+
+@pytest.mark.asyncio
+async def test_search_keeps_the_largest_ranked_prefix_within_16_kib(tmp_path: Path, monkeypatch) -> None:
+    owner = await _native_owner(tmp_path, [], _allow)
+    items = [{"toolkit": "data", "function": str(index), "description": "match ✓\t" * 140} for index in range(100)]
+    monkeypatch.setattr(owner.catalog, "metadata", lambda _toolkit=None: items)
+    operation = ToolSearchOperation(operation="tools.search", query="match", limit=100)
+    try:
+        async with owner._window("search") as window:
+            result = await owner.operation(operation, window=window)
+            assert result["truncated"] is True
+            selected = result["items"]
+            assert 0 < len(selected) < len(items)
+            assert selected == items[: len(selected)]
+            assert len(canonical_json(result).encode()) <= 16 * 1024
+            assert len(canonical_json({**result, "items": items[: len(selected) + 1]}).encode()) > 16 * 1024
+            assert await owner.operation(operation.model_copy(update={"limit": 1}), window=window) == {
+                "items": items[:1],
+            }
+    finally:
+        await owner.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revoke_owner", [True, False], ids=["owner-revoked", "owner-unregistered"])
+async def test_waited_tool_submit_loses_authority_without_claiming_refusal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+    *,
+    revoke_owner: bool,
+) -> None:
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def write() -> str:
+        started.set()
+        await release.wait()
+        return "private result"
+
+    owner = await _native_owner(tmp_path, [write], _allow)
+    running_api.register(owner)
+    grant = owner.issue(now_ns=time.time_ns(), expires_at_ns=time.time_ns() + 10**12)
+    address = get_api_server_address()
+    assert address is not None
+    call_id = str(uuid4())
+    payload = {"operation": "tools.call", "call_id": call_id, "toolkit": "calls", "function": "write", "wait": 5}
+    try:
+        async with asyncio.timeout(6), owner._window("waited") as window:
+            shell_env = AgentCliShellEnv(address.base_url, grant.raw_token, window=window)
+            for key, value in shell_env.env().items():
+                monkeypatch.setenv(key, value)
+            client = AgentCliClient()
+            submit = asyncio.create_task(asyncio.to_thread(client.operation, payload))
+            try:
+                await started.wait()
+                if revoke_owner:
+                    owner.revoke()
+                else:
+                    running_api.unregister(owner)
+            finally:
+                release.set()
+            with pytest.raises(AgentCliUnavailableError) as exc:
+                await submit
+            assert not isinstance(exc.value, AgentCliRefusedError)
+            assert "private result" not in str(exc.value)
+            # Before admission, the same lost grant can still be reported as a definite rejection.
+            with pytest.raises(AgentCliRefusedError):
+                await asyncio.to_thread(client.operation, {**payload, "call_id": str(uuid4())})
+    finally:
+        release.set()
+        await owner.close()

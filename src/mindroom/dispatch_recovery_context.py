@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+__all__ = ["turn_dispatch_recovery_active", "turn_dispatch_recovery_scope"]
+
 _TURN_DISPATCH_RECOVERY_ACTIVE: ContextVar[bool] = ContextVar(
     "turn_dispatch_recovery_active",
     default=False,

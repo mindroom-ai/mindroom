@@ -20,6 +20,8 @@ from mindroom.tool_jobs.notices import JobNotices, job_notice_context
 from mindroom.tool_jobs.resources import ExecutionResources, bind_execution_resources, execution_resources
 from mindroom.tool_system.context_bound_streams import closing_async_stream, context_bound_async_stream
 
+__all__ = ["owned_tool_execution"]
+
 
 class _OwnedExecution(Protocol):
     def __call__[FunctionT: Callable[..., object]](self, function: FunctionT, /) -> FunctionT: ...

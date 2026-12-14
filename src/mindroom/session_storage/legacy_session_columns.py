@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 from mindroom.delegation.legacy_snapshots import rewrite_run_snapshots
 from mindroom.history.types import HistoryScope
 from mindroom.logging_config import get_logger
+from mindroom.session_storage.codec import decoded_mapping
 from mindroom.session_storage.legacy_agent_session_owners import adopt_agent_session_owners
 from mindroom.session_storage.legacy_conversion_backup import leave_write_ahead_log, write_conversion_backup
 from mindroom.session_storage.legacy_paused_runs import rewrite_paused_runs
@@ -35,7 +36,7 @@ from mindroom.session_storage.schema import (
     quote_identifier,
     table_names,
 )
-from mindroom.session_storage.store import begun, decoded_mapping
+from mindroom.sqlite_utils import begun
 
 if TYPE_CHECKING:
     import sqlite3
@@ -51,7 +52,7 @@ _SNAPSHOTS_VERSION = 5
 # The version the paused-run rewrite brings a database to (``legacy_paused_runs``).
 _PAUSED_RUNS_VERSION = 6
 # The suffix of the backup a database below layout version 4 gets before its conversion.
-BACKUP_SUFFIX = ".pre-storage-v4"
+_BACKUP_SUFFIX = ".pre-storage-v4"
 
 
 # LEGACY_COMPAT: Conversation databases below layout version 4, whose meta row names no owner.
@@ -93,7 +94,7 @@ def upgrade_layout(
         meta = quote_identifier(names.log_meta)
         if version < OWNER_VERSION:
             # The copy takes the file's size, and the conversion's rollback journal at most as much again.
-            write_conversion_backup(path, descriptors, suffix=BACKUP_SUFFIX, size_factor=2, copied_bytes=0)
+            write_conversion_backup(path, descriptors, suffix=_BACKUP_SUFFIX, size_factor=2, copied_bytes=0)
             if version < _AGENT_OWNERS_VERSION and owner.kind == "agent":
                 adopt_agent_session_owners(connection, names, owner.scope_id)
             convert_session_columns(connection, names)
@@ -218,7 +219,6 @@ def team_owner(connection: sqlite3.Connection, names: TableNames) -> HistoryScop
 
 
 __all__ = [
-    "BACKUP_SUFFIX",
     "convert_session_columns",
     "finish_layout",
     "stored_counts",

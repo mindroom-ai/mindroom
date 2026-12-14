@@ -127,11 +127,12 @@ The built-in usage instructions that `daytona`, `gmail`, `google_calendar`, and 
 ## Browse By Topic
 
 - [Execution & Coding](https://docs.mindroom.chat/tools/execution-and-coding/) - Local files, shell, Python, coding helpers, and worker-routed execution tools.
-- [Background Python Scripts](https://docs.mindroom.chat/tools/background-scripts/) - Long-running Python scripts that call the agent's tools and wake it when something changes.
-- [Workflows](https://docs.mindroom.chat/tools/workflows/) - Python scripts that run in the background, run agents, call the agent's tools, and return one report.
+- [Background Python Scripts](https://docs.mindroom.chat/tools/background-scripts/) - Keep a Python process alive after the reply to monitor streams or sockets and wake the agent.
+- [Workflows](https://docs.mindroom.chat/tools/workflows/) - Run multi-step Python jobs that call tools and agents and reuse completed steps after interruptions.
 - [Worker Computer](https://docs.mindroom.chat/tools/worker-computer/) - A visible browser in the agent's worker that the user can watch and control.
 - [Desktop Bridge](https://docs.mindroom.chat/tools/desktop/) - Operate allowlisted apps, read selected folders, and run approved commands on a local computer.
-- [Minimal Agent Mode](https://docs.mindroom.chat/tools/agent-cli/) - One Bash tool instead of full tool schemas, to cut tokens per request.
+- [Code Mode](https://docs.mindroom.chat/tools/code-mode/) - Batch and filter tool calls in inline Python in standard or minimal mode.
+- [Minimal Agent Mode](https://docs.mindroom.chat/tools/agent-cli/) - Replace full tool schemas with a minimal Bash interface that uses the agent CLI.
 - [Data & Databases](https://docs.mindroom.chat/tools/data-and-databases/) - SQL, databases, Google Docs and Drive files, spreadsheets, tabular analysis, and financial/business datasets.
 - [Web Search](https://docs.mindroom.chat/tools/web-search/) - Search engines and search APIs.
 - [Web Scraping & Browser](https://docs.mindroom.chat/tools/web-scraping-and-browser/) - Crawlers, extractors, browser automation, and page-reading tools.
@@ -140,6 +141,7 @@ The built-in usage instructions that `daytona`, `gmail`, `google_calendar`, and 
 - [Media & Content](https://docs.mindroom.chat/tools/media-and-content/) - Media processing, brand/media retrieval, and Spotify.
 - [Matrix & Attachments](https://docs.mindroom.chat/tools/matrix-and-attachments/) - Matrix-native messaging and voice messages, thread tags, resolution, snoozing, moves, summaries, stopping other agents' replies, model overrides, low-level Matrix API access, a personal agent reading Matrix as its owner, and attachment-aware workflows.
 - [Matrix Message Tool](https://docs.mindroom.chat/tools/matrix-message/) - Send, read, edit, and react to messages with `matrix_message`.
+- [Matrix Polls](https://docs.mindroom.chat/tools/polls/) - Create, read, edit, and close native Matrix polls.
 - [Agent Chat UI Actions](https://docs.mindroom.chat/tools/chat-ui/) - Bounded requests to reveal an agent computer, open Settings, open Members, or show an [interactive canvas](https://docs.mindroom.chat/canvases/) in MindRoom Chat.
 - [Messaging & Social](https://docs.mindroom.chat/tools/messaging-and-social/) - Email, chat, and social/community integrations.
 - [Project Management](https://docs.mindroom.chat/tools/project-management/) - Git hosting, issue trackers, docs platforms, per-thread work plans, and task managers.

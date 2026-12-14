@@ -11,6 +11,8 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
 
+__all__ = ["NEVER_PREAPPROVE_TOOLKITS", "build_automation_approval_config"]
+
 NEVER_PREAPPROVE_TOOLKITS = frozenset({"claude_agent", "config_manager", "scheduler"})
 
 

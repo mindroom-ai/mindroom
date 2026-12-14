@@ -7,7 +7,8 @@ import hmac
 import json
 import time
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import ValidationError
 
@@ -29,6 +30,7 @@ from mindroom.external_triggers.policy import is_source_subscriber_allowed
 from mindroom.reactive_triggers.github_pr import nudge_github_pr_watches_for_webhook
 from mindroom.reactive_triggers.matching import lookup_data_key, matches_external_event
 from mindroom.reactive_triggers.models import ExternalEventSourceSpec, TriggerEvent
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -37,9 +39,35 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.reactive_triggers.store import ReactiveTriggerStore
 
+__all__ = [
+    "EventSourceIgnoredReason",
+    "ExternalSourceAuthError",
+    "ExternalSourceBadRequestError",
+    "ExternalSourceReplayError",
+    "ExternalSourceUnavailableError",
+    "IgnoredExternalEvent",
+    "check_external_event_source_access",
+    "event_source_replay_store",
+    "fan_out_external_event",
+    "validate_subscription_against_source",
+    "verify_and_normalize_ed25519_event",
+    "verify_and_normalize_github_webhook",
+    "verify_and_normalize_hmac_webhook",
+]
+
 _MAX_GITHUB_DELIVERY_BYTES = 256
 _MAX_TITLE_CHARS = 500
 _MAX_SUMMARY_CHARS = 2000
+
+EventSourceIgnoredReason = Literal["repository_missing", "repository_not_allowed", "event_not_allowed"]
+
+
+@dataclass(frozen=True, slots=True)
+class IgnoredExternalEvent:
+    """Authenticated delivery outside the event source's scope."""
+
+    event_id: str
+    reason: EventSourceIgnoredReason
 
 
 class ExternalSourceAuthError(RuntimeError):
@@ -47,15 +75,11 @@ class ExternalSourceAuthError(RuntimeError):
 
 
 class ExternalSourceBadRequestError(RuntimeError):
-    """Raised when an external event source request is malformed or disallowed (HTTP 400 / 422)."""
+    """Raised when an external event source request is malformed (HTTP 400 / 422)."""
 
     def __init__(self, message: str, *, status_code: int = 400) -> None:
         super().__init__(message)
         self.status_code = status_code
-
-
-class ExternalSourceForbiddenError(RuntimeError):
-    """Raised when an authenticated external event violates a source access boundary (HTTP 403)."""
 
 
 class ExternalSourceReplayError(RuntimeError):
@@ -154,8 +178,8 @@ def verify_and_normalize_github_webhook(
     body: bytes,
     runtime_paths: RuntimePaths,
     now: float | None = None,
-) -> TriggerEvent:
-    """Verify a GitHub HMAC-SHA256 webhook and normalize it into a TriggerEvent."""
+) -> TriggerEvent | IgnoredExternalEvent:
+    """Verify a GitHub HMAC-SHA256 webhook and normalize it if in scope."""
     normalized_headers = {name.lower(): value for name, value in headers.items()}
 
     secret = get_secret_from_env(source.secret_env, runtime_paths=runtime_paths)
@@ -179,25 +203,12 @@ def verify_and_normalize_github_webhook(
     _verify_github_signature(normalized_headers, body=body, secret=secret)
 
     payload = _parse_json_object(body)
-    repo = _extract_allowed_github_repo(payload, source)
-    current_time = time.time() if now is None else now
-    actor = _optional_str(_mapping(payload.get("sender")).get("login"))
-
-    if gh_event == "ping":
-        return TriggerEvent(
-            source_type="external_event",
-            source_id=source_id,
-            kind="ping",
-            event_id=delivery_id,
-            timestamp=current_time,
-            actor=actor,
-            data={"repo": repo},
-        )
-
     if gh_event not in source.allowed_events:
-        msg = "GitHub event type is not allowed for this event source"
-        raise ExternalSourceBadRequestError(msg)
+        return IgnoredExternalEvent(event_id=delivery_id, reason="event_not_allowed")
 
+    repo = _extract_allowed_github_repo(payload, source, delivery_id=delivery_id)
+    if isinstance(repo, IgnoredExternalEvent):
+        return repo
     kind, data, title, summary = _normalize_github_payload(gh_event, repo, payload)
 
     return TriggerEvent(
@@ -205,8 +216,8 @@ def verify_and_normalize_github_webhook(
         source_id=source_id,
         kind=kind,
         event_id=delivery_id,
-        timestamp=current_time,
-        actor=actor,
+        timestamp=time.time() if now is None else now,
+        actor=_optional_str(_mapping(payload.get("sender")).get("login")),
         title=title,
         summary=summary,
         data=data,
@@ -223,8 +234,8 @@ def verify_and_normalize_ed25519_event(
     replay_store: DeliveryReplayStore,
     now: float | None = None,
     method: str = "POST",
-) -> TriggerEvent:
-    """Verify an Ed25519-signed event source request, enforce nonce replay, and normalize it."""
+) -> TriggerEvent | IgnoredExternalEvent:
+    """Verify an Ed25519-signed event, claim its nonce, and normalize it if in scope."""
     current_time = time.time() if now is None else now
 
     try:
@@ -269,15 +280,15 @@ def verify_and_normalize_ed25519_event(
         msg = "Invalid event source payload"
         raise ExternalSourceBadRequestError(msg, status_code=422)
 
+    event_id = payload.event_id or signature_headers.nonce
     if source.allowed_kinds and payload.kind not in source.allowed_kinds:
-        msg = "Event kind is not allowed for this event source"
-        raise ExternalSourceBadRequestError(msg, status_code=422)
+        return IgnoredExternalEvent(event_id=event_id, reason="event_not_allowed")
 
     return TriggerEvent(
         source_type="external_event",
         source_id=source_id,
         kind=payload.kind,
-        event_id=payload.event_id or signature_headers.nonce,
+        event_id=event_id,
         timestamp=current_time,
         title=payload.title,
         text=payload.message,
@@ -293,8 +304,8 @@ def verify_and_normalize_hmac_webhook(
     body: bytes,
     runtime_paths: RuntimePaths,
     now: float | None = None,
-) -> TriggerEvent:
-    """Verify a generic HMAC-SHA256 webhook and normalize it into a TriggerEvent."""
+) -> TriggerEvent | IgnoredExternalEvent:
+    """Verify a generic HMAC-SHA256 webhook and normalize it if in scope."""
     normalized_headers = {name.lower(): value for name, value in headers.items()}
 
     secret = get_secret_from_env(source.secret_env, runtime_paths=runtime_paths)
@@ -324,14 +335,12 @@ def verify_and_normalize_hmac_webhook(
             raise ExternalSourceBadRequestError(msg)
         resolved_kind = raw_kind.strip()
 
-    if source.allowed_kinds and resolved_kind not in source.allowed_kinds:
-        msg = "Event kind is not allowed for this event source"
-        raise ExternalSourceBadRequestError(msg)
-
     event_id = _resolve_hmac_event_id(normalized_headers, source=source, payload=payload, body=body)
     if len(event_id.encode("utf-8")) > _MAX_GITHUB_DELIVERY_BYTES:
         msg = "Event ID exceeds maximum length"
         raise ExternalSourceBadRequestError(msg)
+    if source.allowed_kinds and resolved_kind not in source.allowed_kinds:
+        return IgnoredExternalEvent(event_id=event_id, reason="event_not_allowed")
 
     return TriggerEvent(
         source_type="external_event",
@@ -359,9 +368,13 @@ def fan_out_external_event(
     on_github_pr_nudged: Callable[[], None] | None = None,
 ) -> int:
     """Enqueue deduplicated firings for all matching, authorized, unexpired rules subscribed to source_id."""
-    if isinstance(source, GitHubEventSourceConfig) and event.kind == "ping" and "ping" not in source.allowed_events:
-        return 0
     current_time = time.time() if now is None else now
+    verified_event = event.model_copy(
+        update={
+            "verified_source_kind": source.kind,
+            "denied_capabilities": tuple(sorted({AUTOMATION_WRITE_CAPABILITY, *event.denied_capabilities})),
+        },
+    )
     matched_count = 0
     for rule in store.list_active_external_rules(source_id, current_time, registered=False):
         assert isinstance(rule.source, ExternalEventSourceSpec)
@@ -369,9 +382,14 @@ def fan_out_external_event(
             continue
         if not matches_external_event(rule.source, event):
             continue
-        if store.enqueue_firing(rule.trigger_id, event.event_id, event, expected_rule_uid=rule.rule_uid):
+        if store.enqueue_firing(
+            rule.trigger_id,
+            verified_event.event_id,
+            verified_event,
+            expected_rule_uid=rule.rule_uid,
+        ):
             matched_count += 1
-    repo = event.data.get("repo") if event.kind != "ping" else None
+    repo = event.data.get("repo") if event.kind.split(".", 1)[0] != "ping" else None
     if isinstance(source, GitHubEventSourceConfig) and isinstance(repo, str) and repo:
         nudged = nudge_github_pr_watches_for_webhook(
             source_id=source_id,
@@ -450,11 +468,21 @@ def _parse_json_object(body: bytes, *, source_label: str = "GitHub webhook") -> 
     return parsed
 
 
-def _extract_allowed_github_repo(payload: Mapping[str, Any], source: GitHubEventSourceConfig) -> str:
-    repository = _mapping(payload.get("repository"))
+def _extract_allowed_github_repo(
+    payload: Mapping[str, Any],
+    source: GitHubEventSourceConfig,
+    *,
+    delivery_id: str,
+) -> str | IgnoredExternalEvent:
+    repository = payload.get("repository")
+    if repository is None:
+        return IgnoredExternalEvent(event_id=delivery_id, reason="repository_missing")
+    if not isinstance(repository, Mapping):
+        msg = "Invalid repository in GitHub webhook payload"
+        raise ExternalSourceBadRequestError(msg)
     repo = _optional_str(repository.get("full_name"))
     if repo is None:
-        msg = "Missing repository.full_name in GitHub webhook payload"
+        msg = "Missing or invalid repository.full_name in GitHub webhook payload"
         raise ExternalSourceBadRequestError(msg)
     repo_lower = repo.lower()
     canonical_repo = next(
@@ -462,17 +490,20 @@ def _extract_allowed_github_repo(payload: Mapping[str, Any], source: GitHubEvent
         None,
     )
     if canonical_repo is None:
-        msg = "Repository is not allowed for this event source"
-        raise ExternalSourceForbiddenError(msg)
+        return IgnoredExternalEvent(event_id=delivery_id, reason="repository_not_allowed")
     return canonical_repo
 
 
-_REQUIRED_GITHUB_OBJECT_KEYS: dict[str, str] = {
-    "pull_request": "pull_request",
-    "pull_request_review": "review",
-    "issues": "issue",
-    "release": "release",
-    "check_suite": "check_suite",
+_REQUIRED_GITHUB_OBJECT_KEYS: dict[str, tuple[str, ...]] = {
+    "pull_request": ("pull_request",),
+    "pull_request_review": ("review",),
+    "pull_request_review_comment": ("pull_request", "comment"),
+    "issues": ("issue",),
+    "issue_comment": ("issue", "comment"),
+    "release": ("release",),
+    "check_run": ("check_run",),
+    "check_suite": ("check_suite",),
+    "workflow_run": ("workflow_run",),
 }
 
 
@@ -481,10 +512,10 @@ def _normalize_github_payload(
     repo: str,
     payload: Mapping[str, Any],
 ) -> tuple[str, dict[str, str | int | bool], str | None, str | None]:
-    required_key = _REQUIRED_GITHUB_OBJECT_KEYS.get(gh_event)
-    if required_key is not None and not isinstance(payload.get(required_key), dict):
-        msg = f"Missing or invalid {required_key!r} object for GitHub {gh_event!r} webhook"
-        raise ExternalSourceBadRequestError(msg)
+    for key in _REQUIRED_GITHUB_OBJECT_KEYS.get(gh_event, ()):
+        if not isinstance(payload.get(key), dict):
+            msg = f"Missing or invalid {key!r} object for GitHub {gh_event!r} webhook"
+            raise ExternalSourceBadRequestError(msg)
     action = _optional_str(payload.get("action"))
     normalizer = _GITHUB_EVENT_NORMALIZERS.get(gh_event)
     if normalizer is not None:
@@ -551,6 +582,31 @@ def _normalize_pull_request_review(
     return kind, data, title, summary
 
 
+def _normalize_pull_request_review_comment(
+    repo: str,
+    action: str | None,
+    payload: Mapping[str, Any],
+) -> tuple[str, dict[str, str | int | bool], str | None, str | None]:
+    pr = _mapping(payload.get("pull_request"))
+    comment = _mapping(payload.get("comment"))
+    kind = f"pull_request_review_comment.{action}" if action else "pull_request_review_comment"
+    data = _clean_data(
+        {
+            "repo": repo,
+            "number": _optional_int(pr.get("number")),
+            "action": action,
+            "author": _mapping(comment.get("user")).get("login"),
+            "comment_id": _optional_int(comment.get("id")),
+            "review_id": _optional_int(comment.get("pull_request_review_id")),
+            "path": comment.get("path"),
+            "url": comment.get("html_url") or pr.get("html_url"),
+        },
+    )
+    title = _clip_text(pr.get("title"), _MAX_TITLE_CHARS)
+    summary = _clip_text(comment.get("body"), _MAX_SUMMARY_CHARS)
+    return kind, data, title, summary
+
+
 def _normalize_issues(
     repo: str,
     action: str | None,
@@ -569,6 +625,30 @@ def _normalize_issues(
     )
     title = _clip_text(issue.get("title"), _MAX_TITLE_CHARS)
     summary = _clip_text(issue.get("body"), _MAX_SUMMARY_CHARS)
+    return kind, data, title, summary
+
+
+def _normalize_issue_comment(
+    repo: str,
+    action: str | None,
+    payload: Mapping[str, Any],
+) -> tuple[str, dict[str, str | int | bool], str | None, str | None]:
+    issue = _mapping(payload.get("issue"))
+    comment = _mapping(payload.get("comment"))
+    kind = f"issue_comment.{action}" if action else "issue_comment"
+    data = _clean_data(
+        {
+            "repo": repo,
+            "number": _optional_int(issue.get("number")),
+            "action": action,
+            "author": _mapping(comment.get("user")).get("login"),
+            "comment_id": _optional_int(comment.get("id")),
+            "is_pull_request": isinstance(issue.get("pull_request"), Mapping),
+            "url": comment.get("html_url") or issue.get("html_url"),
+        },
+    )
+    title = _clip_text(issue.get("title"), _MAX_TITLE_CHARS)
+    summary = _clip_text(comment.get("body"), _MAX_SUMMARY_CHARS)
     return kind, data, title, summary
 
 
@@ -594,6 +674,50 @@ def _normalize_release(
     return kind, data, title, summary
 
 
+def _first_pull_request_number(pull_requests: object) -> int | None:
+    if not isinstance(pull_requests, list):
+        return None
+    for pull_request in pull_requests:
+        number = _optional_int(_mapping(pull_request).get("number"))
+        if number is not None:
+            return number
+    return None
+
+
+def _normalize_check_run(
+    repo: str,
+    action: str | None,
+    payload: Mapping[str, Any],
+) -> tuple[str, dict[str, str | int | bool], str | None, str | None]:
+    cr = _mapping(payload.get("check_run"))
+    kind = f"check_run.{action}" if action else "check_run"
+    check_suite = _mapping(cr.get("check_suite"))
+    data = _clean_data(
+        {
+            "repo": repo,
+            "id": _optional_int(cr.get("id")),
+            "action": action,
+            "status": cr.get("status"),
+            "conclusion": cr.get("conclusion"),
+            "branch": check_suite.get("head_branch"),
+            "sha": cr.get("head_sha"),
+            "check_suite_id": _optional_int(check_suite.get("id")),
+            "number": _first_pull_request_number(cr.get("pull_requests")),
+            "url": cr.get("html_url") or cr.get("url"),
+        },
+    )
+    output = _mapping(cr.get("output"))
+    # Check names can include expression values such as PR titles, so they stay untrusted text.
+    check_name = _optional_str(cr.get("name"))
+    output_title = _optional_str(output.get("title"))
+    title = _clip_text(check_name or output_title, _MAX_TITLE_CHARS)
+    summary = _clip_text(
+        output.get("summary") or (output_title if check_name else None),
+        _MAX_SUMMARY_CHARS,
+    )
+    return kind, data, title, summary
+
+
 def _normalize_check_suite(
     repo: str,
     action: str | None,
@@ -614,6 +738,34 @@ def _normalize_check_suite(
         },
     )
     title = _clip_text(_mapping(cs.get("head_commit")).get("message"), _MAX_TITLE_CHARS)
+    return kind, data, title, None
+
+
+def _normalize_workflow_run(
+    repo: str,
+    action: str | None,
+    payload: Mapping[str, Any],
+) -> tuple[str, dict[str, str | int | bool], str | None, str | None]:
+    run = _mapping(payload.get("workflow_run"))
+    kind = f"workflow_run.{action}" if action else "workflow_run"
+    data = _clean_data(
+        {
+            "repo": repo,
+            "id": run.get("id"),
+            "action": action,
+            "workflow": _mapping(payload.get("workflow")).get("path") or run.get("path"),
+            "event": run.get("event"),
+            "status": run.get("status"),
+            "conclusion": run.get("conclusion"),
+            "branch": run.get("head_branch"),
+            "sha": run.get("head_sha"),
+            "run_number": run.get("run_number"),
+            "actor": _mapping(run.get("triggering_actor")).get("login") or _mapping(run.get("actor")).get("login"),
+            "url": run.get("html_url"),
+        },
+    )
+    # The run name can carry workflow_dispatch inputs, so it stays untrusted text.
+    title = _clip_text(run.get("display_title") or run.get("name"), _MAX_TITLE_CHARS)
     return kind, data, title, None
 
 
@@ -649,6 +801,10 @@ def _optional_str(value: object) -> str | None:
     return stripped or None
 
 
+def _optional_int(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
 def _clip_text(value: object, max_chars: int) -> str | None:
     if not isinstance(value, str) or not value:
         return None
@@ -665,8 +821,12 @@ _GITHUB_EVENT_NORMALIZERS: dict[
 ] = {
     "pull_request": _normalize_pull_request,
     "pull_request_review": _normalize_pull_request_review,
+    "pull_request_review_comment": _normalize_pull_request_review_comment,
     "issues": _normalize_issues,
+    "issue_comment": _normalize_issue_comment,
     "release": _normalize_release,
+    "check_run": _normalize_check_run,
     "check_suite": _normalize_check_suite,
+    "workflow_run": _normalize_workflow_run,
     "push": _normalize_push,
 }

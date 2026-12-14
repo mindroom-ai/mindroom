@@ -7,11 +7,14 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
+from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from tests.support.postgres import ensure_docker_library_image
 from tests.test_helm_instance_worker_isolation import _init_container, _render_chart, _resource, _values_files
 
 if TYPE_CHECKING:
@@ -48,6 +51,37 @@ def bundle_inits(tmp_path_factory: pytest.TempPathFactory) -> dict[str, dict[str
     return {name: _init_container(deployment, f"content-bundle-{name}") for name in ("sync", "keep", "seeded")}
 
 
+@cache
+def _busybox_ignores_path(busybox: str) -> bool:
+    """Detect applets that resolve internally even when PATH has no executables."""
+    with tempfile.TemporaryDirectory() as empty_dir:
+        probes = (
+            [busybox, "sh", "-c", "command -v find"],
+            [busybox, "find", empty_dir, "-prune", "-exec", "stat", "{}", "+"],
+        )
+        return any(
+            subprocess.run(probe, env={"PATH": empty_dir}, capture_output=True, check=False).returncode == 0
+            for probe in probes
+        )
+
+
+@pytest.mark.parametrize("ignores_path", ["sh", "find", None], ids=["shell", "find-exec", "respects-path"])
+def test_busybox_ignores_path(tmp_path: Path, ignores_path: str | None) -> None:
+    """Either applet bypassing PATH makes BusyBox unsuitable for the isolated tool fixture."""
+    busybox = tmp_path / "busybox"
+    busybox.write_text(
+        "#!/bin/sh\n"
+        f'[ "$1" != "{ignores_path}" ] || exit 0\n'
+        'case "$1" in\n'
+        '    sh) shift; exec /bin/sh "$@" ;;\n'
+        '    find) exec stat "$2" ;;\n'
+        "esac\n",
+    )
+    busybox.chmod(0o755)
+
+    assert _busybox_ignores_path(str(busybox)) is (ignores_path is not None)
+
+
 @pytest.fixture(params=["gnu", "busybox"])
 def tool_dir(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory) -> Path:
     """Return a PATH directory holding only _TOOLS, linked to the system's tools or to BusyBox applets."""
@@ -58,6 +92,11 @@ def tool_dir(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFa
             if os.environ.get("CI"):
                 pytest.fail("busybox must be installed in CI, where the pytest workflow installs it")
             pytest.skip("busybox is not installed")
+        if _busybox_ignores_path(busybox):
+            message = "BusyBox ignores PATH overrides; replace busybox-static with the non-static busybox package."
+            if os.environ.get("CI"):
+                pytest.fail(message, pytrace=False)
+            pytest.skip(message)
         tools = dict.fromkeys(_TOOLS, busybox)
     else:
         if not sys.platform.startswith("linux"):
@@ -381,7 +420,7 @@ def test_sync_fills_directories_that_end_up_read_only_without_root(
         assert _snapshot(target) == _snapshot(source)
 
 
-_BUSYBOX_IMAGE = "mirror.gcr.io/library/busybox:1.36"
+_BUSYBOX_IMAGE = "busybox:1.36"
 # Runs as root in the bundle image: builds a root-owned bundle, then starts the init twice as nobody, as a pod whose
 # securityContext sets a non-root user does, and compares the trees.
 _NON_ROOT_INIT = """
@@ -417,9 +456,10 @@ def test_a_non_root_init_copies_a_root_owned_bundle_without_ownership_errors(
     if docker is None or subprocess.run([docker, "info"], check=False, capture_output=True).returncode:
         pytest.skip("Docker is required to run the init in a BusyBox bundle image")
 
+    image = ensure_docker_library_image(docker, _BUSYBOX_IMAGE)
     completed = subprocess.run(
         # --quiet keeps a first pull's progress off stderr.
-        [docker, "run", "--rm", "--quiet", "-i", _BUSYBOX_IMAGE, "sh", "-c", _NON_ROOT_INIT],
+        [docker, "run", "--rm", "--quiet", "-i", image, "sh", "-c", _NON_ROOT_INIT],
         input=bundle_inits["sync"]["args"][0],
         check=False,
         capture_output=True,

@@ -1,10 +1,11 @@
 """The participation check of a reply, run before its first model request.
 
-An agent that already took part in a thread decides whether to reply again. The decision is asked of the configured
-judgment backend first, which reads tool calls and files as placeholders; when that backend abstains or cannot read
-the conversation, the reply's own model answers a decision request: the reply's request with the decision prompt
-appended to its exact messages and tool selection disabled, so the decision carries the reply's tools and settings,
-such as deferred tool search and native compaction, and the provider's prompt cache serves the reply that follows.
+An agent that already took part in a thread decides whether to reply again. The configured judgment backend usually
+goes first and reads tool calls and files as placeholders. The reply model judges if no backend can decide, or first
+if compaction hid the assistant's prior replies. If that first check fails, the configured backend can still judge
+readable messages after the summary, but never sees the summary itself.
+The reply-model check appends a decision prompt to the reply's exact messages and disables tool selection. It keeps
+the reply's tools and settings so the provider's prompt cache can serve the reply that follows.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from mindroom.agent_loop.model_loop import EndRun, SendRequest
+from mindroom.ai_policy import AIPolicyError
 from mindroom.attachments.storage import (
     OMITTED_INLINE_FILES_HEADING,
     OMITTED_INLINE_FILES_PATTERN,
@@ -28,14 +30,14 @@ from mindroom.hooks.enrichment import render_transient_context
 from mindroom.json_utils import object_with_unique_keys
 from mindroom.judgment.state import JudgmentMessage
 from mindroom.llm.media import rendered_label
-from mindroom.llm.messages import Message, is_media_follow_up
+from mindroom.llm.messages import Message, is_consumable_runtime_event, is_media_follow_up, is_queued_notice_message
 from mindroom.llm.provider import complete, count_turn_usage
 from mindroom.logging_config import get_logger
-from mindroom.memory import strip_user_turn_time_prefix
+from mindroom.memory.prompting import strip_user_turn_time_prefix
 from mindroom.participation import PARTICIPATION_QUESTION, ParticipationDecision
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Awaitable, Callable, Sequence
 
     from mindroom.agent_loop.model_loop import BeforeRequestHook, LoopState, RequestDecision
     from mindroom.llm.provider import ModelProvider
@@ -53,7 +55,7 @@ _DECISION_INSTRUCTION = (
 )
 
 
-def parse_decision(content: str) -> ParticipationDecision:
+def _parse_decision(content: str) -> ParticipationDecision:
     """Accept one decision object with prose or fences, rejecting ambiguous output."""
     decoder = json.JSONDecoder(object_pairs_hook=object_with_unique_keys)
     values = []
@@ -125,26 +127,43 @@ def _used(names: Sequence[object]) -> str:
     return f"[used tools: {', '.join(name for name in names if isinstance(name, str))}]"
 
 
-def _external_decision_messages(messages: Sequence[Message]) -> tuple[JudgmentMessage, ...] | str:
-    """Project room text with tool calls and files as placeholders, or say why the reply model must judge."""
-    conversation = [
+def _external_decision_messages(messages: Sequence[Message]) -> tuple[tuple[JudgmentMessage, ...] | str, bool]:
+    """Return judge-safe text or why it cannot be sent, and whether compaction hid the last assistant reply."""
+    conversation: list[Message] = []
+    post_compaction_start: int | None = None
+    for message in messages:
+        # A compaction summary may retell tool results. Only the reply model can use it to tell what was already said.
+        if is_compaction_summary(message):
+            post_compaction_start = len(conversation)
+            continue
+        if (
+            message.role not in {"user", "assistant"}
+            or message.is_turn_context
+            or is_media_follow_up(message)
+            or is_consumable_runtime_event(message)
+            or is_queued_notice_message(message)
+        ):
+            continue
         # The agent's own thread message, which the reply model reads as a tagged message, is the assistant's here.
-        spoken_message(message)
-        for message in messages
-        # A compaction summary retells earlier tool results, and a media follow-up is the loop's, not a person's.
-        if message.role in {"user", "assistant"}
-        and not message.is_turn_context
-        and not is_compaction_summary(message)
-        and not is_media_follow_up(message)
-    ]
+        spoken = spoken_message(message)
+        conversation.append(spoken)
+        if spoken.role == "assistant":
+            post_compaction_start = None
+    if post_compaction_start is not None:
+        # If the reply model cannot decide, the judge needs real messages after the last summary, not stale ones.
+        conversation = conversation[post_compaction_start:]
     # The judge reads the last eight messages, counting a run of agent messages, such as one reply's tool calls, as one.
     starts = [
         index
         for index, message in enumerate(conversation)
         if index == 0 or message.role == "user" or conversation[index - 1].role == "user"
     ]
-    conversation = conversation[starts[-8] if len(starts) >= 8 else 0 :]
-    projected = []
+    projected = _project_external_decision_messages(conversation[starts[-8] if len(starts) >= 8 else 0 :])
+    return projected, post_compaction_start is not None
+
+
+def _project_external_decision_messages(conversation: Sequence[Message]) -> tuple[JudgmentMessage, ...] | str:
+    projected: list[JudgmentMessage] = []
     for message in conversation:
         if not isinstance(message.content, str | None):
             # Content blocks can hold media or provider data no placeholder describes.
@@ -188,57 +207,90 @@ def _external_decision_messages(messages: Sequence[Message]) -> tuple[JudgmentMe
     return tuple(projected)
 
 
-async def _request_decision(model: ModelProvider, gate: ParticipationGate, state: LoopState) -> ParticipationDecision:
+async def _request_decision(
+    model: ModelProvider,
+    gate: ParticipationGate,
+    state: LoopState,
+    judgment_model: Callable[[], Awaitable[ModelProvider]] | None,
+) -> ParticipationDecision:
+    instructions = gate.instructions if gate.live_instructions is None else gate.live_instructions()
+    if instructions is None:
+        return ParticipationDecision(action="error", reason="participation_disabled")
     fallback = "no_judgment_backend"
-    if gate.decider is not None:
-        conversation = _external_decision_messages(state.messages)
-        outcome = conversation if isinstance(conversation, str) else await gate.decider(conversation)
-        if isinstance(outcome, ParticipationDecision):
-            logger.info("Participation judged", judge="decisions")
-            return outcome
-        fallback = outcome
+    compacted_conversation: tuple[JudgmentMessage, ...] = ()
+    decider = gate.decider
+    if decider is not None:
+        conversation, compacted_without_assistant_reply = _external_decision_messages(state.messages)
+        if isinstance(conversation, str):
+            fallback = conversation
+        elif compacted_without_assistant_reply:
+            fallback = "compacted_history"
+            compacted_conversation = conversation
+        else:
+            outcome = await decider(conversation)
+            if isinstance(outcome, ParticipationDecision):
+                logger.info("Participation judged", judge="decisions")
+                return outcome
+            fallback = outcome
     logger.info("Participation judged", judge="reply_model", fallback=fallback)
-    return await _reply_model_decision(model, gate, state)
+    decision = await _reply_model_decision(model, instructions, state, judgment_model)
+    # The configured judge checks its own AI policy, even if the reply model was denied for judgment.
+    if decider is not None and compacted_conversation and decision.action == "error":
+        outcome = await decider(compacted_conversation)
+        if isinstance(outcome, ParticipationDecision):
+            logger.info("Participation judged", judge="decisions", fallback=decision.reason)
+            return outcome
+    return decision
 
 
 async def _reply_model_decision(
     model: ModelProvider,
-    gate: ParticipationGate,
+    instructions: str,
     state: LoopState,
+    judgment_model: Callable[[], Awaitable[ModelProvider]] | None,
 ) -> ParticipationDecision:
     prompt = _DECISION_INSTRUCTION
-    if gate.instructions:
-        prompt += f"\nAgent participation guidance:\n{gate.instructions}"
+    if instructions:
+        prompt += f"\nAgent participation guidance:\n{instructions}"
     decision_messages = [deepcopy(message) for message in state.messages]
     decision_messages.append(Message(role="user", content=render_transient_context([prompt])))
     try:
+        if judgment_model is not None:
+            model = await judgment_model()
         turn = await complete(
             model,
-            replace(state.request(decision_messages), tool_choice="none"),
+            replace(state.request(decision_messages), tool_choice="none", tool_free_text=False),
         )
         assert state.record.metrics is not None
         count_turn_usage(state.record.metrics, turn, model.identity)
         if turn.tool_calls or not isinstance(turn.message.content, str):
             return ParticipationDecision(action="error", reason="invalid_decision")
-        return parse_decision(turn.message.content)
+        return _parse_decision(turn.message.content)
+    except AIPolicyError:
+        return ParticipationDecision(action="error", reason="policy_blocked")
     except Exception as error:
         logger.exception("Participation decision failed", error_type=type(error).__name__)
         return ParticipationDecision(action="error", reason="decision_failed")
 
 
-def participation_hook(gate: ParticipationGate, model: ModelProvider) -> BeforeRequestHook:
+def participation_hook(
+    gate: ParticipationGate,
+    model: ModelProvider,
+    *,
+    judgment_model: Callable[[], Awaitable[ModelProvider]] | None = None,
+) -> BeforeRequestHook:
     """Return the pre-request hook that ends the run before its first request when the gate decides to stay silent.
 
     The gate decides once per reply, so the hook sends every later request unchecked. A cancelled decision keeps its
-    cancellation: the run is stopped, not silenced.
+    cancellation: the run is stopped, not silenced. A live opt-out silences an undecided gate without asking a model.
     """
 
     async def hook(state: LoopState) -> RequestDecision:
-        if await gate.check(lambda: _request_decision(model, gate, state)):
+        if await gate.check(lambda: _request_decision(model, gate, state, judgment_model)):
             return SendRequest()
         return EndRun()
 
     return hook
 
 
-__all__ = ["parse_decision", "participation_hook"]
+__all__ = ["participation_hook"]

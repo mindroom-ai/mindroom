@@ -15,11 +15,12 @@ from mindroom.matrix.thread_forks import (
     _ThreadForkReference,
     fork_parent_scopes,
     fork_reference,
+    has_deferred_cross_room_fork,
     thread_fork_reference,
     with_fork_prefix,
 )
 from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_history_result
-from tests.conftest import make_visible_message
+from tests.support.turn_mocks import make_visible_message
 
 _ROOM = "!room:localhost"
 _ROOM_A = "!roomA:localhost"
@@ -103,6 +104,16 @@ def test_reference_parses_event_ids_and_validates_optional_room_id() -> None:
 
     for bad_room_id in (None, "", "!", "#alias:localhost", "!bad room:localhost", " !room:localhost", "!room\n", 123):
         assert thread_fork_reference(_fork_content("$p", "$p2", room_id=bad_room_id)) is None
+
+
+@pytest.mark.parametrize("field", ["thread_id", "event_id", "room_id"])
+@pytest.mark.parametrize("suffix", ["\x00", "\ud800", "a" * 5_000], ids=["nul", "surrogate", "overlong"])
+def test_reference_rejects_unstorable_ids(field: str, suffix: str) -> None:
+    """A fork cannot direct a journal lookup to an unstorable ID."""
+    reference = {"thread_id": "$parent", "event_id": "$cut", "room_id": _ROOM_A}
+    reference[field] += suffix
+
+    assert thread_fork_reference({FORK_CONTENT_KEY: reference}) is None
 
 
 @pytest.mark.asyncio
@@ -252,7 +263,7 @@ async def test_cross_room_denied_stops_cleanly_without_reading_or_degrading() ->
 
 @pytest.mark.asyncio
 async def test_cross_room_deferred_marks_history_degraded_without_reading() -> None:
-    """DEFERRED decision marks the snapshot degraded and incomplete so dispatch upgrades to STRICT."""
+    """A nonblocking read that asks for cross-room history cannot claim it is complete."""
     read = _reader({(_ROOM_A, "$p"): _thread("$p", ["$p1"])})
     fork = _thread("$f", ["$f1"], (_ROOM_A, "$p", "$p1"))
     defer = AsyncMock(return_value=CrossRoomForkDecision.DEFERRED)
@@ -269,6 +280,31 @@ async def test_cross_room_deferred_marks_history_degraded_without_reading() -> N
     assert is_thread_history_degraded(result)
     assert not result.is_full_history
     read.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_local_only_history_keeps_same_room_prefix_before_crossing_a_room_boundary() -> None:
+    """Intentional deferral leaves complete local history usable without calling the authorization gate."""
+    read = _reader({(_ROOM_B, "$p"): _thread("$p", ["$p1"], (_ROOM_A, "$foreign", "$foreign"))})
+    authorize = AsyncMock()
+
+    result = await with_fork_prefix(
+        _thread("$f", ["$f1"], ("$p", "$p1")),
+        room_id=_ROOM_B,
+        thread_id="$f",
+        read_thread=read,
+        authorize_cross_room=authorize,
+        include_cross_room_forks=False,
+        logger=MagicMock(),
+    )
+
+    assert _ids(result) == ["$p", "$p1", "$f", "$f1"]
+    assert result.is_full_history
+    assert not is_thread_history_degraded(result)
+    assert result.diagnostics["cross_room_fork_deferred"] is True
+    assert has_deferred_cross_room_fork(result)
+    read.assert_awaited_once_with(_ROOM_B, "$p")
+    authorize.assert_not_awaited()
 
 
 @pytest.mark.asyncio

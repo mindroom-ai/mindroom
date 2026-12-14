@@ -8,15 +8,13 @@ from typing import Any, Literal
 TaskCancelSource = Literal["user_stop", "sync_restart"]
 CancelSource = Literal["user_stop", "sync_restart", "interrupted"]
 USER_STOP_CANCEL_MSG = "user_stop"
-SYNC_RESTART_CANCEL_MSG = "sync_restart"
+_SYNC_RESTART_CANCEL_MSG = "sync_restart"
 
 __all__ = [
-    "SYNC_RESTART_CANCEL_MSG",
     "USER_STOP_CANCEL_MSG",
     "CancelSource",
     "TaskCancelSource",
     "cancel_failure_reason",
-    "cancel_message_for_source",
     "classify_cancel_source",
     "current_task_is_process_shutdown",
     "request_task_cancel",
@@ -27,12 +25,12 @@ __all__ = [
 _PROCESS_SHUTDOWN_TASKS: set[asyncio.Task[Any]] = set()
 
 
-def cancel_message_for_source(cancel_source: TaskCancelSource | None) -> str | None:
+def _cancel_message_for_source(cancel_source: TaskCancelSource | None) -> str | None:
     """Return asyncio task-cancel message for one typed source."""
     if cancel_source == "user_stop":
         return USER_STOP_CANCEL_MSG
     if cancel_source == "sync_restart":
-        return SYNC_RESTART_CANCEL_MSG
+        return _SYNC_RESTART_CANCEL_MSG
     return None
 
 
@@ -40,7 +38,7 @@ def task_cancel_source_from_message(cancel_msg: str | None) -> TaskCancelSource 
     """Return typed task-cancel source for legacy cancel-message plumbing."""
     if cancel_msg == USER_STOP_CANCEL_MSG:
         return "user_stop"
-    if cancel_msg == SYNC_RESTART_CANCEL_MSG:
+    if cancel_msg == _SYNC_RESTART_CANCEL_MSG:
         return "sync_restart"
     return None
 
@@ -58,7 +56,7 @@ def request_task_cancel(
     if process_shutdown and task not in _PROCESS_SHUTDOWN_TASKS:
         _PROCESS_SHUTDOWN_TASKS.add(task)
         task.add_done_callback(_PROCESS_SHUTDOWN_TASKS.discard)
-    task.cancel(msg=cancel_message_for_source(cancel_source))
+    task.cancel(msg=_cancel_message_for_source(cancel_source))
 
 
 def current_task_is_process_shutdown() -> bool:

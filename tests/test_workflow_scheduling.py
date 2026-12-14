@@ -16,7 +16,7 @@ from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, RouterConfig
 from mindroom.constants import ORIGINAL_SENDER_KEY
 from mindroom.entity_resolution import entity_identity_registry
-from mindroom.hooks import HookRegistry, HookRegistryState
+from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, MatrixDeliveryFailure, MatrixDeliveryFailureKind
 from mindroom.message_target import MessageTarget
 from mindroom.scheduling.executor import execute_scheduled_workflow, send_scheduled_failure_notice
@@ -33,14 +33,14 @@ from mindroom.scheduling.tasks import (
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
-from tests.conftest import (
+from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
     make_relation_lookup,
     runtime_paths_for,
     test_runtime_paths,
 )
-from tests.identity_helpers import persist_entity_accounts
 from tests.scheduling_helpers import serve_task_state_events
 
 

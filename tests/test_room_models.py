@@ -28,9 +28,9 @@ from mindroom.thread_models import set_thread_model_override
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.turn_model import ModelScope, resolve_turn_model
 from tests.authorization_helpers import make_test_command_handler_context
-from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.room_settings_helpers import RoomStateHomeserver, set_room_model_override
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -343,7 +343,7 @@ async def test_runtime_room_override_selects_router_model(tmp_path: Path) -> Non
     )
     selected_models: list[str] = []
 
-    def load_model(_config: Config, _runtime_paths: object, model_name: str) -> ScriptedModel:
+    def load_model(_config: Config, _runtime_paths: object, model_name: str, **_kwargs: object) -> ScriptedModel:
         selected_models.append(model_name)
         return ScriptedModel([answer(json.dumps({"entity_name": "assistant", "reasoning": "Only candidate"}))])
 
@@ -361,7 +361,8 @@ async def test_runtime_room_override_selects_router_model(tmp_path: Path) -> Non
     assert selected_models == ["large"]
 
 
-def test_runtime_model_precedence_applies_to_materialized_team_members(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_runtime_model_precedence_applies_to_materialized_team_members(tmp_path: Path) -> None:
     """Team members must use room defaults while retaining higher-priority thread choices."""
     context = _room_model_context(tmp_path, AsyncMock())
     set_room_model_override(
@@ -370,7 +371,7 @@ def test_runtime_model_precedence_applies_to_materialized_team_members(tmp_path:
         model_name="large",
     )
 
-    members = resolve_exact_team_members(
+    members = await resolve_exact_team_members(
         ["assistant"],
         config=context.config,
         runtime_paths=context.runtime_paths,
@@ -403,7 +404,7 @@ def test_runtime_model_precedence_applies_to_materialized_team_members(tmp_path:
         entity_names=("assistant",),
         config=context.config,
     )
-    thread_members = resolve_exact_team_members(
+    thread_members = await resolve_exact_team_members(
         ["assistant"],
         config=context.config,
         runtime_paths=context.runtime_paths,

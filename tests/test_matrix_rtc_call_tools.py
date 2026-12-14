@@ -4,34 +4,39 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import os
 import threading
 import time
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
+import nio
 import pytest
 
 from mindroom.agent_loop.build import AgentBuild, AgentSurface, prompt_for_turn
-from mindroom.agent_loop.prompt import MARKDOWN_OUTPUT_FORMAT, MATRIX_MARKDOWN_OUTPUT_FORMAT, PromptSpec
+from mindroom.agent_loop.prompt import _MATRIX_MARKDOWN_OUTPUT_FORMAT, MARKDOWN_OUTPUT_FORMAT, PromptSpec
 from mindroom.agent_loop.spec import AgentSpec
 from mindroom.agent_loop.tools import offered_toolkits
 from mindroom.agents import create_agent
 from mindroom.ai import TurnResult
+from mindroom.ai_policy import AIPolicyError, allowed_tags
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, ModelConfig, ModelPricing
-from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.helper_usage import HelperUsageOwner, get_helper_usage_owner, record_helper_usage
 from mindroom.history.turn_recorder import TurnRecorder
-from mindroom.hooks import EnrichmentItem, HookBindings
+from mindroom.hooks.context import HookBindings
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.knowledge.availability import KnowledgeAvailability
 from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
 from mindroom.knowledge.utils import KnowledgeAvailabilityDetail
@@ -50,27 +55,26 @@ from mindroom.matrix_rtc.call_tools import (
     _spoken,
     _wrap_tool_function,
     build_call_tools,
-    matrix_message_available_during_call,
 )
 from mindroom.matrix_rtc.voice_agent import CallAgentResponse
-from mindroom.memory import MemoryPromptParts
+from mindroom.memory.functions import MemoryPromptParts
 from mindroom.message_target import MessageTarget
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage.store import ConversationStore
 from mindroom.shell.background_scope import ShellBackgroundScope
-from mindroom.tool_jobs.execution import agent_tool_middleware
+from mindroom.thread_models import set_thread_model_override
+from mindroom.tool_jobs.execution import agent_tool_middleware, offered_definitions
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
+from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_jobs.runtime import register_background_runtime
 from mindroom.tool_system import plugins as plugins_module
 from mindroom.tool_system.authoring import passthrough_tool
 from mindroom.tool_system.call_record import recording_tool_calls
+from mindroom.tool_system.context_scope import get_tool_runtime_context, tool_runtime_context
 from mindroom.tool_system.events import ToolTraceEntry
 from mindroom.tool_system.invocation import ToolCall, ToolCallContext, run_tool_call
 from mindroom.tool_system.plugins import config_plugins
-from mindroom.tool_system.runtime_context import (
-    ToolRuntimeContext,
-    get_tool_runtime_context,
-)
 from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction, ToolGate, ToolValue
 from mindroom.tool_system.toolkits import adapt_callable
 from mindroom.tool_system.worker_routing import build_tool_execution_identity
@@ -79,10 +83,17 @@ from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
 from tests.budget_helpers import budget_monitor_with_spend, set_month_spend
-from tests.conftest import bind_runtime_paths, make_conversation_reader_mock, make_relation_lookup, test_runtime_paths
-from tests.fakes.scripted_model import ScriptedModel, answer
+from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.fakes.token_counter import fake_token_counter
 from tests.history_helpers import replay_settings
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_conversation_reader_mock,
+    make_relation_lookup,
+    test_runtime_paths,
+)
+from tests.support.delivery import delivered_matrix_side_effect
+from tests.support.turn_mocks import install_model_providers
 from tests.tool_job_helpers import tool_job_runtime
 from tests.turn_model_helpers import turn_model
 
@@ -95,6 +106,7 @@ if TYPE_CHECKING:
     from mindroom.response_turn import ResponseTurnContext, TurnSinks
     from mindroom.session_storage.types import ConversationSession
     from mindroom.tool_system.invocation import ToolMiddleware, ToolNext
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext, ToolRuntimeSupport
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 AGENT = "helper"
@@ -143,6 +155,7 @@ def _context() -> SimpleNamespace:
     # stand-in suffices.
     return SimpleNamespace(
         room_id="!room:example.org",
+        current_config=_config(),
         hooks=HookBindings(registry=object()),  # type: ignore[arg-type]
         orchestrator=None,
         tool_output_paths=True,
@@ -158,11 +171,18 @@ def _runtime_context(
     orchestrator: object | None = None,
 ) -> ToolRuntimeContext:
     """Build the real typed call context expected by production code."""
+    client = MagicMock()
+    client.room_get_state = AsyncMock(
+        return_value=nio.RoomGetStateResponse(
+            events=[{"type": "m.room.member", "state_key": REQUESTER, "content": {"membership": "join"}}],
+            room_id=target.room_id,
+        ),
+    )
     return make_test_tool_runtime_context(
         agent_name=AGENT,
         target=target,
         requester_id=REQUESTER,
-        client=MagicMock(),
+        client=client,
         config=config,
         runtime_paths=runtime_paths,  # type: ignore[arg-type]
         relations=make_relation_lookup(),
@@ -241,15 +261,15 @@ def test_a_call_s_build_leaves_out_the_chat_s_markdown_format() -> None:
         prompt=replace(
             build.prompt,
             markdown=True,
-            markdown_format=MATRIX_MARKDOWN_OUTPUT_FORMAT,
+            markdown_format=_MATRIX_MARKDOWN_OUTPUT_FORMAT,
             turn_context="Today.",
         ),
     )
 
-    assert MATRIX_MARKDOWN_OUTPUT_FORMAT in system_text(prompt_for_turn(chat))
+    assert _MATRIX_MARKDOWN_OUTPUT_FORMAT in system_text(prompt_for_turn(chat))
     instructions = _call_instructions(_spoken(chat))
     assert MARKDOWN_OUTPUT_FORMAT not in instructions
-    assert MATRIX_MARKDOWN_OUTPUT_FORMAT not in instructions
+    assert _MATRIX_MARKDOWN_OUTPUT_FORMAT not in instructions
     assert instructions == "<your_role>\nTHE CHAT ROLE\n</your_role>\n\nToday."
 
 
@@ -344,7 +364,8 @@ def _cached_call_build(config: Config, runtime_paths: RuntimePaths, context: Too
         context=context,
         active_model_name=None,
     )
-    return cache._build(knowledge=None, refresh_scheduler=None)
+    build, _ = cache._build(knowledge=None, refresh_scheduler=None)
+    return build
 
 
 @pytest.mark.asyncio
@@ -409,8 +430,8 @@ async def test_call_agent_keeps_chat_tool_surface_and_refuses_text_chat_function
     chat_functions = _functions(chat_build)
 
     assert list(chat_functions) == [*call_functions, "read_tool_output"]
-    assert MATRIX_MARKDOWN_OUTPUT_FORMAT in system_text(prompt_for_turn(chat_build))
-    assert MATRIX_MARKDOWN_OUTPUT_FORMAT not in system_text(prompt_for_turn(call_build))
+    assert _MATRIX_MARKDOWN_OUTPUT_FORMAT in system_text(prompt_for_turn(chat_build))
+    assert _MATRIX_MARKDOWN_OUTPUT_FORMAT not in system_text(prompt_for_turn(call_build))
     assert system_text(prompt_for_turn(call_build)) == system_text(
         prompt_for_turn(replace(chat_build, prompt=replace(chat_build.prompt, markdown=False))),
     )
@@ -483,6 +504,11 @@ async def test_a_call_s_agent_is_not_offered_background_subagent_waits(tmp_path:
     try:
         context = _runtime_context(config=config, runtime_paths=runtime_paths, target=_room_target())
         chat_build = _chat_build(config, runtime_paths, context)
+        chat_fn = _functions(chat_build)["run_subagent"]
+        assert chat_build.tool_jobs is not None
+        async with execution_resources():
+            with tool_runtime_context(context):
+                [chat_definition] = offered_definitions(chat_build.tool_jobs, (chat_fn.definition(),))
         if realtime:
             tooling = await build_call_tools(
                 agent_name=AGENT,
@@ -493,23 +519,27 @@ async def test_a_call_s_agent_is_not_offered_background_subagent_waits(tmp_path:
                 requester_id=REQUESTER,
                 authorize_operation=_authorized_call_operation,
             )
-            [description] = [
-                tool.info.raw_schema["description"]
-                for tool in tooling.tools
-                if tool.info.raw_schema["name"] == "run_subagent"
+            [call_schema] = [
+                tool.info.raw_schema for tool in tooling.tools if tool.info.raw_schema["name"] == "run_subagent"
             ]
+            call_properties = call_schema["parameters"]["properties"]
+            description = call_schema["description"]
             instructions = tooling.instructions
         else:
             call_build = _cached_call_build(config, runtime_paths, context)
-            description = _functions(call_build)["run_subagent"].description
+            call_fn = _functions(call_build)["run_subagent"]
+            call_properties = call_fn.parameters["properties"]
+            description = call_fn.description
             instructions = _call_instructions(call_build)
     finally:
         await runtime.shutdown()
 
     background_instructions = config.get_prompt("DELEGATE_BACKGROUND_JOB_INSTRUCTIONS")
-    assert "background_after" in (_functions(chat_build)["run_subagent"].description or "")
+    assert "background_after" in chat_definition.parameters["properties"]
+    assert "Waits inline;" not in (chat_definition.description or "")
     assert background_instructions in system_text(prompt_for_turn(chat_build))
-    assert "background_after" not in (description or "")
+    assert "background_after" not in call_properties
+    assert "Waits inline;" in (description or "")
     assert background_instructions not in instructions
 
 
@@ -531,7 +561,7 @@ async def test_call_agent_cache_build_cancellation_waits_for_the_build(
         build_finished.set()
         return _build()
 
-    async def render(_build: AgentBuild) -> str:
+    async def render(_build: AgentBuild, _refused: frozenset[str]) -> str:
         return "rendered"
 
     monkeypatch.setattr("mindroom.matrix_rtc.call_tools.create_agent", _create_agent)
@@ -593,6 +623,32 @@ async def test_wrapped_tool_executes_async_entrypoint() -> None:
         return f"sum={a + b}"
 
     assert await _wrap(_function(add))({"a": 1, "b": 1}) == "sum=2"
+
+
+@pytest.mark.asyncio
+async def test_retained_voice_tool_uses_the_live_agent_zone() -> None:
+    """Speech transport does not impose an agent zone, but the realtime model's tool call inherits one."""
+    context = _context()
+
+    def observe(a: int, b: int) -> str:
+        return f"{a + b}: {sorted(allowed_tags(None, 'ai_tool') or ())}"
+
+    wrapped = _wrap_tool_function(
+        _function(observe),
+        middleware=(),
+        call_context=_CALL_CONTEXT,
+        context=context,  # type: ignore[arg-type]
+        agent_name=AGENT,
+        authorize_operation=_authorized_call_operation,
+        usage_owner=_USAGE_OWNER,
+        shell_scope=ShellBackgroundScope(),
+        connect=_unconnected,
+    )
+    context.current_config.agents[AGENT].allow_ai_tags = ["local"]
+    assert await wrapped({"a": 2, "b": 3}) == "5: ['local']"
+    context.current_config.agents[AGENT].allow_ai_tags = ["remote"]
+    assert await wrapped({"a": 2, "b": 3}) == "5: ['remote']"
+    assert allowed_tags(None, "ai_tool") is None
 
 
 @pytest.mark.asyncio
@@ -839,17 +895,49 @@ async def test_each_transcript_of_a_call_runs_its_tools_under_a_turn_id_of_its_o
 
 
 @pytest.mark.asyncio
+async def test_realtime_tools_do_not_need_chat_but_responder_turns_do(tmp_path: Path) -> None:
+    """A speech-only deployment can use realtime tools, but a delegated chat turn is still refused."""
+    runtime_paths = test_runtime_paths(tmp_path)
+    config = _ollama_config(runtime_paths, instructions=["Help the person on the call."])
+    config.ai_policy = AIPolicyConfig(default="any", purposes={"chat": []})
+    build = partial(
+        build_call_tools,
+        agent_name=AGENT,
+        config=config,
+        runtime_paths=runtime_paths,
+        tool_support=_tool_support(config, runtime_paths),
+        room_id="!room:example.org",
+        requester_id=REQUESTER,
+        authorize_operation=_authorized_call_operation,
+    )
+    rates: list[float] = []
+    realtime = await build(set_speaking_rate=rates.append)
+    assert "Help the person on the call." in realtime.instructions
+    control = realtime.tools[_tool_names(realtime.tools).index("set_speaking_rate")]
+    await control({"rate": 1.1})
+    assert rates == [1.1]
+    assert realtime.close is not None
+    await realtime.close()
+
+    delegated = await build(enable_responder=True)
+    assert delegated.responder is not None
+    with pytest.raises(AIPolicyError, match="blocked for chat"):
+        await delegated.responder("Can you help?", None)
+
+
+@pytest.mark.asyncio
 async def test_build_call_tools_returns_same_agent_prompt_and_tools(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The bridge materializes the chat agent's functions and system prompt for the call's requester."""
-    bound_filters: list[object] = []
     call_contexts: list[ToolCallContext] = []
 
     def add(a: int, b: int) -> int:
         runtime_context = get_tool_runtime_context()
-        bound_filters.append(runtime_context.tool_function_filter if runtime_context is not None else None)
+        assert runtime_context is not None
+        assert runtime_context.tool_function_filter is not None
+        assert runtime_context.tool_function_filter(native_only)
         return a + b
 
     async def record_call(call: ToolCall, call_next: ToolNext) -> object:
@@ -857,6 +945,7 @@ async def test_build_call_tools_returns_same_agent_prompt_and_tools(
         return await call_next(call.arguments)
 
     built = _build(_toolkit(_function(add)), policy=(record_call,))
+    native_only = replace(built.spec.model_functions["add"], bind_run=MagicMock())
     create_calls: list[tuple[object, ...]] = []
     create_kwargs: dict[str, object] = {}
     knowledge = object()
@@ -880,6 +969,9 @@ async def test_build_call_tools_returns_same_agent_prompt_and_tools(
         inspect.signature(create_agent).bind(*args, **kwargs)
         create_calls.append(args)
         create_kwargs.update(kwargs)
+        offered_filter = kwargs["tool_function_filter"]
+        assert callable(offered_filter)
+        assert not offered_filter(native_only)
         return built
 
     monkeypatch.setattr("mindroom.matrix_rtc.call_tools.create_agent", fake_create_agent)
@@ -937,16 +1029,15 @@ async def test_build_call_tools_returns_same_agent_prompt_and_tools(
     assert built_context.plugins is not config_plugins(config, runtime_paths)
     assert create_kwargs["knowledge"] is knowledge
     assert create_kwargs["refresh_scheduler"] is refresh_scheduler
-    assert create_kwargs["tool_function_filter"] is not None
-    assert create_calls
     # The call runs for the identity its context derives from the call's target and requester.
-    assert create_calls[0][3] == execution_identity
-    assert knowledge_calls[0]["execution_identity"] == execution_identity
-    assert tooling.execution_identity == execution_identity
+    assert (create_calls[0][3], knowledge_calls[0]["execution_identity"], tooling.execution_identity) == (
+        execution_identity,
+        execution_identity,
+        execution_identity,
+    )
     [seen_target] = seen_targets
     assert seen_target.session_id == "!room:example.org"
     assert await tooling.tools[0]({"a": 2, "b": 3}) == "5"
-    assert bound_filters[0] is create_kwargs["tool_function_filter"]
     [call_context] = call_contexts
     assert (call_context.user_id, call_context.session_id) == (REQUESTER, "!room:example.org")
 
@@ -1236,21 +1327,23 @@ async def test_call_responder_uses_normal_agent_turn_and_refuses_unsafe_function
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("active_model_name", "expected_model_name", "expected_model_id", "expected_context_window"),
+    ("active_model_name", "thread_id", "expected_model_name", "expected_model_id", "expected_context_window"),
     [
-        ("call_fast", "call_fast", "fast-model", 16_000),
-        (None, "large", "large-model", 48_000),
+        ("call_fast", "$thread", "call_fast", "fast-model", 16_000),
+        (None, "$thread", "thread", "thread-model", 24_000),
+        (None, None, "large", "large-model", 48_000),
     ],
 )
 async def test_cascaded_responder_records_effective_selected_model_metadata(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     active_model_name: str | None,
+    thread_id: str | None,
     expected_model_name: str,
     expected_model_id: str,
     expected_context_window: int,
 ) -> None:
-    """Call and room model selection drive both the call's build and the turn's metadata."""
+    """A validated thread owns delegated turns and overrides the room model, but not the call profile."""
     runtime_paths = test_runtime_paths(tmp_path)
     config = bind_runtime_paths(
         Config(
@@ -1260,10 +1353,19 @@ async def test_cascaded_responder_records_effective_selected_model_metadata(
                 "default": ModelConfig(provider="openai", id="default-model"),
                 "large": ModelConfig(provider="openai", id="large-model", context_window=48_000),
                 "call_fast": ModelConfig(provider="openai", id="fast-model", context_window=16_000),
+                "thread": ModelConfig(provider="openai", id="thread-model", context_window=24_000),
             },
         ),
         runtime_paths,
     )
+    if thread_id is not None:
+        set_thread_model_override(
+            runtime_paths,
+            thread_id=thread_id,
+            model_name="thread",
+            entity_names=[AGENT],
+            config=config,
+        )
     persisted_interruptions: list[dict[str, object]] = []
 
     class StrictToolSupport:
@@ -1319,6 +1421,7 @@ async def test_cascaded_responder_records_effective_selected_model_metadata(
         requester_id=REQUESTER,
         authorize_operation=_authorized_call_operation,
         session_id="!room:example.org:call:metadata",
+        thread_id=thread_id,
         enable_responder=True,
         active_model_name=active_model_name,
     )
@@ -1335,6 +1438,7 @@ async def test_cascaded_responder_records_effective_selected_model_metadata(
     assert create_agent_mock.call_args.kwargs["model"].model_name == expected_model_name
     run_metadata = persisted_interruptions[0]["run_metadata"]
     assert isinstance(run_metadata, dict)
+    assert run_metadata.get("thread_id") == thread_id
     payload = run_metadata[AI_RUN_METADATA_KEY]
     assert payload["model"]["config"] == expected_model_name
     assert payload["model"]["id"] == expected_model_id
@@ -2377,6 +2481,133 @@ async def test_build_call_tools_hides_offered_functions_needing_text_chat(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("code_mode_only", [False, True], ids=["tool-search", "code-mode-only"])
+async def test_code_mode_stays_on_native_call_turns_but_not_direct_realtime_tools(
+    tmp_path: Path,
+    *,
+    code_mode_only: bool,
+) -> None:
+    """Only native call turns can run Code Mode; neither advertises Code Mode-only tools directly."""
+    runtime_paths = test_runtime_paths(tmp_path)
+    config = _ollama_config(
+        runtime_paths,
+        tools=[{"calculator": {"defer": "code_mode" if code_mode_only else True}}, "code_mode"],
+        include_default_tools=False,
+    )
+    context = _runtime_context(config=config, runtime_paths=runtime_paths, target=_room_target())
+    spec = _cached_call_build(config, runtime_paths, context).spec
+    assert spec.model_functions["code_mode"].registered_toolkit == "code_mode"
+    assert "calculate" in spec.functions
+    assert ("calculate" in spec.model_functions) is not code_mode_only
+
+    tooling = await build_call_tools(
+        agent_name=AGENT,
+        config=config,
+        runtime_paths=runtime_paths,
+        tool_support=_tool_support(config, runtime_paths),  # type: ignore[arg-type]
+        room_id="!room:example.org",
+        requester_id=REQUESTER,
+        authorize_operation=_authorized_call_operation,
+    )
+
+    names = _tool_names(tooling.tools)
+    assert ("calculate" in names) is not code_mode_only
+    assert "code_mode" not in names
+    assert "Discover and call these toolkits" not in tooling.instructions
+
+
+@pytest.mark.asyncio
+async def test_native_call_code_mode_hides_authored_confirmation_gate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Guests hide unconditional refusals and report conditional voice refusals as failed calls."""
+    pytest.importorskip("pydantic_monty")
+    runtime_paths = test_runtime_paths(tmp_path)
+    room_id = "!room:example.org"
+    config = _ollama_config(
+        runtime_paths,
+        tools=["code_mode", "self_config", "triggers"],
+        rooms=[room_id],
+        include_default_tools=False,
+    )
+    config.tool_approval.rules = [ApprovalRuleConfig(match="script_write", action="require_approval")]
+    watch = {"action": "watch_script", "prompt": "Alert", "source": "def check():\n    return None"}
+    script = f"""\
+names = [row['function'] for row in list_tools() if row['toolkit'] == 'self_config']
+write, gated, allowed = batch([
+    ('self_config', 'update_own_config', {{'display_name': 'Changed'}}),
+    ('triggers', 'triggers_write', {watch!r}),
+    ('triggers', 'triggers_write', {{
+        'action': 'create', 'trigger_id': 'voice-webhook', 'public_key': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+    }}),
+])
+assert gated == {{'ok': False, 'error': {_TEXT_CHAT_REQUIRED_MESSAGE!r}}}, gated
+assert allowed['ok'] and '/api/triggers/voice-webhook' in allowed['result'], allowed
+(names, write['ok'])
+"""
+    model = ScriptedModel(
+        [
+            calls(
+                tool_call("update_own_config", "direct", display_name="Changed"),
+                tool_call("triggers_write", "direct-alias", **watch),
+                tool_call("code_mode", "guest", code=script),
+            ),
+            answer("Done."),
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    tooling = await build_call_tools(
+        agent_name=AGENT,
+        config=config,
+        runtime_paths=runtime_paths,
+        tool_support=_tool_support(config, runtime_paths),  # type: ignore[arg-type]
+        room_id=room_id,
+        requester_id=REQUESTER,
+        authorize_operation=_authorized_call_operation,
+        enable_responder=True,
+    )
+
+    assert tooling.responder is not None
+    assert (await tooling.responder("Show me the voice tools.", None)).text == "Done."
+    results = {
+        message.tool_call_id: message.content for message in model.requests[-1].messages if message.role == "tool"
+    }
+    assert results["direct"] == results["direct-alias"] == _TEXT_CHAT_REQUIRED_MESSAGE
+    assert "Result: (['get_own_config'], False)" in str(results["guest"])
+
+
+@pytest.mark.asyncio
+async def test_voice_can_send_plain_text_to_its_matrix_conversation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A spoken answer is not a Matrix reply, so the call can also send a text message to its room."""
+    runtime_paths = test_runtime_paths(tmp_path)
+    config = _ollama_config(runtime_paths, tools=["matrix_message"], include_default_tools=False, memory_backend="none")
+    send = AsyncMock(side_effect=delivered_matrix_side_effect("$sent"))
+    monkeypatch.setattr("mindroom.custom_tools.matrix_conversation_operations.send_message_result", send)
+    tooling = await build_call_tools(
+        agent_name=AGENT,
+        config=config,
+        runtime_paths=runtime_paths,
+        tool_support=cast("ToolRuntimeSupport", _tool_support(config, runtime_paths)),
+        room_id="!room:example.org",
+        requester_id=REQUESTER,
+        authorize_operation=_authorized_call_operation,
+    )
+
+    tool = tooling.tools[_tool_names(tooling.tools).index("matrix_message")]
+    result = json.loads(await tool({"action": "send", "message": "Here is the link."}))
+
+    assert result["status"] == "ok"
+    assert result["event_id"] == "$sent"
+    assert send.await_args.args[1] == "!room:example.org"
+    assert tooling.close is not None
+    await tooling.close()
+
+
+@pytest.mark.asyncio
 async def test_build_call_tools_requires_runtime_context(tmp_path: Path) -> None:
     """Voice cannot silently downgrade when same-agent tool context is unavailable."""
     tool_support = SimpleNamespace(build_context=lambda *_a, **_k: None)
@@ -2393,20 +2624,69 @@ async def test_build_call_tools_requires_runtime_context(tmp_path: Path) -> None
         )
 
 
-def test_matrix_message_available_during_call_needs_the_tool_without_approval() -> None:
-    """Calls hide tools that may need approval, so only an unapproved matrix_message counts."""
-    config = _config()
-    assert not matrix_message_available_during_call(config, AGENT)
-    config.agents[AGENT].tools = ["matrix_message"]
-    assert matrix_message_available_during_call(config, AGENT)
-    config.tool_approval = ToolApprovalConfig(
-        rules=[ApprovalRuleConfig(match="matrix_message", agents="other", action="require_approval")],
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("defer_message", "code_mode", "approval", "realtime_available", "native_available"),
+    [
+        pytest.param(False, None, None, True, True, id="direct"),
+        pytest.param(False, None, "matrix_message", False, False, id="direct-refused"),
+        pytest.param(True, None, None, False, False, id="no-code-mode"),
+        pytest.param(True, "code_mode", None, False, True, id="monty"),
+        pytest.param(
+            True,
+            {"code_mode": {"exclude_tools": ["code_mode"]}},
+            None,
+            False,
+            False,
+            id="code-mode-filtered",
+        ),
+        pytest.param(True, "code_mode", "code_mode", False, False, id="code-mode-refused"),
+        pytest.param(True, "code_mode", "matrix_message", False, False, id="matrix-message-refused"),
+    ],
+)
+async def test_call_handoff_note_requires_a_callable_matrix_message(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    defer_message: bool,
+    code_mode: str | dict[str, object] | None,
+    approval: str | None,
+    realtime_available: bool,
+    native_available: bool,
+) -> None:
+    """Only the native responder can use Monty to send a message, and calls cannot answer approval prompts."""
+    pytest.importorskip("pydantic_monty")
+    runtime_paths = test_runtime_paths(tmp_path)
+    tools: list[str | dict[str, object]] = [
+        {"matrix_message": {"defer": "code_mode"}} if defer_message else "matrix_message",
+    ]
+    if code_mode is not None:
+        tools.append(code_mode)
+    config = _ollama_config(runtime_paths, tools=tools, include_default_tools=False, memory_backend="none")
+    if approval is not None:
+        config.tool_approval.rules = [ApprovalRuleConfig(match=approval, agents=AGENT, action="require_approval")]
+    model = ScriptedModel([answer("Done.")])
+    install_model_providers(monkeypatch, {"default": model})
+    build = partial(
+        build_call_tools,
+        agent_name=AGENT,
+        config=config,
+        runtime_paths=runtime_paths,
+        tool_support=cast("ToolRuntimeSupport", _tool_support(config, runtime_paths)),
+        room_id="!room:example.org",
+        requester_id=REQUESTER,
+        authorize_operation=_authorized_call_operation,
     )
-    assert matrix_message_available_during_call(config, AGENT)
-    config.tool_approval = ToolApprovalConfig(
-        rules=[ApprovalRuleConfig(match="matrix_message", agents=AGENT, action="require_approval")],
-    )
-    assert not matrix_message_available_during_call(config, AGENT)
+    note = "Start longer work in the origin thread."
+
+    realtime = await build()
+    native = await build(enable_responder=True, handoff_note=note)
+
+    assert realtime.matrix_message_available is realtime_available
+    assert ("matrix_message" in _tool_names(realtime.tools)) is realtime_available
+    assert native.responder is not None
+    assert (await native.responder("Can you do some work?", None)).text == "Done."
+    assert (note in system_text(model.requests[0].messages)) is native_available
 
 
 def test_an_interrupted_voice_reply_drops_the_tools_its_fold_summarized() -> None:

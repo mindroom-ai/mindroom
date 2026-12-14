@@ -10,30 +10,28 @@ The shared selection and route rules live in :mod:`mindroom.native_compaction`.
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final, Literal
 
-from mindroom.model_defaults import (
-    ANTHROPIC_BASE_URL_DEFAULT,
-    ANTHROPIC_OPENROUTER_BASE_URL,
-    CLAUDE_NATIVE_COMPACTION_MODEL_PREFIXES,
-)
+from mindroom.model_defaults import ANTHROPIC_BASE_URL_DEFAULT, ANTHROPIC_OPENROUTER_BASE_URL
 from mindroom.native_compaction import (
     checkpoint_items,
     native_checkpoint_state,
-    native_replay_messages,
+    native_replay,
     native_replay_route_matches,
 )
 from mindroom.providers.anthropic.legacy_stored_turns import current_claude_turn
 from mindroom.providers.claude_wire_blocks import CLAUDE_BLOCKS_KEY
+from mindroom.providers.model_families import parse_claude_model
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
     from mindroom.llm.messages import Message
-    from mindroom.llm.provider import NativeCompactionReplay
+    from mindroom.llm.provider import ModelRequest
     from mindroom.providers.anthropic.settings import ClaudeRouteKind, ClaudeSettings
 
-COMPACTION_BETA = "compact-2026-01-12"
+COMPACTION_BETA: Final = "compact-2026-01-12"
+ON_DEMAND_COMPACTION_BETA: Final = "compact-2026-09-04"
 _COMPACTION_EDIT_TYPE = "compact_20260112"
 # Claude requires at least this many input tokens before it compacts.
 MIN_COMPACTION_THRESHOLD = 50_000
@@ -55,33 +53,47 @@ def authored_native_compaction_supported(*, route: ClaudeRouteKind, settings: Cl
     return route in _NATIVE_COMPACTION_ROUTES and bool(_compact_edits(settings.effective_context_management()))
 
 
-def native_compaction_supported(
+def _supports_native_compaction(model_id: str) -> bool:
+    if (model := parse_claude_model(model_id)) is None:
+        return False
+    return model.is_mythos_preview or model.released_since((5, 0), opus=(4, 6), sonnet=(4, 6), haiku=(5, 5))
+
+
+def managed_native_compaction_protocol(
     *,
     route: ClaudeRouteKind,
     model_id: str,
     settings: ClaudeSettings,
     endpoint: str | None,
-) -> bool:
-    """Return whether MindRoom may add its own compaction trigger on this route.
-
-    MindRoom manages compaction on Vertex AI Claude, Anthropic's own endpoint, and OpenRouter's Messages endpoint.
-    Other gateways use text compaction unless an authored ``context_management`` supplies its own compaction policy.
-    """
-    request_params = settings.request_params or {}
-    extra_body = request_params.get("extra_body") or {}
-    # OpenRouter may serve another model from a fallback list. Do not send a managed edit to an unknown model.
-    if endpoint == ANTHROPIC_OPENROUTER_BASE_URL and any(
-        field in request_params or field in extra_body for field in ("models", "fallbacks")
+) -> Literal["compact-2026-09-04", "compact-2026-01-12"] | None:
+    """Select the managed compaction beta, or leave the provider's request policy alone."""
+    if (
+        route not in _NATIVE_COMPACTION_ROUTES
+        or not _supports_native_compaction(model_id)
+        or settings.context_management is not None
+        or settings.has_body_overrides(("context_management",))
+        # OpenRouter can switch to another model without notice.
+        or (endpoint == ANTHROPIC_OPENROUTER_BASE_URL and settings.has_body_overrides(("models", "fallbacks")))
     ):
-        return False
-    return (
-        route in _NATIVE_COMPACTION_ROUTES
-        and model_id.startswith(CLAUDE_NATIVE_COMPACTION_MODEL_PREFIXES)
-        and settings.context_management is None
-        and "context_management" not in request_params
-        and "context_management" not in extra_body
-        and (route == "vertexai_claude" or endpoint in {ANTHROPIC_BASE_URL_DEFAULT, ANTHROPIC_OPENROUTER_BASE_URL})
-    )
+        return None
+    if route == "vertexai_claude" or endpoint == ANTHROPIC_OPENROUTER_BASE_URL:
+        return COMPACTION_BETA
+    if endpoint != ANTHROPIC_BASE_URL_DEFAULT:
+        return None
+    # The signed block cannot replay alongside a remaining task budget, and MindRoom needs to own the prefix.
+    task_budget = (settings.effective_output_config() or {}).get("task_budget") or {}
+    if (
+        task_budget.get("remaining") is not None
+        or COMPACTION_BETA in settings.authored_beta_options(settings.authored_default_headers(route))[1]
+        or settings.has_body_overrides(("messages", "thread"))
+    ):
+        return None
+    return ON_DEMAND_COMPACTION_BETA
+
+
+def on_demand_compaction() -> dict[str, str]:
+    """Ask Claude to return a signed compaction block instead of an answer."""
+    return {"type": "summarize", "instructions": _COMPACTION_INSTRUCTIONS}
 
 
 def compaction_context_management(threshold: int) -> dict[str, Any]:
@@ -134,14 +146,18 @@ def native_replay_messages_for_route(
     Unsigned thinking never replays. Each change is to a turn's stored blocks, the only part of a stored Claude turn
     that replays. The input messages are not mutated.
     """
-    prepared = [current_claude_turn(message) for message in native_replay_messages(messages, route)]
-    replays_checkpoint = route is not None and any(checkpoint_items(message, route) for message in prepared)
-    thinking_route = route if replays_checkpoint else None
+    projected = native_replay(messages, route)
+    active_route = projected.route
+    prepared = [current_claude_turn(message) for message in projected.messages]
+    replays_checkpoint = active_route is not None and any(
+        checkpoint_items(message, active_route) for message in prepared
+    )
+    thinking_route = active_route if replays_checkpoint else None
     result: list[Message] = []
     stale_thinking = False
     for message in prepared:
         data = message.provider_data or {}
-        items = checkpoint_items(message, route)
+        items = checkpoint_items(message, active_route)
         blocks = data.get(CLAUDE_BLOCKS_KEY)
         if items:
             stale_thinking = False
@@ -169,12 +185,17 @@ def native_replay_messages_for_route(
 
 def record_native_checkpoint_on(
     message: Message,
-    replay: NativeCompactionReplay | None,
+    request: ModelRequest,
     *,
     checkpoint_prefix: bool,
 ) -> None:
     """Record ``meta.native_compaction`` on one completed assistant message, from its response blocks."""
     provider_data = message.provider_data or {}
+    # An operator-authored edit can return a raw summary even with managed compaction off.
+    if request.has_ephemeral_messages and CLAUDE_BLOCKS_KEY in provider_data:
+        provider_data[CLAUDE_BLOCKS_KEY] = [
+            block for block in provider_data[CLAUDE_BLOCKS_KEY] if block.get("type") != "compaction"
+        ]
     # The API serializes a no-op compaction with a null summary, which the stored blocks omit; restore the
     # explicit marker so the shared selector sees the no-op rather than an opaque payload.
     items = [
@@ -183,17 +204,24 @@ def record_native_checkpoint_on(
     ]
     message.meta = replace(
         message.meta,
-        native_compaction=native_checkpoint_state(items, replay, checkpoint_prefix=checkpoint_prefix),
+        native_compaction=native_checkpoint_state(
+            items,
+            request.native_compaction,
+            checkpoint_prefix=checkpoint_prefix,
+            on_demand=request.compact_on_demand,
+        ),
     )
 
 
 __all__ = [
     "COMPACTION_BETA",
     "MIN_COMPACTION_THRESHOLD",
+    "ON_DEMAND_COMPACTION_BETA",
     "authored_native_compaction_supported",
     "compaction_context_management",
-    "native_compaction_supported",
+    "managed_native_compaction_protocol",
     "native_replay_messages_for_route",
+    "on_demand_compaction",
     "record_native_checkpoint_on",
     "uses_compaction_edit",
 ]

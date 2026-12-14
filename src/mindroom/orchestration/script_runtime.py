@@ -19,11 +19,10 @@ from mindroom.approval.tool_approval import (
     human_gate,
     resolve_tool_approval_approver,
 )
-from mindroom.authorization import is_sender_allowed_for_agent_reply_in_room
+from mindroom.authorization import accessed_entities, is_sender_allowed_for_agent_reply_in_room
 from mindroom.background_tasks import run_coroutine_until_complete
-from mindroom.delegation.lifecycle import accessed_entities, bot_in_room
+from mindroom.delegation.lifecycle import bot_in_room
 from mindroom.logging_config import get_logger
-from mindroom.message_target import MessageTarget
 from mindroom.origins import configured_public_url
 from mindroom.reactive_triggers.script_check import agent_supports_script_check
 from mindroom.response_activity import ActiveScriptRunInfo
@@ -54,16 +53,19 @@ from mindroom.script_runs.reasons import (
     WORKFLOW_TOOL_REMOVED,
 )
 from mindroom.script_runs.recovery import run_matches_recovery_signature, script_process_authority
-from mindroom.script_runs.store import ScriptRunStore, ScriptRunStoreError
+from mindroom.script_runs.store import ScriptRunNotFoundError, ScriptRunStore, ScriptRunStoreError
 from mindroom.script_runs.worker_client import ScriptWorkerClient
+from mindroom.tool_system.runtime_context import with_derived_turn_restrictions
 from mindroom.tool_system.worker_routing import (
     parse_tool_execution_identity_payload,
     worker_log_id,
 )
 from mindroom.workers.backend import WorkerBackendError
-from mindroom.workers.backend_kinds import worker_backend_kind
+from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
+from mindroom.workers.backends.docker_config import DOCKER_HOST_ALIAS
 
 from .runtime import cancel_task, create_logged_task
+from .script_checks import script_check_launch_timeout_seconds
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -71,7 +73,7 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.event_journal import BackgroundApprovalDecision
+    from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
     from mindroom.orchestration.config_updates import ConfigUpdatePlan
     from mindroom.tool_system.runtime_context import ToolExecutionContext, ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -80,12 +82,14 @@ if TYPE_CHECKING:
 
     type _OwnedRun = ScriptRunRecord | WorkflowRun
 
+__all__ = ["ScriptRuntimeLifecycle", "build_script_runtime", "optional_script_gateway_url"]
+
 logger = get_logger(__name__)
 
 _SCRIPT_RETENTION_SECONDS_ENV = "MINDROOM_SCRIPT_RETENTION_SECONDS"
 _DEFAULT_SCRIPT_RETENTION_SECONDS = 30 * 24 * 60 * 60
 _DEFAULT_SHUTDOWN_TIMEOUT_SECONDS = 5.0
-_SCRIPT_CHECK_LAUNCH_GRACE_SECONDS = 60.0
+_SCRIPT_CHECK_EXECUTION_GRACE_SECONDS = 60.0
 
 
 class _ScriptRuntimeUnavailableError(RuntimeError):
@@ -268,23 +272,14 @@ class _LiveScriptRuntimeResolver:
         if bot is None:
             msg = f"Agent runtime '{run.agent_name}' is restarting."
             raise _ScriptRuntimeUnavailableError(msg)
-        target = MessageTarget(
-            room_id=identity.room_id,
-            source_thread_id=identity.thread_id,
-            resolved_thread_id=identity.resolved_thread_id,
-            reply_to_event_id=None,
-            session_id=identity.session_id,
-        )
-        context = bot.tool_runtime_support.build_context(
-            target,
-            user_id=identity.requester_id,
-            agent_name=identity.agent_name,
+        context = bot.tool_runtime_support.context_for_identity(
+            identity,
             correlation_id=correlation_id,
         )
         if context is None:
             msg = f"Agent runtime '{run.agent_name}' is restarting."
             raise _ScriptRuntimeUnavailableError(msg)
-        return context
+        return with_derived_turn_restrictions(context, run.turn_restrictions)
 
     def resolve_worker_authority(
         self,
@@ -297,10 +292,7 @@ class _LiveScriptRuntimeResolver:
         if not run.local_unsafe:
             backend = self.worker_backend_provider(run)
             if backend is not None and run.worker_key is not None:
-                worker = next(
-                    (candidate for candidate in backend.list_workers() if candidate.worker_key == run.worker_key),
-                    None,
-                )
+                worker = backend.get_worker(run.worker_key)
                 worker_id = None if worker is None else worker.worker_id
         worker_target = resolve_agent_execution(
             context.agent_name,
@@ -802,6 +794,9 @@ class ScriptRuntimeLifecycle:
                         run_id=run.run_id,
                         reason=reason_for(run),
                     )
+                except ScriptRunNotFoundError:
+                    logger.debug("script_run_revocation_skipped_missing", run_id=run.run_id, agent_name=run.agent_name)
+                    return True
                 except (ScriptRunManagerError, ScriptRunStoreError):
                     logger.warning(
                         "script_reload_durable_revocation_pending",
@@ -836,8 +831,9 @@ class ScriptRuntimeLifecycle:
                     self.manager.reconcile_revoked_process(run_id=run.run_id),
                     return_exceptions=True,
                 )
+                process_missing = isinstance(process_result, ScriptRunNotFoundError)
                 process_reconciled = not isinstance(process_result, BaseException)
-                if not process_reconciled:
+                if not process_reconciled and not process_missing:
                     logger.warning(
                         "script_reload_process_reconciliation_pending",
                         run_id=run.run_id,
@@ -845,33 +841,39 @@ class ScriptRuntimeLifecycle:
                         exc_info=process_result,
                     )
                 final_broker_result = broker_result
-                if process_reconciled and isinstance(broker_result, BaseException):
+                broker_missing = isinstance(broker_result, ScriptRunNotFoundError)
+                if process_reconciled and not broker_missing and isinstance(broker_result, BaseException):
                     (final_broker_result,) = await asyncio.gather(
                         self.manager.revoke(run.run_id, reason=reason_for(run)),
                         return_exceptions=True,
                     )
+                    broker_missing = isinstance(final_broker_result, ScriptRunNotFoundError)
                 broker_revoked = not isinstance(final_broker_result, BaseException)
-                if not broker_revoked:
+                if not broker_revoked and not broker_missing:
                     logger.warning(
                         "script_reload_broker_revocation_pending",
                         run_id=run.run_id,
                         agent_name=run.agent_name,
                         exc_info=final_broker_result,
                     )
-                    if final_broker_result is not broker_result:
-                        logger.warning(
-                            "script_reload_initial_broker_revocation_failed",
-                            run_id=run.run_id,
-                            agent_name=run.agent_name,
-                            exc_info=broker_result,
-                        )
+                if not broker_revoked and final_broker_result is not broker_result:
+                    logger.warning(
+                        "script_reload_initial_broker_revocation_failed",
+                        run_id=run.run_id,
+                        agent_name=run.agent_name,
+                        exc_info=broker_result,
+                    )
+                if process_missing or broker_missing:
+                    logger.debug("script_run_interrupt_skipped_missing", run_id=run.run_id, agent_name=run.agent_name)
                 if not broker_revoked or not process_reconciled:
                     return
                 (finalization_result,) = await asyncio.gather(
                     self.manager.reconcile_durable(run_id=run.run_id, broker_revoked=True),
                     return_exceptions=True,
                 )
-                if isinstance(finalization_result, BaseException):
+                if isinstance(finalization_result, ScriptRunNotFoundError):
+                    logger.debug("script_run_interrupt_skipped_missing", run_id=run.run_id, agent_name=run.agent_name)
+                elif isinstance(finalization_result, BaseException):
                     logger.warning(
                         "script_reload_resource_finalization_pending",
                         run_id=run.run_id,
@@ -901,20 +903,37 @@ class ScriptRuntimeLifecycle:
             )
             unauthorized_ids = {run.run_id for run in unauthorized}
             runs = [run for run in runs if run.run_id not in unauthorized_ids]
+        semaphore = asyncio.Semaphore(self.pass_concurrency)
+
+        async def touch_worker(backend: WorkerBackend, worker_key: str) -> None:
+            async with semaphore:
+                await self._touch_worker(backend, worker_key)
+
         backend = self.manager.worker_backend
         if backend is not None:
+            # Before assignment, ensure_worker owns the worker lock and refreshes its lifecycle itself.
             worker_keys = dict.fromkeys(
                 run.worker_key
                 for run in runs
-                if run.worker_key is not None and self.manager.worker_backend_for(run) is backend
+                if run.worker_key is not None
+                and run.worker_id is not None
+                and self.manager.worker_backend_for(run) is backend
             )
-            await asyncio.gather(*(self._touch_worker(backend, worker_key) for worker_key in worker_keys))
-        semaphore = asyncio.Semaphore(self.pass_concurrency)
+            await asyncio.gather(*(touch_worker(backend, worker_key) for worker_key in worker_keys))
 
         async def reconcile_run(run: ScriptRunRecord) -> None:
             async with semaphore:
+                # A live launch owns the run lock through worker allocation. Abandoned starts have no lock holder.
+                if self.manager.is_run_busy(run.run_id):
+                    return
                 try:
                     await self.manager.reconcile_durable(run_id=run.run_id)
+                except ScriptRunNotFoundError:
+                    logger.debug(
+                        "script_run_reconciliation_skipped_missing",
+                        run_id=run.run_id,
+                        agent_name=run.agent_name,
+                    )
                 except ScriptRunManagerError:
                     logger.warning(
                         "script_run_reconciliation_pending",
@@ -937,10 +956,13 @@ class ScriptRuntimeLifecycle:
             or not self.broker.has_active_check_tick(run.run_id)
         ):
             return False
-        started = datetime.fromisoformat(run.started_at or run.created_at)
-        return (self.manager.clock() - started).total_seconds() < (
-            run.max_runtime_seconds + _SCRIPT_CHECK_LAUNCH_GRACE_SECONDS
+        grace = (
+            script_check_launch_timeout_seconds(self.manager.worker_backend_for(run))
+            if run.started_at is None
+            else _SCRIPT_CHECK_EXECUTION_GRACE_SECONDS
         )
+        elapsed = (self.manager.clock() - datetime.fromisoformat(run.started_at or run.created_at)).total_seconds()
+        return elapsed < run.max_runtime_seconds + grace
 
     async def _startup_cleanup_pass(self) -> None:
         """Adopt compatible surviving workers and retire other inherited ownership."""
@@ -1365,9 +1387,10 @@ def _script_retention_seconds(runtime_paths: RuntimePaths) -> float:
 
 async def _script_gateway_url(runtime_paths: RuntimePaths, *, host: str, port: int) -> str:
     """Return the gateway URL injected into isolated script processes."""
+    backend_kind = worker_backend_kind(runtime_paths)
     worker_process_enabled = script_execution_uses_worker(
         runtime_paths,
-        worker_backend_configured=worker_backend_kind(runtime_paths).dedicated,
+        worker_backend_configured=backend_kind.dedicated,
     )
     if not worker_process_enabled:
         gateway_host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)  # noqa: S104
@@ -1377,7 +1400,10 @@ async def _script_gateway_url(runtime_paths: RuntimePaths, *, host: str, port: i
     explicit_url = (runtime_paths.env_value("MINDROOM_SCRIPT_GATEWAY_URL") or "").strip()
     if explicit_url:
         gateway_url = explicit_url.rstrip("/")
-        await _validate_script_gateway(gateway_url)
+        await _validate_script_gateway(
+            gateway_url,
+            allow_docker_host_alias=backend_kind is WorkerBackendKind.DOCKER,
+        )
         return gateway_url
     if public_url := configured_public_url(runtime_paths):
         gateway_url = f"{public_url}/api/script-gateway"
@@ -1400,7 +1426,7 @@ async def optional_script_gateway_url(runtime_paths: RuntimePaths, *, host: str,
         return ""
 
 
-async def _validate_script_gateway(gateway_url: str) -> None:
+async def _validate_script_gateway(gateway_url: str, *, allow_docker_host_alias: bool = False) -> None:
     parsed = urlsplit(gateway_url)
     try:
         port = parsed.port
@@ -1418,6 +1444,9 @@ async def _validate_script_gateway(gateway_url: str) -> None:
     ):
         msg = "Background-script gateway must be a valid HTTP(S) URL."
         raise ValueError(msg)
+    if allow_docker_host_alias and parsed.hostname == DOCKER_HOST_ALIAS:
+        # The Docker backend injects this hostname into the worker's hosts file, not the primary's.
+        return
     try:
         resolved = await asyncio.to_thread(
             socket.getaddrinfo,

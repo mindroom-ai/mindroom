@@ -2,10 +2,13 @@
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from mindroom.config.judgment import JudgmentConfig
+from mindroom.config.judgment import JudgmentAlias, JudgmentThreshold
+from mindroom.config.legacy_fields import retired_tool_message
 from mindroom.config.schema_hints import dashboard_hint
 from mindroom.config.tool_aliases import ToolNames
 from mindroom.config.validation import validate_unique_entries
+
+__all__ = ["CONTACT_CONTROL_TOOLS", "ContactsConfig"]
 
 # Tools that act with the owner's authority beyond the conversation, so a contact turn never offers them.
 CONTACT_CONTROL_TOOLS = frozenset(
@@ -38,9 +41,14 @@ class ContactsConfig(BaseModel):
         description="Default tools offered in contact turns when the owner chose none for that contact",
         json_schema_extra=dashboard_hint(reference="tool"),
     )
-    judgment: JudgmentConfig | None = Field(
+    judgment: JudgmentAlias | None = Field(
         default=None,
-        description="Judgment backend that checks each message against the rules; unset runs no judge",
+        description="Judgment alias for checking messages against the rules; unset inherits judgments.default",
+        json_schema_extra=dashboard_hint(reference="judgment_or_disabled"),
+    )
+    threshold: JudgmentThreshold = Field(
+        default=0.8,
+        description="Minimum probability that a message passes the rules (ignored by LLM judgments)",
     )
     remote_agents: list[str] = Field(
         default_factory=list,
@@ -53,8 +61,11 @@ class ContactsConfig(BaseModel):
     @field_validator("tools")
     @classmethod
     def refuse_control_tools(cls, tools: list[str]) -> list[str]:
-        """Keep the tools that control MindRoom out of contact turns."""
+        """Keep retired tools and tools that control MindRoom out of contact turns."""
         for name in tools:
+            if guidance := retired_tool_message(name):
+                msg = f"contacts.tools: {guidance}"
+                raise ValueError(msg)
             if name in CONTACT_CONTROL_TOOLS:
                 msg = f"contacts.tools may not include {name}"
                 raise ValueError(msg)

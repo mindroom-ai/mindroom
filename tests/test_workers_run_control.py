@@ -17,7 +17,6 @@ import sys
 import termios
 import threading
 import time
-import urllib.request
 from contextlib import ExitStack, contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO, TextIOWrapper
@@ -43,10 +42,11 @@ from mindroom.tool_system.output_files import ToolOutputFilePolicy
 from mindroom.tool_system.sandbox_proxy import _make_progress_sink
 from mindroom.tool_system.tool_access import ToolKey
 from mindroom.workers.models import WorkerReadyProgress
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, live_turn_tools_for_test
 from tests.minimal_agent_fixtures import capture_bash_batch
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.turn_inputs import live_turn_tools_for_test
 from tests.test_agent_tool_calls import _catalog, _function, _toolkit
-from tests.workers_run_frames import command_frames
+from tests.workers_run_frames import FakeHTTPResponse, command_frames
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -130,7 +130,6 @@ async def test_cancel_route_cancels_running_call_without_cancelling_sibling(tmp_
 
     owner, token = await _make_owner(tmp_path, run_shell_command)
     app = _make_app(owner)
-    headers = {"Authorization": f"Bearer {token}", AGENT_CLI_WINDOW_HEADER: "outer-1"}
 
     try:
         async with response_cli_lifetime():
@@ -140,6 +139,7 @@ async def test_cancel_route_cancels_running_call_without_cancelling_sibling(tmp_
             )
             async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
                 await outer_entered.wait()
+                headers = {"Authorization": f"Bearer {token}", AGENT_CLI_WINDOW_HEADER: next(iter(owner._windows))}
                 async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
                     long_id = str(uuid4())
                     sibling_id = str(uuid4())
@@ -215,7 +215,6 @@ async def test_a_cancel_after_the_reader_left_still_waits_for_the_call_to_end(tm
         return args
 
     owner, token = await _make_owner(tmp_path, run_shell_command)
-    headers = {"Authorization": f"Bearer {token}", AGENT_CLI_WINDOW_HEADER: "outer-1"}
     try:
         async with response_cli_lifetime():
             await capture_bash_batch(owner, ("outer-1", {"command": "outer"}))
@@ -227,6 +226,7 @@ async def test_a_cancel_after_the_reader_left_still_waits_for_the_call_to_end(tm
                 httpx.AsyncClient(transport=httpx.ASGITransport(app=_make_app(owner)), base_url="http://test") as http,
             ):
                 await outer_entered.wait()
+                headers = {"Authorization": f"Bearer {token}", AGENT_CLI_WINDOW_HEADER: next(iter(owner._windows))}
                 call_id = str(uuid4())
                 operation = {
                     "operation": "tools.call",
@@ -240,7 +240,7 @@ async def test_a_cancel_after_the_reader_left_still_waits_for_the_call_to_end(tm
                     await http.post("/api/agent-cli/operations", headers=headers, json=operation)
                 ).status_code == 200
                 await long_started.wait()
-                await owner.stream_call(call_id).aclose()
+                await owner.stream_call(call_id, window=headers[AGENT_CLI_WINDOW_HEADER]).aclose()
                 first = await http.post(f"/api/agent-cli/calls/{call_id}/cancel", headers=headers)
                 assert first.json()["status"] == "cancelled"
             release_outer.set()
@@ -268,7 +268,6 @@ async def test_a_stream_that_was_asked_for_but_never_read_does_not_keep_its_call
         return args
 
     owner, token = await _make_owner(tmp_path, run_shell_command)
-    headers = {"Authorization": f"Bearer {token}", AGENT_CLI_WINDOW_HEADER: "outer-1"}
     try:
         async with response_cli_lifetime():
             await capture_bash_batch(owner, ("outer-1", {"command": "outer"}))
@@ -280,6 +279,7 @@ async def test_a_stream_that_was_asked_for_but_never_read_does_not_keep_its_call
                 httpx.AsyncClient(transport=httpx.ASGITransport(app=_make_app(owner)), base_url="http://test") as http,
             ):
                 await outer_entered.wait()
+                headers = {"Authorization": f"Bearer {token}", AGENT_CLI_WINDOW_HEADER: next(iter(owner._windows))}
                 call_id = str(uuid4())
                 operation = {
                     "operation": "tools.call",
@@ -292,7 +292,7 @@ async def test_a_stream_that_was_asked_for_but_never_read_does_not_keep_its_call
                 assert (
                     await http.post("/api/agent-cli/operations", headers=headers, json=operation)
                 ).status_code == 200
-                unread = owner.stream_call(call_id)
+                unread = owner.stream_call(call_id, window=headers[AGENT_CLI_WINDOW_HEADER])
                 receipt = (await http.get(f"/api/agent-cli/calls/{call_id}?wait=10", headers=headers)).json()
                 assert receipt["status"] == "cancelled"
                 await unread.aclose()
@@ -346,7 +346,7 @@ async def test_cancel_before_dispatch_marks_call_terminal_cancelled_without_runn
                 await outer_entered.wait()
                 call_id = uuid4()
                 queued = await owner.operation(
-                    window="outer-1",
+                    window=next(iter(owner._windows)),
                     operation=ToolCallOperation(
                         operation="tools.call",
                         call_id=call_id,
@@ -406,7 +406,10 @@ async def test_cancel_is_scoped_to_owner_bearer(tmp_path: Path) -> None:
                     call_id = str(uuid4())
                     resp = await http.post(
                         "/api/agent-cli/operations",
-                        headers={"Authorization": f"Bearer {token_a}", AGENT_CLI_WINDOW_HEADER: "outer-a"},
+                        headers={
+                            "Authorization": f"Bearer {token_a}",
+                            AGENT_CLI_WINDOW_HEADER: next(iter(owner_a._windows)),
+                        },
                         json={
                             "operation": "tools.call",
                             "call_id": call_id,
@@ -462,7 +465,6 @@ async def test_long_poll_and_cancel_do_not_consume_active_capacity(
 
     owner, token = await _make_owner(tmp_path, run_shell_command)
     app = _make_app(owner)
-    headers = {"Authorization": f"Bearer {token}", AGENT_CLI_WINDOW_HEADER: "outer-1"}
 
     try:
         async with response_cli_lifetime():
@@ -472,6 +474,7 @@ async def test_long_poll_and_cancel_do_not_consume_active_capacity(
             )
             async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
                 await outer_entered.wait()
+                headers = {"Authorization": f"Bearer {token}", AGENT_CLI_WINDOW_HEADER: next(iter(owner._windows))}
                 async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
                     call_id = str(uuid4())
                     resp = await http.post(
@@ -569,7 +572,6 @@ async def test_long_poll_wakes_on_worker_warmup_progress_and_on_timeout(tmp_path
 
     owner, token = await _make_owner(tmp_path, run_shell_command)
     app = _make_app(owner)
-    headers = {"Authorization": f"Bearer {token}", AGENT_CLI_WINDOW_HEADER: "outer-1"}
 
     try:
         async with response_cli_lifetime():
@@ -579,6 +581,7 @@ async def test_long_poll_wakes_on_worker_warmup_progress_and_on_timeout(tmp_path
             )
             async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
                 await outer_entered.wait()
+                headers = {"Authorization": f"Bearer {token}", AGENT_CLI_WINDOW_HEADER: next(iter(owner._windows))}
                 async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
                     call_id = str(uuid4())
                     resp = await http.post(
@@ -851,24 +854,24 @@ def test_cli_workers_run_splits_exit_255_unknown_from_exit_125_not_run(
 
     submissions: list[dict[str, object]] = []
 
-    def open_request(_opener, request: urllib.request.Request, *, timeout: float) -> BytesIO:
-        del timeout
-        if request.get_method() == "POST":
-            assert request.data is not None
-            submissions.append(json.loads(request.data))
-            return BytesIO(b'{"status":"running"}')
-        raise TimeoutError
+    def exchange(_client, _connection, route: str, data: bytes | None, *, timeout: float) -> FakeHTTPResponse:
+        if data is None:
+            raise TimeoutError
+        assert route == "/api/agent-cli/operations"
+        submissions.append(json.loads(data))
+        return FakeHTTPResponse(b'{"status":"running"}')
 
     monkeypatch.setattr("mindroom.agent_cli.main.AgentCliClient", AgentCliClient)
     monkeypatch.setenv("MINDROOM_AGENT_CLI_URL", "http://primary:8765")
     monkeypatch.setenv("MINDROOM_AGENT_CLI_TOKEN", "private-capability")
-    monkeypatch.setattr(urllib.request.OpenerDirector, "open", open_request)
+    monkeypatch.setattr(AgentCliClient, "_exchange", exchange)
     monkeypatch.setattr("mindroom.agent_cli.main.time", Clock())
 
     assert main(["workers", "run", "w", "--", "sleep", "30"]) == 255
     out_unknown = capsys.readouterr()
     assert out_unknown.out == ""
-    assert f"(call {submissions[0]['call_id']})" in out_unknown.err
+    [submission] = submissions
+    assert f"(call {submission['call_id']})" in out_unknown.err
     assert "may still be running" in out_unknown.err
 
 
@@ -1093,7 +1096,7 @@ async def test_concurrent_cancels_invoke_task_cancel_only_once(tmp_path: Path) -
                 await outer_entered.wait()
                 call_id = uuid4()
                 await owner.operation(
-                    window="outer-1",
+                    window=next(iter(owner._windows)),
                     operation=ToolCallOperation(
                         operation="tools.call",
                         call_id=call_id,
@@ -1165,7 +1168,10 @@ async def test_progress_revision_delivers_changes_between_gets_and_on_terminal_r
                     call_id = str(uuid4())
                     await http.post(
                         "/api/agent-cli/operations",
-                        headers={"Authorization": f"Bearer {token}", AGENT_CLI_WINDOW_HEADER: "outer-1"},
+                        headers={
+                            "Authorization": f"Bearer {token}",
+                            AGENT_CLI_WINDOW_HEADER: next(iter(owner._windows)),
+                        },
                         json={
                             "operation": "tools.call",
                             "call_id": call_id,
@@ -1398,7 +1404,7 @@ async def test_r2_long_poll_waiter_cap(
                 await outer_entered.wait()
                 call_id = str(uuid4())
                 await owner.operation(
-                    window="outer-1",
+                    window=next(iter(owner._windows)),
                     operation=ToolCallOperation(
                         operation="tools.call",
                         call_id=call_id,
@@ -1443,9 +1449,9 @@ async def test_cancel_during_approval_is_deferred_and_approving_the_card_runs_no
     from functools import partial  # noqa: PLC0415
     from unittest.mock import AsyncMock, patch  # noqa: PLC0415
 
-    from mindroom.event_journal import CallKey  # noqa: PLC0415
+    from mindroom.event_journal.approval_calls import CallKey  # noqa: PLC0415
     from mindroom.final_delivery import TurnProgress  # noqa: PLC0415
-    from tests.conftest import unwrap_extracted_collaborator  # noqa: PLC0415
+    from tests.support.turn_deps import unwrap_extracted_collaborator  # noqa: PLC0415
     from tests.test_response_runner_focused import (  # noqa: PLC0415
         _admit_approval_source,
         _bot,
@@ -1568,7 +1574,10 @@ async def test_cancel_during_approval_is_deferred_and_approving_the_card_runs_no
                     async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
                         await outer_entered.wait()
                         first_id, second_id = uuid4(), uuid4()
-                        await owner.operation(window="outer-1", operation=gated_call(first_id, "first"))
+                        await owner.operation(
+                            window=next(iter(owner._windows)),
+                            operation=gated_call(first_id, "first"),
+                        )
                         await first_publishing.wait()
 
                         # The cancel answers at once and leaves the call to the approval that owns it.
@@ -1585,7 +1594,10 @@ async def test_cancel_during_approval_is_deferred_and_approving_the_card_runs_no
                         assert current.state == "waiting"
 
                         # A sibling that needs approval waits its turn behind the card, as on main.
-                        await owner.operation(window="outer-1", operation=gated_call(second_id, "second"))
+                        await owner.operation(
+                            window=next(iter(owner._windows)),
+                            operation=gated_call(second_id, "second"),
+                        )
 
                         # Approving the leftover card runs nothing: the call ends cancelled.
                         await approve(published[0])
@@ -1751,7 +1763,7 @@ async def test_a_wait_that_outlives_its_grant_answers_401_not_the_receipt(
                 await outer_entered.wait()
                 call_id = uuid4()
                 await owner.operation(
-                    window="outer-1",
+                    window=next(iter(owner._windows)),
                     operation=ToolCallOperation(
                         operation="tools.call",
                         call_id=call_id,
@@ -2148,7 +2160,7 @@ async def test_cancel_of_an_unknown_call_leaves_no_trace_for_a_later_submit(tmp_
                 with pytest.raises(CliAuthenticationError):
                     await owner.cancel_call(str(call_id))
                 await owner.operation(
-                    window="outer-1",
+                    window=next(iter(owner._windows)),
                     operation=ToolCallOperation(
                         operation="tools.call",
                         call_id=call_id,

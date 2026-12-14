@@ -13,11 +13,13 @@ from typing import TYPE_CHECKING
 import httpx
 import pytest
 from bs4 import BeautifulSoup
+from structlog.testing import capture_logs
 
 from mindroom.config.main import ConfigRuntimeValidationError
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.website import (
+    _MAX_LINKS,
     _MAX_PAGE_BYTES,
     WebsiteTools,
     _MindRoomWebsiteReader,
@@ -256,6 +258,53 @@ def test_website_reader_crawls_from_a_start_url_with_surrounding_whitespace(monk
     assert [document.meta_data["url"] for document in documents] == [root_url, docs_url]
 
 
+def test_website_reader_fetches_each_page_once_despite_fragment_links(monkeypatch: pytest.MonkeyPatch) -> None:
+    """In-page navigation does not take crawl slots, and chunk names still identify the caller's URL."""
+    root_url = "https://example.test/"
+    start_url = f"{root_url}#main-content"
+    docs_url = f"{root_url}docs"
+    final_url = f"{root_url}guide#intro"
+    pages = {
+        root_url: (
+            '<nav><a href="#main-content">Skip to main</a><a href="#intro">Intro</a>'
+            '<a href="/docs#setup">Setup</a><a href="/docs#usage">Usage</a></nav><main>Home page.</main>'
+        ),
+        f"{root_url}guide": '<main>Setup instructions.</main><nav><a href="/guide#setup">Setup</a></nav>',
+    }
+    requested = _serve(
+        monkeypatch,
+        lambda url: _redirect(final_url) if url.partition("#")[0] == docs_url else _page(pages[url.partition("#")[0]]),
+    )
+
+    documents = _MindRoomWebsiteReader().read(start_url)
+
+    assert requested == [root_url, docs_url, final_url]
+    assert [(doc.name, doc.meta_data["url"]) for doc in documents] == [(start_url, root_url), (start_url, final_url)]
+
+
+def test_website_reader_caps_failed_and_empty_fetches_as_attempts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Missing, oversized, and empty pages all use slots, without dropping already extracted content."""
+    root_url = "https://example.test/"
+    paths = [f"{kind}/{i}" for i in range(_MAX_LINKS) for kind in ("missing", "large", "empty")]
+    links = "".join(f'<a href="/{path}">{path}</a>' for path in paths)
+
+    def respond(url: str) -> httpx.Response:
+        if url == root_url:
+            return _page(f"<main>Home page.</main><nav>{links}</nav>")
+        if "/missing/" in url:
+            return httpx.Response(404)
+        if "/large/" in url:
+            return _page(b"a" * (_MAX_PAGE_BYTES + 1))
+        return _page("<nav>Menu only.</nav>")
+
+    requested = _serve(monkeypatch, respond)
+
+    documents = _MindRoomWebsiteReader().read(root_url)
+
+    assert requested == [root_url, *(root_url + path for path in paths[: _MAX_LINKS - 1])]
+    assert [doc.content for doc in documents] == ["Home page."]
+
+
 def test_website_reader_crawls_an_internationalized_domain(monkeypatch: pytest.MonkeyPatch) -> None:
     """A host written in Unicode and its punycode form are one crawl host, and the start page is fetched once."""
     start_url = "https://xn--bcher-kva.example/"
@@ -351,11 +400,37 @@ def test_website_reader_skips_discovered_redirect_to_private_url(monkeypatch: py
         lambda url: _redirect(private_url) if url == redirect_url else _page(pages[url]),
     )
 
-    documents = _MindRoomWebsiteReader().read(start_url)
+    with capture_logs() as logs:
+        documents = _MindRoomWebsiteReader().read(start_url)
 
     assert requested_urls == [start_url, redirect_url]
     assert [document.meta_data["url"] for document in documents] == [start_url]
     assert "Reference material" in documents[0].content
+    [failure] = [log for log in logs if log["log_level"] != "debug"]
+    assert failure["log_level"] == "warning"
+    assert failure["url"] == redirect_url
+    assert "exc_info" not in failure
+
+
+def test_website_reader_skips_malformed_link_and_crawls_next_link(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One malformed href should not prevent following the next link or trigger an alert."""
+    start_url = "https://example.test/"
+    docs_url = f"{start_url}docs"
+    pages = {
+        start_url: '<nav><a href="http://[bad">Bad</a><a href="/docs">Docs</a></nav><main>Starting page.</main>',
+        docs_url: "<main>Documentation page content.</main>",
+    }
+    requested_urls = _serve(monkeypatch, lambda url: _page(pages[url]))
+
+    with capture_logs() as logs:
+        documents = _MindRoomWebsiteReader().read(start_url)
+
+    assert requested_urls == [start_url, docs_url]
+    assert {document.meta_data["url"]: document.content for document in documents} == {
+        start_url: "Starting page.",
+        docs_url: "Documentation page content.",
+    }
+    assert [log for log in logs if log["log_level"] != "debug"] == []
 
 
 def test_website_reader_skips_discovered_url_with_invalid_port(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -489,29 +564,99 @@ def test_website_reader_logs_a_fetched_url_without_its_query_or_fragment(monkeyp
 
 def test_website_reader_logs_sanitized_urls_without_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
     """A read refused for the credentials in its URL logs the URL without its credentials, query, or fragment."""
-    full_url = "https://user:secret@example.test/docs?token=query-secret#frag-secret"
-    logged_messages: list[str] = []
-
-    def record(message: str, *_args: object, **_kwargs: object) -> None:
-        logged_messages.append(message)
-
-    for log_method in ("debug", "warning", "error"):
-        monkeypatch.setattr(f"mindroom.custom_tools.website.logger.{log_method}", record)
+    full_url = "https://secret-user:secret@example.test/docs?token=query-secret#frag-secret"
     requested_urls = _serve(monkeypatch, lambda _url: _page("<main><p>Docs</p></main>"))
 
-    with pytest.raises(PublicFetchError, match="credentials_in_url"):
+    with capture_logs() as logs, pytest.raises(PublicFetchError, match="credentials_in_url"):
         WebsiteTools().website_read_url(full_url)
 
     assert requested_urls == []
-    assert logged_messages == [
-        "Reading website: https://example.test/docs",
-        "Reading: https://example.test/docs",
-        "Crawling: https://example.test/docs",
-        "Failed to fetch https://example.test/docs while crawling: "
-        "The URL is not allowed for a public fetch (credentials_in_url).",
-        "Error reading website https://example.test/docs: PublicFetchError",
+    assert [log for log in logs if log["log_level"] != "debug"] == [
+        {
+            "event": "Failed to read website",
+            "log_level": "warning",
+            "url": "https://example.test/docs",
+            "code": "url_not_allowed",
+            "status_code": None,
+            "error": "The URL is not allowed for a public fetch (credentials_in_url).",
+        },
     ]
-    assert "secret" not in " ".join(logged_messages)
+    assert "secret" not in repr(logs)
+
+
+@pytest.mark.parametrize(
+    ("outcome", "log_fields"),
+    [
+        *(
+            pytest.param(httpx.Response(status), {"code": "http_status", "status_code": status}, id=f"http-{status}")
+            for status in (401, 403, 404, 500)
+        ),
+        pytest.param(TimeoutError(), {"code": "timeout", "status_code": None}, id="timeout"),
+        pytest.param(_page("<nav>Menu</nav>"), {}, id="empty-content"),
+    ],
+)
+def test_website_reader_logs_expected_read_failures(
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: httpx.Response | TimeoutError,
+    log_fields: dict[str, object],
+) -> None:
+    """An expected starting-URL failure raises and logs exactly one warning without a traceback."""
+
+    def respond(_url: str) -> httpx.Response:
+        if isinstance(outcome, TimeoutError):
+            raise outcome
+        return outcome
+
+    _serve(monkeypatch, respond)
+    url = "https://example.test/"
+    error_type = PublicFetchError if log_fields else httpx.RequestError
+    with capture_logs() as logs, pytest.raises(error_type) as exc_info:
+        _MindRoomWebsiteReader().read(url)
+
+    if not log_fields:
+        assert str(exc_info.value) == "Failed to extract any content"
+    assert [log for log in logs if log["log_level"] != "debug"] == [
+        {
+            "event": "Failed to read website",
+            "log_level": "warning",
+            "url": url,
+            "error": str(exc_info.value),
+            **log_fields,
+        },
+    ]
+
+
+@pytest.mark.parametrize("secondary", [False, True], ids=["starting-url", "discovered-link"])
+def test_website_reader_logs_unexpected_crawl_errors(monkeypatch: pytest.MonkeyPatch, *, secondary: bool) -> None:
+    """An unexpected error logs one traceback and only aborts a crawl if it fails on the starting URL."""
+    start_url = "https://example.test/"
+    failed_url = f"{start_url}broken" if secondary else start_url
+    bug = RuntimeError("Unexpected crawl failure")
+
+    def respond(url: str) -> httpx.Response:
+        if url == failed_url:
+            raise bug
+        return _page('<main>Starting page <a href="/broken">Broken link</a></main>')
+
+    _serve(monkeypatch, respond)
+    reader = _MindRoomWebsiteReader()
+    with capture_logs() as logs:
+        if secondary:
+            documents = reader.read(start_url)
+            assert [document.meta_data["url"] for document in documents] == [start_url]
+        else:
+            with pytest.raises(httpx.RequestError, match=r"^Failed to crawl starting URL$") as exc_info:
+                reader.read(start_url)
+            assert exc_info.value.__cause__ is bug
+
+    assert [log for log in logs if log["log_level"] != "debug"] == [
+        {
+            "event": "Error crawling website" if secondary else "Error reading website",
+            "log_level": "error",
+            "url": failed_url,
+            "exc_info": True,
+        },
+    ]
 
 
 def test_website_tool_always_offers_read_url(tmp_path: Path) -> None:

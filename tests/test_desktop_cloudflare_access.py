@@ -12,16 +12,18 @@ from unittest.mock import AsyncMock
 import aiohttp
 import nio
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 
 from mindroom.desktop.cloudflare_access import (
     CloudflareAccessError,
     CloudflareAccessHeaders,
-    CloudflareAccessTokenProvider,
+    _CloudflareAccessTokenProvider,
     cloudflare_access_headers,
 )
 from mindroom.desktop.session import DesktopMatrixSession, _open_owned_session
 from mindroom.matrix.client_session import MindRoomAsyncClient, matrix_client_config
-from tests.conftest import test_runtime_paths as make_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths as make_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -73,7 +75,7 @@ async def test_request_headers_cache_current_token_and_reauthenticate_after_expi
         return next(results)
 
     monkeypatch.setattr("mindroom.desktop.cloudflare_access.subprocess.run", run)
-    provider = CloudflareAccessTokenProvider(
+    provider = _CloudflareAccessTokenProvider(
         app_url="https://matrix.example.org",
         executable="/usr/bin/cloudflared",
         clock=lambda: now[0],
@@ -144,7 +146,7 @@ async def test_nio_refreshes_access_header_for_each_transport_attempt(monkeypatc
             raise aiohttp.ClientConnectionError(message)
         return SimpleNamespace(status=200)
 
-    client.client_session = SimpleNamespace(request=request)  # type: ignore[assignment]
+    client.client_session = SimpleNamespace(closed=False, request=request)  # type: ignore[assignment]
     monkeypatch.setattr(client, "create_matrix_response", AsyncMock(return_value=object()))
     monkeypatch.setattr(client, "receive_response", AsyncMock())
 
@@ -184,7 +186,7 @@ async def test_desktop_device_client_prepares_access_header_before_first_request
         return SimpleNamespace(status=200)
 
     try:
-        owner.client.client_session = SimpleNamespace(request=request)  # type: ignore[assignment]
+        owner.client.client_session = SimpleNamespace(closed=False, request=request)  # type: ignore[assignment]
         monkeypatch.setattr(owner.client, "create_matrix_response", AsyncMock(return_value=object()))
         monkeypatch.setattr(owner.client, "receive_response", AsyncMock())
 
@@ -221,7 +223,7 @@ def test_failed_token_read_never_exposes_stdout(monkeypatch: pytest.MonkeyPatch)
         "mindroom.desktop.cloudflare_access.subprocess.run",
         lambda *_args, **_kwargs: next(results),
     )
-    provider = CloudflareAccessTokenProvider(
+    provider = _CloudflareAccessTokenProvider(
         app_url="https://matrix.example.org",
         executable="/usr/bin/cloudflared",
     )
@@ -252,7 +254,7 @@ def test_cloudflare_access_rejects_invalid_token_after_login(
         "mindroom.desktop.cloudflare_access.subprocess.run",
         lambda *_args, **_kwargs: next(results),
     )
-    provider = CloudflareAccessTokenProvider(
+    provider = _CloudflareAccessTokenProvider(
         app_url="https://matrix.example.org",
         executable="/usr/bin/cloudflared",
         clock=lambda: 100.0,
@@ -260,3 +262,41 @@ def test_cloudflare_access_rejects_invalid_token_after_login(
 
     with pytest.raises(CloudflareAccessError):
         provider.token()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interactive", [False, True])
+async def test_access_credentials_are_not_forwarded_to_a_redirect_origin(*, interactive: bool) -> None:
+    """Even a trusted origin cannot redirect the Access and machine credentials to another host or port."""
+    requests: list[web.Request] = []
+
+    async def record(request: web.Request) -> web.Response:
+        requests.append(request)
+        return web.json_response({})
+
+    destination = web.Application()
+    destination.router.add_get("/", record)
+    async with TestServer(destination) as other_origin:
+
+        async def redirect(request: web.Request) -> web.Response:
+            requests.append(request)
+            raise web.HTTPFound(location=str(other_origin.make_url("/")))
+
+        trusted = web.Application()
+        trusted.router.add_get("/", redirect)
+        async with TestServer(trusted) as trusted_origin:
+            static = {"X-Machine-Credential": "fixture"}
+            headers = CloudflareAccessHeaders(_TestTokenProvider("fixture-jwt"), static) if interactive else static
+            client = MindRoomAsyncClient(
+                str(trusted_origin.make_url("")).rstrip("/"),
+                "@desktop:example.org",
+                config=matrix_client_config(http_headers=headers),
+            )
+            try:
+                async with await client.send("GET", "/") as response:
+                    assert response.status == 302
+            finally:
+                await client.close()
+    [sent] = requests
+    assert sent.headers.get("cf-access-token") == ("fixture-jwt" if interactive else None)
+    assert sent.headers["X-Machine-Credential"] == "fixture"

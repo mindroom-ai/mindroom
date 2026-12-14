@@ -15,7 +15,7 @@ from mindroom.knowledge.read_protocol import DISTANCE_KEY, SOURCE_PATH_KEY
 from mindroom.knowledge.refresh_scheduler import runtime_refresh_scheduler
 from mindroom.knowledge.utils import resolve_knowledge_base_access_async
 from mindroom.logging_config import get_logger
-from mindroom.memory._shared import MemoryResult
+from mindroom.memory.shared import MemoryResult
 from mindroom.timing import emit_elapsed_timing
 
 if TYPE_CHECKING:
@@ -27,6 +27,12 @@ if TYPE_CHECKING:
     from mindroom.knowledge.read_protocol import SearchHit
     from mindroom.knowledge.search import AgentKnowledge
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+
+__all__ = [
+    "SemanticFileMemoryIndexUnavailableError",
+    "schedule_semantic_file_memory_refresh",
+    "search_semantic_file_memories",
+]
 
 logger = get_logger(__name__)
 _SEMANTIC_TIMING_PREFIX = "system_prompt_assembly.memory_search.semantic"
@@ -53,6 +59,7 @@ def schedule_semantic_file_memory_refresh(
     runtime_paths: RuntimePaths,
     search_config: MemorySearchConfig,
     execution_identity: ToolExecutionIdentity | None = None,
+    agent_name: str | None = None,
 ) -> bool:
     """Schedule a best-effort semantic refresh for one file-memory scope."""
     resolution = resolve_file_memory_knowledge(
@@ -67,6 +74,7 @@ def schedule_semantic_file_memory_refresh(
             config=resolution.config,
             runtime_paths=runtime_paths,
             execution_identity=execution_identity,
+            policy_agent=agent_name,
         )
     except Exception:
         logger.exception("Could not schedule semantic file-memory refresh")
@@ -133,6 +141,7 @@ async def search_semantic_file_memories(
     search_config: MemorySearchConfig,
     limit: int,
     execution_identity: ToolExecutionIdentity | None = None,
+    agent_name: str | None = None,
 ) -> list[MemoryResult]:
     """Search one file-memory scope through the published knowledge index pipeline."""
     file_memory = resolve_file_memory_knowledge(
@@ -177,6 +186,7 @@ async def search_semantic_file_memories(
             runtime_paths=runtime_paths,
             search_config=search_config,
             execution_identity=execution_identity,
+            agent_name=agent_name,
         )
     emit_elapsed_timing(
         f"{_SEMANTIC_TIMING_PREFIX}.published_index.schedule_refresh",

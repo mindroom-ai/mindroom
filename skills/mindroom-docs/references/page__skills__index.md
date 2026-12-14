@@ -1,7 +1,6 @@
 # Skills
 
-Skills are instruction packs: a `SKILL.md` file with optional scripts and reference documents that guide an agent through a task without adding new code capabilities.
-Skills use OpenClaw-compatible metadata.
+Skills are instruction packs: a `SKILL.md` file with optional supporting files that guide an agent through a task without adding new code capabilities.
 This page covers writing, installing, and allowlisting skills, skills agents keep in their own workspace, and opt-in automatic skill learning.
 
 ## Skill directory structure
@@ -17,13 +16,12 @@ my-skill/
     └── examples.md
 ```
 
-## SKILL.md format (OpenClaw compatible)
+## SKILL.md format
 
 ```markdown
 ---
 name: repo-quick-audit
 description: Quick repository audit checklist
-metadata: '{openclaw:{requires:{bins:["git"], env:["GITHUB_TOKEN"]}}}'
 ---
 
 # Repo Quick Audit
@@ -36,13 +34,13 @@ metadata: '{openclaw:{requires:{bins:["git"], env:["GITHUB_TOKEN"]}}}'
 | --- | --- | --- |
 | `name` | string | Unique skill identifier; defaults to the skill directory name |
 | `description` | string | Brief summary shown to users and models; defaults to the skill name when omitted or blank |
-| `metadata` | mapping or JSON5 string | OpenClaw metadata (see [Eligibility gating](#eligibility-gating-openclaw-metadata)) and custom fields |
+| `metadata` | mapping or JSON5 string | Optional custom metadata (OpenClaw requirements do not affect loading) |
 | `license` | string | Informational only; accepted but not used by the runtime |
 | `compatibility` | string | Informational only; accepted but not used by the runtime |
 | `allowed-tools` | list | Reserved; accepted but not enforced by the runtime |
 
 A skill without any frontmatter still loads with the name and description fallbacks, but frontmatter gives clearer listings.
-Keep each skill focused on one capability, give it a descriptive name such as `code-review`, and declare its dependencies with `metadata.openclaw.requires`.
+Keep each skill focused on one capability, give it a descriptive name such as `code-review`.
 
 Workspace skill frontmatter must not use YAML aliases, `%TAG` directives, or unusually large or deeply nested structures, while bundled, plugin, and `~/.mindroom/skills` skills are parsed like any YAML.
 A workspace skill whose frontmatter is not valid YAML, for example because an unquoted `description` contains `: `, or breaks these limits is skipped with a warning.
@@ -80,13 +78,15 @@ MindRoom resolves skills for each agent from these locations, in this order:
 For agents without `private`, the workspace skills directory is `<storage>/agents/<agent>/workspace/skills/`.
 Private instances use `<storage>/private_instances/<scope-directory>/<agent>/<private.root>/skills/`; see [Private Instances](https://docs.mindroom.chat/configuration/agents/#private-instances).
 
-If several skills share a name, the later location wins: agent workspace over user, user over plugin, and plugin over bundled.
+Among installed skills with the same name, user wins over plugin, and plugin wins over bundled.
+An installed skill wins over a workspace skill of the same name only if the agent allowlists that installed skill.
 
 ## Workspace skills
 
 Workspace skills are available only to the owning agent or private instance.
 They do not appear in the dashboard Skills page or the skills API, because those views are not agent-scoped.
-Hidden entries such as `.usage.json`, `.history/`, and `.archive/` are never loaded as skills.
+Hidden entries such as `.usage.json`, `.history/`, `.archive/`, and `.backups/` are never loaded as skills.
+Place each workspace skill in its own folder: `skills/SKILL.md` is not loaded.
 
 Agents never need write access to a global skill root to create skills, so the bundled, plugin, and user roots can stay read-only, for example in container or Kubernetes deployments.
 An agent with workspace-rooted file or shell tools can write a skill to `<workspace>/skills/<skill-name>/SKILL.md`, which its file tools address as `skills/<skill-name>/SKILL.md`.
@@ -97,31 +97,20 @@ Being able to write workspace skills does not make an agent create them.
 To have agents save reusable workflows on their own, add that guidance to the agent's instructions, or enable [automatic skill learning](#automatic-skill-learning).
 
 MindRoom loads at most 256 workspace skills per agent, skips a skill whose `SKILL.md` exceeds 1 MiB or whose name exceeds 64 characters, and truncates descriptions to 1,024 characters, logging a warning in each case.
-Until the file is fixed, the owning agent's system prompt names each workspace skill skipped for its frontmatter or name, and why.
-
-## Eligibility gating (OpenClaw metadata)
-
-If `metadata.openclaw` is present, MindRoom loads the skill only when these rules pass:
-
-- `os: ["linux", "darwin", "windows"]`: the current OS must be listed
-- `always: true` bypasses `requires`, but not an OS mismatch
-- `requires.env`: each environment variable is set, directly or through its [`_FILE` variant](https://docs.mindroom.chat/configuration/models/#file-based-secrets), or a stored credential with that key exists
-- `requires.config`: each config path is truthy, for example `agents.code.tools`
-- `requires.bins`: all binaries exist in `PATH`
-- `requires.anyBins`: at least one binary exists in `PATH`
-
-Skills without `metadata.openclaw` are always eligible.
+Until the file is fixed, the owning agent's system prompt names each workspace skill refused because of its frontmatter, name, or a conflict with an allowlisted skill, and why.
 
 ## Using skills at runtime
 
-Agents see the name and description of each available skill in the system prompt and load details with these tools:
+The system prompt lists each available skill by name and description.
+`skill(name=...)` reads the full `SKILL.md`, including frontmatter, and lists supporting files.
+To read a supporting file, pass its skill-relative POSIX path, such as `skill(name="deploy-check", path="references/cloud/rollback.md")` or `skill(name="deploy-check", path="checklist.md")`.
+If a listing is truncated, a known path still works.
+The tool never executes scripts; use shell if it can reach the directory the skill returns.
+A worker cannot directly run scripts from an installed operator skill, but the agent can still read its supporting files with the skill tool.
+For binary files, the tool returns metadata, or saves the raw bytes when `mindroom_output_path` is available and provided.
 
-- `skill(action="instructions", name=...)` loads the full instructions for a skill and lists its references and scripts (`path` must be omitted)
-- `skill(action="reference", name=..., path=...)` reads a listed reference document, and lists the skill's references when called without `path`
-- `skill(action="script", name=..., path=...)` reads a listed script, and lists the skill's scripts when called without `path`
-
-`skill(action="script", ...)` never runs a script, whichever skill it comes from.
-Agents with a shell tool run scripts with it, where their shell commands run.
+In minimal mode, `mindroom-agent context read skill:<name>` shows the instructions and lists support files.
+Use [`mindroom-agent tools call agent.skill`](https://docs.mindroom.chat/tools/agent-cli/#prompt-and-minimal_instructions) to read a supporting file.
 
 Added, removed, or edited `SKILL.md` files take effect on the agent's next request, within about a second.
 A workspace skill created during a turn becomes available on the next agent run, not in the same response.
@@ -129,7 +118,7 @@ A workspace skill created during a turn becomes available on the next agent run,
 ## Automatic skill learning
 
 Automatic skill learning follows the self-improvement loop of [Hermes Agent](https://github.com/NousResearch/hermes-agent).
-After enough work in a conversation, a background review maintains a small library of class-level skills in the agent's workspace, and unused learned skills are archived.
+At the end of a turn with evidence worth reviewing, a background learner can maintain a small library of reusable skills in the agent's workspace and archive inactive learned skills.
 It is opt-in for each agent:
 
 ```yaml
@@ -138,9 +127,9 @@ agents:
     display_name: Assistant
     skill_learning:
       enabled: true
-      model: null  # null reviews on the response's own model and reuses its prompt cache
-      review_interval: 10
-      timeout_seconds: 120
+      model: null  # Use the agent's current conversation model
+      triage_model: null  # Run the editor directly
+      timeout_seconds: 90
       notify: true
       archive_after_days: 30
 ```
@@ -155,55 +144,56 @@ All `agents.<name>.skill_learning` fields are optional, and unknown fields are r
 
 | Field | Type | Default | Bounds and behavior |
 |---|---|---|---|
-| `enabled` | boolean | `false` | Count completed standalone responses, review conversations that reach the interval, and offer the `skill_manage` tool. |
-| `model` | string or null | `null` | Review model alias from `models`; null reviews on the model the response used and reuses its prompt cache, while another model replays a digest of the conversation. |
-| `review_interval` | integer | `10` | 1–1000 model replies per conversation between reviews, counting each tool-calling step. |
-| `timeout_seconds` | integer | `120` | 10–900 seconds per review. |
+| `enabled` | boolean | `false` | Check eligible completed turns for learning signals and offer the `skill_manage` tool. |
+| `model` | string or null | `null` | Editor model alias from `models`. With `null`, use the agent's current conversation model without chat-only budget or cheap-model substitutions. |
+| `triage_model` | string or null | `null` | Optional model alias for a candidate filter before the editor. With `null`, run the editor directly. |
+| `cooldown_seconds` | integer | `1800` | 0–86400 seconds between review attempts in the same conversation. |
+| `review_interval` | integer | `10` | Deprecated; accepted for compatibility but ignored. |
+| `timeout_seconds` | integer | `90` | 10–900 seconds for the model review, including triage if configured. |
+| `max_input_tokens` | integer | `100000` | 4000–600000 editor input tokens across requests, capped at 75% of the model's `context_window` if configured. |
+| `max_tool_calls` | integer | `6` | 1–32 editor tool calls per review. |
 | `notify` | boolean | `true` | Post an `m.notice` in the conversation when a review changes skills. |
-| `archive_after_days` | integer | `30` | 0–3650 days with no use, creation, or `skill_manage` edit before a learned skill is archived; `0` keeps learned skills indefinitely. |
+| `archive_after_days` | integer | `30` | 0–3650 days since the last use or creation; edits do not reset inactivity. `0` keeps learned skills indefinitely. |
 
 ### When reviews run
 
-Each conversation keeps a count of model replies: one for each tool-calling step and one for the final answer.
-Only successful standalone-agent responses to a person in Matrix count.
-Team responses, responses another agent asked for, scheduled, hook, and external-trigger responses, responses that resume after an approval, and runs resumed after a restart never count.
-A response that calls `skill_manage` restarts the count from its last call, except in minimal mode, where `skill_manage` runs through the command line.
-Once the count reaches `review_interval`, it restarts and the review starts in the background, so it never delays a reply.
-A new response in the same conversation stops a running review.
-Counts are per agent or private instance and conversation, not per requester, so a thread shared by several people is reviewed once.
-Counts live in memory, so a restart starts every count over, and a review that fails or is stopped is not retried.
+Successful standalone agent turns in response to a person check unreviewed conversation evidence. Team turns, contact turns, automations, job follow-ups, and approval resumes do not trigger reviews. A review starts in the background only when the evidence contains a human correction cue, significant tool friction, or a tool error after a successful skill load.
+
+A completed turn that calls `skill_manage` marks the evidence through that turn as handled instead of starting a review.
+A review attempt starts a `cooldown_seconds` wait even if it makes no edits, fails, or times out.
+If a review is cancelled before editing a skill, it restores the prior cooldown instead of starting a new one.
+Unreviewed evidence retains its place during the cooldown; there is no timer that starts a review on its own.
+
+A new turn in the same conversation stops the running review without marking its evidence as reviewed.
+Any config reload cancels all running reviews and notices and waits for them to stop, preserving pending evidence for scopes that remain configured.
+Cooldowns and review watermarks live in memory per agent or private instance and conversation, not per requester, and reset on process restart.
 
 ### What a review sees
 
-By default, the review resends the final model request of the response that made the conversation due, on the same model with the review prompt appended.
-The provider can serve it from its prompt cache, and the review sees the conversation verbatim, including tool calls and results.
-This request is sent unredacted, because it is the request the same provider just received.
+A review sends a compact digest of stored conversation evidence, an index of headings and rules from the agent's workspace context files and `MEMORY.md`, and a skill catalog. The digest emphasizes human corrections, failed tools and possible recovery, loaded skills, and final outcomes. Credential redaction is best-effort and runs before evidence is clipped.
 
-The review instead replays a digest of the stored conversation on a separate request when `skill_learning.model` names another model, the agent runs in minimal mode, or the final request cannot be reused or is too large for the review's input budget.
-A digest shows the newest 24 messages verbatim and older messages shortened, leaves out older tool results, and redacts credential-like values on a best-effort basis.
-Without its own `model`, a digest replay runs on the model the response used.
+If `triage_model` is set, it proposes candidates for the editor to verify.
+An invalid result, failure, or `NO_OP` skips the editor.
+Both stages use the `memory` purpose for [AI policy](https://docs.mindroom.chat/configuration/#ai-policy-ai_policy).
 
-A review's input budget scales with the review model's `context_window`.
-Set `context_window` on the agent's model so long conversations can still be reviewed verbatim; without it, a final request over about 30,000 input tokens is replayed as a digest.
-A review makes a bounded number of tool calls and stops after `timeout_seconds`.
+The reviewer limits MindRoom's tools to `skill` and `skill_manage`, but the configured editor model alias still controls provider-hosted tools such as Gemini Google Search.
+Choose an editor alias without hosted search for skill writing, since search can replace function tools.
 
-Only the skill tools run during a review; any other tool the agent has answers that it is not available, and scripts never run.
-Provider-hosted tools, such as a provider's web search, stay available because the provider runs them.
-The review prompt asks for class-level skills that capture lessons rather than logs, treats user corrections as first-class signals, prefers patches over rewrites, and excludes environment-specific failures, transient errors, one-off narratives, and unresolved attempts.
-Override it through the `SKILL_REVIEW_PROMPT` [built-in prompt override](https://docs.mindroom.chat/configuration/#built-in-prompt-overrides).
+The editor defaults to no change. It only saves durable standing preferences or workflows, or verified non-obvious local fixes, that are not already covered by standing context or an existing skill. Override the instructions with `SKILL_REVIEW_PROMPT` and `SKILL_TRIAGE_PROMPT` in [built-in prompt overrides](https://docs.mindroom.chat/configuration/#built-in-prompt-overrides).
 
 ### The skill_manage tool
 
 Agents with skill learning enabled get a `skill_manage` tool, and the review writes skills with the same tool.
-When an agent with skill learning also has active tool search (at least one other deferred toolkit), auto-injected `skill_manage` is automatically deferred behind tool search while still preserving forked review prompt-cache reuse.
+When an agent with skill learning also has active tool search (at least one other deferred toolkit), auto-injected `skill_manage` is automatically deferred behind tool search.
 Other agents can list `skill_manage` in `tools` (inline or with `defer: true`) to save skills from chat.
-Its actions are `create` a skill from a full `SKILL.md`, `patch` text in `SKILL.md` or a support file, `edit` to replace `SKILL.md`, and `write_file` or `remove_file` for one support file directly under `references/` or `scripts/`.
+Its actions are `create` a skill from a full `SKILL.md`, `patch` text in `SKILL.md` or a support file, `edit` to replace `SKILL.md`, and `write_file` or `remove_file` for one support file at a skill-relative path such as `checklist.md`, `assets/template.json`, or `references/cloud/rollback.md`.
 It cannot delete a skill; unused learned skills are archived, and you remove any skill by deleting its directory.
 
 In chat, `skill_manage` can change any workspace skill, and a skill it creates belongs to the person, not the learner.
 Configured bundled, plugin, and user skills are read-only.
 Tool approval rules apply to chat calls as to any tool.
-`skill_manage` works only on skills in their own `skills/<name>/` directories, so a workspace whose `skills/SKILL.md` makes the whole directory one skill gets no new skills or edits until that file moves into `skills/<name>/`.
+`skill_manage` creates and edits skills in their own `skills/<name>/` directories.
+A stray `skills/SKILL.md` is refused but does not block loading or editing child skills.
 
 A new skill needs a lowercase hyphenated name matching its directory and a description of at most 60 characters.
 Files that contain a likely literal credential are refused with the offending line named: a quoted API key, token, secret, or password of at least 20 characters that does not name an environment variable, a private key header, or a GitHub, OpenAI, Anthropic, AWS, or GitLab token.
@@ -230,14 +220,43 @@ Private agents learn only from and into the requester's private workspace, and s
 Before `skill_manage` replaces or removes a file, in chat or in a review, it saves the previous version under `skills/.history/<skill>/`, keeping the ten newest versions.
 Copy a saved version back to restore it.
 
-Before each review, learned skills with no use, creation, or `skill_manage` edit for `archive_after_days` days move to `skills/.archive/<skill>--<timestamp>`; nothing is deleted.
+Before each review, learned skills with no use or creation for `archive_after_days` days move to `skills/.archive/<skill>--<timestamp>`; nothing is deleted.
 Move a directory back to `skills/<skill>/` to restore it.
 Archiving a skill forgets its ownership record, and a deleted skill's record is forgotten at the next review, so a skill restored or recreated after that starts a new inactivity period.
 A restored learned skill still carries `learned: true` and stays learner-owned; add `pinned: true` to keep the learner from editing or archiving it.
 Loading a workspace skill or one of its files through the skill tools counts as a use, also for agents without skill learning.
-Minimal-mode agents read skills through their command line, which records no use, so a learned skill used only in minimal mode is archived after `archive_after_days`.
+In minimal mode, reading `mindroom-agent context read skill:<name>` also counts as a use; listing skills does not.
 Archival is logged rather than announced, because other conversations may share the workspace.
 
 With `notify: true`, a review that changed skills posts an `m.notice` in the conversation naming those skills, such as ``💾 Skill review: created `deploy-checks` ``.
 The notice is also posted when a new response stopped the review after its changes landed, and it is left out of later model context.
 Review log lines carry `kind: skill_learning`, so you can filter logs for them.
+
+## Compacting learned skills
+
+After a successful skill review, MindRoom can compact one oversized, unpinned learner-owned skill per workspace every 24 hours, independently of the review cooldown.
+Automatic backup timestamps preserve this limit across restarts.
+It considers skills actually used in the past 14 days, newest use first, and skips any skill whose evidence would be truncated.
+If a skill fails to compact, other eligible skills take priority; a failure specific to the plan only delays retries of that skill with the same editor model.
+Automatic compaction uses the review's editor model, logs its result without posting to chat, and keeps up to five text backups per skill under `skills/.backups/auto/`, separate from CLI backups.
+Automatic compaction allows up to 600 seconds for planning, or longer if `skill_learning.timeout_seconds` is higher.
+
+Use `mindroom skills compact` to review and shrink oversized learner-owned skills without editing pinned, human-owned, or installed skills.
+Start with one skill and inspect the proposed change:
+
+```sh
+mindroom skills compact --agent assistant --skill deploy-checks --diff
+```
+
+The default is a dry run: it calls the model and reports proposed sizes without changing skill files.
+Without `--skill`, the command considers every learner-owned skill in the selected agent's workspace; use `--force` to include skills already within their caps.
+For a private agent, pass `--requester` with the Matrix user ID that owns the workspace.
+Compaction uses `--model`, then `skill_learning.model`, then the agent's configured model, subject to the `memory` [AI policy](https://docs.mindroom.chat/configuration/#ai-policy-ai_policy).
+The evidence budget for the skill, its text support files, and the standing context index scales with the model's context window up to 800,000 characters.
+If the preview warns that evidence was truncated, the model may have missed rules; see [the compaction flags](https://docs.mindroom.chat/cli/#skills-compact) before applying.
+
+To rewrite the skill, stop the instance or ensure nothing else is editing the workspace, then add `--apply`.
+This generates a fresh proposal, removes obsolete text support files, and leaves the skill's usage history unchanged.
+Opaque assets stay unchanged and count toward the skill's byte and support-file caps.
+Symlinks and other special files stay in place and cannot be used as replacement paths.
+To restore the original text, copy the files from the printed backup into the existing skill directory and remove any files compaction added; the backup does not contain the whole skill.

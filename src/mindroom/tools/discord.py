@@ -23,6 +23,8 @@ from mindroom.tools.native_helpers import format_http_error, restrict_actions
 if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
 
+__all__ = ["discord_tools"]
+
 _DISCORD_API_BASE = "https://discord.com/api/v10"
 _DiscordReadAction = Literal["list_channels", "get_channel_info", "get_channel_messages"]
 

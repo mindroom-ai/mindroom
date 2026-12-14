@@ -1,6 +1,6 @@
 # Internal turn CLI
 
-This page records why the `mindroom-agent` CLI, used by [minimal mode](../tools/agent-cli.md) and by standard-mode shells, is owned by one response turn, and what that ownership means for recovery.
+This page records why one response turn owns the `mindroom-agent` CLI used by [minimal mode](../tools/agent-cli.md) and [code mode](../tools/code-mode.md), and what that ownership means for recovery.
 Commands, exit codes, and deployment requirements are on the user page.
 
 ## Ownership

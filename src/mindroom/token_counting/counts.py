@@ -13,7 +13,16 @@ if TYPE_CHECKING:
 
     from mindroom.llm.provider import TokenCounter
 
-__all__ = ["count", "fit_text", "opaque_tokens", "utf8_byte_bound"]
+__all__ = ["count", "fit_text", "format_token_threshold", "opaque_tokens", "utf8_byte_bound"]
+
+
+def format_token_threshold(tokens: int) -> str:
+    """Format an exact threshold compactly without conflating neighboring token counts."""
+    if tokens < 1000:
+        return str(tokens)
+    thousands, remainder = divmod(tokens, 1000)
+    fraction = f".{remainder:03d}".rstrip("0") if remainder else ""
+    return f"{thousands}{fraction}k"
 
 
 def opaque_tokens(characters: int) -> int:

@@ -426,28 +426,38 @@ describe("configStore", () => {
       expect(useConfigStore.getState().configUsesIncludes).toBe(true);
     });
 
-    it("records when the saved event journal only takes effect after a restart", async () => {
-      // The backend accepts the edit and keeps using the store it opened at
-      // startup, so the editor showing the saved value without saying so would
-      // be reporting a database nothing is writing to.
-      const mockConfig = {
-        agents: {},
-        models: { default: { provider: "ollama", id: "test-model" } },
-      };
+    it.each([
+      ["a session storage change alone", "session_storage", false],
+      ["an event journal move", "event_journal", true],
+    ])(
+      "records a pending restart for %s",
+      async (_label, section, journalMove) => {
+        const mockConfig = {
+          agents: {},
+          models: { default: { provider: "ollama", id: "test-model" } },
+          [section]: { backend: "postgres" },
+        };
 
-      vi.mocked(fetch).mockResolvedValueOnce(
-        Response.json(mockConfig, {
-          headers: { "x-mindroom-config-pending-restart": "true" },
-        }),
-      );
-      vi.mocked(fetch).mockResolvedValueOnce(
-        Response.json({ agent_policies: {} }),
-      );
+        vi.mocked(fetch).mockResolvedValueOnce(
+          Response.json(mockConfig, {
+            headers: {
+              "x-mindroom-config-pending-restart": "true",
+              "x-mindroom-config-journal-pending-restart": String(journalMove),
+            },
+          }),
+        );
+        vi.mocked(fetch).mockResolvedValueOnce(
+          Response.json({ agent_policies: {} }),
+        );
 
-      await useConfigStore.getState().loadConfig();
+        await useConfigStore.getState().loadConfig();
 
-      expect(useConfigStore.getState().configJournalPendingRestart).toBe(true);
-    });
+        expect(useConfigStore.getState().configPendingRestart).toBe(true);
+        expect(useConfigStore.getState().configJournalPendingRestart).toBe(
+          journalMove,
+        );
+      },
+    );
 
     it("uses the room id fallback for blank authored room display names", async () => {
       const mockConfig = {
@@ -588,6 +598,25 @@ describe("configStore", () => {
           mode: "collaborate",
         });
       });
+
+      it.each([{ idle: { idle_seconds: 600 } }, { idle: null }])(
+        "preserves idle-only compaction ($idle) on unrelated agent and team edits",
+        async (compaction) => {
+          await loadAuthored({
+            agent: { ...authoredAgent, compaction },
+            team: { ...authoredTeam, compaction },
+            defaults: { compaction: { enabled: false } },
+          });
+
+          const { updateAgent, updateTeam } = useConfigStore.getState();
+          updateAgent("test", { role: "Edited role" });
+          updateTeam("ops", { role: "Edited role" });
+
+          const payload = await savedPayload();
+          expect(payload.agents.test.compaction).toEqual(compaction);
+          expect(payload.teams.ops.compaction).toEqual(compaction);
+        },
+      );
 
       it("saves untouched agents as authored", async () => {
         await loadAuthored();

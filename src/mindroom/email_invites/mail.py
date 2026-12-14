@@ -16,6 +16,16 @@ from urllib.parse import quote, unquote, urlsplit
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "SMTP_FROM_ENV",
+    "EmailInviteMailError",
+    "build_invite_mail",
+    "invite_link",
+    "normalize_email",
+    "send_invite_mail",
+    "smtp_configured",
+]
+
 _SMTP_URL_ENV = "MINDROOM_SMTP_URL"
 SMTP_FROM_ENV = "MINDROOM_SMTP_FROM"
 _MAIL_SUBJECT = "You are invited to a MindRoom room"

@@ -11,6 +11,8 @@ from mindroom.tool_system.runtime_context import ToolRuntimeContext, register_to
 if TYPE_CHECKING:
     from mindroom.desktop.protocol import EncryptedDesktopMedia
 
+__all__ = ["register_runtime_screenshot_attachment", "screenshot_attachment_result_fields"]
+
 
 def register_runtime_screenshot_attachment(
     context: ToolRuntimeContext,

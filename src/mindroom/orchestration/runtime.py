@@ -17,8 +17,6 @@ import httpx
 from mindroom import constants
 from mindroom.background_tasks import retry_delay_seconds
 from mindroom.cancellation import (
-    SYNC_RESTART_CANCEL_MSG,
-    USER_STOP_CANCEL_MSG,
     CancelSource,
     classify_cancel_source,
     current_task_is_process_shutdown,
@@ -48,6 +46,7 @@ from mindroom.startup_errors import PermanentStartupError
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Coroutine
+    from contextvars import Context
     from types import TracebackType
 
     import structlog
@@ -82,23 +81,15 @@ def _stalled_restart_jitter_seconds() -> float:
 __all__ = [
     "STARTUP_RETRY_INITIAL_DELAY_SECONDS",
     "STARTUP_RETRY_MAX_DELAY_SECONDS",
-    "SYNC_RESTART_CANCEL_MSG",
-    "USER_STOP_CANCEL_MSG",
-    "CancelSource",
     "cancel_logged_task",
     "cancel_task",
-    "classify_cancel_source",
     "create_logged_task",
-    "current_task_is_process_shutdown",
     "is_permanent_startup_error",
-    "is_sync_restart_cancel",
     "log_cancelled_response",
-    "log_cancelled_response_source",
     "log_startup_phase_finished",
     "log_startup_phase_started",
     "matrix_ingestion_grace_seconds",
     "matrix_sync_startup_timeout_seconds",
-    "request_task_cancel",
     "run_shutdown_step",
     "run_with_retry",
     "sync_forever_with_restart",
@@ -106,7 +97,7 @@ __all__ = [
 ]
 
 
-def is_sync_restart_cancel(exc: asyncio.CancelledError) -> bool:
+def _is_sync_restart_cancel(exc: asyncio.CancelledError) -> bool:
     """Return whether one cancellation was caused by a sync restart."""
     return classify_cancel_source(exc) == "sync_restart"
 
@@ -125,7 +116,7 @@ def log_cancelled_response(
         process_shutdown = current_task_is_process_shutdown()
     except RuntimeError:
         process_shutdown = False
-    log_cancelled_response_source(
+    _log_cancelled_response_source(
         logger,
         cancel_source=classify_cancel_source(exc),
         message_id=message_id,
@@ -136,7 +127,7 @@ def log_cancelled_response(
     )
 
 
-def log_cancelled_response_source(
+def _log_cancelled_response_source(
     logger: structlog.stdlib.BoundLogger,
     *,
     cancel_source: CancelSource,
@@ -210,14 +201,13 @@ def is_permanent_startup_error(exc: Exception) -> bool:
 async def cancel_task(
     task: asyncio.Task | None,
     *,
-    suppress_exceptions: tuple[type[BaseException], ...] = (asyncio.CancelledError,),
     shutdown_intent: RuntimeShutdownIntent = GENERIC_SHUTDOWN,
 ) -> None:
     """Cancel a detached task and wait for it to finish."""
     if task is None:
         return
     request_task_cancel(task, cancel_source=shutdown_intent.cancel_source)
-    with suppress(*suppress_exceptions):
+    with suppress(asyncio.CancelledError):
         await task
 
 
@@ -445,7 +435,7 @@ async def _run_sync_iteration(bot: AgentBot, *, attempt: int) -> _SyncIterationO
             outcome = _SyncIterationOutcome(restart_reason_category="unexpected_sync_return")
     except asyncio.CancelledError as exc:
         logger.info("sync_task_cancelled", agent=bot.agent_name)
-        if is_sync_restart_cancel(exc):
+        if _is_sync_restart_cancel(exc):
             # A replacement runtime is taking over, so its predecessor's responses
             # must carry sync-restart provenance into the drain below.
             outcome = _SyncIterationOutcome(shutdown_intent=SYNC_RESTART_SHUTDOWN)
@@ -486,10 +476,11 @@ def create_logged_task(
     *,
     name: str,
     failure_message: str,
+    context: Context | None = None,
 ) -> asyncio.Task:
     """Create a detached task that logs failures on completion."""
-    task = asyncio.create_task(coro, name=name)
-    task.add_done_callback(partial(_log_detached_task_result, message=failure_message))
+    task = asyncio.create_task(coro, name=name, context=context)
+    task.add_done_callback(partial(_log_detached_task_result, message=failure_message), context=context)
     return task
 
 
@@ -645,12 +636,49 @@ async def run_shutdown_step[Result](shutdown_phase: str, operation: Awaitable[Re
     return result
 
 
-async def sync_forever_with_restart(bot: AgentBot, max_retries: int = -1) -> None:
-    """Run sync_forever with automatic restart on failure."""
+def _handle_poisoned_session(
+    bot: AgentBot,
+    *,
+    retry_count: int,
+    on_session_poisoned: Callable[[AgentBot], None] | None,
+) -> bool:
+    """Ask the runtime owner to shut down instead of retrying an irrecoverable session."""
+    if getattr(bot, "matrix_session_poisoned", False) is not True:
+        return False
+    # A cancellation during iteration cleanup can arrive while joining a cancelled child.
+    task = asyncio.current_task()
+    if task is not None and task.cancelling():
+        return True
+    bot.invalidate_agent_reply_memberships(reason="session_poisoned")
+    logger.warning(
+        "matrix_sync_transport_restart",
+        agent=bot.agent_name,
+        active_response_count=bot.in_flight_response_count,
+        restart_reason_category="session_poisoned",
+        resulting_action="stop_runtime",
+        retry_count=retry_count,
+        will_retry=False,
+    )
+    if on_session_poisoned is not None:
+        on_session_poisoned(bot)
+    return True
+
+
+async def sync_forever_with_restart(
+    bot: AgentBot,
+    max_retries: int = -1,
+    *,
+    on_session_poisoned: Callable[[AgentBot], None] | None = None,
+) -> None:
+    """Restart recoverable receive failures in place; report irreversible poisoning to the bot's owner."""
     retry_count = 0
     while _matrix_sync_receive_loop_active(bot) and (max_retries < 0 or retry_count < max_retries):
+        if _handle_poisoned_session(bot, retry_count=retry_count, on_session_poisoned=on_session_poisoned):
+            break
         outcome = await _run_sync_iteration(bot, attempt=retry_count + 1)
         if outcome.restart_reason_category is None or not _matrix_sync_receive_loop_active(bot):
+            break
+        if _handle_poisoned_session(bot, retry_count=retry_count, on_session_poisoned=on_session_poisoned):
             break
         bot.invalidate_agent_reply_memberships(reason=outcome.restart_reason_category)
         retry_count += 1

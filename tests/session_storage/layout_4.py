@@ -8,7 +8,8 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.session_storage.agent_storage import prepare_conversation_database
 from mindroom.session_storage.schema import TableNames, quote_identifier
-from mindroom.session_storage.store import begun, connect_conversation_database, set_visible_messages, upsert_run
+from mindroom.session_storage.store import connect_conversation_database, set_visible_messages, upsert_run
+from mindroom.sqlite_utils import begun
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

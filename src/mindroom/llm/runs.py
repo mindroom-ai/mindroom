@@ -9,19 +9,31 @@ the storage v2 conversion still reads; keys the records do not model are ignored
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, fields
 from enum import StrEnum
 from time import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import NAMESPACE_URL, uuid5
 
 from mindroom.llm.events import ReportedCall
 from mindroom.llm.legacy_run_content import legacy_failure_text
-from mindroom.llm.messages import Message
-from mindroom.llm.usage import ProviderCall, RunMetrics
+from mindroom.llm.messages import Message, is_own_model_message
+from mindroom.llm.usage import Decoded, ProviderCall, RunMetrics
+from mindroom.redaction import redact_sensitive_text
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Sequence
+
+CHILD_BUDGET_STOP = "mindroom_child_budget_stop"
+CHILD_CONTEXT_PEAK = "mindroom_child_context_peak"
+PROVIDER_CALLS_INCOMPLETE = "mindroom_provider_calls_incomplete"
+
+type ProviderCalls = tuple[ProviderCall, ...]
+EMPTY_PROVIDER_CALLS: Decoded[ProviderCalls] = Decoded(())
+RUN_LOOP_STOP_REASON = "mindroom_loop_stop_reason"
+RUN_LOOP_STOP_DETAIL = "mindroom_loop_stop_detail"
+_PARTIAL_HANDOFF_SEPARATOR = "\n\nPartial text (not a final answer):\n"
 
 
 def _stored_call_id(stored: Mapping[str, Any]) -> str:
@@ -31,6 +43,17 @@ def _stored_call_id(stored: Mapping[str, Any]) -> str:
 
 def _now() -> int:
     return int(time())
+
+
+def labeled_partial(cause: str, text: str) -> str:
+    """Append a redacted draft without presenting it as a final answer."""
+    return f"{cause}{_PARTIAL_HANDOFF_SEPARATOR}{redact_sensitive_text(text)}" if text.strip() else cause
+
+
+def relabel_partial(text: str, cause: str) -> str | None:
+    """Replace an unfinished handoff's cause while preserving any already-rendered partial text."""
+    _, marker, partial = text.partition(_PARTIAL_HANDOFF_SEPARATOR)
+    return f"{cause}{marker}{partial}" if partial else None
 
 
 class RunStatus(StrEnum):
@@ -83,6 +106,8 @@ class ToolExecution:
     tool_args: dict[str, Any] | None = None
     # Only a finished call observed without output writes earns durable replay proof.
     read_only: bool = False
+    # Positive evidence that the call was cancelled before dispatch.
+    never_started: bool = False
     is_error: bool | None = None
     result: str | None = None
     child_run_id: str | None = None
@@ -92,12 +117,16 @@ class ToolExecution:
     confirmation_note: str | None = None
     external_execution_required: bool | None = None
     approval_type: str | None = None
+    # Internal proof that this native dispatch was bound to an owner-run completion tool.
+    owner_run_option: str | None = None
     # The id a delegation call's child and hooks are kept under, given by the driver the first time it advances the
-    # call (``advance_delegation_call``), or kept from its requirement for a call an earlier release paused
+    # call (``_advance_delegation_call``), or kept from its requirement for a call an earlier release paused
     # (``legacy_run_requirements``); a provider may reuse a call id within one run, so the call id cannot be it.
     pause_id: str | None = None
     # Whether an errored call counts toward the consecutive-tool-failure circuit breaker; transient (not persisted).
     counts_as_tool_failure: bool = field(default=True, compare=False, repr=False)
+    # Only the trusted approval decision on this dispatch sets this, never a stored run record.
+    human_approved: bool = field(default=False, compare=False, repr=False)
 
     @property
     def is_paused(self) -> bool:
@@ -162,10 +191,14 @@ class ToolExecution:
         # Coverage: tests/test_tool_read_only.py::test_tool_execution_persists_only_positive_read_only_proof
         if values.get("read_only") is not True:
             values.pop("read_only", None)
+        if values.get("never_started") is not True:
+            values.pop("never_started", None)
         return cls(**values)
 
 
-_STORED_TOOL_FIELDS = tuple(item for item in fields(ToolExecution) if item.name != "counts_as_tool_failure")
+_STORED_TOOL_FIELDS = tuple(
+    item for item in fields(ToolExecution) if item.name not in {"counts_as_tool_failure", "human_approved"}
+)
 # Each tool-execution field by its stored key.
 _TOOL_FIELDS = {_STORED_TOOL_KEYS.get(item.name, item.name): item.name for item in _STORED_TOOL_FIELDS}
 # Each tool-execution field's default, ``MISSING`` for the call's id and name, which every stored dict holds.
@@ -221,12 +254,13 @@ class RunRequirement:
             raise ValueError(msg)
         return execution.confirmation_note
 
-    def confirm(self) -> None:
-        """Approve the call."""
+    def confirm(self, *, human_approved: bool = False) -> None:
+        """Approve the call, distinguishing a person's grant from policy alone."""
         if not self.needs_confirmation:
             msg = "This requirement does not require confirmation"
             raise ValueError(msg)
         self.tool_execution.confirmed = True
+        self.tool_execution.human_approved = human_approved
 
     def reject(self, note: str | None) -> None:
         """Deny the call; the model is told ``note``, or that the requester did not approve when it gave none."""
@@ -292,20 +326,49 @@ class _RunRecordCommon:
     model_name: str | None = None
     messages: list[Message] = field(default_factory=list)
     tools: list[ToolExecution] | None = None
-    # How many of ``tools`` are refused calls that do not count toward the run's tool-call limit: a call naming no
-    # offered function, one whose arguments do not decode, and one of a cut-off response. A resume counts the rest.
+    # How many of ``tools`` do not count toward the run's tool-call limit: e.g. calls naming no offered function,
+    # calls from a cut-off response, or calls skipped because an earlier stage paused. A resume counts the rest.
     uncounted_tool_calls: int = 0
+    # Nested calls count against the turn budget but have no individual tool message.
+    nested_tool_calls: int = 0
     # The tools whose calls that ran have been failing since their last success, by name; stored so a resume, which a
     # delegation's result can start without anyone deciding, keeps counting them.
     failing_tools: dict[str, FailingTool] = field(default_factory=dict)
     metrics: RunMetrics | None = None
     # Observational detail owned by this run, independent of which messages it keeps for replay.
     provider_calls: list[ProviderCall] = field(default_factory=list)
+    # Logical requests started by this turn's lead (or by this member), including earlier attempts of the same turn.
+    model_calls: int | None = None
     metadata: dict[str, Any] | None = None
     created_at: int = field(default_factory=_now)
     # The content a resumed run carried from its pause, set by the resume (``resumed_record``); the loop joins what the
     # model writes since to it. Never stored, so a loaded record has none.
     carried_content: str | None = field(default=None, compare=False, repr=False)
+    # Transient evidence from earlier attempts of this turn, separate from the current run's stored integrity.
+    prior_provider_calls: Decoded[ProviderCalls] = field(default=EMPTY_PROVIDER_CALLS, compare=False, repr=False)
+
+    @property
+    def loop_stop_reason(self) -> str | None:
+        """Return the runtime stop that prevented a normal model completion, if recorded."""
+        reason = (self.metadata or {}).get(RUN_LOOP_STOP_REASON)
+        return reason if isinstance(reason, str) else None
+
+    @property
+    def model_calls_before_resume(self) -> int:
+        """Recover the exact count, or conservatively account for calls from a legacy paused record."""
+        if self.model_calls is not None:
+            return self.model_calls
+        # LEGACY_COMPAT: Paused run without an exact request count.
+        # Legacy format: Run records omit model_calls, even when they have already sent requests.
+        # Last legacy release: v2026.12.151 (stable base); the unreleased writer stores the logical count.
+        # Handling: Conservatively recover spent requests from provider calls and the run's own answers.
+        # Coverage: tests/agent_loop/test_run.py::test_an_approved_call_resumes_into_a_completed_run_with_its_result.
+        return max(len(self.provider_calls), sum(is_own_model_message(message) for message in self.messages))
+
+    @property
+    def counted_tool_calls(self) -> int:
+        """Return the tool calls charged to the turn, including nested calls."""
+        return len(self.tools or ()) - self.uncounted_tool_calls + self.nested_tool_calls
 
     @property
     def requirements(self) -> list[RunRequirement]:
@@ -316,7 +379,7 @@ class _RunRecordCommon:
     def handover_content(self) -> str | None:
         """Return what the run shows whoever reads it after it ends: why it failed or was stopped, else its content.
 
-        The run that started it, a team's document of its members, and a delegation's settlement all read this.
+        Chat delivery and a team's document of its members read this. Child handoffs project the terminal answer.
         """
         if self.error is not None:
             return self.error
@@ -360,6 +423,8 @@ class _RunRecordCommon:
     # ``metrics`` at all.
     def _metrics_dict(self) -> dict[str, Any]:
         usage: dict[str, Any] = {} if self.metrics is None else {"metrics": self.metrics.to_dict()}
+        if self.model_calls is not None:
+            usage["model_calls"] = self.model_calls
         if self.provider_calls:
             usage["provider_calls"] = [call.to_dict() for call in self.provider_calls]
         return usage
@@ -375,8 +440,9 @@ class _RunRecordCommon:
         # Written only when some call does not count, so a run whose every call counts stores no key; the same for
         # ``failing_tools``, written only while some tool is failing.
         uncounted = {"uncounted_tool_calls": self.uncounted_tool_calls} if self.uncounted_tool_calls else {}
+        nested = {"nested_tool_calls": self.nested_tool_calls} if self.nested_tool_calls else {}
         failing = {name: tool.to_dict() for name, tool in self.failing_tools.items()}
-        return tools | uncounted | ({"failing_tools": failing} if failing else {})
+        return tools | uncounted | nested | ({"failing_tools": failing} if failing else {})
 
 
 _TEXT_SEPARATOR = "\n\n"
@@ -394,7 +460,7 @@ def joined_texts(parts: Sequence[str]) -> str:
     return _TEXT_SEPARATOR.join(text.strip() for text in texts)
 
 
-def _common_from_dict(data: Mapping[str, Any]) -> dict[str, Any]:
+def _common_from_dict(data: Mapping[str, Any], calls: ProviderCalls | None) -> dict[str, Any]:
     tools = data.get("tools")
     metrics = data.get("metrics")
     messages = [Message.from_dict(message) for message in data.get("messages") or []]
@@ -412,11 +478,13 @@ def _common_from_dict(data: Mapping[str, Any]) -> dict[str, Any]:
         "messages": messages,
         "tools": None if tools is None else [ToolExecution.from_dict(tool) for tool in tools],
         "uncounted_tool_calls": data.get("uncounted_tool_calls", 0),
+        "nested_tool_calls": data.get("nested_tool_calls", 0),
         "failing_tools": {
             name: FailingTool.from_dict(tool) for name, tool in (data.get("failing_tools") or {}).items()
         },
         "metrics": None if metrics is None else RunMetrics.from_dict(metrics),
-        "provider_calls": list(provider_calls_from_dicts(data.get("provider_calls")) or ()),
+        "provider_calls": list(decode_provider_calls(data).value if calls is None else calls),
+        "model_calls": data.get("model_calls"),
         "metadata": data.get("metadata"),
     }
     if "created_at" in data:
@@ -424,11 +492,25 @@ def _common_from_dict(data: Mapping[str, Any]) -> dict[str, Any]:
     return values
 
 
-def provider_calls_from_dicts(value: object) -> tuple[ProviderCall, ...] | None:
-    """Keep usable attempts without letting malformed detail affect the rest of a run."""
-    if not isinstance(value, list):
-        return None
-    return tuple(call for item in value if (call := ProviderCall.from_dict(item)) is not None) or None
+def decode_provider_calls(data: Mapping[str, Any]) -> Decoded[ProviderCalls]:
+    """Read attempts from either stored shape; an absent or null list is valid, a malformed one is not."""
+    calls = data.get("provider_calls")
+    if calls is not None and not isinstance(calls, list):
+        return Decoded((), False)
+    metadata = data.get("metadata")
+    complete = not (isinstance(metadata, Mapping) and metadata.get(PROVIDER_CALLS_INCOMPLETE) is True)
+    attempts = []
+    for raw in calls or ():
+        decoded = ProviderCall.decode(raw)
+        complete &= decoded.complete
+        if decoded.value is not None:
+            attempts.append(decoded.value)
+    return Decoded(tuple(attempts), complete)
+
+
+def provider_calls_from_dicts(value: object) -> ProviderCalls | None:
+    """Project only usable attempts for telemetry."""
+    return decode_provider_calls({"provider_calls": value}).value or None
 
 
 @dataclass(kw_only=True)
@@ -437,6 +519,72 @@ class RunRecord(_RunRecordCommon):
 
     agent_id: str | None = None
     agent_display_name: str | None = None
+
+    @property
+    def child_budget_stop(self) -> Literal["wrap_up", "stop"] | None:
+        """Read the decision saved before a delegated request was restricted or withheld."""
+        stop = (self.metadata or {}).get(CHILD_BUDGET_STOP)
+        decision = stop.get("decision") if isinstance(stop, dict) else None
+        if decision == "wrap_up":
+            return "wrap_up"
+        return "stop" if decision == "stop" else None
+
+    @property
+    def child_workflow_budget_stop(self) -> bool:
+        """Whether this stop exhausted shared workflow headroom, not just the node cap."""
+        stop = (self.metadata or {}).get(CHILD_BUDGET_STOP)
+        return isinstance(stop, dict) and stop.get("workflow_scope") is True
+
+    @property
+    def loop_stop_detail(self) -> str | None:
+        """Return the diagnostic the runtime appended to the transcript, if recorded."""
+        detail = (self.metadata or {}).get(RUN_LOOP_STOP_DETAIL)
+        return detail if isinstance(detail, str) else None
+
+    def terminal_answer(self, *, folded_answer: str | None = None) -> str | None:
+        """Project the final own assistant message, never skipping a tool call or cut-off to find older text."""
+        if self.status is not RunStatus.completed or self.error is not None or self.loop_stop_reason is not None:
+            return None
+        latest = next((message for message in reversed(self.messages) if is_own_model_message(message)), None)
+        if latest is None:
+            return folded_answer
+        if not latest.tool_calls and latest.meta.cut_off_text is None and (text := latest.authored_text()).strip():
+            return text
+        # A peer continuation can deliberately end with a successful stop-after-call tool.
+        if folded_answer is not None and any(
+            tool.stop_after_call and tool.is_error is False for tool in self.tools or ()
+        ):
+            return folded_answer
+        return None
+
+    def unfinished_handoff(self, cause: str | None = None) -> str:
+        """Describe an unsuccessful handoff, distinguishing any visible partial text from the cause."""
+        if (
+            self.status in (RunStatus.error, RunStatus.cancelled)
+            and self.error is None
+            and not any(map(is_own_model_message, self.messages))
+            and (legacy := legacy_failure_text(self.content))
+        ):
+            return cause or legacy
+        detail = self.loop_stop_detail
+        cause = cause or self.error or detail
+        if not cause and (stop := self.loop_stop_reason) is not None:
+            cause = f"Run stopped: {stop}."
+        if not cause:
+            cause = (
+                "Agent returned no terminal answer."
+                if self.status is RunStatus.completed
+                else f"Run ended with status {self.status.name}."
+            )
+        cut_off = next(
+            (message.meta.cut_off_text for message in reversed(self.messages) if is_own_model_message(message)),
+            None,
+        )
+        partial = self.content or ""
+        if detail:
+            stripped = detail.strip()
+            partial = "" if partial in (detail, stripped) else partial.removesuffix(f"{_TEXT_SEPARATOR}{stripped}")
+        return labeled_partial(cause, joined_texts([partial, cut_off or ""]))
 
     def to_dict(self) -> dict[str, Any]:
         """Return the stored dict, keys in stored order, which the store splits across its run, message, and tool rows."""
@@ -449,9 +597,13 @@ class RunRecord(_RunRecordCommon):
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> RunRecord:
+    def from_dict(cls, data: Mapping[str, Any], *, calls: ProviderCalls | None = None) -> RunRecord:
         """Rebuild from a stored dict, or an Agno-layout ``run_data`` the conversion reads, ignoring unmodeled keys."""
-        return cls(agent_id=data.get("agent_id"), agent_display_name=data.get("agent_name"), **_common_from_dict(data))
+        return cls(
+            agent_id=data.get("agent_id"),
+            agent_display_name=data.get("agent_name"),
+            **_common_from_dict(data, calls),
+        )
 
 
 @dataclass(kw_only=True)
@@ -467,6 +619,8 @@ class TeamRunRecord(_RunRecordCommon):
     team_id: str | None
     member_responses: list[RunRecord] = field(default_factory=list)
     ended_member_runs: list[RunRecord] = field(default_factory=list, compare=False, repr=False)
+    # Runtime-only snapshots override an ended (e.g. paused) view of the same member run.
+    active_member_runs: dict[str, RunRecord] = field(default_factory=dict, compare=False, repr=False)
 
     @property
     def requirements(self) -> list[RunRequirement]:
@@ -497,7 +651,7 @@ class TeamRunRecord(_RunRecordCommon):
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> TeamRunRecord:
+    def from_dict(cls, data: Mapping[str, Any], *, calls: ProviderCalls | None = None) -> TeamRunRecord:
         """Rebuild from a stored dict, or an Agno-layout ``run_data`` the conversion reads, ignoring unmodeled keys."""
         # LEGACY_COMPAT: Team run dicts carry the ``team_name`` label of their members.
         # Legacy format: team ``run_data`` rows hold ``team_name``, ``Team-`` followed by the requested member names
@@ -510,7 +664,7 @@ class TeamRunRecord(_RunRecordCommon):
         return cls(
             team_id=data.get("team_id"),
             member_responses=[RunRecord.from_dict(member) for member in data.get("member_responses") or []],
-            **_common_from_dict(data),
+            **_common_from_dict(data, calls),
         )
 
 
@@ -531,15 +685,25 @@ def run_tool_executions(record: AnyRunRecord) -> list[ToolExecution]:
 
 
 __all__ = [
+    "CHILD_BUDGET_STOP",
+    "CHILD_CONTEXT_PEAK",
+    "EMPTY_PROVIDER_CALLS",
+    "PROVIDER_CALLS_INCOMPLETE",
+    "RUN_LOOP_STOP_DETAIL",
+    "RUN_LOOP_STOP_REASON",
     "AnyRunRecord",
     "FailingTool",
+    "ProviderCalls",
     "RunRecord",
     "RunRequirement",
     "RunStatus",
     "TeamRunRecord",
     "ToolExecution",
+    "decode_provider_calls",
     "denial_note_for",
     "joined_texts",
+    "labeled_partial",
     "provider_calls_from_dicts",
+    "relabel_partial",
     "run_tool_executions",
 ]

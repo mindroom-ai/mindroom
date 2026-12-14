@@ -17,11 +17,11 @@ from mindroom.oauth.credential_binding import (
 )
 from mindroom.oauth.credential_lifecycle import (
     OAuthCredentialContext,
-    OAuthCredentialUnreadableError,
     load_oauth_credentials_snapshot_sync,
     oauth_credentials_usable,
     refresh_oauth_credentials_blocking,
 )
+from mindroom.oauth.credential_store import OAuthCredentialUnreadableError
 from mindroom.oauth.providers import (
     OAuthConnectionRequired,
     OAuthProviderError,
@@ -39,12 +39,12 @@ if TYPE_CHECKING:
     from mindroom.oauth.providers import OAuthProvider
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
-OAUTH_CONNECT_TOKEN_TTL_MINUTES = 10
+_OAUTH_CONNECT_TOKEN_TTL_MINUTES = 10
 OAUTH_ACCESS_REJECTED_REASON = "access_rejected"
 OAUTH_REFRESH_REJECTED_REASON = "refresh_rejected"
 OAUTH_MISSING_WRITE_SCOPE_REASON = "missing_write_scope"
 OAUTH_RESET_REQUIRED_REASON = "reset_required"
-_OAUTH_CONNECT_TOKEN_TTL_SECONDS = OAUTH_CONNECT_TOKEN_TTL_MINUTES * 60
+_OAUTH_CONNECT_TOKEN_TTL_SECONDS = _OAUTH_CONNECT_TOKEN_TTL_MINUTES * 60
 _OAUTH_CONNECT_TOKEN_KIND = "conversation_oauth_connect"  # noqa: S105
 _GOOGLE_SERVICE_ACCOUNT_PROVIDER_IDS = frozenset(
     {
@@ -59,13 +59,11 @@ _GOOGLE_SERVICE_ACCOUNT_PROVIDER_IDS = frozenset(
 )
 __all__ = [
     "OAUTH_ACCESS_REJECTED_REASON",
-    "OAUTH_CONNECT_TOKEN_TTL_MINUTES",
     "OAUTH_MISSING_WRITE_SCOPE_REASON",
     "OAUTH_REFRESH_REJECTED_REASON",
     "OAUTH_RESET_REQUIRED_REASON",
     "OAuthConnectTarget",
     "build_oauth_connect_instruction",
-    "build_oauth_reconnect_instruction",
     "consume_oauth_connect_token",
     "current_oauth_access_token",
     "lookup_oauth_connect_token",
@@ -84,12 +82,17 @@ class OAuthConnectTarget:
     binding: OAuthCredentialBinding
     requester_id: str | None
     connection_generation: str
+    include_optional_scopes: bool = False
+    egress_flow: bool = False
 
 
 def _issue_oauth_connect_token(
     provider: OAuthProvider,
     runtime_paths: RuntimePaths,
     worker_target: ResolvedWorkerTarget | None,
+    *,
+    include_optional_scopes: bool = False,
+    egress_flow: bool = False,
 ) -> str | None:
     """Create an opaque token that binds an OAuth link to one requester and target."""
     if (
@@ -117,7 +120,7 @@ def _issue_oauth_connect_token(
         runtime_paths,
         kind=_OAUTH_CONNECT_TOKEN_KIND,
         ttl_seconds=_OAUTH_CONNECT_TOKEN_TTL_SECONDS,
-        data=payload,
+        data={**payload, "include_optional_scopes": include_optional_scopes, "egress_flow": egress_flow},
     )
 
 
@@ -145,6 +148,8 @@ def _connect_target_from_payload(provider: OAuthProvider, payload: dict[str, obj
         binding=binding,
         requester_id=requester_id or None,
         connection_generation=connection_generation,
+        include_optional_scopes=payload.get("include_optional_scopes") is True,
+        egress_flow=payload.get("egress_flow") is True,
     )
 
 
@@ -214,6 +219,7 @@ def _build_oauth_authorize_url(
     agent_name: str | None = None,
     execution_scope: str | None = None,
     connect_token: str | None = None,
+    include_optional_scopes: bool = False,
 ) -> str:
     """Build an authenticated MindRoom URL that starts a provider OAuth flow."""
     base_url = oauth_public_base_url(runtime_paths, provider)
@@ -224,6 +230,8 @@ def _build_oauth_authorize_url(
         params["agent_name"] = agent_name
     if execution_scope:
         params["execution_scope"] = execution_scope
+    if include_optional_scopes:
+        params["include_optional_scopes"] = "true"
     query = f"?{urlencode(params)}" if params else ""
     return f"{base_url}/api/oauth/{provider.id}/authorize{query}"
 
@@ -233,17 +241,41 @@ def oauth_connect_url(
     runtime_paths: RuntimePaths,
     *,
     worker_target: ResolvedWorkerTarget | None = None,
+    include_optional_scopes: bool = False,
 ) -> str:
     """Return a browser-openable MindRoom OAuth link for one credential scope."""
+    return _oauth_connect_url(
+        provider,
+        runtime_paths,
+        worker_target=worker_target,
+        include_optional_scopes=include_optional_scopes,
+    )
+
+
+def _oauth_connect_url(
+    provider: OAuthProvider,
+    runtime_paths: RuntimePaths,
+    *,
+    worker_target: ResolvedWorkerTarget | None,
+    include_optional_scopes: bool,
+    egress_flow: bool = False,
+) -> str:
     agent_name = worker_target.routing_agent_name if worker_target is not None else None
     execution_scope = worker_target.worker_scope if worker_target is not None else None
-    connect_token = _issue_oauth_connect_token(provider, runtime_paths, worker_target)
+    connect_token = _issue_oauth_connect_token(
+        provider,
+        runtime_paths,
+        worker_target,
+        include_optional_scopes=include_optional_scopes,
+        egress_flow=egress_flow,
+    )
     return _build_oauth_authorize_url(
         provider,
         runtime_paths,
         agent_name=agent_name,
         execution_scope=execution_scope,
         connect_token=connect_token,
+        include_optional_scopes=include_optional_scopes,
     )
 
 
@@ -265,7 +297,7 @@ def build_oauth_connect_instruction(
     )
 
 
-def build_oauth_reconnect_instruction(
+def _build_oauth_reconnect_instruction(
     provider: OAuthProvider,
     connect_url: str,
     *,
@@ -280,7 +312,7 @@ def build_oauth_reconnect_instruction(
         )
         expiry_guidance = "request a fresh reconnect link without repeating the original operation"
     link_guidance = (
-        f"This link is valid for {OAUTH_CONNECT_TOKEN_TTL_MINUTES} minutes; if it expires, "
+        f"This link is valid for {_OAUTH_CONNECT_TOKEN_TTL_MINUTES} minutes; if it expires, "
         f"{expiry_guidance}: {connect_url}"
         if "connect_token" in parse_qs(urlparse(connect_url).query)
         else f"Reconnect here: {connect_url}"
@@ -331,6 +363,9 @@ def oauth_connection_required(
     *,
     reason: str | None = None,
     retry_safe: bool = True,
+    missing_capabilities: tuple[str, ...] = (),
+    include_optional_scopes: bool = False,
+    egress_flow: bool = False,
 ) -> OAuthConnectionRequired:
     """Build one canonical connect or reconnect error for a credential scope."""
     if reason == OAUTH_RESET_REQUIRED_REASON:
@@ -345,13 +380,20 @@ def oauth_connection_required(
             reason=reason,
             reset_required=True,
         )
-    connect_url = oauth_connect_url(
+    connect_url = _oauth_connect_url(
         context.provider,
         context.runtime_paths,
         worker_target=context.worker_target,
+        include_optional_scopes=include_optional_scopes,
+        egress_flow=egress_flow,
     )
     if reason in {OAUTH_ACCESS_REJECTED_REASON, OAUTH_REFRESH_REJECTED_REASON}:
-        instruction = build_oauth_reconnect_instruction(context.provider, connect_url, retry_safe=retry_safe)
+        instruction = _build_oauth_reconnect_instruction(context.provider, connect_url, retry_safe=retry_safe)
+    elif reason == OAUTH_MISSING_WRITE_SCOPE_REASON and missing_capabilities:
+        instruction = (
+            f"{context.provider.display_name} reconnect required to enable {', '.join(missing_capabilities)}. "
+            f"Reconnect with this MindRoom link, then retry: {connect_url}"
+        )
     elif reason == OAUTH_MISSING_WRITE_SCOPE_REASON:
         instruction = (
             f"{context.provider.display_name} reconnect required to grant write access. "

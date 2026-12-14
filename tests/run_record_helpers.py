@@ -11,7 +11,8 @@ from copy import deepcopy
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
-from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import RunMetrics
 
@@ -105,11 +106,13 @@ def resumed[RecordT: AnyRunRecord](
     decided: ToolExecution,
     added: Sequence[Message],
     answered: tuple[str, MessageMetrics],
+    model_calls: int,
 ) -> RecordT:
     """Return ``paused`` resumed into a completed run.
 
     Its one waiting call ends as ``decided``, ``added`` follows its messages, and ``answered`` is the final reply's
     text and usage, from the model that ran it; its content is the paused content and that text, a blank line apart.
+    ``model_calls`` counts model requests across both legs.
     """
     text, metrics = answered
     assert paused.model is not None
@@ -120,6 +123,7 @@ def resumed[RecordT: AnyRunRecord](
         messages=[*paused.messages, *added, reply(text, model=paused.model, metrics=metrics)],
         tools=[decided],
         metrics=run_metrics((paused.model, metrics), start=paused.metrics),
+        model_calls=model_calls,
     )
 
 
@@ -131,14 +135,14 @@ def as_stored[RecordT: AnyRunRecord](record: RecordT) -> RecordT:
 def settled[RecordT: AnyRunRecord](record: RecordT) -> RecordT:
     """Return a copy of ``record`` whose random ids and clock readings are fixed, its member runs' too.
 
-    An answer's record of the request it answered digests that whole request, so it is left out too.
+    An answer's request and routing stamps depend on the rendered request and model; leave them out too.
     """
     copy = deepcopy(record)
     copy.created_at = 0
     for message in copy.messages:
         message.id, message.created_at = "", 0
-        if message.meta.request_identity is not None:
-            message.meta = replace(message.meta, request_identity=None)
+        if message.meta.request_identity is not None or message.meta.cache_routing is not None:
+            message.meta = replace(message.meta, request_identity=None, cache_routing=None)
     if copy.metrics is not None:
         copy.metrics.duration = copy.metrics.time_to_first_token = None
     if isinstance(copy, TeamRunRecord):

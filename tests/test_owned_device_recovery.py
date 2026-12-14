@@ -14,9 +14,14 @@ import nio
 import pytest
 from nio.durable import DurableSyncConfig
 
-from mindroom.event_journal import EventJournalStore, PrincipalStore
+from mindroom.event_journal.store import EventJournalStore, PrincipalStore
 from mindroom.matrix import _owned_session, appservice, users
-from mindroom.matrix.client_session import MindRoomAsyncClient, PermanentMatrixStartupError, olm_store_dir
+from mindroom.matrix.client_session import (
+    MindRoomAsyncClient,
+    PermanentMatrixStartupError,
+    create_matrix_http_client,
+    olm_store_dir,
+)
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.users import AgentMatrixUser
 from tests.durable_sync_helpers import skip_crypto_maintenance
@@ -27,7 +32,7 @@ if TYPE_CHECKING:
     from uuid import UUID
 
     from mindroom.constants import RuntimePaths
-    from mindroom.event_journal import IngestionConsumer
+    from mindroom.event_journal.models import IngestionConsumer
 
 USER = "@mindroom_agent:localhost"
 DEVICE = "DEVICE"
@@ -36,7 +41,7 @@ DEVICE = "DEVICE"
 def _credential_http(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """Replace only authentication HTTP; retain real owned stores and persistence."""
     requested_devices: list[str] = []
-    create = _owned_session.create_matrix_http_client
+    create = create_matrix_http_client
 
     def client(homeserver: str, runtime_paths: RuntimePaths, user_id: str, **kwargs: object) -> nio.AsyncClient:
         temporary = create(homeserver, runtime_paths, user_id, **kwargs)
@@ -255,7 +260,7 @@ async def test_failed_restore_preserves_binding_and_credentials(
             "wrong_device": nio.WhoamiResponse(USER, "OTHER", False),
             "wrong_user": nio.WhoamiResponse("@other:localhost", DEVICE, False),
         }
-        create = _owned_session.create_matrix_http_client
+        create = create_matrix_http_client
 
         def credential_client(*args: object, **kwargs: object) -> nio.AsyncClient:
             client = create(*args, **kwargs)

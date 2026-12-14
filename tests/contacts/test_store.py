@@ -13,15 +13,18 @@ from mindroom.contacts.store import (
     ContactRecord,
     ContactSide,
     _contacts_path,
+    is_contact_room,
     read_contacts,
     update_contacts,
 )
-from tests.conftest import test_runtime_paths
+from mindroom.turn_restrictions import _MALFORMED_TURN_RESTRICTIONS
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
+    from mindroom.contacts.store import ContactStatus
 
 ALICE = "@alice:localhost"
 BOB = "@bob:localhost"
@@ -135,6 +138,17 @@ def test_a_record_written_before_dates_reads_them_unset() -> None:
     assert (record.requested_at, record.decided_at) == (None, None)
 
 
+@pytest.mark.parametrize("invalid", [None, "malformed"])
+def test_a_present_invalid_contact_policy_fails_closed(invalid: object) -> None:
+    """Missing legacy policy stays unrestricted, but an explicit invalid field never drops denials."""
+    record = _record()
+    data = record.model_dump(mode="json")
+    assert "turn_restrictions" not in data
+    assert ContactRecord.model_validate({**data, "turn_restrictions": invalid}).turn_restrictions == (
+        _MALFORMED_TURN_RESTRICTIONS
+    )
+
+
 def test_only_an_agent_of_another_deployment_has_no_owner() -> None:
     """Another deployment's agent is known by its Matrix ID alone, while every party here has an owner."""
     remote = ContactParty(kind="remote_agent", id="@mindroom_mind:other.org", owner=None)
@@ -151,6 +165,19 @@ def test_a_request_from_another_deployment_has_no_origin_here() -> None:
     record = _record(requester=remote, origin_room_id=None, origin_thread_id=None)
     assert record.origin_room_id is None
     assert record.owner_side(BOB) == "target"
+
+
+@pytest.mark.parametrize("status", ["pending", "declined", "removed", "active"])
+def test_contact_room_lookup_can_exclude_inactive_inbound_requests(paths: RuntimePaths, status: ContactStatus) -> None:
+    """All records count by default; only active inbound records count for non-party guards."""
+    remote = ContactParty(kind="remote_agent", id="@mindroom_mind:other.org", owner=None)
+    room_id = "!shared:localhost"
+    record = _record(status=status, requester=remote, origin_room_id=None, room_id=room_id)
+    update_contacts(paths, lambda book: book.contacts.append(record))
+
+    assert is_contact_room(paths, room_id)
+    assert is_contact_room(paths, room_id, include_unaccepted_inbound=True)
+    assert is_contact_room(paths, room_id, include_unaccepted_inbound=False) is (status == "active")
 
 
 def test_only_a_request_from_another_deployment_has_no_origin_room() -> None:

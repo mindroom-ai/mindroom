@@ -25,8 +25,11 @@ from mindroom.logging_config import get_logger
 from mindroom.oauth.providers import (
     OAuthCallbackRefusedError,
     OAuthClientConfigResolution,
+    OAuthClientRegistrationRefusedError,
+    OAuthClientSetupUnavailableError,
     OAuthProvider,
     OAuthProviderError,
+    OAuthRuntimeBootstrapper,
     OAuthRuntimeEndpoints,
     is_valid_hosted_oauth_callback_for_request,
     token_endpoint_origin,
@@ -39,9 +42,11 @@ from mindroom.server_fetch_url import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable
+    from collections.abc import AsyncIterator
 
     from mindroom.constants import RuntimePaths
+
+__all__ = ["OAuthDiscoveryConfig", "client_id_metadata_document", "oauth_runtime_bootstrapper"]
 
 logger = get_logger(__name__)
 
@@ -50,6 +55,7 @@ _DISCOVERY_CACHE_TTL_SECONDS = 3600.0
 _CROSS_LOOP_LOCK_RETRY_SECONDS = 0.01
 _JSON_CONTENT_TYPE = "application/json"
 _PUBLIC_TOKEN_ENDPOINT_AUTH_METHOD = "none"  # noqa: S105
+_CLIENT_METADATA_PATH = "/api/oauth/{provider_id}/client-metadata.json"
 _TokenEndpointAuthMethod = Literal["none", "client_secret_post", "client_secret_basic"]
 
 
@@ -69,6 +75,21 @@ class OAuthDiscoveryConfig:
     allow_insecure_env: str = "MINDROOM_OAUTH_ALLOW_INSECURE_DISCOVERY"
     allow_private_env: str = "MINDROOM_OAUTH_ALLOW_PRIVATE_DISCOVERY"
     error_label: str = "OAuth"
+    client_registration: Literal["auto", "dcr", "cimd"] = "auto"
+
+    def __post_init__(self) -> None:
+        """Reject incompatible automatic client registration settings."""
+        if self.client_registration not in ("auto", "dcr", "cimd"):
+            msg = "client_registration must be auto, dcr, or cimd"
+            raise ValueError(msg)
+        if self.client_registration != "auto" and not self.dynamic_client_registration:
+            msg = f"client_registration: {self.client_registration} requires dynamic_client_registration: true"
+            raise ValueError(msg)
+        if self.client_registration == "cimd" and (
+            self.discovery != "auto" or self.token_endpoint_auth_method != _PUBLIC_TOKEN_ENDPOINT_AUTH_METHOD
+        ):
+            msg = "client_registration: cimd requires discovery: auto and token_endpoint_auth_method: none"
+            raise ValueError(msg)
 
 
 @dataclass(frozen=True, slots=True)
@@ -276,7 +297,7 @@ async def _validate_metadata(
 ) -> None:
     await _validate_url(metadata.authorization_url, config, runtime_paths)
     await _validate_url(metadata.token_url, config, runtime_paths)
-    if metadata.registration_url is not None:
+    if metadata.registration_url is not None and config.client_registration != "cimd":
         await _validate_url(metadata.registration_url, config, runtime_paths)
 
 
@@ -354,16 +375,21 @@ def _registration_payload(provider: OAuthProvider, runtime_paths: RuntimePaths) 
     return payload
 
 
-def _client_id_metadata_document_url(provider: OAuthProvider, runtime_paths: RuntimePaths) -> str | None:
-    """Return the URL of the provider's client ID metadata document, or None when no authorization server could fetch it.
-
-    The URL is the client ID, so it must be an HTTPS URL on a public DNS name; it moves with `MINDROOM_PUBLIC_URL`.
-    """
+def _public_client_metadata_base_url(runtime_paths: RuntimePaths) -> str | None:
+    """A client metadata document must be served via HTTPS on a public DNS name."""
     public_url = configured_public_url(runtime_paths)
     if public_url is None:
         return None
-    url = f"{public_url}/api/oauth/{provider.id}/client-metadata.json"
-    return url if is_valid_hosted_oauth_callback_for_request(url, urlparse(url).hostname) else None
+    try:
+        hostname = urlparse(public_url).hostname
+    except ValueError:
+        return None
+    return public_url if is_valid_hosted_oauth_callback_for_request(public_url, hostname) else None
+
+
+def _client_id_metadata_document_url(provider: OAuthProvider, runtime_paths: RuntimePaths) -> str | None:
+    public_url = _public_client_metadata_base_url(runtime_paths)
+    return f"{public_url}{_CLIENT_METADATA_PATH.format(provider_id=provider.id)}" if public_url else None
 
 
 def _client_id_metadata_document(provider: OAuthProvider, runtime_paths: RuntimePaths, url: str) -> dict[str, Any]:
@@ -385,14 +411,12 @@ def _usable_client_id_metadata_document_url(
     metadata: _DiscoveredOAuthMetadata,
     runtime_paths: RuntimePaths,
 ) -> str | None:
-    """Return the document URL to use as client ID when the server fetches documents and offers no registration.
-
-    Registration is kept wherever the server offers it, since only a document needs the server to reach MindRoom.
-    """
+    """Return the document URL when the configured mode and server capabilities allow it."""
     if (
         not config.dynamic_client_registration
+        or config.client_registration == "dcr"
         or not metadata.client_id_metadata_document_supported
-        or metadata.registration_url is not None
+        or (config.client_registration == "auto" and metadata.registration_url is not None)
         or provider.token_endpoint_auth_method != _PUBLIC_TOKEN_ENDPOINT_AUTH_METHOD
     ):
         return None
@@ -445,17 +469,35 @@ def _stored_registration(
 
 
 def _registration_needed(
+    provider: OAuthProvider,
     resolution: OAuthClientConfigResolution | None,
     config: OAuthDiscoveryConfig,
     metadata: _DiscoveredOAuthMetadata,
     document_url: str | None,
 ) -> bool:
-    """Return whether a client can be obtained, or the stored dynamic client belongs to another token endpoint."""
+    """Decide whether automatic setup must run, including replacing a client from another mode or endpoint."""
     if resolution is None:
-        return document_url is not None or (
-            config.dynamic_client_registration and metadata.registration_url is not None
+        return (
+            config.client_registration != "auto"
+            or document_url is not None
+            or (config.dynamic_client_registration and metadata.registration_url is not None)
         )
-    return resolution.dynamically_registered and resolution.registered_token_url != metadata.token_url
+    if not resolution.dynamically_registered:
+        return False
+    if resolution.registered_token_url != metadata.token_url:
+        return True
+    if config.client_registration == "cimd":
+        return document_url is None or resolution.config.client_id != document_url
+    if config.client_registration != "dcr":
+        return False
+    # Recover the old document URL from the stored callback, even if the public URL has since moved.
+    callback = resolution.registered_redirect_uri
+    document_path = _CLIENT_METADATA_PATH.format(provider_id=provider.id)
+    return metadata.registration_url is None or (
+        callback is not None
+        and callback.endswith(provider.redirect_path)
+        and resolution.config.client_id == callback.removesuffix(provider.redirect_path) + document_path
+    )
 
 
 async def _post_registration(
@@ -466,9 +508,9 @@ async def _post_registration(
     *,
     callback_moved: bool,
 ) -> dict[str, Any]:
-    """Register a client; the server refusing a moved callback raises `OAuthCallbackRefusedError` naming it."""
+    """Register a client; distinguish an explicit refusal from a failed request."""
     await _validate_url(registration_url, config, runtime_paths)
-    refused = False
+    registration_status = None
     try:
         async with _http_client(config, runtime_paths) as client:
             response = await client.post(
@@ -476,14 +518,16 @@ async def _post_registration(
                 json=_registration_payload(provider, runtime_paths),
                 headers={"Accept": _JSON_CONTENT_TYPE, "Content-Type": _JSON_CONTENT_TYPE},
             )
-            # RFC 7591 answers 400 to client metadata the server refuses, such as a callback it does not accept.
-            refused = callback_moved and response.status_code == 400
+            registration_status = response.status_code
             response.raise_for_status()
             registration = response.json()
     except Exception as exc:
-        if not refused:
+        if registration_status is None or not 400 <= registration_status < 500 or registration_status in {408, 429}:
             msg = f"{config.error_label} dynamic client registration failed"
             raise OAuthProviderError(msg) from exc
+        # RFC 7591 answers 400 to client metadata the server refuses, such as a callback it does not accept.
+        if not callback_moved or registration_status != 400:
+            raise OAuthClientRegistrationRefusedError from exc
         redirect_uri = provider.default_redirect_uri(runtime_paths)
         logger.warning("oauth_dynamic_client_callback_refused", provider_id=provider.id, redirect_uri=redirect_uri)
         msg = (
@@ -505,11 +549,11 @@ async def _register_client(
     runtime_paths: RuntimePaths,
     *,
     for_moved_callback: bool = False,
+    for_refresh: bool = False,
 ) -> None:
-    """Register a client when none is stored or the stored one belongs to another token endpoint.
+    """Register a client when none is stored or the stored one belongs to another mode or token endpoint.
 
-    A server that fetches client ID metadata documents and offers no registration endpoint gets the document's URL as
-    client ID instead. `for_moved_callback` also replaces a dynamic registration for another
+    With CIMD, the document URL is the client ID. `for_moved_callback` also replaces a dynamic registration for another
     callback. The server refusing that one keeps the stored client, whose tokens still refresh, and raises
     `OAuthCallbackRefusedError` naming the callback.
     """
@@ -517,14 +561,38 @@ async def _register_client(
         lock = _DYNAMIC_CLIENT_REGISTRATION_LOCKS.setdefault(provider.id, threading.Lock())
     async with _cross_loop_lock(lock):
         resolution = await asyncio.to_thread(provider.client_config_resolution, runtime_paths)
+        bind_legacy = (
+            resolution is not None
+            and resolution.dynamically_registered
+            and resolution.registered_token_url is None
+            and (
+                for_refresh
+                or (
+                    config.client_registration != "cimd"
+                    and not (config.client_registration == "dcr" and metadata.registration_url is None)
+                )
+            )
+        )
         callback_moved = (
             for_moved_callback
             and resolution is not None
             and provider.dynamic_client_callback_moved(resolution, runtime_paths)
         )
         document_url = _usable_client_id_metadata_document_url(provider, config, metadata, runtime_paths)
-        if not callback_moved and not _registration_needed(resolution, config, metadata, document_url):
+        # Refresh can bind the existing client to its endpoint, but must not replace the client that owns the grant.
+        needs_setup = not for_refresh and (
+            callback_moved or _registration_needed(provider, resolution, config, metadata, document_url)
+        )
+        if not bind_legacy and not needs_setup:
             return
+        if not bind_legacy and config.client_registration == "cimd" and document_url is None:
+            reason = (
+                "the server does not advertise client_id_metadata_document_supported"
+                if not metadata.client_id_metadata_document_supported
+                else "set MINDROOM_PUBLIC_URL to a public HTTPS URL and use a public OAuth client"
+            )
+            msg = f"{config.error_label} requires CIMD (a client ID metadata document): {reason}."
+            raise OAuthClientSetupUnavailableError.for_unsupported_method(msg)
         if not provider.client_config_services:
             msg = f"{config.error_label} dynamic client registration requires a provider-specific client config service"
             raise OAuthProviderError(msg)
@@ -532,7 +600,7 @@ async def _register_client(
         if credentials_manager.current_worker_key is not None:
             msg = f"{config.error_label} dynamic client registration must run in the primary runtime"
             raise OAuthProviderError(msg)
-        if resolution is not None and resolution.registered_token_url is None:
+        if bind_legacy and resolution is not None:
             # LEGACY_COMPAT: Dynamic client registrations without a recorded token endpoint.
             # Legacy format: a dynamically registered client config without `OAUTH_DYNAMIC_CLIENT_REGISTERED_TOKEN_URL_KEY`.
             # Last legacy release: v2026.9.361, for records written since v2026.8.37 (earlier records lack the
@@ -550,6 +618,9 @@ async def _register_client(
             return
         if document_url is not None:
             registration = _client_id_metadata_document(provider, runtime_paths, document_url)
+        elif config.client_registration == "dcr" and metadata.registration_url is None:
+            msg = f"{config.error_label} requires dynamic client registration (DCR), but no registration endpoint is available"
+            raise OAuthClientSetupUnavailableError.for_unsupported_method(msg)
         elif not config.dynamic_client_registration or metadata.registration_url is None:
             msg = f"{config.error_label} dynamic client registration belongs to a different token endpoint or callback"
             raise OAuthProviderError(msg)
@@ -577,12 +648,27 @@ async def _register_client(
             )
 
 
-def oauth_runtime_bootstrapper(
-    config: OAuthDiscoveryConfig,
-) -> Callable[[OAuthProvider, RuntimePaths], Awaitable[OAuthRuntimeEndpoints]]:
-    """Build a provider bootstrapper using OAuth discovery and optional DCR."""
+def oauth_runtime_bootstrapper(config: OAuthDiscoveryConfig) -> OAuthRuntimeBootstrapper:
+    """Build a provider bootstrapper using OAuth discovery and optional client registration."""
 
-    async def bootstrap(provider: OAuthProvider, runtime_paths: RuntimePaths) -> OAuthRuntimeEndpoints:
+    def can_attempt_client_setup(runtime_paths: RuntimePaths, _on_loopback: bool) -> bool:
+        if not config.dynamic_client_registration:
+            return False
+        if config.client_registration == "cimd":
+            return (
+                config.discovery == "auto"
+                and config.token_endpoint_auth_method == _PUBLIC_TOKEN_ENDPOINT_AUTH_METHOD
+                and _public_client_metadata_base_url(runtime_paths) is not None
+            )
+        # Automatic discovery may find a registration endpoint (or, in auto mode, support for CIMD).
+        return config.discovery == "auto" or bool(_configured_endpoint(config.registration_url))
+
+    async def bootstrap(
+        provider: OAuthProvider,
+        runtime_paths: RuntimePaths,
+        *,
+        for_refresh: bool = False,
+    ) -> OAuthRuntimeEndpoints:
         if config.token_endpoint_auth_method != provider.token_endpoint_auth_method:
             msg = f"{config.error_label} token endpoint auth method must match the OAuth provider"
             raise OAuthProviderError(msg)
@@ -590,7 +676,7 @@ def oauth_runtime_bootstrapper(
             msg = f"{config.error_label} PKCE method must match the OAuth provider"
             raise OAuthProviderError(msg)
         metadata = await _discover_metadata(config, runtime_paths)
-        await _register_client(provider, config, metadata, runtime_paths)
+        await _register_client(provider, config, metadata, runtime_paths, for_refresh=for_refresh)
         return OAuthRuntimeEndpoints(
             authorization_url=metadata.authorization_url,
             token_url=metadata.token_url,
@@ -606,4 +692,8 @@ def oauth_runtime_bootstrapper(
             ),
         )
 
-    return bootstrap
+    return OAuthRuntimeBootstrapper(
+        bootstrap,
+        can_attempt_client_setup,
+        resolve_for_refresh=partial(bootstrap, for_refresh=True),
+    )

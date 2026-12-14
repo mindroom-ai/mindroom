@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Never
 from unittest.mock import AsyncMock
 
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom.agent_cli.json_io import canonical_json
 from mindroom.config.models import CompactionConfig
@@ -17,23 +19,19 @@ from mindroom.history.replay import prompt_visible_history, scope_visible_runs
 from mindroom.history.request_size import RequestSizer
 from mindroom.history.runtime import finalize_history_preparation, prepare_scope_history
 from mindroom.history.session_context import ScopeSessionContext
-from mindroom.history.storage import (
-    read_scope_state,
-    set_force_compaction,
-    update_pruned_tool_outputs,
-    with_pruned_tool_outputs,
-)
+from mindroom.history.storage import read_scope_state, set_force_compaction, update_pruned_tool_outputs
 from mindroom.history.summary_fork import build_scope_fork, holds_fold_basis, prepare_fork_request
 from mindroom.history.tool_pruning import (
     PRUNED_TOOL_OUTPUT_VERSION,
+    _render_pruned_tool_output,
     apply_pruned_tool_outputs,
     is_inline_prunable_tool_output,
     is_prunable_tool_output,
-    render_pruned_tool_output,
     select_cold_turn_prune_ids,
     select_mid_turn_tier1_prune_ids,
     select_pre_reply_tier1_prune_ids,
 )
+from mindroom.history.types import with_pruned_tool_outputs
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message, stable_serialize
 from mindroom.llm.prompt_cache import PromptCacheStatus
@@ -43,13 +41,11 @@ from mindroom.llm.runs import RunStatus
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.shell.output import ShellOutputBuffer, format_auto_background_message, format_shell_completion
-from mindroom.shell.spill_receipt import extract_shell_spill_receipt
 from mindroom.tool_system.output_files import (
     ToolOutputFilePolicy,
     ToolOutputFileRequest,
     finalize_tool_output_file,
 )
-from tests.conftest import install_model_providers, request_frame, seed_session
 from tests.fakes.scripted_model import ScriptedModel, answer, scripted_body, tool_call
 from tests.history_helpers import (
     TEST_AGENT_SCOPE,
@@ -61,6 +57,9 @@ from tests.history_helpers import (
     stamp_request_identity,
     summary_tool_work,
 )
+from tests.support.sessions import seed_session
+from tests.support.turn_mocks import install_model_providers
+from tests.support.turn_preparation import request_frame
 from tests.test_agent_cli_media import _run as run_cli_tool
 
 if TYPE_CHECKING:
@@ -153,7 +152,7 @@ def test_unknown_projection_version_is_inert() -> None:
     future_version = _VERSION + 1
     assert apply_pruned_tool_outputs([raw], {raw.id: future_version})[0] is raw
     with pytest.raises(ValueError, match="Unsupported tool output pruning version"):
-        render_pruned_tool_output(raw, version=future_version)
+        _render_pruned_tool_output(raw, version=future_version)
 
 
 @pytest.mark.parametrize("serialize", [json.dumps, str], ids=["json", "invocation-repr"])
@@ -239,11 +238,9 @@ def test_shell_parser_and_projection_preserve_status_and_the_spill_reference(
     path = f"/workspace/mindroom_tool_outputs/shell-spill-{'a' * 32}.txt"
     clause = f"{saved} saved to {path}"
     text = f"{header}[{clipped}{clause} (inspect in parts with read_file offset/limit or grep/sed).]\n{_RESULT}"
+    assert is_inline_prunable_tool_output(_result("quoted", f"quoted, not a receipt\n{text}"))
     text += '\n{"mindroom_tool_output": {"status": "saved_to_file", "path": "printed-by-command.txt"}}'
-    parsed = extract_shell_spill_receipt(text)
-    assert parsed is not None
-    assert (parsed.header, parsed.saved_clause, parsed.path) == (header, clause, path)
-    assert extract_shell_spill_receipt(f"quoted, not a receipt\n{text}") is None
+
     raw = _result("shell", text)
     assert not is_inline_prunable_tool_output(raw)
     expected = (
@@ -253,6 +250,26 @@ def test_shell_parser_and_projection_preserve_status_and_the_spill_reference(
     for version in (1, 2):
         [pruned] = apply_pruned_tool_outputs([raw], {raw.id: version})
         assert pruned.content == expected
+
+
+def test_canonical_shell_receipts_preserve_partial_capture_and_legacy_projection() -> None:
+    """Add status and truncation only for auto-saves; old explicit receipts keep a byte-identical projection."""
+    path = "mindroom_tool_outputs/command.txt"
+    explicit = {"status": "saved_to_file", "path": path, "bytes": 4000, "preview": _RESULT, "exit_code": 7}
+    auto = {**explicit, "auto_saved": True, "truncated_at_bytes": 64 << 20, "timed_out": True, "exit_code": -15}
+    for receipt, expected in (
+        (explicit, f"[Earlier tool output omitted from replay (saved to {path}, 4,000 bytes)"),
+        (
+            auto,
+            f"Timed out.\nExit code -15\n[Earlier tool output omitted from replay "
+            f"(first 4,000 bytes saved to {path} (capture limit 67,108,864 bytes))",
+        ),
+    ):
+        raw = _result("shell", repr({"mindroom_tool_output": receipt}))
+        for version in (1, 2):
+            [pruned] = apply_pruned_tool_outputs([raw], {raw.id: version})
+            assert pruned.content == expected + "; inspect in parts with read_file if needed.]"
+            assert not is_prunable_tool_output(pruned)
 
 
 @pytest.mark.parametrize("header", ["", "[worker: sandbox]\n"], ids=["local", "worker"])
@@ -377,6 +394,8 @@ def _scope(
         request = scope.request(session)
         index = next(i for i, message in enumerate(request.messages) if message.id == answer_message.id)
         stamp_request_identity(answer_message, scope.model, replace(request, messages=request.messages[:index]))
+        if guard == "legacy":
+            answer_message.meta = replace(answer_message.meta, request_identity="a" * 64, cache_routing="b" * 64)
     if guard == "unverified":
         scope.frame = request_frame("Question C", system="Changed system")
     if guard == "paused":
@@ -456,6 +475,7 @@ async def test_cold_pruning_is_sticky_across_a_sqlite_reload_and_warm_fork(tmp_p
         (0, "", PromptCacheStatus.WARM),
         (300, "", PromptCacheStatus.EXPIRING),
         (0, "unverified", PromptCacheStatus.UNKNOWN),
+        (0, "legacy", PromptCacheStatus.UNKNOWN),
         (400, "disabled", PromptCacheStatus.DISABLED),
         (400, "paused", PromptCacheStatus.COLD),
         (400, "limited", PromptCacheStatus.COLD),
@@ -512,6 +532,32 @@ async def test_pre_reply_tier1_commits_only_if_automatic_compaction_is_avoided(
         [fork_request] = scope.model.requests
         assert any(m.id == "a" and m.content == "A" * (2200 if small else 20_000) for m in fork_request.messages)
         assert not read_scope_state(saved).pruned_tool_outputs
+
+
+@pytest.mark.asyncio
+async def test_pre_reply_tier1_pruning_storage_failure_is_non_fatal_and_falls_back_to_compaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A storage failure persisting pre-reply tier-1 marks declines pruning non-fatally and falls back to compaction."""
+    scope = _scope(tmp_path, size=20_000, trigger=3000)
+    scope.model.turns.append(answer("Fallback summary"))
+    install_model_providers(monkeypatch, {"default": scope.model})
+
+    def fail(*_args: object, **_kwargs: object) -> Never:
+        msg = "Cannot write pruning marks"
+        raise sqlite3.OperationalError(msg)
+
+    monkeypatch.setattr("mindroom.history.runtime.update_pruned_tool_outputs", fail)
+    with capture_logs() as logs:
+        prepared = await scope.prepare()
+
+    saved = scope.reload()
+    assert prepared.compaction_reply_outcome == "success"
+    assert saved.summary is not None
+    assert saved.summary.text == "Fallback summary"
+    assert not read_scope_state(saved).pruned_tool_outputs
+    assert any(log["event"] == "Could not persist pre-reply tool output pruning" for log in logs)
 
 
 @pytest.mark.asyncio

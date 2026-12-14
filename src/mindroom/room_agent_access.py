@@ -29,10 +29,10 @@ from mindroom.tool_system.declarations import ToolFileAccess
 from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.worker_routing import build_tool_execution_identity
-from mindroom.workers.backend_kinds import worker_backend_kind
+from mindroom.workers.backend_kinds import worker_mounts_agent_workspace
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Collection, Iterator
+    from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping
     from pathlib import Path
 
     from fastapi.requests import HTTPConnection
@@ -44,11 +44,18 @@ if TYPE_CHECKING:
     from mindroom.tool_system.agent_tools import AgentTools
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
 
+__all__ = [
+    "AgentWorkspace",
+    "admission_room_members",
+    "admit_room_agent",
+    "admitted_room_agents",
+    "joined_room_members",
+    "room_agent_workspaces",
+    "room_execution_identity",
+]
+
 logger = get_logger(__name__)
 
-# Set on the primary when its shared ``static_runner`` mounts the agents' storage, as the Kubernetes chart's does, so a
-# toolkit routed there works in the agent's workspace; a runner that sees only its own scratch storage leaves it off.
-_STATIC_RUNNER_AGENT_STORAGE_ENV = "MINDROOM_STATIC_RUNNER_AGENT_STORAGE"
 # As long as plugin routes wait for a room read, and the Computer for its whole check.
 _ACCESS_TIMEOUT_SECONDS = 20
 _ACCESS_UNAVAILABLE = "Agent access is unavailable; try again."
@@ -105,6 +112,29 @@ def _agent_user_ids(room_id: str, config: Config, runtime_paths: RuntimePaths) -
     return user_ids
 
 
+async def joined_room_members(connection: HTTPConnection, user_id: str, room_id: str) -> Mapping[str, str | None]:
+    """Return the authoritative joined roster, only to a user who belongs to it."""
+    read_members = ensure_app_state(connection.app).room_members
+    if read_members is None:
+        raise HTTPException(503, "Room membership is unavailable.")
+    members = await read_members(room_id)
+    if user_id not in members:
+        raise HTTPException(403, "Not a member of this room.")
+    return members
+
+
+async def admission_room_members(connection: HTTPConnection, user_id: str, room_id: str) -> Mapping[str, str | None]:
+    """Reuse a request's initial joined roster across admission checks, never for a live recheck."""
+    cache: dict[tuple[str, str], Mapping[str, str | None]] = connection.scope.setdefault(
+        "mindroom.admission_roster",
+        {},
+    )
+    key = (user_id, room_id)
+    if key not in cache:
+        cache[key] = await joined_room_members(connection, user_id, room_id)
+    return cache[key]
+
+
 async def admit_room_agent(
     requester_id: str,
     room_id: str,
@@ -137,7 +167,7 @@ async def admit_room_agent(
     return name
 
 
-async def _admitted_agents(
+async def admitted_room_agents(
     requester_id: str,
     room_id: str,
     joined: Collection[str],
@@ -226,12 +256,12 @@ def _toolkit_host(
     """Return where the agent's calls of ``tool_name`` run, as its turns place them.
 
     ``primary`` is the primary process; ``workspace_worker`` a worker that mounts the agent's workspace: a dedicated
-    Docker or Kubernetes worker, or the shared ``static_runner`` where ``_STATIC_RUNNER_AGENT_STORAGE_ENV`` says it
+    Docker or Kubernetes worker, or the shared ``static_runner`` where ``MINDROOM_STATIC_RUNNER_AGENT_STORAGE`` says it
     mounts the agents' storage; ``scratch_worker`` the shared runner otherwise, which sees only its own storage.
     """
     if not agent_tools.runs_in_worker(tool_name, tool_placement(runtime_paths, agent_tools.tools)):
         return "primary"
-    if worker_backend_kind(runtime_paths).dedicated or runtime_paths.env_flag(_STATIC_RUNNER_AGENT_STORAGE_ENV):
+    if worker_mounts_agent_workspace(runtime_paths):
         return "workspace_worker"
     return "scratch_worker"
 
@@ -321,7 +351,7 @@ async def room_agent_workspaces(
     try:
         async with asyncio.timeout(_ACCESS_TIMEOUT_SECONDS):
             if agent_user_id is None:
-                admitted = await _admitted_agents(
+                admitted = await admitted_room_agents(
                     user_id,
                     room_id,
                     members,

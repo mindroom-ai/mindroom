@@ -10,7 +10,7 @@ from unittest.mock import MagicMock
 import pytest
 
 import mindroom.pre_model_preparation as pre_model_preparation_module
-from mindroom.memory import MemoryPromptParts
+from mindroom.memory.functions import MemoryPromptParts
 from mindroom.pre_model_preparation import build_agent_off_loop, prepare_prompt_branches
 from mindroom.reply_turn.inbox import InboxResponses
 from mindroom.runtime_shutdown import ORDERLY_SHUTDOWN

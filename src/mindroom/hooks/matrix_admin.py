@@ -31,6 +31,8 @@ if TYPE_CHECKING:
 
     from .types import HookMatrixAdmin
 
+__all__ = ["build_hook_matrix_admin"]
+
 
 @dataclass(frozen=True, slots=True)
 class _BoundHookMatrixAdmin:

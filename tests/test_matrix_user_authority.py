@@ -23,9 +23,9 @@ from mindroom.matrix.identity import managed_account_key
 from mindroom.matrix.state import update_matrix_state
 from mindroom.tool_system.runtime_context import detached_tool_scope
 from mindroom.tool_system.worker_routing import build_tool_execution_identity
-from tests.conftest import test_runtime_paths
 from tests.identity_helpers import persist_entity_accounts
 from tests.matrix_user_helpers import AGENT, OWNER, ROOM, owner_turn, write_owner_roster
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Callable

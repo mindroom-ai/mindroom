@@ -3,10 +3,26 @@
 from __future__ import annotations
 
 import re
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import AfterValidator
+
+if TYPE_CHECKING:
+    from collections.abc import Collection, Iterable
+
+__all__ = [
+    "CredentialServiceName",
+    "OptionalNonBlankStr",
+    "TimezoneName",
+    "duplicate_items",
+    "non_empty_stripped",
+    "validate_assigned_call_profiles",
+    "validate_history_limit_choice",
+    "validate_matrix_localpart",
+    "validate_timezone_name",
+    "validate_unique_entries",
+]
 
 
 def duplicate_items(values: list[str]) -> list[str]:
@@ -27,6 +43,13 @@ def validate_unique_entries(values: list[str], *, field_name: str) -> list[str]:
         msg = f"Duplicate {field_name} are not allowed: {', '.join(duplicates)}"
         raise ValueError(msg)
     return values
+
+
+def validate_assigned_call_profiles(assigned: Iterable[str], profiles: Collection[str]) -> None:
+    """Reject call assignments that name profiles not in the catalog."""
+    if missing := sorted(set(assigned).difference(profiles)):
+        msg = f"calls.agents references unknown profile(s): {', '.join(missing)}"
+        raise ValueError(msg)
 
 
 def validate_history_limit_choice(
@@ -70,7 +93,7 @@ OptionalNonBlankStr = Annotated[str | None, AfterValidator(_blank_as_none)]
 
 def _validate_credential_service_name(value: str) -> str:
     # why-lazy: credentials.manager loads cryptography, which slim entry points that import this module must not.
-    from mindroom.credentials.manager import validate_service_name  # noqa: PLC0415
+    from mindroom.credentials.service_names import validate_service_name  # noqa: PLC0415
 
     return validate_service_name(value)
 

@@ -6,6 +6,12 @@ import hashlib
 from functools import lru_cache
 from importlib.resources import files
 
+__all__ = [
+    "docker_worker_default_security_options",
+    "docker_worker_security_options",
+    "docker_worker_security_policy_signature",
+]
+
 _WORKER_COMPUTER_SECCOMP_PROFILE_SHA256 = "578ef2b662d8e9a886132148a0b75f0388efff92ed902b16d7be2777ae3788fa"
 _DOCKER_WORKER_SECURITY_POLICY_VERSION = "cap-drop-all-nnp-v1"
 _WORKER_COMPUTER_SECCOMP_RESOURCE = "seccomp/worker-computer.json"
@@ -22,9 +28,14 @@ def _worker_computer_seccomp_profile_json() -> str:
     return profile
 
 
+def docker_worker_default_security_options() -> list[str]:
+    """Return the baseline security options for dedicated Docker workers."""
+    return ["no-new-privileges:true"]
+
+
 def docker_worker_security_options() -> list[str]:
     """Return Docker security options for the explicitly selected Computer pool policy."""
-    return ["no-new-privileges:true", f"seccomp={_worker_computer_seccomp_profile_json()}"]
+    return [*docker_worker_default_security_options(), f"seccomp={_worker_computer_seccomp_profile_json()}"]
 
 
 def docker_worker_security_policy_signature() -> tuple[str, str]:

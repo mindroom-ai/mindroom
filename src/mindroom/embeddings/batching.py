@@ -27,6 +27,8 @@ if TYPE_CHECKING:
 
     from mindroom.embeddings.base import Embedder
 
+__all__ = ["RefreshEmbedder", "plan_embedding_batches"]
+
 logger = get_logger(__name__)
 
 #: Provider request limits. Both bounds matter: item count keeps a request from

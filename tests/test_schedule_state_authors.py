@@ -16,7 +16,7 @@ from mindroom.config.main import Config
 from mindroom.scheduling import tasks as scheduling
 from mindroom.scheduling.errors import ScheduledTaskNotFoundError, ScheduledTaskStateReadError
 from mindroom.scheduling.executor import ScheduledWorkflowOutcome
-from tests.conftest import make_conversation_reader_mock, make_matrix_client_mock
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_matrix_client_mock
 from tests.scheduling_helpers import (
     SCHEDULE_WRITER_ID,
     persist_schedule_writer,

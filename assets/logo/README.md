@@ -37,7 +37,6 @@ The `logo-mark-movable-cube.svg` export is the static framed mark with an openin
 | `app-glass-material.svg` | Editable refraction filter, glowing panes, and glass tile lighting for the dark app icon. |
 | `social-preview.png` | AI-rendered ivory social card with a centered glass M and lowercase wordmark. |
 | `social-preview.prompt.md` | Sunburst model and prompts used for the social artwork. |
-| `menu-bar.svg` | Optional monochrome outline variant of the M. |
 | [`blender/`](blender/README.md) | 3D Blender model rebuilt from the same vertices, rendered as crystal around a glowing tesseract, with a still and animated effects. |
 | `preview.html` | Browser preview with a pause/play control. |
 | `reference.png` | Cleaned raster design used as the lighting reference. |
@@ -108,7 +107,7 @@ MindRoom Chat's thinking marker turns the cube and copies this file verbatim.
 At rest the cube covers the opening, but a few antialiased pixels along the cube's thin inner seams show the page instead of the frame.
 The published icons keep the closed frame, so they are unaffected.
 
-Regeneration also updates the dashboard and documentation SVGs, portal branding, PNG fallbacks, both web favicons, the macOS app icon source, and the bundled Matrix root-space avatar.
+Regeneration also updates the dashboard SVG and PNG favicon, the documentation SVG and PNGs, portal branding and favicon, the macOS app icon source, and the bundled Matrix root-space avatar.
 The macOS appearance variants use `app-icon-light.svg` and `app-icon-dark.svg`, rendered to `macos/MindRoom/Resources/MindRoom.icon/Assets/` as 1024-pixel PNGs.
 These full-bleed images receive their final system mask from Icon Composer, which supplies appearance variants on macOS 26 or newer and a static light icon on older systems.
 The material treatments were inspired by AI-generated concepts; their geometry, backgrounds, edge lighting, and shadows are rendered deterministically from SVG.

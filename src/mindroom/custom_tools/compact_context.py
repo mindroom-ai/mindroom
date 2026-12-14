@@ -5,16 +5,18 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from mindroom.config.main import Config  # noqa: TC001
-from mindroom.constants import RuntimePaths  # noqa: TC001
+from mindroom.constants import ROUTER_AGENT_NAME, RuntimePaths
 from mindroom.history.manual import resolve_manual_compaction_plan, schedule_compaction_before_next_reply
-from mindroom.history.types import HistoryScope
+from mindroom.history.types import MID_TURN_COMPACTION_QUEUED_TEXT, HistoryScope, MidTurnCompactionRequest
 from mindroom.logging_config import get_logger
 from mindroom.tool_system.authoring import Toolkit
-from mindroom.tool_system.invocation import current_tool_call
-from mindroom.tool_system.runtime_context import get_tool_runtime_context
+from mindroom.tool_system.context_scope import current_tool_call, get_tool_runtime_context
+from mindroom.tool_system.runtime_context import live_runtime_config
 
 if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+
+__all__ = ["CompactContextTools"]
 
 logger = get_logger(__name__)
 
@@ -37,8 +39,18 @@ class CompactContextTools(Toolkit):
         self._execution_identity = execution_identity
         super().__init__(name="compact_context", tools=[self.compact_context])
 
-    async def compact_context(self) -> str:
-        """Compact conversation context now before the next model request."""
+    async def compact_context(self, focus: str | None = None) -> str:
+        """Compact context before the next model request.
+
+        Args:
+            focus: What to preserve or omit in the summary.
+
+        """
+        if focus is not None:
+            if not isinstance(focus, str):
+                msg = "focus must be a string."
+                raise ValueError(msg)
+            focus = focus.strip() or None
         runtime_context = get_tool_runtime_context()
         # The scope the running entity stores to: a team member's is its team's, an agent's own is its own.
         call = current_tool_call()
@@ -61,34 +73,42 @@ class CompactContextTools(Toolkit):
         )
         room_id = runtime_context.room_id if runtime_context is not None else None
         thread_id = runtime_context.resolved_thread_id if runtime_context is not None else None
+        config = live_runtime_config() or self._config
+        if scope.kind == "agent" and scope.scope_id != ROUTER_AGENT_NAME and scope.scope_id not in config.agents:
+            return "Error: Compaction is unavailable for this scope because the agent is no longer configured."
 
-        compaction_requests = call.context.compaction_requests if call is not None else None
-        if compaction_requests is not None:
+        if call is not None and (compaction_requests := call.context.compaction_requests) is not None:
             plan = resolve_manual_compaction_plan(
                 scope,
-                self._config,
+                config,
                 self._runtime_paths,
                 room_id,
                 thread_id,
                 None,
                 active_model_name,
+                focus=focus,
             )
             if isinstance(plan, str):
                 return f"Error: Compaction is unavailable for this scope because {plan}."
-            compaction_requests.add(scope)
+            queued = compaction_requests.get(scope, MidTurnCompactionRequest())
+            ids = queued.tool_call_ids
+            if (call_id := call.context.call_id) is not None and call_id not in ids:
+                ids = (*ids, call_id)
+            compaction_requests[scope] = MidTurnCompactionRequest(focus, ids)
             logger.info("Mid-turn compaction requested", agent=self._agent_name, scope=scope.key)
-            return "Compaction will run now before the next model request in this scope."
+            return MID_TURN_COMPACTION_QUEUED_TEXT
 
         unavailable = await schedule_compaction_before_next_reply(
             scope=scope,
             agent_name=self._agent_name,
             session_id=session_id,
             runtime_paths=self._runtime_paths,
-            config=self._config,
+            config=config,
             execution_identity=self._execution_identity,
             active_model_name=active_model_name,
             room_id=room_id,
             thread_id=thread_id,
+            focus=focus,
         )
         if unavailable is not None:
             return f"Error: Compaction is unavailable for this scope because {unavailable}."

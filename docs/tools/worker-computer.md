@@ -73,8 +73,11 @@ Changing `MINDROOM_WORKER_COMPUTER_ENABLED` replaces existing workers; worker fi
 
 ### Preview a local web app
 
-The Computer browser can open a web server that the agent's shell started in the same worker.
-Bind the server to `127.0.0.1` and open its URL, for example `http://localhost:5173`, with the browser tool.
+Start the server with managed `run_shell_command` and `service=True` in the default worker (omit `worker`), so it shares the Computer browser's network.
+Run the server in the foreground of the managed call, without `nohup` or `&`.
+Bind it to `127.0.0.1` and open its URL, for example `http://localhost:5173`, with the browser tool.
+The job handle means MindRoom accepted the job, not that the server is ready.
+Before reporting the preview ready, verify the page loads and confirm the job is still running with `job(action="wait", job_id=..., wait_timeout=0)`.
 The user sees the app in the Computer panel without any public port or preview URL.
 
 This works with both `browser` and `browser_mcp` in a Computer, without `allow_private_networks`.
@@ -116,9 +119,8 @@ HTTP is allowed only for `localhost` and literal loopback or private IP addresse
 One invalid entry disables the whole list.
 The [Connections portal](../connections-portal.md#settings) reads its own list, `MINDROOM_CONNECTIONS_ALLOWED_ORIGINS`, with these same rules but its own defaults, and Chat uses the same runtime origin for both.
 
-Chat opens a computer with a Matrix OpenID token that the runtime verifies at the configured homeserver.
-Audience binding and the rollout order are described under [Token binding](../connections-portal.md#token-binding).
-Under binding, the origin of Chat's Computers `apiUrl` must equal the origin of `MINDROOM_PUBLIC_URL`, or `http://localhost:<MINDROOM_PORT>` when it is unset.
+Opening a computer requires a homeserver that [binds Matrix OpenID tokens](../connections-portal.md#token-binding) to this deployment, such as MindRoom's Tuwunel fork with `mindroom_openid_audience` enabled.
+The origin of Chat's Computers `apiUrl` must equal the origin of `MINDROOM_PUBLIC_URL`, or `http://localhost:<MINDROOM_PORT>` when it is unset.
 
 Opening a computer requires that the requester and the agent are both joined to the room, that the agent's [access policy](../authorization.md#responder-access) lets the requester use it, and that the requester belongs to the configured Matrix server.
 A session lasts at most one hour.
@@ -144,9 +146,8 @@ Expose only this gateway; the worker's display has no public listener.
 
 ## Watch, take control, and resume
 
-<video controls playsinline preload="metadata" aria-label="A user watches the agent's browser, takes control, and hands it back" style="width: 100%" poster="https://github.com/user-attachments/assets/f22ef271-53a8-4000-950c-28b2344de13b" data-poster-light="https://github.com/user-attachments/assets/f22ef271-53a8-4000-950c-28b2344de13b" data-poster-dark="https://github.com/user-attachments/assets/be8be64a-6b82-453f-b294-c888bc8bcda0">
-  <source src="https://github.com/user-attachments/assets/5fc87c49-f21b-4a23-8eeb-d66becd2289c" type="video/mp4" media="(prefers-color-scheme: dark)">
-  <source src="https://github.com/user-attachments/assets/db2b13b5-35c0-4b15-bbc9-93dec148f666" type="video/mp4">
+<video controls playsinline preload="metadata" aria-label="An agent drives a browser in its own worker; the user takes control and hands it back" style="width: 100%" poster="https://github.com/user-attachments/assets/cfec9c31-b647-48e6-a8ba-4baeaa56d79c">
+  <source src="https://github.com/user-attachments/assets/6fbc2440-7954-40f1-b483-071352a484c2" type="video/mp4">
 </video>
 
 - **Watch** shows the worker's desktop and its browser without input rights.
@@ -240,14 +241,15 @@ If the sandbox cannot start, the browser call fails instead of running unsandbox
 ### Docker
 
 `MINDROOM_DOCKER_WORKER_SECURITY_POLICY` accepts `runtime_default` (the default) or `computer`.
-`computer` drops all Linux capabilities, sets `no-new-privileges`, and applies a packaged seccomp profile that adds only the namespace and `chroot` operations Chromium's sandbox needs to Docker's default policy.
-It applies to every dedicated Docker worker, whether or not Computer is enabled or the agent uses a browser.
+All dedicated Docker workers drop all Linux capabilities (`cap_drop=ALL`), set `no-new-privileges`, and use a runtime-scoped bridge with direct container-to-container traffic disabled.
+`computer` additionally applies a packaged seccomp profile that adds only the namespace and `chroot` operations Chromium's sandbox needs to Docker's default policy.
+The selected profile applies to the whole Docker worker pool, whether or not an agent uses a browser.
 Changing the policy replaces existing workers.
 
 Configuration fails with `MINDROOM_WORKER_COMPUTER_ENABLED=true requires MINDROOM_DOCKER_WORKER_SECURITY_POLICY=computer.` when Computer is enabled under `runtime_default`.
-Computer workers must also run as a non-root user.
-`MINDROOM_DOCKER_WORKER_USER=root` or UID 0, including a runtime that itself runs as root and passes its UID to workers, fails configuration, and a worker that starts as root refuses requests.
-An empty `MINDROOM_DOCKER_WORKER_USER` uses the image's default user.
+Dedicated workers must run as a non-root user under either policy.
+`MINDROOM_DOCKER_WORKER_USER=root` or UID 0, including an inherited UID 0 from the primary, fails configuration.
+An empty `MINDROOM_DOCKER_WORKER_USER` uses the image's default user; the dedicated runner refuses to start if that user is root.
 
 With gVisor as the worker runtime (`MINDROOM_DOCKER_WORKER_RUNTIME=runsc`), Computer needs gVisor 20261005 or later, because gVisor 20260406 crashes Chromium's page loads.
 By default, gVisor does not apply the `computer` seccomp profile inside its sandbox.

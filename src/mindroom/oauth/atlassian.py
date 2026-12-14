@@ -10,10 +10,24 @@ from urllib.parse import urlsplit
 from mindroom.oauth.providers import OAuthProvider
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Awaitable, Callable, Sequence
+
+    from mindroom.oauth.providers import OAuthAccessVerificationContext, OAuthAccessVerificationResult
+
+__all__ = [
+    "ATLASSIAN_PRODUCTS",
+    "CONFLUENCE_UPLOAD_SCOPE",
+    "AtlassianProduct",
+    "atlassian_function_names",
+    "atlassian_oauth_provider",
+    "atlassian_product_scopes",
+    "normalize_cloud_id",
+    "normalize_site_url",
+]
 
 AtlassianProduct = Literal["jira", "confluence"]
 ATLASSIAN_PRODUCTS: tuple[AtlassianProduct, ...] = ("jira", "confluence")
+CONFLUENCE_UPLOAD_SCOPE = "write:confluence-file"
 _ATLASSIAN_CLIENT_CONFIG_SERVICE = "atlassian_oauth_client"
 _CLOUD_ID_PATTERN = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
@@ -50,6 +64,7 @@ _ATLASSIAN_FUNCTIONS = (
             "read:space:confluence",
             "write:page:confluence",
             "write:comment:confluence",
+            CONFLUENCE_UPLOAD_SCOPE,
         ),
     ),
 )
@@ -130,24 +145,30 @@ def atlassian_oauth_provider(
     write: bool = True,
     client_config_service: str = _ATLASSIAN_CLIENT_CONFIG_SERVICE,
     requester_scoped: bool = True,
+    access_verifier: Callable[[OAuthAccessVerificationContext], Awaitable[OAuthAccessVerificationResult]] | None = None,
 ) -> OAuthProvider:
     """Return one Atlassian connection's provider.
 
     Tokens belong to the requesting user unless ``requester_scoped`` is false; they then follow the agent's
     worker scope, so a shared agent has one connection that its credential managers connect.
     """
+    scopes = _atlassian_oauth_scopes(products, write=write)
     return OAuthProvider(
         id=provider_id,
         display_name=display_name,
         authorization_url="https://auth.atlassian.com/authorize",
         token_url="https://auth.atlassian.com/oauth/token",  # noqa: S106
-        scopes=_atlassian_oauth_scopes(products, write=write),
+        scopes=scopes,
+        optional_scopes=(
+            {CONFLUENCE_UPLOAD_SCOPE: "Confluence attachment uploads"} if CONFLUENCE_UPLOAD_SCOPE in scopes else {}
+        ),
         credential_service=f"{provider_id}_oauth",
         tool_config_service=provider_id,
         # Shared services derive each provider's own callback instead of reusing a stored redirect URI.
         shared_client_config_services=(client_config_service,),
         extra_auth_params={"audience": "api.atlassian.com", "prompt": "consent"},
         requester_scoped_credentials=requester_scoped,
+        access_verifier=access_verifier,
         status_capabilities=tuple(
             {"jira": "Jira issues", "confluence": "Confluence pages and attachments"}[product]
             for product in ATLASSIAN_PRODUCTS

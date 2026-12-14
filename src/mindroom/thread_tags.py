@@ -9,18 +9,26 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from weakref import WeakValueDictionary
 
 import nio
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from mindroom.logging_config import get_logger
+from mindroom.matrix.history_visibility import filter_event_ids
 from mindroom.matrix.joined_members import read_joined_members
-from mindroom.matrix.room_history_reads import enumerate_room_thread_root_ids
-from mindroom.matrix.room_power import user_power_level
+from mindroom.matrix.room_power import state_power_level, user_power_level
 from mindroom.matrix.room_reconciliation import read_room_creators
+from mindroom.matrix.room_thread_pages import room_thread_mode_from_state_events
+from mindroom.matrix.room_thread_reads import enumerate_room_thread_root_ids
 from mindroom.matrix.state_failures import StateFailure, state_failure
+from mindroom.matrix_content_keys import ROOM_THREAD_MODE_EVENT_TYPE
+from mindroom.matrix_filtered_state import read_filtered_room_state
+from mindroom.turn_restrictions import draft_reopen_tombstone, is_draft_reopen_tombstone
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable
 
 logger = get_logger(__name__)
 
@@ -29,7 +37,6 @@ RESOLVED_THREAD_TAG = "resolved"
 SNOOZED_THREAD_TAG = "snoozed"
 AUTOMATIC_THREAD_TAG_EXCLUSIONS = frozenset({RESOLVED_THREAD_TAG, SNOOZED_THREAD_TAG})
 _POWER_LEVELS_EVENT_TYPE = "m.room.power_levels"
-_DEFAULT_STATE_EVENT_POWER_LEVEL = 50
 _MAX_THREAD_TAG_WRITE_ATTEMPTS = 3
 _TAG_NAME_RE = re.compile(r"^[a-z0-9-]{1,50}$")
 _PRIORITY_LEVELS = frozenset({"high", "medium", "low"})
@@ -53,6 +60,7 @@ __all__ = [
     "coerce_tag_name",
     "get_thread_tag_content",
     "get_thread_tags",
+    "is_thread_tag_tombstone",
     "list_tagged_threads",
     "normalize_tag_name",
     "parse_thread_tag_record",
@@ -145,6 +153,13 @@ class ThreadTagsState(BaseModel):
     room_id: str
     thread_root_id: str
     tags: dict[str, ThreadTagRecord] = Field(default_factory=dict)
+    event_timestamps: dict[str, object] = Field(default_factory=dict, exclude=True, repr=False)
+
+    async def visible_tags(self, allows_timestamp: Callable[[object], Awaitable[bool]]) -> dict[str, ThreadTagRecord]:
+        """Filter tag content by the homeserver's event time, never the tag's self-reported time."""
+        return {
+            tag: record for tag, record in self.tags.items() if await allows_timestamp(self.event_timestamps.get(tag))
+        }
 
 
 @dataclass(slots=True)
@@ -162,6 +177,7 @@ class _RoomThreadTagsSnapshot:
 
     tag_state: dict[str, ThreadTagsState]
     observed_thread_root_ids: frozenset[str]
+    room_thread_mode: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -207,13 +223,6 @@ def _parse_utc_timestamp(value: object) -> datetime | None:
         return parsed.astimezone(UTC)
     except OverflowError:
         return None
-
-
-def _parse_power_level(value: object) -> int | None:
-    """Return one Matrix power level value when it is a real integer."""
-    if type(value) is not int:
-        return None
-    return value
 
 
 def _normalize_non_empty_string(value: object) -> str | None:
@@ -457,19 +466,9 @@ def parse_thread_tag_state_key(state_key: object) -> tuple[str, str] | None:
     return thread_root_id, tag
 
 
-def _thread_tags_state_from_tags(
-    room_id: str,
-    thread_root_id: str,
-    tags: Mapping[str, ThreadTagRecord],
-) -> ThreadTagsState | None:
-    """Build one parsed state result when at least one tag survives."""
-    if not tags:
-        return None
-    return ThreadTagsState(
-        room_id=room_id,
-        thread_root_id=thread_root_id,
-        tags=dict(sorted(tags.items())),
-    )
+def is_thread_tag_tombstone(content: Mapping[str, object]) -> bool:
+    """Recognize an empty removal or the provenance-only removal emitted by a draft reopen."""
+    return not content or is_draft_reopen_tombstone(content)
 
 
 def _thread_tag_record_content(record: ThreadTagRecord) -> dict[str, object]:
@@ -542,38 +541,24 @@ async def _put_thread_tag_state(
     record: ThreadTagRecord | None,
     *,
     error_prefix: str,
+    no_tools: bool = False,
 ) -> None:
     """Write one tag state event and fail on Matrix errors."""
+    # Observers can follow a draft removal even if the wake never posts or the process restarts.
+    content = _thread_tag_record_content(record) if record is not None else draft_reopen_tombstone() if no_tools else {}
     response = await client.room_put_state(
         room_id=room_id,
         event_type=THREAD_TAGS_EVENT_TYPE,
-        content=_thread_tag_record_content(record) if record is not None else {},
+        content=content,
         state_key=_thread_tag_state_key(thread_root_id, tag),
     )
     if isinstance(response, nio.RoomPutStateResponse):
         return
 
     msg = f"{error_prefix} for {thread_root_id} tag {tag!r} in {room_id}: {response}"
+    if isinstance(response, nio.RoomPutStateError) and state_failure(response) is StateFailure.REFUSED:
+        raise ThreadTagsPermissionError(msg)
     raise ThreadTagsError(msg)
-
-
-def _required_state_event_power_level(
-    power_levels_content: Mapping[str, object],
-    *,
-    event_type: str,
-) -> int:
-    """Return the power level required to send one state event type."""
-    events = power_levels_content.get("events")
-    if isinstance(events, Mapping):
-        typed_events = cast("Mapping[str, object]", events)
-        event_level = _parse_power_level(typed_events.get(event_type))
-        if event_level is not None:
-            return event_level
-
-    state_default = _parse_power_level(power_levels_content.get("state_default"))
-    if state_default is not None:
-        return state_default
-    return _DEFAULT_STATE_EVENT_POWER_LEVEL
 
 
 def _raise_insufficient_power_level(
@@ -625,10 +610,10 @@ async def _assert_user_can_write_thread_tags(
     user_id: str,
 ) -> None:
     """Assert one Matrix user can send the thread-tags state event."""
-    required_power_level = _required_state_event_power_level(
-        power_levels_content,
-        event_type=THREAD_TAGS_EVENT_TYPE,
-    )
+    required_power_level = state_power_level(power_levels_content, THREAD_TAGS_EVENT_TYPE)
+    if required_power_level is None:
+        msg = f"Failed to parse Matrix power level for {THREAD_TAGS_EVENT_TYPE} in {room_id}."
+        raise ThreadTagsError(msg)
     level = user_power_level(power_levels_content, user_id)
     if level >= required_power_level:
         return
@@ -656,18 +641,30 @@ def _observed_root_ids(thread_root_id: str, tag: str) -> set[str]:
 async def _get_room_thread_tags_snapshot(
     client: nio.AsyncClient,
     room_id: str,
+    *,
+    state_events: Sequence[Mapping[str, Any]] | None = None,
 ) -> _RoomThreadTagsSnapshot:
     """Fetch current thread tags and durable tag-state history for one room."""
-    response = await client.room_get_state(room_id)
-    if not isinstance(response, nio.RoomGetStateResponse):
-        msg = f"Failed to fetch room state for thread tags in {room_id}: {response}"
-        raise ThreadTagsError(msg)
+    if state_events is None:
+        response = await read_filtered_room_state(
+            client,
+            room_id,
+            (THREAD_TAGS_EVENT_TYPE, ROOM_THREAD_MODE_EVENT_TYPE),
+        )
+        if not isinstance(response, nio.RoomGetStateResponse):
+            msg = f"Failed to fetch room state for thread tags in {room_id}: {response}"
+            raise ThreadTagsError(msg)
+        state_events = response.events
+    return _parse_room_thread_tags(room_id, state_events)
 
+
+def _parse_room_thread_tags(room_id: str, state_events: Sequence[Mapping[str, Any]]) -> _RoomThreadTagsSnapshot:
+    timestamps: dict[str, dict[str, object]] = {}
     per_tag_records_by_thread: dict[str, dict[str, ThreadTagRecord]] = {}
     per_tag_tombstones_by_thread: dict[str, set[str]] = {}
     observed_thread_root_ids: set[str] = set()
-    for event in response.events:
-        if event.get("type") != THREAD_TAGS_EVENT_TYPE:
+    for event in state_events:
+        if not isinstance(event, Mapping) or event.get("type") != THREAD_TAGS_EVENT_TYPE:
             continue
 
         content = event.get("content")
@@ -679,13 +676,14 @@ async def _get_room_thread_tags_snapshot(
 
         thread_root_id, tag = parsed_state_key
         observed_thread_root_ids.update(_observed_root_ids(thread_root_id, tag))
-        if not content:
+        if is_thread_tag_tombstone(content):
             per_tag_tombstones_by_thread.setdefault(thread_root_id, set()).add(tag)
             continue
 
         record = parse_thread_tag_record(tag, content)
         if record is not None:
             per_tag_records_by_thread.setdefault(thread_root_id, {})[tag] = record
+            timestamps.setdefault(thread_root_id, {})[tag] = event.get("origin_server_ts")
 
     tag_state: dict[str, ThreadTagsState] = {}
     for thread_root_id, records in sorted(per_tag_records_by_thread.items()):
@@ -694,23 +692,19 @@ async def _get_room_thread_tags_snapshot(
             for tag, record in records.items()
             if tag not in per_tag_tombstones_by_thread.get(thread_root_id, set())
         }
-        state = _thread_tags_state_from_tags(room_id, thread_root_id, live_records)
-        if state is not None:
-            tag_state[thread_root_id] = state
+        if live_records:
+            tag_state[thread_root_id] = ThreadTagsState(
+                room_id=room_id,
+                thread_root_id=thread_root_id,
+                tags=dict(sorted(live_records.items())),
+                event_timestamps=timestamps[thread_root_id],
+            )
 
     return _RoomThreadTagsSnapshot(
         tag_state=tag_state,
         observed_thread_root_ids=frozenset(observed_thread_root_ids),
+        room_thread_mode=room_thread_mode_from_state_events(state_events),
     )
-
-
-async def _get_room_thread_tags_states(
-    client: nio.AsyncClient,
-    room_id: str,
-) -> dict[str, ThreadTagsState]:
-    """Fetch all current thread-tag state for one room."""
-    snapshot = await _get_room_thread_tags_snapshot(client, room_id)
-    return snapshot.tag_state
 
 
 async def _assert_thread_tags_write_allowed(
@@ -790,7 +784,7 @@ async def get_thread_tag_content(
         msg = f"{failure}: {response}"
         raise ThreadTagsError(msg)
     content = response.content
-    if not isinstance(content, dict) or not content:
+    if not isinstance(content, dict) or is_thread_tag_tombstone(content):
         return None
     return cast("dict[str, Any]", content)
 
@@ -805,11 +799,7 @@ async def get_thread_tags(
     if normalized_thread_root_id is None:
         return None
 
-    states = await _get_room_thread_tags_states(
-        client,
-        room_id,
-    )
-    return states.get(normalized_thread_root_id)
+    return (await _get_room_thread_tags_snapshot(client, room_id)).tag_state.get(normalized_thread_root_id)
 
 
 async def set_thread_tag(
@@ -988,6 +978,7 @@ async def remove_thread_tag(
     *,
     requester_user_id: str | None = None,
     expected_record: ThreadTagRecord | None = None,
+    no_tools: bool = False,
 ) -> ThreadTagsState:
     """Remove one tag from the persisted thread state.
 
@@ -1005,6 +996,7 @@ async def remove_thread_tag(
             tag,
             requester_user_id=requester_user_id,
             expected_record=expected_record,
+            no_tools=no_tools,
         )
 
 
@@ -1032,8 +1024,9 @@ async def _remove_thread_tag_under_lock(
     thread_root_id: str,
     tag: str,
     *,
-    requester_user_id: str | None = None,
-    expected_record: ThreadTagRecord | None = None,
+    requester_user_id: str | None,
+    expected_record: ThreadTagRecord | None,
+    no_tools: bool,
 ) -> ThreadTagsState:
     """Remove one tag while the caller holds the thread mutation lock."""
     normalized_thread_root_id = _require_non_empty_string(
@@ -1083,6 +1076,7 @@ async def _remove_thread_tag_under_lock(
             normalized_tag,
             None,
             error_prefix="Failed to update thread tags state",
+            no_tools=no_tools,
         )
         removed_state = existing_state.model_copy(
             update={"tags": {name: record for name, record in existing_state.tags.items() if name != normalized_tag}},
@@ -1116,10 +1110,12 @@ async def reopen_thread_if_resolved(
     thread_root_id: str,
     *,
     requester_user_id: str | None = None,
+    no_tools: bool = False,
 ) -> bool:
     """Remove the ``resolved`` tag from a thread if currently set.
 
     Fast-paths with one state GET so open threads incur zero extra reads or writes.
+    ``no_tools`` stamps a removal so its observers cannot wake an unrestricted turn.
     """
     normalized_thread_root_id = _require_non_empty_string(
         thread_root_id,
@@ -1143,8 +1139,12 @@ async def reopen_thread_if_resolved(
         RESOLVED_THREAD_TAG,
         requester_user_id=requester_user_id,
         expected_record=record,
+        no_tools=no_tools,
     )
-    return RESOLVED_THREAD_TAG not in state.tags
+    if RESOLVED_THREAD_TAG in state.tags:
+        msg = f"Thread {normalized_thread_root_id} in {room_id} is still resolved after a concurrent tag change."
+        raise ThreadTagsError(msg)
+    return True
 
 
 async def list_tagged_threads(
@@ -1155,53 +1155,40 @@ async def list_tagged_threads(
     include_tag: str | None = None,
     exclude_tag: str | None = None,
     include_untagged: bool = False,
+    state_events: Sequence[Mapping[str, Any]] | None = None,
+    allows_timestamp: Callable[[object], Awaitable[bool]] | None = None,
+    allows_thread_root: Callable[[str], Awaitable[bool]] | None = None,
 ) -> ThreadTagsListing:
     """Return all currently tagged thread markers for a room."""
     normalized_tag = normalize_tag_name(tag) if tag is not None else None
     normalized_include_tag = normalize_tag_name(include_tag) if include_tag is not None else None
     normalized_exclude_tag = normalize_tag_name(exclude_tag) if exclude_tag is not None else None
 
-    tagged_threads = await _get_room_thread_tags_states(client, room_id)
-    filtered_tagged_threads = {
-        thread_root_id: state
-        for thread_root_id, state in tagged_threads.items()
-        if _thread_tags_match_filters(
-            state.tags,
-            tag=normalized_tag,
-            include_tag=normalized_include_tag,
-            exclude_tag=normalized_exclude_tag,
+    snapshot = await _get_room_thread_tags_snapshot(client, room_id, state_events=state_events)
+    candidates = snapshot.tag_state
+    if allows_timestamp is not None:
+        candidates = {
+            root: state.model_copy(update={"tags": tags})
+            for root, state in candidates.items()
+            if (tags := await state.visible_tags(allows_timestamp))
+        }
+    if allows_thread_root is not None:
+        allowed_roots = await filter_event_ids(candidates, allows_thread_root)
+        candidates = {root: state for root, state in candidates.items() if root in allowed_roots}
+    truncated = False
+    if include_untagged and normalized_tag is None and normalized_include_tag is None:
+        thread_root_ids, truncated = await enumerate_room_thread_root_ids(
+            client,
+            room_id,
+            include_standalone_roots=snapshot.room_thread_mode != "room",
+            allows_timestamp=allows_timestamp,
         )
-    }
-    if not include_untagged:
-        return ThreadTagsListing(
-            tag_state=filtered_tagged_threads,
-            include_untagged=False,
-            truncated=False,
-        )
-
-    if normalized_tag is not None or normalized_include_tag is not None:
-        return ThreadTagsListing(
-            tag_state=filtered_tagged_threads,
-            include_untagged=True,
-            truncated=False,
-        )
-
-    thread_root_ids, truncated = await enumerate_room_thread_root_ids(client, room_id)
-    merged_threads: dict[str, ThreadTagsState] = {}
-    for thread_root_id in thread_root_ids:
-        merged_threads[thread_root_id] = tagged_threads.get(
-            thread_root_id,
-            _empty_thread_tags_state(room_id, thread_root_id),
-        )
-
-    for thread_root_id, state in tagged_threads.items():
-        if thread_root_id not in merged_threads:
-            merged_threads[thread_root_id] = state
+        candidates = {root_id: _empty_thread_tags_state(room_id, root_id) for root_id in thread_root_ids} | candidates
 
     return ThreadTagsListing(
         tag_state={
             thread_root_id: state
-            for thread_root_id, state in merged_threads.items()
+            for thread_root_id, state in candidates.items()
             if _thread_tags_match_filters(
                 state.tags,
                 tag=normalized_tag,
@@ -1209,6 +1196,6 @@ async def list_tagged_threads(
                 exclude_tag=normalized_exclude_tag,
             )
         },
-        include_untagged=True,
+        include_untagged=include_untagged,
         truncated=truncated,
     )

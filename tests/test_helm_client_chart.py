@@ -12,9 +12,10 @@ from typing import Any
 
 import pytest
 
+from tests.support.postgres import ensure_docker_library_image
 from tests.test_helm_instance_worker_isolation import _render_chart, _resource, _run_helm_template, _values_files
 
-_NGINX_IMAGE = "mirror.gcr.io/library/nginx:alpine"
+_NGINX_IMAGE = "nginx:alpine"
 _IMMUTABLE = "public, max-age=31536000, immutable"
 
 
@@ -28,6 +29,8 @@ def _serve(
     files: dict[str, str],
     paths: list[str],
     headers: tuple[str, ...],
+    *,
+    curl_args: tuple[str, ...] = (),
 ) -> dict[str, tuple[str, ...]]:
     """Serve nginx_conf in nginx with files planted at their absolute paths.
 
@@ -50,15 +53,16 @@ def _serve(
             # The image logs requests to stdout, which carries the responses.
             "nginx >&2",
             *(
-                f"curl -s --path-as-is -o /tmp/body -w '{write_out}\\t' "
+                f"curl -s --path-as-is -o /tmp/body -w '{write_out}\\t' {shlex.join(curl_args)} "
                 f"{shlex.quote(f'http://127.0.0.1:8080{path}')} && tr -d '\\r\\n' < /tmp/body && echo"
                 for path in paths
             ),
         ],
     )
 
+    image = ensure_docker_library_image(docker, _NGINX_IMAGE)
     completed = subprocess.run(
-        [docker, "run", "--rm", "-i", _NGINX_IMAGE, "sh", "-c", script],
+        [docker, "run", "--rm", "-i", image, "sh", "-c", script],
         input=nginx_conf,
         check=False,
         capture_output=True,
@@ -181,6 +185,106 @@ def test_client_chart_serves_pairing_notices_and_app_links_like_the_image(base_p
     pdf_worker = responses.pop(f"{prefix}/pdf.worker.min.js")
     assert (pdf_worker[0], pdf_worker[1], pdf_worker[-1]) == ("200", "application/javascript", "pdf worker")
     assert responses == expected
+
+
+@pytest.mark.parametrize("base_path", ["/", "/chat"])
+def test_client_chart_returns_404_for_unserved_provisioning_routes(base_path: str) -> None:
+    """Origin-root provisioning requests must not fall through to the SPA or build files."""
+    prefix = base_path.rstrip("/")
+    asset = "assets/app-1a2b.js"
+    provisioning_paths = [f"/v1/local-mindroom/{path}" for path in ("connections", "check-agents", asset)]
+    responses = _serve(
+        _client_nginx_conf(f"basePath={base_path}", "nginx.ipv6=false"),
+        {
+            "/usr/share/nginx/html/index.html": "app shell",
+            f"/usr/share/nginx/html/{asset}": "app bundle",
+        },
+        [*provisioning_paths, f"{prefix}/connections", f"{prefix}/{asset}"],
+        ("content-security-policy", "x-frame-options"),
+    )
+
+    frame_headers = ("frame-ancestors 'self'", "SAMEORIGIN")
+    for path in provisioning_paths:
+        status, csp, x_frame_options, body = responses[path]
+        assert (status, csp, x_frame_options) == ("404", *frame_headers), path
+        assert "app shell" not in body, path
+    assert responses[f"{prefix}/connections"] == ("200", *frame_headers, "app shell")
+    assert responses[f"{prefix}/{asset}"] == ("200", *frame_headers, "app bundle")
+
+
+@pytest.mark.parametrize("base_path", ["/", "/chat"])
+@pytest.mark.parametrize("location", ["/v1/local-mindroom/", "/v1/", "~ ^/v1/local-mindroom/"])
+def test_client_chart_allows_server_snippets_to_handle_provisioning(base_path: str, location: str) -> None:
+    """An operator's provisioning location takes precedence over the SPA and build files."""
+    payload = '{"connections":[]}'
+    snippet = f"location {location} {{ return 200 '{payload}'; }}"
+    paths = [
+        "/v1/local-mindroom/connections",
+        "/v1/local-mindroom/assets/app-1a2b.js",
+        "/v1/local-mindroom/public/element-call/index.html",
+        "/v1/local-mindroom/public/element-call/assets/call-3c4d.js",
+    ]
+    nginx_conf = _client_nginx_conf(f"basePath={base_path}", "nginx.ipv6=false", f"nginx.serverSnippet={snippet}")
+
+    responses = _serve(nginx_conf, {}, paths, ("content-security-policy", "x-frame-options"))
+
+    assert responses == dict.fromkeys(paths, ("200", "frame-ancestors 'self'", "SAMEORIGIN", payload))
+
+
+def test_client_chart_desktop_ownership_api_fallback_is_cors_readable() -> None:
+    """A cross-origin client without a backend proxy can read the 404, not the root SPA shell."""
+    path = "/v1/desktop/owned-agents"
+    nginx_conf = _client_nginx_conf("basePath=/", "nginx.ipv6=false")
+    files = {"/usr/share/nginx/html/index.html": "app shell"}
+    headers = (
+        "access-control-allow-origin",
+        "access-control-allow-credentials",
+        "access-control-allow-methods",
+        "access-control-allow-headers",
+        "vary",
+        "content-security-policy",
+    )
+    origin = ("-H", "Origin: https://chat.example.org")
+    preflight = _serve(
+        nginx_conf,
+        files,
+        [path],
+        headers,
+        curl_args=(
+            "-X",
+            "OPTIONS",
+            *origin,
+            "-H",
+            "Access-Control-Request-Method: GET",
+            "-H",
+            "Access-Control-Request-Headers: x-matrix-openid-token",
+        ),
+    )
+    frame_policy = "frame-ancestors 'self'"
+    assert preflight[path] == ("204", "*", "", "GET, OPTIONS", "X-Matrix-OpenID-Token", "Origin", frame_policy, "")
+    response = _serve(nginx_conf, files, [path], (*headers[:2], headers[-1]), curl_args=origin)
+    status, allow_origin, allow_credentials, csp, body = response[path]
+    assert (status, allow_origin, allow_credentials, csp) == ("404", "*", "", frame_policy)
+    assert "app shell" not in body
+
+
+@pytest.mark.parametrize(
+    ("base_path", "location"),
+    [
+        ("/", "= /v1/desktop/owned-agents"),
+        ("/", "/v1/desktop/"),
+        ("/chat", "= /v1/desktop/owned-agents"),
+        ("/chat", "/v1/desktop/"),
+        ("/chat", "/"),
+    ],
+)
+def test_client_chart_allows_server_snippet_to_proxy_desktop_ownership_api(base_path: str, location: str) -> None:
+    """An operator's exact or prefix location takes precedence over the fallback."""
+    path = "/v1/desktop/owned-agents"
+    payload = '{"owned_agents":[]}'
+    snippet = f"location {location} {{ return 200 '{payload}'; }}"
+    nginx_conf = _client_nginx_conf(f"basePath={base_path}", "nginx.ipv6=false", f"nginx.serverSnippet={snippet}")
+    assert _serve(nginx_conf, {}, [path], ()) == {path: ("200", payload)}
 
 
 @pytest.mark.parametrize("base_path", ["/", "/chat"])
@@ -383,6 +487,7 @@ def test_client_chart_nginx_logs_only_requests_when_it_starts_serves_and_stops(t
         ],
     )
 
+    image = ensure_docker_library_image(docker, _NGINX_IMAGE)
     # Like the pod: its user, a read-only root, no capabilities, and emptyDirs that its fsGroup can write.
     completed = subprocess.run(
         [
@@ -401,7 +506,7 @@ def test_client_chart_nginx_logs_only_requests_when_it_starts_serves_and_stops(t
             "--tmpfs",
             f"/var/cache/nginx:uid={uid},gid={gid}",
             *mounts,
-            _NGINX_IMAGE,
+            image,
             "sh",
             "-c",
             script,

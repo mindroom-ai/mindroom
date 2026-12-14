@@ -101,7 +101,7 @@ Direct-message rooms are left untouched, and no manual cleanup is needed.
 
 ## Matrix Space
 
-MindRoom creates and maintains a root Matrix Space that contains every managed room, so users can find all MindRoom rooms in one place in their Matrix client.
+MindRoom creates a root Matrix Space when at least one configured managed room exists, so users can find those rooms in one place in their Matrix client.
 
 
 
@@ -115,10 +115,16 @@ matrix_space:
 | --- | --- | --- | --- |
 | `enabled` | bool | `true` | Create and maintain the root Space |
 | `name` | string | `"MindRoom"` | Space display name; cannot be empty |
+| `include_personal_rooms` | bool | `false` | Link eligible rooms from [`personal_rooms`](https://docs.mindroom.chat/personal-rooms/), including adopted rooms, when the root Space is enabled |
 
-Rooms added later are linked into the Space automatically, and the name follows the configured value on every startup.
-Every user in any managed room's `invite_users` is invited to the Space, without Space admin power.
+Configured rooms added later are linked into the Space automatically, and the name follows the configured value on every startup.
+Single-user starter configs set `include_personal_rooms: true`; this does not turn on `personal_rooms` or change how a configured room named `personal` is linked.
+Space members can see the IDs of linked personal rooms, but linking does not grant access to their messages.
+Setting `include_personal_rooms: false` stops adding personal-room links but does not remove existing links or change how configured managed rooms are linked.
+Every user in any managed room's effective `invite_users` is invited to the Space; an invitation alone does not grant Space admin power.
+MindRoom grants every user in `room_defaults.admins` Matrix admin power (level 100) in the Space on startup and config reload.
+Neither `rooms.<key>.admins` nor `administrators` grants Space admin power.
 Room `admins`, `administrators`, and other access settings do not cause Space invitations.
-MindRoom never removes existing Space admins, and adding, removing, or reordering Space children in a Matrix client requires sufficient power in the Space; manage those permissions in a Matrix client.
+MindRoom never removes existing Space admins, and adding, removing, or reordering Space children in a Matrix client requires sufficient power in the Space.
 Setting `enabled: false` stops maintaining the Space but does not delete it or remove its child links.
 The Space avatar is described in [Managed Avatars](https://docs.mindroom.chat/matrix/#managed-avatars).

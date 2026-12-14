@@ -1,10 +1,11 @@
+import { useState } from "react";
 import { Brain } from "lucide-react";
 
 import type {
   Config as MindRoomConfig,
-  MemoryBackend,
   MemorySearchMode,
 } from "@/types/config";
+import { MemoryBackendSelect } from "@/components/MemoryBackendSelect";
 import { EditorPanel } from "@/components/shared/EditorPanel";
 import { FieldGroup } from "@/components/shared/FieldGroup";
 import { ParsedInput } from "@/components/shared/ParsedInput";
@@ -18,17 +19,13 @@ import {
 } from "@/components/ui/select";
 import { useConfigStore } from "@/store/configStore";
 import { SchemaSection } from "@/components/SchemaForm";
+import { setPathValue } from "@/lib/configSchema";
+import { withoutStaleDestinationTags } from "@/lib/destinationTags";
 
 const EMBEDDER_PROVIDERS = [
   { value: "openai", label: "OpenAI" },
   { value: "ollama", label: "Ollama" },
   { value: "sentence_transformers", label: "Sentence Transformers" },
-];
-
-const MEMORY_BACKENDS = [
-  { value: "mem0", label: "Mem0 (vector)" },
-  { value: "file", label: "File (markdown)" },
-  { value: "none", label: "Disabled (stateless)" },
 ];
 
 const DEFAULT_MODELS: Record<string, string> = {
@@ -186,6 +183,7 @@ function NumberField({
 }
 
 export function MemoryConfig() {
+  const [memoryBackendInvalid, setMemoryBackendInvalid] = useState(false);
   const {
     config,
     updateMemoryConfig,
@@ -195,12 +193,13 @@ export function MemoryConfig() {
     isLoading,
   } = useConfigStore();
   const memory = normalizeMemorySettings(config?.memory);
+  const authoredEmbedder = config?.memory?.embedder;
 
   const handleProviderChange = (provider: string) => {
     updateMemoryConfig({
       ...memory,
       embedder: {
-        ...memory.embedder,
+        // Policy tags were assigned to the old destination, not the new provider.
         provider,
         // An empty host lets the runtime pick the server, such as OLLAMA_HOST for Ollama.
         config: { model: DEFAULT_MODELS[provider] || "", host: "" },
@@ -211,32 +210,26 @@ export function MemoryConfig() {
   const updateEmbedderConfig = (
     updates: Partial<MemorySettings["embedder"]["config"]>,
   ) => {
+    const embedder = memory.embedder;
     updateMemoryConfig({
       ...memory,
-      embedder: {
-        ...memory.embedder,
-        config: {
-          ...memory.embedder.config,
-          ...updates,
-        },
-      },
+      embedder: withoutStaleDestinationTags(embedder, {
+        ...embedder,
+        config: { ...embedder.config, ...updates },
+      }),
     });
   };
 
   const handleCredentialsServiceChange = (credentialsService: string) => {
-    const embedderConfig = { ...memory.embedder.config };
-    const normalizedService = credentialsService.trim();
-    if (normalizedService) {
-      embedderConfig.credentials_service = normalizedService;
-    } else {
-      delete embedderConfig.credentials_service;
-    }
+    const embedder = memory.embedder;
+    const edited = setPathValue(
+      embedder,
+      ["config", "credentials_service"],
+      credentialsService.trim() || undefined,
+    );
     updateMemoryConfig({
       ...memory,
-      embedder: {
-        ...memory.embedder,
-        config: embedderConfig,
-      },
+      embedder: withoutStaleDestinationTags(embedder, edited),
     });
   };
 
@@ -303,7 +296,7 @@ export function MemoryConfig() {
       isDirty={isDirty}
       onSave={saveConfig}
       onDelete={() => {}}
-      disableSave={isLoading}
+      disableSave={isLoading || memoryBackendInvalid}
       disableDelete={true}
       className="h-full"
     >
@@ -316,36 +309,14 @@ export function MemoryConfig() {
         </div>
 
         <div className="space-y-4">
-          <FieldGroup
-            label="Memory Backend"
-            helperText="Choose vector memory, file-based markdown memory, or disabled memory."
-            required
-            htmlFor="memory-backend"
-          >
-            <Select
-              value={memory.backend || "mem0"}
-              onValueChange={(value) =>
-                updateMemoryConfig({
-                  ...memory,
-                  backend: value as MemoryBackend,
-                })
-              }
-            >
-              <SelectTrigger
-                id="memory-backend"
-                className="transition-colors hover:border-ring"
-              >
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {MEMORY_BACKENDS.map((backend) => (
-                  <SelectItem key={backend.value} value={backend.value}>
-                    {backend.label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </FieldGroup>
+          <MemoryBackendSelect
+            id="memory-backend"
+            value={memory.backend ?? "mem0"}
+            onValidationChange={setMemoryBackendInvalid}
+            onChange={(backend) =>
+              updateMemoryConfig({ ...(config?.memory ?? memory), backend })
+            }
+          />
 
           <FieldGroup
             label="Embedder Provider"
@@ -442,13 +413,26 @@ export function MemoryConfig() {
           <SchemaSection
             title="More embedder settings"
             definition="EmbedderConfig"
-            value={config?.memory?.embedder?.config}
+            value={authoredEmbedder?.config}
             path={["memory", "embedder", "config"]}
             exclude={EMBEDDER_EDITOR_FIELDS}
-            // Edit the authored config directly so untouched defaults stay unwritten.
-            onFieldChange={(key, next) =>
-              updateConfigValue(["memory", "embedder", "config", key], next)
-            }
+            onFieldChange={(key, next) => {
+              // Compare authored values without writing defaults.
+              const edited = setPathValue(
+                authoredEmbedder,
+                ["config", key],
+                next,
+              );
+              const updated = withoutStaleDestinationTags(
+                authoredEmbedder,
+                edited,
+              );
+              if (updated !== edited) {
+                updateConfigValue(["memory", "embedder"], updated);
+              } else {
+                updateConfigValue(["memory", "embedder", "config", key], next);
+              }
+            }}
           />
 
           {memory.backend === "file" && (

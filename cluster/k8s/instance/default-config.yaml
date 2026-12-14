@@ -10,7 +10,7 @@ models:
       reasoning_effort: low
   astra:
     provider: openrouter
-    id: openai/gpt-6.2-astra
+    id: openai/gpt-6.3-astra
     context_window: 1050000
   sol:
     provider: openrouter
@@ -46,7 +46,7 @@ models:
     context_window: 1048576
   glm:
     provider: openrouter
-    id: z-ai/glm-5.3
+    id: z-ai/glm-5.4
     context_window: 1048576
   kimi:
     provider: openrouter

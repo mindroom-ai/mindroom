@@ -5,6 +5,7 @@ icon: lucide/phone
 # Voice Calls
 
 MindRoom agents can join Element Call voice calls (MatrixRTC, also used by Element X and recent Cinny releases) in their rooms and talk with the caller in real time.
+Compatible clients can also call an agent directly over WebSocket from a Matrix room or thread.
 Use this page to set up calls, choose a voice backend, and find out why an agent did or did not join a call.
 MindRoom can also transcribe calls between people; see [Call transcripts](#call-transcripts).
 Voice messages (recorded audio clips) are covered on [Voice Messages](voice.md).
@@ -21,8 +22,9 @@ Each calls-enabled agent uses one of three backends:
 
 1. MindRoom installs the `matrix_calls` extra automatically when a calls-enabled agent starts, including after a config reload, unless `MINDROOM_NO_AUTO_INSTALL_TOOLS=1` is set.
    If auto-install is disabled or fails, install it yourself with `pip install "mindroom[matrix_calls]"` or `uv sync --extra matrix_calls`.
-2. Make sure your Matrix deployment has a MatrixRTC backend; see [Server requirements](#server-requirements).
-3. Define call profiles and assign one to each calls-enabled agent:
+2. Define call profiles, set their speech credentials, and assign one profile to each calls-enabled agent.
+3. For MatrixRTC calls only, set up the MatrixRTC backend; see [Server requirements](#server-requirements).
+   Direct WebSocket calls use the same call profiles and speech dependencies but do not need a LiveKit SFU, a MatrixRTC authorization service, or `calls.livekit_service_url`.
 
 ```yaml
 calls:
@@ -65,6 +67,7 @@ Configuration loading fails with one of these errors when references are wrong:
 | Field | Required | Description |
 |-------|----------|-------------|
 | `backend` | yes | `realtime` |
+| `tags` | no | List of [AI policy tags](ai-policy.md#tagging-destinations) for the speech transport; defaults to `[]`. |
 | `model` | yes | OpenAI realtime speech-to-speech model ID. |
 | `credentials_service` | yes | Named credential service holding the OpenAI API key. |
 | `voice` | yes | Realtime voice preset. |
@@ -75,6 +78,7 @@ Configuration loading fails with one of these errors when references are wrong:
 | Field | Required | Description |
 |-------|----------|-------------|
 | `backend` | yes | `live` |
+| `tags` | no | List of [AI policy tags](ai-policy.md#tagging-destinations) for the speech transport; defaults to `[]`. |
 | `model` | yes | OpenAI Live speech model ID, independent of `agent_model`. |
 | `credentials_service` | yes | Named credential service holding the OpenAI API key; Live needs no separate STT or TTS credentials. |
 | `voice` | yes | Live voice preset name, or a custom prompt-to-voice reference (`{id: "voice_..."}`). |
@@ -97,6 +101,7 @@ Each speech service (`stt` and `tts`) has these fields:
 |-------|---------|-------------|
 | `provider` | `openai` | `openai` or `openai_compatible`. |
 | `model` | required | Speech model name. |
+| `tags` | `[]` | List of [AI policy tags](ai-policy.md#tagging-destinations) for this speech service. |
 | `credentials_service` | none | Named credential service holding the API key. |
 | `api_key` | none | Inline API key. |
 | `host` | none | Service root or its `/v1` base URL; must be an HTTP(S) URL. |
@@ -127,7 +132,7 @@ See the example in [Setup](#setup).
 Live answers from the agent's full rendered system prompt, including its context files and caller-specific workspace, and delegates requests that need tools, research, more memory, or actions to the normal MindRoom agent, then relays the result conversationally.
 If the agent's prompt plus voice guidance exceeds about 16,000 tokens (a local estimate, not a provider limit), Live instead delegates every substantive request, including questions about identity and preferences, to the normal agent.
 Delegated turns keep their history while the call lasts, and each new call starts a fresh delegate session.
-Each Live call runs its audio in a separate Python process, so a busy MindRoom process does not interrupt the call's audio; expect one extra process per active call, plus one idle process (about 130 MB) that MindRoom starts ahead of the next call so pickup stays fast.
+For MatrixRTC calls, Live runs audio in a separate Python process, so a busy MindRoom process does not interrupt the call's audio; expect one extra process per active call, plus one idle process (about 130 MB) that MindRoom starts ahead of the next call so pickup stays fast.
 
 This example uses GPT-Live for speech and the `chat` model for delegated turns, with a voice credential independent of the agent's model provider:
 
@@ -285,6 +290,7 @@ The agent gets the snapshot only when you are a member of the room the call came
 Otherwise, or when reading the conversation takes longer than 5 seconds, the call starts without it.
 
 When you hang up, the agent posts the call back into that conversation: as a reply in the same thread, or as a new room message for a call started from the main timeline.
+For a main-timeline call in [thread mode](configuration/threads.md#thread-mode-resolution), MindRoom automatically titles the thread rooted at the transcript message.
 The message reads `📞 Voice call · N min` with the spoken transcript collapsed underneath, each turn prefixed with its time in the call as `[m:ss]`, so later replies in the thread know what was said.
 The event also carries `io.mindroom.call_transcript`, `{"duration_seconds": <int>, "turns": [{"sender": <Matrix user ID>, "text": <spoken text>, "offset_seconds": <int>}]}`, so clients can show each turn with its speaker's avatar and name.
 The call's clock starts once the agent can hear the caller, so `duration_seconds` leaves out the time it took to join.
@@ -421,7 +427,7 @@ The message carries `io.mindroom.call_transcript` (see [Calling an agent about a
 
 ## Server requirements
 
-Matrix carries only call signaling; audio flows through a LiveKit SFU deployed next to the homeserver.
+For MatrixRTC calls, Matrix carries only call signaling; audio flows through a LiveKit SFU deployed next to the homeserver.
 Your Matrix deployment needs the standard Element Call backend:
 
 - A [LiveKit SFU](https://github.com/livekit/livekit) reachable by call participants.

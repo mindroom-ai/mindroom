@@ -1,4 +1,4 @@
-"""Shell tool configuration with async subprocess execution that stops a command at its timeout."""
+"""Shell tool configuration with async subprocess execution that stops a command at its runtime limit."""
 
 from __future__ import annotations
 
@@ -12,13 +12,15 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, get_args
 
+from mindroom.agent_cli_launchers import append_agent_cli_path
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.constants import (
     RuntimePaths,
     shell_execution_runtime_env_values,
     shell_extra_env_values,
 )
 from mindroom.path_confinement import MAX_READ_BYTES, resolve_path_within_root
-from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
+from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY, scrub_active_service_venv_env
 from mindroom.shared_directories.tool_roots import no_shared_directory_roots
 from mindroom.shell.background_log import BackgroundLogPolicy
 from mindroom.shell.background_scope import current_shell_background_scope
@@ -65,6 +67,7 @@ from mindroom.tool_system.progress import report_tool_metadata, report_tool_prog
 from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tool_system.tool_environment import (
     current_primary_shell_broker_environment,
+    current_shell_scratch,
     current_tool_environment,
 )
 from mindroom.tool_system.tool_function import ToolGate, ToolOutcome
@@ -78,6 +81,8 @@ if TYPE_CHECKING:
     from mindroom.shell.background_scope import ShellBackgroundScope
     from mindroom.shell.runner import ShellRunResult
     from mindroom.tool_system.tool_function import ToolFunction
+
+__all__ = ["shell_refuses_commands", "shell_tools"]
 
 _WORKSPACE_CWD_NOTE = (
     "CWD is your agent workspace. Always use relative paths or `$MINDROOM_AGENT_WORKSPACE` instead of `~` "
@@ -99,14 +104,35 @@ _WORKING_METHOD_NOTE = (
     "renames, run tests, and recheck suspicious results (e.g. zero counts)."
 )
 
+_KILL_AFTER_GUIDANCE = "Omit `kill_after` (null) unless the command may hang; setting it hard-kills the command."
+_MANAGED_RUN_NOTE = (
+    "Waits up to `background_after` (default 120s); if still running, returns a managed job handle (`job_id`). "
+    'The command continues until done, `kill_after`, or `job(action="cancel")`. '
+    "Use `service=True` only when the running process itself is the deliverable (e.g., a preview server). "
+    "Leave it false for tests, builds, migrations, or scripts whose output or exit is the deliverable, even with "
+    "`background_after=0`. Services default to `background_after=0` and do not report back automatically on exit. "
+    "Run the server in the foreground (no `nohup` or `&`). For Computer previews use the default browser worker, "
+    "not a named worker. Before reporting ready, verify it responds (browser or curl) and the job is still running."
+)
+_UNMANAGED_RUN_NOTE = (
+    "Outside a managed shell job, turn-scoped calls wait up to 120s in the foreground. "
+    "If still running with `kill_after` omitted or >120s, the command moves to the background with PID/log/wait/stop "
+    "commands and stops at `kill_after` (if set) or when the turn ends. "
+    f"For these calls: {_KILL_AFTER_GUIDANCE} "
+    "Detach servers meant to outlive the turn with `nohup cmd > out.log 2>&1 &`. "
+    "With neither a turn scope nor an enclosing job, there is no handoff and omitting `kill_after` stops the command "
+    "at 120s; set `kill_after` above 120s for longer calls in this case. "
+    "Wait in one command (`until <check>; do sleep 10; done`), not in repeated tool calls."
+)
+_SAVE_OUTPUT_NOTE = "`mindroom_output_path` saves full output (up to the byte limit, ignoring `tail`) on completion."
+
 # How a call uses the named workers its agent may run, which `workers.named` owns and removes.
 _NAMED_WORKERS_NOTE = (
     "Named workers: pass `worker` (short name) for an isolated pod (own processes, ports, `/tmp`; same workspace), "
-    "started on first use and reused across calls in this reply (`background_after=0` fans out in parallel; scripts "
-    "can call `mindroom-agent workers run NAME -- COMMAND`). "
-    "Cold pod startup counts toward the foreground `background_after` wait "
-    "(`timeout` applies inside the worker after boot). `[worker: NAME, started]` marks MindRoom-recorded "
-    "startup, not pod restarts. Removed when reply/jobs end or after several idle minutes—save outputs to workspace "
+    "started on first use and reused across calls in this reply. Scripts can call "
+    "`mindroom-agent workers run NAME -- COMMAND`. `kill_after` applies inside the worker after boot. "
+    "`[worker: NAME, started]` marks MindRoom-recorded startup, not pod restarts. "
+    "Removed after the turn's work finishes or several idle minutes—save outputs to workspace "
     "and keep long work in the call itself (not detached). Give each worker its own output dir and git worktree; "
     "pre-install shared deps in workspace (caches start empty). `request_network_access` does not apply to named "
     "workers. Pass `sandbox=true` (scratch only) or `mount_dir` (non-hidden workspace subdir; optional "
@@ -182,10 +208,10 @@ def shell_refuses_commands(runtime_paths: RuntimePaths, *, allow_without_worker:
     return not allow_without_worker and not runtime_paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"])
 
 
-def _validate_shell_timeout(timeout: object) -> None:
-    """Reject a timeout that is not a positive number of seconds."""
-    if timeout is not None and (not isinstance(timeout, int | float) or timeout <= 0):
-        msg = "timeout must be a positive number of seconds; omit it for the default limit."
+def _validate_kill_after(kill_after: object) -> None:
+    """Reject a `kill_after` that is not a positive number of seconds."""
+    if kill_after is not None and (not isinstance(kill_after, int | float) or kill_after <= 0):
+        msg = "kill_after must be a positive number of seconds; omit it for the default limit."
         raise ValueError(msg)
 
 
@@ -202,6 +228,15 @@ def _terminal_cwd(base_dir: Path | None, cwd: str | None) -> str | None:
     if folder is None or not folder.is_dir():
         raise TerminalError(400, "A terminal starts only in a folder inside the workspace.")
     return str(folder)
+
+
+def _launch_env(env: dict[str, str], cwd: str | None, *, launcher_storage_root: Path | None = None) -> dict[str, str]:
+    # Relative entries were left intact when composing the command environment.
+    env = scrub_active_service_venv_env(env, cwd=Path(cwd).resolve() if cwd is not None else Path.cwd())
+    # Append after scrubbing so an exhausted PATH gets its system fallback first.
+    if launcher_storage_root is not None and (path := env.get("PATH")) is not None:
+        env["PATH"] = append_agent_cli_path(launcher_storage_root, path)
+    return env
 
 
 def _shell_directory_writable(directory: Path) -> bool:
@@ -331,7 +366,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
     """Return shell tools for command execution."""
 
     class MindRoomShellTools(Toolkit):
-        """MindRoom shell toolkit with async execution that stops a command at its timeout."""
+        """MindRoom shell toolkit with async execution that stops a command at its runtime limit."""
 
         def __init__(
             self,
@@ -437,17 +472,29 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 cwd_note = "CWD is your agent workspace (`$MINDROOM_AGENT_WORKSPACE`)."
             notes = (cwd_note, _WORKING_METHOD_NOTE) if self.base_dir is not None else (_WORKING_METHOD_NOTE,)
             description = function.description or ""
+            managed = f"{_MANAGED_RUN_NOTE} {_KILL_AFTER_GUIDANCE}"
+            unmanaged = _UNMANAGED_RUN_NOTE
             if self._local_sandbox_active:
                 description = (
                     f"Run a command using the local sandbox ({self._local_sandbox}; network: {self._local_sandbox_network}). "
-                    "Returns the last `tail` lines. Commands stay in the foreground of the tool call, "
-                    "even in a managed job. Set `timeout` for long commands; don't detach them."
+                    "The command stays in the foreground of its call (don't detach)."
+                )
+                unmanaged = (
+                    "Outside a managed shell job, the command stops at `kill_after` if set, otherwise at 120s. "
+                    "Set `kill_after` above 120s for commands that need longer in that case."
                 )
                 if not job_owns_execution():
                     notes = (
                         *notes,
                         "For unsandboxed host access, request run_unsandboxed_shell_command with a justification.",
                     )
+            if self._named_workers:
+                notes = (*notes, _NAMED_WORKERS_NOTE)
+                managed += " Cold pod startup counts toward `background_after`; set `background_after=0` to fan out."
+            if not read_only:
+                managed += f" {_SAVE_OUTPUT_NOTE} Stopped commands save no file."
+                unavailable = "Stopped" if self._local_sandbox_active else "Stopped or backgrounded"
+                unmanaged += f" {_SAVE_OUTPUT_NOTE} {unavailable} commands save no file."
             hidden = (
                 () if self._named_workers else ("worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only")
             )
@@ -456,12 +503,21 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             }
             return replace(
                 function,
-                description="\n\n".join(
-                    (description, *notes, *((_NAMED_WORKERS_NOTE,) if self._named_workers else ())),
-                ).strip(),
+                description="\n\n".join((description, unmanaged, *notes)).strip(),
+                managed_description="\n\n".join((description, managed, *notes)).strip(),
+                offer_service=True,
                 offer_output_path=not read_only,
                 parameters=closed_parameters(self.run_shell_command, {**function.parameters, "properties": properties}),
             )
+
+        @property
+        def _primary_local_execution(self) -> bool:
+            return not (self._in_worker or self._runs_in_worker or self._in_sandbox_request or self._sandbox)
+
+        @property
+        def uses_private_scratch(self) -> bool:
+            """Only an unsandboxed default shell on the primary shares the child's private TMPDIR."""
+            return self._primary_local_execution and not self._local_sandbox_active
 
         def _command_env(
             self,
@@ -470,7 +526,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             interactive: bool = False,
         ) -> dict[str, str]:
             """Return the environment a command runs with, from ``process_environ`` (by default this process's)."""
-            return shell_subprocess_env(
+            env = shell_subprocess_env(
                 self._runtime_env,
                 # The call's own environment: plugin hooks' changes and the response's CLI grant.
                 call_environment=current_tool_environment(),
@@ -482,6 +538,11 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 in_sandbox_request=self._in_sandbox_request,
                 sandbox=self._sandbox,
             )
+            # Sandboxed commands build their own environment; an approved host call still uses this one.
+            if (scratch := current_shell_scratch()) is not None and self._primary_local_execution:
+                scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
+                env["TMPDIR"] = str(scratch)
+            return env
 
         def _resolve_workdir(self, workdir: str | None, env: Mapping[str, str]) -> str | None:
             """Resolve a command's cwd without restricting it to the workspace."""
@@ -530,10 +591,12 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 raise TerminalError(400, "A local sandboxed shell cannot start a persistent terminal.")
             env = self._command_env(process_environ, interactive=True)
             env.update(TERM="xterm-256color", PROMPT_COMMAND=PROMPT_COMMAND, INPUTRC="/dev/null")
+            launch_cwd = _terminal_cwd(self.base_dir, cwd)
+            launcher_storage_root = self._runtime_paths.storage_root if self._in_sandbox_request else None
             return TerminalLaunch(
                 argv=("bash", "--noprofile", "--norc", "-i"),
-                env=env,
-                cwd=_terminal_cwd(self.base_dir, cwd),
+                env=_launch_env(env, launch_cwd, launcher_storage_root=launcher_storage_root),
+                cwd=launch_cwd,
             )
 
         def command_launch(
@@ -552,16 +615,19 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 msg = "Use run_shell_command to execute in the local sandbox."
                 raise ValueError(msg)
             call = inspect.signature(self.run_shell_command).bind(*args, **kwargs).arguments
-            timeout = call.get("timeout")
-            _validate_shell_timeout(timeout)
+            kill_after = call.get("kill_after")
+            _validate_kill_after(kill_after)
             workdir = call.get("workdir")
             if workdir is not None and not isinstance(workdir, str):
                 msg = "workdir must be a string path."
                 raise ValueError(msg)
             env = self._command_env(process_environ)
+            cwd = self._resolve_workdir(workdir, env)
+            launcher_storage_root = self._runtime_paths.storage_root if self._in_sandbox_request else None
+            env = _launch_env(env, cwd, launcher_storage_root=launcher_storage_root)
             argv = shell_subprocess_args(normalize_shell_args(call["args"]), env)
-            launch = TerminalLaunch(argv=tuple(argv), env=env, cwd=self._resolve_workdir(workdir, env))
-            return launch, shell_call_timeout(timeout)
+            launch = TerminalLaunch(argv=tuple(argv), env=env, cwd=cwd)
+            return launch, shell_call_timeout(kill_after)
 
         def _refusal(self, *, named_worker: bool) -> str | None:
             """Return why a call cannot run here, where ``named_worker`` says it names a worker of its own."""
@@ -573,7 +639,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             return None
 
         def _background_log_policy(self, log_root: Path | None) -> BackgroundLogPolicy:
-            if log_root is None:
+            if log_root is None or not _shell_log_dirs_writable(log_root):
                 temp_root = (
                     self._process_environ.get("TMPDIR") if self._process_environ else None
                 ) or tempfile.gettempdir()
@@ -596,11 +662,10 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             self,
             *,
             bg_scope: ShellBackgroundScope | None,
-            timeout: int | None,
-            log_root: Path | None,
+            kill_after: int | None,
+            background_log: BackgroundLogPolicy | None,
             local_policy: LocalSandboxPolicy | None,
         ) -> Callable[..., Awaitable[ShellRunResult]]:
-            background_log = self._background_log_policy(log_root) if bg_scope is not None else None
             if local_policy is not None:
                 return functools.partial(run_foreground, stdin=subprocess.DEVNULL, sandbox=local_policy)
             if self._supervisor_socket is not None:
@@ -609,7 +674,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                     self._supervisor_socket,
                     namespace=bg_scope.namespace if bg_scope is not None else _SHELL_NAMESPACE,
                     on_timeout="background" if bg_scope is not None else "kill",
-                    max_runtime_seconds=timeout if bg_scope is not None else None,
+                    max_runtime_seconds=kill_after if bg_scope is not None else None,
                     background_log=background_log,
                 )
             if bg_scope is not None:
@@ -618,7 +683,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                     namespace=bg_scope.namespace,
                     # Never the terminal MindRoom runs in, where a prompting command would wait forever.
                     stdin=subprocess.DEVNULL,
-                    max_runtime_seconds=timeout,
+                    max_runtime_seconds=kill_after,
                     background_log=background_log,
                 )
             return functools.partial(run_foreground, stdin=subprocess.DEVNULL)
@@ -626,8 +691,8 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
         async def run_shell_command(
             self,
             args: str | list[str],
-            tail: int = 100,
-            timeout: int | None = None,  # noqa: ASYNC109
+            tail: int | None = None,
+            kill_after: int | None = None,
             worker: str | None = None,
             resource_profile: ScriptResourceProfileName | None = None,
             sandbox: bool | None = None,
@@ -637,19 +702,13 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
         ) -> str | ToolOutcome | ToolOutputFileHandled:
             """Run a command via non-login Bash (prepared env; pass ``["bash", "-lc", cmd]`` only if login startup is needed).
 
-            Returns last ``tail`` lines of stdout then stderr (all stderr on non-zero exit). Waits up to 120s in foreground:
-            ``timeout`` <= 120 stops the process group inline and returns output so far; if still running at 120s, calls
-            with ``background_after`` (unset) return a job handle (runs until done, ``timeout``, or cancel), while other
-            calls (including subagents) background with PID/log/wait/stop commands and stop at ``timeout`` or turn end.
-            Set ``timeout`` on commands that may hang; detach servers meant to outlive the turn via
-            ``nohup cmd > out.log 2>&1 &``; poll in one command (``until <check>; do sleep 10; done`` + ``timeout``)
-            instead of repeated ``sleep`` turns. With ``mindroom_output_path``, saves full output (up to byte limit)
-            ignoring ``tail`` (managed top-level jobs save on completion; stopped/in-turn-backgrounded calls save none).
+            Returns stdout then stderr (all retained stderr on failure).
 
             Args:
                 args: Shell command string (preferred; cd, &&, pipes, redirects), or argv list (no shell syntax).
-                tail: Output lines to return.
-                timeout: Stop command + process group after N seconds (<= 120 inline; null/> 120 backgrounds at 120s).
+                tail: Omit (null) to let large output auto-spill to writable storage with a preview.
+                    Set only for the last N lines of each stream.
+                kill_after: Hard-kill the command and its process group after this many seconds.
                 worker: Named worker (1-32 lowercase letters/digits/hyphens); null uses normal worker.
                 resource_profile: Named worker size (small/standard/large; set on first call; null = default).
                 sandbox: Run named worker in isolated sandbox (scratch only unless mount_dir set; no creds/secrets/CLI grants).
@@ -695,14 +754,14 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                         shell_path_prepend=self._shell_path_prepend,
                     )
                 else:
-                    subprocess_env = self._command_env(self._process_environ)
+                    subprocess_env = await run_blocking_until_complete(self._command_env, self._process_environ)
             except (OSError, LocalSandboxError) as exc:
                 result = _not_started(f"Error: {exc}")
                 return ToolOutputFileHandled(result) if request is not None else result
             result = await self._run_command(
                 args,
                 tail,
-                timeout,
+                kill_after,
                 workdir,
                 subprocess_env,
                 local_policy=policy,
@@ -722,8 +781,8 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             self,
             args: str | list[str],
             justification: str,
-            tail: int = 100,
-            timeout: int | None = None,  # noqa: ASYNC109
+            tail: int | None = None,
+            kill_after: int | None = None,
             workdir: str | None = None,
         ) -> str | ToolOutcome | ToolOutputFileHandled:
             """Run one command with host access, only after the user explicitly approves this exact call.
@@ -731,8 +790,9 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             Args:
                 args: Shell command string or argv list.
                 justification: Why this exact command needs host access outside the sandbox.
-                tail: Output lines to return.
-                timeout: Stop after this many seconds, bounded by the foreground limit.
+                tail: Omit (null) to let large output auto-spill to writable storage with a preview.
+                    Set only for the last N lines of each stream.
+                kill_after: Stop after this many seconds, bounded by the foreground limit.
                 workdir: Existing directory for this call.
 
             Returns:
@@ -747,12 +807,13 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 )
             if not isinstance(justification, str) or not justification.strip():
                 return _not_started("Error: Provide a non-blank justification for unsandboxed execution.")
+            subprocess_env = await run_blocking_until_complete(self._command_env, self._process_environ)
             return await self._run_command(
                 args,
                 tail,
-                timeout,
+                kill_after,
                 workdir,
-                self._command_env(self._process_environ),
+                subprocess_env,
                 local_policy=None,
                 named_worker=False,
                 mount_read_only=False,
@@ -762,8 +823,8 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
         async def _run_command(
             self,
             args: str | list[str],
-            tail: int,
-            timeout: int | None,  # noqa: ASYNC109
+            tail: int | None,
+            kill_after: int | None,
             workdir: str | None,
             subprocess_env: dict[str, str],
             *,
@@ -774,14 +835,24 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
         ) -> str | ToolOutcome | ToolOutputFileHandled:
             try:
                 command_args = normalize_shell_args(args)
-                _validate_shell_timeout(timeout)
+                _validate_kill_after(kill_after)
                 # A sandboxed tilde never selects the host HOME as cwd.
                 cwd_env = {"HOME": str(local_policy.workspace)} if local_policy else subprocess_env
                 cwd = self._resolve_workdir(workdir, cwd_env)
-            except ValueError as exc:
+                subprocess_env = (
+                    await asyncio.to_thread(
+                        _launch_env,
+                        subprocess_env,
+                        cwd,
+                        launcher_storage_root=self._runtime_paths.storage_root,
+                    )
+                    if self._in_sandbox_request and local_policy is None and "PATH" in subprocess_env
+                    else _launch_env(subprocess_env, cwd)
+                )
+            except (OSError, ValueError) as exc:
                 refused = _not_started(f"Error: {exc}")
                 # Structured workflow calls need the not-started metadata in the result.
-                if named_worker and not structured_result_requested():
+                if isinstance(exc, ValueError) and named_worker and not structured_result_requested():
                     raise
                 return refused
             argv = shell_subprocess_args(command_args, subprocess_env)
@@ -789,7 +860,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             read_only = (
                 (local_policy is not None and local_policy.mode == "read_only")
                 or mount_read_only
-                or (log_root is not None and not _shell_directory_writable(log_root))
+                or (log_root is not None and not await asyncio.to_thread(_shell_directory_writable, log_root))
             )
             output_destination, spill_policy = _shell_output_policies(
                 allow_spill=not read_only,
@@ -797,16 +868,19 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             )
             scope = None if inline_only or local_policy is not None else current_shell_background_scope()
             wait_limit = default_run_timeout_seconds()
-            bg_scope = scope if scope is not None and (timeout is None or timeout > wait_limit) else None
-            if read_only or (bg_scope is not None and log_root is not None and not _shell_log_dirs_writable(log_root)):
-                log_root = None
+            bg_scope = scope if scope is not None and (kill_after is None or kill_after > wait_limit) else None
+            background_log = (
+                await asyncio.to_thread(self._background_log_policy, None if read_only else log_root)
+                if bg_scope is not None
+                else None
+            )
             runner = (
                 functools.partial(run_foreground, stdin=subprocess.DEVNULL, kill_group_after_exit=True)
                 if inline_only
                 else self._command_runner(
                     bg_scope=bg_scope,
-                    timeout=timeout,
-                    log_root=log_root,
+                    kill_after=kill_after,
+                    background_log=background_log,
                     local_policy=local_policy,
                 )
             )
@@ -816,11 +890,11 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 cwd=cwd,
                 tail=tail,
                 timeout=(
-                    min(timeout or wait_limit, wait_limit)
+                    min(kill_after or wait_limit, wait_limit)
                     if inline_only
                     else wait_limit
                     if bg_scope is not None
-                    else shell_call_timeout(timeout)
+                    else shell_call_timeout(kill_after)
                 ),
                 on_progress=report_tool_progress,
                 output_destination=output_destination,
@@ -835,15 +909,21 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 report_tool_metadata(exit_code=result.return_code)
             if named_worker and result.execution_error:
                 raise ValueError(result.message)
-            value: str | ToolOutcome = (
+            saved = result.saved_output
+            if not result.failed and saved is not None:
+                return ToolOutputFileHandled(saved)
+            value = (
                 ToolOutcome(
-                    content=result.message,
+                    content=str(saved) if saved is not None else result.message,
                     is_error=True,
                     counts_as_tool_failure=result.execution_error or result.background_rejected,
+                    saved_output=saved,
                 )
                 if result.failed
                 else result.message
             )
-            return ToolOutputFileHandled(value) if result.output_file_handled else value
+            if saved is not None or result.output_file_handled or (spill_policy is not None and result.handle is None):
+                return ToolOutputFileHandled(value)
+            return value
 
     return MindRoomShellTools

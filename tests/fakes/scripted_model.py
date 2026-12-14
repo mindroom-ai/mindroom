@@ -20,7 +20,7 @@ from mindroom.llm.provider import (
     UsageReported,
 )
 from mindroom.llm.usage import MessageMetrics, TokenCounts
-from mindroom.providers.assistant_turn import stamp_model
+from mindroom.providers.assistant_turn import _stamp_model
 from tests.fakes.request_sizing import PlainRequestSizing
 from tests.fakes.token_counter import fake_token_counter
 
@@ -75,7 +75,7 @@ class ScriptedModel(PlainRequestSizing):
                 await step.run()
                 continue
             if isinstance(step, TurnCompleted):
-                stamp_model(step.message, self.identity)
+                _stamp_model(step.message, self.identity)
             yield step
 
 

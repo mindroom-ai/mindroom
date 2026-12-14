@@ -19,11 +19,12 @@ from typing import TYPE_CHECKING
 import nio
 
 from mindroom.approval import manager as approval_manager
-from mindroom.constants import SCHEDULED_TASK_EVENT_TYPE
 from mindroom.entity_resolution import entity_identity_registry, owner_matrix_id
 from mindroom.failure_text import failure_text
 from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.matrix.mentions import parse_mentions_in_text
+from mindroom.matrix_content_keys import SCHEDULED_TASK_EVENT_TYPE
+from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.message_target import MessageTarget
 from mindroom.requester_identity import equivalent_requester_ids
 from mindroom.room_steward import room_steward
@@ -53,10 +54,12 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.event_journal import ScheduledApprovalArmState
-    from mindroom.hooks import HookRegistryLifetime
+    from mindroom.event_journal.scheduled_approvals import ScheduledApprovalArmState
+    from mindroom.hooks.registry import HookRegistryLifetime
     from mindroom.scheduling.recurring_schedule import RecurringOccurrence
     from mindroom.scheduling.tasks import ScheduledTaskRecord, ScheduledWorkflow
+
+__all__ = ["ScheduledTaskRuntime"]
 
 logger = get_logger(__name__)
 
@@ -155,7 +158,11 @@ class ScheduledTaskRuntime:
         return restored
 
     async def _restore_room(self, bot: AgentBot, client: nio.AsyncClient, room_id: str) -> int:
-        response = await client.room_get_state(room_id)
+        response = await read_filtered_room_state(
+            client,
+            room_id,
+            ("m.room.create", "m.room.member", "m.room.power_levels", "m.room.encryption", SCHEDULED_TASK_EVENT_TYPE),
+        )
         if not isinstance(response, nio.RoomGetStateResponse):
             logger.warning("scheduled_task_room_state_unread", room_id=room_id, error=str(response))
             return 0

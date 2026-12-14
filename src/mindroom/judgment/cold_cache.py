@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from mindroom.config.judgment_resolution import cold_cache_judgment
 from mindroom.constants import PROMPT_CACHE_IDLE_SECONDS
 from mindroom.judgment.evaluator import create_judgment_evaluator
 from mindroom.judgment.state import JudgmentMessage, JudgmentQuestion, fit_judgment_request
@@ -18,6 +19,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
+
+__all__ = ["idle_seconds_before_turn", "select_cold_cache_model"]
 
 logger = get_logger(__name__)
 
@@ -122,8 +125,8 @@ async def _judge(
         return None, "no_earlier_reply"
     policy = configured_prompt_cache_policy(config.models[agent_model])
     if settings.idle_seconds is not None or policy is None:
-        threshold = float(settings.idle_seconds or PROMPT_CACHE_IDLE_SECONDS)
-        policy = PromptCachePolicy(warm_ttl_seconds=threshold, cold_ttl_seconds=threshold)
+        idle_ttl = float(settings.idle_seconds or PROMPT_CACHE_IDLE_SECONDS)
+        policy = PromptCachePolicy(warm_ttl_seconds=idle_ttl, cold_ttl_seconds=idle_ttl)
     # The Matrix reply's idle time is already relative to its last touch.
     cache = assess_idle_prompt_cache(policy, last_touched_at=0.0, now=idle_seconds)
     if not cache.is_cold:
@@ -140,11 +143,12 @@ async def _judge(
     if request is None or not request.complete:
         return None, "request_incomplete"
     evaluate = create_judgment_evaluator(
-        settings.effective_judgment(cheap_model),
+        cold_cache_judgment(config, settings, cheap_model),
         config,
         runtime_paths,
         owner=f"{runtime_paths.storage_root}:{agent_name}",
         question_id=_COLD_CACHE_QUESTION_ID,
+        threshold=settings.threshold,
     )
     if evaluate is None:
         return None, "judgment_unavailable"

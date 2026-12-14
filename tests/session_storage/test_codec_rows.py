@@ -46,7 +46,7 @@ def _round_trip(run: RunRecord | TeamRunRecord) -> RunRecord | TeamRunRecord:
     data = run.to_dict()
     columns = run_columns(data, run_kind(run))
     parent_run_id, tools = data.get("parent_run_id"), data.get("tools") or []
-    return run_record(data["run_id"], data["session_id"], parent_run_id, columns, data["messages"], tools)
+    return run_record(data["run_id"], data["session_id"], parent_run_id, columns, data["messages"], tools).value
 
 
 @pytest.mark.parametrize("case", sorted(_CASES))
@@ -126,7 +126,7 @@ def test_a_row_stored_with_an_agno_only_status_decodes_as_a_run_that_did_not_fin
     data = run.to_dict()
     columns = replace(run_columns(data, "agent"), status=status)
 
-    decoded = run_record("r", "s", None, columns, data["messages"], [])
+    decoded = run_record("r", "s", None, columns, data["messages"], []).value
 
     assert decoded.status is RunStatus.error
     assert decoded.messages == run.messages
@@ -148,7 +148,7 @@ def test_the_rows_ids_and_status_win_over_the_record_json() -> None:
     stale = {"run_id": "old", "session_id": "old", "parent_run_id": "old", "status": "COMPLETED", "messages": []}
     planted = replace(columns, record=json.dumps({**json.loads(columns.record), **stale}))
 
-    decoded = run_record("r", "s", "root", planted, data["messages"], data["tools"])
+    decoded = run_record("r", "s", "root", planted, data["messages"], data["tools"]).value
 
     assert (decoded.run_id, decoded.session_id, decoded.parent_run_id) == ("r", "s", "root")
     assert decoded.status is RunStatus.paused

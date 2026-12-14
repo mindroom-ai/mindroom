@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+from copy import copy
 from typing import TYPE_CHECKING, TypedDict
 
+from mindroom.config.models import EffectiveToolConfig
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.timing import timed
-from mindroom.tool_system.catalog import get_tool_by_name, safe_tool_init_override_fields
 from mindroom.tool_system.construction import ToolConstruction, tool_config_signature
+from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.output_files import ToolOutputFilePolicy, current_tool_workdir
+from mindroom.tool_system.settings import safe_tool_init_override_fields
 from mindroom.tool_system.skills import agent_workspace_skills_root
 from mindroom.tool_system.toolkits import configure_toolkit_functions
 from mindroom.workers.models import SANDBOX_ALLOWED_TOOLKITS
@@ -38,7 +41,7 @@ class _SandboxToolKwargs(TypedDict, total=False):
 
 
 @timed("system_prompt_assembly.agent_create.toolkit_build")
-def build_agent_toolkit(  # noqa: C901, PLR0912 - flat match dispatch over per-agent context toolkits
+def build_agent_toolkit(  # noqa: C901, PLR0912, PLR0915 - flat match dispatch over per-agent context toolkits
     tool_name: str,
     *,
     agent_tools: AgentTools,
@@ -52,6 +55,7 @@ def build_agent_toolkit(  # noqa: C901, PLR0912 - flat match dispatch over per-a
     refresh_scheduler: KnowledgeRefreshScheduler | None = None,
     persona: SubagentPersona | None = None,
     deferred_toolkits: Callable[[], Sequence[DeferredToolkit]] | None = None,
+    code_mode_offered: Callable[[], bool] | None = None,
     calls_as_jobs: bool = False,
     worker_sandbox: WorkerSandboxConfig | None = None,
     delegation_executor: DelegationExecutor | None = None,
@@ -80,7 +84,20 @@ def build_agent_toolkit(  # noqa: C901, PLR0912 - flat match dispatch over per-a
         )
     workspace_root = agent_runtime.workspace.root
     toolkit: Toolkit
+    offered: frozenset[str] | None = None
     match tool_name:
+        case _ if (borrowed := agent_tools.local_toolkits.get(tool_name)) is not None:
+            if worker_sandbox is not None or agent_tools.runs_in_worker(tool_name, placement):
+                msg = f"In-process toolkit {tool_name!r} cannot run in a worker"
+                raise ValueError(msg)
+            offered, _ = agent_tools.functions_for(
+                EffectiveToolConfig(tool_name, tool_config_overrides or {}),
+                runtime_paths,
+                agent_runtime.execution.worker_target,
+                validate_filters=True,
+            )
+            # Keep the caller's bound functions while applying per-build finishing to our own instance.
+            toolkit = copy(borrowed)
         case "memory":
             from mindroom.custom_tools.memory import MemoryTools  # noqa: PLC0415
 
@@ -141,7 +158,7 @@ def build_agent_toolkit(  # noqa: C901, PLR0912 - flat match dispatch over per-a
                 return None
             from mindroom.custom_tools.dynamic_tools import DynamicToolsToolkit  # noqa: PLC0415
 
-            toolkit = DynamicToolsToolkit(deferred_toolkits=deferred_toolkits)
+            toolkit = DynamicToolsToolkit(deferred_toolkits=deferred_toolkits, code_mode_offered=code_mode_offered)
         case _:
             sandboxed = worker_sandbox is not None
             worker_scope = agent_runtime.execution.execution_scope
@@ -186,7 +203,7 @@ def build_agent_toolkit(  # noqa: C901, PLR0912 - flat match dispatch over per-a
             runtime_paths,
             auto_save_threshold_bytes=config.defaults.tool_output_auto_save_threshold_bytes,
         )
-        configure_toolkit_functions(toolkit, output_files=policy)
+        configure_toolkit_functions(toolkit, offered=offered, output_files=policy)
     toolkit.tool_construction = ToolConstruction(tool_name, None, tool_config_signature(tool_config_overrides))
     return toolkit
 

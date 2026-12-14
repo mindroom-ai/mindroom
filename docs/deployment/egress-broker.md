@@ -287,7 +287,7 @@ The broker reads the list for each request, so a change to `config.yaml` applies
 
 > [!WARNING]
 > Under `unmatched_hosts: passthrough`, a listed range opens every port on every address in it to every agent with the [`egress_credentials` tool](#agent-tool), including the primary's own address in that range.
-> With Docker workers, a range that covers the `docker0` gateway (typically `172.17.0.1`) then reaches every port of the primary host, which the `docker0` firewall rule otherwise keeps closed.
+> With Docker workers, a range that covers the `docker0` gateway (typically `172.17.0.1`) then reaches ports of the primary host that the worker-bridge firewall rule otherwise keeps closed.
 > On Kubernetes, a range that covers the pod or Service network lets workers reach whatever the primary pod can, which their NetworkPolicy otherwise blocks.
 > Under `unmatched_hosts: deny`, a listed range opens only the hosts and ports the services' rules name.
 > List only the networks agents need, as narrowly as you can.
@@ -718,6 +718,7 @@ agents:
 - `separate_account: true` marks a service with [its own account](#a-services-own-account), and the note tells the agent to name one of the user's own services with the `X-Agent-Keys-Service` header.
 - `admin_key: true` marks an [administrator key](#administrator-keys), and the note tells the agent to ask an administrator, not the user, when it is not configured.
 - `github_app_repositories` lists the repositories a [GitHub App](#github-app) service covers, each `read` or `read_write`.
+- Personal user-authored API-key services also report `restrict_to_rules`.
 - A service with nothing configured also reports `can_connect_account`.
   When it is `true`, the user can connect an account Agent Keys may use instead of adding a key, and `provider` names the OAuth provider id.
   It is `false` when the account is not allowed, the service has no account provider, the provider's OAuth client is not set up, a shared service account serves the provider, a stored connection needs a reset first, or the provider is GitHub or a requester-scoped Atlassian connection in a [shared sandbox](#personal-accounts-and-shared-sandboxes); `provider` is then `null` unless the account is not allowed.
@@ -728,6 +729,14 @@ agents:
 - Without a worker target, the tool returns an empty `services` list and a note saying a worker-scoped agent is required.
 
 ### Asking in chat
+
+For a personal user-authored API-key service, an agent can call `edit_egress_service(service, edit_service={...})` to propose changing `display_name`, `description`, or `restrict_to_rules`.
+Edits to `display_name` and `description` can share one approval card, but changing `restrict_to_rules` requires its own card.
+The approval card shows exactly what changes; the tool saves only after the requester approves and the service is still unchanged.
+It never reads or replaces the key or changes its destinations.
+The tool returns `saved` when it applies the edit, `declined` when the requester denies it or the card times out, and `error` for other refusals or failures.
+Turning off `restrict_to_rules` can let other traffic to the same hosts pass; operator restrictions still apply.
+Use the Agent Keys page for other edits or when the chat call cannot run as a managed conversation job.
 
 For a missing key, the agent calls `request_secret` with a `service` (a name from `list_egress_credentials`) and a `reason`, and waits for the answer.
 It can also give the `url` of the page where the user gets or creates the key and a `placeholder` for the empty field.
@@ -763,7 +772,7 @@ It can also give the `url` of the page where the user gets or creates the key an
 
 ### Docker workers
 
-Set the environment variables on the primary runtime and open the broker port on `docker0` only so workers can reach it while the host network cannot:
+Set the environment variables on the primary runtime and allow the broker port only from the runtime's worker bridge:
 
 ```bash
 export MINDROOM_EGRESS_BROKER_PORT=8768
@@ -772,12 +781,10 @@ export MINDROOM_EGRESS_BROKER_URL=http://host.docker.internal:8768
 export MINDROOM_EGRESS_BROKER_TOKEN_TTL_SECONDS=604800
 ```
 
-On the firewall, allow TCP 8768 from `docker0` to the primary, or workers cannot reach the broker and brokered calls time out:
-
-```bash
-# NixOS example
-networking.firewall.interfaces.docker0.allowedTCPPorts = [ 8768 ];
-```
+On Linux, find the worker network (`<worker-prefix>-net-<runtime-namespace>`) in `docker network ls` after the first worker starts.
+Run `docker network inspect` on that network and read `Options["com.docker.network.bridge.name"]` to find its host interface.
+The `mr-<12-hex>` interface name is derived from the network name, so it stays stable across clean restarts and network recreation.
+Allow TCP 8768 only from that interface, not `docker0`.
 
 The broker port must not be published beyond the worker network.
 Do not add it to a published ports list in `docker run -p` or Docker Compose `ports:`, because that would let any code on the host network use a leaked token until it expires.
@@ -910,7 +917,7 @@ Each of these is a choice you make, so make it on purpose.
 
 ## Troubleshooting
 
-**Workers time out when calling brokered services.** Check that the broker port is open on the interface workers reach it through (`docker0` for Docker workers, the broker Service for Kubernetes workers).
+**Workers time out when calling brokered services.** Check that the broker port is open to the runtime's worker bridge for Docker workers, or reachable through the broker Service for Kubernetes workers.
 Verify with `curl -v -x "$HTTPS_PROXY" https://example.com` from the `shell` tool call of an agent with the [`egress_credentials` tool](#agent-tool), whose environment carries the broker URL and token.
 A shell opened with `docker exec` does not have that per-call environment.
 

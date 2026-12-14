@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from functools import cached_property
 from typing import TYPE_CHECKING
 
+from mindroom.ai_policy import agent_ai_policy_scope, check_tool_allowed
 from mindroom.config.models import EffectiveToolConfig
 from mindroom.config.resolution import agent_policy, agent_tool_facts, expanded_tool_names
 from mindroom.constants import MAX_DELEGATION_DEPTH
 from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
+from mindroom.tool_system.declarations import is_ai_service_tool
 from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.settings import (
@@ -18,14 +21,17 @@ from mindroom.tool_system.settings import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Mapping
 
     from mindroom.config.main import Config
     from mindroom.config.resolution import AgentToolFacts
     from mindroom.constants import RuntimePaths
+    from mindroom.tool_system.authoring import Toolkit
     from mindroom.tool_system.placement import ToolPlacement
     from mindroom.tool_system.registry import ToolRegistry
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
+
+__all__ = ["AgentTools", "offered_without_room", "resolve_agent_tools", "room_turn_offers", "turn_keeps_room_tools"]
 
 # The functions of a toolkit that needs a room which work without one, all a turn without a room offers of it.
 _ROOMLESS_FUNCTIONS = {"attachments": frozenset({"view_file"})}
@@ -68,13 +74,22 @@ class AgentTools:
         """The agent these toolkits belong to."""
         return self.facts.agent_name
 
+    @property
+    def local_toolkits(self) -> Mapping[str, Toolkit]:
+        """Return the borrowed instances granted to this agent, not to other agents sharing their names."""
+        return self.tools.local_toolkits.get(self.agent_name, {})
+
+    @cached_property
+    def _implicit_local_names(self) -> tuple[str, ...]:
+        return tuple(name for name in self.local_toolkits if name not in self.facts.tool_names)
+
     def runs_in_worker(self, tool_name: str, placement: ToolPlacement) -> bool:
         """Return whether this agent's calls of ``tool_name`` run in a worker under ``placement``.
 
         Toolkits MindRoom builds in this process without a registry factory, such as memory or delegation, never do.
         """
         metadata = self.tools.get(tool_name)
-        if metadata is not None and metadata.factory is None:
+        if metadata is not None and metadata.factory is None and tool_name not in self.local_toolkits:
             return False
         return placement.runs_in_worker(tool_name, self.facts.worker_tools)
 
@@ -91,9 +106,28 @@ class AgentTools:
     def tool_names(self) -> tuple[str, ...]:
         """Every available toolkit the agent's entries name, presets and implied toolkits expanded, initial and deferred.
 
-        An authored tool whose plugin did not load, or one this runtime cannot run, is not offered, yet stays authored.
+        Unavailable or AI-policy-blocked toolkits stay authored but are not offered.
         """
-        return tuple(name for name in self.facts.tool_names if self.tools.available(name))
+        return tuple(name for name in (*self.facts.tool_names, *self._implicit_local_names) if self._available(name))
+
+    def _available(self, name: str) -> bool:
+        if not self.tools.available(name):
+            return False
+        if self.tools.local_toolkits and name in self.tools.local_tool_names and name not in self.local_toolkits:
+            return False
+        if not is_ai_service_tool(name, self.tools.get(name)):
+            return True
+        with agent_ai_policy_scope(self.config, self.facts.agent_name):
+            return (
+                check_tool_allowed(
+                    self.config.ai_policy,
+                    name,
+                    is_ai_service=True,
+                    site="agent_tools",
+                    consequence="omitted",
+                )
+                is None
+            )
 
     def _owner_precedence(self, entry: EffectiveToolConfig) -> tuple[int, int, int]:
         directly_authored = entry.name == (entry.authored_name or entry.name)
@@ -102,10 +136,13 @@ class AgentTools:
 
     def _available_authored(self) -> tuple[EffectiveToolConfig, ...]:
         """Return the authored entries that name a preset or a tool available here."""
-        return tuple(
-            entry
-            for entry in self.facts.authored
-            if self.config.is_tool_preset(entry.name) or self.tools.available(entry.name)
+        return (
+            *(
+                entry
+                for entry in self.facts.authored
+                if self.config.is_tool_preset(entry.name) or self._available(entry.name)
+            ),
+            *(EffectiveToolConfig(name, {}) for name in self._implicit_local_names if self._available(name)),
         )
 
     def _visible_authored(self, attached: set[str]) -> list[EffectiveToolConfig]:
@@ -114,7 +151,7 @@ class AgentTools:
         for authored in self._available_authored():
             owners = visible if not authored.defer or authored.name in attached else hidden_deferred
             for tool_name in expanded_tool_names(self.config, [authored.name], self.facts.disabled):
-                if not self.tools.available(tool_name):
+                if not self._available(tool_name):
                     continue
                 expanded = _expanded_entry(authored, tool_name)
                 current = owners.get(tool_name)
@@ -141,6 +178,7 @@ class AgentTools:
         *,
         depth: int = 0,
         room_tools: bool = True,
+        headless_workflow: bool = False,
         deferred: Iterable[str] | None = None,
         portable_search: bool = False,
     ) -> tuple[EffectiveToolConfig, ...]:
@@ -148,7 +186,8 @@ class AgentTools:
 
         ``deferred`` limits which authored deferred toolkits attach, and None attaches all of them; deferred toolkits
         marked ``initial`` always attach. ``room_tools`` keeps the toolkits that need a room, and ``portable_search``
-        adds the deferred-tool search when anything defers.
+        adds the deferred-tool search when a toolkit defers to tool search. ``headless_workflow`` admits a granted
+        workflow toolkit when an invocation can host it inline.
         Which candidates a build actually offers also depends on filters and construction, which the build owns.
         """
         deferred_entries = [entry for entry in self._available_authored() if entry.defer]
@@ -171,7 +210,7 @@ class AgentTools:
             for entry in self._visible_authored(attached)
         ]
         injected = list(self.facts.injected)
-        if portable_search and deferred_names:
+        if portable_search and any(entry.defer is True for entry in deferred_entries):
             injected.append("dynamic_tools")
         names = [entry.name for entry in entries]
         for tool_name in injected:
@@ -190,19 +229,46 @@ class AgentTools:
             entry
             for entry in entries
             if (entry.name != "delegate" or depth < MAX_DELEGATION_DEPTH)
-            and (room_tools or not self._needs_room(entry.name))
+            and (room_tools or not self._needs_room(entry.name) or (headless_workflow and entry.name == "workflow"))
         )
+
+    def deferred_shell_uses_private_scratch(
+        self,
+        entry: EffectiveToolConfig,
+        paths: RuntimePaths,
+        target: ResolvedWorkerTarget | None,
+    ) -> bool:
+        """Resolve the local sandbox mode of a shell not yet built for the agent CLI."""
+        if paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"]):
+            return False
+        allowed = self.config.get_worker_grantable_credentials() if target and target.worker_scope else None
+        try:
+            settings = resolve_tool_settings(
+                entry.name,
+                paths,
+                tools=self.tools,
+                worker_target=target,
+                allowed_shared_services=allowed,
+                tool_config_overrides=entry.tool_config_overrides,
+            )
+        except ValueError:
+            return False
+        return settings.values.get("local_sandbox", "off") == "off"
 
     def functions_for(
         self,
         entry: EffectiveToolConfig,
         paths: RuntimePaths,
-        target: ResolvedWorkerTarget,
+        target: ResolvedWorkerTarget | None,
         *,
         validate_filters: bool = False,
     ) -> tuple[frozenset[str] | None, bool]:
         """Return a candidate's configured functions and write access without building the toolkit."""
-        allowed = self.config.get_worker_grantable_credentials() if target.worker_scope is not None else None
+        allowed = (
+            self.config.get_worker_grantable_credentials()
+            if target is not None and target.worker_scope is not None
+            else None
+        )
         settings = resolve_tool_settings(
             entry.name,
             paths,
@@ -215,9 +281,16 @@ class AgentTools:
             paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"])
             or self.runs_in_worker(entry.name, tool_placement(paths, self.tools))
         )
+        available_functions = None
+        if (toolkit := self.local_toolkits.get(entry.name)) is not None:
+            # Keep schema adaptation off the config-validation import path.
+            from mindroom.tool_system.toolkits import toolkit_function_names  # noqa: PLC0415
+
+            available_functions = toolkit_function_names(toolkit)
         return offered_functions(
             self.tools.entries[entry.name],
             settings.values,
+            available_functions=available_functions,
             validate_filters=validate_filters,
             runs_in_worker=runs_in_worker,
         )
@@ -266,16 +339,18 @@ def offered_without_room(tool_name: str, function_name: str) -> bool:
     return functions is None or function_name in functions
 
 
-def room_turn_offers(config: Config, agent_name: str, tool_name: str) -> bool:
-    """Return whether a room turn of ``agent_name`` offers the built-in ``tool_name``.
+def room_turn_offers(config: Config, agent_name: str, tool_name: str, *, include_code_mode_only: bool = True) -> bool:
+    """Return whether a room turn can offer the built-in ``tool_name``.
 
-    Invalid tool settings offer nothing.
+    Invalid tool settings offer nothing. Set ``include_code_mode_only`` to False to ignore Code Mode-only candidates.
     """
     try:
         candidates = resolve_agent_tools(config, agent_name, builtin_tool_registry()).candidates()
     except ValueError:
         return False
-    return any(entry.name == tool_name for entry in candidates)
+    return any(
+        entry.name == tool_name and (include_code_mode_only or entry.defer != "code_mode") for entry in candidates
+    )
 
 
 def resolve_agent_tools(config: Config, agent_name: str, tools: ToolRegistry) -> AgentTools:

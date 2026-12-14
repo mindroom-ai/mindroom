@@ -10,8 +10,11 @@ from mindroom.approval.inbound import handle_tool_approval_action
 from mindroom.commands import config_confirmation
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.entity_resolution import entity_identity_registry
-from mindroom.event_journal import SemanticConsumer
-from mindroom.hooks import EVENT_REACTION_RECEIVED, ReactionReceivedContext, emit
+from mindroom.event_journal.models import SemanticConsumer
+from mindroom.hooks.context import ReactionReceivedContext
+from mindroom.hooks.execution import emit
+from mindroom.hooks.types import EVENT_REACTION_RECEIVED
+from mindroom.matrix_identifiers import storable_matrix_id
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -23,12 +26,15 @@ if TYPE_CHECKING:
     from mindroom.commands.config_confirmation import ConfigConfirmationContext
     from mindroom.constants import RuntimePaths
     from mindroom.conversation_resolver import ConversationResolver
-    from mindroom.hooks import HookContextSupport
+    from mindroom.hooks.context import HookContextSupport
+    from mindroom.hooks.types import BoundTurnRerunner
     from mindroom.ingress_validation import IngressValidator
     from mindroom.journal_dispatch import JournalDispatcher
     from mindroom.runtime_protocols import SupportsClientConfigOrchestrator
     from mindroom.turns.facts import IngressFacts
     from mindroom.user_stop_reconciliation import UserStopReconciler
+
+__all__ = ["ReactionDispatcher", "ReactionDispatcherDeps"]
 
 
 @dataclass(frozen=True)
@@ -47,6 +53,13 @@ class ReactionDispatcherDeps:
     hook_context: HookContextSupport
     resolver: ConversationResolver
     config_confirmation: ConfigConfirmationContext
+    bind_turn_rerunner: (
+        Callable[
+            [nio.MatrixRoom, nio.ReactionEvent, IngressFacts],
+            Awaitable[tuple[str | None, BoundTurnRerunner]],
+        ]
+        | None
+    ) = None
 
 
 @dataclass
@@ -62,11 +75,12 @@ class ReactionDispatcher:
             raise RuntimeError(msg)
         return client
 
-    async def _emit_reaction_hooks(self, room_id: str, event: nio.ReactionEvent) -> None:
+    async def _emit_reaction_hooks(self, room: nio.MatrixRoom, event: nio.ReactionEvent, facts: IngressFacts) -> None:
         """Emit reaction:received with best-effort context for its target."""
         if not self.deps.hook_context.registry.has_hooks(EVENT_REACTION_RECEIVED):
             return
 
+        room_id = room.room_id
         target_event_id = event.reacts_to.strip()
         thread_id: str | None = None
         target_run_id: str | None = None
@@ -95,6 +109,9 @@ class ReactionDispatcher:
                     error=repr(exc),
                 )
 
+        target_entity_name, rerunner = None, None
+        if target_event_id and self.deps.bind_turn_rerunner is not None:
+            target_entity_name, rerunner = await self.deps.bind_turn_rerunner(room, event, facts)
         context = ReactionReceivedContext(
             **self.deps.hook_context.base_kwargs(EVENT_REACTION_RECEIVED, event.event_id),
             room_id=room_id,
@@ -104,6 +121,9 @@ class ReactionDispatcher:
             target_event_id=event.reacts_to,
             thread_id=thread_id,
             target_run_id=target_run_id,
+            agent_name=self.deps.agent_name,
+            target_entity_name=target_entity_name,
+            _turn_rerunner=rerunner,
         )
         # The registry live after the lookup: a plugin reload during it replaces the hooks that run.
         await emit(self.deps.hook_context.registry, EVENT_REACTION_RECEIVED, context)
@@ -126,7 +146,7 @@ class ReactionDispatcher:
             )
             approval_claimed = True
 
-        approval_handled = await handle_tool_approval_action(
+        result = await handle_tool_approval_action(
             room=room,
             sender_id=event.sender,
             config=self.deps.runtime.config,
@@ -139,7 +159,7 @@ class ReactionDispatcher:
             before_consume=None if approval_claimed else claim_approval_reaction,
             membership_index=self.deps.runtime.agent_reply_memberships,
         )
-        return approval_claimed or approval_handled
+        return approval_claimed or result.consumed
 
     async def _maybe_handle_stop_reaction(
         self,
@@ -247,7 +267,7 @@ class ReactionDispatcher:
                 await self.deps.journal_dispatcher.claim_semantic_consumer(
                     SemanticConsumer.REACTION_HOOKS,
                 )
-                await self._emit_reaction_hooks(room.room_id, event)
+                await self._emit_reaction_hooks(room, event, facts)
                 return TurnDispatchOutcome.INTENTIONALLY_IGNORED
         if await self._maybe_handle_stop_reaction(room, event, consumer, requester_user_id):
             return TurnDispatchOutcome.INTENTIONALLY_IGNORED
@@ -342,11 +362,11 @@ class ReactionDispatcher:
         self,
         room: nio.MatrixRoom,
         event: nio.ReactionEvent,
-        requester_user_id: str,
+        facts: IngressFacts,
     ) -> None:
         """Emit generic hooks only while their current reply authority is admitted."""
         async with self.deps.ingress.admitted_reply_decision(
-            requester_user_id,
+            facts.lane_requester_id,
             room.room_id,
             unanswered=(event.event_id,),
         ) as allowed:
@@ -356,10 +376,12 @@ class ReactionDispatcher:
                     sender=event.sender,
                 )
                 return
-            await self._emit_reaction_hooks(room.room_id, event)
+            await self._emit_reaction_hooks(room, event, facts)
 
     async def dispatch(self, room: nio.MatrixRoom, event: nio.ReactionEvent) -> TurnDispatchOutcome:
         """Route one reaction to its sole durable semantic consumer."""
+        if storable_matrix_id(event.reacts_to) is None:
+            return TurnDispatchOutcome.INTENTIONALLY_IGNORED
         facts = self.deps.ingress.classify(event, room_id=room.room_id)
         # Access would admit an administrator, so a contact room refuses everyone but its parties itself.
         if facts.contact_refused:
@@ -372,6 +394,6 @@ class ReactionDispatcher:
             return TurnDispatchOutcome.INTENTIONALLY_IGNORED
         semantic_consumer = self.deps.journal_dispatcher.semantic_consumer()
         if semantic_consumer is SemanticConsumer.REACTION_HOOKS:
-            await self._emit_authorized_reaction_hooks(room, event, facts.lane_requester_id)
+            await self._emit_authorized_reaction_hooks(room, event, facts)
             return TurnDispatchOutcome.INTENTIONALLY_IGNORED
         return await self._route_reaction(room, event, semantic_consumer, facts)

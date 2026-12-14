@@ -14,8 +14,8 @@ from mindroom.session_storage.legacy_agno3_schema import AgnoTableNames, agno_ru
 from mindroom.session_storage.schema import (
     LOG_VERSION,
     TableNames,
+    _log_schema_sql,
     create_log_schema,
-    log_schema_sql,
     quote_identifier,
     table_names,
 )
@@ -305,7 +305,7 @@ def test_the_v2_tables_sit_beside_the_agno_tables_of_every_golden(store: GoldenS
     database = store.restore(tmp_path)
     with closing(sqlite3.connect(database, isolation_level=None)) as connection:
         before = set(connection.execute("SELECT * FROM sqlite_master").fetchall())
-        for statement in log_schema_sql(store.names):
+        for statement in _log_schema_sql(store.names):
             connection.execute(statement)
         after = set(connection.execute("SELECT * FROM sqlite_master").fetchall())
         added = {name for kind, name, *_ in after - before if kind == "table"}

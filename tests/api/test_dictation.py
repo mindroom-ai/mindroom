@@ -33,15 +33,16 @@ from mindroom.api.client_sessions import client_session_store
 from mindroom.api.dictation import DictationLimiter, close_dictation_http_client
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, TeamConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.models import RouterConfig
 from mindroom.config.voice import VoiceConfig, VoiceSTTConfig
 from mindroom.constants import ROUTER_AGENT_NAME, RuntimePaths, resolve_runtime_paths
+from mindroom.credentials import sync as credential_keys
 from mindroom.entity_resolution import current_entity_id, persist_offline_entity_accounts
 from mindroom.matrix.identity import MatrixID
 from mindroom.matrix_identifiers import agent_username_localpart
 from mindroom.requester_identity import runtime_matrix_domain
-from mindroom.voice import handler as voice_handler
 from tests.api.conftest import publish_api_config
 from tests.runtime_fakes import bind_test_embedded_runtime
 
@@ -367,10 +368,37 @@ async def test_status_respects_dictation_override_and_stt_readiness(
         {"enabled": True, "maxSegmentSeconds": 30, "maxSegmentBytes": 1_000_000},
     )
 
-    monkeypatch.setattr(voice_handler, "get_api_key_for_service", lambda *_args: None)
+    monkeypatch.setattr(credential_keys, "get_api_key_for_service", lambda *_args: None)
     api.publish(_base_config(enabled=True, stt=VoiceSTTConfig(credentials_service="openai")))
     _refusal(await api.status(ALICE), 404, "not-found")
     _refusal(await api.transcribe(ALICE, audio=_wav()), 404, "not-found")
+
+
+@pytest.mark.asyncio
+async def test_policy_denied_dictation_status_is_disabled_and_transcription_refuses_unread(
+    api: DictationHarness,
+) -> None:
+    """Policy denial uses the disabled status shape but still refuses audio before reading it."""
+    config = _base_config()
+    config.ai_policy = AIPolicyConfig(default=["local"])
+    api.publish(config)
+
+    status = await api.status(ALICE)
+    assert (status.status_code, status.json()) == (
+        200,
+        {"enabled": False, "maxSegmentSeconds": 30, "maxSegmentBytes": 1_000_000},
+    )
+    _seed_memberships(api.memberships, config, [(GRANT_ROOM_KEY, GRANT_ROOM_ID, set())])
+    _refusal(await api.status(OUTSIDER), 403, "forbidden")
+    status_code, body, chunks_read, _ = await _drive_post(
+        f"{PREFIX}/transcribe",
+        {**api.headers(ALICE), "Content-Type": "multipart/form-data; boundary=xyz"},
+        [b"audio"],
+    )
+    assert status_code == 403
+    assert body == {"code": "forbidden", "error": "voice.stt is blocked by AI policy (speech)."}
+    assert chunks_read == 0
+    assert api.stt_requests == []
 
 
 @pytest.mark.asyncio

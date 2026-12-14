@@ -9,30 +9,34 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import os
 import re
-import signal
 import sqlite3
-import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
+import nio
 import pytest
 import pytest_asyncio
 import structlog
 
 from mindroom import authorization
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.authorization import accessed_entities
+from mindroom.budgets.run_budget import BudgetLimit, lookup_workflow_budget_binding
 from mindroom.config.agent import AgentConfig, TeamConfig
+from mindroom.config.database import ResolvedStoreDatabase, StoreDatabaseConfig
+from mindroom.config.main import Config
 from mindroom.credentials.manager import get_runtime_credentials_manager
-from mindroom.delegation.lifecycle import accessed_entities
+from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
+from mindroom.delegation.lifecycle import DelegationPendingError
 from mindroom.orchestration import tool_job_runtime as coordinator_module
 from mindroom.orchestration import workflow_runtime
 from mindroom.orchestration.script_runtime import _LiveScriptRuntimeResolver
 from mindroom.orchestration.workflow_runtime import WorkflowRuntimeLifecycle
+from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.script_runs import manager as manager_module
 from mindroom.script_runs.broker import ScriptToolBroker
 from mindroom.script_runs.manager import ScriptRuntimeNotReadyError
@@ -42,33 +46,49 @@ from mindroom.script_runs.reasons import (
     PLUGIN_TOOLS_CHANGED,
     RUNTIME_RESTARTED,
     RUNTIME_SHUTDOWN,
+    WORKFLOW_AUTO_RESUME_REASONS,
     WORKFLOW_TOOL_REMOVED,
 )
+from mindroom.startup_errors import PermanentStartupError
 from mindroom.tool_jobs import runtime as job_runtime_module
+from mindroom.tool_jobs.consumption import consume_tool_job
 from mindroom.tool_jobs.runtime import workflow_job_standing
 from mindroom.tool_system.worker_routing import (
     parse_tool_execution_identity_payload,
     serialize_tool_execution_identity,
 )
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
-from mindroom.workflow_runs.engine import SupersededAttemptError
-from mindroom.workflow_runs.models import NodeRequest, WorkflowNodeState, WorkflowRunState
-from mindroom.workflow_runs.recovery import AUTO_RESUME_REASONS
-from mindroom.workflow_runs.store import WorkflowRunNotFoundError, WorkflowRunStoreError
+from mindroom.workflow_runs import store as store_module
+from mindroom.workflow_runs.models import DispatchHandle, NodeRequest, WorkflowNode, WorkflowNodeState, WorkflowRunState
+from mindroom.workflow_runs.start import workflow_limits
+from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunNotFoundError, WorkflowRunStoreError
 from tests.access_schema_support import with_responder_access
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.postgres import postgres_schema_target
 from tests.tool_job_helpers import wait_for_status
-from tests.workflow_helpers import NodeFailed, WorkflowStack, set_run, tool_args, workflow_stack
+from tests.workflow_helpers import (
+    NodeFailed,
+    WorkflowStack,
+    assert_workflow_store_off_loop,
+    owner_context,
+    set_run,
+    tool_args,
+    workflow_stack,
+)
 from tests.workflow_live import kill_after_write
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable, Collection
+    from concurrent.futures import Executor
+    from pathlib import Path
 
-    from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
     from mindroom.script_runs.models import ScriptCallRecord, ScriptRunRecord
-    from mindroom.tool_jobs.runtime import BackgroundJob
+    from mindroom.tool_jobs.runtime import BackgroundJob, _JobWait
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.workflow_runs.limits import WorkflowLimits
     from mindroom.workflow_runs.models import WorkflowRun
 
@@ -85,9 +105,9 @@ def _scripts_can_run_here(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest_asyncio.fixture
-async def stack(tmp_path: Path) -> AsyncIterator[WorkflowStack]:
+async def stack(tmp_path: Path, workflow_database: ResolvedStoreDatabase) -> AsyncIterator[WorkflowStack]:
     """The harness with the real job runtime, which keeps the jobs the coordinator continues after a restart."""
-    with workflow_stack(tmp_path, extra_tools=("workflow",)) as stack:
+    with workflow_stack(tmp_path, database=workflow_database, extra_tools=("workflow",)) as stack:
         stack.continues = coordinator_module._continues
         await stack.open_jobs()
         yield stack
@@ -111,10 +131,18 @@ async def _started(stack: WorkflowStack, **arguments: object) -> dict[str, str]:
     return handle
 
 
-async def _ended_job(stack: WorkflowStack, job_id: str) -> BackgroundJob:
-    owner = stack.context.execution_identity
+async def _woken(stack: WorkflowStack, job_id: str, *, after_revision: int | None = None) -> _JobWait:
     async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
-        return (await stack.jobs.wait(job_id, owner=owner, depth=0)).job
+        return await stack.jobs.wait(
+            job_id,
+            owner=stack.context.execution_identity,
+            depth=0,
+            after_revision=after_revision,
+        )
+
+
+async def _ended_job(stack: WorkflowStack, job_id: str) -> BackgroundJob:
+    return (await _woken(stack, job_id)).job
 
 
 async def _killed_at(stack: WorkflowStack, barrier: Path, name: str, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -156,6 +184,25 @@ async def test_crash_after_the_write_and_its_receipt_copies_the_result_and_write
     receipt = await stack.submit("@0", "tool", _A)
 
     assert (receipt.state, receipt.result, receipt.cached) == ("completed", "appended", True)
+    running, release = asyncio.Event(), asyncio.Event()
+
+    async def pause_second() -> None:
+        running.set()
+        await release.wait()
+
+    stack.counting_tool.after_effect = pause_second
+    try:
+        second = await stack.submit("@1", "tool", _B)
+        await stack.until(running.is_set)
+        waited = await stack.call("job", action="wait", job_id=handle["job_id"], after_revision=0, wait_timeout=2)
+        wake = json.loads(waited)
+        assert (wake["wake_reason"], wake["progress_revision"]) == ("progress", 1), wake
+        node = stack.store.get_node(stack.run_id, "@1")
+        assert node is not None
+        assert node.state is WorkflowNodeState.RUNNING
+    finally:
+        release.set()
+    assert (await stack.settled(second)).result == "appended"
     await stack.finish_attempt(result="report")
     await wait_for_status(stack.jobs, handle["job_id"], "completed")
     run = stack.store.get_run(stack.run_id)
@@ -179,7 +226,7 @@ async def test_crash_after_the_write_and_its_receipt_copies_the_result_and_write
 
     assert [job.job_id for job in stack.jobs.retained_jobs()] == [handle["job_id"]]
     assert (stack.store.get_run(stack.run_id).attempt, len(stack.script_store.list_runs())) == (2, 2)
-    assert stack.counting_tool.lines == ["a"]
+    assert stack.counting_tool.lines == ["a", "b"]
 
 
 @pytest.mark.asyncio
@@ -285,25 +332,75 @@ async def test_inherited_attempt_is_refused_before_anything_recovers(stack: Work
 @pytest.mark.asyncio
 async def test_restart_keeps_the_job_running_and_delivers_one_report(stack: WorkflowStack) -> None:
     """An orderly restart: the run gets its next attempt, reuses what finished, and its one job delivers the report."""
-    handle = await _started(stack)
+    restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}))
+    stack.context = replace(stack.context, turn_restrictions=restrictions)
+    job_id = (await _started(stack))["job_id"]
     assert await stack.result("@0", "tool", _A) == "appended"
+    settled = await _woken(stack, job_id, after_revision=0)
+    assert settled.wake_reason == "progress"
+    assert settled.job.progress_revision == 1
     first = stack.attempt.run_id
 
     await stack.restart()
     saved = stack.jobs.awaiting_continuation()
+    assert [job.progress_revision for job in saved] == [1]
     await stack.next_primary()
 
-    assert [(job.job_id, job.status) for job in saved] == [(handle["job_id"], "running")]
+    assert [(job.job_id, job.status) for job in saved] == [(job_id, "running")]
     assert stack.script_store.get_run(first).cancellation_reason == RUNTIME_SHUTDOWN
     run = stack.store.get_run(stack.run_id)
     assert (run.state, run.attempt, run.idle_resumes) == (WorkflowRunState.RUNNING, 2, 1)
+    assert not stack.context.turn_restrictions.is_restricted
+    assert run.turn_restrictions == stack.attempt.turn_restrictions == restrictions
     assert (await stack.submit("@0", "tool", _A)).cached
     assert await stack.result("@1", "tool", _B) == "appended"
+    continued = await _woken(stack, job_id, after_revision=1)
+    assert continued.wake_reason == "progress"
+    assert continued.job.progress_revision == 2
     assert stack.store.get_run(stack.run_id).idle_resumes == 0
     await stack.finish_attempt(result="the report")
-    job = await _ended_job(stack, handle["job_id"])
+    job = await _ended_job(stack, job_id)
     assert (job.status, await stack.collect(job), stack.counting_tool.lines) == ("completed", "the report", ["a", "b"])
-    assert [job.job_id for job in stack.jobs.retained_jobs()] == [handle["job_id"]]
+    assert [job.job_id for job in stack.jobs.retained_jobs()] == [job_id]
+
+
+@pytest.mark.asyncio
+async def test_progress_write_failure_does_not_change_the_workflow_outcome(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A progress cursor is best effort, not part of the workflow's result commit."""
+    writes: set[int] = set()
+
+    async def refuse_progress(_job_id: str, revision: int) -> None:
+        writes.add(revision)
+        msg = "Test progress write refusal"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(stack.jobs, "publish_progress_revision", refuse_progress)
+    job_id = (await _started(stack))["job_id"]
+    assert await stack.result("@0", "tool", _A) == "appended"
+    await stack.finish_attempt(result="the report")
+    job = await _ended_job(stack, job_id)
+    assert writes == {1}
+    assert job.status == "completed"
+    assert await stack.collect(job) == "the report"
+
+
+@pytest.mark.asyncio
+async def test_restart_clears_progress_before_the_next_attempt_starts(stack: WorkflowStack) -> None:
+    """Recovery retires the old attempt's progress even while the new attempt waits for its job."""
+    await _started(stack)
+    await nodes_module.set_status(stack.engine, stack.attempt, "Checking samples")
+
+    await stack.restart(kill=True)
+    assert await stack.recover() == []
+    waiting = stack.store.get_run(stack.run_id)
+    assert (waiting.state, waiting.attempt, waiting.status_text) == (WorkflowRunState.STARTING, 1, None)
+
+    await stack.continue_jobs()
+    await stack.until(lambda: stack.store.get_run(stack.run_id).attempt == 2)
+    assert stack.store.get_run(stack.run_id).status_text is None
 
 
 @pytest.mark.asyncio
@@ -466,19 +563,28 @@ async def test_intent_without_a_job_is_deleted(stack: WorkflowStack) -> None:
 
 
 @pytest.mark.asyncio
-async def test_run_with_no_job_is_replayed_under_its_owner_and_keeps_its_report(stack: WorkflowStack) -> None:
-    """A run that a call started and waited for itself goes on too; with no caller left, its report can be read."""
-    await stack.start(SCRIPT)
-    await stack.result("@0", "tool", _A)
+async def test_run_with_no_job_is_replayed_under_its_owner_and_keeps_its_report(
+    tmp_path: Path,
+    workflow_database: ResolvedStoreDatabase,
+) -> None:
+    """After a restart the committed node is reused, the next attempt runs, and the final report can be read."""
+    with workflow_stack(tmp_path, database=workflow_database, extra_tools=("workflow",)) as stack:
+        stack.continues = coordinator_module._continues
+        await stack.open_jobs()
+        try:
+            await stack.start(SCRIPT)
+            await stack.result("@0", "tool", _A)
 
-    await stack.restart(kill=True)
-    assert await stack.recover() == [stack.run_id]
+            await stack.restart(kill=True)
+            assert await stack.recover() == [stack.run_id]
 
-    assert (await stack.submit("@0", "tool", _A)).cached
-    await stack.finish_attempt(result="the report")
-    status = json.loads(await stack.call("workflow_read", action="get", run_id=stack.run_id))
-    assert (status["status"], status["attempt"], status["result"]) == ("completed", 2, "the report")
-    assert stack.counting_tool.lines == ["a"]
+            assert (await stack.submit("@0", "tool", _A)).cached
+            await stack.finish_attempt(result="the report")
+            status = json.loads(await stack.call("workflow_read", action="get", run_id=stack.run_id))
+            assert (status["status"], status["attempt"], status["result"]) == ("completed", 2, "the report")
+            assert stack.counting_tool.lines == ["a"]
+        finally:
+            await stack.close()
 
 
 @pytest.mark.asyncio
@@ -565,9 +671,9 @@ async def _interrupt(stack: WorkflowStack, reason: str) -> None:
 
 def test_automatic_resume_follows_infrastructure_interruptions_only() -> None:
     """A removed tool, a removed agent and revoked access end a run; what MindRoom itself interrupted goes on."""
-    assert PLUGIN_TOOLS_CHANGED in AUTO_RESUME_REASONS
-    assert {RUNTIME_RESTARTED, RUNTIME_SHUTDOWN, MAX_RUNTIME_EXCEEDED} <= AUTO_RESUME_REASONS
-    assert WORKFLOW_TOOL_REMOVED not in AUTO_RESUME_REASONS
+    assert PLUGIN_TOOLS_CHANGED in WORKFLOW_AUTO_RESUME_REASONS
+    assert {RUNTIME_RESTARTED, RUNTIME_SHUTDOWN, MAX_RUNTIME_EXCEEDED} <= WORKFLOW_AUTO_RESUME_REASONS
+    assert WORKFLOW_TOOL_REMOVED not in WORKFLOW_AUTO_RESUME_REASONS
 
 
 @pytest.mark.asyncio
@@ -591,6 +697,39 @@ async def test_attempt_interrupted_while_mindroom_runs_is_resumed_by_the_next_pa
         "the report",
         3,
     )
+
+
+@pytest.mark.asyncio
+async def test_blocked_question_post_does_not_delay_recovery_of_another_run(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A newer, capped run can be busy posting a question while an older run needs a new attempt."""
+    stack.show()
+    room = stack.room
+    assert room is not None
+    older = await stack.start(SCRIPT)
+    await _interrupt(stack, PLUGIN_TOOLS_CHANGED)
+    newer = await stack.start(SCRIPT, max_cost_usd=1.0)
+    posting, release = asyncio.Event(), asyncio.Event()
+
+    async def blocked_send(**_kwargs: object) -> nio.RoomSendResponse:
+        posting.set()
+        await release.wait()
+        return nio.RoomSendResponse("$question:example.test", room.room_id)
+
+    monkeypatch.setattr(room.client, "room_send", blocked_send)
+    question = asyncio.create_task(stack.submit("@0", "ask", {"question": "Continue?"}))
+    try:
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+            await posting.wait()
+            stack.engine.places_for(newer).budget_recheck = True
+            assert await stack.maintain() == [older.run_id]
+        assert stack.store.get_run(older.run_id).attempt == 2
+        assert not question.done()
+    finally:
+        release.set()
+        await question
 
 
 @pytest.mark.asyncio
@@ -696,6 +835,94 @@ async def test_refused_launch_of_an_automatic_resume_is_tried_again(stack: Workf
     assert stack.store.get_run(stack.run_id).attempt == 2
     # Said once for the attempt the run waits for, not with every try.
     assert [log["event"] for log in logs].count("workflow_launch_refused") == 1
+
+
+@pytest.mark.asyncio
+async def test_recovery_quietly_defers_until_agent_runtime_is_ready(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Maintenance can see an unfinished agent turn before the job runtime is published."""
+    run = stack.reserve(SCRIPT, max_cost_usd=1.0)
+    stack.store.put_node(
+        WorkflowNode(
+            run_id=run.run_id,
+            key="@0",
+            kind="agent",
+            lane="",
+            idx=0,
+            digest="first",
+            attempt=run.attempt,
+            request={},
+            state=WorkflowNodeState.WAITING,
+            handle=DispatchHandle("job", "retained-job", dispatched=True),
+        ),
+        run.epoch,
+    )
+    with monkeypatch.context() as startup:
+        startup.setattr(stack.engine, "agents", lambda: None)
+        with pytest.raises(DelegationPendingError, match="agent runtime is not ready"):
+            await stack.engine.ensure_run_budget(run)
+        with structlog.testing.capture_logs() as logs:
+            assert await stack.maintain() == []
+        assert not any(log["event"] == "workflow_run_recovery_failed" for log in logs)
+
+    assert await stack.maintain() == [run.run_id]
+    assert lookup_workflow_budget_binding(run.run_id) is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("snapshot", [False, True], ids=["restart-kill", "kill"])
+async def test_missing_nested_job_makes_recovered_parent_cap_partial(stack: WorkflowStack, *, snapshot: bool) -> None:
+    """Crash recovery forgets its old ledger; an unknown nested charge makes the parent's cap partial."""
+    parent = await stack.start(SCRIPT, max_cost_usd=1.0)
+    child = stack.reserve(SCRIPT, parent_run_id=parent.run_id, owner="nested:child")
+    stack.store.put_node(
+        WorkflowNode(
+            run_id=child.run_id,
+            key="@0",
+            kind="agent",
+            lane="",
+            idx=0,
+            digest="first",
+            attempt=child.attempt,
+            request={},
+            state=WorkflowNodeState.RUNNING,
+            handle=DispatchHandle("job", "missing-job", dispatched=True),
+        ),
+        child.epoch,
+    )
+    assert lookup_workflow_budget_binding(parent.run_id) is not None
+    await (stack.kill() if snapshot else stack.restart(kill=True))
+    assert lookup_workflow_budget_binding(parent.run_id) is None
+
+    await stack.engine.ensure_run_budget(child)
+    outer = lookup_workflow_budget_binding(parent.run_id)
+    assert outer is not None
+    assert outer.budget.child_cap_meter(parent.budget_scope_key) == (BudgetLimit("explicit_cap", 0, 1), True)
+
+
+@pytest.mark.asyncio
+async def test_launch_retry_preserves_rebuilt_tree_budget(stack: WorkflowStack) -> None:
+    """A launch retry must not strand continuing nodes on different ledgers within one tree."""
+    parent = stack.reserve(SCRIPT, max_cost_usd=1.5)
+    child = stack.reserve(SCRIPT, parent_run_id=parent.run_id, owner="nested:child", max_cost_usd=1.0)
+    stack.store.add_usage(parent.run_id, "@0", 1, 1, parent.attempt, {"cost_usd": 0.30})
+    stack.store.add_usage(child.run_id, "@0", 1, 1, child.attempt, {"cost_usd": 0.40})
+    stack.scripts.refuse_launch = ScriptRuntimeNotReadyError("Still starting")
+    assert (await stack.engine.launch(parent.run_id, stack.context, recovering=True)).state is WorkflowRunState.STARTING
+    outer = lookup_workflow_budget_binding(parent.run_id)
+    inner = lookup_workflow_budget_binding(child.run_id)
+    assert outer is not None
+    assert inner is not None
+    assert outer.budget is inner.budget
+    assert outer.budget.total_spend_usd == pytest.approx(0.70)
+    assert outer.budget.child_admission_limit(inner.scope_key).spent_usd == pytest.approx(0.40)
+
+    stack.scripts.refuse_launch = None
+    assert (await stack.engine.launch(parent.run_id, stack.context)).state is WorkflowRunState.RUNNING
+    assert lookup_workflow_budget_binding(parent.run_id) is outer
+    assert lookup_workflow_budget_binding(child.run_id) is inner
 
 
 @pytest.mark.asyncio
@@ -821,8 +1048,15 @@ async def test_rerun_names_a_call_for_one_attempt_only(stack: WorkflowStack) -> 
     await stack.result("@0", "tool", _A)
     node = stack.store.get_node(stack.run_id, "@0")
     assert node is not None
-    await _resumed_by_a_person(stack, rerun=[f"n{node.seq}"])
+    resumed = await _resumed_by_a_person(stack, rerun=[f"n{node.seq}"])
+    assert resumed["progress_revision"] == 1
     await stack.result("@0", "tool", _A)
+    rerun = stack.store.get_node(stack.run_id, "@0")
+    assert rerun is not None
+    assert rerun.generation == 2
+    wake = await _woken(stack, resumed["job_id"], after_revision=1)
+    assert (wake.wake_reason, wake.job.progress_revision) == ("progress", 2)
+    assert stack.store.settlement_revision(stack.run_id) == 2
     await _interrupt(stack, PLUGIN_TOOLS_CHANGED)
 
     await _next_attempt(stack)
@@ -831,13 +1065,56 @@ async def test_rerun_names_a_call_for_one_attempt_only(stack: WorkflowStack) -> 
     assert stack.counting_tool.lines == ["a", "a"]
 
 
-async def _resumed_by_a_person(stack: WorkflowStack, **arguments: object) -> None:
+async def _resumed_by_a_person(stack: WorkflowStack, **arguments: object) -> dict[str, Any]:
     """End the attempt with a report and, once its job delivered it, resume the run as its owner's call does."""
     await stack.finish_attempt(result="the report")
     await _ended_job(stack, str(stack.store.get_run(stack.run_id).job_id))
     attempt = stack.store.get_run(stack.run_id).attempt
-    await stack.call("workflow_write", action="resume", run_id=stack.run_id, **arguments)
+    handle = json.loads(await stack.call("workflow_write", action="resume", run_id=stack.run_id, **arguments))
     await stack.until(lambda: stack.store.get_run(stack.run_id).attempt == attempt + 1)
+    return handle
+
+
+@pytest.mark.asyncio
+async def test_edited_resume_keeps_progress_when_a_work_node_becomes_a_fan_out(stack: WorkflowStack) -> None:
+    """Replacing a settled key with a structural group cannot hide the first new branch's settlement."""
+    await _started(stack)
+    assert await stack.result("@0", "tool", _A) == "appended"
+    resumed = await _resumed_by_a_person(
+        stack,
+        source="""\
+from mindroom.workflow import parallel, tool
+
+def main(args):
+    return parallel([
+        lambda: tool("counter", "append", line="a"),
+        lambda: tool("counter", "append", line="b"),
+    ])
+""",
+    )
+    assert resumed["progress_revision"] == 1
+    await stack.submit("@0", "group", {"op": "parallel"}, {"members": ["/0:0", "/0:1"]})
+    assert await stack.result("/0:0@0", "tool", _A) == "appended"
+    running, release = asyncio.Event(), asyncio.Event()
+
+    async def pause_slow() -> None:
+        running.set()
+        await release.wait()
+
+    stack.counting_tool.after_effect = pause_slow
+    try:
+        slow = await stack.submit("/0:1@0", "tool", _B)
+        await stack.until(running.is_set)
+        waited = await stack.call("job", action="wait", job_id=resumed["job_id"], after_revision=1, wait_timeout=2)
+        wake = json.loads(waited)
+        assert (wake["wake_reason"], wake["progress_revision"]) == ("progress", 2), wake
+        node = stack.store.get_node(stack.run_id, "/0:1@0")
+        assert node is not None
+        assert node.state is WorkflowNodeState.RUNNING
+    finally:
+        release.set()
+    assert (await stack.settled(slow)).result == "appended"
+    await stack.finish_attempt(result="report")
 
 
 async def _interrupted_and_resumed(stack: WorkflowStack) -> None:
@@ -1009,18 +1286,72 @@ async def test_call_that_may_have_run_is_not_run_because_a_call_before_it_ran_ag
 
 
 @pytest.mark.asyncio
-async def test_run_whose_job_ended_without_a_stop_is_replayed_under_its_owner(stack: WorkflowStack) -> None:
-    """A job the coordinator ended instead of continuing delivers nothing; the run goes on, and its report can be read."""
+async def test_postgres_orchestrator_rejects_foreign_maintenance_with_a_live_job(
+    tmp_path: Path,
+    postgres_journal_url: str,
+) -> None:
+    """With separate control volumes and job journals, the second primary cannot start maintenance."""
+    target = postgres_schema_target(postgres_journal_url, prefix="workflow_journal_owner")
+    database = target.store_database()
+    config = Config(workflow_runs=StoreDatabaseConfig(backend="postgres", postgres_schema=target.schema))
+
+    def primary(paths: RuntimePaths) -> _MultiAgentOrchestrator:
+        paths = replace(paths, env_file_values={config.database.database_url_env: target.database_url})
+        return _MultiAgentOrchestrator(runtime_paths=paths, config=config, api_enabled=False)
+
+    with workflow_stack(tmp_path / "owner", database=database, extra_tools=("workflow",)) as owner:
+        local = primary(owner.context.runtime_paths)
+        foreign = primary(owner_context(tmp_path / "foreign").runtime_paths)
+        try:
+            await local._bind_event_journal()
+            await owner.open_jobs()
+            try:
+                handle = await _started(owner)
+                run = owner.store.get_run(owner.run_id)
+                assert run.job_id == handle["job_id"]
+                assert foreign.workflow_engine.store.get_run(run.run_id) == run
+                with pytest.raises(PermanentStartupError, match="belongs to another event journal"):
+                    await foreign._bind_event_journal()
+                assert owner.store.get_run(run.run_id) == run
+                await owner.finish_attempt(result="still running")
+                assert (await _ended_job(owner, handle["job_id"])).status == "completed"
+            finally:
+                await owner.close()
+        finally:
+            await foreign.stop()
+            await local.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prior_cost", [None, 0.25], ids=["no-usage", "subtotal"])
+async def test_run_whose_job_ended_without_a_stop_is_replayed_under_its_owner(
+    stack: WorkflowStack,
+    prior_cost: float | None,
+) -> None:
+    """Collecting an interrupted job reports incomplete spend but leaves the replay under its owner."""
     handle = await _started(stack)
+    job_id = handle["job_id"]
+    if prior_cost is not None:
+        run = stack.store.get_run(stack.run_id)
+        assert stack.store.add_usage(run.run_id, "@0", 1, 1, 1, {"cost_usd": prior_cost}, epoch=run.epoch)
     await stack.restart(kill=True)
-    await stack.jobs.continue_stopped(handle["job_id"], None)
+    await stack.jobs.continue_stopped(job_id, None)
 
     assert await stack.recover() == [stack.run_id]
+    waited = await stack.jobs.wait(job_id, owner=stack.context.execution_identity, depth=0)
+    assert waited.job.status == "interrupted"
+    assert waited.claim is not None
+    cost = SubagentCost()
+    with receiving_subagent_cost(cost):
+        await consume_tool_job(stack.jobs, waited.job, waited.claim)
+    assert stack.store.get_run(stack.run_id).state is WorkflowRunState.RUNNING
+    assert cost.workflows_usd == prior_cost
+    assert cost.reply_cost_unknown(has_cost=prior_cost is not None)
 
     await stack.finish_attempt(result="the report")
     status = json.loads(await stack.call("workflow_read", action="get", run_id=stack.run_id))
     assert (status["status"], status["attempt"], status["result"]) == ("completed", 2, "the report")
-    assert (await _ended_job(stack, handle["job_id"])).status == "interrupted"
+    assert (await _ended_job(stack, job_id)).status == "interrupted"
 
 
 @pytest.mark.asyncio
@@ -1282,7 +1613,7 @@ def _script_runtime(
         client=SimpleNamespace(rooms=dict.fromkeys((stack.context.room_id,) if rooms is None else rooms)),
         config=config,
         orchestrator=SimpleNamespace(agent_reply_memberships=object()),
-        tool_runtime_support=SimpleNamespace(build_context=lambda _target, **_owner: stack.context),
+        tool_runtime_support=SimpleNamespace(context_for_identity=lambda _identity, **_owner: stack.context),
     )
     paths = stack.context.runtime_paths
     resolver = _LiveScriptRuntimeResolver(
@@ -1298,6 +1629,166 @@ def _script_runtime(
         retention_seconds=3600.0,
         after_reconcile=None,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("queued", [False, True], ids=["executing-prune", "queued-recovery"])
+async def test_maintenance_timeout_attributes_offload(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    queued: bool,
+) -> None:
+    """A pass reports whether its worker started and logs once if the worker finishes after cancellation."""
+    script_runtime = _script_runtime(stack)
+    lifecycle = WorkflowRuntimeLifecycle(engine=stack.engine, script_runtime=script_runtime)  # type: ignore[arg-type]
+    loop = asyncio.get_running_loop()
+    run_in_executor = loop.run_in_executor
+    ready, release = asyncio.Event(), threading.Event()
+    deadline = asyncio.timeout(None)
+    # Expire the real asyncio timeout at the desired boundary rather than depending on host scheduling speed.
+    monkeypatch.setattr(
+        workflow_runtime,
+        "asyncio",
+        SimpleNamespace(timeout=lambda _seconds: deadline, to_thread=asyncio.to_thread),
+    )
+    prune = stack.store.prune
+
+    def slow_prune(cutoff: str, held: Collection[str] | None, *, keep_headless: bool) -> int:
+        loop.call_soon_threadsafe(ready.set)
+        assert release.wait(SETTLE_TIMEOUT_SECONDS)
+        return prune(cutoff, held, keep_headless=keep_headless)
+
+    monkeypatch.setattr(stack.store, "prune", slow_prune)
+    late_event = "workflow_maintenance_offload_finished_after_timeout"
+    with ThreadPoolExecutor(max_workers=1) as pool, structlog.testing.capture_logs() as logs:
+        if queued:
+            pool.submit(release.wait, SETTLE_TIMEOUT_SECONDS)
+
+        def submit[T](_executor: Executor | None, call: Callable[..., T], *args: object) -> asyncio.Future[T]:
+            future = run_in_executor(pool, call, *args)
+            if queued:
+                ready.set()
+            return future
+
+        with monkeypatch.context() as submitting:
+            submitting.setattr(loop, "run_in_executor", submit)
+            passing = asyncio.create_task(lifecycle._maintain())
+            try:
+                await asyncio.wait_for(ready.wait(), SETTLE_TIMEOUT_SECONDS)
+                deadline.reschedule(loop.time())
+                await passing
+                assert not any(entry["event"] == late_event for entry in logs)
+            finally:
+                release.set()
+                await run_in_executor(pool, lambda: None)  # Drain the worker before ending log capture.
+
+    [failed] = [entry for entry in logs if entry["event"] == "workflow_maintenance_pass_failed"]
+    assert failed["phase"] == ("recover" if queued else "prune")
+    assert failed["budget_seconds"] == script_runtime.pass_timeout_seconds / 2
+    assert failed["elapsed_ms"] >= 0
+    assert failed["offload_op"] == ("list_runs" if queued else "prune")
+    assert failed["worker_started"] is not queued
+    assert failed["queue_wait_ms"] >= 0
+    late = [entry for entry in logs if entry["event"] == late_event]
+    if queued:
+        assert failed["worker_elapsed_ms"] is None
+        assert not late
+    else:
+        [finished] = late
+        assert finished["op"] == "prune"
+        assert finished["queue_wait_ms"] == failed["queue_wait_ms"]
+        assert finished["exec_ms"] >= failed["worker_elapsed_ms"] >= 0
+        assert finished["total_ms"] == pytest.approx(finished["exec_ms"] + finished["queue_wait_ms"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("external", [False, True], ids=["descendant", "cross-tree"])
+async def test_maintenance_reads_live_runs_and_nested_owners_off_loop(
+    tmp_path: Path,
+    workflow_database: ResolvedStoreDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+    external: bool,
+) -> None:
+    """A live nested workflow follows its reply owner without reading the store on the event loop."""
+    with workflow_stack(tmp_path, database=workflow_database) as stack:
+        views = stack.show()
+        try:
+            owner = stack.reserve(owner="turn:reply:delivery")
+            if external:
+                owned_run = stack.reserve(owner=f"nested-caller:{owner.run_id}:inline")
+            else:
+                owned_run = stack.reserve(owner="nested:child", parent_run_id=owner.run_id)
+            loop_thread = threading.get_ident()
+            checked: list[tuple[str, str, str]] = []
+
+            async def reply_open(agent: str, reply: str, delivery: str) -> bool:
+                assert threading.get_ident() == loop_thread
+                checked.append((agent, reply, delivery))
+                return True
+
+            lifecycle = WorkflowRuntimeLifecycle(
+                engine=stack.engine,
+                script_runtime=_script_runtime(stack),  # type: ignore[arg-type]
+                reply_open=reply_open,
+            )
+            with assert_workflow_store_off_loop(stack.store, monkeypatch):
+                await views.start()
+                await lifecycle._maintain()
+
+            assert checked == [(owner.agent_name, "reply", "delivery")] * 2
+            assert stack.store.get_run(owned_run.run_id).state is WorkflowRunState.STARTING
+        finally:
+            await views.close()
+            await stack.engine.close()
+
+
+@pytest.mark.asyncio
+async def test_maintenance_leaves_shared_headless_runs_to_their_owner(
+    tmp_path: Path,
+    workflow_database: ResolvedStoreDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Matrix retention and card discovery must not claim a separate volume's headless work."""
+    monkeypatch.setattr(store_module, "_MAX_INLINE_RESULT_BYTES", 16)
+    finished = {"attempt": 1, "state": WorkflowRunState.COMPLETED, "finished_at": "2025-01-01T00:00:00Z"}
+    with workflow_stack(tmp_path, database=workflow_database) as stack:
+        try:
+            matrix = stack.reserve(**finished)
+            headless = stack.reserve(room_id="headless:" + "a" * 32, owner="inline:" + "b" * 32, attempt=1)
+            child = stack.reserve(parent_run_id=headless.run_id, **finished)
+            result = "a detached result stored out of row"
+            spill = stack.store.put_node(
+                WorkflowNode(
+                    run_id=headless.run_id,
+                    key="@0",
+                    kind="tool",
+                    lane="",
+                    idx=0,
+                    digest="first",
+                    attempt=headless.attempt,
+                    request={},
+                    state=WorkflowNodeState.COMPLETED,
+                    result=result,
+                ),
+                headless.epoch,
+            )
+            assert spill.result_file is not None
+            set_run(stack.store, headless.run_id, **finished)
+            targets = {matrix.run_id} if stack.store.is_postgres else {matrix.run_id, headless.run_id}
+            card_targets = set(stack.store.unshown_runs())
+
+            lifecycle = WorkflowRuntimeLifecycle(engine=stack.engine, script_runtime=_script_runtime(stack))  # type: ignore[arg-type]
+            await lifecycle._maintain()
+
+            saved_ids = {run.run_id for run in stack.store.list_runs()}
+            if stack.store.is_postgres:
+                assert saved_ids == {headless.run_id, child.run_id}
+                assert stack.store.whole_result(spill) == result
+            else:
+                assert not saved_ids
+            assert card_targets == targets
+        finally:
+            await stack.engine.close()
 
 
 @pytest.mark.asyncio
@@ -1387,7 +1878,7 @@ async def test_run_that_a_teams_member_started_is_answered_for_by_the_team(stack
             client=SimpleNamespace(rooms=dict.fromkeys(rooms)),
             config=config,
             orchestrator=SimpleNamespace(agent_reply_memberships=AgentReplyMembershipIndex()),
-            tool_runtime_support=SimpleNamespace(build_context=lambda _target, **_owner: context),
+            tool_runtime_support=SimpleNamespace(context_for_identity=lambda _identity, **_owner: context),
         )
 
     bots = {context.agent_name: bot(), "crew": bot(context.room_id)}
@@ -1428,15 +1919,16 @@ async def test_run_that_a_named_child_started_is_served_by_the_bot_its_turn_ran_
         built: list[str] = []
 
         def bot(name: str) -> SimpleNamespace:
-            def build(target: object, *, user_id: str, agent_name: str, correlation_id: str) -> ToolRuntimeContext:
+            def build(identity: ToolExecutionIdentity, *, correlation_id: str) -> ToolRuntimeContext:
                 built.append(name)
-                moved = {"target": target, "requester_id": user_id, "agent_name": agent_name}
-                return replace(caller, transport_agent_name=name, correlation_id=correlation_id, **moved)
+                assert identity.agent_name == caller.agent_name
+                assert identity.requester_id == caller.requester_id
+                return replace(caller, transport_agent_name=name, correlation_id=correlation_id)
 
             return SimpleNamespace(
                 running=True,
                 config=caller.config,
-                tool_runtime_support=SimpleNamespace(build_context=build),
+                tool_runtime_support=SimpleNamespace(context_for_identity=build),
             )
 
         bots = {name: bot(name) for name in ("watcher", "helper")}
@@ -1483,7 +1975,7 @@ async def test_run_of_a_named_child_answers_to_the_childs_access_and_to_the_room
             client=SimpleNamespace(rooms=rooms),
             config=config,
             orchestrator=SimpleNamespace(agent_reply_memberships=AgentReplyMembershipIndex()),
-            tool_runtime_support=SimpleNamespace(build_context=lambda _target, **_owner: stack.context),
+            tool_runtime_support=SimpleNamespace(context_for_identity=lambda _identity, **_owner: stack.context),
         )
         resolver = _LiveScriptRuntimeResolver(context.runtime_paths, lambda _name: bot, lambda _run: None)  # type: ignore[arg-type]
         script_runtime = SimpleNamespace(resolver=resolver, config_provider=lambda: config)
@@ -1619,7 +2111,7 @@ async def test_stored_workflow_settings_apply_to_admit_without_reading_on_author
         {"max_tool_calls_per_minute": 42, "max_runtime_hours": 12},
     )
     reads = 0
-    real_limits = workflow_runtime.workflow_limits
+    real_limits = workflow_limits
 
     def counted_limits(context: ToolRuntimeContext, agent_name: str) -> WorkflowLimits:
         nonlocal reads
@@ -1761,67 +2253,3 @@ def test_live_fault_script_finds_a_slot_that_only_the_agent_stack_started(
     )
     with pytest.raises(kill_after_write.LiveError, match="no ready live deployment on slot 42"):
         kill_after_write.Deployment.find(42)
-
-
-def test_live_fault_script_start_tolerates_empty_proc_cmdline_during_exec(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """`Backend.start()` tracks its child `Popen` instead of racing Linux's transient empty `/proc/<pid>/cmdline`."""
-    slot = tmp_path / "slot-50"
-    slot.mkdir()
-    state = {"pids": {"backend": 0}, "logs": {"backend": str(slot / "backend.log")}, "apiUrl": "http://127.0.0.1:1"}
-    (slot / "state.json").write_text(json.dumps(state))
-    deployment = kill_after_write.Deployment(50, {}, slot)
-    backend = kill_after_write.Backend(
-        deployment,
-        0,
-        [sys.executable, "-c", "import time; time.sleep(60)", str(slot)],
-        slot,
-        {},
-    )
-    real_read_bytes = Path.read_bytes
-
-    def empty_cmdline(self: Path) -> bytes:
-        if self.parts[:2] == ("/", "proc") and self.name == "cmdline":
-            return b""
-        return real_read_bytes(self)
-
-    monkeypatch.setattr(Path, "read_bytes", empty_cmdline)
-    monkeypatch.setattr(
-        kill_after_write.urllib.request,
-        "urlopen",
-        lambda *_args, **_kwargs: contextlib.nullcontext(SimpleNamespace(status=200)),
-    )
-
-    try:
-        backend.start()
-        assert backend.running
-        assert deployment.state["pids"]["backend"] == backend.pid
-        backend.stop()
-        assert not backend.running
-    finally:
-        if backend.pid > 0:
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(backend.pid, signal.SIGKILL)
-            with contextlib.suppress(ChildProcessError):
-                os.waitpid(backend.pid, 0)
-
-
-def test_live_fault_script_start_raises_when_backend_actually_exits(tmp_path: Path) -> None:
-    """`Backend.start()` still fails fast when the spawned backend genuinely exits before `/api/health` responds."""
-    slot = tmp_path / "slot-50"
-    slot.mkdir()
-    state = {"pids": {"backend": 0}, "logs": {"backend": str(slot / "backend.log")}, "apiUrl": "http://127.0.0.1:1"}
-    (slot / "state.json").write_text(json.dumps(state))
-    deployment = kill_after_write.Deployment(50, {}, slot)
-    backend = kill_after_write.Backend(
-        deployment,
-        0,
-        [sys.executable, "-c", "raise SystemExit(7)", str(slot)],
-        slot,
-        {},
-    )
-
-    with pytest.raises(kill_after_write.LiveError, match=r"the backend exited while starting \(exit 7\)"):
-        backend.start()

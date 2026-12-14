@@ -12,15 +12,17 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from fastapi.routing import APIRoute
+from fastapi.routing import APIRoute, iter_route_contexts
 
 from mindroom.agent_cli.session import CliAuthenticationError
 from mindroom.api import main as api_main
 from mindroom.api.script_gateway import serve_script_gateway_listener
 from mindroom.constants import RuntimePaths
 from mindroom.script_runs.models import ScriptCallRecord, ScriptCallState, ScriptToolGrant
+from tests.listener_helpers import record_listener_sockets
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from contextlib import AbstractAsyncContextManager
     from pathlib import Path
 
@@ -61,8 +63,9 @@ class _ReceiptBroker:
         state: dict[str, object],
         state_changed: bool,
         error: str | None,
+        error_call_id: str | None = None,
     ) -> None:
-        raise AssertionError((run_id, authorization, result, state, state_changed, error))
+        raise AssertionError((run_id, authorization, result, state, state_changed, error, error_call_id))
 
 
 class _CliOwner:
@@ -75,16 +78,26 @@ class _CliOwner:
 class _CliRegistry:
     """Registry double that resolves only one grant."""
 
-    def resolve(self, authorization: str | None, *, now_ns: int) -> _CliOwner:
+    def resolve(self, authorization: str | None, *, now_ns: int, allow_gateway_only: bool) -> _CliOwner:
         assert now_ns > 0
+        assert allow_gateway_only
         if authorization != "Bearer grant":
             raise CliAuthenticationError
         return _CliOwner()
 
 
-def _assert_port_released(port: int) -> None:
-    """Binding the port again succeeds only when no listener still holds it."""
-    socket.create_server(("127.0.0.1", port)).close()
+@pytest.fixture
+def check_closed(monkeypatch: pytest.MonkeyPatch) -> Callable[[int], None]:
+    """Check the gateway's socket and task after its owner exits."""
+    created = record_listener_sockets(monkeypatch)
+
+    def assert_closed(port: int) -> None:
+        [(sock, bound_port)] = created
+        assert bound_port == port
+        assert sock.fileno() == -1
+        assert not any(task.get_name() == "script_gateway_listener" for task in asyncio.all_tasks())
+
+    return assert_closed
 
 
 def _runtime_paths(tmp_path: Path, process_env: dict[str, str]) -> RuntimePaths:
@@ -121,16 +134,23 @@ def _listener(
 def _primary_api_requests() -> list[tuple[str, str]]:
     """Return one concrete request for every primary API route outside the worker-facing routes."""
     requests = []
-    for route in api_main.app.routes:
-        if not isinstance(route, APIRoute) or route.path.startswith((_GATEWAY_PREFIX, _AGENT_CLI_PREFIX)):
+    for route in iter_route_contexts(api_main.app.routes):
+        if (
+            not isinstance(route.original_route, APIRoute)
+            or route.path is None
+            or route.path.startswith((_GATEWAY_PREFIX, _AGENT_CLI_PREFIX))
+        ):
             continue
         path = re.sub(r"\{[^}]+\}", "x", route.path)
-        requests.extend((method, path) for method in sorted(route.methods))
+        requests.extend((method, path) for method in sorted(route.methods or ()))
     return requests
 
 
 @pytest.mark.asyncio
-async def test_listener_serves_only_worker_capability_routes(tmp_path: Path) -> None:
+async def test_listener_serves_only_worker_capability_routes(
+    tmp_path: Path,
+    check_closed: Callable[[int], None],
+) -> None:
     """The listener answers gateway and Agent CLI calls with their bound owners and nothing from the primary API."""
     port, listener = _listener(tmp_path, _ReceiptBroker(), _CliRegistry())
     primary_requests = _primary_api_requests()
@@ -166,9 +186,7 @@ async def test_listener_serves_only_worker_capability_routes(tmp_path: Path) -> 
             response = await client.request(method, path)
             assert response.status_code == 404, (method, path, response.status_code)
 
-    async with httpx.AsyncClient() as client:
-        with pytest.raises(httpx.ConnectError):
-            await client.get(f"http://127.0.0.1:{port}{_GATEWAY_PREFIX}/runs/run-1/calls/call-1")
+    check_closed(port)
 
 
 @pytest.mark.asyncio
@@ -187,7 +205,10 @@ async def test_listener_refuses_agent_cli_calls_without_a_bound_registry(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_listener_closes_when_its_owner_is_cancelled_while_serving(tmp_path: Path) -> None:
+async def test_listener_closes_when_its_owner_is_cancelled_while_serving(
+    tmp_path: Path,
+    check_closed: Callable[[int], None],
+) -> None:
     """Cancelling the owning task closes the listener and its open connections before cancellation propagates."""
     port, listener = _listener(tmp_path)
     serving = asyncio.Event()
@@ -204,11 +225,14 @@ async def test_listener_closes_when_its_owner_is_cancelled_while_serving(tmp_pat
     with pytest.raises(asyncio.CancelledError):
         await owner
 
-    _assert_port_released(port)
+    check_closed(port)
 
 
 @pytest.mark.asyncio
-async def test_listener_finishes_closing_when_its_owner_is_cancelled_during_shutdown(tmp_path: Path) -> None:
+async def test_listener_finishes_closing_when_its_owner_is_cancelled_during_shutdown(
+    tmp_path: Path,
+    check_closed: Callable[[int], None],
+) -> None:
     """A cancellation that arrives while the listener shuts down cannot leave it serving."""
     port, listener = _listener(tmp_path)
     leaving = asyncio.Event()
@@ -226,11 +250,14 @@ async def test_listener_finishes_closing_when_its_owner_is_cancelled_during_shut
     with pytest.raises(asyncio.CancelledError):
         await owner
 
-    _assert_port_released(port)
+    check_closed(port)
 
 
 @pytest.mark.asyncio
-async def test_listener_shutdown_is_bounded_while_a_request_hangs(tmp_path: Path) -> None:
+async def test_listener_shutdown_is_bounded_while_a_request_hangs(
+    tmp_path: Path,
+    check_closed: Callable[[int], None],
+) -> None:
     """A client that sends part of a request and goes silent delays owner cancellation by at most the grace period."""
     port, listener = _listener(tmp_path)
     serving = asyncio.Event()
@@ -254,7 +281,7 @@ async def test_listener_shutdown_is_bounded_while_a_request_hangs(tmp_path: Path
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(asyncio.shield(owner), timeout=4)
             assert owner.cancelled()
-            _assert_port_released(port)
+            check_closed(port)
             # The hung request was in flight and Uvicorn cancelled it after the grace period.
             assert (await reader.read()).startswith(b"HTTP/1.1 500")
         finally:
@@ -262,7 +289,10 @@ async def test_listener_shutdown_is_bounded_while_a_request_hangs(tmp_path: Path
 
 
 @pytest.mark.asyncio
-async def test_listener_closes_when_the_context_body_raises(tmp_path: Path) -> None:
+async def test_listener_closes_when_the_context_body_raises(
+    tmp_path: Path,
+    check_closed: Callable[[int], None],
+) -> None:
     """A failure in the owner's body closes the listener and propagates unchanged."""
     port, listener = _listener(tmp_path)
 
@@ -274,25 +304,25 @@ async def test_listener_closes_when_the_context_body_raises(tmp_path: Path) -> N
     with pytest.raises(RuntimeError, match="primary API failed"):
         await fail_inside_listener()
 
-    _assert_port_released(port)
+    check_closed(port)
 
 
 @pytest.mark.asyncio
-async def test_listener_is_absent_without_a_configured_port(tmp_path: Path) -> None:
+async def test_listener_is_absent_without_a_configured_port(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Deployments that do not opt in keep a single primary API listener."""
     runtime_paths = _runtime_paths(tmp_path, {})
-    with patch("mindroom.api.listener.socket.create_server") as create_server:
-        async with serve_script_gateway_listener(
-            runtime_paths,
-            host="127.0.0.1",
-            broker=None,
-            log_level="INFO",
-            agent_cli_registry=None,
-            workflow_engine=None,
-        ):
-            pass
+    created = record_listener_sockets(monkeypatch)
+    async with serve_script_gateway_listener(
+        runtime_paths,
+        host="127.0.0.1",
+        broker=None,
+        log_level="INFO",
+        agent_cli_registry=None,
+        workflow_engine=None,
+    ):
+        pass
 
-    create_server.assert_not_called()
+    assert created == []
 
 
 @pytest.mark.asyncio
@@ -315,7 +345,9 @@ async def test_listener_rejects_invalid_port(tmp_path: Path, raw_port: str) -> N
 
 def test_primary_api_still_serves_gateway_and_general_routes() -> None:
     """The dedicated listener is additive; the primary API route table is unchanged."""
-    primary_paths = {route.path for route in api_main.app.routes if isinstance(route, APIRoute)}
+    primary_paths = {
+        route.path for route in iter_route_contexts(api_main.app.routes) if isinstance(route.original_route, APIRoute)
+    }
 
     assert f"{_GATEWAY_PREFIX}/calls" in primary_paths
     assert f"{_GATEWAY_PREFIX}/runs/{{run_id}}/calls/{{call_id}}" in primary_paths

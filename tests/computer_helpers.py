@@ -33,8 +33,9 @@ class ComputerPeer:
     now: float = 100.0
     openid_status: int = 200
     openid_subject: str = "@alice:example.org"
-    # When set, userinfo answers 401 unless the query names exactly this audience.
+    # None disables binding; an empty string models a token minted without an audience.
     expected_audience: str | None = None
+    versions_status: int = 200
     userinfo_audiences: list[str | None] = field(default_factory=list)
     requests: list[tuple[str, str]] = field(default_factory=list)
 
@@ -66,12 +67,19 @@ class ComputerPeer:
         self.userinfo_audiences.append(audience)
         if request.query.get("access_token") != "openid-secret":
             return web.Response(status=401)
-        if self.expected_audience is not None and audience != self.expected_audience:
+        if self.expected_audience is not None and (audience or "") != self.expected_audience:
             return web.Response(status=401)
         return web.json_response(
             {"sub": self.openid_subject},
             status=self.openid_status,
             headers={"Location": "https://attacker.invalid/collect"},
+        )
+
+    async def versions(self, _request: web.Request) -> web.Response:
+        """Advertise binding when enabled for this peer."""
+        return web.json_response(
+            {"unstable_features": {"io.mindroom.openid_audience": self.expected_audience is not None}},
+            status=self.versions_status,
         )
 
     async def stream(self, request: web.Request) -> web.WebSocketResponse:
@@ -109,6 +117,7 @@ def computer_app(peer: ComputerPeer, tmp_path: Path) -> FastAPI:
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         upstream = web.Application()
         upstream.router.add_get("/_matrix/federation/v1/openid/userinfo", peer.openid)
+        upstream.router.add_get("/_matrix/client/versions", peer.versions)
         upstream.router.add_get("/computer/stream", peer.stream)
         upstream.router.add_route("*", "/computer{tail:.*}", peer.http)
         runner = web.AppRunner(upstream, access_log=None)

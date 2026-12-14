@@ -12,11 +12,18 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from mindroom.matrix import event_types as matrix_event_types
+from mindroom.matrix.event_types import CALL_MEMBER_EVENT_TYPE
 
-CALL_MEMBER_EVENT_TYPE = matrix_event_types.CALL_MEMBER_EVENT_TYPE
-CALL_ENCRYPTION_KEYS_EVENT_TYPE = matrix_event_types.CALL_ENCRYPTION_KEYS_EVENT_TYPE
-RTC_NOTIFICATION_EVENT_TYPE = matrix_event_types.RTC_NOTIFICATION_EVENT_TYPE
+__all__ = [
+    "DEFAULT_MEMBERSHIP_EXPIRES_MS",
+    "CallMember",
+    "ReceivedFrameKey",
+    "build_key_to_device_content",
+    "build_membership_content",
+    "membership_state_key",
+    "parse_key_to_device_content",
+    "parse_membership_event",
+]
 
 _CALL_APPLICATION = "m.call"
 _ROOM_CALL_ID = ""
@@ -85,7 +92,6 @@ def build_membership_content(
     livekit_service_url: str,
     expires_ms: int,
     created_ts: int | None = None,
-    intent: str = "audio",
 ) -> dict[str, Any]:
     """Build ``org.matrix.msc3401.call.member`` content for a room-scoped call."""
     content: dict[str, Any] = {
@@ -95,7 +101,7 @@ def build_membership_content(
         "device_id": device_id,
         "membershipID": f"{user_id}:{device_id}",
         "expires": expires_ms,
-        "m.call.intent": intent,
+        "m.call.intent": "audio",
         "focus_active": {"type": "livekit", "focus_selection": "oldest_membership"},
         "foci_preferred": [{"type": "livekit", "livekit_service_url": livekit_service_url}],
     }

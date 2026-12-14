@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import re
 import signal
 import time
@@ -11,14 +10,8 @@ import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, TypedDict, Unpack
 
-from mindroom.shell.background_log import (
-    BackgroundLogFile,
-    BackgroundLogPolicy,
-    StopReason,
-    format_log_trailer,
-    open_background_log,
-    seed_background_log,
-)
+from mindroom.background_tasks import run_coroutine_until_complete, wait_for_future_until_complete
+from mindroom.shell.background_log import BackgroundLogPolicy, BackgroundLogWriter, StopReason, format_log_trailer
 from mindroom.shell.output import ShellOutputBuffer, SpoolCapture, format_auto_background_message
 from mindroom.shell.runner import POST_EXIT_READER_GRACE_SECONDS, ActiveCommand, ShellRunResult, cancel_pending_tasks
 
@@ -27,6 +20,8 @@ if TYPE_CHECKING:
 
     from mindroom.shell.output_capture import ShellOutputCapture, ShellOutputDestination, ShellSpillPolicy
     from mindroom.shell.process import ManagedProcess
+
+__all__ = ["MAX_BACKGROUNDED", "BackgroundProcess", "ProcessRegistry", "ProcessStatus", "SignalResult"]
 
 _STALE_RECORD_SECONDS = 600  # 10 minutes
 MAX_BACKGROUNDED = 16
@@ -63,16 +58,17 @@ class BackgroundProcess:
     stdout_buf: ShellOutputBuffer = field(default_factory=ShellOutputBuffer)
     stderr_buf: ShellOutputBuffer = field(default_factory=ShellOutputBuffer)
     started_at: float = field(default_factory=time.monotonic)
-    tail: int = 100
+    tail: int | None = None
     finished: bool = False
     finished_at: float | None = None
     return_code: int | None = None
     output_capture: ShellOutputCapture | None = None
     spool: SpoolCapture | None = None
     max_runtime_seconds: float | None = None
-    log_file: BackgroundLogFile | None = field(default=None, repr=False)
+    log_file: BackgroundLogWriter | None = field(default=None, repr=False)
     stop_reason: StopReason | None = field(default=None, repr=False)
     monitor_task: asyncio.Task[None] | None = field(default=None, repr=False)
+    _process_cleaned_up: bool = field(default=False, init=False, repr=False)
 
     @property
     def process(self) -> asyncio.subprocess.Process:
@@ -94,14 +90,14 @@ class BackgroundProcess:
 
     def signal(self, *, force: bool = False) -> bool:
         """Send SIGTERM, or SIGKILL with *force*, to this command's processes; report whether delivered."""
-        if not self.managed.signal(signal.SIGKILL if force else signal.SIGTERM):
+        if self._process_cleaned_up or not self.managed.signal(signal.SIGKILL if force else signal.SIGTERM):
             return False
         if (active_spool := self._active_spool) is not None:
             active_spool.incomplete = True
         return True
 
-    def _finish_log(self, *, with_trailer: bool = True) -> None:
-        if self.log_file is not None and not self.log_file.closed:
+    def _seal_log(self, *, with_trailer: bool = True) -> None:
+        if self.log_file is not None:
             trailer = (
                 format_log_trailer(
                     self.managed.returncode,
@@ -111,7 +107,13 @@ class BackgroundProcess:
                 if with_trailer
                 else None
             )
-            self.log_file.finish(trailer)
+            self.log_file.seal(trailer)
+
+    def _mark_finished(self) -> None:
+        if not self.finished:
+            self.finished = True
+            self.finished_at = time.monotonic()
+            self.return_code = self.managed.returncode
 
 
 def _adopted_message(
@@ -136,19 +138,20 @@ def _adopted_message(
     return f"{prefix} (PID {record.pid}).\nHandle: {record.handle}"
 
 
-def _kill_record(record: BackgroundProcess, *, stop_reason: StopReason | None = None) -> None:
-    if record.output_capture is not None:
-        record.output_capture.close()
-    was_running = not record.finished
-    if was_running:
-        record.stop_reason = record.stop_reason or stop_reason
-        record.managed.kill_tree()
-        record.finished = True
-        record.finished_at = time.monotonic()
-        record.return_code = record.managed.returncode
-    record._finish_log(with_trailer=stop_reason is not None and was_running)
-    if record.monitor_task is not None:
-        record.monitor_task.cancel()
+def _finish_stop_sync(record: BackgroundProcess) -> None:
+    if record.log_file is not None:
+        record.log_file.finish()
+    record._mark_finished()
+
+
+async def _finish_stops(entries: list[BackgroundProcess]) -> None:
+    """Join the stopped commands' monitors and log I/O without falling back to synchronous writes."""
+    waits = [record.log_file.wait_closed() for record in entries if record.log_file is not None]
+    monitors = [r.monitor_task for r in entries if r.monitor_task is not None and not r.monitor_task.done()]
+    if waits or monitors:
+        await wait_for_future_until_complete(asyncio.gather(*waits, *monitors, return_exceptions=True))
+    for record in entries:
+        record._mark_finished()
 
 
 class _LaunchOptions(TypedDict, total=False):
@@ -183,7 +186,7 @@ class ProcessRegistry:
         argv: list[str],
         env: dict[str, str],
         cwd: str | None,
-        tail: int = 100,
+        tail: int | None = None,
         kill_group_after_exit: bool = True,
         **options: Unpack[_LaunchOptions],
     ) -> ShellRunResult:
@@ -197,7 +200,7 @@ class ProcessRegistry:
         argv: list[str],
         env: dict[str, str],
         cwd: str | None,
-        tail: int,
+        tail: int | None = None,
         timeout: float | None,  # noqa: ASYNC109
         on_progress: Callable[[str], None] | None = None,
         kill_group_after_exit: bool = False,
@@ -223,7 +226,7 @@ class ProcessRegistry:
         argv: list[str],
         env: dict[str, str],
         cwd: str | None,
-        tail: int,
+        tail: int | None,
         kill_group_after_exit: bool,
         options: _LaunchOptions,
         *,
@@ -233,19 +236,19 @@ class ProcessRegistry:
     ) -> ShellRunResult:
         self._sweep_stale_records()
         handle = options.get("handle")
-        if (error := self._reserve_handle(handle)) is not None:
+        if (error := self._validate_handle(handle)) is not None:
             return error
+        handle = handle or self._unused_handle()
+        self._reservations.add(handle)
         output_destination = options.get("output_destination")
         started: ActiveCommand | ShellRunResult | None = None
         try:
-            if immediate:
-                candidate = handle or self._unused_handle()
-                if (rejection := self._background_rejection(namespace=namespace, handle=candidate)) is not None:
-                    return ShellRunResult(
-                        rejection,
-                        output_file_handled=output_destination is not None,
-                        background_rejected=True,
-                    )
+            if immediate and (rejection := self._background_rejection(namespace=namespace, handle=handle)) is not None:
+                return ShellRunResult(
+                    rejection,
+                    output_file_handled=output_destination is not None,
+                    background_rejected=True,
+                )
             started = await ActiveCommand.start(
                 argv=argv,
                 env=env,
@@ -266,7 +269,7 @@ class ProcessRegistry:
             return await self._adopt_background(
                 started,
                 namespace=namespace,
-                requested_handle=handle,
+                handle=handle,
                 max_runtime_seconds=options.get("max_runtime_seconds"),
                 background_log=options.get("background_log"),
                 timeout=timeout,
@@ -275,8 +278,7 @@ class ProcessRegistry:
             if isinstance(started, ActiveCommand):
                 started.close_spill()
                 started.close_captures()
-            if handle is not None:
-                self._reservations.discard(handle)
+            self._reservations.discard(handle)
 
     def status(self, namespace: str, handle: str) -> ProcessStatus:
         """Poll the status of a backgrounded shell command in *namespace*."""
@@ -320,7 +322,8 @@ class ProcessRegistry:
     def discard(self, handle: str) -> None:
         """Kill and drop one background record whose handle is undeliverable or no longer needed."""
         if (record := self._records.pop(handle, None)) is not None:
-            _kill_record(record, stop_reason="stopped")
+            self._stop_record(record, stop_reason="stopped")
+            _finish_stop_sync(record)
 
     async def close_namespace(self, namespace: str) -> int:
         """Stop and remove all processes currently registered in *namespace*."""
@@ -344,10 +347,13 @@ class ProcessRegistry:
     def kill_all(self) -> None:
         """Synchronously force-kill every unfinished process tree in this registry and clear it."""
         for record in self._records.values():
-            _kill_record(record, stop_reason="stopped")
+            self._stop_record(record, stop_reason="stopped")
+        # A stuck log must not delay signalling another command.
+        for record in self._records.values():
+            _finish_stop_sync(record)
         self._records.clear()
 
-    def _reserve_handle(self, handle: str | None) -> ShellRunResult | None:
+    def _validate_handle(self, handle: str | None) -> ShellRunResult | None:
         if handle is None:
             return None
         if _CALLER_HANDLE_RE.fullmatch(handle) is None:
@@ -357,7 +363,6 @@ class ProcessRegistry:
                 message=f"Error: Shell handle '{handle}' is already registered.",
                 execution_error=True,
             )
-        self._reservations.add(handle)
         return None
 
     def _unused_handle(self) -> str:
@@ -394,49 +399,34 @@ class ProcessRegistry:
                 )
         return f"Error: Shell handle '{handle}' is already registered." if handle in self._records else None
 
-    def _open_adoption_log(self, active: ActiveCommand, handle: str, policy: BackgroundLogPolicy) -> BackgroundLogFile:
+    def _start_log(self, record: BackgroundProcess, policy: BackgroundLogPolicy) -> BackgroundLogWriter:
         active_paths = {
-            r._log_path
+            str(r.log_file.path)
             for r in self._records.values()
-            if r._log_path is not None and (not r.finished or (r.log_file is not None and not r.log_file.closed))
+            if r.log_file is not None and (not r.finished or not r.log_file.closed)
         }
-        log_file = open_background_log(policy, pid=active.managed.pid, handle=handle, active_paths=active_paths)
-        try:
-            seed_background_log(log_file, active.stdout_buf, active.stderr_buf)
-        except OSError:
-            log_file.finish()
-            with contextlib.suppress(OSError):
-                log_file.path.unlink()
-            raise
-        active.add_output_sink(log_file.write)
-        return log_file
+        return BackgroundLogWriter(
+            policy,
+            pid=record.pid,
+            handle=record.handle,
+            active_paths=active_paths,
+            stdout_buf=record.stdout_buf,
+            stderr_buf=record.stderr_buf,
+        )
 
     async def _adopt_background(
         self,
         active: ActiveCommand,
         *,
         namespace: str,
-        requested_handle: str | None,
+        handle: str,
         max_runtime_seconds: float | None,
         background_log: BackgroundLogPolicy | None,
         timeout: float | None,  # noqa: ASYNC109
     ) -> ShellRunResult:
         active.close_spill()
         had_capture = active.output_capture is not None
-        handle = requested_handle or self._unused_handle()
         rejection = self._background_rejection(namespace=namespace, handle=handle)
-        log_file: BackgroundLogFile | None = None
-        record_capture, output_path_notice = active.output_capture, None
-        if rejection is None and background_log is not None:
-            try:
-                log_file = self._open_adoption_log(active, handle, background_log)
-            except OSError as exc:
-                rejection = f"Error: Failed to open background shell log: {exc}"
-            else:
-                if active.output_capture is not None:
-                    output_path_notice = active.output_capture.destination.path
-                    active.output_capture.close()
-                record_capture = None
         if rejection is not None:
             await active.discard_unregistered()
             return ShellRunResult(message=rejection, output_file_handled=had_capture, background_rejected=True)
@@ -451,32 +441,49 @@ class ProcessRegistry:
             stderr_buf=active.stderr_buf,
             started_at=active.started_at,
             tail=active.tail,
-            output_capture=record_capture,
+            output_capture=active.output_capture,
             spool=active.spool,
             max_runtime_seconds=max_runtime_seconds,
-            log_file=log_file,
         )
+        # Reserve ownership and capacity before opening the log can yield to shutdown or another launch.
         active.output_capture = None
-        monitor_task = asyncio.create_task(self._monitor_process(record, active.stdout_reader, active.stderr_reader))
-        record.monitor_task = monitor_task
-        self._records[handle] = record
+        output_path_notice = None
         try:
+            self._records[handle] = record
+            if background_log is not None:
+                if record.output_capture is not None:
+                    output_path_notice = record.output_capture.destination.path
+                    record.output_capture.spool.close()
+                    record.output_capture = None
+                record.log_file = self._start_log(record, background_log)
+                active.add_output_sink(record.log_file.write)
+            record.monitor_task = asyncio.create_task(
+                self._monitor_process(record, active.stdout_reader, active.stderr_reader),
+            )
+            if record.log_file is not None:
+                await record.log_file.wait_ready()
             await asyncio.sleep(0)
-        except asyncio.CancelledError:
-            self._records.pop(handle, None)
-            monitor_task.cancel()
-            try:
-                await active.cancel_and_cleanup()
-            finally:
-                _kill_record(record)
-            with contextlib.suppress(asyncio.CancelledError):
-                await monitor_task
+        except BaseException as exc:
+            # Once shutdown takes the record, adoption no longer owns process cleanup.
+            if record.monitor_task is None or (not self.closed and self._records.get(handle) is record):
+                self._records.pop(handle, None)
+                record._seal_log(with_trailer=False)
+                if record.monitor_task is not None:
+                    record.monitor_task.cancel()
+                try:
+                    await run_coroutine_until_complete(active.cancel_and_cleanup())
+                finally:
+                    self._stop_record(record)
+                    await _finish_stops([record])
+            if isinstance(exc, OSError):
+                return ShellRunResult(
+                    message=f"Error: Failed to open background shell log: {exc}",
+                    output_file_handled=had_capture,
+                    background_rejected=True,
+                )
             raise
 
         if self.closed or self._records.get(handle) is not record:
-            self.discard(handle)
-            if record.stop_reason is None:
-                _kill_record(record, stop_reason="stopped")
             return ShellRunResult(
                 message="Error: Shell turn already ended.",
                 output_file_handled=had_capture,
@@ -486,11 +493,38 @@ class ProcessRegistry:
         message = _adopted_message(record, timeout, background_log, output_path_notice)
         return ShellRunResult(message=message, handle=handle, output_file_handled=had_capture)
 
+    def _needs_stop(self, record: BackgroundProcess) -> bool:
+        if not (record.finished or record._process_cleaned_up):
+            return True
+        # A natural exit may leave nohup children, but only a delivered adoption releases them.
+        return (
+            record.handle in self._reservations
+            and not record.kill_group_after_exit
+            and record.stop_reason is None
+            and (code := record.managed.returncode) is not None
+            and code >= 0
+        )
+
+    def _stop_record(self, record: BackgroundProcess, *, stop_reason: StopReason | None = None) -> None:
+        if record.output_capture is not None:
+            record.output_capture.spool.close()
+        needs_stop = self._needs_stop(record)
+        if needs_stop:
+            record.stop_reason = record.stop_reason or stop_reason
+            record.managed.kill_tree()
+        record._seal_log(with_trailer=stop_reason is not None and needs_stop)
+        if record.monitor_task is not None:
+            record.monitor_task.cancel()
+
     async def _close_entries(self, entries: list[BackgroundProcess]) -> None:
         if not entries:
             return
         try:
-            to_stop = [r for r in entries if not r.finished and r.managed.returncode is None]
+            to_stop = [
+                r
+                for r in entries
+                if self._needs_stop(r) and (r.managed.returncode is None or r.handle in self._reservations)
+            ]
             for record in to_stop:
                 record.stop_reason = record.stop_reason or "scope_ended"
             if to_stop:
@@ -503,7 +537,8 @@ class ProcessRegistry:
                 await asyncio.gather(*monitors, return_exceptions=True)
         finally:
             for record in entries:
-                _kill_record(record, stop_reason="scope_ended")
+                self._stop_record(record, stop_reason="scope_ended")
+            await _finish_stops(entries)
 
     async def _monitor_process(
         self,
@@ -544,16 +579,18 @@ class ProcessRegistry:
                 drain_timeout = 2.0 if should_kill else POST_EXIT_READER_GRACE_SECONDS
                 await asyncio.wait([stdout_reader, stderr_reader], timeout=drain_timeout)
                 await cancel_pending_tasks(stdout_reader, stderr_reader)
+                # Only an unreturned adoption can still reclaim naturally detached children.
+                record._process_cleaned_up = True
                 if (live := self._records.get(handle)) is not None:
                     if (spool := live._active_spool) is not None and not spool.closed:
                         spool.incomplete |= stdout_reader.cancelled() or stderr_reader.cancelled()
-                    if (capture := live.output_capture) is not None and not capture.closed:
+                    if (capture := live.output_capture) is not None and not capture.spool.closed:
                         try:
                             capture.publish(managed.returncode)
                         finally:
-                            capture.close()
-                record.finished = True
-                record.finished_at = time.monotonic()
-                record.return_code = managed.returncode
+                            capture.spool.close()
             finally:
-                record._finish_log()
+                record._seal_log()
+                if record.log_file is not None:
+                    await record.log_file.wait_closed()
+            record._mark_finished()

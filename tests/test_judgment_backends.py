@@ -26,9 +26,10 @@ from mindroom.judgment.typesafe import _PINNED_MODEL, SYSTEM_ONE
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.usage import MessageMetrics
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
-from tests.conftest import install_model_providers, test_runtime_paths
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.gemini_helpers import gemini_decision_response
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -350,7 +351,7 @@ async def test_abandoned_model_load_retains_capacity(
     loop = asyncio.get_running_loop()
     judge = ScriptedModel([_decision('{"decision": true}')])
 
-    def load(*_: object) -> ScriptedModel:
+    def load(*_args: object, **_kwargs: object) -> ScriptedModel:
         loop.call_soon_threadsafe(entered.set)
         try:
             assert release.wait(timeout=5)
@@ -430,7 +431,14 @@ def test_typesafe_reads_its_key_as_provider_keys_are_read(
     runtime_paths = replace(test_runtime_paths(tmp_path), process_env=process_env, env_file_values=env_file_values)
     settings = TypeSafeJudgmentConfig(provider="typesafe")
 
-    evaluator = create_choice_evaluator(settings, Config(), runtime_paths, owner="router", question_id="responder")
+    evaluator = create_choice_evaluator(
+        settings,
+        Config(),
+        runtime_paths,
+        owner="router",
+        question_id="responder",
+        threshold=0.8,
+    )
 
     assert (evaluator is not None) is has_key
 

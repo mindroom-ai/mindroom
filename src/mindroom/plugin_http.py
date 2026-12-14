@@ -8,11 +8,12 @@ from collections import Counter
 from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
 from functools import partial
-from typing import TYPE_CHECKING, Annotated, cast, overload
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Annotated, Protocol, cast, overload, runtime_checkable
 
 import nio
 from fastapi import HTTPException, Path, Request, WebSocket, WebSocketDisconnect, status
-from fastapi.requests import HTTPConnection  # noqa: TC002 - FastAPI resolves dependency annotations.
+from fastapi.requests import HTTPConnection
 
 from mindroom.api import plugin_origins
 from mindroom.api.app_state import ensure_app_state
@@ -20,36 +21,65 @@ from mindroom.api.auth import is_administrator
 from mindroom.api.client_sessions import (
     SESSION_PROTOCOL,
     allowed_client_origin,
+    authenticated_client_user_id,
     client_session_store,
+    has_any_session_subprotocol,
     offered_session,
-    presented_session,
+    presented_ws_session,
 )
 from mindroom.api.config_lifecycle import (
     bind_current_request_snapshot,
+    embedded_room_api_app,
     rebind_current_request_snapshot,
     require_api_state,
 )
 from mindroom.api.connection_agents import build_connection_agent_target
 from mindroom.api.plugin_routes import published_plugins
+from mindroom.api.room_reads import bounded_room_read, read_in_room
 from mindroom.authorization import is_sender_allowed_for_agent_oauth_connection, is_sender_allowed_for_responder
 from mindroom.config.agent import RoomReplyMode  # noqa: TC001 - Pydantic resolves RoomModes when a route returns it.
 from mindroom.constants import HOOK_MESSAGE_RECEIVED_DEPTH_KEY, ORIGINAL_SENDER_KEY
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.entity_directory import entity_directory
+from mindroom.event_sources import (
+    EventSourceDeliveryReceipts,
+    EventSourceInactiveError,
+    EventSourceReceiptReadError,
+    normalize_receipt_filters,
+)
 from mindroom.hooks.types import format_hook_source
+from mindroom.logging_config import get_logger
 from mindroom.matrix.history_visibility import RoomHistory
-from mindroom.matrix.reserved_content import MINDROOM_RESERVED_PREFIXES, reserved_content_keys
-from mindroom.matrix.room_power import ROOM_ADMIN_POWER_LEVEL, send_power_level, user_power_level
+from mindroom.matrix.identity import try_parse_historical_matrix_user_id
+from mindroom.matrix.reserved_content import validate_plugin_content_keys
+from mindroom.matrix.room_power import (
+    ROOM_ADMIN_POWER_LEVEL,
+    has_privileged_creators,
+    privileged_creators,
+    send_power_level,
+    user_power_level,
+    valid_power_levels,
+)
+from mindroom.matrix.room_reconciliation import room_state_snapshot_from_events
 from mindroom.matrix.room_thread_mode import reconcile_room_thread_mode
+from mindroom.matrix_content_keys import MEMBER_NOTIFICATION_CONTENT_KEY, is_member_notification
+from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.oauth.credential_lifecycle import resolve_oauth_credential_context
 from mindroom.oauth.providers import OAuthProviderError
 from mindroom.oauth.service import current_oauth_access_token, oauth_provider_service_account_configured
 from mindroom.origins import allowed_client_origins
 from mindroom.plugin_context import PluginContext, build_plugin_context
 from mindroom.plugin_worker_relay import WorkerRelay, open_worker_relay
+from mindroom.reactive_triggers.matching import is_human_room_trigger_actor
 from mindroom.requester_identity import is_access_checked_requester_id, resolve_human_requester_alias
 from mindroom.response_admission import ResponseAdmissionRefusedError
-from mindroom.room_agent_access import AgentWorkspace, room_agent_workspaces, room_execution_identity
+from mindroom.room_agent_access import (
+    AgentWorkspace,
+    admission_room_members,
+    joined_room_members,
+    room_agent_workspaces,
+    room_execution_identity,
+)
 from mindroom.room_settings import (
     REPLY_MODE,
     THREAD_MODE,
@@ -71,15 +101,20 @@ from mindroom.tool_system.plugins import PLUGIN_NAME_SCOPE_KEY, PluginInactiveEr
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
     from types import EllipsisType
+    from typing import Self
 
     from fastapi import FastAPI
 
     from mindroom.api.client_sessions import ClientSession
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
     from mindroom.event_sources import EventSourceEmitter
     from mindroom.matrix.room_reconciliation import RoomStateSnapshot
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
+
+logger = get_logger(__name__)
 
 # Plugin routes import these from outside src/, so they stay public though no module here imports them.
 __all__ = [
@@ -97,6 +132,7 @@ __all__ = [
     "client_rooms",
     "client_stream",
     "client_user_oauth_access_token",
+    "event_source_delivery_receipts",
     "event_source_emitter",
     "plugin_context",
     "plugin_origin_url",
@@ -105,7 +141,9 @@ __all__ = [
     "require_room_member",
     "require_room_messenger",
     "require_room_reader",
+    "runtime_room_reader",
     "stream_room_reader",
+    "tool_room_plaintext_power",
     "worker_relay",
 ]
 
@@ -119,6 +157,11 @@ _open_streams: Counter[str] = Counter()
 # The websocket counterpart of HTTP 401, from the private-use range: the client signs in again.
 _SESSION_ENDED_CLOSE_CODE = 4401
 _NOT_A_MEMBER = "Not a member of this room."
+_MAX_NOTIFY_MENTIONS = 32
+_PLAINTEXT_POWER_FAILED = "Room encryption and power could not be verified; try again."
+_AUTH_STATE_TYPES = ("m.room.create", "m.room.power_levels")
+_RELEVANT_STATE_TYPES = (*_AUTH_STATE_TYPES, "m.room.encryption", "m.room.member")
+_KNOWN_ROOM_VERSIONS = {str(version) for version in range(1, 13)} | {"org.matrix.hydra.11"}
 
 
 @dataclass(frozen=True)
@@ -129,8 +172,8 @@ class ClientUser:
 
 
 async def require_client_user(request: Request) -> ClientUser:
-    """Resolve ``Authorization: Bearer <session_token>`` to its user, or answer 401."""
-    return ClientUser(presented_session(request).user_id)
+    """Resolve an authenticated client user, or answer 401."""
+    return ClientUser(authenticated_client_user_id(request))
 
 
 async def require_room_member(request: Request, room_id: Annotated[str, Path()]) -> ClientUser:
@@ -141,7 +184,7 @@ async def require_room_member(request: Request, room_id: Annotated[str, Path()])
     without a ``{room_id}`` answers 422 rather than check a room the query string names.
     """
     user = await require_client_user(request)
-    await _require_joined(request, user.user_id, room_id)
+    await admission_room_members(request, user.user_id, room_id)
     return user
 
 
@@ -151,24 +194,32 @@ async def client_stream(
     room_id: str | None = None,
     *,
     admit: Callable[[ClientUser], bool | Awaitable[bool]] | None = None,
+    allow_native_bearer: bool = False,
+    on_invalidation: Callable[[], None] | None = None,
 ) -> AsyncIterator[ClientUser]:
     """Sign a websocket's caller in with their client session, accept it, and yield their user while it stays signed in.
 
     The client offers the subprotocols ``mindroom-session`` and ``mindroom-session.<session_token>``, from an origin
-    ``MINDROOM_COMPUTER_ALLOWED_ORIGINS`` lists, and given ``room_id`` its user must be joined to that room. Given
+    ``MINDROOM_COMPUTER_ALLOWED_ORIGINS`` lists. Opted-in routes also accept a native bearer header without any
+    Origin, Cookie, or competing session credential. Given ``room_id`` the user must be joined to that room. Given
     ``admit``, the route's own rule, sync or async, is then asked whether to let the user in. Before accepting, a
     refusal raises ``HTTPException``, which the handshake answers: 401 for no live session, 403 for another origin or a
     non-member, 503 when membership is unavailable, ``admit`` returns false, or the user already holds 16 open streams
-    across every route on ``client_stream``. Once accepted with ``mindroom-session``, the block is cancelled where it
+    across every route on ``client_stream``. Once accepted, the block is cancelled where it
     waits and the websocket closed with 4401 when the session expires or is revoked, and given ``room_id``, with 1008
-    when a recheck finds the user gone or 1013 when one fails; code after the block runs.
+    when a recheck finds the user gone or 1013 when one fails; code after the block runs. The optional synchronous
+    ``on_invalidation`` callback runs before cancellation so the route can distinguish it from a normal hangup.
     """
-    if not allowed_client_origin(websocket):
+    native = allow_native_bearer and "authorization" in websocket.headers
+    if native:
+        _require_native_handshake(websocket)
+    elif not allowed_client_origin(websocket):
         raise HTTPException(403, "Origin is not allowed.")
-    session = offered_session(websocket)
+    read_session = presented_ws_session if native else offered_session
+    session = read_session(websocket)
     user = ClientUser(session.user_id)
     if room_id is not None:
-        await _require_joined(websocket, session.user_id, room_id)
+        await admission_room_members(websocket, session.user_id, room_id)
     if admit is not None:
         answer = admit(user)
         if inspect.isawaitable(answer):
@@ -176,15 +227,16 @@ async def client_stream(
         if not answer:
             raise HTTPException(503, "The route refused this stream; try again later.")
     # The session may have ended while membership was read or the route's check ran.
-    offered_session(websocket)
+    read_session(websocket)
     with _stream_slot(user.user_id):
-        await websocket.accept(subprotocol=SESSION_PROTOCOL)
+        await websocket.accept(subprotocol=None if native else SESSION_PROTOCOL)
         stream = asyncio.timeout(None)
 
         async def watch() -> tuple[int, str]:
             end = await _stream_end(websocket, session, room_id)
-            # Cancels the block where it waits.
+            # Schedule cancellation; notify synchronously before the block can unwind.
             stream.reschedule(asyncio.get_running_loop().time())
+            _notify_stream_invalidation(on_invalidation)
             return end
 
         watcher = asyncio.create_task(watch())
@@ -199,6 +251,24 @@ async def client_stream(
                 await websocket.close(*watcher.result())
         finally:
             watcher.cancel()
+
+
+def _notify_stream_invalidation(callback: Callable[[], None] | None) -> None:
+    if callback is not None:
+        try:
+            callback()
+        except Exception:
+            logger.warning("client_stream_invalidation_callback_failed", exc_info=True)
+
+
+def _require_native_handshake(websocket: WebSocket) -> None:
+    if (
+        "origin" in websocket.headers
+        or "cookie" in websocket.headers
+        or has_any_session_subprotocol(websocket)
+        or any(key in websocket.query_params for key in ("token", "access_token", "session_token"))
+    ):
+        raise HTTPException(403, "Native bearer authentication cannot be combined with browser or URL credentials.")
 
 
 @contextmanager
@@ -242,7 +312,7 @@ async def _membership_end(websocket: WebSocket, user_id: str, room_id: str) -> t
     while True:
         await asyncio.sleep(_MEMBERSHIP_RECHECK_SECONDS)
         try:
-            await _require_joined(websocket, user_id, room_id)
+            await joined_room_members(websocket, user_id, room_id)
         except HTTPException as error:
             gone = error.status_code == status.HTTP_403_FORBIDDEN
             return status.WS_1008_POLICY_VIOLATION if gone else status.WS_1013_TRY_AGAIN_LATER, error.detail
@@ -259,6 +329,21 @@ class RoomPower:
     encrypted: bool
     """Whether the room is encrypted, so that its messages go out as ``m.room.encrypted``."""
 
+    @classmethod
+    def from_state_events(cls, room_id: str, events: Sequence[Mapping[str, object]]) -> Self | None:
+        """Extract power from complete room state; callers must establish how much of that state they trust."""
+        snapshot = room_state_snapshot_from_events(room_id, events)
+        return None if snapshot is None else cls._from_snapshot(snapshot)
+
+    @classmethod
+    def _from_snapshot(cls, snapshot: RoomStateSnapshot) -> Self:
+        snapshot.require_fetched(*_AUTH_STATE_TYPES, "m.room.encryption")
+        return cls(
+            snapshot.events.get(("m.room.power_levels", ""), {}),
+            snapshot.creators,
+            ("m.room.encryption", "") in snapshot.events,
+        )
+
     def level(self, user_id: str) -> float:
         """Return the user's power level: ``math.inf`` for a creator, else their listed level, else ``users_default``."""
         return user_power_level(self.power_levels, user_id, self.creators)
@@ -271,10 +356,13 @@ class RoomPower:
         """Return whether the user's level lets them send message events, never state events, of ``event_type``.
 
         That takes the type's level in ``events``, else ``events_default``; in an encrypted room the message goes out
-        as ``m.room.encrypted``, so that type's level must allow it too.
+        as ``m.room.encrypted``, so that type's level must allow it too. Malformed thresholds deny sending.
         """
         sent_as = {event_type, "m.room.encrypted"} if self.encrypted else {event_type}
-        return all(self.level(user_id) >= send_power_level(self.power_levels, sent) for sent in sent_as)
+        return all(
+            (required := send_power_level(self.power_levels, sent)) is not None and self.level(user_id) >= required
+            for sent in sent_as
+        )
 
 
 @dataclass(frozen=True)
@@ -289,6 +377,102 @@ class RoomModes:
     """The reply mode the room uses: its override, else its ``rooms`` entry's, else ``auto``."""
 
 
+def _is_notifiable_human_member(user_id: str, bot: AgentBot, room_id: str) -> bool:
+    return is_human_room_trigger_actor(user_id, bot.config, bot.runtime_paths, room_id=room_id)
+
+
+@runtime_checkable
+class _RoomStateDropReport(Protocol):
+    """The completeness metadata present when the Matrix decoder filters invalid events."""
+
+    has_dropped_untyped_state_event: bool
+    dropped_state_event_types: frozenset[str]
+
+
+async def _read_plaintext_power(room_id: str, client: nio.AsyncClient) -> RoomPower | None:
+    reader_id = client.user_id
+    response = await read_filtered_room_state(client, room_id, _RELEVANT_STATE_TYPES)
+    if (
+        not isinstance(response, nio.RoomGetStateResponse)
+        or response.room_id != room_id
+        or not isinstance(response.events, list)
+        or any(isinstance(event, dict) and event.get("room_id", room_id) != room_id for event in response.events)
+    ):
+        raise HTTPException(503, _PLAINTEXT_POWER_FAILED)
+    # Nio's base response does not drop events; a filtering response must attest completeness.
+    if type(response) is not nio.RoomGetStateResponse and (
+        not isinstance(response, _RoomStateDropReport)
+        or response.has_dropped_untyped_state_event is not False
+        or not isinstance(response.dropped_state_event_types, frozenset)
+        or any(
+            not isinstance(kind, str) or not kind or kind in _RELEVANT_STATE_TYPES
+            for kind in response.dropped_state_event_types
+        )
+    ):
+        raise HTTPException(503, _PLAINTEXT_POWER_FAILED)
+    # A reported encryption event is enough to refuse plaintext, whatever its key or algorithm.
+    if any(isinstance(event, dict) and event.get("type") == "m.room.encryption" for event in response.events):
+        return None
+
+    reader_join = ("m.room.member", reader_id)
+    auth: dict[tuple[str, str], dict[str, object]] = {}
+    for event in response.events:
+        if (
+            not isinstance(event, dict)
+            or not isinstance(kind := event.get("type"), str)
+            or not kind
+            or not isinstance(key := event.get("state_key"), str)
+            or not isinstance(event.get("content"), dict)
+        ):
+            raise HTTPException(503, _PLAINTEXT_POWER_FAILED)
+        if kind in _AUTH_STATE_TYPES or (kind, key) == reader_join:
+            if (kind, key) in auth:
+                raise HTTPException(503, _PLAINTEXT_POWER_FAILED)
+            auth[kind, key] = event
+
+    # Matrix can return a departure snapshot after the reading account leaves.
+    membership = cast("dict[str, object]", auth.get(reader_join, {}).get("content", {}))
+    if not _valid_matrix_user_id(reader_id) or membership.get("membership") != "join":
+        raise HTTPException(503, _PLAINTEXT_POWER_FAILED)
+    room_version, creators = _verified_create(auth.get(("m.room.create", "")))
+    levels = cast("dict[str, object]", auth.get(("m.room.power_levels", ""), {}).get("content", {}))
+    if not valid_power_levels(levels, room_version=room_version):
+        raise HTTPException(503, _PLAINTEXT_POWER_FAILED)
+    return RoomPower(levels, creators, encrypted=False)
+
+
+def _verified_create(create: dict[str, object] | None) -> tuple[str, frozenset[str]]:
+    if create is None or not _valid_matrix_user_id(create.get("sender")):
+        raise HTTPException(503, _PLAINTEXT_POWER_FAILED)
+    content = cast("dict[str, object]", create["content"])
+    version = content.get("room_version", "1")
+    if not isinstance(version, str) or version not in _KNOWN_ROOM_VERSIONS:
+        raise HTTPException(503, _PLAINTEXT_POWER_FAILED)
+    if has_privileged_creators(version):
+        additional = content.get("additional_creators", [])
+        if not isinstance(additional, list) or not all(_valid_matrix_user_id(user) for user in additional):
+            raise HTTPException(503, _PLAINTEXT_POWER_FAILED)
+    return version, privileged_creators(create)
+
+
+def _valid_matrix_user_id(value: object) -> bool:
+    return isinstance(value, str) and try_parse_historical_matrix_user_id(value) is not None
+
+
+async def tool_room_plaintext_power(context: ToolRuntimeContext) -> RoomPower | None:
+    """Verify the turn room's plaintext power with a fresh, bounded state read using its Matrix client.
+
+    Return None for encryption or raise HTTPException(503) if the relevant state cannot be verified.
+    This does not verify the requester's membership or authority; the tool must check both separately.
+    """
+    room_id = context.room_id
+    return await bounded_room_read(
+        room_id,
+        partial(_read_plaintext_power, room_id, context.client),
+        _PLAINTEXT_POWER_FAILED,
+    )
+
+
 @dataclass(frozen=True)
 class RoomReader:
     """What a route may read about one room, and change as its admin, once its caller is found joined to it."""
@@ -297,7 +481,7 @@ class RoomReader:
     """The session's user, joined to the room."""
     members: Mapping[str, str | None]
     """Each joined user's display name in the room, None for one without; read by the check that proved membership."""
-    _room_state: Callable[[], Awaitable[RoomStateSnapshot]] = field(repr=False)
+    _room_power_state: Callable[[], Awaitable[RoomStateSnapshot]] = field(repr=False)
     _room_direct: Callable[[], Awaitable[bool]] = field(repr=False)
     _room_id: str = field(repr=False)
     _steward: Callable[[], AgentBot] = field(repr=False)
@@ -306,15 +490,25 @@ class RoomReader:
         repr=False,
     )
     _workspace_terminals: Callable[[AgentWorkspace, bool], Awaitable[WorkerTerminals | None]] = field(repr=False)
+    _plaintext_power: Callable[[], Awaitable[RoomPower | None]] = field(repr=False)
+
+    def human_members(self) -> Mapping[str, str | None]:
+        """Return the read-only roster of joined people eligible for ``RoomMessenger.notify_members()``.
+
+        It includes the caller when eligible and answers 503 without a running agent in the room.
+        """
+        steward = self._steward()
+        return MappingProxyType(
+            {
+                user_id: display_name
+                for user_id, display_name in self.members.items()
+                if _is_notifiable_human_member(user_id, steward, self._room_id)
+            },
+        )
 
     async def power(self) -> RoomPower:
         """Read the room's power levels now, answering 503 when they cannot be read."""
-        state = await self._room_state()
-        return RoomPower(
-            state.events.get(("m.room.power_levels", ""), {}),
-            state.creators,
-            ("m.room.encryption", "") in state.events,
-        )
+        return RoomPower._from_snapshot(await self._room_power_state())
 
     async def is_direct(self) -> bool:
         """Return whether MindRoom's agents treat the room as a direct message; a hint for display, never a grant.
@@ -324,6 +518,14 @@ class RoomReader:
         times out.
         """
         return await self._room_direct()
+
+    async def plaintext_power(self) -> RoomPower | None:
+        """Read fresh power for an unencrypted room, or return None when encryption is reported.
+
+        Answer 503 when the relevant state cannot be verified. This does not recheck the caller's membership or grant
+        permission; use the session's ``user.user_id`` to check what the caller may do with the returned power levels.
+        """
+        return await self._plaintext_power()
 
     def modes(self) -> RoomModes:
         """Return the room's thread and reply mode overrides and the reply mode it uses, answering 503 without an agent."""
@@ -447,19 +649,56 @@ async def stream_room_reader(websocket: HTTPConnection, user: ClientUser, room_i
     return await _room_reader(websocket, user, room_id)
 
 
+async def runtime_room_reader(
+    runtime_paths: RuntimePaths,
+    user: ClientUser,
+    room_id: str,
+    *,
+    expected_config: Config,
+) -> RoomReader:
+    """Open a fresh room reader for trusted background work on behalf of an identified user.
+
+    The caller supplies the runtime and user from server-owned state, never from an unauthenticated request.
+    Membership and workspace admission are identical to those for a client request.
+    """
+    app = embedded_room_api_app(runtime_paths)
+    if app is None:
+        raise HTTPException(503, "Room membership is unavailable.")
+    connection = HTTPConnection({"type": "http", "app": app})
+    snapshot = bind_current_request_snapshot(connection)
+    config = snapshot.runtime_config
+    if (
+        snapshot.runtime_paths != runtime_paths
+        or config is None
+        or (
+            config is not expected_config
+            and config.effective_reload_state() != expected_config.effective_reload_state()
+        )
+    ):
+        raise HTTPException(503, "Room membership is unavailable.")
+    return await _room_reader(connection, user, room_id)
+
+
 async def _room_reader(connection: HTTPConnection, user: ClientUser, room_id: str) -> RoomReader:
-    members = await _require_joined(connection, user.user_id, room_id)
+    members = await joined_room_members(connection, user.user_id, room_id)
     state = ensure_app_state(connection.app)
     return RoomReader(
         user,
         members,
-        partial(_bound(state.room_state), room_id),
+        partial(_bound(state.room_power_state), room_id),
         partial(_bound(state.room_direct), room_id),
         room_id,
         partial(_room_bot, connection.app, room_steward, room_id),
         partial(_bound(state.room_history), room_id, user.user_id),
         partial(room_agent_workspaces, connection, user.user_id, room_id, members),
         partial(_workspace_terminals, connection, user.user_id, room_id),
+        partial(
+            read_in_room,
+            connection.app,
+            room_id,
+            partial(_read_plaintext_power, room_id),
+            _PLAINTEXT_POWER_FAILED,
+        ),
     )
 
 
@@ -475,10 +714,6 @@ async def _workspace_terminals(
     paths = bind_current_request_snapshot(connection).runtime_paths
     identity = room_execution_identity(workspace.name, user_id, room_id, workspace.config, paths)
     return await asyncio.to_thread(agent_terminals, workspace.name, workspace.config, paths, identity, create=create)
-
-
-# Matrix's own content keys are those without a namespace, such as `body` and `msgtype`, and those under these.
-_MATRIX_KEY_PREFIXES = ("m.", "org.matrix.")
 
 
 @dataclass(frozen=True)
@@ -533,11 +768,7 @@ class RoomMessenger:
         """
         if not mentions:
             raise HTTPException(400, "A relay mentions at least one agent or team.")
-        room = await require_room_reader(self._request, self._room_id)
-        if not (await room.power()).may_send(room.user.user_id, "m.room.message"):
-            raise HTTPException(403, "Not allowed to send messages in this room.")
-        # The session may have ended while the room was read.
-        await require_client_user(self._request)
+        room = await self._require_sender_room()
         steward = _room_bot(self._request.app, room_steward, self._room_id)
         extra = self._content(steward, content)
         directory = entity_directory(steward.config, steward.runtime_paths)
@@ -549,6 +780,46 @@ class RoomMessenger:
         extra[ORIGINAL_SENDER_KEY] = room.user.user_id
         return await self._send(poster, f"Sent for {room.user.user_id}:\n\n{text}", thread_id, extra, mentions)
 
+    async def notify_members(
+        self,
+        text: str,
+        *,
+        mentions: Iterable[str],
+        thread_id: str | None = None,
+        content: Mapping[str, object] | None = None,
+    ) -> str:
+        """Post ``text`` as the room poster's ``m.text``, mentioning only the named people and waking no agent.
+
+        ``mentions`` must name between 1 and 32 distinct joined people by Matrix ID, else it answers 400.
+        It checks the caller's session, membership and send power as ``relay()`` does; ``content`` and posting
+        failures are as for ``notice()``. It returns the event ID; client push settings control alerts.
+        """
+        if isinstance(mentions, (str, bytes)):
+            raise HTTPException(400, "Pass Matrix user IDs in an iterable, not a single str or bytes value.")
+        unique_mentions: dict[str, None] = {}
+        for mentioned in mentions:
+            if not isinstance(mentioned, str):
+                raise HTTPException(400, "Each mention must be a Matrix user ID string.")
+            unique_mentions[mentioned] = None
+        if not 1 <= len(unique_mentions) <= _MAX_NOTIFY_MENTIONS:
+            raise HTTPException(400, f"A notification mentions between 1 and {_MAX_NOTIFY_MENTIONS} distinct people.")
+        room = await self._require_sender_room()
+        poster = _room_bot(self._request.app, room_poster, self._room_id)
+        extra = self._content(poster, content)
+        for target in unique_mentions:
+            if target not in room.members or not _is_notifiable_human_member(target, poster, self._room_id):
+                raise HTTPException(400, f"A notification mentions only people in this room, not {target}.")
+        extra[MEMBER_NOTIFICATION_CONTENT_KEY] = True
+        return await self._send(poster, text, thread_id, extra, unique_mentions)
+
+    async def _require_sender_room(self) -> RoomReader:
+        room = await require_room_reader(self._request, self._room_id)
+        if not (await room.power()).may_send(room.user.user_id, "m.room.message"):
+            raise HTTPException(403, "Not allowed to send messages in this room.")
+        # The session may have ended while the room was read.
+        await require_client_user(self._request)
+        return room
+
     def _content(self, bot: AgentBot, content: Mapping[str, object] | None) -> dict[str, object]:
         """Return a copy of ``content``, answering 400 unless its keys are namespaced and none is reserved for another.
 
@@ -556,23 +827,11 @@ class RoomMessenger:
         it goes, or which message it edits; a MindRoom key would claim metadata such as its requester, and another
         plugin's key a card that plugin's clients trust.
         """
-        extra = dict(content or {})
-        if matrix_keys := sorted(key for key in extra if "." not in key or key.startswith(_MATRIX_KEY_PREFIXES)):
-            raise HTTPException(400, f"content must not set Matrix's own keys ({', '.join(matrix_keys)}).")
         plugins = config_plugins(bot.config, bot.runtime_paths)
-        # A namespace this plugin reserves is its own even when another plugin reserves it too, as plugins of one
-        # family sharing a namespace do; a narrower one another plugin reserves inside it stays that plugin's.
-        own = {
-            namespace
-            for plugin in plugins.loaded_plugins
-            if plugin.name == self._plugin_name
-            for namespace in plugin.reserved_namespaces
-        }
-        others = (namespace for namespace in plugins.reserved_namespaces if namespace not in own)
-        if reserved := reserved_content_keys(extra, (*MINDROOM_RESERVED_PREFIXES, *others)):
-            msg = f"content must not set keys MindRoom or another plugin reserves ({', '.join(reserved)})."
-            raise HTTPException(400, msg)
-        return extra
+        try:
+            return validate_plugin_content_keys(content, plugins.reserved_namespaces_except(self._plugin_name))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
     async def _send(
         self,
@@ -580,13 +839,13 @@ class RoomMessenger:
         text: str,
         thread_id: str | None,
         extra: dict[str, object],
-        mentions: Sequence[str],
+        mentions: Iterable[str],
     ) -> str:
         # One hop into the synthetic chain, as a hook's own send outside a message is, so hooks reacting to it cannot loop.
         extra[HOOK_MESSAGE_RECEIVED_DEPTH_KEY] = 1
         try:
             # The poster is held from the thread lookup to the send, so a reload waits instead of closing its client.
-            async with poster.admission_fence():
+            async with poster.new_work_admission_fence():
                 event_id = await poster.hook_context.send_message(
                     self._room_id,
                     text,
@@ -594,6 +853,7 @@ class RoomMessenger:
                     format_hook_source(self._plugin_name, "http"),
                     extra,
                     mentions=list(dict.fromkeys(mentions)),
+                    wake_mentioned=not is_member_notification(extra),
                 )
         except (ResponseAdmissionRefusedError, nio.LocalProtocolError):
             event_id = None  # The poster is stopping, or stopped and closed its client.
@@ -655,14 +915,6 @@ def _bound[T](reader: T | None) -> T:
     return reader
 
 
-async def _require_joined(connection: HTTPConnection, user_id: str, room_id: str) -> Mapping[str, str | None]:
-    """Return the room's joined users with their display names, once ``user_id`` is one of them."""
-    members = await _bound(ensure_app_state(connection.app).room_members)(room_id)
-    if user_id not in members:
-        raise HTTPException(403, _NOT_A_MEMBER)
-    return members
-
-
 async def require_platform_administrator(request: Request) -> ClientUser:
     """Return the client session's user once they administer the config the API serves now, else answer 401 or 403."""
     user = await require_client_user(request)
@@ -692,6 +944,38 @@ def event_source_emitter(request: Request, source_id: str) -> EventSourceEmitter
     if emitter is None:
         raise HTTPException(503, f"Event source {source_id!r} is not available for plugin {plugin_name!r}.")
     return emitter
+
+
+async def event_source_delivery_receipts(
+    request: Request,
+    user: ClientUser,
+    source_id: str,
+    *,
+    event_id: str | None = None,
+    dedupe_key: str | None = None,
+    trigger_id: str | None = None,
+    room_id: str | None = None,
+) -> EventSourceDeliveryReceipts:
+    """Read receipts for the authenticated client user and the serving plugin's own source.
+
+    Answer 400 for invalid lookup filters and 503 if the emitter is inactive or the ledger is unavailable.
+    Pass the ``ClientUser`` resolved by a dependency like ``require_client_user``, never one built from request data.
+    """
+    emitter = event_source_emitter(request, source_id)
+    try:
+        normalize_receipt_filters(event_id=event_id, dedupe_key=dedupe_key, trigger_id=trigger_id, room_id=room_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    try:
+        return await emitter.delivery_receipts(
+            owner_user_id=user.user_id,
+            event_id=event_id,
+            dedupe_key=dedupe_key,
+            trigger_id=trigger_id,
+            room_id=room_id,
+        )
+    except (EventSourceInactiveError, EventSourceReceiptReadError) as exc:
+        raise HTTPException(503, "Event source delivery receipts are unavailable.") from exc
 
 
 def plugin_context(connection: HTTPConnection) -> PluginContext:

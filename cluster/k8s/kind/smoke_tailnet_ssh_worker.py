@@ -7,6 +7,7 @@ import os
 import secrets
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,7 @@ _RELEASE = "tailnet-ssh-smoke"
 _PROBE = Path(__file__).with_name("tailnet_ssh_worker_probe.py")
 _GATEWAY_STAND_IN = Path(__file__).with_name("tailnet_ssh_gateway_stand_in.py")
 _SERVING_KEYS = {"args", "startupProbe", "readinessProbe", "livenessProbe"}
+_PROBE_POLL_INTERVAL_SECONDS = 2.0
 
 
 def _chart_values(image: str) -> dict[str, object]:
@@ -81,6 +83,30 @@ def _manifest(docs: list[dict[str, Any]]) -> dict[str, object]:
     return {"apiVersion": "v1", "kind": "List", "items": items}
 
 
+def _wait_for_probe(ns: list[str], timeout_seconds: int) -> None:
+    pod_name = _PROBE.stem.replace("_", "-")
+    command = [*ns, "get", "pod", pod_name, "-o", "jsonpath={.status.phase}"]
+    deadline = time.monotonic() + timeout_seconds
+    last_phase = ""
+    while True:
+        remaining = deadline - time.monotonic()
+        # Give kubectl at least a second, including the final poll at the deadline.
+        phase = run_command(command, capture_output=True, timeout=max(remaining, 1.0)).stdout.strip()
+        if phase and phase != last_phase:
+            log(f"[smoke] pod/{pod_name} phase={phase}")
+            last_phase = phase
+        if phase == "Succeeded":
+            return
+        if phase == "Failed":
+            msg = f"pod/{pod_name} entered phase Failed"
+            raise RuntimeError(msg)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            msg = f"Timed out waiting for pod/{pod_name} after {timeout_seconds}s (last phase: {phase or 'unknown'})"
+            raise TimeoutError(msg)
+        time.sleep(min(_PROBE_POLL_INTERVAL_SECONDS, remaining))
+
+
 def main() -> int:
     """Use only the named kind context and delete only the namespace we created."""
     context = os.getenv("TAILNET_SSH_SMOKE_CONTEXT", "kind-mindroom")
@@ -105,17 +131,21 @@ def main() -> int:
             text=True,
             check=True,
         )
-        run_command(
-            [
-                *ns,
-                "wait",
-                "--for=jsonpath={.status.phase}=Succeeded",
-                "pod/tailnet-ssh-worker-probe",
-                f"--timeout={getenv_int('TAILNET_SSH_SMOKE_TIMEOUT_SECONDS', 900)}s",
-            ],
-        )
-    except (OSError, ValueError, subprocess.CalledProcessError, yaml.YAMLError) as exc:
-        error(f"[error] tailnet SSH smoke failed: {exc}")
+        _wait_for_probe(ns, getenv_int("TAILNET_SSH_SMOKE_TIMEOUT_SECONDS", 900))
+    except (
+        OSError,
+        RuntimeError,
+        ValueError,
+        subprocess.CalledProcessError,
+        subprocess.TimeoutExpired,
+        yaml.YAMLError,
+    ) as exc:
+        details = str(exc)
+        if isinstance(exc, (subprocess.CalledProcessError, subprocess.TimeoutExpired)) and (stderr := exc.stderr):
+            if isinstance(stderr, bytes):
+                stderr = stderr.decode("utf-8", errors="replace")
+            details = f"{details}: {stderr.strip()}"
+        error(f"[error] tailnet SSH smoke failed: {details}")
         if created:
             run_command([*ns, "describe", "pods"], check=False)
         return 1

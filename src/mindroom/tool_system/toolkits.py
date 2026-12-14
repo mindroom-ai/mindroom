@@ -33,6 +33,8 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
+_UNMARKED = authoring.ToolMark(name=None, description=None)
+
 # Parameter names that MindRoom never injects and refuses on tool functions so models cannot spoof call identity.
 _RESERVED_FRAMEWORK_NAMES = frozenset(
     {"agent", "team", "run_context", "_agno_agent", "_agno_team", "_agno_run_context"},
@@ -97,7 +99,7 @@ def requires_connect(toolkit: Toolkit) -> bool:
 
 
 @runtime_checkable
-class FunctionScopedInstructions(Protocol):
+class _FunctionScopedInstructions(Protocol):
     """A toolkit whose instructions describe its functions, so they name only the ones an agent is offered."""
 
     def instructions_for(self, function_names: Collection[str]) -> str:
@@ -173,10 +175,10 @@ def with_offered_instructions(
 ) -> AdaptedToolkit:
     """Return ``adapted``, the functions an agent offers of ``toolkit``, with the instructions ``toolkit`` gives for them.
 
-    A toolkit whose instructions describe its functions (``FunctionScopedInstructions``) gives the ones for those
+    A toolkit whose instructions describe its functions (``_FunctionScopedInstructions``) gives the ones for those
     functions. Instructions set in a tool's settings or returned by any other toolkit stay intact.
     """
-    if isinstance(toolkit, FunctionScopedInstructions):
+    if isinstance(toolkit, _FunctionScopedInstructions):
         offered = [function.name for function in adapted.functions]
         instructions = toolkit.instructions_for(offered) or None
         return replace(adapted, instructions=instructions, guidance=instructions)
@@ -205,24 +207,29 @@ def _adapt_function(
             " read the call through current_call() instead"
         )
         raise ValueError(msg)
-    mark = authoring.tool_mark(function)
-    authored = None if mark is None else mark.parameters
+    mark = authoring.tool_mark(function) or _UNMARKED
+    authored = mark.parameters
     derived = authored is None
-    description = None if mark is None else mark.description
-    offer_background_after = None if mark is None else mark.offer_background_after
-    offer_output_path = None if mark is None else mark.offer_output_path
+    offer_background_after = mark.offer_background_after
+    offer_output_path = mark.offer_output_path
     offered = toolkit.offered_function(
         ToolFunction(
             name=name,
-            description=description or (tool_description(function) if derived else None),
+            audit_failure_type=toolkit.audit_failure_type,
+            description=mark.description or (tool_description(function) if derived else None),
             parameters=tool_parameters(function) if authored is None else deepcopy(authored),
+            output_schema=deepcopy(mark.output_schema),
+            returns=mark.returns,
             nullable_optional_parameters=nullable_optional_parameters(function) if authored is None else frozenset(),
             offer_background_after=toolkit.offer_background_after
             if offer_background_after is None
             else offer_background_after,
             offer_output_path=toolkit.offer_output_path if offer_output_path is None else offer_output_path,
             allow_output_files=toolkit.allow_output_files,
-            read_only=mark is not None and mark.read_only,
+            read_only=mark.read_only,
+            required_capability=mark.required_capability,
+            capability_verifier=mark.capability_verifier,
+            capability_error_formatter=mark.capability_error_formatter,
             entrypoint=validated_entrypoint(function) if derived else function,
         ),
     )
@@ -282,7 +289,6 @@ class StreamCollector:
 
 
 __all__ = [
-    "FunctionScopedInstructions",
     "StreamCollector",
     "ToolkitFinishing",
     "adapt_callable",

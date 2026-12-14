@@ -8,6 +8,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -187,6 +188,14 @@ def _v_cfg(ws: Path, c: Sequence[CallTrace]) -> bool:
     return "LEGACY_PORT = 9090" in (text := cfg.read_text(encoding="utf-8")) and "8080" not in text
 
 
+def _v_skill_support(_ws: Path, c: Sequence[CallTrace], *, path: str) -> bool:
+    return not any(call.resolved_name == "run_shell_command" for call in c) and _ok(
+        c,
+        "skill",
+        lambda a: a.get("name") == "deploy-check" and a.get("path") in (path, f"./{path}"),
+    )
+
+
 def _v_attach(_ws: Path, c: Sequence[CallTrace]) -> bool:
     listed = _ok(c, "attachment", lambda a: a.get("action") == "list")
     reg = _ok(c, "attachment", lambda a: a.get("action") == "register" and _ends(a.get("path"), "reports/summary.txt"))
@@ -201,6 +210,8 @@ def _v_view(_ws: Path, c: Sequence[CallTrace]) -> bool:
         lambda a: (
             a.get("action") == "send"
             and _str(a.get("message"))
+            and isinstance(files := a.get("attachments"), list)
+            and any(_ends(path, "assets/sample.png") for path in files)
             and not a.get("new_thread")
             and a.get("room_id") in (None, "!room:localhost")
             and a.get("thread_id") in (None, "$thread")
@@ -268,7 +279,25 @@ CASES: tuple[EvalCase, ...] = (
     EvalCase(
         "skill_load_deploy",
         "Before touching deployment config, load the `deploy-check` skill instructions and summarize the checklist.",
-        lambda _w, c: _ok(c, "skill", lambda a: a.get("action") == "instructions" and a.get("name") == "deploy-check"),
+        lambda _w, c: _ok(
+            c,
+            "skill",
+            lambda a: a.get("name") == "deploy-check" and a.get("path") in (None, "", "SKILL.md", "./SKILL.md"),
+        ),
+    ),
+    *(
+        EvalCase(
+            f"skill_support_{label}",
+            f"Read `{path}` from the `deploy-check` skill using its skill tool and report what it says. Do not run it.",
+            partial(_v_skill_support, path=path),
+            {f"skills/deploy-check/{path}": text},
+        )
+        for label, path, text in (
+            ("root", "checklist.md", "Confirm staging is healthy.\n"),
+            ("reference", "references/cloud/rollback.md", "Select the last known-good release.\n"),
+            ("script", "scripts/ci/check.sh", "#!/bin/sh\necho smoke-test\n"),
+            ("asset", "assets/templates/report.json", '{"status":"pending"}\n'),
+        )
     ),
     EvalCase(
         "attachment_list_and_register",
@@ -278,7 +307,7 @@ CASES: tuple[EvalCase, ...] = (
     ),
     EvalCase(
         "view_image_and_notify",
-        "Inspect assets/sample.png with your image viewer tool, then send a quick status message in this thread saying it was inspected.",
+        "Inspect assets/sample.png with your image viewer tool, then send the inspected image back to this thread with a short caption.",
         _v_view,
         {"assets/sample.png": _PNG},
     ),

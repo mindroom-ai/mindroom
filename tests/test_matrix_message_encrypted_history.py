@@ -15,10 +15,14 @@ from nio.crypto import InboundGroupSession, OlmAccount, OutboundGroupSession
 from nio.durable import DurableSyncConfig
 
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
-from mindroom.event_journal import EventJournalStore
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.matrix._owned_session import MatrixCredentials, OwnedMatrixSession, open_owned_matrix_session
+from mindroom.matrix.event_types import STABLE_POLL_START_TYPE, UNSTABLE_POLL_START_TYPE
+from mindroom.matrix.polls import PollAnswer, PollStart, build_poll_edit_content, build_poll_start_content
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
-from tests.conftest import make_visible_message, serve_conversation_reader
+from tests.polls.conftest import wire_event
+from tests.support.delivery import serve_conversation_reader
+from tests.support.turn_mocks import make_visible_message
 from tests.test_matrix_message_tool import _make_context
 
 if TYPE_CHECKING:
@@ -28,12 +32,12 @@ if TYPE_CHECKING:
 
 @dataclass
 class _HttpResponse:
-    payload: dict[str, Any]
+    payload: dict[str, Any] | list[dict[str, Any]]
     status: int = 200
     content_type: str = "application/json"
     content_disposition: None = None
 
-    async def json(self) -> dict[str, Any]:
+    async def json(self) -> dict[str, Any] | list[dict[str, Any]]:
         return json.loads(json.dumps(self.payload))
 
 
@@ -109,6 +113,8 @@ async def history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncItera
     async def transport(_client: nio.AsyncClient, method: str, path: str, *_args: object) -> _HttpResponse:
         parsed = urlparse(path)
         assert method == "GET"
+        if parsed.path.endswith("/state"):
+            return _HttpResponse([])
         assert parsed.path.endswith("/messages")
         query = parse_qs(parsed.query)
         assert query["dir"] == ["b"]
@@ -179,6 +185,52 @@ async def test_owned_room_read_decrypts_wire_history(history: _RoomHistory, scen
         assert payload["messages"][0]["timestamp"] == 2
         assert payload["messages"][0]["latest_event_id"] == "$edit"
     history.context.conversation_reader.read_strict.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event_type", [STABLE_POLL_START_TYPE, UNSTABLE_POLL_START_TYPE])
+@pytest.mark.parametrize("bundled", [False, True], ids=["timeline-edit", "bundled-edit"])
+async def test_room_read_shows_poll_roots_at_their_latest_revision(
+    history: _RoomHistory,
+    event_type: str,
+    bundled: bool,
+) -> None:
+    """The room sentinel discovers unedited and edited polls by their original event IDs."""
+    draft = PollStart("Lunch?", (PollAnswer("a", "Pizza"), PollAnswer("b", "Tacos")), event_type=event_type)
+    content = build_poll_start_content(draft)
+    plain = wire_event("$plain-poll", content, event_type=event_type, ts=1)
+    root = wire_event("$edited-poll", content, event_type=event_type, ts=2)
+    edit = wire_event(
+        "$edit",
+        build_poll_edit_content("$edited-poll", replace(draft, question="Dinner?")),
+        event_type=event_type,
+        ts=4,
+    )
+    older_edit = wire_event(
+        "$older-edit",
+        build_poll_edit_content("$edited-poll", replace(draft, question="Breakfast?")),
+        event_type=event_type,
+        ts=3,
+    )
+    history.wire = [older_edit, root, plain]
+    if bundled:
+        root["unsigned"] = {"m.relations": {"m.replace": edit}}
+    else:
+        history.wire.insert(0, edit)
+
+    payload = await history.read()
+
+    assert payload["status"] == "ok"
+    assert [(row["event_id"], row["latest_event_id"], row["timestamp"]) for row in payload["messages"]] == [
+        ("$plain-poll", "$plain-poll", 1),
+        ("$edited-poll", "$edit", 2),
+    ]
+    for row, question in zip(payload["messages"], ("Lunch?", "Dinner?"), strict=True):
+        event_id = row["event_id"]
+        assert row["body"] == (
+            f"[poll, disclosed, choose up to 1]\n{question}\n1. Pizza (ID: a)\n2. Tacos (ID: b)\n"
+            f'poll {event_id}; call polls(action="get", event_id={event_id!r}) for live status/tallies'
+        )
 
 
 @pytest.mark.asyncio

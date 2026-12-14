@@ -12,15 +12,25 @@ from typing import TYPE_CHECKING, Any, cast
 import nio
 import pytest
 
-from mindroom.constants import THREAD_SUMMARY_CONTENT_KEY
+from mindroom.constants import TURN_RESTRICTIONS_KEY
 from mindroom.custom_tools import matrix_message_idempotency as durable
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.delegation.lifecycle import child_run_context, start_child_turn
-from mindroom.matrix.state import MatrixState
+from mindroom.durable_write import write_json_file_durable
+from mindroom.file_locks import async_exclusive_file_lock
+from mindroom.matrix.state import matrix_state_for_runtime
+from mindroom.matrix_content_keys import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.tool_system.runtime_context import tool_runtime_context
-from tests.conftest import make_latest_thread_event_id_mock, make_thread_reply_lookup
+from mindroom.turn_restrictions import (
+    _MALFORMED_TURN_RESTRICTIONS,
+    AUTOMATION_WRITE_CAPABILITY,
+    SLACK_WRITE_CAPABILITY,
+    GitHubPRScope,
+    TurnRestrictions,
+)
 from tests.identity_helpers import entity_ids
 from tests.matrix_state_helpers import save_matrix_state
+from tests.support.delivery import make_latest_thread_event_id_mock, make_thread_reply_lookup
 from tests.test_background_delegation import _prepared_child
 from tests.test_matrix_agent_discovery import context as context  # noqa: PLC0414
 
@@ -101,30 +111,58 @@ async def test_repeated_key_replays_first_event(
     assert next(iter(transport.events.values()))["content"]["body"].endswith("first")
 
 
+@pytest.mark.parametrize("pending", [False, True], ids=["completed", "pending"])
 async def test_a_replayed_threaded_send_does_not_resolve_its_thread_again(
     context: ToolRuntimeContext,
     transport: MatrixTransport,
+    *,
+    pending: bool,
 ) -> None:
-    """A replay returns its receipt from local storage, without asking Matrix about the thread again."""
+    """A prepared send can replay into the active thread without resolving its target again."""
     context = replace(context, relations=make_thread_reply_lookup("$reply-in-thread:localhost", "$root:localhost"))
     lookups = cast("AsyncMock", context.relations.runtime.client.room_get_event)
+    transport.lose_response = pending
     with tool_runtime_context(context):
-        first, second = [
-            json.loads(
-                await MatrixMessageTools().matrix_message(
-                    action="send",
-                    message="into the thread",
-                    thread_id="$reply-in-thread:localhost",
-                    idempotency_key="threaded",
-                ),
-            )
-            for _ in range(2)
-        ]
-    assert first["status"] == "ok"
-    assert first["thread_id"] == "$root:localhost"
-    assert second == first
-    assert len(transport.attempts) == 1
+        first = json.loads(
+            await MatrixMessageTools().matrix_message(
+                action="send",
+                message="into the thread",
+                thread_id="$reply-in-thread:localhost",
+                idempotency_key="threaded",
+            ),
+        )
+    replying = replace(context, target=context.target.with_thread_root("$root:localhost"), _matrix_reply_available=True)
+    with tool_runtime_context(replying):
+        second = json.loads(await MatrixMessageTools().matrix_message(action="send", idempotency_key="threaded"))
+    assert first["status"] == ("error" if pending else "ok")
+    assert second["status"] == "ok"
+    assert second["thread_id"] == "$root:localhost"
+    assert len(transport.events) == 1
+    assert len(transport.attempts) == (2 if pending else 1)
+    if not pending:
+        assert second == first
     lookups.assert_awaited_once()
+
+
+async def test_rejected_same_thread_send_leaves_key_available(
+    context: ToolRuntimeContext,
+    transport: MatrixTransport,
+) -> None:
+    """Reject before preparing anything, so the same key can be used for a different destination."""
+    with tool_runtime_context(replace(context, _matrix_reply_available=True)):
+        tool = MatrixMessageTools()
+        refused = json.loads(await tool.matrix_message(action="send", message="duplicate", idempotency_key="key"))
+        assert refused["status"] == "error"
+        assert "normal response" in refused["message"]
+        assert not transport.attempts
+
+        sent = json.loads(
+            await tool.matrix_message(action="send", message="separate", new_thread=True, idempotency_key="key"),
+        )
+    assert sent["status"] == "ok"
+    assert sent["thread_id"] == sent["event_id"]
+    [event] = transport.events.values()
+    assert event["content"]["body"] == "separate"
 
 
 @pytest.mark.parametrize("failure", ["transport", "receipt", "receipt_fsync"])
@@ -135,7 +173,7 @@ async def test_retry_after_uncertain_delivery_preserves_payload(
     failure: str,
 ) -> None:
     """Lost acknowledgement or receipt cannot create a second transport event."""
-    original_write = durable.write_json_file_durable
+    original_write = write_json_file_durable
 
     def fail_receipt(path: Path, payload: object, **kwargs: Any) -> None:  # noqa: ANN401
         completed = any(row["event_id"] is not None for row in cast("dict", payload)["sends"].values())
@@ -306,7 +344,7 @@ async def test_completed_receipts_expire_but_pending_sends_do_not(
         first = json.loads(
             await MatrixMessageTools().matrix_message(action="send", message="first", idempotency_key="retention"),
         )
-        monkeypatch.setattr(durable.time, "time", lambda: now + 9 * 86400)
+        monkeypatch.setattr(time, "time", lambda: now + 9 * 86400)
         second = json.loads(
             await MatrixMessageTools().matrix_message(action="send", message="second", idempotency_key="retention"),
         )
@@ -434,7 +472,7 @@ async def test_claim_denies_room_the_requester_has_not_joined(
 
 async def test_room_alias_reuses_receipt(context: ToolRuntimeContext, transport: MatrixTransport) -> None:
     """Room names and resolved IDs must address the same receipt scope."""
-    state = MatrixState()
+    state = matrix_state_for_runtime(context.runtime_paths)
     state.add_room("lobby", room_id=context.room_id, alias="#lobby:localhost", name="Lobby")
     save_matrix_state(state, context.runtime_paths)
     with tool_runtime_context(context):
@@ -556,7 +594,7 @@ async def test_alias_revocation_while_waiting_for_lock_fails_closed(
 ) -> None:
     """A queued send must resolve aliases from the authorization snapshot after locking."""
     context.config.authorization.aliases = {"@alice:localhost": ["@bridge_alice:localhost"]}
-    original_lock = durable.async_exclusive_file_lock
+    original_lock = async_exclusive_file_lock
 
     @asynccontextmanager
     async def revoke_alias_after_lock(path: Path) -> AsyncIterator[None]:
@@ -579,7 +617,7 @@ async def test_pending_write_uncertainty_prevents_retry_transport(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A visible pending row must be durably reaffirmed before any retry can send it."""
-    original_write = durable.write_json_file_durable
+    original_write = write_json_file_durable
     pending_rows: list[dict[str, Any]] = []
 
     def fail_durability(path: Path, payload: object, **kwargs: Any) -> None:  # noqa: ANN401
@@ -655,14 +693,22 @@ async def test_keyed_new_thread_with_title_replays_identically_without_duplicate
     assert notice[THREAD_SUMMARY_CONTENT_KEY]["pinned"] is True
 
 
-async def test_keyed_new_thread_with_title_recovers_after_lost_root_response(
+@pytest.mark.parametrize("mode", ["legacy-unrestricted", "legacy-restricted", "explicit-null", "malformed", "current"])
+async def test_keyed_title_retains_original_and_retry_denials(
+    mode: str,
     context: ToolRuntimeContext,
     transport: MatrixTransport,
     thread_summary_baselines: _ThreadSummaryBaselines,
 ) -> None:
-    """Retrying after a lost root response without repeating title still pins the stored title once."""
+    """A pending title keeps both turns' denials, including across root receipt compaction."""
+    initial_context = context
+    restricted = mode in {"legacy-restricted", "current"}
+    if restricted:
+        scope = GitHubPRScope("source", context.requester_id, context.agent_name, context.room_id, "$thread", "a" * 64)
+        policy = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope)
+        initial_context = replace(context, turn_restrictions=policy)
     transport.lose_response = True
-    with tool_runtime_context(context):
+    with tool_runtime_context(initial_context):
         first = json.loads(
             await MatrixMessageTools().matrix_message(
                 action="send",
@@ -672,8 +718,18 @@ async def test_keyed_new_thread_with_title_recovers_after_lost_root_response(
                 idempotency_key="titled-retry",
             ),
         )
-        assert first["status"] == "error"
-        assert len(transport.events) == 1
+    assert first["status"] == "error"
+    assert len(transport.events) == 1
+    path = _receipt_store_path(context)
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    [pending] = saved["sends"].values()
+    if mode.startswith("legacy-"):
+        pending.pop("title_turn_restrictions", None)
+    elif mode in {"explicit-null", "malformed"}:
+        pending["title_turn_restrictions"] = None if mode == "explicit-null" else "invalid"
+    path.write_text(json.dumps(saved), encoding="utf-8")
+    retry = TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY})) if restricted else TurnRestrictions()
+    with tool_runtime_context(replace(context, turn_restrictions=retry)):
         second = json.loads(
             await MatrixMessageTools().matrix_message(
                 action="send",
@@ -695,7 +751,24 @@ async def test_keyed_new_thread_with_title_recovers_after_lost_root_response(
     assert len(transport.events) == 2
     assert len(transport.attempts) == 3
     assert thread_summary_baselines.count(context.room_id, second["thread_id"]) == 1
-    assert transport.attempts[2]["content"][THREAD_SUMMARY_CONTENT_KEY]["summary"] == "🚀 Ship"
+    title_content = transport.attempts[2]["content"]
+    assert title_content[THREAD_SUMMARY_CONTENT_KEY]["summary"] == "🚀 Ship"
+    assert transport.attempts[0]["content"].get(TURN_RESTRICTIONS_KEY) == (
+        {"denied": [AUTOMATION_WRITE_CAPABILITY]} if restricted else None
+    )
+    assert transport.attempts[1]["content"] == transport.attempts[0]["content"]
+    [row] = json.loads(path.read_text(encoding="utf-8"))["sends"].values()
+    assert row["payload"] is None
+    if restricted:
+        assert row["title_turn_restrictions"] == {"denied": [AUTOMATION_WRITE_CAPABILITY]}
+        expected = {"denied": [AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY]}
+    elif mode in {"explicit-null", "malformed"}:
+        assert "title_turn_restrictions" in row
+        expected = _MALFORMED_TURN_RESTRICTIONS.to_dict()
+    else:
+        assert "title_turn_restrictions" not in row
+        expected = None
+    assert title_content.get(TURN_RESTRICTIONS_KEY) == expected
 
 
 def _receipt_store_path(context: ToolRuntimeContext) -> Path:
@@ -792,7 +865,7 @@ async def test_keyed_title_retry_deduplicates_after_lost_title_ack_and_record_fa
     assert thread_summary_baselines.count(context.room_id, first["thread_id"]) == 1
 
     # Case 2: record_title fails on disk; retry deduplicates the notice and persists the same title_event_id.
-    original_write = durable.write_json_file_durable
+    original_write = write_json_file_durable
     failed_title_write = False
 
     def fail_title_receipt_write(path: Path, payload: object, **kwargs: Any) -> None:  # noqa: ANN401
@@ -889,6 +962,7 @@ async def test_untitled_receipts_omit_title_fields_for_v1_rollback_compatibility
         pending_row = next(iter(json.loads(state_path.read_text(encoding="utf-8"))["sends"].values()))
         assert "title" not in pending_row
         assert "title_event_id" not in pending_row
+        assert "title_turn_restrictions" not in pending_row
 
         completed = json.loads(
             await MatrixMessageTools().matrix_message(action="send", message="plain", idempotency_key="untitled"),
@@ -897,6 +971,7 @@ async def test_untitled_receipts_omit_title_fields_for_v1_rollback_compatibility
         completed_row = next(iter(json.loads(state_path.read_text(encoding="utf-8"))["sends"].values()))
         assert "title" not in completed_row
         assert "title_event_id" not in completed_row
+        assert "title_turn_restrictions" not in completed_row
 
 
 async def test_subagent_cannot_replay_keyed_send_to_inherited_thread(

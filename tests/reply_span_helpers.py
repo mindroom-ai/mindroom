@@ -9,9 +9,11 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from mindroom import reply_lifecycle as rl
-from mindroom.event_journal import ApprovalContinuation, DeliveryStage, EventClass, EventKind, InboundEvent, replies
+from mindroom.event_journal import replies
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.replies import PreparedReplyRow, ReplyRowRequest
 from mindroom.final_delivery import Failed
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import AGENT_PLACEHOLDER, Presentation, Segment, encode_presentation
 from mindroom.reply_scope import ReplyRuntime, SpanHandle, initial_write
 from mindroom.response_sources import ResponseSources
@@ -22,7 +24,8 @@ if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager
 
     from mindroom.delivery_gateway import DeliveryGateway, FinalDeliveryRequest
-    from mindroom.event_journal import PrincipalStore
+    from mindroom.event_journal.approval_continuations import ApprovalContinuation
+    from mindroom.event_journal.store import PrincipalStore
     from mindroom.final_delivery import FinalDeliveryOutcome
     from mindroom.message_target import MessageTarget
     from mindroom.reply_turn.request import ResponseRequest

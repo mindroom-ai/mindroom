@@ -15,8 +15,8 @@ from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.oauth import microsoft as microsoft_oauth
 from mindroom.oauth.credential_lifecycle import oauth_account_label
 from mindroom.oauth.microsoft import (
-    ACCOUNT_LOOKUP_TIMEOUT_SECONDS,
-    GRAPH_ME_URL,
+    _ACCOUNT_LOOKUP_TIMEOUT_SECONDS,
+    _GRAPH_ME_URL,
     microsoft_oauth_provider,
     microsoft_oauth_providers,
 )
@@ -56,7 +56,7 @@ def _answer_account_lookup(
     monkeypatch.setattr(
         microsoft_oauth,
         "_account_lookup_client",
-        lambda: httpx.Client(transport=httpx.MockTransport(record), timeout=ACCOUNT_LOOKUP_TIMEOUT_SECONDS),
+        lambda: httpx.Client(transport=httpx.MockTransport(record), timeout=_ACCOUNT_LOOKUP_TIMEOUT_SECONDS),
     )
 
 
@@ -203,8 +203,8 @@ def test_shared_client_config_keeps_the_provider_callback(tmp_path: Path) -> Non
 
 
 def test_account_lookup_uses_one_bounded_request_without_redirects() -> None:
-    assert GRAPH_ME_URL == "https://graph.microsoft.com/v1.0/me"
-    assert ACCOUNT_LOOKUP_TIMEOUT_SECONDS == 5.0
+    assert _GRAPH_ME_URL == "https://graph.microsoft.com/v1.0/me"
+    assert _ACCOUNT_LOOKUP_TIMEOUT_SECONDS == 5.0
     client = _REAL_ACCOUNT_LOOKUP_CLIENT()
     try:
         assert client.timeout == httpx.Timeout(5.0)
@@ -234,7 +234,7 @@ def test_exchange_labels_the_account_from_graph(
     result = _exchange(runtime_paths)
 
     [lookup] = account_lookups
-    assert lookup.url.copy_with(query=None) == httpx.URL(GRAPH_ME_URL)
+    assert lookup.url.copy_with(query=None) == httpx.URL(_GRAPH_ME_URL)
     assert lookup.headers["authorization"] == "Bearer graph-access"
     stored = microsoft_oauth_provider("microsoft_files").token_result_with_safe_claims(result).token_data
     assert oauth_account_label(stored) == label

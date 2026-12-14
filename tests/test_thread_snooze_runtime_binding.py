@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -14,9 +15,10 @@ import pytest
 from mindroom.bot import AgentBot
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.constants import EXACT_MENTIONS_KEY
-from mindroom.hooks.sender import build_hook_message_sender
+from mindroom.constants import EXACT_MENTIONS_KEY, TURN_RESTRICTIONS_KEY
+from mindroom.hooks.sender import send_hook_message
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
+from mindroom.matrix.provenance import OutboundProvenance, TurnOutput, stamped
 from mindroom.orchestration.thread_snooze_runtime import ThreadSnoozeRuntimeCoordinator
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.thread_snooze import Snooze, SnoozeUnavailableError
@@ -28,14 +30,15 @@ from mindroom.thread_tags import (
     ThreadTagsState,
 )
 from mindroom.thread_utils import history_mentioned_user_ids
-from tests.conftest import (
+from mindroom.turn_restrictions import ALL_CAPABILITIES, TurnRestrictions
+from tests.identity_helpers import entity_ids
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
-    orchestrator_runtime_paths,
     runtime_paths_for,
     test_runtime_paths,
 )
-from tests.identity_helpers import entity_ids
+from tests.support.config_reload import orchestrator_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -501,6 +504,31 @@ async def test_reads_without_a_joined_bot_find_no_snooze(tmp_path: Path) -> None
 
 
 @pytest.mark.asyncio
+async def test_due_snooze_notifies_after_draft_only_reopen(tmp_path: Path) -> None:
+    """A provenance-only removal is not a resolved tag and must not suppress the wake notice."""
+    router = _bot(ROOM)
+    coordinator = _coordinator(_config(tmp_path), {"router": router})
+    coordinator.observe_state_event(ROOM, _snooze_source())
+    runtime = coordinator._runtime
+    runtime._clock = lambda: UNTIL
+
+    removal = {TURN_RESTRICTIONS_KEY: TurnRestrictions(no_tools=True).to_dict()}
+    with (
+        patch(f"{_MODULE}.get_thread_tag_content", new=AsyncMock(side_effect=[_snooze_source()["content"], removal])),
+        patch(f"{_MODULE}.get_thread_tags", new=AsyncMock(return_value=_tag_state())),
+        patch(
+            f"{_MODULE}.remove_thread_tag",
+            new=AsyncMock(return_value=ThreadTagsState(room_id=ROOM, thread_root_id=ROOT)),
+        ) as remove,
+    ):
+        await runtime._wake_due()
+
+    remove.assert_awaited_once()
+    router.hook_context.send_message.assert_awaited_once()
+    assert _tracked(coordinator) == {}
+
+
+@pytest.mark.asyncio
 async def test_due_snooze_in_a_room_every_bot_left_is_dropped_after_one_pass(tmp_path: Path) -> None:
     """A due snooze in a room no bot is joined to is dropped at once: no retry, no clear, no message."""
     router = _bot()
@@ -671,6 +699,7 @@ async def test_send_ended_mentions_only_the_snoozer_and_wakes_no_agent(tmp_path:
         trigger_dispatch=False,
         mentions=[PERSON],
         wake_mentioned=False,
+        provenance=TurnOutput(TurnRestrictions(frozenset({ALL_CAPABILITIES}))),
     )
     code.hook_context.send_message.assert_not_awaited()
 
@@ -685,6 +714,7 @@ async def test_send_ended_mentions_only_the_snoozer_and_wakes_no_agent(tmp_path:
         trigger_dispatch=False,
         mentions=[],
         wake_mentioned=False,
+        provenance=TurnOutput(TurnRestrictions(frozenset({ALL_CAPABILITIES}))),
     )
 
 
@@ -754,15 +784,19 @@ async def test_wake_message_is_an_ordinary_text_message(tmp_path: Path) -> None:
         _client: object,
         _room_id: str,
         content: dict[str, Any],
+        *,
+        provenance: OutboundProvenance,
         **_kwargs: object,
     ) -> DeliveredMatrixEvent:
-        sent.append(content)
-        return DeliveredMatrixEvent(event_id="$wake", content_sent=content)
+        wire = stamped(content, provenance)
+        sent.append(wire)
+        return DeliveredMatrixEvent(event_id="$wake", content_sent=wire)
 
     conversation_reader = make_conversation_reader_mock()
     conversation_reader.latest_thread_event_id = AsyncMock(return_value="$latest")
     router = _bot(ROOM)
-    router.hook_context.send_message = build_hook_message_sender(
+    router.hook_context.send_message = partial(
+        send_hook_message,
         MagicMock(),
         config,
         runtime_paths,
@@ -779,6 +813,7 @@ async def test_wake_message_is_an_ordinary_text_message(tmp_path: Path) -> None:
     assert content["m.relates_to"]["rel_type"] == "m.thread"
     assert content["m.relates_to"]["event_id"] == ROOT
     assert content["io.mindroom.wake_mentioned"] is False
+    assert content[TURN_RESTRICTIONS_KEY] == {"denied": [ALL_CAPABILITIES]}
 
 
 @pytest.mark.asyncio
@@ -793,15 +828,19 @@ async def test_wake_message_note_cannot_mention_the_room_or_an_agent(tmp_path: P
         _client: object,
         _room_id: str,
         content: dict[str, Any],
+        *,
+        provenance: OutboundProvenance,
         **_kwargs: object,
     ) -> DeliveredMatrixEvent:
-        sent.append(content)
-        return DeliveredMatrixEvent(event_id="$wake", content_sent=content)
+        wire = stamped(content, provenance)
+        sent.append(wire)
+        return DeliveredMatrixEvent(event_id="$wake", content_sent=wire)
 
     conversation_reader = make_conversation_reader_mock()
     conversation_reader.latest_thread_event_id = AsyncMock(return_value="$latest")
     router = _bot(ROOM)
-    router.hook_context.send_message = build_hook_message_sender(
+    router.hook_context.send_message = partial(
+        send_hook_message,
         MagicMock(),
         config,
         runtime_paths,
@@ -852,6 +891,7 @@ def test_thread_tag_state_event_parses_as_unknown_event() -> None:
 async def test_decrypted_thread_tag_event_is_ignored() -> None:
     """Only clear state events count: a decrypted look-alike or a non-state event is not a snooze."""
     bot = MagicMock()
+    bot.orchestrator.reactive_triggers.observe_state_event = AsyncMock()
     room = nio.MatrixRoom(ROOM, "@mindroom_router:localhost")
     observe = bot.orchestrator.thread_snooze.observe_state_event
 
@@ -869,6 +909,7 @@ async def test_decrypted_thread_tag_event_is_ignored() -> None:
 async def test_thread_tag_callback_never_raises_into_nio() -> None:
     """A failure while indexing a live tag event is logged, never raised into nio's callback loop."""
     bot = MagicMock()
+    bot.orchestrator.reactive_triggers.observe_state_event = AsyncMock()
     bot.orchestrator.thread_snooze.observe_state_event.side_effect = RuntimeError("boom")
 
     room = nio.MatrixRoom(ROOM, "@mindroom_router:localhost")

@@ -24,7 +24,12 @@ from .principal_rows import PrincipalRows
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
-    from mindroom.tool_approval_grants import ApprovalGrant, ApprovalGrantRevocation, ApprovalGrantScope
+    from mindroom.tool_approval_grants import (
+        ApprovalGrant,
+        ApprovalGrantRevocation,
+        ApprovalGrantScope,
+        ScheduledCallBinding,
+    )
 
     from .approval_calls import BackgroundApprovalDecision, CallKey, DecisionStatus
     from .approval_cards import (
@@ -40,11 +45,12 @@ if TYPE_CHECKING:
     from .scheduled_approvals import (
         ScheduledApprovalArmState,
         ScheduledCall,
-        ScheduledCallBinding,
         ScheduledCallClaim,
         ScheduledCallOutcome,
         ScheduledCallRefusal,
     )
+
+__all__ = ["ApprovalStore"]
 
 _DEFAULT_ROOM_CARD_LIMIT = 256
 
@@ -275,6 +281,10 @@ class ApprovalStore(PrincipalRows):
         """Return the card one Matrix event shows, if it shows one."""
         return await self._read(approval_cards.card_for_event, room_id=room_id, card_event_id=card_event_id)
 
+    async def approval_card_for_delivery(self, *, delivery_id: str) -> ApprovalCardView | None:
+        """Return the card one delivery carries, if it carries one."""
+        return await self._read(approval_cards.card_for_delivery, delivery_id=delivery_id)
+
     async def pending_approval_room_ids(self) -> tuple[str, ...]:
         """Return every current room where this principal still owns a live request card."""
         return await self._read(approval_cards.pending_room_ids)
@@ -318,6 +328,20 @@ class ApprovalStore(PrincipalRows):
     async def approval_continuation(self, approval_id: str) -> ApprovalContinuation | None:
         """Return one principal-owned paused run by its stable identity."""
         return await self._read(approval_continuations.get, approval_id=approval_id)
+
+    async def checkpoint_memory_exposures(
+        self,
+        continuation: ApprovalContinuation,
+        exposures: tuple[tuple[str, str], ...],
+        destination: str,
+    ) -> bool:
+        """Checkpoint a resumed reply's memory only while its span still owns this generation."""
+        return await self._write(
+            approval_continuations.checkpoint_memory_exposures,
+            continuation,
+            exposures,
+            destination,
+        )
 
     async def claim_approval_resume(
         self,

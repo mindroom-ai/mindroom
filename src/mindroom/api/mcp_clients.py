@@ -22,6 +22,8 @@ if TYPE_CHECKING:
     from mindroom.mcp_gateway.oauth import GatewayOAuthProvider
     from mindroom.mcp_gateway.types import GatewayOwner
 
+__all__ = ["client_routes"]
+
 
 class _ClientRuntime(Protocol):
     @property

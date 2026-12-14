@@ -13,7 +13,10 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig
 from mindroom.config.plugin import PluginEntryConfig
-from mindroom.hooks import EVENT_TOOL_AFTER_CALL, EVENT_TOOL_BEFORE_CALL, HookBindings, HookRegistry, hook
+from mindroom.hooks.context import HookBindings
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_TOOL_AFTER_CALL, EVENT_TOOL_BEFORE_CALL
 from mindroom.llm.runs import RunStatus
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.runtime import register_background_runtime
@@ -28,7 +31,7 @@ from tests.turn_model_helpers import turn_model
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.hooks import ToolAfterCallContext, ToolBeforeCallContext
+    from mindroom.hooks.context import ToolAfterCallContext, ToolBeforeCallContext
 
 
 @pytest.mark.asyncio

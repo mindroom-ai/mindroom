@@ -6,9 +6,9 @@ import contextlib
 import json
 from typing import TYPE_CHECKING, Any
 
+import httpx
 import pytest
 
-import mindroom.tool_system.sandbox_proxy as sandbox_proxy_module
 import mindroom.workers.runtime as workers_runtime_module
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
@@ -22,7 +22,7 @@ from mindroom.workers.models import ConfiguredWorkerBackend, WorkerHandle, Worke
 from mindroom.workers.runtime import bind_worker_launch_config_source
 from tests.agent_tool_helpers import blocking_entrypoint
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import make_conversation_reader_mock, make_relation_lookup
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -224,7 +224,7 @@ def test_calls_outside_a_matrix_turn_share_the_worker_manager_of_calls_inside_on
     config = _config(runtime_paths)
     recorded = _install_fake_backend(monkeypatch, backend)
     sent: list[tuple[str, dict[str, Any]]] = []
-    monkeypatch.setattr(sandbox_proxy_module.httpx, "Client", _recording_client_class(captured_calls=sent))
+    monkeypatch.setattr(httpx, "Client", _recording_client_class(captured_calls=sent))
     add = _calculator_add(runtime_paths, config)
 
     with bind_worker_launch_config_source(lambda: config):
@@ -267,7 +267,7 @@ def test_a_turn_built_before_a_reload_launches_its_worker_from_the_applied_confi
         runtime_paths,
     )
     recorded = _install_fake_backend(monkeypatch, backend)
-    monkeypatch.setattr(sandbox_proxy_module.httpx, "Client", _recording_client_class())
+    monkeypatch.setattr(httpx, "Client", _recording_client_class())
     old_turn_add = _calculator_add(runtime_paths, old_config)
     applied = _AppliedConfig(old_config)
 
@@ -296,7 +296,7 @@ def test_a_dedicated_call_without_an_applied_config_fails_before_reaching_a_work
     runtime_paths = _runtime(tmp_path, "docker")
     config = _config(runtime_paths)
     recorded = _install_fake_backend(monkeypatch, "docker")
-    monkeypatch.setattr(sandbox_proxy_module.httpx, "Client", _recording_client_class())
+    monkeypatch.setattr(httpx, "Client", _recording_client_class())
 
     with pytest.raises(WorkerBackendError, match="applied config"):
         _calculator_add(runtime_paths, config)(1, 2)

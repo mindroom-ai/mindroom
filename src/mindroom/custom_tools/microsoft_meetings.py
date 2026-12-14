@@ -34,6 +34,8 @@ if TYPE_CHECKING:
     from mindroom.custom_tools.microsoft_graph import GraphSession
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
+__all__ = ["MicrosoftMeetingsTools"]
+
 _ReadAction = Literal["find", "list_transcripts", "get_transcript"]
 
 _TOOL_NAME = "microsoft_meetings"

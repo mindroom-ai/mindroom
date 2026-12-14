@@ -12,22 +12,22 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.providers.cache_ladder import (
     MESSAGE_RUNG_COUNT,
+    contains_cache_marker,
     mark_last_tool,
     mark_message_cache_rungs,
     prompt_cache_control,
 )
+from mindroom.providers.names import is_openrouter_anthropic_model
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
 __all__ = [
-    "contains_cache_marker",
     "openrouter_prompt_cache_control",
     "request_kwargs_with_prompt_cache",
     "takes_automatic_markers",
 ]
 
-_ANTHROPIC_MODEL_PREFIXES = ("anthropic/", "~anthropic/")
 _SYSTEM_ROLES = frozenset({"system", "developer"})
 # Roles whose non-empty string content is sent as a text part on the automatic cache path.
 _TEXT_PART_ROLES = frozenset({"user", "assistant", "tool"})
@@ -40,7 +40,7 @@ def openrouter_prompt_cache_control(
     extended_cache_time: bool,
 ) -> dict[str, str] | None:
     """Return the breakpoint marker for an Anthropic-routed model, or None when caching does not apply."""
-    if not cache_system_prompt or not model_id.startswith(_ANTHROPIC_MODEL_PREFIXES):
+    if not cache_system_prompt or not is_openrouter_anthropic_model(model_id):
         return None
     return prompt_cache_control(extended_cache_time=extended_cache_time)
 
@@ -67,15 +67,6 @@ def _with_text_part_content(message: dict[str, Any]) -> dict[str, Any]:
     if message.get("role") not in _TEXT_PART_ROLES or not isinstance(content, str) or not content:
         return message
     return {**message, "content": [{"type": "text", "text": content}]}
-
-
-def contains_cache_marker(value: object) -> bool:
-    """Return whether ``value`` holds an authored ``cache_control``, which turns the automatic markers off."""
-    if isinstance(value, dict):
-        return "cache_control" in value or any(contains_cache_marker(item) for item in value.values())
-    if isinstance(value, list):
-        return any(contains_cache_marker(item) for item in value)
-    return False
 
 
 def takes_automatic_markers(request_kwargs: dict[str, Any]) -> bool:

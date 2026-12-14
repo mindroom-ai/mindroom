@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING
 
 from mindroom.background_tasks import run_blocking_until_complete
-from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.failure_text import failure_text
 from mindroom.history.compaction import (
     ConversationChangedError,
@@ -18,9 +19,16 @@ from mindroom.history.compaction import (
 )
 from mindroom.history.native import (
     configure_native_history,
-    latest_answer_used_native_compaction,
+    latest_native_settings,
     native_history_route,
+    warm_native_basis,
     with_native_history,
+)
+from mindroom.history.native_checkpoint import (
+    client_compaction_due,
+    frame_static_tokens,
+    pending_idle_compaction_is_current,
+    prepare_native_before_reply,
 )
 from mindroom.history.policy import (
     classify_compaction_decision,
@@ -40,6 +48,7 @@ from mindroom.history.request_size import RequestSize, request_sizer
 from mindroom.history.storage import (
     read_scope_state,
     set_force_compaction,
+    set_pending_idle_compaction,
     update_pruned_tool_outputs,
 )
 from mindroom.history.summarizer import load_summarizer
@@ -77,18 +86,19 @@ from mindroom.history.types import (
 from mindroom.llm.prompt_cache import PromptCacheState, PromptCacheStatus
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.timing import timed
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Awaitable, Callable, Iterator, Sequence
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.history.request_size import RequestFrame, RequestSizer
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.history.summary_fork import SummaryFork
-    from mindroom.history.types import CompactionLifecycle, CompactionOutcome, NativeHistory
+    from mindroom.history.types import CompactionLifecycle, CompactionOutcome, NativeHistory, PendingIdleCompaction
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelIdentity, ModelProvider, ModelRequest
     from mindroom.llm.runs import AnyRunRecord
@@ -96,8 +106,32 @@ if TYPE_CHECKING:
     from mindroom.session_storage.types import ConversationSession
     from mindroom.timing import DispatchPipelineTiming
 
+__all__ = [
+    "PreparedScopeHistory",
+    "compact_scope_now",
+    "compaction_failure_reason",
+    "finalize_history_preparation",
+    "history_budget_for_runs",
+    "note_prepared_history_timing",
+    "prepare_scope_history",
+    "run_scope_compaction_with_lifecycle",
+    "scope_fork_from_warm_frame",
+    "suppress_missing_window_compaction_warning",
+    "try_tier1_prune",
+]
 
 logger = get_logger(__name__)
+_QUIET_MISSING_WINDOW_MODELS: ContextVar[frozenset[str]] = ContextVar("quiet_missing_window", default=frozenset())
+
+
+@contextmanager
+def suppress_missing_window_compaction_warning(model_name: str) -> Iterator[None]:
+    """Silence the implicit missing-window warning for this model without changing compaction policy."""
+    token = _QUIET_MISSING_WINDOW_MODELS.set(_QUIET_MISSING_WINDOW_MODELS.get() | {model_name})
+    try:
+        yield
+    finally:
+        _QUIET_MISSING_WINDOW_MODELS.reset(token)
 
 
 def _remember_scope_frame(
@@ -109,7 +143,7 @@ def _remember_scope_frame(
         return
     session_id = scope_context.session.session_id if scope_context.session is not None else scope_context.session_id
     remember_fork_frame(
-        warm_frame_key(scope_context.storage.path, scope_context.scope, session_id),
+        warm_frame_key(scope_context.storage.identity_key, scope_context.scope, session_id),
         with_native_history(frame.template, native_history),
         frame.system_messages,
     )
@@ -122,17 +156,20 @@ async def _build_scope_fork(
     plan: ResolvedHistoryExecutionPlan,
     session: ConversationSession,
     runs: Sequence[AnyRunRecord],
+    *,
+    fork_only: bool = False,
+    native_basis: str | None = None,
 ) -> SummaryFork | None:
     if not runs or plan.compaction_context_window is None:
         return None
-    if template.native_compaction is not None or latest_answer_used_native_compaction(runs):
+    if native_basis is None and (template.native_compaction is not None or latest_native_settings(runs) is not None):
         logger.info(
             "Compaction fork skipped",
             session_id=session.session_id,
             scope=owner_scope(session).key,
-            model_name=plan.compaction_model_name,
+            model_name=plan.active_model_name if fork_only else plan.compaction_model_name,
             mid_turn=False,
-            compaction_strategy="xml",
+            compaction_strategy="skipped" if fork_only else "xml",
             fork_skip_reason="native_compaction_active",
         )
         return None
@@ -147,6 +184,7 @@ async def _build_scope_fork(
         summary=session.summary,
         runs=runs,
         pruned_tool_outputs=read_scope_state(session).pruned_tool_output_map(),
+        native_basis=native_basis,
     )
 
 
@@ -183,6 +221,7 @@ class _ScopeCompactionLifecycleResult:
 
     outcome: CompactionOutcome | None
     reply_outcome: CompactionReplyOutcome
+    failure_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -202,6 +241,7 @@ class PreparedScopeHistory:
     # The size of the provisional first request, when no compaction rewrote the history it holds.
     request_size: RequestSize | None = None
     pruned_tool_output_version: int = PRUNED_TOOL_OUTPUT_VERSION
+    max_persisted_messages: int | None = None
 
 
 async def _sized_without_held_updates(
@@ -241,28 +281,66 @@ async def _sized_without_held_updates(
     return fresh_size, fresh_decision
 
 
-async def _size_tier1_trial(
+async def try_tier1_prune(
+    *,
     sizer: RequestSizer,
+    storage: ConversationStore,
+    session: ConversationSession,
+    visible_runs: Sequence[AnyRunRecord],
+    add_ids: tuple[str, ...],
     trial_request: ModelRequest,
     before: RequestSize,
-    original: CompactionDecision,
-    decide: Callable[..., CompactionDecision],
-    *,
     sizing_basis: tuple[ModelRequest, RequestSize],
-) -> tuple[RequestSize, CompactionDecision] | None:
-    trial = await asyncio.to_thread(sizer.size_after_pruning, *sizing_basis, trial_request)
-    decision = decide(request_tokens=trial.tokens, allow_native_compaction=False)
-    target = original.target_tokens
-    assert target is not None  # Automatic required compaction always has a trigger or limit target.
-    if decision.mode == "required" or not tier1_pruning_avoids_compaction(
+    target_tokens: int,
+    limit_tokens: int | None,
+    pruned_tool_output_version: int,
+    avoided_log_message: str,
+    storage_error_message: str,
+    accept: Callable[[RequestSize], bool] | None = None,
+    run_id: str | None = None,
+) -> RequestSize | None:
+    """Trial a tier-1 tool-output projection against ``sizing_basis``, persist accepted marks, and return its size.
+
+    The trial always disables provider-native compaction on ``trial_request`` because sticky placeholders rewrite
+    earlier turns. Storage failures are non-fatal and decline pruning so the caller can fall back to compaction.
+    """
+    pruned_request = replace(trial_request, native_compaction=None)
+    base_request, base_size = sizing_basis
+    trial = await asyncio.to_thread(sizer.size_after_pruning, base_request, base_size, pruned_request)
+    if not tier1_pruning_avoids_compaction(
         before_tokens=before.tokens,
         effective_after_tokens=trial.tokens,
-        target_tokens=target,
-        limit_tokens=original.limit_tokens,
+        target_tokens=target_tokens,
+        limit_tokens=limit_tokens,
         allows_prefix_mutation=before.cache.allows_prefix_mutation,
     ):
         return None
-    return trial, replace(decision, reason="pruned_tool_outputs")
+    if accept is not None and not accept(trial):
+        return None
+    update = partial(
+        update_pruned_tool_outputs,
+        session=session,
+        add_ids=add_ids,
+        live_ids=live_tool_output_ids(visible_runs),
+        pruned_tool_output_version=pruned_tool_output_version,
+    )
+    try:
+        await run_session_storage_operation(lambda: storage, update, session_id=session.session_id)
+    except Exception:
+        log_kwargs: dict[str, object] = {"scope": owner_scope(session).key, "exc_info": True}
+        if run_id is not None:
+            log_kwargs["run_id"] = run_id
+        logger.warning(storage_error_message, **log_kwargs)
+        return None
+    log_tool_output_pruning(
+        avoided_log_message,
+        owner_scope(session).key,
+        len(add_ids),
+        before.tokens,
+        trial.tokens,
+        before.cache,
+    )
+    return trial
 
 
 @dataclass(frozen=True, slots=True)
@@ -285,28 +363,45 @@ async def _size_scope_replay(
     static_tokens: int,
     allow_tool_output_pruning: bool,
     pruned_tool_output_version: int,
+    max_persisted_messages: int | None = None,
+    defer_client_compaction: bool = True,
+    initial_size: tuple[ModelRequest, RequestSize] | None = None,
 ) -> _SizedScopeReplay:
     """Size the provisional request, committing only the tool-output projections it will send."""
     session = scope_context.session
     assert session is not None
     execution_plan = resolved_inputs.execution_plan
-    project = partial(prompt_visible_history, session, resolved_inputs.history_settings)
+    project = partial(
+        prompt_visible_history,
+        session,
+        resolved_inputs.history_settings,
+        max_messages=max_persisted_messages,
+    )
     request = partial(frame.request, summary=session.summary)
-    probe_request = request(history=project(), native=native_history)
-    # Large provider projections spend seconds in tokenizers that release the GIL.
-    request_size = await asyncio.to_thread(sizer.size, probe_request)
+    if initial_size is not None:
+        probe_request, request_size = initial_size
+    else:
+        probe_request = request(history=project(), native=native_history)
+        # Large provider projections spend seconds in tokenizers that release the GIL.
+        request_size = await asyncio.to_thread(sizer.size, probe_request)
     # Both pruning passes measure savings from the same unpruned request and its usage evidence.
     sizing_basis = (probe_request, request_size)
     native_route = native_history_route(native_history)
     can_prune = (
         resolved_inputs.history_settings.replays_whole_history
+        and max_persisted_messages is None
         and not state.force_compact_before_next_run
         and can_prune_tool_outputs(sizer.model, probe_request, session.runs, allowed=allow_tool_output_pruning)
     )
     pruned = state.pruned_tool_output_map()
 
-    async def persist(ids: tuple[str, ...]) -> dict[str, int]:
-        return await run_session_storage_operation(
+    if (
+        can_prune
+        and native_route is None
+        and request_size.cache.is_cold
+        and (ids := select_cold_turn_prune_ids(visible_runs, already_pruned=pruned))
+    ):
+        pruned = await run_session_storage_operation(
             lambda: scope_context.storage,
             partial(
                 update_pruned_tool_outputs,
@@ -315,17 +410,11 @@ async def _size_scope_replay(
                 live_ids=live_tool_output_ids(visible_runs),
                 pruned_tool_output_version=pruned_tool_output_version,
             ),
+            session_id=session.session_id,
         )
-
-    if (
-        can_prune
-        and native_route is None
-        and request_size.cache.is_cold
-        and (ids := select_cold_turn_prune_ids(visible_runs, already_pruned=pruned))
-    ):
-        pruned = await persist(ids)
         probe_request = request(history=project(), native=native_history)
-        sized = await asyncio.to_thread(sizer.size_after_pruning, *sizing_basis, probe_request)
+        base_request, base_size = sizing_basis
+        sized = await asyncio.to_thread(sizer.size_after_pruning, base_request, base_size, probe_request)
         log_tool_output_pruning(
             "Cold-turn tool output pruning",
             scope_context.scope.key,
@@ -341,9 +430,19 @@ async def _size_scope_replay(
         plan=execution_plan,
         force_compact_before_next_run=state.force_compact_before_next_run,
         summary_request_tokens=static_tokens + summary_tokens,
-        # Only an active native route compacts between the trigger and the limit; without one, text compaction must.
         allow_native_compaction=native_route is not None,
     )
+    if native_route is not None and sizer.model.capabilities.native_compaction_client_triggered:
+        trigger = execution_plan.trigger_tokens
+        # Native gets first use of the original prefix, even if the reply would exceed the limit.
+        if defer_client_compaction or trigger is None or request_size.tokens <= trigger:
+            return _SizedScopeReplay(
+                probe_request,
+                native_history,
+                request_size,
+                decide(request_tokens=request_size.tokens),
+            )
+        decide = partial(decide, allow_native_compaction=False)
     request_size, compaction_decision = await _sized_without_held_updates(
         sizer,
         probe_request,
@@ -359,27 +458,128 @@ async def _size_scope_replay(
         trial_map = {**dict.fromkeys(ids, pruned_tool_output_version), **pruned}
         trial_native = native_history.without_native_compaction() if native_history is not None else None
         trial_request = request(history=project(pruned_tool_outputs=trial_map), native=trial_native)
-        trial = await _size_tier1_trial(
-            sizer,
-            trial_request,
-            request_size,
-            compaction_decision,
-            decide,
+        target = compaction_decision.target_tokens
+        assert target is not None  # Automatic required compaction always has a trigger or limit target.
+        accepted_decision: CompactionDecision | None = None
+
+        def accept_pre_reply(trial: RequestSize) -> bool:
+            nonlocal accepted_decision
+            decision = decide(request_tokens=trial.tokens, allow_native_compaction=False)
+            if decision.mode == "required":
+                return False
+            accepted_decision = replace(decision, reason="pruned_tool_outputs")
+            return True
+
+        pruned_size = await try_tier1_prune(
+            sizer=sizer,
+            storage=scope_context.storage,
+            session=session,
+            visible_runs=visible_runs,
+            add_ids=ids,
+            trial_request=trial_request,
+            before=request_size,
             sizing_basis=sizing_basis,
+            target_tokens=target,
+            limit_tokens=compaction_decision.limit_tokens,
+            pruned_tool_output_version=pruned_tool_output_version,
+            avoided_log_message="Tier-1 pre-compaction tool output pruning avoided LLM compaction",
+            storage_error_message="Could not persist pre-reply tool output pruning",
+            accept=accept_pre_reply,
         )
-        if trial is not None:
-            await persist(ids)
-            sized, compaction_decision = trial
-            log_tool_output_pruning(
-                "Tier-1 pre-compaction tool output pruning avoided LLM compaction",
-                scope_context.scope.key,
-                len(ids),
-                request_size.tokens,
-                sized.tokens,
-                request_size.cache,
-            )
-            return _SizedScopeReplay(trial_request, trial_native, sized, compaction_decision)
+        if pruned_size is not None:
+            assert accepted_decision is not None
+            return _SizedScopeReplay(trial_request, trial_native, pruned_size, accepted_decision)
     return _SizedScopeReplay(probe_request, native_history, request_size, compaction_decision)
+
+
+def _record_pending_idle_compaction(
+    storage: ConversationStore,
+    session: ConversationSession,
+    pending: PendingIdleCompaction | None,
+    lifecycle: CompactionLifecycle | None,
+) -> None:
+    if pending is None or lifecycle is None:
+        return
+    clear = partial(set_pending_idle_compaction, session=session, pending=None, expected_id=pending.id)
+
+    async def on_delivered() -> None:
+        try:
+            await run_session_storage_operation(lambda: storage, clear, session_id=session.session_id)
+        except Exception:
+            logger.exception("Could not clear delivered idle compaction entry", session_id=session.session_id)
+
+    lifecycle.record_idle(pending, on_delivered)
+
+
+async def _maybe_run_on_demand_native_compaction(
+    *,
+    scope_context: ScopeSessionContext,
+    sizer: RequestSizer,
+    frame: RequestFrame,
+    execution_plan: ResolvedHistoryExecutionPlan,
+    visible_runs: list[AnyRunRecord],
+    sized: _SizedScopeReplay,
+    configure_native: Callable[..., NativeHistory | None],
+    size_replay: Callable[..., Awaitable[_SizedScopeReplay]],
+    compaction_lifecycle: CompactionLifecycle | None,
+) -> tuple[list[AnyRunRecord], _SizedScopeReplay, CompactionReplyOutcome]:
+    """Attempt on-demand native compaction before reply when due, returning refreshed runs, sizing, and reply outcome."""
+    if not client_compaction_due(sizer.model, sized.request, sized.size.tokens, sized.decision.trigger_tokens):
+        return visible_runs, sized, "none"
+    attempt = await prepare_native_before_reply(
+        scope_context,
+        sizer,
+        frame,
+        execution_plan,
+        visible_runs,
+        sized.request,
+    )
+    if attempt is None:
+        refreshed = await size_replay(
+            visible_runs=visible_runs,
+            native_history=sized.native_history,
+            defer_client_compaction=False,
+            initial_size=(sized.request, sized.size),
+        )
+        return visible_runs, refreshed, "none"
+    session = scope_context.session
+    assert session is not None
+    summary_before = session.summary
+    prefix_tokens, compact_native = attempt
+
+    async def compact(
+        progress: _Progress | None,
+        complete: _Complete,
+        _on_model_attempt: Callable[[str], None],
+    ) -> CompactionOutcome:
+        return await compact_native(progress, complete)
+
+    native_result = await run_scope_compaction_with_lifecycle(
+        mode="auto",
+        session_id=scope_context.session_id,
+        scope=scope_context.scope,
+        execution_plan=execution_plan,
+        history_budget=execution_plan.trigger_tokens,
+        current_history_tokens=prefix_tokens,
+        runs_before=len(visible_runs),
+        compaction_lifecycle=compaction_lifecycle,
+        compact=compact,
+    )
+    updated_runs = scope_visible_runs(session)
+    updated_native = configure_native(session=session, runs=updated_runs)
+    unchanged = (
+        native_result.outcome is None
+        and session.summary == summary_before
+        and updated_native == sized.native_history
+        and updated_runs == visible_runs
+    )
+    refreshed = await size_replay(
+        visible_runs=updated_runs,
+        native_history=updated_native,
+        defer_client_compaction=False,
+        initial_size=(sized.request, sized.size) if unchanged else None,
+    )
+    return updated_runs, refreshed, native_result.reply_outcome
 
 
 @timed("system_prompt_assembly.history_prepare.scope_history")
@@ -396,6 +596,7 @@ async def prepare_scope_history(
     allow_native_compaction: bool,
     allow_tool_output_pruning: bool = True,
     pruned_tool_output_version: int = PRUNED_TOOL_OUTPUT_VERSION,
+    max_persisted_messages: int | None = None,
 ) -> PreparedScopeHistory:
     """Prepare durable scope history before final replay planning; ``sizer`` sizes the run's requests.
 
@@ -405,26 +606,34 @@ async def prepare_scope_history(
     model = sizer.model
     execution_plan = resolved_inputs.execution_plan
     # Encoding a long prompt would stall the replies sharing the event loop.
-    static_tokens = await asyncio.to_thread(model.request_tokens, frame.request())
+    static_tokens, policy_static_tokens = await asyncio.to_thread(frame_static_tokens, model, frame)
+    persisted_replay_disabled = max_persisted_messages is not None and max_persisted_messages <= 0
+    whole_history_allowed = max_persisted_messages is None
+    native_allowed = allow_native_compaction and whole_history_allowed and not frame.request().has_ephemeral_messages
     configure_native = partial(
         configure_native_history,
         model,
         plan=execution_plan,
         history_settings=resolved_inputs.history_settings,
-        allowed=allow_native_compaction,
-        static_tokens=static_tokens,
+        allowed=native_allowed,
+        static_tokens=policy_static_tokens,
     )
-    if scope_context is None or scope_context.session is None:
+    if persisted_replay_disabled or scope_context is None or scope_context.session is None:
         native_history = configure_native(session=None, runs=())
-        _remember_scope_frame(scope_context, frame, native_history)
+        if not persisted_replay_disabled:
+            _remember_scope_frame(scope_context, frame, native_history)
         return PreparedScopeHistory(
             session=None,
             resolved_inputs=resolved_inputs,
-            compaction_decision=CompactionDecision(mode="none", reason="missing_session"),
+            compaction_decision=CompactionDecision(
+                mode="none",
+                reason="scheduled_history_disabled" if persisted_replay_disabled else "missing_session",
+            ),
             native_history=native_history,
             model=model,
             static_tokens=static_tokens,
             pruned_tool_output_version=pruned_tool_output_version,
+            max_persisted_messages=None if persisted_replay_disabled else max_persisted_messages,
         )
 
     session = scope_context.session
@@ -435,25 +644,40 @@ async def prepare_scope_history(
     state = await run_session_storage_operation(
         lambda: scope_context.storage,
         partial(_prepare_scope_state_for_run, session=session, execution_plan=execution_plan),
+        session_id=session.session_id,
     )
+    _record_pending_idle_compaction(scope_context.storage, session, state.pending_idle_compaction, compaction_lifecycle)
     visible_runs = scope_visible_runs(session)
+    configure_native = partial(
+        configure_native,
+        allowed=native_allowed and not state.force_compact_before_next_run,
+    )
     native_history = configure_native(session=session, runs=visible_runs)
-    if state.force_compact_before_next_run and native_history is not None:
-        native_history = native_history.without_native_compaction()
-    sized = await _size_scope_replay(
+    size_replay = partial(
+        _size_scope_replay,
         sizer,
         frame,
         scope_context=scope_context,
         state=state,
-        visible_runs=visible_runs,
         resolved_inputs=resolved_inputs,
-        native_history=native_history,
         static_tokens=static_tokens,
-        allow_tool_output_pruning=allow_tool_output_pruning,
+        allow_tool_output_pruning=allow_tool_output_pruning and whole_history_allowed,
         pruned_tool_output_version=pruned_tool_output_version,
+        max_persisted_messages=max_persisted_messages,
+    )
+    sized = await size_replay(visible_runs=visible_runs, native_history=native_history)
+    visible_runs, sized, compaction_reply_outcome = await _maybe_run_on_demand_native_compaction(
+        scope_context=scope_context,
+        sizer=sizer,
+        frame=frame,
+        execution_plan=execution_plan,
+        visible_runs=visible_runs,
+        sized=sized,
+        configure_native=configure_native,
+        size_replay=size_replay,
+        compaction_lifecycle=compaction_lifecycle,
     )
     native_history, request_size, compaction_decision = sized.native_history, sized.size, sized.decision
-    compaction_reply_outcome: CompactionReplyOutcome = "none"
     _remember_scope_frame(scope_context, frame, native_history)
     logger.info(
         "History preparation check",
@@ -539,6 +763,7 @@ async def prepare_scope_history(
         # A compaction rewrote the history that request held.
         request_size=request_size if compaction_decision.mode != "required" else None,
         pruned_tool_output_version=pruned_tool_output_version,
+        max_persisted_messages=max_persisted_messages,
     )
 
 
@@ -548,14 +773,22 @@ async def _clear_manual_compaction_request(
     session: ConversationSession,
     state: HistoryScopeState,
 ) -> None:
-    """Clear the manual compaction request this run read in ``state``, if it read one.
+    """Clear the manual compaction request this run read in ``state``, if it is still the queued request.
 
-    The request is one flag, so a request written after this run read it clears with it.
+    The flag, focus, and intent id clear together only when the stored row still matches ``state``, so a newer
+    request queued while compaction was in flight is preserved.
     """
     if state.force_compact_before_next_run:
         await run_session_storage_operation(
             lambda: storage,
-            partial(set_force_compaction, session=session, forced=False),
+            partial(
+                set_force_compaction,
+                session=session,
+                forced=False,
+                expected_intent_id=state.compaction_intent_id,
+                expected_focus=state.compaction_focus,
+            ),
+            session_id=session.session_id,
         )
 
 
@@ -587,20 +820,7 @@ async def compact_scope_now(
         history_settings=inputs.history_settings,
         model=model,
     )
-    plan = inputs.execution_plan
-    frame = lookup_fork_frame(warm_frame_key(context.storage.path, context.scope, session.session_id))
-    fork = (
-        await _build_scope_fork(
-            request_sizer(model, config, plan.active_model_name),
-            frame[0],
-            frame[1],
-            plan,
-            session,
-            runs,
-        )
-        if frame is not None
-        else None
-    )
+    fork = await scope_fork_from_warm_frame(context, inputs, model=model, config=config, runs=runs)
     await _compact_stored_scope(
         context,
         inputs,
@@ -618,7 +838,58 @@ async def compact_scope_now(
     return False
 
 
+async def scope_fork_from_warm_frame(
+    context: ScopeSessionContext,
+    inputs: HistoryPreparationInputs,
+    *,
+    model: ModelProvider,
+    config: Config,
+    runs: Sequence[AnyRunRecord],
+    fork_only: bool = False,
+) -> SummaryFork | None:
+    """Build the same stored-history fork for manual and idle compaction when a recent frame exists."""
+    session = context.session
+    if session is None:
+        return None
+    frame = lookup_fork_frame(warm_frame_key(context.storage.identity_key, context.scope, session.session_id))
+    if frame is None:
+        return None
+    template, system_messages = frame
+    plan = inputs.execution_plan
+    native_basis = None
+    if fork_only:
+        # Idle compaction never uses the separately configured XML compaction model.
+        window = config.get_model_context_window(plan.active_model_name) or plan.replay_window_tokens
+        plan = replace(plan, compaction_context_window=window)
+        if template.native_compaction is not None:
+            native_basis = await asyncio.to_thread(
+                warm_native_basis,
+                model,
+                template,
+                system_messages,
+                session,
+                runs,
+                inputs,
+            )
+    return await _build_scope_fork(
+        request_sizer(model, config, plan.active_model_name),
+        template,
+        system_messages,
+        plan,
+        session,
+        runs,
+        fork_only=fork_only,
+        native_basis=native_basis,
+    )
+
+
 def _manual_summary_cap(runs: Sequence[AnyRunRecord], limit: int, identity: ModelIdentity) -> int:
+    """Bound a stored summary to half the usable window and the budget left by the last static prompt."""
+    return min(limit // 2, history_budget_for_runs(runs, limit, identity))
+
+
+def history_budget_for_runs(runs: Sequence[AnyRunRecord], limit: int, identity: ModelIdentity) -> int:
+    """Return the replay limit less the last known static prompt size for this model."""
     for run in reversed(runs):
         if (run.model, run.model_provider) != (identity.id, identity.provider):
             continue
@@ -627,13 +898,21 @@ def _manual_summary_cap(runs: Sequence[AnyRunRecord], limit: int, identity: Mode
                 "prepared_context": {"tokens": int(total)},
                 "compaction": {"replay_plan": {"estimated_tokens": int(history)}},
             } if type(total) is int and type(history) is int and 0 <= history <= total:
-                return min(limit // 2, max(0, limit - (total - history)))
-    return limit // 2
+                return max(0, limit - (total - history))
+    return max(0, limit)
 
 
 type _Progress = Callable[[CompactionLifecycleProgress], Awaitable[None]]
 type _Complete = Callable[[CompactionOutcome], Awaitable[CompactionOutcome]]
-type _ScopeCompactor = Callable[[_Progress | None, _Complete], Awaitable[CompactionOutcome | None]]
+type _ScopeCompactor = Callable[
+    [_Progress | None, _Complete, Callable[[str], None]],
+    Awaitable[CompactionOutcome | None],
+]
+
+
+def compaction_failure_reason(error: BaseException) -> str:
+    """Return a short, redacted reason safe for lifecycle notices and the continuing model."""
+    return " ".join(redact_sensitive_text(failure_text(error), max_length=400).split()) or type(error).__name__
 
 
 async def run_scope_compaction_with_lifecycle(
@@ -670,10 +949,12 @@ async def run_scope_compaction_with_lifecycle(
     # Later events carry back the handle start returned, so they are reported only when it returned one.
     notices = lifecycle if notice_event_id is not None else None
 
-    # Progress events report the model that actually served each persisted
-    # chunk, so failure notices after a fallback switch name the fallback
-    # instead of the configured primary.
+    # Report the model that actually ran even if its chunk failed before any progress could be committed.
     serving_summary_model = execution_plan.compaction_model_name
+
+    def on_model_attempt(model_name: str) -> None:
+        nonlocal serving_summary_model
+        serving_summary_model = model_name
 
     async def _fail(status: CompactionLifecycleStatus, failure_reason: str) -> None:
         failure = CompactionLifecycleFailure(
@@ -684,14 +965,12 @@ async def run_scope_compaction_with_lifecycle(
             summary_model=serving_summary_model,
             status=status,
             duration_ms=_elapsed_ms(compaction_start),
-            failure_reason=redact_sensitive_text(failure_reason),
+            failure_reason=failure_reason,
             history_budget_tokens=history_budget,
         )
         await notify(notices, f"failure:{status}", lambda lifecycle: lifecycle.complete_failure(failure))
 
     async def _progress(event: CompactionLifecycleProgress) -> None:
-        nonlocal serving_summary_model
-        serving_summary_model = event.summary_model
         event = replace(event, notice_event_id=notice_event_id, duration_ms=_elapsed_ms(compaction_start))
         await notify(notices, "progress", lambda lifecycle: lifecycle.progress(event))
 
@@ -705,27 +984,29 @@ async def run_scope_compaction_with_lifecycle(
         return outcome
 
     try:
-        outcome = await compact(_progress if lifecycle is not None else None, _complete)
+        outcome = await compact(_progress if notices is not None else None, _complete, on_model_attempt)
     except asyncio.CancelledError as error:
         # A cancel cuts the compaction short; it did not fail. An automatic one rides on its reply, whose ending
         # already tells it was cut short, so its entry stays running. A manual notice has no other ending.
         if not completed_successfully and mode == "manual":
-            await _fail("failed", failure_text(error))
+            await _fail("failed", compaction_failure_reason(error))
         raise
     except Exception as error:
-        status = "timeout" if is_summary_timeout(error) else "failed"
-        await _fail(status, failure_text(error))
+        status: CompactionLifecycleStatus = "timeout" if is_summary_timeout(error) else "failed"
+        reason = compaction_failure_reason(error)
+        await _fail(status, reason)
         logger.exception(
             "Compaction failed; continuing without compaction",
             session_id=session_id,
             scope=scope.key,
             mode=mode,
         )
-        return _ScopeCompactionLifecycleResult(outcome=None, reply_outcome=status)
+        return _ScopeCompactionLifecycleResult(outcome=None, reply_outcome=status, failure_reason=reason)
 
     if outcome is None:
-        await _fail("failed", "No compactable history remained.")
-        return _ScopeCompactionLifecycleResult(outcome=None, reply_outcome="failed")
+        reason = "No compactable history remained."
+        await _fail("failed", reason)
+        return _ScopeCompactionLifecycleResult(outcome=None, reply_outcome="failed", failure_reason=reason)
 
     return _ScopeCompactionLifecycleResult(outcome=outcome, reply_outcome="success")
 
@@ -772,7 +1053,11 @@ async def _compact_stored_scope(
     storage, session, plan = context.storage, context.session, resolved_inputs.execution_plan
     assert session is not None
 
-    async def compact(progress: _Progress | None, complete: _Complete) -> CompactionOutcome | None:
+    async def compact(
+        progress: _Progress | None,
+        complete: _Complete,
+        on_model_attempt: Callable[[str], None],
+    ) -> CompactionOutcome | None:
         async def clear_and_complete(outcome: CompactionOutcome) -> CompactionOutcome:
             await _clear_manual_compaction_request(storage=storage, session=session, state=state)
             return await complete(outcome)
@@ -782,14 +1067,19 @@ async def _compact_stored_scope(
                 storage=storage,
                 session=session,
                 mode=state.compaction_mode,
-                summarizer=load_summarizer(
+                summarizer=await asyncio.to_thread(
+                    load_summarizer,
                     plan,
                     resolved_inputs.history_settings,
                     config=config,
                     runtime_paths=runtime_paths,
+                    execution_identity=context.execution_identity,
+                    active_model=model,
                     session_id=session.session_id,
                     scope=owner_scope(session),
                     on_usage=scope_usage_recorder(storage, session.session_id),
+                    focus=state.compaction_focus,
+                    on_model_attempt=on_model_attempt,
                 ),
                 available_history_budget=history_budget,
                 max_summary_tokens=max_summary_tokens,
@@ -842,7 +1132,16 @@ def finalize_history_preparation(
     resolved_inputs = prepared_scope_history.resolved_inputs
     history_settings = resolved_inputs.history_settings
     execution_plan = resolved_inputs.execution_plan
-    if execution_plan.automatic_compaction and execution_plan.unavailable_reason is not None:
+    quiet_missing_window = (
+        execution_plan.unavailable_reason == "no_context_window"
+        and not execution_plan.explicit_compaction_model
+        and execution_plan.compaction_model_name in _QUIET_MISSING_WINDOW_MODELS.get()
+    )
+    if (
+        execution_plan.automatic_compaction
+        and execution_plan.unavailable_reason is not None
+        and not quiet_missing_window
+    ):
         logger.warning(
             "Compaction unavailable for this run",
             compaction_model=execution_plan.compaction_model_name,
@@ -862,6 +1161,7 @@ def finalize_history_preparation(
             session=session,
             history_settings=history_settings,
             model=model,
+            max_messages=prepared_scope_history.max_persisted_messages,
         )
         request_size = prepared_scope_history.request_size
         estimated: int | None = None
@@ -956,12 +1256,27 @@ def _prepare_scope_state_for_run(
 ) -> HistoryScopeState:
     state = read_scope_state(session)
     if state.force_compact_before_next_run and not execution_plan.text_compaction_available:
-        set_force_compaction(storage, session=session, forced=False)
-        state = replace(state, force_compact_before_next_run=False)
+        set_force_compaction(
+            storage,
+            session=session,
+            forced=False,
+            expected_intent_id=state.compaction_intent_id,
+            expected_focus=state.compaction_focus,
+        )
+        state = replace(
+            state,
+            force_compact_before_next_run=False,
+            compaction_focus=None,
+            compaction_intent_id=None,
+        )
         logger.warning(
             "Forced compaction skipped because text compaction is unavailable",
             session_id=session.session_id,
             scope=owner_scope(session).key,
             reason=describe_compaction_unavailability(execution_plan),
         )
+    pending = state.pending_idle_compaction
+    if pending is not None and not pending_idle_compaction_is_current(storage, session, pending):
+        set_pending_idle_compaction(storage, session=session, pending=None, expected_id=pending.id)
+        state = replace(state, pending_idle_compaction=None)
     return state

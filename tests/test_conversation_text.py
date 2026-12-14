@@ -5,14 +5,16 @@ from __future__ import annotations
 import pytest
 
 from mindroom.agent_loop.tools import media_follow_up
-from mindroom.constants import HOOK_SOURCE_RUN_METADATA_KEY, TURN_INTENT_RUN_METADATA_KEY
 from mindroom.history.conversation_text import own_thread_message, thread_context_note, utterances
 from mindroom.history.summary_message import compaction_summary_message, mark_summary_follows
-from mindroom.hooks import EnrichmentItem, render_enrichment_block
+from mindroom.hooks.enrichment import render_enrichment_block
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.llm.media import Image
-from mindroom.llm.messages import Message, MessageMeta
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.prompt_message_tags import render_msg_tag
+from mindroom.run_metadata_keys import HOOK_SOURCE_RUN_METADATA_KEY, TURN_INTENT_RUN_METADATA_KEY
 
 
 def _run(*messages: Message, status: RunStatus = RunStatus.completed, **metadata: object) -> RunRecord:
@@ -140,6 +142,14 @@ def test_runtime_prompts_and_stopped_summaries_are_nobodys_words(
                 meta=MessageMeta(queued_message_notice=True),
             ),
             id="queued-message-notice",
+        ),
+        pytest.param(
+            Message(role="user", content="Collect the finished job.", meta=MessageMeta(runtime_event="wake")),
+            id="wake",
+        ),
+        pytest.param(
+            Message(role="user", content="Change course.", meta=MessageMeta(parent_steering=True)),
+            id="steering",
         ),
         # A turn without stored history keeps its own compaction summary among its messages.
         pytest.param(compaction_summary_message("Deployment started.", run_local=True), id="run-local-summary"),

@@ -23,22 +23,18 @@ A stage that rewrites every request it streams the same way, with no state of it
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import inspect
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from mindroom.llm.errors import ProviderError, incomplete_stream_error
-from mindroom.llm.messages import stable_serialize
 from mindroom.llm.provider import (
-    ReasoningDelta,
     ReportedUsage,
-    StreamProgress,
-    TextDelta,
-    ToolCallReady,
     TurnCompleted,
     UsageReported,
+    commits_attempt,
 )
+from mindroom.llm.request_identity import v2_digest
 from mindroom.llm.usage import add_usage
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 
@@ -56,7 +52,7 @@ if TYPE_CHECKING:
     )
     from mindroom.llm.usage import MessageMetrics
 
-__all__ = ["RequestProjection", "Retry", "WrappedProvider", "attempts", "commits_attempt", "with_carried_usage"]
+__all__ = ["RequestProjection", "Retry", "WrappedProvider", "attempts", "with_carried_usage"]
 
 type _Stage = Callable[[ModelProvider, ModelRequest], AsyncIterator[StreamEvent]]
 
@@ -108,6 +104,11 @@ class WrappedProvider:
         """The wrapped provider's recorded settings."""
         return self.inner.model_params
 
+    @property
+    def cache_route_key(self) -> str:
+        """The wrapped provider's configured cache route."""
+        return self.inner.cache_route_key
+
     def request_tokens(self, request: ModelRequest, *, start: int = 0) -> int:
         """Size the request the wrapped provider is sent, from the message that ``start`` names in ``request``."""
         projected = self._projected(request)
@@ -116,22 +117,24 @@ class WrappedProvider:
             start = next(index for index, message in enumerate(projected.messages) if message is answer)
         return self.inner.request_tokens(projected, start=start)
 
-    def context_key(self, request: ModelRequest) -> str:
+    def context_key(self, request: ModelRequest) -> str | None:
         """Identify the request the wrapped provider is sent, with what the projection reads besides it or adds to it.
 
         So usage a provider reported for a request sent with added messages never sizes one sent without them.
         """
         projected = self._projected(request)
-        pieces = [self.inner.context_key(projected)]
+        inner_key = self.inner.context_key(projected)
+        if inner_key is None:
+            return None
+        pieces: list[object] = [inner_key]
         if self.projection is not None and self.projection.inputs is not None:
-            pieces.append(stable_serialize(self.projection.inputs(self.inner)))
+            pieces.append(self.projection.inputs(self.inner))
         if len(projected.messages) != len(request.messages):
             own = {id(message) for message in request.messages}
             added = [[at, message.content] for at, message in enumerate(projected.messages) if id(message) not in own]
-            pieces.append(stable_serialize(added))
-        if len(pieces) == 1:
-            return pieces[0]
-        return hashlib.sha256("\0".join(pieces).encode("utf-8", "surrogatepass")).hexdigest()
+            if added:
+                pieces.append(added)
+        return inner_key if len(pieces) == 1 else v2_digest(pieces)
 
     def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         """Run the stage around the wrapped provider's stream."""
@@ -161,13 +164,11 @@ async def attempts(
     inner: ModelProvider,
     request: ModelRequest,
     retry: Callable[[ProviderError], Retry | None | Awaitable[Retry | None]],
-    *,
-    next_event: Callable[[AsyncIterator[StreamEvent]], Awaitable[StreamEvent]] = anext,
 ) -> AsyncIterator[StreamEvent]:
     """Stream ``request``, reissuing it as ``retry`` decides after a failure that came before the attempt committed.
 
     ``retry`` sees only the failures of attempts that committed nothing, and returns how to reissue the request, or
-    None to let the failure propagate; ``next_event`` reads each event, so a stage can bound the wait for it. A failed
+    None to let the failure propagate. A failed
     attempt's partial usage is settled before the retry, and the finished turn carries the failed attempts' usage.
     Once an attempt went without provider-encrypted replay state, every reissue goes without it too.
     An attempt whose stream ends without ``TurnCompleted`` ended before the provider finished the turn, on every
@@ -182,11 +183,7 @@ async def attempts(
         try:
             events = inner.stream(request)
             async with closing_async_stream(events):
-                while True:
-                    try:
-                        event = await next_event(events)
-                    except StopAsyncIteration:
-                        break
+                async for event in events:
                     usage.observe(event)
                     committed = committed or commits_attempt(event)
                     finished = finished or isinstance(event, TurnCompleted)
@@ -214,18 +211,6 @@ async def attempts(
         request = (
             replace(reissue.request, strip_encrypted_replay=True, retry_budget=budget) if stripped else reissue.request
         )
-
-
-def commits_attempt(event: StreamEvent) -> bool:
-    """Return whether a retry after this event could repeat work: output the caller received, or a hosted tool's run.
-
-    It decides for a failure the adapter raised and for a stage's own stall alike.
-    """
-    if isinstance(event, TextDelta | ReasoningDelta):
-        return bool(event.text)
-    if isinstance(event, StreamProgress):
-        return event.commits
-    return isinstance(event, ToolCallReady)
 
 
 def with_carried_usage(event: StreamEvent, carried: MessageMetrics | None) -> StreamEvent:

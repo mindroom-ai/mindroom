@@ -14,6 +14,8 @@ from mindroom.tool_system import media_transport
 from mindroom.tool_system.tool_function import read_tool_value
 from mindroom.tool_system.worker_proxy_client import to_json_compatible
 
+__all__ = ["serialize_worker_tool_result"]
+
 type _Media = Image | Audio | Video | File
 
 
@@ -89,5 +91,9 @@ def serialize_worker_tool_result(result: object) -> object:
             total += size
             prepared[field].append(item)
     return media_transport.encode_media_result(
-        replace(value, **{field: tuple(items) for field, items in prepared.items()}),
+        replace(
+            value,
+            structured_content=to_json_compatible(value.structured_content),
+            **{field: tuple(items) for field, items in prepared.items()},
+        ),
     )

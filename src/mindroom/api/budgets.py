@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from mindroom.api import config_lifecycle
+from mindroom.api.app_state import app_state
 from mindroom.api.auth import require_budget_service, verify_user
 from mindroom.budgets.monitor import BudgetMonitor, budget_user_id
 from mindroom.matrix_identifiers import is_concrete_matrix_user_id
@@ -73,7 +73,7 @@ def clear_service_user_cap(request: Request, user_id: str) -> Response:
 
 
 def _monitor(request: Request) -> BudgetMonitor:
-    return config_lifecycle.app_state(request.app).runtime.budget_monitor
+    return app_state(request.app).runtime.budget_monitor
 
 
 def _cap_target(request: Request, user_id: str) -> tuple[BudgetMonitor, str]:

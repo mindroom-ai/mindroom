@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import threading
 from dataclasses import replace
@@ -14,16 +15,20 @@ import pytest
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig, ModelConfig
+from mindroom.constants import subagent_sessions_dir
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation import sessions
 from mindroom.delegation.recovery import load_settled_subagent
 from mindroom.delegation.state import DelegationState
+from mindroom.durable_write import write_json_file_durable
 from mindroom.llm.runs import RunStatus
 from mindroom.response_turn import PausedAttempt
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.runtime import register_background_runtime
 from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.tool_environment import shell_scratch_scope
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
+from mindroom.tools.shell import shell_tools
 from tests.delegation_helpers import (
     ScriptedAgents,
     _delegate_runtime_context,
@@ -31,6 +36,7 @@ from tests.delegation_helpers import (
     _saved_approval_calls,
     approval_executor,
     default_delegation_executor,
+    direct_failure_text,
     respond,
     respond_team,
     resume,
@@ -44,6 +50,83 @@ from tests.tool_job_helpers import tool_job_runtime
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+
+@pytest.mark.asyncio
+async def test_followup_keeps_local_shell_scratch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A Matrix child gets a private shell scratch directory and a new parent build can still continue it."""
+    config = Config(
+        agents={"leader": AgentConfig(display_name="Leader", delegate_to=["leader"], tools=["shell"])},
+        defaults=DefaultsConfig(tools=[], allow_shell_without_worker=True),
+        models={"default": ModelConfig(provider="openai", id="gpt-6-astra")},
+        memory={"backend": "none"},
+    )
+    paths = _runtime_paths(tmp_path)
+    entity_ids(config, paths)
+    identity = replace(_identity(), transport_agent_name="leader")
+    child = ScriptedModel(
+        [
+            calls(tool_call("run_shell_command", "write", args='printf cobalt >"$TMPDIR/marker"')),
+            answer("First answer"),
+            calls(tool_call("run_shell_command", "read", args='cat "$TMPDIR/marker"')),
+            answer("Follow-up"),
+        ],
+    )
+    ScriptedAgents({"leader": child}).install(monkeypatch)
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+
+    def delegate() -> DelegateTools:
+        return DelegateTools(
+            "leader",
+            paths,
+            config,
+            agent_workspace_root_path(paths.storage_root, "leader"),
+            execution_identity=identity,
+            delegation_executor=default_delegation_executor(),
+        )
+
+    with tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=identity)):
+        first = await delegate().run_subagent(task="Remember cobalt")
+        assert isinstance(first, str)
+        match = re.search(r"Subagent ID: ([a-f0-9]{32})", first)
+        assert match, first
+        child_id = match.group(1)
+        scratch = subagent_sessions_dir(paths) / f"{child_id}.scratch"
+        assert (scratch / "marker").read_text() == "cobalt"
+        second = await delegate().continue_subagent(subagent_id=child_id, message="Recall the word")
+        assert isinstance(second, str)
+        assert "Follow-up" in second
+
+    assert not (tmp_path / "marker").exists()
+    assert os.environ["TMPDIR"] == str(tmp_path)
+    for request in (child.requests[0], child.requests[2]):
+        prompt = "\n".join(str(message.content) for message in request.messages if message.role == "system")
+        assert "not in the inherited Matrix conversation" in prompt
+        assert (
+            prompt.count(f"`TMPDIR` `{scratch}`; it survives continuations and is retained with the child session.")
+            == 1
+        )
+    [read] = [
+        message for message in child.requests[-1].messages if message.role == "tool" and message.tool_call_id == "read"
+    ]
+    assert "cobalt" in str(read.content)
+
+
+@pytest.mark.parametrize("placement", ["worker", "sandbox"])
+def test_child_scratch_does_not_replace_worker_tmpdir(tmp_path: Path, placement: str) -> None:
+    """Only a local unsandboxed shell launch applies the child's primary-owned scratch."""
+    scratch = tmp_path / "child"
+    worker_tmpdir = str(tmp_path / "worker")
+    toolkit = shell_tools()(
+        runtime_paths=_runtime_paths(tmp_path),
+        runs_in_worker=placement == "worker",
+        in_sandbox_request=placement == "sandbox",
+        sandbox=placement == "sandbox",
+    )
+    with shell_scratch_scope(scratch):
+        launch, _ = toolkit.command_launch("true", process_environ={"TMPDIR": worker_tmpdir})
+    assert launch.env["TMPDIR"] == worker_tmpdir
+    assert not scratch.exists()
 
 
 @pytest.mark.asyncio
@@ -101,8 +184,14 @@ async def test_followup_reuses_child_history_after_parent_reconstruction(  # noq
         )
         if not native:
             if name == "run_subagent":
-                return await toolkit.run_subagent(task=str(args["task"]), model=model)
-            return await toolkit.continue_subagent(subagent_id=str(args["subagent_id"]), message=str(args["message"]))
+                direct_result = await toolkit.run_subagent(task=str(args["task"]), model=model)
+            else:
+                direct_result = await toolkit.continue_subagent(
+                    subagent_id=str(args["subagent_id"]),
+                    message=str(args["message"]),
+                )
+            assert isinstance(direct_result, str)
+            return direct_result
         parent.turns = [calls(tool_call(name, "delegation", **args)), answer("Parent done")]
         leader.turns = [
             calls(tool_call("delegate_task_to_member", "member", member_id="leader", task="Work")),
@@ -207,7 +296,8 @@ async def test_followup_reuses_child_history_after_parent_reconstruction(  # noq
         delegation_executor=default_delegation_executor(),
     )
     with tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=foreign_identity)):
-        assert "not available" in await toolkit.continue_subagent(subagent_id=subagent_id, message="Leak the word")
+        result = await toolkit.continue_subagent(subagent_id=subagent_id, message="Leak the word")
+        assert "not available" in direct_failure_text(result)
     # A reload revokes the leader's own grant; the toolkit its earlier build made still lists it.
     reloaded = config.model_copy(deep=True)
     reloaded.agents["leader"].delegate_to = []
@@ -225,10 +315,8 @@ async def test_followup_reuses_child_history_after_parent_reconstruction(  # noq
             execution_identity=identity,
             delegation_executor=default_delegation_executor(),
         )
-        assert "no longer an allowed target" in await toolkit.continue_subagent(
-            subagent_id=subagent_id,
-            message="Again",
-        )
+        result = await toolkit.continue_subagent(subagent_id=subagent_id, message="Again")
+        assert "no longer an allowed target" in direct_failure_text(result)
 
 
 @pytest.mark.asyncio
@@ -245,7 +333,7 @@ async def test_cancellation_during_direct_reservation_settles_claim(
     paths = _runtime_paths(tmp_path)
     entity_ids(config, paths)
     started, release = threading.Event(), threading.Event()
-    write = sessions.write_json_file_durable
+    write = write_json_file_durable
 
     def blocked_write(*args: object, **kwargs: object) -> None:
         started.set()

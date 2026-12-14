@@ -1,4 +1,4 @@
-"""Build-time shell window bindings for the standard agent CLI."""
+"""Shell window bindings and tool eligibility for the standard agent CLI."""
 
 from __future__ import annotations
 
@@ -6,9 +6,11 @@ import functools
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
+from mindroom.agent_cli.context import PYTHON_CLI_NOTE
 from mindroom.agent_cli.lifetime import current_cli_lifetime
 from mindroom.agent_cli.shell_access import minimal_shell_problems
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
+from mindroom.nested_callability import inline_nested_callable
 from mindroom.tool_system.agent_tool_calls import cli_dispatch_active
 from mindroom.tool_system.tool_function import CONFIRMATION_GATES
 
@@ -17,15 +19,22 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.tool_system.tool_function import AdaptedToolkit
+    from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
 
-__all__ = ["STANDARD_CLI_NOTE", "standard_cli_eligible", "wrap_native_shell_window"]
+__all__ = ["STANDARD_CLI_NOTE", "cli_callable", "standard_cli_eligible", "wrap_native_shell_window"]
 
-STANDARD_CLI_NOTE = (
-    "Inside shell commands, `mindroom-agent` calls your other tools by name, so one script can combine many calls; "
-    "run `mindroom-agent --help` for usage."
-)
+STANDARD_CLI_NOTE = f"Inside shell commands, use `mindroom-agent` to call other tools. {PYTHON_CLI_NOTE}"
+
+
+def cli_callable(function: ToolFunction) -> bool:
+    """Offer only calls that finish inside the shell command, without a gate, run control, or child agent.
+
+    Approval-gated functions were removed already where approvals cannot pause. The job controls stay with the reply:
+    a job read through the CLI is never saved as the reply's own call, so it would be reported again. A subagent call
+    runs its child as the reply's own call or job, never inside a shell command. Native-only tools need run dispatch.
+    """
+    return inline_nested_callable(function)
 
 
 def standard_cli_eligible(
@@ -51,6 +60,8 @@ def wrap_native_shell_window(toolkits: Sequence[AdaptedToolkit]) -> tuple[Adapte
     whether the agent lists `shell` or a preset brings it in.
     """
     for index, toolkit in enumerate(toolkits):
+        if not toolkit.model_visible:
+            continue
         for position, function in enumerate(toolkit.functions):
             if function.name != SHELL_FUNCTION:
                 continue

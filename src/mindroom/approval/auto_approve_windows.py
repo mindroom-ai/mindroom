@@ -19,6 +19,14 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "AUTO_APPROVE_MAX_DURATION",
+    "auto_approve_expires_at",
+    "end_auto_approve",
+    "room_auto_approve_windows",
+    "start_auto_approve",
+]
+
 AUTO_APPROVE_MAX_DURATION = timedelta(hours=24)
 _WINDOWS_FILENAME = "auto_approve_windows.json"
 _MAX_TRACKED_WINDOWS = 1000

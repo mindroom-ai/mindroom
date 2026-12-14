@@ -32,6 +32,7 @@ from urllib.parse import urlparse
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.file_locks import current_inherited_file_lock
 from mindroom.git_invocation import hardened_git_command, hardened_git_env
+from mindroom.git_urls import credential_free_repo_url
 from mindroom.github_app_auth import (
     GitHubAppTokenProvider,
     get_runtime_github_app_token_provider,
@@ -41,10 +42,9 @@ from mindroom.knowledge.file_listing import (
     git_tracked_relative_paths_from_checkout,
     include_knowledge_relative_path,
 )
-from mindroom.knowledge.legacy_git_checkout import adopt_in_tree_git_dir
+from mindroom.knowledge.legacy_git_checkout import adopt_in_tree_git_dir, migrate_legacy_git_checkouts
 from mindroom.knowledge.redaction import (
     MAX_REDACTABLE_TOKEN_LENGTH,
-    credential_free_repo_url,
     embedded_http_userinfo,
     fully_unquoted,
     redact_credentials_in_text,
@@ -63,7 +63,11 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-__all__ = ["GitKnowledgeSource", "GitSyncResult"]
+__all__ = [
+    "GitKnowledgeSource",
+    "GitSyncResult",
+    "migrate_legacy_knowledge_git_checkouts",
+]
 
 _REFRESH_SUBPROCESS_ENV = "MINDROOM_KNOWLEDGE_REFRESH_SUBPROCESS"
 _OwnedTaskResult = TypeVar("_OwnedTaskResult")
@@ -426,6 +430,25 @@ def _require_unlinked_worktree(source_path: Path) -> None:
         raise RuntimeError(msg)
 
 
+def _require_safe_worktree(source_path: Path, runtime_paths: RuntimePaths) -> None:
+    """Refuse a checkout that worker code could swap for a link while Git runs in it."""
+    _require_unlinked_worktree(source_path)
+    # An owner's worker writes its shared directories, and Git reopens the worktree by path after this check.
+    if source_path.is_relative_to(shared_storage_root(runtime_paths.storage_root) / SHARED_DIRECTORIES_DIRNAME):
+        msg = f"Refusing to run Git in knowledge folder {source_path}: it is inside a shared directory"
+        raise RuntimeError(msg)
+
+
+async def migrate_legacy_knowledge_git_checkouts(
+    runtime_paths: RuntimePaths,
+    config: Config,
+    *,
+    blockers: list[str] | None = None,
+) -> None:
+    """Apply the Git source's worktree policy when adopting local checkouts at startup."""
+    await migrate_legacy_git_checkouts(runtime_paths, config, _require_safe_worktree, blockers=blockers)
+
+
 @dataclass
 class GitKnowledgeSource:
     """Keep one knowledge base's Git checkout aligned with its configured remote."""
@@ -600,7 +623,7 @@ class GitKnowledgeSource:
         env: dict[str, str] | None = None,
         remote: bool = False,
     ) -> str:
-        self._require_safe_worktree()
+        _require_safe_worktree(self.source_path, self.runtime_paths)
         capability = current_inherited_file_lock()
         inherited_lock_fd = None if capability is None else capability.fileno_for(self.source_path)
         owns_process_group = _git_process_group_is_owned_here()
@@ -744,21 +767,11 @@ class GitKnowledgeSource:
         self._tracked_relative_paths = set(tracked_files)
         return tracked_files
 
-    def _require_safe_worktree(self) -> None:
-        """Refuse a checkout that worker code could swap for a link while Git runs in it."""
-        _require_unlinked_worktree(self.source_path)
-        # An owner's worker writes its shared directories, and Git reopens the worktree by path after this check.
-        if self.source_path.is_relative_to(
-            shared_storage_root(self.runtime_paths.storage_root) / SHARED_DIRECTORIES_DIRNAME,
-        ):
-            msg = f"Refusing to run Git in knowledge folder {self.source_path}: it is inside a shared directory"
-            raise RuntimeError(msg)
-
     async def _ensure_repository(self, git_config: KnowledgeGitConfig) -> bool:
         """Make the MindRoom-owned repository exist; return whether it was just created."""
         expected_remote = _persistable_remote_url(git_config.repo_url, self.base_id)
         initialized = False
-        self._require_safe_worktree()
+        _require_safe_worktree(self.source_path, self.runtime_paths)
         if not await asyncio.to_thread(git_checkout_present, self.source_path, self.git_dir):
             if await asyncio.to_thread(adopt_in_tree_git_dir, self.base_id, self.source_path, self.git_dir):
                 logger.info(

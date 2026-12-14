@@ -3,22 +3,35 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from math import inf
+from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 from mindroom.agent_cli.session import CONFIG_RELOAD_CALL
-from mindroom.agent_loop.model_loop import SendRequest
-from mindroom.ai_run_metadata import model_payload, prior_usage_by_run, prompt_input_tokens, turn_usage
+from mindroom.agent_loop.model_loop import ContinueText, EndRun, PassText, SendRequest, StopText
+from mindroom.ai_policy import team_ai_policy_scope
+from mindroom.ai_run_metadata import model_payload, prompt_input_tokens
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder
 from mindroom.background_tasks import run_coroutine_until_complete
-from mindroom.budgets.pricing import model_prices, run_cost_usd
-from mindroom.config.models import unsupported_level_message
-from mindroom.constants import MAX_DELEGATION_DEPTH, runtime_matrix_homeserver
+from mindroom.budgets.limits import validate_max_cost_usd
+from mindroom.budgets.run_budget import (
+    BudgetLimit,
+    RunCostBudget,
+    binding_budget_facts,
+    caller_budget_headroom,
+    current_run_cost_budget,
+    lookup_workflow_budget_binding,
+    run_cost_budget_scope,
+)
+from mindroom.config.models import split_model_reference, unsupported_level_message
+from mindroom.constants import MAX_DELEGATION_DEPTH, runtime_matrix_homeserver, subagent_sessions_dir
 from mindroom.delegation.activity import ActivityFeed
 from mindroom.delegation.audit import (
     ChildAudit,
@@ -31,7 +44,7 @@ from mindroom.delegation.audit import (
     record_child_steering,
     start_child_record,
 )
-from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost, stored_receipts
+from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.parent_updates import ParentChannelState, scoped_parent_attachment
 from mindroom.delegation.personas import caller_toolkit_names
 from mindroom.delegation.records import DelegationRecordLimitError
@@ -49,51 +62,122 @@ from mindroom.delegation.state import (
     child_execution_identity,
 )
 from mindroom.delegation.steering import format_steering_message
-from mindroom.delegation.storage import freeze_delegation_storage
+from mindroom.delegation.storage import (
+    delegation_storage_config,
+    freeze_delegation_storage,
+    open_child_storage,
+    read_child_predecessor_calls,
+    read_child_record,
+)
 from mindroom.delegation.workers import child_placement
-from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.failure_text import failure_text
 from mindroom.live_frames import subagents as subagent_frames
-from mindroom.llm.events import RunFinished, TextDelta, ToolCompleted, ToolProgress, ToolStarted
-from mindroom.llm.messages import Message, MessageMeta
-from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolStarted
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message, is_own_model_message
+from mindroom.llm.provider import TextDelta
+from mindroom.llm.runs import CHILD_BUDGET_STOP, CHILD_CONTEXT_PEAK, PROVIDER_CALLS_INCOMPLETE, RunRecord, RunStatus
+from mindroom.llm.usage import Decoded
 from mindroom.logging_config import get_logger
-from mindroom.redaction import redact_sensitive_text
+from mindroom.model_usage import message_context_tokens
+from mindroom.redaction import REDACTION_FAILED, redact_sensitive_text
 from mindroom.requester_identity import is_access_checked_requester_id
+from mindroom.run_metadata_keys import LEGACY_COST_ID
+from mindroom.session_storage.checkpoint import checkpoint_read_errors, retry_checkpoint_read
+from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.shell.background_scope import shell_background_scope
-from mindroom.tool_jobs.control import job_stopped_by_shutdown
-from mindroom.tool_system.progress import cap_report, report_tool_progress, structured_tool_result
+from mindroom.tool_jobs.control import current_job_control, job_stopped_by_shutdown
+from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
+from mindroom.tool_system.output_files import finalize_tool_output_file_async
+from mindroom.tool_system.progress import append_bounded_text, report_tool_progress, structured_tool_result
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.tool_system.runtime_context import (
-    attachment_id_available_in_tool_runtime_context,
-    get_detached_requester_context,
-    get_tool_runtime_context,
-)
+from mindroom.tool_system.runtime_context import attachment_id_available_in_tool_runtime_context
+from mindroom.tool_system.tool_environment import shell_scratch_scope
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
+from mindroom.usage.turn import predecessor_run_ids, project_turn_usage, turn_metrics
 from mindroom.workers.placements import dedicated_worker_placement
+from mindroom.workflow_constants import (
+    WORKFLOW_PEER_CONTINUED,
+    WORKFLOW_PEER_CONTINUED_ANSWER,
+    workflow_agent_scratch_dir,
+    workflow_runs_dir,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+    from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+    from pathlib import Path
     from typing import TypeGuard
 
     import nio
 
-    from mindroom.agent_loop.model_loop import BeforeRequestHook, ContinueAfterTextHook, LoopState
+    from mindroom.agent_loop.model_loop import BeforeRequestHook, ContinueAfterTextHook, LoopState, TextContinuation
     from mindroom.agent_modes import AgentMode
     from mindroom.bot import AgentBot
     from mindroom.budgets.monitor import BudgetMonitor
+    from mindroom.budgets.run_budget import BudgetStatus, PendingReceipts
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.activity import SubagentSink
     from mindroom.delegation.state import DelegationTerminalStatus, SubagentPersona
     from mindroom.delegation.steering import SteeringChannel
-    from mindroom.event_journal import ApprovalCall
+    from mindroom.event_journal.approval_calls import ApprovalCall
     from mindroom.llm.events import RunEvent
-    from mindroom.llm.runs import AnyRunRecord
+    from mindroom.llm.provider import TurnCompleted
+    from mindroom.llm.runs import AnyRunRecord, ProviderCalls
+    from mindroom.session_storage.store import ConversationStore
+    from mindroom.tool_jobs.control import JobControl
+    from mindroom.tool_system.output_files import ToolOutputFileRequest
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.workers.models import ScriptResourceProfileName, WorkerSandboxConfig
+
+__all__ = [
+    "ChildRunObservation",
+    "DelegationPendingError",
+    "NodeAdmission",
+    "NodeAdmissionRefusal",
+    "active_delegation_edges",
+    "authorize_delegation",
+    "bind_child_run",
+    "bot_in_room",
+    "budget_for_child_admission",
+    "caller_grants_child",
+    "child_own_usage",
+    "child_run_context",
+    "child_steering_before_request_hook",
+    "child_steering_continue_hook",
+    "child_terminal_answer",
+    "child_tool_result",
+    "child_tool_runtime_context",
+    "child_usage_hook",
+    "delegation_cost_limit",
+    "delegation_grant",
+    "detached_child_run_scope",
+    "finish_child_turn",
+    "live_delegation_config",
+    "note_child_run_id",
+    "observe_child_event",
+    "original_prompt",
+    "prepare_child_turn",
+    "price_child",
+    "reauthorize_child",
+    "receiving_budget_status",
+    "record_child_budget_stop",
+    "reload_stopped_child_result",
+    "report_child_approval_wait",
+    "reported_context_peak",
+    "reserve_child_turn",
+    "retained_child_own_usage",
+    "running_child_id",
+    "running_child_run",
+    "settle_child_response",
+    "start_child_turn",
+    "workflow_call_prompt",
+    "workflow_node_admission",
+    "workflow_runs_agent",
+    "workflow_work_left",
+]
 
 logger = get_logger(__name__)
 
@@ -122,8 +206,10 @@ class ChildRunObservation:
     # ends, a cut-off one too; what an attempt that hands over no terminal record, such as a cancelled one, used is
     # read here. Another run's loop in this context, such as a turn one of the child's tools runs, never replaces it.
     running: RunRecord | None = None
-    # The tail of what the child said and which tools it called, reported as its caller's progress.
-    activity: str = ""
+    # Keep the billed predecessor calls priced at approval admission in subsequent cumulative readings.
+    earlier_calls: Decoded[ProviderCalls] | None = None
+    # Keep the original chunks for redaction at the listener: a credential can span multiple text deltas.
+    activity: str | None = ""
     # The ID the child's turn carries in its hooks and tool calls, also across a continuation that starts a new run.
     turn_id: str = field(default_factory=lambda: uuid4().hex)
     # Whether the child's published tool rows carry previews: whether the turn in the room that started its chain shows
@@ -131,6 +217,64 @@ class ChildRunObservation:
     previews: bool = False
     # What the subagent turns whose results the child's run received cost, which its settlement adds to its own.
     subagent_cost: SubagentCost = field(default_factory=SubagentCost)
+    caller_budget: RunCostBudget | None = None
+    caller_budget_key: str | None = None
+    # This working leg only, even when the resumed record's duration carries earlier legs.
+    started_monotonic: float = field(default_factory=monotonic)
+    job_control: JobControl | None = field(default_factory=current_job_control)
+    work_paused_baseline: float = field(init=False, default=0.0)
+
+    def __post_init__(self) -> None:
+        """Snapshot the job's wait clock so earlier legs' waits do not reduce this leg's work."""
+        if self.job_control is not None:
+            self.work_paused_baseline = self.job_control.total_human_wait_seconds(now=self.started_monotonic)
+
+    def work_elapsed_seconds(self, *, now: float | None = None) -> float:
+        """Return the working time of this leg, excluding in-turn human decisions."""
+        current = monotonic() if now is None else now
+        elapsed = current - self.started_monotonic
+        if self.job_control is not None:
+            elapsed -= max(0.0, self.job_control.total_human_wait_seconds(now=current) - self.work_paused_baseline)
+        return max(0.0, elapsed)
+
+    def restore_approval_spend(self, carried_cost: SubagentCost | None) -> None:
+        """Charge settled descendants of this paused run, excluding receipts already deducted at restart."""
+        if (budget := current_run_cost_budget()) is None:
+            return
+        parent = self.child.delegation_id
+        carried = carried_cost.receipts if carried_cost is not None else {}
+        receipts = {
+            f"{parent}:{key}" if key == LEGACY_COST_ID else key: current_usd
+            for key, usd in self.subagent_cost.receipts.items()
+            if (current_usd := usd - carried.get(key, 0.0)) > 0
+        }
+        budget.restore_child_receipts(parent, receipts, unknown=self.subagent_cost.unknown)
+
+    async def approval_budget_stop(
+        self,
+        response: RunRecord,
+        config: Config,
+        paths: RuntimePaths,
+    ) -> tuple[BudgetLimit | None, bool] | None:
+        """Meter a paused workflow turn after restoring its receipts, without consuming a wrap-up."""
+        if self.child.workflow_run_id is None or current_run_cost_budget() is None:
+            return None
+        evidence = await _read_child_billing(self.child, response, config, paths, verify_paused=True)
+        _price_child(self.child, evidence, config)
+        return self.live_approval_budget_stop(unreadable=not evidence.complete)
+
+    def live_approval_budget_stop(self, *, unreadable: bool = False) -> tuple[BudgetLimit | None, bool] | None:
+        """Check the current workflow ledger without reading storage or consuming a wrap-up."""
+        if self.child.workflow_run_id is None or (budget := current_run_cost_budget()) is None:
+            return None
+        if self.caller_budget is not None:
+            shared = budget.child_admission_limit(self.caller_budget_key)
+            if shared.remaining_usd <= 0:
+                return shared, True
+        limit = budget.child_admission_limit(self.child.delegation_id)
+        if limit.remaining_usd <= 0:
+            return limit, False
+        return (None, False) if unreadable or budget.has_unreadable_spend() else None
 
     def owns(self, record: AnyRunRecord | None) -> TypeGuard[RunRecord]:
         """Return whether a record is of the child's current run and session, the run this context streams."""
@@ -158,13 +302,20 @@ def running_child_run() -> ChildRunObservation | None:
 
 
 @contextmanager
-def detached_child_run_scope() -> Iterator[None]:
-    """Begin an independent library invocation without the caller's delegation ancestry."""
-    token = _CHILD_RUN.set(None)
+def bind_child_run(observation: ChildRunObservation | None) -> Iterator[None]:
+    """Carry a live delegation observation across a private dispatch boundary."""
+    token = _CHILD_RUN.set(observation)
     try:
         yield
     finally:
         _CHILD_RUN.reset(token)
+
+
+@contextmanager
+def detached_child_run_scope() -> Iterator[None]:
+    """Begin an independent library invocation without the caller's delegation ancestry."""
+    with bind_child_run(None), shell_scratch_scope(None):
+        yield
 
 
 def running_child_id() -> str | None:
@@ -202,6 +353,12 @@ def child_tool_runtime_context(
     assert observation is not None, "A child's tool context is built inside the child's run"
     # A model switch can rebuild the context without starting a new child turn.
     previous = observation.tool_context
+    # A workflow self-copy keeps its caller's grant, but cannot regain team access once delegated.
+    is_workflow_self_copy = (
+        not context.is_delegated_child
+        and delegation_grant(child) == "workflow"
+        and child.child_agent_name == child.caller_agent_name
+    )
     observation.tool_context = replace(
         context,
         agent_name=child.child_agent_name,
@@ -211,7 +368,13 @@ def child_tool_runtime_context(
         persona=child.persona,
         turn_id=observation.turn_id,
         parent_turn_id=context.turn_id,
+        _memory_exposure_turn_id=(
+            (context._memory_exposure_turn_id or context.turn_id) if context._memory_exposures is not None else None
+        ),
+        turn_restrictions=context.turn_restrictions.derived(),
+        _delegated_child=not is_workflow_self_copy,
         tool_calls_shown=False,
+        _matrix_reply_available=False,
         runtime_attachment_ids=(
             previous.runtime_attachment_ids
             if previous is not None
@@ -247,19 +410,7 @@ async def reserve_child_turn(
     """Claim a turn and adopt an exact retained attempt if its parent snapshot is stale."""
     retained = await reserve_subagent_turn(child, owner=owner, runtime_paths=runtime_paths)
     if retained is not None:
-        if (
-            retained.dedicated_worker,
-            retained.worker_resource_profile,
-            retained.worker_sandbox,
-        ) != (
-            child.dedicated_worker,
-            child.worker_resource_profile,
-            child.worker_sandbox,
-        ):
-            msg = "Delegation worker placement no longer matches its retained session"
-            raise RuntimeError(msg)
-        child.run_id = retained.run_id
-        child.model_name = retained.model_name
+        child.adopt_retained_attempt(retained)
 
 
 def note_child_run_id(
@@ -268,12 +419,17 @@ def note_child_run_id(
     runtime_paths: RuntimePaths,
     *,
     model_name: str,
+    requested_model_name: str | None = None,
 ) -> None:
     """Publish the exact attempt and the model it runs on before it can execute tools."""
     child.run_id = run_id
-    if model_name != child.model_name:
+    model_changed = model_name != child.model_name
+    if requested_model_name is not None:
+        child.requested_model_name = requested_model_name
+    elif model_changed:
         # A model switch during the run is what the child's follow-ups ask for next.
         child.requested_model_name = model_name
+    if model_changed:
         child.model_name = model_name
         _publish(child.delegation_id, lambda feed: feed.model(model_name))
     update_subagent_turn_sync(child, runtime_paths)
@@ -286,9 +442,9 @@ async def start_child_turn(
     config: Config,
     runtime_paths: RuntimePaths,
     caller_execution_identity: ToolExecutionIdentity | None,
-    parent_delegation_id: str | None = None,
 ) -> None:
     """Create and bind the audit record before startup cancellation can propagate."""
+    parent_delegation_id = running_child_id()
 
     async def create_record() -> None:
         locator = await start_child_record(
@@ -316,9 +472,8 @@ async def settle_child_response(
 ) -> None:
     """Derive operational state from one exact run, then publish its audit view.
 
-    A finished run's result is what it hands over (``handover_content``), so a failed run's is why it failed, a run
-    recovery cancelled hands over why, and a resumed run's is what it wrote before its pause and since, else the
-    completion note. A finished turn's usage is the run's with that of the turn's earlier runs, which its record
+    A finished run hands over its terminal answer, or why it ended without one. A finished turn's usage is the run's
+    with that of the turn's earlier runs, which its record
     carries (``prior_usage_by_run``), however many pauses and restarts lay between them. The child's cost prices that
     usage and adds what the subagent turns whose results the turn received cost (``price_child``), so settling the
     same run again sets the same cost.
@@ -326,26 +481,27 @@ async def settle_child_response(
     if response.run_id != child.run_id or response.session_id != child.session_id:
         msg = "Delegation child response does not match its retained run"
         raise ValueError(msg)
-    tokens, own_usd = child_own_usage(response, config)
+    tokens, own_usd = await price_child(child, response, config, runtime_paths)
     _publish(child.delegation_id, lambda feed: feed.usage(tokens, own_usd))
-    price_child(child, response, own_usd)
-    content = response.handover_content
-    if stopped := reload_stopped_child_result(child, response):
-        child.status, child.result = "failed", stopped
+    content = child_terminal_answer(response)
+    reloaded = reload_stopped_child_result(child, response)
+    decision = _restore_budget_outcome(child, response)
+    stopped = "Child stopped at its cost limit." if decision == "stop" else reloaded
+    reason = "cost_limit" if child.budget_stopped else "config_reload" if reloaded else response.loop_stop_reason
+    child.runtime_facts = _response_facts(response, reason)
+    if stopped and response.status != RunStatus.cancelled:
+        child.status, child.result = "failed", response.unfinished_handoff(stopped)
     elif response.status == RunStatus.completed:
-        child.status = "completed"
-        child.result = content or "Agent completed the task but returned no content."
+        child.status = "completed" if content is not None else "failed"
+        child.result = content if content is not None else response.unfinished_handoff()
         if undelivered_steers:
-            child.result += (
-                f"\n\nNote: {undelivered_steers} parent steering message(s) arrived too late to be processed "
-                "before this turn ended."
-            )
+            child.runtime_facts["undelivered_steers"] = undelivered_steers
     elif response.status == RunStatus.cancelled:
         child.status = "cancelled"
-        child.result = content or "Delegation cancelled."
+        child.result = response.unfinished_handoff()
     elif response.status == RunStatus.error:
         child.status = "failed"
-        child.result = content or "Delegation failed."
+        child.result = response.unfinished_handoff()
     else:
         child.status = "paused" if response.status == RunStatus.paused else "running"
         child.result = None
@@ -368,8 +524,89 @@ async def settle_child_response(
             child,
             config=config,
             runtime_paths=runtime_paths,
-            usage=child_response_usage(response, tuple(prior_usage_by_run(response.metadata).values())),
+            usage=child_response_usage(response),
         )
+
+
+def child_terminal_answer(response: RunRecord) -> str | None:
+    """Project the terminal answer, recovering an accepted peer answer folded into a summary."""
+    metadata = response.metadata or {}
+    fallback = metadata.get(WORKFLOW_PEER_CONTINUED_ANSWER) if metadata.get(WORKFLOW_PEER_CONTINUED) else None
+    return response.terminal_answer(folded_answer=fallback if isinstance(fallback, str) else None)
+
+
+def _restore_budget_outcome(child: DelegationChild, response: RunRecord) -> Literal["wrap_up", "stop"] | None:
+    """Project the saved decision; live settlement may already have more current caller headroom."""
+    decision = response.child_budget_stop
+    child.budget_stopped = child.budget_stopped or (decision is not None)
+    if decision is not None and child.budget_status is None:
+        child.budget_status = (_saved_budget_facts(response) or {}) | caller_budget_headroom(None)
+    return decision
+
+
+def record_child_budget_stop(
+    response: RunRecord,
+    decision: Literal["wrap_up", "stop"],
+    limit: BudgetLimit,
+    *,
+    workflow_scope: bool = False,
+) -> None:
+    """Attach the binding decision to the run before it is saved."""
+    response.metadata = {
+        **(response.metadata or {}),
+        CHILD_BUDGET_STOP: {
+            "decision": decision,
+            "facts": limit.facts(),
+            **({"workflow_scope": True} if workflow_scope else {}),
+        },
+    }
+
+
+def _saved_budget_facts(response: RunRecord) -> BudgetStatus | None:
+    stop = (response.metadata or {}).get(CHILD_BUDGET_STOP)
+    if isinstance(stop, dict) and isinstance(facts := stop.get("facts"), dict):
+        return binding_budget_facts(facts)
+    return None
+
+
+def _response_facts(response: RunRecord, reason: str | None) -> dict[str, int | float | str]:
+    usage = turn_metrics(response)
+    elapsed = usage.duration if usage is not None else None
+    peak = reported_context_peak(response)
+    return {
+        **({"elapsed_seconds": round(elapsed, 3)} if elapsed is not None else {}),
+        **({"steps": response.model_calls} if response.model_calls is not None else {}),
+        **({"ctx_peak_tokens": peak} if peak is not None else {}),
+        **({"stop_reason": reason} if reason is not None else {}),
+    }
+
+
+def _message_context_peak(messages: Sequence[Message]) -> int | None:
+    return max(
+        (
+            context.tokens
+            for message in messages
+            if is_own_model_message(message)
+            and isinstance(model := message.meta.model, ModelProvenance)
+            and (
+                context := message_context_tokens(
+                    message,
+                    provider=model.provider,
+                    model_id=model.model_id,
+                    configured_provider=None,
+                )
+            )
+            is not None
+        ),
+        default=None,
+    )
+
+
+def reported_context_peak(record: RunRecord) -> int | None:
+    """Return the largest reported context, including own requests a fold removed."""
+    retained = (record.metadata or {}).get(CHILD_CONTEXT_PEAK)
+    current = _message_context_peak(record.messages)
+    return max(retained, current or 0) if type(retained) is int else current
 
 
 async def finish_child_turn(
@@ -379,6 +616,7 @@ async def finish_child_turn(
     runtime_paths: RuntimePaths,
     status: DelegationTerminalStatus | None = None,
     reason: str | None = None,
+    interrupted_run: RunRecord | None = None,
 ) -> str:
     """Settle an interruption without overwriting an already retained terminal outcome.
 
@@ -388,6 +626,15 @@ async def finish_child_turn(
     if status is not None and child.status not in TERMINAL_CHILD_STATUSES:
         child.status = status
         child.result = reason
+        if interrupted_run is not None:
+            decision = _restore_budget_outcome(child, interrupted_run)
+            stop_reason = "cost_limit" if decision else "restart" if reason == RESTART_INTERRUPTION_REASON else status
+            child.runtime_facts = _response_facts(interrupted_run, stop_reason)
+            if reason == RESTART_INTERRUPTION_REASON and decision is not None:
+                child.result = interrupted_run.unfinished_handoff("Restart interrupted the cost-limited child.")
+            elif reason != RESTART_INTERRUPTION_REASON:
+                # Recovery recognizes a continuable restart by its exact cause.
+                child.result = interrupted_run.unfinished_handoff(reason)
     if child.status not in TERMINAL_CHILD_STATUSES:
         msg = f"Cannot finish active delegation: {child.delegation_id}"
         raise ValueError(msg)
@@ -398,31 +645,169 @@ async def finish_child_turn(
     return await finish_child_record(child, config=config, runtime_paths=runtime_paths)
 
 
-def price_child(child: DelegationChild, response: RunRecord, own_usd: float | None) -> None:
-    """Set what the child's turn cost so far: ``own_usd`` (``child_own_usage``) plus what its subagents cost.
+async def price_child(
+    child: DelegationChild,
+    response: RunRecord,
+    config: Config,
+    paths: RuntimePaths,
+) -> tuple[tuple[int, int] | None, float | None]:
+    """Set the turn's cost from its attempts and received subagents, returning its own usage for the activity feed."""
+    return _price_child(child, await _read_child_billing(child, response, config, paths), config)
 
-    That is the larger of what the handle kept and what run ``response``'s row stores: a crash leaves either behind.
-    """
-    costs = (child.subagents_cost_usd, SubagentCost(stored_receipts(response.metadata)).usd)
+
+async def retained_child_own_usage(
+    child: DelegationChild,
+    response: RunRecord,
+    config: Config,
+    paths: RuntimePaths,
+) -> tuple[tuple[int, int] | None, float | None, bool]:
+    """Price a retained child turn without updating its receipts or the active budget."""
+    evidence = await _read_child_billing(child, response, config, paths)
+    return _price_own_spend(child, evidence, config)
+
+
+async def _read_child_billing(
+    child: DelegationChild,
+    response: RunRecord,
+    config: Config,
+    paths: RuntimePaths,
+    *,
+    verify_paused: bool = False,
+) -> Decoded[RunRecord]:
+    """Read named predecessors, and verify the raw current row before admitting a paused turn."""
+    live = Decoded(response, (response.metadata or {}).get(PROVIDER_CALLS_INCOMPLETE) is not True)
+    if not verify_paused and not predecessor_run_ids(response.metadata):
+        return live
+    identity = child_execution_identity(child)
+
+    def storage() -> ConversationStore:
+        return open_child_storage(delegation_storage_config(config, child.storage_bindings), paths, identity)
+
+    def read(store: ConversationStore) -> Decoded[RunRecord]:
+        current = read_child_record(store, response.run_id, identity) if verify_paused else live
+        if current.value is None or (verify_paused and current.value.status is not RunStatus.paused):
+            return Decoded(response, False)
+        retry_as = DelegationPendingError if verify_paused else None
+        earlier = read_child_predecessor_calls(store, current.value, retry_as=retry_as)
+        prior = current.value.prior_provider_calls
+        merged = Decoded((*earlier.value, *prior.value), earlier.complete and prior.complete)
+        return Decoded(replace(current.value, prior_provider_calls=merged), current.complete and merged.complete)
+
+    try:
+        with retry_checkpoint_read(DelegationPendingError) if verify_paused else nullcontext():
+            return await run_session_storage_operation(storage, read, session_id=child.session_id)
+    except checkpoint_read_errors():
+        logger.exception("child_billing_checkpoint_unavailable", session_id=child.session_id)
+        return Decoded(response, False)
+
+
+def _price_own_spend(
+    child: DelegationChild,
+    evidence: Decoded[RunRecord],
+    config: Config,
+) -> tuple[tuple[int, int] | None, float | None, bool]:
+    tokens, own_usd, unknown = child_own_usage(evidence.value, config)
+    if not evidence.complete:
+        own_usd = child.retained_own_cost(own_usd)
+    return tokens, own_usd, unknown or not evidence.complete
+
+
+def _price_child(
+    child: DelegationChild,
+    evidence: Decoded[RunRecord],
+    config: Config,
+) -> tuple[tuple[int, int] | None, float | None]:
+    response = evidence.value
+    tokens, own_usd, own_unknown = _price_own_spend(child, evidence, config)
+    budget = current_run_cost_budget()
+    if budget is not None:
+        budget.set_unreadable(child.delegation_id, not evidence.complete)
+    # Keep the larger receipt subtotal: a crash can leave either the snapshot or the run row behind.
+    received = SubagentCost.from_metadata(response.metadata)
+    costs = (child.subagents_cost_usd, received.usd)
     child.subagents_cost_usd = max((usd for usd in costs if usd is not None), default=None)
     known = [usd for usd in (own_usd, child.subagents_cost_usd) if usd is not None]
     child.cost_usd = sum(known) if known else None
+    child.own_cost_unknown = own_unknown
+    child.subagents_cost_unknown |= received.unknown
+    if (observation := running_child_run()) is not None and observation.child is child:
+        observation.earlier_calls = response.prior_provider_calls
+        if budget is not None:
+            budget.record_spend(child.delegation_id, own_usd, is_child=True, unknown=own_unknown)
+    return tokens, own_usd
 
 
-def child_own_usage(record: RunRecord, config: Config) -> tuple[tuple[int, int] | None, float | None]:
+def child_own_usage(
+    record: RunRecord,
+    config: Config,
+) -> tuple[tuple[int, int] | None, float | None, bool]:
     """Return the input and output tokens the turn of ``record``'s run has used, its earlier runs included, and their cost.
 
     The input tokens are whole prompts, cached tokens included, so runs on providers that count their cache
     differently compare; the tokens are None for a record without usage. The cost is at ``config``'s prices, None
-    when none of the usage is of a priced model, and leaves out what the turn's subagents cost.
+    when there is no known spend, and leaves out what the turn's subagents cost. The flag marks partial or unknown spend.
     """
-    usage = turn_usage(tuple(prior_usage_by_run(record.metadata).values()), record.metrics)
-    provider, model_id = record.model_provider, record.model
-    cost = run_cost_usd(usage, model_provider=provider, model_id=model_id, prices=model_prices(config))
-    if usage is None:
-        return None, cost
-    input_tokens = prompt_input_tokens(usage, provider=provider, model_id=model_id, config=config)
-    return (input_tokens, usage.tokens.output_tokens), cost
+    usage = project_turn_usage(record, config, scope="turn")
+    tokens = None
+    if usage.metrics is not None:
+        input_tokens = prompt_input_tokens(
+            usage.metrics,
+            provider=record.model_provider,
+            model_id=record.model,
+            config=config,
+        )
+        tokens = (input_tokens, usage.metrics.tokens.output_tokens)
+    return tokens, usage.ledger_cost_usd, usage.cost_unknown
+
+
+def _record_child_spend(
+    budget: RunCostBudget,
+    observation: ChildRunObservation,
+    record: RunRecord,
+    config: Config,
+) -> None:
+    _, cost, unknown = child_own_usage(record, config)
+    budget.record_spend(observation.child.delegation_id, cost, is_child=True, unknown=unknown)
+
+
+def budget_for_child_admission(
+    config: Config,
+    *,
+    record: AnyRunRecord | None = None,
+    parent_workflow_id: str | None = None,
+) -> tuple[RunCostBudget | None, float, str | None]:
+    """Charge the caller's completed request before checking whether it may start more child work.
+
+    Tool batches dispatch before the next request hook runs. The native driver passes the paused record it is
+    answering; inline tools use the live record, whose usage the loop already updated before dispatch.
+    A workflow script's RPC uses its workflow's binding when there is no running child in context.
+    """
+    budget = current_run_cost_budget()
+    observation = running_child_run()
+    if budget is not None and observation is not None:
+        caller = observation.running if record is None else record
+        if observation.owns(caller):
+            _record_child_spend(budget, observation, caller, config)
+        key = observation.child.delegation_id
+        return budget, budget.remaining_for_child(key), key
+    if parent_workflow_id is not None and (binding := lookup_workflow_budget_binding(parent_workflow_id)) is not None:
+        key = binding.scope_key or binding.parent_child_id
+        return binding.budget, binding.budget.remaining_for_child(key), key
+    return budget, inf if budget is None else budget.remaining_for_child(None), None
+
+
+def receiving_budget_status(
+    budget: RunCostBudget | None,
+    *,
+    scope_key: str | None,
+    pending_receipts: PendingReceipts | None = None,
+) -> BudgetStatus:
+    """Show the receiver's own ledger and scoped admission headroom."""
+    if budget is None:
+        return caller_budget_headroom(None)
+    status = budget.format_budget_status(scope_key=scope_key, pending_receipts=pending_receipts)
+    del status["limiting_scope"]  # The binding scope belongs to the stop, not to its receiver.
+    return status
 
 
 def child_usage_hook(config: Config) -> BeforeRequestHook:
@@ -434,14 +819,83 @@ def child_usage_hook(config: Config) -> BeforeRequestHook:
     failure to publish is logged and never reaches the run.
     """
 
-    async def publish_usage(state: LoopState) -> SendRequest:
+    async def publish_usage(state: LoopState) -> SendRequest | EndRun:
         observation, record = _CHILD_RUN.get(), state.record
-        if observation is not None and observation.owns(record):
-            observation.running = record
-            _publish_usage(observation, config)
+        if observation is None or not observation.owns(record):
+            return SendRequest()
+        observation.running = record
+        _publish_usage(observation, config)
+        # The next hook can fold away these reports; retain the actual provider peak, not estimated request size.
+        peak = _message_context_peak(state.messages)
+        if peak is not None and peak > ((record.metadata or {}).get(CHILD_CONTEXT_PEAK) or 0):
+            record.metadata = {**(record.metadata or {}), CHILD_CONTEXT_PEAK: peak}
+        child = observation.child
+        budget = current_run_cost_budget()
+        if budget is None:
+            return SendRequest()
+        _record_child_spend(budget, observation, record, config)
+        decision, stop = budget.child_limit_decision(child.delegation_id, request_index=state.request_index)
+        if decision == "allow" or stop is None:
+            return SendRequest()
+        record_child_budget_stop(record, decision, stop)
+        if decision == "stop":
+            return EndRun("interrupted")
+        state.no_tools = True
+        state.offered = replace(state.offered, functions={})
+        state.messages.append(
+            Message(
+                role="user",
+                content=(
+                    "[Steering update: cost limit reached] Stop using tools and immediately synthesize your "
+                    "partial findings concisely. If the task asked for JSON, return only valid JSON matching its schema."
+                ),
+                meta=MessageMeta(parent_steering=True),
+            ),
+        )
         return SendRequest()
 
     return publish_usage
+
+
+def delegation_cost_limit(value: object, *, remaining_usd: float) -> float | None:
+    """Validate an explicit child cap and clamp it to the headroom used for admission."""
+    limit = validate_max_cost_usd(value)
+    # Admission handles exhausted budgets separately, including calls already in flight.
+    return min(limit, remaining_usd) if limit is not None and remaining_usd > 0 else limit
+
+
+async def child_tool_result(
+    child: DelegationChild,
+    text: str,
+    receipt: str,
+    *,
+    failed: bool,
+    request: ToolOutputFileRequest | None = None,
+    handoff: str = "",
+    saved_handoff: Callable[[], str] | None = None,
+) -> str | dict[str, object]:
+    """Render facts and handoff notes beside the answer or file receipt, not inside the artifact."""
+    runtime = child.runtime_summary
+    if failed and child.status not in TERMINAL_CHILD_STATUSES:
+        runtime["status"] = "failed"
+    extras = (
+        {"budget_stopped": child.budget_status or {"cost_unknown": child.cost_unknown}} if child.budget_stopped else {}
+    )
+    if request is not None:
+        # Drain an accepted file write before a cancelled delegation's cleanup can publish the terminal outcome.
+        saved = await run_coroutine_until_complete(
+            finalize_tool_output_file_async(replace(request, path=None) if failed else request, text),
+        )
+        if isinstance(saved, dict):
+            notes = saved_handoff() if saved_handoff is not None else handoff
+            return {
+                "mindroom_tool_output": saved["mindroom_tool_output"]
+                | {"runtime": runtime, "subagent_receipt": receipt, **extras, **({"handoff": notes} if notes else {})},
+            }
+    return json.dumps(
+        {"result": text, "runtime": runtime, "receipt": receipt, **extras, **({"handoff": handoff} if handoff else {})},
+        ensure_ascii=False,
+    )
 
 
 def child_steering_before_request_hook() -> BeforeRequestHook:
@@ -464,14 +918,14 @@ def child_steering_before_request_hook() -> BeforeRequestHook:
 def child_steering_continue_hook() -> ContinueAfterTextHook:
     """Continue for pending steering, or atomically stop accepting it when the child is done."""
 
-    def continue_after_text(state: LoopState, can_request: bool) -> bool:
+    async def continue_after_text(state: LoopState, _turn: TurnCompleted) -> TextContinuation:
         observation = _CHILD_RUN.get()
         if observation is None or not observation.owns(state.record) or observation.steering is None:
-            return False
-        if not can_request:
+            return PassText()
+        if not state.can_request:
             observation.steering.seal()
-            return False
-        return not observation.steering.try_close_if_empty()
+            return StopText()
+        return StopText() if observation.steering.try_close_if_empty() else ContinueText()
 
     return continue_after_text
 
@@ -480,7 +934,10 @@ def _publish_usage(observation: ChildRunObservation, config: Config) -> None:
     """Publish what the child's turn has used as its live record counts it, unless the child has moved to a new run."""
     record = observation.running
     if observation.owns(record):
-        _publish(observation.child.delegation_id, lambda feed: feed.usage(*child_own_usage(record, config)))
+        _publish(
+            observation.child.delegation_id,
+            lambda feed: feed.usage(*child_own_usage(record, config)[:2]),
+        )
 
 
 def _publish(delegation_id: str, update: Callable[[ActivityFeed], object]) -> None:
@@ -497,16 +954,16 @@ def _publish(delegation_id: str, update: Callable[[ActivityFeed], object]) -> No
 def _subagent_sink(context: ToolRuntimeContext, observation: ChildRunObservation) -> SubagentSink | None:
     """Return the sink that streams the child's snapshots as frames to its caller's room.
 
-    None outside a Matrix room or a managed runtime, in a silent schedule's turn, which shows nothing in the room while
-    it runs, or when the operator has live frames off as the feed opens; switching them off later does not stop a feed
-    already open. The account answering the caller's turn sends the frames, through its bot's client at each send: a
-    bot that logs in again has a new client, and a stopped bot none.
+    None outside a Matrix room or a managed runtime, in a silent turn, or when the operator has live frames off as
+    the feed opens. Switching them off later does not stop an open feed. The account answering the caller's turn
+    sends the frames through its bot's client at each send: a bot that logs in again has a new client, and a stopped
+    bot has none.
     """
     orchestrator = context.orchestrator
     if (
         orchestrator is None
         or not context.room_id
-        or context.source_kind == SILENT_SCHEDULE_SOURCE_KIND
+        or context.silent
         or not context.current_config.defaults.streaming.live_frames
     ):
         return None
@@ -567,29 +1024,48 @@ def _publish_exit(child: DelegationChild, *, cancelled: bool, reason: str) -> No
         _publish(child.delegation_id, lambda feed: feed.status("cancelled" if cancelled else "failed", result=reason))
 
 
+def _child_shell_scratch(child: DelegationChild, runtime_paths: RuntimePaths) -> Path:
+    """Share a scratch path across continuations of the same durable session."""
+    if child.workflow_run_id is None:
+        # Ordinary child sessions have no independent close operation; scratch belongs to their handle directory.
+        return subagent_sessions_dir(runtime_paths) / f"{child.subagent_id}.scratch"
+    return workflow_agent_scratch_dir(workflow_runs_dir(runtime_paths), child.workflow_run_id) / child.subagent_id
+
+
 @asynccontextmanager
 async def child_run_context(
     child: DelegationChild,
     *,
     config: Config,
     runtime_paths: RuntimePaths,
-    receipts: Mapping[str, float] | None = None,
+    carried_cost: SubagentCost | None = None,
     resume: bool = False,
     steering: SteeringChannel | None = None,
 ) -> AsyncIterator[ChildRunObservation]:
     """Observe and audit one child attempt, then settle it even when its last buffered output fails to record.
 
     The attempt is published to its sub-agent sink as it starts and with how it ended, after its settlement, or at once
-    as interrupted when a shutdown stopped it. ``receipts`` is what a job's continuation after a restart starts from
+    as interrupted when a shutdown stopped it. ``carried_cost`` is what a job's continuation after a restart starts from
     having received; an attempt that resumes a stored run adds what that run's row holds (``_execute_child``).
     """
+    started = monotonic()
     audit = await open_child_audit(child, config=config, runtime_paths=runtime_paths)
     parent = _CHILD_RUN.get()
     # The caller's context is current until the child's run rebinds it. A nested child's caller is a child, whose context
     # always hides its calls, so the nested child takes its parent's previews instead.
     context = get_tool_runtime_context()
     previews = parent.previews if parent is not None else context is not None and context.tool_calls_shown
-    received = SubagentCost(dict(receipts or {}), unknown=child.subagents_cost_unknown)
+    # Keep the pre-restart receipts unchanged for subsequent approval resumes of this turn.
+    received = (
+        SubagentCost(unknown=child.subagents_cost_unknown)
+        if carried_cost is None
+        else replace(
+            carried_cost,
+            receipts=carried_cost.receipts.copy(),
+            received=carried_cost.received.copy(),
+            direct=carried_cost.direct.copy(),
+        )
+    )
     retained = await load_paused_child_tools(child, runtime_paths) if resume else PausedChildTools()
     observation = ChildRunObservation(
         child,
@@ -600,19 +1076,25 @@ async def child_run_context(
         subagent_cost=received,
         parent_channel=retained.parent_channel,
         retained_attachment_ids=retained.attachment_ids,
+        started_monotonic=started,
     )
     _open_feed(observation, context)
+    budget = _register_child_budget(observation)
     token = _CHILD_RUN.set(observation)
     # What an attempt that settles no outcome is published with; the text its caller is handed for the same exit.
     cancelled, reason = False, "Delegated run ended without a retained terminal outcome."
     try:
         # The operator's current setting decides, not the snapshot the parent's response started with.
-        placement = child_placement(child, live_delegation_config(config), runtime_paths)
+        live = live_delegation_config(config)
+        placement = child_placement(child, live, runtime_paths)
         # The child's run collects what its subagents cost, a resumed run too, which has no turn of its own.
         # A parent's structured result request is for the delegation call, not the child's tools.
         async with shell_background_scope():
             with (
+                run_cost_budget_scope(budget),
+                team_ai_policy_scope(live, (child.caller_agent_name, child.child_agent_name)),
                 dedicated_worker_placement(child.session_id, placement),
+                shell_scratch_scope(_child_shell_scratch(child, runtime_paths) if placement is None else None),
                 receiving_subagent_cost(observation.subagent_cost),
                 structured_tool_result(enabled=False),
             ):
@@ -623,7 +1105,10 @@ async def child_run_context(
         raise
     finally:
         try:
-            await flush_child_audit(audit)
+            try:
+                _finish_budget_attempt(budget, observation, config)
+            finally:
+                await flush_child_audit(audit)
         finally:
             try:
                 child.subagents_cost_usd, child.subagents_cost_unknown = received.usd, received.unknown
@@ -651,15 +1136,60 @@ async def child_run_context(
                 _publish_exit(child, cancelled=cancelled, reason=reason)
 
 
+def _register_child_budget(observation: ChildRunObservation) -> RunCostBudget | None:
+    """Keep workflow nodes under their scope cap, and ordinary delegates under their running parent."""
+    child, parent = observation.child, observation.parent
+    binding = None if child.workflow_run_id is None else lookup_workflow_budget_binding(child.workflow_run_id)
+    budget = current_run_cost_budget() if binding is None else binding.budget
+    parent_key = parent.child.delegation_id if parent is not None else None
+    if parent_key is None and binding is not None:
+        parent_key = binding.parent_child_id
+    observation.caller_budget = budget
+    observation.caller_budget_key = (binding.scope_key if binding is not None else None) or parent_key
+    if budget is None:
+        if child.max_cost_usd is None:
+            return None
+        budget = RunCostBudget(child.max_cost_usd, child_budget_fraction=1)
+        parent_key = None
+    budget.register_child(
+        child.delegation_id,
+        parent_key,
+        child.max_cost_usd,
+        workflow_branch=child.workflow_branch,
+        cap_parent=None if binding is None else binding.scope_key,
+    )
+    return budget
+
+
+def _finish_budget_attempt(budget: RunCostBudget | None, observation: ChildRunObservation, config: Config) -> None:
+    if budget is None:
+        return
+    key = observation.child.delegation_id
+    try:
+        record = observation.current_record() or observation.running
+        if observation.owns(record):
+            _record_child_spend(budget, observation, record, config)
+            if record.child_budget_stop is not None and (facts := _saved_budget_facts(record)) is not None:
+                caller = observation.caller_budget
+                status = receiving_budget_status(caller, scope_key=observation.caller_budget_key)
+                if caller is None:
+                    # Here the private ledger counts just this child and its descendants, not a caller cap.
+                    status["child_spend_usd"] = budget.child_spend_usd
+                observation.child.budget_status = facts | status
+    finally:
+        budget.unregister_child(key)
+
+
 def report_child_approval_wait(child: DelegationChild, *, awaiting: bool) -> None:
     """Show a paused child as awaiting the approvals its job asks for, or running again once they are decided."""
     _publish(child.delegation_id, lambda feed: feed.status("awaiting_approval" if awaiting else "running"))
 
 
 def _report_child_activity(observation: ChildRunObservation, text: str) -> None:
-    if text:
-        observation.activity = cap_report(observation.activity + text)
-        report_tool_progress(observation.activity)
+    if not text:
+        return
+    observation.activity = append_bounded_text(observation.activity, text)
+    report_tool_progress(REDACTION_FAILED if observation.activity is None else observation.activity)
 
 
 async def observe_child_event(event: RunEvent) -> None:
@@ -703,6 +1233,28 @@ def delegation_grant(child: DelegationChild) -> _DelegationGrant:
     return "workflow" if child.workflow_run_id is not None else "delegate"
 
 
+def reauthorize_child(
+    child: DelegationChild,
+    task: str,
+    *,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    execution_identity: ToolExecutionIdentity | None,
+) -> Config | str:
+    """Recheck a started child's saved model and caller's grant against live policy."""
+    return authorize_delegation(
+        child.caller_agent_name,
+        child.child_agent_name,
+        task,
+        config=config,
+        runtime_paths=runtime_paths,
+        execution_identity=execution_identity,
+        depth=child.depth - 1,
+        saved_model=child.requested_model_name,
+        grant=delegation_grant(child),
+    )
+
+
 def reload_stopped_child_result(child: DelegationChild, response: RunRecord) -> str | None:
     """Return what a child hands its caller when a config reload stopped its run ``response``, else None.
 
@@ -741,18 +1293,6 @@ def workflow_runs_agent(caller_name: str, agent_name: str, config: Config, joine
 
 class DelegationPendingError(Exception):
     """Whether a workflow run may run an agent cannot be told yet: the question is to be asked again."""
-
-
-def accessed_entities(config: Config, recipient: str, actor: str) -> set[str]:
-    """Return the entities the requester must still reach: a configured team's access grants its exact members.
-
-    *recipient* is the bot that answers, and *actor* the agent that acts through it. An ordinary agent's bot is
-    no grant for another agent, so both are asked for.
-    """
-    team = config.teams.get(recipient)
-    if team is not None and actor in team.agents:
-        return {recipient}
-    return {recipient, actor}
 
 
 def bot_in_room(bot: AgentBot | None, room_id: str | None) -> bool | None:
@@ -823,6 +1363,36 @@ def live_delegation_config(config: Config) -> Config:
     return live if live is not None else config
 
 
+def _model_refusal(
+    model: str | None,
+    *,
+    saved_model: str | None,
+    allowed: list[str] | None,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    scope: ModelScope,
+) -> str | None:
+    if allowed is None:
+        if model is not None and (not isinstance(model, str) or model not in config.models):
+            reason = unsupported_level_message(config.models, model)
+            available_models = ", ".join(sorted(config.models))
+            detail = reason or f"Unknown model '{model}'. Available models: {available_models}"
+            return f"Cannot delegate: {detail}."
+        return None
+
+    # A resumed child runs its saved choice, which can differ from the original call's model.
+    effective = saved_model if saved_model is not None else model
+    if effective is None:
+        effective = resolve_turn_model(config, runtime_paths, scope, budget=None).requested_model_name
+    detail = f"model is not allowed. Allowed models: {', '.join(sorted(allowed))}"
+    if isinstance(effective, str) and split_model_reference(effective)[0] in allowed:
+        if effective in config.models:
+            return None
+        if saved_model is None and model is not None:
+            detail = unsupported_level_message(config.models, effective) or detail
+    return f"Cannot delegate: {detail}."
+
+
 def authorize_delegation(  # noqa: PLR0911
     caller_name: str,
     agent_name: str,
@@ -833,6 +1403,7 @@ def authorize_delegation(  # noqa: PLR0911
     execution_identity: ToolExecutionIdentity | None,
     depth: int,
     model: str | None = None,
+    saved_model: str | None = None,
     grant: _DelegationGrant = "delegate",
 ) -> Config | str:
     """Recheck the caller's current grant and requester authority, returning the live config."""
@@ -894,12 +1465,20 @@ def authorize_delegation(  # noqa: PLR0911
 
     if depth >= MAX_DELEGATION_DEPTH:
         return "Cannot delegate: the maximum delegation depth was reached."
-    if model is not None and (not isinstance(model, str) or model not in active_config.models):
-        reason = unsupported_level_message(active_config.models, model)
-        available_models = ", ".join(sorted(active_config.models))
-        detail = reason or f"Unknown model '{model}'. Available models: {available_models}"
-        return f"Cannot delegate: {detail}."
-    return active_config
+    location = execution_identity if execution_identity is not None else runtime_context
+    refusal = _model_refusal(
+        model,
+        saved_model=saved_model,
+        allowed=active_config.agents[caller_name].allowed_subagent_models,
+        config=active_config,
+        runtime_paths=runtime_paths,
+        scope=ModelScope(
+            entity=agent_name,
+            room_id=location.room_id if location is not None else None,
+            thread_id=location.resolved_thread_id if location is not None else None,
+        ),
+    )
+    return refusal if refusal is not None else active_config
 
 
 def prepare_child_turn(
@@ -922,6 +1501,7 @@ def prepare_child_turn(
     parent_tool_call_id: str = "",
     parent_requirement_id: str = "",
     title: str = "",
+    max_cost_usd: float | None = None,
 ) -> DelegationChild:
     """Prepare the same scoped fresh/follow-up turn for direct and native callers.
 
@@ -945,17 +1525,18 @@ def prepare_child_turn(
         )
         title = previous.title
     # Each turn checks the budget against the requested model, so a follow-up recovers once spend is under the cap.
-    turn_model = resolve_turn_model(
-        config,
-        runtime_paths,
-        ModelScope(
-            entity=agent_name,
-            room_id=identity.room_id,
-            thread_id=identity.resolved_thread_id,
-            explicit=model,
-        ),
-        TurnBudget(monitor=budget_monitor, requester_id=owner.requester_id),
-    )
+    with team_ai_policy_scope(live_delegation_config(config), (caller_name, agent_name)):
+        turn_model = resolve_turn_model(
+            config,
+            runtime_paths,
+            ModelScope(
+                entity=agent_name,
+                room_id=identity.room_id,
+                thread_id=identity.resolved_thread_id,
+                explicit=model,
+            ),
+            TurnBudget(monitor=budget_monitor, requester_id=owner.requester_id),
+        )
     return DelegationChild(
         delegation_id=delegation_id,
         parent_tool_call_id=parent_tool_call_id,
@@ -978,10 +1559,11 @@ def prepare_child_turn(
         dedicated_worker=dedicated_worker,
         worker_resource_profile=worker_resource_profile,
         worker_sandbox=worker_sandbox,
+        max_cost_usd=max_cost_usd,
     )
 
 
-def workflow_call_prompt(child: DelegationChild) -> str | None:
+async def workflow_call_prompt(child: DelegationChild) -> str | None:
     """Return the prompt of the workflow run's call that *child* is the agent of, None once nothing waits for it.
 
     The task of such a child is only the label of its call. The run keeps the prompt, and the run's engine, which
@@ -990,13 +1572,52 @@ def workflow_call_prompt(child: DelegationChild) -> str | None:
     context = get_tool_runtime_context()
     if child.workflow_run_id is None or context is None or context.orchestrator is None:
         return None
-    return context.orchestrator.workflow_engine.node_prompt(
+    return await context.orchestrator.workflow_engine.node_prompt(
         child.workflow_run_id,
         child.workflow_node_key,
         child.workflow_generation,
     )
 
 
-def original_prompt(child: DelegationChild) -> str:
+@dataclass(frozen=True, slots=True)
+class NodeAdmission:
+    """The ledger and cap ancestry available for a workflow agent turn."""
+
+    budget: RunCostBudget | None
+    parent: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class NodeAdmissionRefusal:
+    """Why a workflow turn cannot start, with binding facts for budget decisions."""
+
+    reason: str
+    limit: BudgetLimit | None = None
+    workflow_scope: bool = False
+    status: Literal["cancelled", "failed"] = "cancelled"
+
+
+async def workflow_node_admission(child: DelegationChild, job_id: str) -> NodeAdmission | NodeAdmissionRefusal:
+    """Ask the workflow engine before continuing any retained workflow agent job."""
+    context = get_tool_runtime_context()
+    if context is None or context.orchestrator is None:
+        msg = "The workflow engine is not ready to continue its agent."
+        raise DelegationPendingError(msg)
+    if (branch := child.workflow_branch) is None:
+        return NodeAdmissionRefusal("Its workflow call has no saved node identity.")
+    return await context.orchestrator.workflow_engine.admit_node_turn(*branch, job_id=job_id, child=child)
+
+
+async def workflow_work_left(child: DelegationChild, job_id: str) -> float | None:
+    """Return the remaining working time the workflow will give this job's next leg."""
+    context = get_tool_runtime_context()
+    branch = child.workflow_branch
+    if branch is None or context is None or context.orchestrator is None:
+        return None
+    return await context.orchestrator.workflow_engine.node_work_left(*branch, job_id)
+
+
+async def original_prompt(child: DelegationChild) -> str:
     """Return what the child's turn was first sent: its task, or for the agent of a workflow run its call's prompt."""
-    return workflow_call_prompt(child) or child.task
+    prompt = await workflow_call_prompt(child)
+    return child.task if prompt is None else prompt

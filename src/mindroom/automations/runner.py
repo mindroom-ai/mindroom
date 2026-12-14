@@ -8,8 +8,8 @@ room as a hook-dispatched message, like a todo poke, so the agent answers it wit
 When that run's response is final, or after an hour without one, the prompt's continuation runs off the loop and
 returns the next prompt or the notice that ends the chain.
 The automations of one agent, or of one private instance, do not fire while one of their chains is active.
-The runner persists only the threads it starts, so their exports are not read back as conversations; the cron cadence
-is the cooldown, and a restart only skips the occurrence it missed.
+The runner persists the threads it starts so their exports are not read back as conversations.
+A recovered reply can settle its audit entry, but a restart does not resume the automation's continuation.
 """
 
 from __future__ import annotations
@@ -24,32 +24,41 @@ from zoneinfo import ZoneInfo
 
 from croniter import croniter
 
+from mindroom.agent_activity.models import AUTOMATION_RUN_FALLBACK_MS, now_ms
+from mindroom.agent_activity.recorder import (
+    ActivityContext,
+    expire_automation_activity,
+    reconcile_delivered_automation_activity,
+    record_activity,
+    settle_activity,
+    settle_recovered_automation_activity,
+)
 from mindroom.authorization import is_sender_allowed_for_agent_reply_in_room
 from mindroom.automations.steps import AUTOMATION_HOOK_PREFIX, Ask, AutomationContext, Done
 from mindroom.automations.threads import automations_tracking_root, record_automation_thread
 from mindroom.background_tasks import SupervisedLoop, create_background_task
 from mindroom.config.automations import PluginAutomation
 from mindroom.config.resolution import agent_automations, memory_backend
-from mindroom.constants import (
-    ORIGINAL_SENDER_KEY,
-    PER_FIRE_THREAD_ROOT_KEY,
-    SCHEDULED_MODEL_KEY,
-    SKIP_MENTIONS_KEY,
-    primary_records_dir,
-)
-from mindroom.entity_resolution import mindroom_user_id
+from mindroom.constants import ORIGINAL_SENDER_KEY, PER_FIRE_THREAD_ROOT_KEY, SKIP_MENTIONS_KEY, primary_records_dir
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_room_admin import get_room_members
 from mindroom.matrix.personal_room_store import personal_room_record_path, read_personal_room
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.state import resolve_room_id
-from mindroom.requester_identity import agent_instances, is_human_requester_id, resolve_human_requester_alias
+from mindroom.matrix_content_keys import SCHEDULED_MODEL_KEY
+from mindroom.requester_identity import (
+    agent_instances,
+    is_human_requester_id,
+    mindroom_user_id,
+    resolve_human_requester_alias,
+)
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.thread_summary.notices import ThreadSummaryWriteError, set_manual_thread_summary
 from mindroom.thread_tags import RESOLVED_THREAD_TAG, set_thread_tag
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Awaitable, Callable, Sequence
     from pathlib import Path
 
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
@@ -59,12 +68,14 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = ["AutomationRunner"]
+
 # One agent's state that automations maintain: the agent and, for a private agent, the requester whose instance it is.
 type _Instance = tuple[str, str | None]
 
 logger = get_logger(__name__)
 
-_RUN_FALLBACK = timedelta(hours=1)
+_RUN_FALLBACK = timedelta(milliseconds=AUTOMATION_RUN_FALLBACK_MS)
 _MAX_SLEEP_SECONDS = 60.0
 # Every thread an automation starts carries this tag, so its runs can be found and filtered.
 _AUTOMATION_THREAD_TAG = "automation"
@@ -105,6 +116,8 @@ class _PendingRun:
     thread_id: str
     ask: Ask
     deadline: datetime
+    event_id: str
+    started_ms: int
 
 
 def _next_time(cron: str, now: datetime, timezone: str) -> datetime:
@@ -206,6 +219,15 @@ def _check(
     return definition.check(context)
 
 
+async def _cancel_and_join(tasks: set[asyncio.Task[None]]) -> None:
+    """Cancel automation work only after it can run its release or settlement finally block."""
+    while pending := tuple(tasks):
+        await asyncio.sleep(0)
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+
+
 @dataclass
 class AutomationRunner:
     """Own the automation schedule loop, the prompts it posts, and the steps that follow their runs."""
@@ -224,6 +246,8 @@ class AutomationRunner:
     # never overlap, because each one's run can change the memory files the other measures or applies to.
     _active: set[_Instance] = field(default_factory=set, init=False)
     _pending: dict[str, _PendingRun] = field(default_factory=dict, init=False)
+    _firings: set[asyncio.Task[None]] = field(default_factory=set, init=False)
+    _continuations: set[asyncio.Task[None]] = field(default_factory=set, init=False)
     _wake: asyncio.Event = field(default_factory=asyncio.Event, init=False)
     _loop: SupervisedLoop = field(init=False)
 
@@ -236,14 +260,36 @@ class AutomationRunner:
         self._loop.start()
 
     async def stop(self) -> None:
-        """Stop the schedule loop; prompts already posted keep their state until the process exits."""
+        """Stop scheduling and join initial firings before the bots they borrow stop."""
         await self._loop.stop()
+        await _cancel_and_join(self._firings)
 
-    def response_finished(self, source_event_ids: Sequence[str]) -> None:
-        """Continue an automation once the response its prompt started is final."""
+    async def drain_continuations(self) -> None:
+        """Cancel and join continuation tasks while the activity recorder still accepts settlements."""
+        await self.stop()
+        await _cancel_and_join(self._continuations)
+
+    def response_finished(self, source_event_ids: Sequence[str], *, succeeded: bool) -> None:
+        """Continue a live automation or settle its audit entry after recovery."""
         for event_id in source_event_ids:
             if (pending := self._pending.pop(event_id, None)) is not None:
-                self._continue(pending, timed_out=False)
+                self._continue(pending, succeeded=succeeded, timed_out=False)
+            else:
+                # A recovered reply has no pending chain. Ordinary replies have no matching row to settle.
+                settle_recovered_automation_activity(
+                    self.runtime_paths,
+                    event_id,
+                    "completed" if succeeded else "failed",
+                    "Automation run",
+                )
+
+    async def reconcile_delivered_responses(
+        self,
+        agent_name: str,
+        acknowledged_outcomes: Callable[[tuple[str, ...]], Awaitable[dict[str, bool]]],
+    ) -> None:
+        """Reconcile the audit after delivery recovery, without resuming any chain."""
+        await reconcile_delivered_automation_activity(self.runtime_paths, agent_name, acknowledged_outcomes)
 
     async def _tick(self, now: datetime) -> None:
         """Fire every automation that is due at ``now`` and continue prompts whose run never reported back."""
@@ -266,19 +312,42 @@ class AutomationRunner:
                 elif due <= now and instance not in self._active:
                     self._next_due[key] = (schedule, _next_time(automation.cron, now, timezone))
                     self._active.add(instance)
-                    create_background_task(
+                    task = create_background_task(
                         self._fire(config, instance, automation, key, clock_offset),
                         name=f"automation:{key}",
                     )
+                    self._firings.add(task)
+                    task.add_done_callback(self._firings.discard)
         for key in set(self._next_due) - enabled:
             del self._next_due[key]
+        timestamp_ms = int(now.timestamp() * 1000)
         for event_id, pending in list(self._pending.items()):
             if pending.deadline <= now:
                 del self._pending[event_id]
-                self._continue(pending, timed_out=True)
+                # A timeout is terminal before its asynchronous follow-up runs.
+                settle_activity(
+                    self.runtime_paths,
+                    "automation",
+                    (event_id,),
+                    "failed",
+                    "Automation run",
+                    raw_status="expired",
+                    duration_ms=max(0, timestamp_ms - pending.started_ms),
+                )
+                self._continue(pending, succeeded=False, timed_out=True)
+        expire_automation_activity(
+            self.runtime_paths,
+            updated_at_ms=timestamp_ms,
+            cutoff_ms=timestamp_ms - AUTOMATION_RUN_FALLBACK_MS,
+        )
 
-    def _continue(self, pending: _PendingRun, *, timed_out: bool) -> None:
-        create_background_task(self._advance(pending, timed_out), name=f"automation_step:{pending.chain.key}")
+    def _continue(self, pending: _PendingRun, *, succeeded: bool, timed_out: bool) -> None:
+        task = create_background_task(
+            self._advance(pending, succeeded=succeeded, timed_out=timed_out),
+            name=f"automation_step:{pending.chain.key}",
+        )
+        self._continuations.add(task)
+        task.add_done_callback(self._continuations.discard)
 
     def _release(self, instance: _Instance) -> None:
         self._active.discard(instance)
@@ -295,6 +364,7 @@ class AutomationRunner:
                 p.deadline for p in self._pending.values()
             ]
             # A held automation keeps its past due time; ending its chain wakes the loop instead.
+            # Keep ticking without deadlines to expire prompts that survived a restart.
             sleep = min([_MAX_SLEEP_SECONDS, *((d - now).total_seconds() for d in deadlines if d > now)])
             try:
                 await asyncio.wait_for(self._wake.wait(), timeout=max(sleep, 1.0))
@@ -359,6 +429,7 @@ class AutomationRunner:
                     requester=requester_id,
                 )
                 return
+            started = now_ms()
             try:
                 step = await asyncio.to_thread(_check, config, self.runtime_paths, chain, definition)
             except (OSError, ValueError) as exc:
@@ -369,29 +440,37 @@ class AutomationRunner:
                     requester=requester_id,
                     error=str(exc),
                 )
+                self._record_pre_post_failure(config, chain, started)
                 await self._notify(bot, chain, None, f"⚠️ The {automation.name} automation could not run: {exc}")
                 return
             if step is not None:
                 posted = await self._post(config, bot, chain, None, step, clock_offset)
+                if not posted:
+                    self._record_pre_post_failure(config, chain, started)
         finally:
             if not posted:
                 self._release(instance)
 
-    async def _advance(self, pending: _PendingRun, timed_out: bool) -> None:
+    async def _advance(self, pending: _PendingRun, *, succeeded: bool, timed_out: bool) -> None:
         """Run the continuation of a prompt whose run ended, then post its next prompt or its notice."""
         chain = pending.chain
         posted = False
+        failed = not succeeded
         try:
             config = self.config_provider()
-            bot = self.bot_provider(chain.agent_name)
-            if pending.ask.then is None or bot is None:
+            if pending.ask.then is None:
                 return
-            if chain.uses_personal_default and not await self._can_continue_in_personal_room(config, bot, chain):
+            bot = self.bot_provider(chain.agent_name)
+            if bot is None or (
+                chain.uses_personal_default and not await self._can_continue_in_personal_room(config, bot, chain)
+            ):
+                failed = True
                 return
             name = chain.settings.name
             try:
                 step = await asyncio.to_thread(pending.ask.then, config, pending.thread_id, timed_out)
             except (OSError, ValueError) as exc:
+                failed = True
                 logger.warning(
                     "Automation step failed",
                     agent=chain.agent_name,
@@ -404,14 +483,41 @@ class AutomationRunner:
             if isinstance(step, Done):
                 if step.on_loop is not None:
                     step.on_loop()
-                await self._notify(bot, chain, pending.thread_id, step.notice)
+                notice_event = await self._notify(bot, chain, pending.thread_id, step.notice)
+                failed = failed or notice_event is None
                 for thread_id in step.resolve:
                     await self._tag_thread(bot, chain, thread_id, RESOLVED_THREAD_TAG)
                 return
             posted = await self._post(config, bot, chain, pending.thread_id, step, timedelta(0))
+            failed = failed or not posted
+        except BaseException:
+            failed = True
+            raise
         finally:
+            if not timed_out:
+                settle_activity(
+                    self.runtime_paths,
+                    "automation",
+                    (pending.event_id,),
+                    "failed" if failed else "completed",
+                    "Automation run",
+                    duration_ms=max(0, now_ms() - pending.started_ms),
+                )
             if not posted:
                 self._release(chain.instance)
+
+    def _record_pre_post_failure(self, config: Config, chain: _Chain, started: int) -> None:
+        record_activity(
+            config,
+            self.runtime_paths,
+            ActivityContext(chain.agent_name, chain.requester_id, chain.room_id),
+            "automation",
+            (chain.key, str(started)),
+            "failed",
+            "Automation run",
+            timestamp_ms=started,
+            duration_ms=max(0, now_ms() - started),
+        )
 
     async def _requester_can_run(self, config: Config, bot: AgentBot, chain: _Chain) -> bool:
         requester_id = chain.requester_id
@@ -454,9 +560,9 @@ class AutomationRunner:
         )
         return room_id == chain.room_id and await self._requester_can_run(config, bot, chain)
 
-    async def _notify(self, bot: AgentBot, chain: _Chain, thread_id: str | None, text: str) -> None:
-        """Post ``text`` as a notice whose mentions no agent acts on, so it starts no run."""
-        await bot.hook_context.send_message(
+    async def _notify(self, bot: AgentBot, chain: _Chain, thread_id: str | None, text: str) -> str | None:
+        """Post a notice without starting a run, and return its event ID if delivered."""
+        return await bot.hook_context.send_message(
             chain.room_id,
             text,
             thread_id,
@@ -481,7 +587,19 @@ class AutomationRunner:
         thread = event_id if target_thread is None else target_thread
         # The run's hour starts once the prompt is delivered, however long the wait, the check, or the send took.
         delivered = datetime.now(UTC) + clock_offset
-        self._pending[event_id] = _PendingRun(chain, thread, ask, delivered + _RUN_FALLBACK)
+        pending = _PendingRun(chain, thread, ask, delivered + _RUN_FALLBACK, event_id, now_ms())
+        self._pending[event_id] = pending
+        # Record the confirmed send before yielding to any cancellable thread bookkeeping.
+        record_activity(
+            config,
+            self.runtime_paths,
+            ActivityContext(chain.agent_name, chain.requester_id, chain.room_id, pending.thread_id, pending.event_id),
+            "automation",
+            (pending.event_id,),
+            "running",
+            "Automation run",
+            timestamp_ms=pending.started_ms,
+        )
         self._wake.set()
         if target_thread is None:
             try:
@@ -515,6 +633,7 @@ class AutomationRunner:
                 chain.room_id,
                 thread_id,
                 summary,
+                provenance=SYSTEM_OUTPUT,
                 config=config,
                 runtime_paths=self.runtime_paths,
                 conversation_reader=bot.conversation_reader,

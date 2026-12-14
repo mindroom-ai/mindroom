@@ -79,7 +79,7 @@ Services come from each agent's tools, including deferred tools and plugin or MC
 The agent list shows at once, and each agent's counts of connected accounts and set keys fill in as they load.
 Each service's status loads independently, so one failing or unconnected service does not block the others.
 When an agent has two or more unconnected Google Workspace services, services of an additional Google workspace, or Microsoft 365 services, a **Connect all** button above its tools, such as **Connect all Google services**, connects them with one sign-in.
-Google Cloud, Microsoft Teams, Teams Meetings, and People keep their own **Connect** button, because Google can block a sign-in that asks for Google Cloud access and Microsoft refuses one that needs administrator consent.
+Google Cloud, Gmail, Microsoft Teams, Teams Meetings, and People keep their own **Connect** button, because Google can block a sign-in on MindRoom's provisioned client that asks for Google Cloud or Gmail access and Microsoft refuses one that needs administrator consent.
 Services whose access the user does not grant on the consent screen stay unconnected, and the result page names them.
 Using an agent requires a matching `access.users` grant, administrator authority, or membership in a configured grant room; `access.current_room_members` does not apply because browser requests have no current room.
 Users listed in `agents.<name>.credential_managers` see that shared agent even without use access, but credential management alone grants no tool access.
@@ -94,6 +94,21 @@ When a service uses a shared service account, such as `GOOGLE_SERVICE_ACCOUNT_FI
 Users choose the agents and tools the optional [MCP Gateway](deployment/mcp-gateway.md#choose-exposed-agents-and-tools) exposes on the same page.
 Users signed in from Chat have no email, so when MCP accounts are [SCIM-provisioned](deployment/mcp-gateway.md#managed-account-provisioning), that section uses the one active account whose `userName` maps to the signed-in Matrix user through `MINDROOM_TRUSTED_UPSTREAM_EMAIL_TO_MATRIX_USER_ID_TEMPLATE` and `MINDROOM_TRUSTED_UPSTREAM_EMAIL_DOMAIN`, the mapping a trusted upstream sign-in with that email uses.
 Without that mapping, when trusted upstream auth is enabled with `MINDROOM_TRUSTED_UPSTREAM_JWT_MATRIX_USER_ID_CLAIM` (a signed Matrix claim takes precedence over the template), or when more than one active account maps to the same Matrix user, the section works only for users who sign in through the trusted upstream.
+
+## Model Accounts
+
+**Model accounts** appears when an operator sets `extra_kwargs.auth_scope: user` on a `provider: codex` model, so each person uses their own ChatGPT account and Codex plan limits for the listed models.
+This section manages only personal sign-ins, not the [shared Codex connection managed by administrators](configuration/models.md#codex-models-with-chatgpt-login).
+`auth_scope: user` never falls back to either the dashboard-managed shared login or the server's Codex CLI login, and cannot be combined with `extra_kwargs.codex_home`.
+Give the model a [fallback](configuration/models.md#fallback-models) so it can still answer when the user needs to sign in.
+
+In **Connections → Model accounts**, select **Connect Codex**, copy the one-time code, and enter it after opening **Open OpenAI sign-in**.
+If OpenAI asks you to enable device-code authorization in your ChatGPT security settings, enable it and try again.
+Leave Connections open until it shows **Connected**; future replies use your Codex login when they select a listed model.
+**Reconnect** keeps your existing sign-in until a new one succeeds, and **Disconnect** removes it from MindRoom.
+If your login is missing or no longer works, eligible replies use the configured fallback and MindRoom posts a one-time notice; without a fallback, sign in and retry the reply.
+Background system tasks without a requester identity, such as routing and thread summaries, use the configured fallback model instead of a personal Codex sign-in.
+Enabling or rotating `MINDROOM_CREDENTIALS_ENCRYPTION_KEY` requires users with previously saved personal Codex logins to reconnect.
 
 ## Sessions And Dashboard Access
 
@@ -124,9 +139,8 @@ A homeserver that binds tokens, MindRoom's Tuwunel fork with `mindroom_openid_au
 MindRoom never derives the audience from the request, because a replaying backend controls the `Host` header, so on a binding homeserver sign-in fails with 401 when Chat opens another origin than the audience; then set `MINDROOM_PUBLIC_URL` to the origin Chat opens.
 Without binding support tokens are not bound, and a backend that a user points Chat at could replay the token to another deployment on the same homeserver until the token expires.
 On such a homeserver, keep the OpenID token lifetime short (`openid_token_ttl` on Tuwunel); MindRoom then accepts sign-in from Chat only from origins listed in `MINDROOM_CONNECTIONS_ALLOWED_ORIGINS`, which accepts that risk.
-Roll out in this order: first MindRoom backends, then MindRoom Chat clients including the iOS app, and only then the homeserver release that binds tokens.
-Older backends verify Computers tokens without an audience and would reject Chat's bound tokens with 401.
-Older Chat clients, including iOS app versions that are still in App Store review, send unbound tokens that a new backend rejects with 401 once the homeserver binds.
+Before enabling homeserver binding, upgrade any backend that still verifies Computer tokens without an audience and any Chat client, including iOS, that still requests unbound tokens.
+Enable homeserver binding before deploying a runtime that requires it for new Computer sessions.
 The request-by-request exchange is described in [Connections portal sign-in](architecture/security-posture.md#connections-portal-sign-in).
 
 ## Trusted Upstream Sign-In

@@ -22,8 +22,23 @@ from typing import TYPE_CHECKING, Any, BinaryIO, NamedTuple
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+__all__ = [
+    "ShellOutputBuffer",
+    "ShellOutputProgress",
+    "SpoolCapture",
+    "SpoolStream",
+    "drain_text_stream",
+    "format_auto_background_message",
+    "format_shell_completion",
+    "format_shell_output",
+    "format_shell_success",
+    "format_shell_timeout",
+]
+
 _MAX_OUTPUT_LINES = 10_000
 _MAX_OUTPUT_BYTES = 50 * 1024
+# Match the display redactor's scan budget without depending on the runtime here.
+_MAX_PROGRESS_REPORT_CHARS = 65_536
 _STREAM_READ_CHUNK_BYTES = 65536
 # Pause pipe reads briefly after each burst once an uncapped redirect is not active and the buffer is rotating.
 _CAPPED_STREAM_BURST_READS = 16
@@ -50,10 +65,12 @@ class ShellOutputBuffer:
     max_bytes: int = _MAX_OUTPUT_BYTES
     chunks: deque[_OutputChunk] = field(default_factory=deque)
     byte_count: int = 0
+    printed_bytes: int = 0
     retained_newlines: int = 0
     # Which caps dropped output, and every line the command printed, so a notice can say what was left out.
     bytes_capped: bool = False
     lines_capped: bool = False
+    partial_head: bool = False
     newlines: int = 0
     open_line: bool = False
     # The number of this buffer's latest append, so a reader can tell new output from a full buffer that rotated to
@@ -61,16 +78,9 @@ class ShellOutputBuffer:
     last_append: int = 0
 
     @property
-    def _capped(self) -> bool:
+    def capped(self) -> bool:
         """Return whether the buffer has dropped output at either hard limit."""
         return self.bytes_capped or self.lines_capped
-
-    def would_cap(self, text: str) -> bool:
-        """Tell a sink whether appending text would lose data, before the buffer changes."""
-        return bool(text) and (
-            self.byte_count + len(text.encode("utf-8", errors="replace")) > self.max_bytes
-            or self.retained_newlines + text.count("\n") + (not text.endswith("\n")) > self.max_lines
-        )
 
     def append(self, text: str) -> None:
         """Append decoded output text, trimming oldest chunks to stay within byte and line bounds."""
@@ -82,11 +92,14 @@ class ShellOutputBuffer:
         self.open_line = not text.endswith("\n")
 
         encoded = text.encode("utf-8", errors="replace")
+        self.printed_bytes += len(encoded)
         if len(encoded) > self.max_bytes:
             self.chunks.clear()
             self.byte_count = 0
             self.retained_newlines = 0
-            text = encoded[-self.max_bytes :].decode("utf-8", errors="ignore")
+            cut = len(encoded) - self.max_bytes
+            self.partial_head = encoded[cut - 1 : cut] != b"\n"
+            text = encoded[cut:].decode("utf-8", errors="ignore")
             encoded = text.encode("utf-8", errors="replace")
             newline_count = text.count("\n")
             self.bytes_capped = True
@@ -100,6 +113,10 @@ class ShellOutputBuffer:
         self._trim_to_max_bytes()
         self._trim_to_max_lines()
 
+    def contains_tail(self, tail: int) -> bool:
+        """Return whether all requested lines survived rotation, not just a fragment of the first one."""
+        return tail == 0 or not self.capped or len(self) - self.partial_head >= tail
+
     def text(self) -> str:
         """Return the retained output text."""
         return "".join(chunk.text for chunk in self.chunks)
@@ -109,20 +126,19 @@ class ShellOutputBuffer:
         text = self.text()
         return text.removesuffix("\n").split("\n") if text else []
 
-    def render(self, *, tail: int | None = None, spill_hint: str | None = None) -> str:
+    def render(self, *, tail: int | None = None) -> str:
         """Return the last ``tail`` retained lines, after one notice of what was left out."""
-        return "\n".join(part for part in self.render_parts(tail=tail, spill_hint=spill_hint) if part)
+        return "\n".join(part for part in self.render_parts(tail=tail) if part)
 
     def render_parts(
         self,
         *,
         tail: int | None = None,
         stream: str = "",
-        spill_hint: str | None = None,
     ) -> tuple[str, str]:
         """Return the notice of what was left out, empty when nothing was, and the last ``tail`` retained lines."""
         lines = self.lines()
-        shown = lines if tail is None else lines[-tail:]
+        shown = lines if tail is None else lines[-tail:] if tail > 0 else []
         caps = [f"{self.max_bytes} bytes"] if self.bytes_capped else []
         if self.lines_capped:
             caps.append(f"{self.max_lines} lines")
@@ -133,15 +149,12 @@ class ShellOutputBuffer:
         cuts = []
         if len(shown) < printed:
             cuts.append(f"Showing the last {len(shown)} of {printed} {stream + ' ' if stream else ''}lines")
+        advice = "Pass a larger tail, or narrow the command."
         if caps:
             noun = stream or "output"
             cuts.append(f"{noun if cuts else noun.capitalize()} truncated to the last {' and '.join(caps)}")
-        advice = (
-            ("Redirect command output to a file for complete results." if spill_hint is None else spill_hint)
-            if caps
-            else "Pass a larger tail, or narrow the command."
-        )
-        return f"[{'; '.join(cuts)}.{f' {advice}' if advice else ''}]", "\n".join(shown)
+            advice = "Redirect command output to a file for complete results."
+        return f"[{'; '.join(cuts)}. {advice}]", "\n".join(shown)
 
     def __len__(self) -> int:
         """Return the number of retained lines currently held in the buffer."""
@@ -159,12 +172,15 @@ class ShellOutputBuffer:
             self.byte_count -= removed.byte_len
             self.retained_newlines -= removed.newlines
             excess -= removed.byte_len
+            self.partial_head = not removed.text.endswith("\n")
 
         if excess > 0 and self.chunks:
             head = self.chunks.popleft()
             self.byte_count -= head.byte_len
             self.retained_newlines -= head.newlines
-            tail = head.text.encode("utf-8", errors="replace")[excess:].decode("utf-8", errors="ignore")
+            encoded = head.text.encode("utf-8", errors="replace")
+            self.partial_head = encoded[excess - 1 : excess] != b"\n"
+            tail = encoded[excess:].decode("utf-8", errors="ignore")
             if tail:
                 tail_bytes = len(tail.encode("utf-8", errors="replace"))
                 tail_newlines = tail.count("\n")
@@ -200,17 +216,11 @@ class ShellOutputBuffer:
                 self.retained_newlines += tail_newlines
 
         self.lines_capped = True
+        self.partial_head = False
 
 
-def _progress_lines(buffer: ShellOutputBuffer) -> str:
-    """Return what a running command printed so far, each line in the state it was redrawn to last.
-
-    It is reported whole, so whoever shows its tail can mask a credential whose label sits above the tail.
-    """
-    text = buffer.text().rstrip("\n")
-    if "\r" not in text:
-        return text
-    return "\n".join(line.rstrip("\r").rsplit("\r", 1)[-1] for line in text.split("\n"))
+def _byte_count_report(buffer: ShellOutputBuffer, stream: str) -> str:
+    return f"[{stream}: {buffer.printed_bytes} bytes printed]" if buffer.printed_bytes else ""
 
 
 class ShellOutputProgress:
@@ -230,22 +240,27 @@ class ShellOutputProgress:
         self._due = time.monotonic() + _PROGRESS_INTERVAL_SECONDS
 
     def poll(self) -> None:
-        """Emit the latest combined progress snapshot when the throttle interval has elapsed and output changed."""
+        """Emit changed progress, showing raw combined output only when both streams are inspectable."""
         now = time.monotonic()
         last_appends = (self._stdout_buf.last_append, self._stderr_buf.last_append)
         if now < self._due or last_appends == self._last_appends:
             return
         self._due = now + _PROGRESS_INTERVAL_SECONDS
         self._last_appends = last_appends
-        text = _progress_lines(self._stdout_buf)
-        if errors := _progress_lines(self._stderr_buf):
-            # The stream that printed last ends the report, where the live view shows its tail.
-            if not text:
-                text = f"Stderr:\n{errors}"
-            elif self._stderr_buf.last_append > self._stdout_buf.last_append:
-                text = f"{text}\nStderr:\n{errors}"
-            else:
-                text = f"Stderr:\n{errors}\nStdout:\n{text}"
+        stdout, stderr = self._stdout_buf, self._stderr_buf
+        stderr_last = last_appends[1] > last_appends[0]
+        text = None
+        if not (stdout.capped or stderr.capped):
+            out, err = stdout.text().rstrip("\n"), stderr.text().rstrip("\n")
+            if err:
+                err = f"Stderr:\n{err}"
+                if out and not stderr_last:
+                    out = f"Stdout:\n{out}"
+            text = "\n".join(filter(None, (out, err) if stderr_last else (err, out)))
+        if text is None or len(text) > _MAX_PROGRESS_REPORT_CHARS:
+            # A withheld stream could have printed the credential label for the other stream.
+            out, err = _byte_count_report(stdout, "stdout"), _byte_count_report(stderr, "stderr")
+            text = "\n".join(filter(None, (out, err) if stderr_last else (err, out)))
         if text and text != self._sent:
             self._sent = text
             self._report(text)
@@ -292,11 +307,6 @@ class SpoolStream:
         """Return whether output was dropped past ``max_bytes`` or lost to a capture error."""
         return self._cap_hit or self.error is not None
 
-    def read(self) -> str:
-        """Read the retained complete stream as UTF-8 text."""
-        self.file.seek(0)
-        return self.file.read().decode("utf-8")
-
     def pread(self, offset: int = 0, max_bytes: int | None = None) -> bytes:
         """Read retained bytes from *offset* without moving the append file position."""
         size = self.size
@@ -339,12 +349,7 @@ def format_shell_completion(stdout: str, stderr: str | None, *, return_code: int
     The exit code comes first so a bounded job summary still shows that the command failed.
     ``stderr`` is None when the command printed nothing to it, so stderr of only blank lines keeps its section.
     """
-    lines = [f"Exit code {return_code}"] if return_code else []
-    if stdout:
-        lines += ["Output:", stdout] if return_code else [stdout]
-    if stderr is not None:
-        lines += ["Stderr:", stderr]
-    return "\n".join(lines)
+    return format_shell_output(stdout, stderr, status=f"Exit code {return_code}" if return_code else "")
 
 
 def format_shell_timeout(stdout: str, stderr: str | None, *, timeout: float, no_output_file: bool = False) -> str:
@@ -353,9 +358,15 @@ def format_shell_timeout(stdout: str, stderr: str | None, *, timeout: float, no_
     ``stderr`` is None when the command printed nothing to it, as for `format_shell_completion`.
     ``no_output_file`` says the call asked for an output file, which a stopped command does not save.
     """
-    lines = [f"Stopped after {timeout:g}s." + (" No output file was saved." if no_output_file else "")]
+    status = f"Stopped after {timeout:g}s." + (" No output file was saved." if no_output_file else "")
+    return format_shell_output(stdout, stderr, status=status)
+
+
+def format_shell_output(stdout: str, stderr: str | None, *, status: str = "") -> str:
+    """Format stdout and stderr after an optional failure or timeout status line."""
+    lines = [status] if status else []
     if stdout:
-        lines += ["Output:", stdout]
+        lines += ["Output:", stdout] if status else [stdout]
     if stderr is not None:
         lines += ["Stderr:", stderr]
     return "\n".join(lines)
@@ -364,13 +375,11 @@ def format_shell_timeout(stdout: str, stderr: str | None, *, timeout: float, no_
 def format_shell_success(
     stdout_buf: ShellOutputBuffer,
     stderr_buf: ShellOutputBuffer,
-    tail: int,
-    *,
-    spill_hint: str | None = None,
+    tail: int | None = None,
 ) -> str:
     """Return a success's stdout, then its stderr, both tailed, after the notice of anything either left out."""
-    output_notice, output = stdout_buf.render_parts(tail=tail, spill_hint=spill_hint)
-    errors_notice, errors = stderr_buf.render_parts(tail=tail, stream="stderr", spill_hint=spill_hint)
+    output_notice, output = stdout_buf.render_parts(tail=tail)
+    errors_notice, errors = stderr_buf.render_parts(tail=tail, stream="stderr")
     completion = format_shell_completion(output, errors if stderr_buf else None, return_code=0)
     return "\n".join(part for part in (output_notice, errors_notice, completion) if part)
 
@@ -385,7 +394,7 @@ def format_auto_background_message(
     no_output_path: str | None,
     stdout_buf: ShellOutputBuffer,
     stderr_buf: ShellOutputBuffer,
-    tail: int,
+    tail: int | None = None,
 ) -> str:
     """Format the tool response returned when a shell command moves to the background."""
     shown = str(log_path)
@@ -393,6 +402,7 @@ def format_auto_background_message(
         with contextlib.suppress(ValueError):
             shown = str(log_path.relative_to(Path(display_root)))
     display_path = shlex.quote(shown)
+    absolute_path = shlex.quote(str(log_path.absolute()))
     lifetime_line = (
         f"It will be stopped after {max_runtime_seconds:g}s total, or automatically when this turn ends."
         if max_runtime_seconds is not None
@@ -401,16 +411,21 @@ def format_auto_background_message(
     lines = [
         f"Still running after {timeout:g}s; moved to the background (PID {pid}).",
         f"Log: {display_path} (receives ongoing stdout+stderr and ends with the exit status).",
-        f"Wait: end=$((SECONDS+110)); while ((SECONDS<end)) && kill -0 {pid} 2>/dev/null; do sleep 2; done",
+        # Wait for a late trailer only while the log is readable; the final tail reports read errors.
+        f"Wait: (end=$((SECONDS+110)); while kill -0 {pid} 2>/dev/null "
+        f"|| {{ last=$(tail -n 1 -- {absolute_path} 2>/dev/null) && [[ $last != '[MindRoom: '*']' ]]; }}; do "
+        "((SECONDS<end)) || { echo 'Wait deadline reached; showing partial log.'; break; }; sleep 2; done) "
+        f"&& tail -n 200 -- {absolute_path}",
         f"Stop: kill -- -{pid}",
         lifetime_line,
     ]
     if no_output_path is not None:
         lines.append(f"No output file was saved to {no_output_path} because the command is still running.")
-    if stdout := stdout_buf.render(tail=tail):
+    preview_lines = tail if tail is not None else 100
+    if stdout := stdout_buf.render(tail=preview_lines):
         lines += ["Output:", stdout]
     if stderr_buf:
-        lines += ["Stderr:", stderr_buf.render()]
+        lines += ["Stderr:", stderr_buf.render(tail=preview_lines)]
     return "\n".join(lines)
 
 
@@ -438,7 +453,7 @@ def _count_capped_read(
     capped_reads: int,
 ) -> tuple[int, int]:
     """Update rotating-stream counters once output is capped without an active capture."""
-    if buf._capped and (capture is None or capture.truncated) and not stream.at_eof():
+    if buf.capped and (capture is None or capture.truncated) and not stream.at_eof():
         capped_bytes += chunk_len
         if chunk_len < _CAPPED_STREAM_SMALL_READ_BYTES or capped_bytes >= _CAPPED_STREAM_BULK_FREE_BYTES:
             capped_reads += 1

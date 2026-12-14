@@ -16,6 +16,7 @@ from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import AgentSpec, RunContext, UnstoredSession
 from mindroom.ai import TurnResult, run_delegated_child_response
 from mindroom.config.agent import AgentConfig
+from mindroom.constants import REDACTION_MAX_TEXT_INPUT_CHARS
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation.lifecycle import (
     child_run_context,
@@ -23,14 +24,17 @@ from mindroom.delegation.lifecycle import (
     prepare_child_turn,
     start_child_turn,
 )
+from mindroom.delegation.sessions import SubagentSessionError
 from mindroom.delegation.state import child_execution_identity
 from mindroom.llm.errors import ProviderError
-from mindroom.llm.events import RunFinished, TextDelta, ToolStarted
+from mindroom.llm.events import RunFinished, ToolStarted
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
+from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
-from mindroom.redaction import redact_sensitive_text
+from mindroom.redaction import REDACTED, REDACTION_FAILED, redact_sensitive_text
 from mindroom.tool_system.invocation import ToolCall, ToolCallContext, ToolNext, execute_tool_call, run_tool_call
-from mindroom.tool_system.progress import tool_progress_reporter
+from mindroom.tool_system.progress import shown_progress, tool_progress_reporter
 from mindroom.tool_system.runtime_context import current_execution_identity, tool_runtime_context
 from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import (
@@ -40,7 +44,12 @@ from mindroom.tool_system.worker_routing import (
 from tests.access_schema_support import with_responder_access
 from tests.agent_loop.helpers import collect, toolkit
 from tests.agent_tool_helpers import toolkit_offers
-from tests.delegation_helpers import _delegate_runtime_context, _runtime_paths, default_delegation_executor
+from tests.delegation_helpers import (
+    _delegate_runtime_context,
+    _runtime_paths,
+    default_delegation_executor,
+    direct_failure_text,
+)
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls
 from tests.fakes.scripted_model import tool_call as scripted_call
 from tests.test_delegate_tools import _make_config
@@ -50,6 +59,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.response_turn import ResponseTurnContext, TurnSinks
+
+_CHILD_MODEL = MessageMeta(model=ModelProvenance("test-model", "test-provider"))
 
 
 def _identity() -> ToolExecutionIdentity:
@@ -118,9 +129,10 @@ async def test_direct_delegation_does_not_infer_success_from_unretained_text(tmp
     assert run["error"] == "Delegated run ended without a retained terminal outcome."
     assert run["source_room_id"] == "!room:example.org"
     assert run["source_thread_id"] == "$thread"
-    assert "child answer" in result
-    assert str(run["delegation_id"]) in result
-    assert str(run["record_reference"]) in result
+    delivery = json.loads(direct_failure_text(result))
+    assert "Partial text (not a final answer):\nchild answer" in delivery["result"]
+    assert str(run["delegation_id"]) in delivery["receipt"]
+    assert str(run["record_reference"]) in delivery["receipt"]
     # The caller reads the child's text, so no Matrix tool display markers belong in it.
     assert child_response.call_args.args[0].show_tool_calls is False
 
@@ -188,8 +200,9 @@ async def test_direct_delegation_records_real_tool_before_provider_error(tmp_pat
     assert tool_call["data"]["arguments"] == {"query": "full query"}
     assert tool_result["event_id"] == "run:real-child-run:tool:actual-call:result"
     assert tool_result["data"]["result"] == "found: full query"
-    assert "Error generating response: provider failed after tool" in result
-    assert str(run["record_reference"]) in result
+    text = direct_failure_text(result)
+    assert "provider failed after tool" in text
+    assert str(run["record_reference"]) in text
 
 
 @pytest.mark.asyncio
@@ -200,7 +213,9 @@ async def test_real_parent_tool_call_records_direct_provenance_without_schema_fi
     context = _delegate_runtime_context(config, runtime_paths, execution_identity=_identity())
     function = toolkit_offers(tools, "run_subagent")
     # Minimal mode is hidden here because no allowed subagent can run it.
-    assert set(function.parameters["properties"]) == {"agent_name", "task", "title", "model"}
+    assert set(function.parameters["properties"]) == {"agent_name", "task", "title", "model", "max_cost_usd"}
+
+    raw = '{"ok": true}'
 
     async def complete_child(
         ctx: ResponseTurnContext,
@@ -217,11 +232,12 @@ async def test_real_parent_tool_call_records_direct_provenance_without_schema_fi
                     run_id="direct-child-run",
                     session_id=ctx.session_id,
                     status=RunStatus.completed,
-                    content="child result",
+                    content=raw,
+                    messages=[Message(role="assistant", content=raw, meta=_CHILD_MODEL)],
                 ),
             ),
         )
-        return TurnResult("child result")
+        return TurnResult(raw)
 
     with (
         tool_runtime_context(context),
@@ -240,6 +256,10 @@ async def test_real_parent_tool_call_records_direct_provenance_without_schema_fi
         )
 
     assert not outcome.is_error
+    delivery = json.loads(str(outcome.content))
+    assert delivery["result"] == raw
+    assert delivery["runtime"]["status"] == "completed"
+    assert "Subagent ID: " in delivery["receipt"]
     run = _only_run(tmp_path)
     assert run["parent_run_id"] == "parent-run"
     assert run["parent_tool_call_id"] == "parent-delegate-call"
@@ -324,6 +344,7 @@ async def test_denied_tool_middleware_clears_direct_provenance(
                     session_id=ctx.session_id,
                     status=RunStatus.completed,
                     content="later result",
+                    messages=[Message(role="assistant", content="later result", meta=_CHILD_MODEL)],
                 ),
             ),
         )
@@ -355,23 +376,28 @@ async def test_a_subagent_reports_what_it_says_and_calls_as_progress(tmp_path: P
     ) -> TurnResult:
         assert sinks.on_attempt_start is not None
         sinks.on_attempt_start("child-run", ctx.active_model_name)
-        await observe_child_event(TextDelta("Reading "))
-        await observe_child_event(TextDelta("the logs."))
+        first = "Reading the logs.\npassword=" + "x" * 9_000
+        second = "y" * 2_000 + "\nready"
+        await observe_child_event(TextDelta(first))
+        await observe_child_event(TextDelta(second))
         await observe_child_event(
             ToolStarted(ToolExecution(tool_call_id="call-1", tool_name="lookup", tool_args={}).call),
         )
+        await observe_child_event(TextDelta("x" * REDACTION_MAX_TEXT_INPUT_CHARS))
+        await observe_child_event(TextDelta("later"))
         return TurnResult("done")
 
     with (
         tool_runtime_context(context),
-        tool_progress_reporter(reports.append),
+        tool_progress_reporter(lambda text: reports.append(shown_progress(text))),
         patch("mindroom.ai.ai_response", side_effect=talking_child),
     ):
         await tools.run_subagent(agent_name="child", task="Inspect the logs")
 
-    assert reports[:2] == ["Reading ", "Reading the logs."]
-    assert re.fullmatch(r"Reading the logs\.\nCalling lookup \(started \d\d:\d\d:\d\d UTC\)\n", reports[2])
-    assert len(reports) == 3
+    prefix = f"Reading the logs.\npassword={REDACTED}"
+    assert reports[:2] == [prefix, prefix + "\nready"]
+    assert re.fullmatch(re.escape(prefix) + r"\nready\nCalling lookup \(started \d\d:\d\d:\d\d UTC\)\n", reports[2])
+    assert reports[3:] == [REDACTION_FAILED, REDACTION_FAILED]
 
 
 @pytest.mark.asyncio
@@ -441,7 +467,7 @@ async def test_a_replacement_attempt_without_a_record_does_not_settle_on_the_rep
     run = _only_run(tmp_path)
     assert run["status"] == "failed"
     assert run["error"] == "Delegated run ended without a retained terminal outcome."
-    assert "retry failed before its run" in result
+    assert "retry failed before its run" in direct_failure_text(result)
 
 
 @pytest.mark.asyncio
@@ -466,6 +492,7 @@ async def test_a_record_of_another_run_does_not_replace_the_child_s_own(tmp_path
                     session_id=ctx.session_id,
                     status=RunStatus.completed,
                     content="Child completed.",
+                    messages=[Message(role="assistant", content="Child completed.", meta=_CHILD_MODEL)],
                 ),
             ),
         )
@@ -503,8 +530,9 @@ async def test_a_direct_delegation_that_fails_hands_over_and_records_its_redacte
 
     run = _only_run(tmp_path)
     assert run["error"] == redact_sensitive_text(failure)
-    assert f"Delegation to 'child' failed: {redact_sensitive_text(failure)}" in result
-    assert "example-secret" not in result
+    text = direct_failure_text(result)
+    assert f"Delegation to 'child' failed: {redact_sensitive_text(failure)}" in text
+    assert "example-secret" not in text
 
 
 @pytest.mark.asyncio
@@ -534,8 +562,23 @@ async def test_direct_delegation_records_failure_and_returns_receipt(
     run = _only_run(tmp_path)
     assert run["status"] == "failed"
     assert run["error"] == reason
-    assert f"Delegation to 'child' failed: {reason}" in result
-    assert str(run["record_reference"]) in result
+    text = direct_failure_text(result)
+    assert f"Delegation to 'child' failed: {reason}" in text
+    assert str(run["record_reference"]) in text
+
+
+@pytest.mark.asyncio
+async def test_direct_delegation_reports_a_refused_reservation_as_a_tool_failure(tmp_path: Path) -> None:
+    """A reservation refused after preparing the child is also an inline error, with no child run."""
+    tools, config, runtime_paths = _tools(tmp_path)
+    context = _delegate_runtime_context(config, runtime_paths, execution_identity=_identity())
+    message = "This subagent already has an active turn."
+    with (
+        tool_runtime_context(context),
+        patch("mindroom.delegation.direct.reserve_child_turn", side_effect=SubagentSessionError(message)),
+    ):
+        result = await tools.run_subagent(agent_name="child", task="Do the work")
+    assert direct_failure_text(result) == message
 
 
 @pytest.mark.asyncio
@@ -587,6 +630,7 @@ async def test_direct_delegation_preserves_completed_outcome_after_envelope_erro
                     session_id=ctx.session_id,
                     status=RunStatus.completed,
                     content="Child completed.",
+                    messages=[Message(role="assistant", content="Child completed.", meta=_CHILD_MODEL)],
                 ),
             ),
         )
@@ -602,7 +646,7 @@ async def test_direct_delegation_preserves_completed_outcome_after_envelope_erro
             assert caught.value is error
         else:
             result = await tools.run_subagent(agent_name="child", task="Do the work")
-            assert str(error) in result
+            assert str(error) in direct_failure_text(result)
 
     run = _only_run(tmp_path)
     assert run["status"] == "completed"

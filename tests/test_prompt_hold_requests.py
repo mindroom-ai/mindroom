@@ -16,11 +16,11 @@ import pytest
 
 from mindroom.ai import ai_response
 from mindroom.approval.receipt_readers import approval_receipt_context
-from mindroom.config.agent import AgentPrivateConfig, ToolConfigEntry
-from mindroom.config.models import ModelConfig
+from mindroom.config.agent import AgentPrivateConfig
+from mindroom.config.models import ModelConfig, ToolConfigEntry
 from mindroom.history.request_size import RequestSize, RequestSizer
 from mindroom.history.summary_message import is_compaction_summary
-from mindroom.hooks import EnrichmentItem
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message, system_text
 from mindroom.llm.provider import Capabilities, ModelRequest, ToolSpec, TurnCompleted, complete
@@ -29,19 +29,20 @@ from mindroom.participation import ParticipationGate
 from mindroom.prompts import INLINE_MEDIA_FALLBACK_PROMPT
 from mindroom.providers import registry as provider_registry
 from mindroom.providers.pipeline import compose, prompt_hold
+from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.response_runner import _paused_with_committed_presentation
 from mindroom.response_turn import ResponsePausedForApproval
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage.agent_storage import create_session_storage
-from mindroom.skill_learning.capture import SkillReviewCapture
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
 from tests.approval_continuation_helpers import RECEIPT_CALLS
-from tests.conftest import bind_runtime_paths, install_model_providers, make_turn_context
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
 from tests.history_helpers import _make_config, compact_runs
 from tests.providers.golden_support import Wire, pipeline_provider, sse_response
 from tests.providers.openai_family_support import openai_family_adapter
+from tests.runtime_fixture_helpers import bind_runtime_paths
+from tests.support.turn_mocks import install_model_providers, make_turn_context
 from tests.test_agent_turn_runtime import _Reply, _respond, probe  # noqa: F401 - ``probe`` is a fixture
 from tests.test_agent_turn_runtime import _reply as _scripted_reply
 from tests.test_approval_turn_continuation import (
@@ -53,7 +54,7 @@ from tests.test_approval_turn_continuation import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -160,15 +161,19 @@ class _Conversation:
         conversation.install(monkeypatch)
         return conversation
 
-    def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def install(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        observe: Callable[[ModelProvider, ModelRequest], AsyncIterator[StreamEvent]] | None = None,
+    ) -> None:
         """Build the conversation's model as the registry does, with its HTTP traffic answered by the wire."""
-        builds: list[ModelProvider] = []
 
         def build(config: Config, _paths: object, model_name: str = "default", **_kwargs: object) -> ModelProvider:
             model = config.models[model_name].model_dump(exclude_none=True)
             root = Path(tempfile.mkdtemp(dir=self.runtime_paths.storage_root))
-            builds.append(pipeline_provider(openai_family_adapter(model, root, self.respond)))
-            return builds[-1]
+            provider = pipeline_provider(openai_family_adapter(model, root, self.respond))
+            return provider if observe is None else WrappedProvider(provider, observe)
 
         monkeypatch.setattr(provider_registry, "build_model_provider", build)
 
@@ -1046,39 +1051,6 @@ async def test_a_memory_file_with_headings_of_its_own_is_told_as_updates_like_an
     assert "withdrawn" in _updates(deleted)[-1][1]
 
 
-@pytest.mark.asyncio
-async def test_a_skill_review_that_forks_an_earlier_request_late_leaves_the_conversation_s_hold(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The fork reads the hold and is sent its own request once the conversation moved on; the next turn stays warm."""
-    conversation = _Conversation.start(tmp_path, monkeypatch)
-    capture = SkillReviewCapture()
-    await conversation.turn("First question", skill_review_capture=capture)
-    captured = capture.latest
-    assert captured is not None
-    # The conversation holds a new prompt after an idle hour, then tells a change to it.
-    conversation.idle(2 * 3600)
-    conversation.write_rules(_VIOLET)
-    [fresh] = await conversation.turn("Second question")
-    conversation.write_rules(_GREEN)
-    [warm] = await conversation.turn("Third question")
-    assert _system_texts(warm) == _system_texts(fresh)
-    assert len(_updates(warm)) == 1
-    before = conversation.hold.read_bytes()
-
-    # The review's request, as ``skill_learning.reviewer._fork`` builds it from the captured one.
-    review = [*captured.request.messages, Message(role="user", content="Review the work.")]
-    await complete(captured.model, replace(captured.request, messages=review, prompt_hold_pin=[]))
-    [forked] = [json.loads(request.content) for request in conversation.wire.requests[conversation.sent :]]
-    conversation.sent = len(conversation.wire.requests)
-    assert _AMBER in _system_texts(forked)[0]
-    assert _updates(forked) == []
-    assert conversation.hold.read_bytes() == before
-    [after] = await conversation.turn("Fourth question")
-    assert [message["role"] for message in _extends(after, warm, _assistant())] == ["user"]
-
-
 def _billed(prompt_tokens: int = 8500) -> httpx.Response:
     """Return an answer whose provider reports ``prompt_tokens`` for its request."""
     reported = {"prompt_tokens": prompt_tokens, "completion_tokens": 5, "total_tokens": prompt_tokens + 5}
@@ -1087,13 +1059,28 @@ def _billed(prompt_tokens: int = 8500) -> httpx.Response:
     )
 
 
-def _next_size(capture: SkillReviewCapture) -> tuple[RequestSize, int]:
-    """Return the size of the request after the captured one, and the full estimate of what it would be sent."""
-    captured = capture.latest
-    assert captured is not None
-    following = [*captured.request.messages, Message(role="user", content="Next question")]
-    request = replace(captured.request, messages=following)
-    return RequestSizer(captured.model, "openrouter").size(request), captured.model.request_tokens(request)
+def _observe_last_request(
+    conversation: _Conversation,
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[ModelProvider, ModelRequest]]:
+    """Capture the provider's request and the answer carrying its reported usage."""
+    seen: list[tuple[ModelProvider, ModelRequest]] = []
+
+    async def observe(inner: ModelProvider, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+        async for event in inner.stream(request):
+            if isinstance(event, TurnCompleted):
+                seen.append((inner, replace(request, messages=(*request.messages, event.message))))
+            yield event
+
+    conversation.install(monkeypatch, observe=observe)
+    return seen
+
+
+def _next_size(model: ModelProvider, last: ModelRequest) -> tuple[RequestSize, int]:
+    """Compare a following request's historical usage-based and model-estimated sizes."""
+    following = (*last.messages, Message(role="user", content="Next question"))
+    request = replace(last, messages=following)
+    return RequestSizer(model, "openrouter").size(request), model.request_tokens(request)
 
 
 @pytest.mark.asyncio
@@ -1105,7 +1092,7 @@ async def test_usage_reported_for_a_held_request_sizes_only_a_request_sent_the_s
 ) -> None:
     """The answer records what its request was sent, though the hold is gone or changed when the answer arrives."""
     conversation = _Conversation.start(tmp_path, monkeypatch, _answer(), _billed())
-    capture = SkillReviewCapture()
+    last_requests = _observe_last_request(conversation, monkeypatch)
     conversation.write_rules("- " + "keep an old copy of these rules. " * 130)
     await conversation.turn("First question")
     conversation.write_rules(_VIOLET)
@@ -1131,9 +1118,9 @@ async def test_usage_reported_for_a_held_request_sizes_only_a_request_sent_the_s
         return respond(request)
 
     monkeypatch.setattr(conversation, "respond", respond_while_the_hold_changes)
-    [held] = await conversation.turn("Second question", skill_review_capture=capture)
+    [held] = await conversation.turn("Second question")
     assert len(_updates(held)) == 1
-    size, estimate = _next_size(capture)
+    size, estimate = _next_size(*last_requests[-1])
     if meanwhile == "nothing":
         # The next request is sent the long held prompt and its update again, which the reported usage counted.
         assert size.reported
@@ -1151,9 +1138,9 @@ async def test_usage_reported_for_a_request_sent_as_built_sizes_only_requests_se
 ) -> None:
     """A request that extends an answer's request, both sent as built, is sized from the usage the answer reported."""
     conversation = _Conversation.start(tmp_path, monkeypatch, _billed(), _billed(7000), _billed())
-    capture = SkillReviewCapture()
-    await conversation.turn("First question", skill_review_capture=capture)
-    size, estimate = _next_size(capture)
+    last_requests = _observe_last_request(conversation, monkeypatch)
+    await conversation.turn("First question")
+    size, estimate = _next_size(*last_requests[-1])
     assert size.reported
     assert size.tokens > 8500 > estimate
 
@@ -1164,9 +1151,9 @@ async def test_usage_reported_for_a_request_sent_as_built_sizes_only_requests_se
     assert len(_updates(edited)) == 1
     with monkeypatch.context() as unwritable:
         unwritable.setattr(prompt_hold, "advisory_file_lock", _refuse)
-        [fresh] = await conversation.turn("Third question", skill_review_capture=capture)
+        [fresh] = await conversation.turn("Third question")
     assert _updates(fresh) == []
-    size, _estimate = _next_size(capture)
+    size, _estimate = _next_size(*last_requests[-1])
     assert size.reported
     assert 7000 < size.tokens < 8500
 

@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Protocol
 
-from mindroom.response_admission import admitted_response_decision
+from mindroom.response_admission import ResponseAdmissionRefusedError, admitted_response_decision
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable
+    from collections.abc import AsyncIterator, Awaitable
     from contextlib import AbstractAsyncContextManager
 
     import nio
@@ -22,15 +23,18 @@ if TYPE_CHECKING:
     from mindroom.response_admission import ResponseAdmissionGate
     from mindroom.runtime_protocols import OrchestratorRuntime
 
+__all__ = ["BotRuntimeState", "BotRuntimeView", "RunPhase"]
+
 
 class RunPhase(Enum):
     """Which work one bot generation accepts."""
 
     # New responses and callbacks run.
     ACCEPTING = auto()
-    # A sync shutdown is preparing (restart, removal, or a generic stop): work waiting for admission is refused while
-    # owned responses drain, and the next sync loop reopens unless ingestion is quiesced.
+    # Work waiting for admission is refused while owned responses drain; a new sync loop may reopen admission.
     DRAINING = auto()
+    # Entity removal drains the same work but never reopens, even while Matrix sync is still running to leave rooms.
+    RETIRING = auto()
     # Orderly process shutdown: nothing new starts, not even an inbox response, and nothing reopens.
     SHUTTING_DOWN = auto()
 
@@ -62,6 +66,9 @@ class BotRuntimeView(Protocol):
     @property
     def phase(self) -> RunPhase: ...  # noqa: D102
 
+    @property
+    def accepting_work(self) -> bool: ...  # noqa: D102
+
     def admission_fence(self) -> AbstractAsyncContextManager[None]: ...  # noqa: D102
 
     async def wait_for_admission_or_shutdown(self, ready: Awaitable[object] | None = None) -> bool: ...  # noqa: D102
@@ -75,8 +82,8 @@ class BotRuntimeState:
     client: nio.AsyncClient | None = None
     runtime_started_at: float = field(default_factory=time.time)
     phase: RunPhase = field(default=RunPhase.ACCEPTING, init=False)
-    # Latched by process shutdown and by the fleet before it stops or removes the bot, so a late sync loop of this
-    # generation cannot reopen admission.
+    # Separate from the work phase: replacement and shutdown latch the Matrix source closed, but removal needs
+    # a live source and admission pump until it has left rooms.
     ingestion_quiesced: bool = field(default=False, init=False)
     # Set whenever the phase is not ACCEPTING, to wake responses waiting for admission.
     _stopping: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
@@ -105,9 +112,11 @@ class BotRuntimeState:
         """Record the runtime start time for this bot start."""
         self.runtime_started_at = time.time()
 
-    def begin_draining(self) -> None:
-        """Refuse work waiting for admission while a sync shutdown drains what this generation owns."""
-        if self.phase is RunPhase.ACCEPTING:
+    def begin_draining(self, *, retiring: bool = False) -> None:
+        """Refuse work waiting for admission, permanently for an entity being removed."""
+        if retiring and self.phase in (RunPhase.ACCEPTING, RunPhase.DRAINING):
+            self.phase = RunPhase.RETIRING
+        elif self.phase is RunPhase.ACCEPTING:
             self.phase = RunPhase.DRAINING
         self._stopping.set()
 
@@ -122,8 +131,8 @@ class BotRuntimeState:
         self.ingestion_quiesced = True
 
     def resume(self) -> bool:
-        """Accept work again for a fresh sync loop; refused once ingestion is quiesced."""
-        if self.ingestion_quiesced:
+        """Accept work again for a fresh sync loop unless removal, shutdown, or ingestion quiesce closed it."""
+        if self.ingestion_quiesced or self.phase in (RunPhase.RETIRING, RunPhase.SHUTTING_DOWN):
             return False
         self.phase = RunPhase.ACCEPTING
         self._stopping.clear()
@@ -142,6 +151,19 @@ class BotRuntimeState:
                     task.cancel()
             await asyncio.gather(ready_task, stopping, return_exceptions=True)
 
-    def admission_fence(self) -> AbstractAsyncContextManager[None]:
+    @property
+    def accepting_work(self) -> bool:
+        """Return whether this generation still accepts new work."""
+        return self.phase is RunPhase.ACCEPTING and not self.ingestion_quiesced
+
+    @asynccontextmanager
+    async def new_work_admission_fence(self, *, wait: bool = True) -> AsyncIterator[None]:
+        """Require a live, accepting generation after taking the replacement slot."""
+        async with self.admission_fence(wait=wait):
+            if not self.accepting_work:
+                raise ResponseAdmissionRefusedError
+            yield
+
+    def admission_fence(self, *, wait: bool = True) -> AbstractAsyncContextManager[None]:
         """Reserve runtime-replacement admission around one authorization decision and the effects it permits."""
-        return admitted_response_decision(self.response_admission_gate, self.wait_for_admission_or_shutdown)
+        return admitted_response_decision(self.response_admission_gate, self.wait_for_admission_or_shutdown, wait=wait)

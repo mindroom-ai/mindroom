@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import shutil
 import tempfile
 from collections.abc import AsyncIterator, Iterator
@@ -27,12 +28,13 @@ from mindroom.tool_system.authoring import tool
 from mindroom.tool_system.media_transport import decode_media_result
 from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_key
+from mindroom.worker_computer.rfb import RfbClientFilter
 from mindroom.worker_computer.runtime import WorkerComputerRuntime
 from mindroom.worker_computer.worker_browser import WorkerBrowserRuntime
 from mindroom.workers.backends.local import local_worker_state_paths_for_root
 from mindroom.workers.models import WorkerHandle
 from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION, ExecuteResponse
-from tests.conftest import replace_test_tool_factory
+from tests.support.plugins import replace_test_tool_factory
 from tests.test_worker_computer_runtime import FakeDisplay
 
 RUNNER_TOKEN = "test-runner-token"  # noqa: S105 - isolated test credential
@@ -294,7 +296,7 @@ def test_rfb_stream(  # noqa: PLR0915 - transport lifecycle through teardown
                     message = "credential-bearing-secret"
                     raise KeyError(message)
 
-                monkeypatch.setattr(worker_computer.RfbClientFilter, "feed", fail_parser)
+                monkeypatch.setattr(RfbClientFilter, "feed", fail_parser)
                 ws.send_bytes(key)
             elif termination == "text":
                 ws.send_text("credential-bearing-secret")
@@ -501,40 +503,51 @@ def test_computer_execute_rejects_malformed_agent_name(
 
 
 @pytest.mark.parametrize(
-    ("enabled", "effective_uid", "platform"),
-    [(True, 0, "posix"), (True, 1000, "posix"), (False, 0, "posix"), (True, 0, "nt")],
+    ("enabled", "effective_uid", "platform", "scope"),
+    [
+        (True, 0, "posix", "user_agent"),
+        (True, 1000, "posix", "user_agent"),
+        (False, 0, "posix", "shared"),
+        (False, 0, "posix", None),
+        (True, 0, "nt", "user_agent"),
+    ],
 )
-def test_computer_startup_requires_nonroot_effective_identity(
+def test_dedicated_runner_startup_requires_nonroot_effective_identity(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
     enabled: bool,
     effective_uid: int,
     platform: str,
+    scope: str | None,
 ) -> None:
     """Actual worker identity covers named/image users before any requests are prepared."""
-    process = SimpleNamespace(name=platform)
+    process = SimpleNamespace(name=platform, environ=os.environ)
     if platform == "posix":
-        process.geteuid = lambda: effective_uid
-    monkeypatch.setattr(sandbox_runner_app, "os", process)
+        process.geteuid = lambda: 1000
+    monkeypatch.setattr(sandbox_runner, "os", process)
     prepared = []
 
     async def prepare(_app: FastAPI) -> None:
         prepared.append(True)
 
     monkeypatch.setattr(sandbox_runner_app, "prepare_script_worker_before_serving", prepare)
+    env = {"MINDROOM_WORKER_COMPUTER_ENABLED": str(enabled).lower()}
+    if scope is not None:
+        env["MINDROOM_SANDBOX_DEDICATED_WORKER_KEY"] = (
+            "v1:default:shared:writer" if scope == "shared" else "v1:default:user_agent:~@alice:example.org:writer"
+        )
+        env["MINDROOM_SANDBOX_DEDICATED_WORKER_ROOT"] = str(tmp_path)
     paths = resolve_runtime_paths(
         config_path=tmp_path / "config.yaml",
         storage_path=tmp_path,
-        process_env={
-            "MINDROOM_WORKER_COMPUTER_ENABLED": str(enabled).lower(),
-            "MINDROOM_SANDBOX_DEDICATED_WORKER_KEY": "v1:default:user_agent:~@alice:example.org:writer",
-            "MINDROOM_SANDBOX_DEDICATED_WORKER_ROOT": str(tmp_path),
-        },
+        process_env=env,
     )
     app = FastAPI(lifespan=sandbox_runner_app._lifespan)
     initialize_sandbox_runner_app(app, paths, config=Config(), runner_token=RUNNER_TOKEN)
-    if enabled and platform == "posix" and effective_uid == 0:
+    if platform == "posix":
+        process.geteuid = lambda: effective_uid
+    if scope is not None and platform == "posix" and effective_uid == 0:
         with pytest.raises(RuntimeError, match="non-root"), TestClient(app):
             pass
         assert not prepared

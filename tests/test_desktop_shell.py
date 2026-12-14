@@ -13,7 +13,13 @@ from pathlib import Path
 import pytest
 
 from mindroom.desktop.protocol import MAX_SHELL_OUTPUT_BYTES
-from mindroom.desktop.shell import DesktopShell, DesktopShellError, DesktopShellRequest, DesktopShellResult
+from mindroom.desktop.shell import (
+    DesktopApprovalInterlock,
+    DesktopShell,
+    DesktopShellError,
+    DesktopShellRequest,
+    DesktopShellResult,
+)
 
 ENVIRONMENT = {"PATH": os.environ["PATH"], "MINDROOM_TEST_LOGIN_VALUE": "from-login"}
 REQUESTER = "@user:local"
@@ -29,6 +35,7 @@ def request(
     requester_id: str = REQUESTER,
     agent_name: str = AGENT,
     lifetime_ms: int = 60_000,
+    controller_key: str = "",
     max_runtime_seconds: float | None = None,
 ) -> DesktopShellRequest:
     """Build one short-lived request for real subprocess tests."""
@@ -40,6 +47,7 @@ def request(
         str(cwd),
         int(time.time() * 1000) + lifetime_ms,
         timeout,
+        controller_key=controller_key,
         max_runtime_seconds=max_runtime_seconds,
     )
 
@@ -61,11 +69,12 @@ def pids(tmp_path: Path) -> Iterator[Path]:
                 os.kill(int(pid_file.read_text()), signal.SIGKILL)
 
 
-async def wait_pending(shell: DesktopShell) -> None:
+async def wait_pending(shell: DesktopShell) -> str:
     """Bound waiting for asynchronous admission without relying on timing."""
     for _ in range(100):
-        if shell.status()["pending"] is not None:
-            return
+        pending = shell.status()["pending"]
+        if pending is not None:
+            return pending["approval_id"]
         await asyncio.sleep(0.01)
     pytest.fail("approval request never appeared")
 
@@ -125,12 +134,12 @@ async def test_command_starts_only_after_matching_approval(tmp_path: Path) -> No
     shell = local_shell()
     marker = tmp_path / "marker"
     task = asyncio.create_task(shell.execute(request("printf approved > marker; printf done", tmp_path)))
-    await wait_pending(shell)
+    approval_id = await wait_pending(shell)
     assert not marker.exists()
     with pytest.raises(DesktopShellError):
         shell.decide("wrong", approved=True)
     assert not marker.exists()
-    shell.decide("r1", approved=True)
+    shell.decide(approval_id, approved=True)
     result = await task
     assert marker.read_text() == "approved"
     assert (result.state, result.exit_code) == ("completed", 0)
@@ -193,8 +202,7 @@ async def test_rejection_and_expiry_never_start_process(tmp_path: Path) -> None:
     shell = local_shell()
     marker = tmp_path / "marker"
     task = asyncio.create_task(shell.execute(request("touch marker", tmp_path)))
-    await wait_pending(shell)
-    shell.decide("r1", approved=False)
+    shell.decide(await wait_pending(shell), approved=False)
     with pytest.raises(DesktopShellError, match="denied"):
         await task
     assert not marker.exists()
@@ -226,8 +234,7 @@ async def test_lease_expires_using_monotonic_clock(tmp_path: Path) -> None:
     now[0] += 61
     second = DesktopShellRequest("r2", REQUESTER, AGENT, "printf no", str(tmp_path), 150_000)
     task = asyncio.create_task(shell.execute(second))
-    await wait_pending(shell)
-    shell.decide("r2", approved=True)
+    shell.decide(await wait_pending(shell), approved=True)
     assert completed_output(await task) == "no"
     await shell.close()
 
@@ -262,8 +269,7 @@ async def test_until_revoked_grant_outlives_any_timed_lease_until_revoke(tmp_pat
     assert shell.status()["auto_approve_until_revoked"] is False
     second = DesktopShellRequest("r2", REQUESTER, AGENT, "touch marker", str(tmp_path), 150_000)
     task = asyncio.create_task(shell.execute(second))
-    await wait_pending(shell)
-    shell.decide("r2", approved=False)
+    shell.decide(await wait_pending(shell), approved=False)
     with pytest.raises(DesktopShellError, match="denied"):
         await task
     assert not (tmp_path / "marker").exists()
@@ -275,11 +281,11 @@ async def test_approval_can_start_an_until_revoked_grant(tmp_path: Path) -> None
     """A decision may approve once and keep approving, but never combine two grant kinds."""
     shell = local_shell()
     first = asyncio.create_task(shell.execute(request("printf first", tmp_path)))
-    await wait_pending(shell)
+    approval_id = await wait_pending(shell)
     for invalid in ({"auto_approve_seconds": 60, "auto_approve_until_revoked": True}, {"auto_approve_seconds": 59}):
         with pytest.raises(DesktopShellError):
-            shell.decide("r1", approved=True, **invalid)
-    shell.decide("r1", approved=True, auto_approve_until_revoked=True)
+            shell.decide(approval_id, approved=True, **invalid)
+    shell.decide(approval_id, approved=True, auto_approve_until_revoked=True)
     assert completed_output(await first) == "first"
     assert completed_output(await shell.execute(request("printf second", tmp_path, request_id="r2"))) == "second"
     await shell.close()
@@ -689,13 +695,13 @@ async def test_approve_once_requires_new_decision_and_revoke_pending(tmp_path: P
     """One approval does not authorize a later command; revoke settles it without a process."""
     shell = local_shell()
     first = asyncio.create_task(shell.execute(request("printf first", tmp_path)))
-    await wait_pending(shell)
-    shell.decide("r1", approved=True)
+    shell.decide(await wait_pending(shell), approved=True)
     assert completed_output(await first) == "first"
     second = asyncio.create_task(shell.execute(request("touch marker", tmp_path, request_id="r2")))
     await wait_pending(shell)
     assert shell.status()["pending"]["request_id"] == "r2"
     shell.revoke()
+    assert shell.status()["pending"] is None
     with pytest.raises(DesktopShellError, match="did not run"):
         await second
     assert not (tmp_path / "marker").exists()
@@ -710,11 +716,11 @@ async def test_wall_clock_rollback_cannot_extend_pending_approval(tmp_path: Path
     shell = local_shell(clock=lambda: wall[0], monotonic_clock=lambda: monotonic[0])
     pending = DesktopShellRequest("r1", REQUESTER, AGENT, "touch marker", str(tmp_path), 101000)
     task = asyncio.create_task(shell.execute(pending))
-    await wait_pending(shell)
+    approval_id = await wait_pending(shell)
     wall[0] = 1.0
     monotonic[0] = 101.1
-    with pytest.raises(DesktopShellError):
-        shell.decide("r1", approved=True)
+    with pytest.raises(DesktopShellError, match="Shell approval expired"):
+        shell.decide(approval_id, approved=True)
     shell.revoke()
     with pytest.raises(DesktopShellError, match="did not run"):
         await task
@@ -765,6 +771,7 @@ async def test_cancelling_execute_stops_process_before_delayed_write(tmp_path: P
         "echo ok" + "\u00a0" * 65 + "touch marker",
         "echo ok" + "\u3000" * 65 + "touch marker",
         "echo ok #" + "\u2800" * 65 + "\ntouch marker",
+        "echo ok #" + " " * 64 + "\u200b\ntouch marker",
         "echo ok #" + "\u3164 " * 33 + "\ntouch marker",
         "echo ok" + "\n\u034f" * 3_000 + "\ntouch marker",
         "echo ok #" + "\ufe0f" * 65 + "\ntouch marker",
@@ -781,6 +788,7 @@ async def test_cancelling_execute_stops_process_before_delayed_write(tmp_path: P
         "no-break-spaces",
         "wide-spaces",
         "braille-blanks",
+        "zero-width-space",
         "hangul-fillers",
         "grapheme-joiner-lines",
         "variation-selectors",
@@ -809,20 +817,35 @@ async def test_whitespace_padding_that_could_hide_part_of_a_command_is_refused_b
         "printf one\n\n\nprintf two",
         "python3 - <<'EOF'\nif True:\n" + " " * 63 + "print('deep')\nEOF",
         "printf a" + " " * 64 + "; printf b",
+        "printf a #" + " " * 63 + "\u200b",
         "echo caf\u00e9 \u2764\ufe0f \u0928\u092e\u0938\u094d\u0924\u0947 e" + "\u0301" * 8,
     ],
-    ids=["two-blank-lines", "indentation", "space-run", "accents-emoji-and-devanagari"],
+    ids=["two-blank-lines", "indentation", "space-run", "zero-width-space", "accents-emoji-and-devanagari"],
 )
 @pytest.mark.asyncio
 async def test_ordinary_blank_lines_and_indentation_still_reach_approval(tmp_path: Path, command: str) -> None:
     """Two blank lines in a row and indentation up to the limit are ordinary script layout."""
     shell = local_shell()
     task = asyncio.create_task(shell.execute(request(command, tmp_path)))
-    await wait_pending(shell)
+    approval_id = await wait_pending(shell)
     assert shell.status()["pending"]["command"] == command
-    shell.decide("r1", approved=False)
+    shell.decide(approval_id, approved=False)
     with pytest.raises(DesktopShellError, match="denied"):
         await task
+    await shell.close()
+
+
+@pytest.mark.parametrize("char", ["x", "é"])
+@pytest.mark.asyncio
+async def test_overlong_working_directory_is_rejected_before_approval(char: str) -> None:
+    """The platform path limit counts filesystem bytes and leaves room for the terminating NUL."""
+    shell = local_shell()
+    max_bytes = os.pathconf("/", "PC_PATH_MAX") - 1
+    char_bytes = len(os.fsencode(char))
+    cwd = Path("/" + char * ((max_bytes + char_bytes - 1) // char_bytes))
+    with pytest.raises(DesktopShellError, match=rf"working directory.*{max_bytes} bytes"):
+        await asyncio.wait_for(shell.execute(request("pwd", cwd)), 1)
+    assert shell.status()["pending"] is None
     await shell.close()
 
 
@@ -830,13 +853,17 @@ async def test_ordinary_blank_lines_and_indentation_still_reach_approval(tmp_pat
 async def test_working_directory_existence_is_checked_only_after_approval(tmp_path: Path) -> None:
     """Before local consent the remote caller learns nothing about which directories exist."""
     shell = local_shell()
-    missing = tmp_path / "missing"
-    task = asyncio.create_task(shell.execute(request("pwd", missing)))
-    await wait_pending(shell)
-    assert shell.status()["pending"]["cwd"] == str(missing)
-    shell.decide("r1", approved=True)
-    with pytest.raises(DesktopShellError, match="existing"):
-        await task
+    prefix = f"{tmp_path}/"
+    max_bytes = os.pathconf("/", "PC_PATH_MAX") - 1
+    at_limit = Path(prefix + "x" * (max_bytes - len(os.fsencode(prefix))))
+    for index, missing in enumerate((tmp_path / "missing", at_limit)):
+        task = asyncio.create_task(shell.execute(request("touch marker", missing, request_id=f"missing-{index}")))
+        approval_id = await wait_pending(shell)
+        assert shell.status()["pending"]["cwd"] == str(missing)
+        shell.decide(approval_id, approved=True)
+        with pytest.raises(DesktopShellError, match="existing directory; the command did not run"):
+            await task
+    assert not (tmp_path / "marker").exists()
     for cwd, request_id, error in (
         ("relative/dir", "r2", "absolute"),
         (f"{tmp_path}\x00/x", "r3", "absolute"),
@@ -854,11 +881,11 @@ async def test_decision_clears_the_pending_request_before_the_command_starts(tmp
     """The local reply to a decision already shows the request as settled, so no stale card stays live."""
     shell = local_shell()
     task = asyncio.create_task(shell.execute(request("printf done", tmp_path)))
-    await wait_pending(shell)
-    shell.decide("r1", approved=True)
+    approval_id = await wait_pending(shell)
+    shell.decide(approval_id, approved=True)
     assert shell.status()["pending"] is None
     with pytest.raises(DesktopShellError, match="No matching pending"):
-        shell.decide("r1", approved=True)
+        shell.decide(approval_id, approved=True)
     assert completed_output(await task) == "done"
     await shell.close()
 
@@ -868,10 +895,10 @@ async def test_agent_input_is_refused_while_a_command_awaits_approval(tmp_path: 
     """Synthetic desktop input cannot run while an approval card or prompt is waiting for a person."""
     shell = local_shell()
     task = asyncio.create_task(shell.execute(request("touch marker", tmp_path)))
-    await wait_pending(shell)
+    approval_id = await wait_pending(shell)
     with pytest.raises(DesktopShellError, match="waiting for local approval"), shell.agent_input():
         pytest.fail("agent input ran while approval was pending")
-    shell.decide("r1", approved=False)
+    shell.decide(approval_id, approved=False)
     with pytest.raises(DesktopShellError, match="denied"):
         await task
     with shell.agent_input():
@@ -893,8 +920,7 @@ async def test_approval_is_shown_only_after_agent_input_in_progress_finishes(
         for _ in range(20):
             await asyncio.sleep(0.01)
             assert shell.status()["pending"] is None
-    await wait_pending(shell)
-    shell.decide("r1", approved=True)
+    shell.decide(await wait_pending(shell), approved=True)
     assert completed_output(await task) == "done"
     await shell.close()
 
@@ -916,8 +942,7 @@ async def test_approval_waits_until_events_of_the_last_agent_input_have_arrived(
         # Input arriving during the settle would restart it indefinitely, so it is refused too.
         with pytest.raises(DesktopShellError, match="waiting for local approval"), shell.agent_input():
             pytest.fail("agent input ran while a request was held back")
-    await wait_pending(shell)
-    shell.decide("r1", approved=True)
+    shell.decide(await wait_pending(shell), approved=True)
     assert completed_output(await task) == "done"
     await shell.close()
 
@@ -937,8 +962,7 @@ async def test_settle_delay_follows_the_injected_monotonic_clock(
     task = asyncio.create_task(
         shell.execute(DesktopShellRequest("r1", REQUESTER, AGENT, "printf done", str(tmp_path), 200_000)),
     )
-    await wait_pending(shell)
-    shell.decide("r1", approved=True)
+    shell.decide(await wait_pending(shell), approved=True)
     assert completed_output(await task) == "done"
     await shell.close()
 
@@ -966,18 +990,29 @@ async def test_request_expiring_behind_agent_input_is_never_presented(
 
 
 @pytest.mark.asyncio
-async def test_revoke_while_approval_waits_for_agent_input_never_starts_the_command(tmp_path: Path) -> None:
-    """Revocation settles a request that is still held back behind agent input."""
-    shell = local_shell()
-    with shell.agent_input():
-        task = asyncio.create_task(shell.execute(request("touch marker", tmp_path)))
-        await asyncio.sleep(0.05)
-        shell.revoke()
-    with pytest.raises(DesktopShellError, match="did not run"):
-        await task
-    assert shell.status()["pending"] is None
+@pytest.mark.parametrize("outcome", ["revoke", "close", "expired"])
+async def test_pending_shell_can_settle_while_a_sibling_holds_agent_input(tmp_path: Path, outcome: str) -> None:
+    """Cancellation, drain, and expiry need not wait for another account's in-flight input."""
+    interlock = DesktopApprovalInterlock()
+    shell = local_shell(approval_interlock=interlock)
+    sibling = local_shell(approval_interlock=interlock)
+    lifetime_ms = 250 if outcome == "expired" else 60_000
+    command = request("touch marker", tmp_path, lifetime_ms=lifetime_ms)
+    with sibling.agent_input():
+        task = asyncio.create_task(shell.execute(command))
+        await asyncio.sleep(0)
+        assert shell.status()["pending"] is None
+        async with asyncio.timeout(2):
+            if outcome == "revoke":
+                shell.revoke()
+            elif outcome == "close":
+                await shell.close()
+            with pytest.raises(DesktopShellError, match="expired" if outcome == "expired" else "did not run"):
+                await task
+        assert shell.status()["pending"] is None
     assert not (tmp_path / "marker").exists()
     await shell.close()
+    await sibling.close()
 
 
 @pytest.mark.asyncio
@@ -1015,8 +1050,7 @@ async def test_per_controller_grant_and_revoke_isolate_leases_pending_and_handle
         controller_key="ctrl-b",
     )
     task_b1 = asyncio.create_task(shell.execute(req_b1))
-    await wait_pending(shell)
-    shell.decide("rb-1", approved=True)
+    shell.decide(await wait_pending(shell), approved=True)
     res_b1 = await task_b1
     assert res_b1.state == "running"
     assert res_b1.handle is not None
@@ -1051,6 +1085,7 @@ async def test_per_controller_grant_and_revoke_isolate_leases_pending_and_handle
 
     # Now revoking ctrl-b cancels ctrl-b's pending command and kills ctrl-b's handle.
     shell.revoke(controller_key="ctrl-b")
+    assert shell.status()["pending"] is None
     with pytest.raises(DesktopShellError, match="did not run"):
         await task_b2
     assert shell.handles() == []
@@ -1088,8 +1123,7 @@ async def test_unapproved_or_invalid_shell_request_does_not_evict_finished_handl
 
     # Denied request must not evict the finished handle.
     denied_task = asyncio.create_task(shell.execute(request("echo denied", tmp_path, request_id="r3")))
-    await wait_pending(shell)
-    shell.decide("r3", approved=False)
+    shell.decide(await wait_pending(shell), approved=False)
     with pytest.raises(DesktopShellError, match="denied"):
         await denied_task
     assert {entry["handle"] for entry in shell.handles()} == {finished.handle, running.handle}
@@ -1098,8 +1132,7 @@ async def test_unapproved_or_invalid_shell_request_does_not_evict_finished_handl
     bad_cwd_task = asyncio.create_task(
         shell.execute(request("echo bad-cwd", tmp_path / "missing-dir", request_id="r4")),
     )
-    await wait_pending(shell)
-    shell.decide("r4", approved=True)
+    shell.decide(await wait_pending(shell), approved=True)
     with pytest.raises(DesktopShellError, match="existing directory"):
         await bad_cwd_task
     assert {entry["handle"] for entry in shell.handles()} == {finished.handle, running.handle}
@@ -1109,6 +1142,40 @@ async def test_unapproved_or_invalid_shell_request_does_not_evict_finished_handl
     assert checked.output.stdout.pread() == b"keep-me\n"
     shell.hand_over(checked)
     await shell.close()
+
+
+@pytest.mark.asyncio
+async def test_shell_approval_does_not_follow_a_request_id_to_another_controller(tmp_path: Path) -> None:
+    """Only the second controller's approval ID can run its command or grant it a lease."""
+    shell = local_shell()
+    try:
+        first = asyncio.create_task(shell.execute(request("touch first", tmp_path, controller_key="ctrl-a")))
+        old_approval = await wait_pending(shell)
+        assert shell.cancel_request(REQUESTER, AGENT, "r1", controller_key="ctrl-a") == "cancelled"
+        with pytest.raises(DesktopShellError, match="cancelled before approval"):
+            await first
+
+        second = asyncio.create_task(
+            shell.execute(request("printf second > second", tmp_path, controller_key="ctrl-b")),
+        )
+        approval = await wait_pending(shell)
+        assert approval != old_approval
+        assert shell.status()["pending"]["controller_key"] == "ctrl-b"
+        for stale_id in (old_approval, "r1"):
+            with pytest.raises(DesktopShellError, match="No matching pending shell command"):
+                shell.decide(stale_id, approved=True, auto_approve_until_revoked=True)
+        assert not second.done()
+        assert not (tmp_path / "second").exists()
+        assert shell.controller_status("ctrl-b")["auto_approve_until_revoked"] is False
+
+        shell.decide(approval, approved=True, auto_approve_until_revoked=True)
+        assert completed_output(await second) == ""
+        assert (tmp_path / "second").read_text() == "second"
+        assert not (tmp_path / "first").exists()
+        assert shell.controller_status("ctrl-a")["auto_approve_until_revoked"] is False
+        assert shell.controller_status("ctrl-b")["auto_approve_until_revoked"] is True
+    finally:
+        await shell.close()
 
 
 @pytest.mark.asyncio

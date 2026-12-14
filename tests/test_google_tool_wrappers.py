@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Never, cast
 
 import pytest
 from google.auth.exceptions import RefreshError, TransportError
+from google.auth.transport import requests
 from google.oauth2.credentials import Credentials as GoogleOAuthCredentials
 from googleapiclient import http as google_http_module
 from googleapiclient.errors import HttpError
@@ -45,6 +46,7 @@ from mindroom.oauth.credential_lifecycle import (
     load_oauth_credentials_snapshot_sync,
     oauth_credential_generation,
     oauth_credentials_worker_target,
+    refresh_oauth_credentials_sync,
     reset_oauth_credentials,
 )
 from mindroom.oauth.credential_store import _oauth_credential_database_path
@@ -539,18 +541,22 @@ def test_scoped_oauth_client_connection_required_uses_shared_instruction(
     runtime_paths: RuntimePaths,
 ) -> None:
     """Client OAuth prompts should share the service-owned instruction text."""
-    tool = object.__new__(GoogleDriveTools)
-    tool._oauth_provider = GoogleDriveTools._oauth_provider
-    tool._runtime_paths = runtime_paths
-    tool._worker_target = None
-    tool._config = None
-    tool._creds_manager = get_runtime_credentials_manager(runtime_paths)
+    tool = GoogleDriveTools(
+        runtime_paths=runtime_paths,
+        credentials_manager=get_runtime_credentials_manager(runtime_paths),
+    )
 
     seen: list[object] = []
 
-    def connection_required(context: object, *, reason: str | None = None) -> OAuthConnectionRequired:
+    def connection_required(
+        context: object,
+        *,
+        reason: str | None,
+        include_optional_scopes: bool,
+    ) -> OAuthConnectionRequired:
         seen.append(context)
         assert reason is None
+        assert not include_optional_scopes
         return OAuthConnectionRequired(
             "shared instruction: https://connect.example.test",
             provider_id="google_drive",
@@ -742,7 +748,7 @@ def test_google_refresh_request_bounds_provider_io(monkeypatch: pytest.MonkeyPat
             captured.update(kwargs)
             return object()
 
-    monkeypatch.setattr(oauth_client_module.google_requests, "Request", _Request)
+    monkeypatch.setattr(requests, "Request", _Request)
 
     request = oauth_client_module._google_refresh_request()
     request(url="https://oauth2.googleapis.com/token", method="POST")
@@ -786,7 +792,7 @@ def test_google_authorized_http_lazy_refresh_uses_bounded_provider_request(
             captured_timeouts.append(kwargs.get("timeout"))
             return object()
 
-    monkeypatch.setattr(oauth_client_module.google_requests, "Request", _BoundedRequest)
+    monkeypatch.setattr(requests, "Request", _BoundedRequest)
 
     def rotate(credentials: GoogleOAuthCredentials, request: Callable[..., object]) -> None:
         request(url="https://oauth2.googleapis.com/token", method="POST")
@@ -1495,7 +1501,7 @@ def test_google_lazy_refresh_serializes_local_snapshot_publication(  # noqa: PLR
         credentials.expiry = datetime.fromtimestamp(4_102_444_800.0, tz=UTC)  # type: ignore[attr-defined]
 
     monkeypatch.setattr("google.oauth2.credentials.Credentials.refresh", rotate)
-    real_refresh = oauth_client_module.refresh_oauth_credentials_sync
+    real_refresh = refresh_oauth_credentials_sync
     lifecycle_calls = 0
     lifecycle_calls_lock = threading.Lock()
     second_lifecycle_entered = threading.Event()
@@ -2434,11 +2440,11 @@ def test_google_wrapper_service_account_fallback_wins_over_valid_cached_oauth(ru
     class ValidServiceAccountCreds:
         valid = True
 
-    tool = object.__new__(GoogleDriveTools)
-    tool._runtime_paths = runtime_paths
-    tool._provided_credentials = None
-    tool._defer_to_original_auth = True
-    tool._original_auth_completed = False
+    tool = GoogleDriveTools(
+        runtime_paths=runtime_paths,
+        credentials_manager=get_runtime_credentials_manager(runtime_paths),
+        service_account_path=str(runtime_paths.storage_root / "service-account.json"),
+    )
     tool.creds = ValidOAuthCreds()
     calls: list[str] = []
 
@@ -2456,11 +2462,12 @@ def test_google_wrapper_service_account_fallback_wins_over_valid_cached_oauth(ru
 
 def test_google_wrapper_valid_provided_creds_skip_service_account_fallback(runtime_paths: RuntimePaths) -> None:
     """Explicit valid credentials should keep Agno's no-auth constructor contract."""
-    tool = object.__new__(GoogleDriveTools)
-    tool._runtime_paths = runtime_paths
-    tool._provided_credentials = _valid_credentials()
-    tool._defer_to_original_auth = True
-    tool._original_auth_completed = False
+    tool = GoogleDriveTools(
+        runtime_paths=runtime_paths,
+        credentials_manager=get_runtime_credentials_manager(runtime_paths),
+        service_account_path=str(runtime_paths.storage_root / "service-account.json"),
+        creds=_valid_credentials(),
+    )
     calls: list[str] = []
 
     def original_auth() -> None:

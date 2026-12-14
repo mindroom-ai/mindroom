@@ -68,6 +68,11 @@ function renderShellPanel() {
   );
 }
 
+function selectLoadingMode(name: string) {
+  fireEvent.click(screen.getByRole("combobox", { name: "Loading mode" }));
+  fireEvent.click(screen.getByRole("option", { name }));
+}
+
 function envInputs(): HTMLInputElement[] {
   return screen.queryAllByPlaceholderText("Env Passthrough");
 }
@@ -96,7 +101,7 @@ describe("ToolConfigPanel", () => {
     );
 
     expect(
-      screen.queryByLabelText("Defer until searched"),
+      screen.queryByRole("combobox", { name: "Loading mode" }),
     ).not.toBeInTheDocument();
     expect(screen.getByText(/Toggle fields/)).toBeInTheDocument();
   });
@@ -113,7 +118,9 @@ describe("ToolConfigPanel", () => {
       />,
     );
 
-    expect(screen.getByLabelText("Defer until searched")).toBeInTheDocument();
+    expect(
+      screen.getByRole("combobox", { name: "Loading mode" }),
+    ).toHaveTextContent("Load immediately");
     expect(
       screen.getByText("This tool has no other settings."),
     ).toBeInTheDocument();
@@ -358,9 +365,7 @@ describe("ToolConfigPanel", () => {
     fireEvent.change(screen.getByPlaceholderText("PATH Prepend"), {
       target: { value: "/run/wrappers/bin" },
     });
-    fireEvent.click(
-      screen.getByRole("checkbox", { name: "Defer until searched" }),
-    );
+    selectLoadingMode("Defer until searched");
     expect(agentOverrides()).toEqual({
       defer: true,
       extra_env_passthrough: "__MINDROOM_INHERIT__",
@@ -579,9 +584,7 @@ describe("ToolConfigPanel", () => {
         agentTools: [{ shell: { extra_env_passthrough: ["GITEA_TOKEN"] } }],
       });
       renderShellPanel();
-      fireEvent.click(
-        screen.getByRole("checkbox", { name: "Defer until searched" }),
-      );
+      selectLoadingMode("Defer until searched");
 
       expect(agentOverrides()).toEqual({
         defer: true,
@@ -601,10 +604,66 @@ describe("ToolConfigPanel", () => {
       expect(
         screen.getByRole("checkbox", { name: "Send on every request" }),
       ).toBeDisabled();
-      fireEvent.click(
-        screen.getByRole("checkbox", { name: "Defer until searched" }),
-      );
+      selectLoadingMode("Defer until searched");
       expect(agentOverrides("browser")).toEqual({ defer: true });
+    });
+
+    it("shows a Code Mode-only tool as customized with initial loading disabled", () => {
+      seedStore({ agentTools: [{ shell: { defer: "code_mode" } }] });
+      renderShellPanel();
+
+      expect(
+        screen.getByRole("combobox", { name: "Loading mode" }),
+      ).toHaveTextContent("Code Mode only");
+      expect(screen.getByText("Customized")).toBeInTheDocument();
+      const initial = screen.getByRole("checkbox", {
+        name: "Send on every request",
+      });
+      expect(initial).toBeDisabled();
+      expect(initial).not.toBeChecked();
+    });
+
+    it("switches between eager, search, and Code Mode-only loading", () => {
+      seedStore();
+      renderShellPanel();
+      const initial = screen.getByRole("checkbox", {
+        name: "Send on every request",
+      });
+      expect(initial).toBeDisabled();
+
+      selectLoadingMode("Defer until searched");
+      expect(agentOverrides()).toEqual({ defer: true });
+      expect(initial).toBeEnabled();
+      fireEvent.click(initial);
+      expect(agentOverrides()).toEqual({ defer: true, initial: true });
+
+      selectLoadingMode("Code Mode only");
+      expect(agentOverrides()).toEqual({ defer: "code_mode" });
+      expect(initial).toBeDisabled();
+      expect(initial).not.toBeChecked();
+
+      selectLoadingMode("Load immediately");
+      expect(agentOverrides()).toBeNull();
+      expect(initial).toBeDisabled();
+      expect(screen.queryByText("Customized")).not.toBeInTheDocument();
+    });
+
+    it("cannot defer Code Mode behind itself", () => {
+      seedStore({ agentTools: ["code_mode"] });
+      render(
+        <ToolConfigPanel
+          target={{ kind: "agent", agentId: "openclaw", lazyLoading: true }}
+          toolName="code_mode"
+        />,
+      );
+
+      fireEvent.click(screen.getByRole("combobox", { name: "Loading mode" }));
+      expect(
+        screen.getByRole("option", { name: "Defer until searched" }),
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByRole("option", { name: "Code Mode only" }),
+      ).not.toBeInTheDocument();
     });
 
     it("keeps lazy flags when an override field is cleared", () => {
@@ -635,9 +694,7 @@ describe("ToolConfigPanel", () => {
           toolName="browser"
         />,
       );
-      fireEvent.click(
-        screen.getByRole("checkbox", { name: "Defer until searched" }),
-      );
+      selectLoadingMode("Load immediately");
 
       expect(agentOverrides("browser")).toBeNull();
     });
@@ -659,7 +716,7 @@ describe("ToolConfigPanel", () => {
 
     expect(screen.getByText("Discord — Default Settings")).toBeInTheDocument();
     expect(
-      screen.queryByRole("checkbox", { name: "Defer until searched" }),
+      screen.queryByRole("combobox", { name: "Loading mode" }),
     ).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("checkbox", { name: "Override Channel" }));
     expect(

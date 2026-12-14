@@ -7,6 +7,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from mindroom.config.access import validate_concrete_matrix_user_ids
 from mindroom.origins import parse_browser_origin
 
+__all__ = ["EmailInvitesConfig"]
+
 
 class EmailInvitesConfig(BaseModel):
     """Settings of the `email_invite` tool: the Chat link, the expiry, and the approvers."""

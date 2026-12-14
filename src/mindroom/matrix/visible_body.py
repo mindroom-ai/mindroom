@@ -4,10 +4,21 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, cast
 
-from mindroom.constants import STREAM_VISIBLE_BODY_KEY, STREAM_WARMUP_SUFFIX_KEY
+from mindroom.constants import SKIP_MENTIONS_KEY
+from mindroom.matrix_content_keys import STREAM_VISIBLE_BODY_KEY, STREAM_WARMUP_SUFFIX_KEY
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping
+
+__all__ = [
+    "bundled_visible_body_preview",
+    "has_trusted_stream_body_metadata",
+    "skips_mentions",
+    "strip_matrix_rich_reply_fallback",
+    "visible_body_from_content",
+    "visible_body_from_event_source",
+    "visible_content_from_content",
+]
 
 
 def _sender_is_trusted(sender_id: object, *, trusted_sender_ids: Collection[str]) -> bool:
@@ -36,6 +47,16 @@ def strip_matrix_rich_reply_fallback(body: str) -> str:
     if quoted_line_count == 0 or quoted_line_count >= len(lines) or lines[quoted_line_count] != "":
         return body
     return "\n".join(lines[quoted_line_count + 1 :])
+
+
+def skips_mentions(content: object) -> bool:
+    """Return whether the message or its replacement explicitly suppresses mention parsing."""
+    if not isinstance(content, dict):
+        return False
+    new_content = content.get("m.new_content")
+    return bool(
+        content.get(SKIP_MENTIONS_KEY) or (isinstance(new_content, dict) and new_content.get(SKIP_MENTIONS_KEY)),
+    )
 
 
 def visible_content_from_content(content: Mapping[str, object]) -> dict[str, object]:

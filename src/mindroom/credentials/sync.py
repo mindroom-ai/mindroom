@@ -10,13 +10,27 @@ from typing import TYPE_CHECKING
 from mindroom.constants import PROVIDER_ENV_KEYS
 from mindroom.credentials.environment import EMBEDDER_CREDENTIAL_SERVICE, get_secret_from_env
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
-from mindroom.model_defaults import OLLAMA_HOST_DEFAULT, OPENAI_BASE_URL_DEFAULT
+from mindroom.model_defaults import LOCAL_OPENAI_API_KEY_DEFAULT, OLLAMA_HOST_DEFAULT, OPENAI_BASE_URL_DEFAULT
 from mindroom.providers.names import provider_route
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from mindroom.config.voice import SpeechServiceConfig
     from mindroom.constants import RuntimePaths
+
+__all__ = [
+    "canonical_provider_service",
+    "get_api_key_for_provider",
+    "get_api_key_for_service",
+    "get_embedder_api_key",
+    "get_ollama_api_key",
+    "get_ollama_host",
+    "get_openai_base_url",
+    "provider_key_with_source",
+    "resolve_provider_service_api_key",
+    "resolve_speech_api_key",
+]
 
 # Provider API-key services that also accept a dashboard credential saved under
 # the env var name (for example ``OPENROUTER_API_KEY`` for ``openrouter``).
@@ -96,6 +110,15 @@ def get_api_key_for_service(service: str, runtime_paths: RuntimePaths) -> str | 
     """Get an API key from one explicitly named shared credential service or its env-var-named twin."""
     creds_manager = get_runtime_shared_credentials_manager(runtime_paths)
     return resolve_provider_service_api_key(service, creds_manager.get_api_key)[1]
+
+
+def resolve_speech_api_key(service: SpeechServiceConfig, runtime_paths: RuntimePaths) -> str | None:
+    """Use the explicit key or named credential; only unbound OpenAI-compatible speech uses a placeholder."""
+    if service.api_key is not None:
+        return service.api_key
+    if service.credentials_service is not None:
+        return get_api_key_for_service(service.credentials_service, runtime_paths)
+    return LOCAL_OPENAI_API_KEY_DEFAULT if service.provider == "openai_compatible" else None
 
 
 def get_embedder_api_key(

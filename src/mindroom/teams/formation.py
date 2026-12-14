@@ -15,10 +15,13 @@ from pydantic import BaseModel, Field
 
 from mindroom.agent_loop.helper import complete_prompt
 from mindroom.agent_policy import unsupported_team_agent_message
+from mindroom.ai_policy import team_ai_policy_scope, with_ai_policy_scope
+from mindroom.config.judgment_resolution import router_judgment
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.helper_usage import record_system_usage
 from mindroom.judgment.evaluator import create_choice_evaluator
 from mindroom.judgment.state import ChoiceQuestion, JudgmentMessage, fit_judgment_request
+from mindroom.llm.provider import RequestOverrides
 from mindroom.logging_config import get_logger
 from mindroom.providers import registry as provider_registry
 from mindroom.teams.spec import TeamMode
@@ -148,6 +151,7 @@ class _SelectedTeamRequest:
     requested_members: list[MatrixID]
 
 
+@with_ai_policy_scope(lambda *, config, member_names, **_: team_ai_policy_scope(config, member_names))
 async def select_ad_hoc_team_mode(
     message: str,
     member_names: Sequence[str],
@@ -157,7 +161,7 @@ async def select_ad_hoc_team_mode(
     fallback_mode: TeamMode = TeamMode.COLLABORATE,
 ) -> TeamMode:
     """Refine an ad hoc team's mode at execution time, keeping the provisional mode if judgment fails."""
-    settings = config.router.judgment
+    settings = router_judgment(config)
     if settings is not None:
         question = ChoiceQuestion(
             id="team_mode",
@@ -180,6 +184,7 @@ async def select_ad_hoc_team_mode(
             runtime_paths,
             owner=f"{runtime_paths.storage_root}:team_mode",
             question_id=question.id,
+            threshold=config.router.threshold,
         )
         if request is not None and evaluate is not None:
             result = await evaluate(request)
@@ -193,12 +198,19 @@ async def select_ad_hoc_team_mode(
         agent_names=", ".join(member_names),
     )
     try:
+        provider = await provider_registry.abuild_model_provider(
+            config,
+            runtime_paths,
+            config.router.model,
+            purpose="routing",
+        )
         result = await asyncio.wait_for(
             complete_prompt(
-                provider_registry.build_model_provider(config, runtime_paths, config.router.model),
+                provider,
                 prompt,
                 instructions=["Determine team mode"],
                 schema=_TeamModeDecision,
+                overrides=RequestOverrides(prompt_cache=False),
             ),
             timeout=5.0,
         )

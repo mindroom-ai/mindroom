@@ -12,8 +12,9 @@ import mindroom.knowledge.file_indexer as file_indexer_module
 from mindroom.knowledge.chunk_context import _document_window, chunk_contexts
 from mindroom.knowledge.collections import _owned_collection_names, open_collection
 from mindroom.knowledge.manager import KnowledgeManager
-from tests.conftest import runtime_paths_for
+from mindroom.providers import registry
 from tests.knowledge_test_support import _config, patch_vector_store, published_collection, stored_rows  # noqa: F401
+from tests.runtime_fixture_helpers import runtime_paths_for
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -21,6 +22,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.llm.provider import RequestOverrides
 
 pytestmark = pytest.mark.usefixtures("patch_vector_store")
 
@@ -40,7 +42,15 @@ async def test_chunk_contexts_situate_each_chunk_in_its_document(
     prompts: list[tuple[tuple[str, ...], str]] = []
     usage_kinds: list[str] = []
 
-    async def complete(_provider: object, prompt: str, *, instructions: tuple[str, ...]) -> _Answer:
+    async def complete(
+        _provider: object,
+        prompt: str,
+        *,
+        instructions: tuple[str, ...],
+        overrides: RequestOverrides,
+    ) -> _Answer:
+        assert overrides.prompt_cache
+        assert overrides.prompt_cache_ttl == "5m"
         prompts.append((instructions, prompt))
         return _Answer(content=f"  context {prompt.split('<chunk>', 1)[1].split(maxsplit=1)[0]}  ")
 
@@ -48,7 +58,11 @@ async def test_chunk_contexts_situate_each_chunk_in_its_document(
         del runtime_paths
         usage_kinds.append(kind)
 
-    monkeypatch.setattr(chunk_context_module.provider_registry, "build_model_provider", lambda *_args: object())
+    monkeypatch.setattr(
+        registry,
+        "build_model_provider",
+        lambda *_args, **_kwargs: object(),
+    )
     monkeypatch.setattr(chunk_context_module, "complete_prompt", complete)
     monkeypatch.setattr(chunk_context_module, "record_system_usage", record)
     config = _config(tmp_path, bases={}, agent_bases=[])

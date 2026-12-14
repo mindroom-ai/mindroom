@@ -7,10 +7,13 @@ from __future__ import annotations
 
 import json
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
 
+from mindroom.config.models import ToolConfigEntry
+from mindroom.desktop.protocol import DesktopResponse
 from mindroom.orchestration import tool_job_runtime as coordinator_module
 from mindroom.script_runs import manager as manager_module
 from mindroom.script_runs.models import ScriptRunState
@@ -49,6 +52,51 @@ def _node(stack: WorkflowStack, key: str) -> WorkflowNode:
 
 
 @pytest.mark.asyncio
+async def test_foreach_desktop_browser_failure_does_not_replay_on_resume(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A partial browser batch is indeterminate even though the wire reply is OK."""
+    stack.context.config.agents["watcher"].tools.append(
+        ToolConfigEntry(
+            name="browser",
+            overrides={
+                "default_target": "desktop",
+                "device_user_id": "@desktop:example.org",
+                "device_id": "DESKTOP",
+                "device_ed25519": "fixture-fingerprint",
+            },
+        ),
+    )
+    arguments = tool_args(
+        "browser",
+        "browser_control",
+        action="act",
+        targetId="tab",
+        request={"kind": "batch", "steps": [{"kind": "click", "ref": "#a"}, {"kind": "click", "ref": "#b"}]},
+    )
+    reply = DesktopResponse("request", "session", True, result={"status": "error", "action_outcome": "partial"})
+    status = DesktopResponse("status", "session", True, result={"stable_targeting": True})
+    request = AsyncMock(side_effect=[status, reply])
+    monkeypatch.setattr("mindroom.desktop.client.DesktopResponseRouter.request", request)
+    stack.show()  # Supply a weak-referenceable mocked Matrix client for the per-client router.
+    await stack.start()
+    await stack.submit("@0", "group", _FOREACH, {"members": ["/0:browser"]})
+
+    pattern = "may already have taken effect"
+    with pytest.raises(NodeFailed, match=pattern) as failure:
+        await stack.result("/0:browser@0", "tool", arguments)
+    assert failure.value.kind == "indeterminate"
+    assert '"action_outcome": "partial"' in str(failure.value)
+    await stack.end_attempt(ScriptRunState.FAILED)
+    await stack.resume(stack.run_id)
+    await stack.submit("@0", "group", _FOREACH, {"members": ["/0:browser"]})
+    with pytest.raises(NodeFailed, match=pattern):
+        await stack.result("/0:browser@0", "tool", arguments)
+    assert [call.args[1].parameters["browser_action"] for call in request.await_args_list] == ["status", "act"]
+
+
+@pytest.mark.asyncio
 async def test_error_of_the_scripts_own_code_is_a_failed_node_that_ran_nothing(stack: WorkflowStack) -> None:
     """What a lane's own Python raised is saved where it happened, ended, with nothing dispatched for it."""
     await stack.start()
@@ -82,7 +130,7 @@ async def test_lane_that_failed_in_its_own_code_goes_on_from_there_after_the_fix
 
 @pytest.mark.asyncio
 async def test_completed_run_with_caught_failures_says_so_in_the_delivery(stack: WorkflowStack) -> None:
-    """A run whose script caught failures completes, and its report opens with the calls that failed."""
+    """A run whose script caught failures completes, with a notice naming the calls that failed."""
     handle = json.loads(await stack.call("workflow_write", action="start", source=_SOURCE))
     stack.run_id = handle["run_id"]
     await stack.until(lambda: stack.store.get_run(stack.run_id).state is WorkflowRunState.RUNNING)
@@ -96,11 +144,11 @@ async def test_completed_run_with_caught_failures_says_so_in_the_delivery(stack:
     await wait_for_status(stack.jobs, handle["job_id"], "completed")
 
     [job] = [job for job in stack.jobs.retained_jobs() if job.job_id == handle["job_id"]]
-    first, _, report = str(await stack.collect(job)).partition("\n\n")
-    assert first == (
+    delivery = json.loads(str(await stack.collect(job, envelope=True)))
+    assert delivery["notice"] == (
         '2 calls failed, handled by script (n3, n4); workflow_read(action="get", run_id=..., nodes="failed") shows them.'
     )
-    assert (report, stack.store.get_run(stack.run_id).result) == ("the report", "the report")
+    assert (delivery["report"], stack.store.get_run(stack.run_id).result) == ("the report", "the report")
     # The run's own record keeps the report as the script returned it.
     assert json.loads(await stack.call("workflow_read", action="get", run_id=stack.run_id))["result"] == "the report"
 

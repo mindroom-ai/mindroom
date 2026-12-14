@@ -117,7 +117,9 @@ todo(action="apply_template", template_name="mindroom-dev", params={"ISSUE_REF":
 ```
 
 - `action="plan"` creates one item per non-empty line, with optional `[low]`, `[medium]`, `[high]`, or `[critical]` prefixes.
-- Each item has a priority, a dependency list, a status of `open`, `done`, or `cancelled`, and an optional assigned agent.
+- Each item has a priority, a dependency list, a status of `open`, `waiting`, `done`, or `cancelled`, and an optional assigned agent.
+- Use `status="waiting"` on `add` or `update` for work blocked on a person or other external input; it appears under **Waiting** and is never auto-poked.
+- Set a waiting item back to `open` when it is ready for the assignee to resume.
 - An open item stays blocked until each of its dependencies is `done` or `cancelled`, so cancelling a prerequisite also unblocks the items that depend on it.
 - `action="plan"`, `action="add"` without an assignee, and template items without an assignee assign the work to the calling agent, so that agent is [auto-poked](#auto-poke) about it.
 - `action="update"` changes the title, priority, status, dependencies, or assignee, and `todo(action="list", show_all=True)` includes finished items.
@@ -162,9 +164,10 @@ Workspace templates have these limits:
 ### Auto-Poke
 
 MindRoom wakes an idle agent that has open, unblocked work assigned to it, with no plugin or configuration needed.
-An agent is poked once its actionable work in a thread has been quiet for the quiet period, and each scan pokes a given agent at most once.
-A pending scheduled task for the same thread suppresses the poke.
-Changed work is poked again after a cooldown, and unchanged work gets at most three more pokes, one hour apart.
+An agent is poked once both its actionable work and messages from humans it may reply to in the thread have been quiet for the quiet period, and each scan pokes a given agent at most once.
+A pending scheduled task, active snooze, or resolved tag for the same thread suppresses the poke, even if the thread is pinned.
+After delivery, another poke requires a change to the assignee's actionable work or a new message from a human it may reply to, followed by the quiet period and cooldown.
+Time alone and changes to unrelated todos do not trigger repeat pokes.
 The poke mentions only the assigned agent and quotes todo titles as plain text.
 
 Work whose requester is a human is poked on that human's behalf, so the agent applies its normal reply access and tool authorization to that human.

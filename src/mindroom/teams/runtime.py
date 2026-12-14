@@ -6,7 +6,7 @@ children of the team run, each ending in a record of its own with ``parent_run_i
 team's stream tagged with the member. A paused member pauses the team: the team run holds the paused member run in
 ``member_responses`` and waits on its calls, naming the member, and ``continue_team`` resumes the members first, then
 the leader. The team record holds every member run that ended while it ran in ``ended_member_runs``, and the leader's
-usage in ``metrics``; ``team_usage`` adds the member runs' usage once.
+usage in ``metrics``; turn projection adds the member runs' usage once.
 """
 
 from __future__ import annotations
@@ -30,10 +30,10 @@ from mindroom.agent_loop.run import (
 )
 from mindroom.agent_loop.tools import PreparedTools, sorted_specs, tool_result_content
 from mindroom.history.request_messages import build_resume_request
-from mindroom.llm.events import RunFinished, TextDelta, ToolCompleted, ToolProgress, ToolStarted
+from mindroom.history.tool_output_lookup import bind_tool_output_reader
+from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.messages import Message
-from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
-from mindroom.llm.usage import team_run_usage
+from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, RunRecord, RunStatus, TeamRunRecord
 from mindroom.logging_config import get_logger
 from mindroom.teams.delegate_tools import DELEGATION_TOOLS, answer_delegation, delegate_functions
 from mindroom.tool_system.context_bound_streams import callback_event_stream, closing_async_stream
@@ -44,10 +44,11 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.model_loop import LoopHooks, LoopState, TurnProgressHook
     from mindroom.agent_loop.run import ApprovedCall
     from mindroom.agent_loop.spec import AgentSpec, RunContext
+    from mindroom.history.tool_output_lookup import ToolOutputReader
     from mindroom.llm.events import RunEvent
-    from mindroom.llm.provider import ModelRequest, ReasoningDelta, ToolSpec
-    from mindroom.llm.runs import AnyRunRecord, RunRequirement
-    from mindroom.llm.usage import RunMetrics
+    from mindroom.llm.provider import ModelRequest, ReasoningDelta, ReasoningReset, TextDelta, ToolSpec
+    from mindroom.llm.runs import AnyRunRecord, ProviderCalls, RunRequirement
+    from mindroom.llm.usage import Decoded
     from mindroom.teams.delegate_tools import MemberRunner
     from mindroom.teams.spec import MemberBuild, TeamMember, TeamSpec
 
@@ -61,15 +62,15 @@ class MemberEvent:
     member_id: str
     member_name: str
     run_id: str
-    event: TextDelta | ReasoningDelta | ToolStarted | ToolCompleted
+    event: TextDelta | ReasoningDelta | ReasoningReset | ToolStarted | ToolProgress | ToolCompleted
 
 
 type TeamRunEvent = RunEvent | MemberEvent
-type Emit = Callable[[TeamRunEvent], None]
+type _Emit = Callable[[TeamRunEvent], None]
 # One call a paused team waits for: the member whose run issued it, or None for the leader's own, and the call id.
 # Members' providers number their calls independently, so a call id alone does not name a call of the team.
 type TeamCallKey = tuple[str | None, str]
-type TeamUsageHook = Callable[[TeamRunRecord, Sequence[Message], Sequence[RunRecord]], None]
+type TeamUsageHook = Callable[[TeamRunRecord, Sequence[Message]], None]
 
 
 def run_team(
@@ -81,6 +82,8 @@ def run_team(
     persist: Persist[AnyRunRecord],
     request_template: ModelRequest,
     on_usage_updated: TeamUsageHook | None = None,
+    member_tool_output_readers: dict[str, ToolOutputReader] | None = None,
+    prior_provider_calls: Decoded[ProviderCalls] = EMPTY_PROVIDER_CALLS,
 ) -> AsyncIterator[TeamRunEvent]:
     """Run one team turn: the leader's system messages, then ``run_input`` as the history subsystem built it.
 
@@ -90,7 +93,11 @@ def run_team(
     the stream cancels the members with the leader.
     """
     leader = spec.leader
-    record = TeamRunRecord(**started_run_fields(ctx, leader.model, metadata=ctx.metadata), team_id=leader.id)
+    record = TeamRunRecord(
+        **started_run_fields(ctx, leader.model, metadata=ctx.metadata),
+        team_id=leader.id,
+        prior_provider_calls=prior_provider_calls,
+    )
     messages = [*leader.system_messages, *run_input]
     return _drive_team(
         spec,
@@ -101,6 +108,7 @@ def run_team(
         persist=persist,
         template=request_template,
         on_usage_updated=on_usage_updated,
+        member_tool_output_readers=member_tool_output_readers,
     )
 
 
@@ -115,6 +123,7 @@ def continue_team(
     persist: Persist[AnyRunRecord],
     request_template: ModelRequest,
     on_usage_updated: TeamUsageHook | None = None,
+    member_tool_output_readers: dict[str, ToolOutputReader] | None = None,
 ) -> AsyncIterator[TeamRunEvent]:
     """Resume a paused team run: its paused members with the decisions on their calls, then the leader.
 
@@ -131,6 +140,7 @@ def continue_team(
     # A resume that fails or is cancelled stores this record over the paused team row on purpose, as an agent's does
     # (``_store_interrupted`` in ``agent_loop/run.py``): the resume ends its approval anyway.
     record = resumed_record(paused)
+    record.model_calls = paused.model_calls_before_resume
     # The members resume first, each from its own record, so the leader's record waits only on its own calls.
     record.member_responses = []
     plans = _plan_member_resumes(spec, paused, decisions)
@@ -163,22 +173,8 @@ def continue_team(
         entry=entry,
         resumed=decided,
         on_usage_updated=on_usage_updated,
+        member_tool_output_readers=member_tool_output_readers,
     )
-
-
-def team_usage_runs(record: TeamRunRecord) -> list[tuple[AnyRunRecord, RunMetrics]]:
-    """Return the runs whose own metrics make up the turn's usage, with those metrics: the leader's, then each member's.
-
-    The team record's own metrics cover only the leader's requests; each member run that ended
-    (``ended_member_runs``) carries its usage on its record, so nothing is counted twice. A run that reported no
-    usage is left out.
-    """
-    return [(run, run.metrics) for run in (record, *record.ended_member_runs) if run.metrics is not None]
-
-
-def team_usage(record: TeamRunRecord) -> RunMetrics | None:
-    """Return the turn's usage, the sum over ``team_usage_runs``, within the leader's duration (``team_run_usage``)."""
-    return team_run_usage(record.metrics, (member.metrics for member in record.ended_member_runs))
 
 
 @dataclass(frozen=True, slots=True)
@@ -290,7 +286,7 @@ def leader_tool_specs(spec: TeamSpec) -> tuple[ToolSpec, ...]:
     The delegation tool's definition is the one ``DELEGATION_TOOLS`` declares for the team's mode, whichever run binds
     it.
     """
-    return sorted_specs((*PreparedTools(functions=spec.leader.functions).specs(), DELEGATION_TOOLS[spec.mode]))
+    return sorted_specs((*PreparedTools(functions=spec.leader.model_functions).specs(), DELEGATION_TOOLS[spec.mode]))
 
 
 def _compose_usage_hooks(
@@ -313,20 +309,18 @@ class _MemberRuns:
 
     record: TeamRunRecord
     ctx: RunContext
-    emit: Emit
+    emit: _Emit
     persist: Persist[AnyRunRecord]
     on_usage_updated: Callable[[], None] | None = None
-    active_members: dict[str, RunRecord] = field(default_factory=dict)
+    tool_output_readers: dict[str, ToolOutputReader] = field(default_factory=dict)
 
     def _member_hooks(self, build: MemberBuild, run_id: str) -> LoopHooks:
         hooks = build.hooks(run_id)
-        if self.on_usage_updated is None:
-            return hooks
         return replace(hooks, on_usage_updated=_compose_usage_hooks(hooks.on_usage_updated, self._note_member_usage))
 
     def _note_member_usage(self, state: LoopState) -> None:
         if isinstance(state.record, RunRecord):
-            self.active_members[state.record.run_id] = state.record
+            self.record.active_member_runs[state.record.run_id] = state.record
         if self.on_usage_updated is not None:
             self.on_usage_updated()
 
@@ -383,12 +377,19 @@ class _MemberRuns:
 
     def _member_context(self, run_id: str) -> RunContext:
         """Return a member run's context: the team run's, so its tools share the team's state, under its own run id."""
-        return replace(self.ctx, run_id=run_id, parent_run_id=self.record.run_id, tool_output_reader=None)
+        return replace(
+            self.ctx,
+            run_id=run_id,
+            parent_run_id=self.record.run_id,
+            tool_output_reader=self.tool_output_readers.setdefault(run_id, bind_tool_output_reader(None)),
+        )
 
     async def _persist(self, record: RunRecord) -> None:
         # The team keeps member runs in the order they first ended; a member resumed within the run ends twice, and
         # its later record replaces the paused one where it stood.
-        self.active_members.pop(record.run_id, None)
+        self.record.active_member_runs.pop(record.run_id, None)
+        if record.status is not RunStatus.paused:
+            self.tool_output_readers.pop(record.run_id, None)
         run_ids = [run.run_id for run in self.record.ended_member_runs]
         if record.run_id in run_ids:
             self.record.ended_member_runs[run_ids.index(record.run_id)] = record
@@ -398,7 +399,12 @@ class _MemberRuns:
         if self.on_usage_updated is not None:
             self.on_usage_updated()
 
-    async def _finish(self, member: TeamMember, run_id: str, stream: AsyncIterator[RunEvent]) -> RunRecord:
+    async def _finish(
+        self,
+        member: TeamMember,
+        run_id: str,
+        stream: AsyncIterator[RunEvent],
+    ) -> RunRecord:
         """Forward the member's events and return the terminal record its loop stored however it ended.
 
         A member whose run fails is stored ``ERROR`` by its loop and still reaches the leader, with the reason its
@@ -408,8 +414,7 @@ class _MemberRuns:
         try:
             async with closing_async_stream(stream):
                 async for event in stream:
-                    # A team reply shows no member's live tool output.
-                    if not isinstance(event, RunFinished | ToolProgress):
+                    if not isinstance(event, RunFinished):
                         self.emit(MemberEvent(member.id, member.name, run_id, event))
         except Exception as error:
             logger.warning(
@@ -434,13 +439,14 @@ async def _drive_team(
     entry: Callable[[_MemberRuns], Awaitable[None]] | None = None,
     resumed: Sequence[RunRequirement] | None = None,
     on_usage_updated: TeamUsageHook | None = None,
+    member_tool_output_readers: dict[str, ToolOutputReader] | None = None,
 ) -> AsyncIterator[TeamRunEvent]:
     """Stream the leader's loop over ``messages`` and its members' runs, owning the team run's cancellation.
 
     ``entry`` is the work the run does with its members before the loop, and ``resumed`` the leader's decided calls.
     """
 
-    async def produce(emit: Emit) -> None:
+    async def produce(emit: _Emit) -> None:
         members: _MemberRuns
 
         def notify_usage(
@@ -451,10 +457,8 @@ async def _drive_team(
                 return
             active_leader = record if leader_record is None else leader_record
             active_messages = messages if leader_messages is None else leader_messages
-            by_id: dict[str, RunRecord] = {run.run_id: run for run in record.ended_member_runs}
-            by_id.update(members.active_members)
             try:
-                on_usage_updated(active_leader, active_messages, tuple(by_id.values()))
+                on_usage_updated(active_leader, active_messages)
             except Exception:
                 logger.warning("team_usage_progress_hook_failed", team_id=record.team_id, exc_info=True)
 
@@ -470,6 +474,7 @@ async def _drive_team(
             emit,
             persist,
             on_usage_updated=None if on_usage_updated is None else notify_usage,
+            tool_output_readers={} if member_tool_output_readers is None else member_tool_output_readers,
         )
         leader_hooks = (
             hooks
@@ -504,7 +509,6 @@ async def _drive_team(
 
 
 __all__ = [
-    "Emit",
     "MemberEvent",
     "TeamCallKey",
     "TeamDecisions",
@@ -513,6 +517,4 @@ __all__ = [
     "continue_team",
     "leader_tool_specs",
     "run_team",
-    "team_usage",
-    "team_usage_runs",
 ]

@@ -24,21 +24,16 @@ from mindroom.delegation import recovery as delegation_recovery
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.lifecycle import child_run_context, start_child_turn
 from mindroom.delegation.state import RESTART_INTERRUPTION_REASON
-from mindroom.event_journal import JOB_ENDED_REASON, BackgroundApprovalDecision, tool_job_run_id
+from mindroom.event_journal.approval_calls import JOB_ENDED_REASON, BackgroundApprovalDecision, tool_job_run_id
 from mindroom.matrix import state as matrix_state
 from mindroom.mcp.toolkit import MindRoomMCPToolkit
 from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
 from mindroom.tool_jobs.authorization import authority_snapshot
 from mindroom.tool_jobs.control import JobControl, job_control_context
 from mindroom.tool_jobs.execution_authority import JobCall, authorized_tool_call, check_current_execution_authority
+from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_jobs.provenance import function_provenance
-from mindroom.tool_jobs.runtime import (
-    BackgroundJob,
-    BackgroundOutcome,
-    JobAccessError,
-    get_background_runtime,
-    register_background_runtime,
-)
+from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, JobAccessError, register_background_runtime
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.construction import ToolConstruction, tool_config_signature
 from mindroom.tool_system.invocation import ToolCallContext
@@ -47,8 +42,9 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry, factory_origin
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
-from tests.conftest import replace_test_tool_factory, test_runtime_paths
 from tests.delegation_helpers import _delegate_runtime_context
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.plugins import replace_test_tool_factory
 from tests.test_mcp_toolkit import _oauth_server_config
 from tests.tool_job_helpers import (
     JOB_TEST_TIMEOUT,
@@ -698,7 +694,7 @@ async def test_a_stopped_subagent_job_continues_only_for_a_synced_bot_and_a_prov
     bot = MagicMock(running=True, first_sync_complete=False, admit_job_follow_up=AsyncMock())
     bot.client.rooms.__contains__.return_value = True
     paths = test_runtime_paths(tmp_path)
-    bot.tool_runtime_support.build_context.return_value = _delegate_runtime_context(
+    bot.tool_runtime_support.context_for_identity.return_value = _delegate_runtime_context(
         config,
         paths,
         execution_identity=job.owner,
@@ -713,7 +709,7 @@ async def test_a_stopped_subagent_job_continues_only_for_a_synced_bot_and_a_prov
     coordinator._publisher = AsyncMock()
     prepared: list[str] = []
 
-    async def decline(stopped: BackgroundJob, _runtime: object) -> str:
+    async def decline(stopped: BackgroundJob, _runtime: object, **_kwargs: object) -> str:
         prepared.append(stopped.job_id)
         return "declined by the test"
 
@@ -728,6 +724,7 @@ async def test_a_stopped_subagent_job_continues_only_for_a_synced_bot_and_a_prov
     )
     try:
         await runtime.recover()
+        coordinator._recovered = True
         # Membership resolves and the bot has not synced, then the bot synced and membership resolves again.
         for synced, state in ((False, "pending"), (False, "member"), (True, "pending")):
             bot.first_sync_complete, membership.state = synced, state
@@ -775,6 +772,7 @@ async def test_a_stopped_subagent_job_that_cannot_continue_leaves_the_published_
     )
     try:
         await runtime.recover()
+        coordinator._recovered = True
         # Its bot has not synced yet, so the job waits, listed.
         await coordinator._reconcile()
         assert [listed["job_id"] for listed in bot.client.room_put_state.await_args.kwargs["content"]["jobs"]] == [
@@ -821,6 +819,7 @@ async def test_a_stopped_subagent_job_whose_requesters_access_stays_unresolved_e
     )
     try:
         await runtime.recover()
+        coordinator._recovered = True
         await coordinator._reconcile()
         assert [waiting.job_id for waiting in runtime.awaiting_continuation()] == [job.job_id]
         monkeypatch.setattr(runtime_module, "_ACCESS_WAIT_SECONDS", 0)

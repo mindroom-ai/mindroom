@@ -10,7 +10,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.config.authored_overrides import AUTHORED_OVERRIDE_INHERIT
-from mindroom.config.legacy_fields import retired_stored_tool_setting, retired_tool_override
+from mindroom.config.legacy_fields import (
+    retired_stored_tool_setting,
+    retired_tool_message,
+    retired_tool_override,
+)
 from mindroom.config.tool_aliases import TOOL_ALIASES
 from mindroom.credentials.manager import get_runtime_credentials_manager, load_scoped_credentials
 from mindroom.mcp.config import validate_mcp_agent_overrides
@@ -34,6 +38,24 @@ if TYPE_CHECKING:
     from mindroom.tool_system.declarations import ToolMetadata
     from mindroom.tool_system.registry import ToolRegistry
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
+
+__all__ = [
+    "ToolConfigOverrideError",
+    "ToolInitOverrideError",
+    "coerce_optional_finite_number",
+    "deserialize_tool_validation_snapshot",
+    "export_tools_metadata",
+    "load_toolkit_class",
+    "offered_function_names",
+    "offered_functions",
+    "pop_implicit_toolkit_filters",
+    "resolve_tool_settings",
+    "safe_tool_init_override_fields",
+    "sanitize_tool_init_overrides",
+    "serialize_tool_validation_snapshot",
+    "validate_authored_tool_entry_overrides",
+    "validate_script_allowed_tools",
+]
 
 # These verified media defaults supersede older provider SDK constructor defaults.
 # Keep unrelated optional settings under their existing SDK/default semantics.
@@ -156,6 +178,8 @@ def _validate_text_authored_override_value(
     try:
         if field.type == "string[]":
             values = _normalize_string_array_override(value, preserve_empty_list=True)
+            if metadata.name == "script" and field.name == "allowed_tools":
+                _reject_retired_script_allowlist(values, path=full_path)
             pattern = (field.validation or {}).get("pattern")
             if pattern:
                 if values is None and isinstance(value, str):
@@ -611,28 +635,60 @@ class _ToolSettings:
     credentials_manager: CredentialsManager | None
 
 
+def _constructor_disabled_functions(metadata: ToolMetadata, values: Mapping[str, object]) -> set[str]:
+    disabled = {
+        name
+        for name, toggles in metadata.function_action_toggles.items()
+        if not (values.get("all") or any(values.get(toggle, True) for toggle in toggles))
+    }
+    for rule in metadata.disabled_function_rules:
+        if (rule.when == "falsy" and not values.get(rule.setting, True)) or (
+            rule.when == "empty_list" and values.get(rule.setting) == []
+        ):
+            disabled.update(rule.functions)
+    return disabled
+
+
 def offered_functions(
     metadata: ToolMetadata,
     settings: Mapping[str, object],
     *,
+    available_functions: tuple[str, ...] | None = None,
     validate_filters: bool = False,
     runs_in_worker: bool = False,
 ) -> tuple[frozenset[str] | None, bool]:
     """Return the toolkit's functions its settings leave on, and whether one it names as writing is among them.
 
-    A function stays on by ``all`` or ``enable_<function>``, then the filters. The functions are None when the
-    toolkit declares no function names, as a plugin or MCP server may, and no allowlist names them. A toolkit that
-    names no writing functions writes when it runs code. Request filter validation only when the declared functions
-    and enable flags predict what the constructor registers, as they do for shell.
+    Constructor exclusions apply first, then ``all`` or a standalone ``enable_<function>`` switch, then the filters.
+    A switch listed as an action toggle for that function is not standalone. The functions are None when the toolkit
+    declares no function names, as a plugin or MCP server may, and no allowlist names them. A toolkit that names no
+    writing functions writes when it runs code. Request filter validation only when the declared functions and enable
+    flags predict what the constructor registers, as they do for shell.
+    ``available_functions`` can supply the exact instance surface while keeping declared exclusions valid.
     """
-    values = {config_field.name: config_field.default for config_field in metadata.config_fields or ()} | dict(settings)
+    # As in authored settings, shared config fields take precedence over agent-only declarations.
+    values = (
+        {field.name: field.default for field in metadata.agent_override_fields or ()}
+        | {field.name: field.default for field in metadata.config_fields or ()}
+        | dict(settings)
+    )
     include, exclude = (
         _normalize_string_array_override(values.get(name), preserve_empty_list=True)
         for name in ("include_tools", "exclude_tools")
     )
+    constructor_disabled = _constructor_disabled_functions(metadata, values)
 
     def offered(names: Iterable[str], *, validate: bool = False) -> frozenset[str]:
-        enabled = frozenset(name for name in names if values.get("all") or values.get(f"enable_{name}", True))
+        enabled = frozenset(
+            name
+            for name in names
+            if name not in constructor_disabled
+            and (
+                values.get("all")
+                or f"enable_{name}" in metadata.function_action_toggles.get(name, ())
+                or values.get(f"enable_{name}", True)
+            )
+        )
         if validate:
             filtered = offered_function_names(
                 enabled,
@@ -643,7 +699,7 @@ def offered_functions(
             return enabled if filtered is None else filtered
         return frozenset(name for name in enabled if tool_name_allowed(name, include=include, exclude=exclude))
 
-    available = metadata.function_names or include
+    available = available_functions if available_functions is not None else metadata.function_names or include
     if (
         metadata.name == "shell"
         and available is not None
@@ -711,17 +767,8 @@ def resolve_tool_settings(
     # Coverage:
     #   tests/api/test_plugin_room_agents.py::test_settings_stored_under_an_old_name_stop_the_toolkit_and_its_workspace_grant;
     #   tests/test_credentials.py::test_dashboard_deletes_old_name_settings_from_the_store_the_toolkit_build_reads.
-    # LEGACY_COMPAT: Dashboard-saved `allowed_tools` under service `dynamic_workflow`.
-    # Legacy format: Operators could save `allowed_tools` on the Tools page under service `dynamic_workflow`.
-    # Last legacy release: v2026.11.590; replacement: unreleased; `workflow` inherits its caller's tools.
-    # Handling: Ignore retired `allowed_tools` stored under `dynamic_workflow` so `workflow` still builds cleanly;
-    #   keep rejecting any other stored key under `dynamic_workflow` and all other aliases.
-    # Coverage: tests/test_dynamic_workflow_alias.py::test_dashboard_stored_dynamic_workflow_allowed_tools_does_not_block_workflow.
     for alias, name in TOOL_ALIASES.items():
-        if name == tool_name and any(
-            not key.startswith("_") and not (alias == "dynamic_workflow" and key == "allowed_tools")
-            for key in stored(alias) or ()
-        ):
+        if name == tool_name and any(not key.startswith("_") for key in stored(alias) or ()):
             msg = (
                 f"{tool_name}: settings stored under '{alias}' no longer apply; "
                 f"delete them, and save any you still want under '{tool_name}'."
@@ -884,6 +931,7 @@ def export_tools_metadata(tool_metadata: Mapping[str, ToolMetadata]) -> list[dic
     for metadata in tool_metadata.values():
         # asdict copies every value deeply, which code such as a judge bound to a lock cannot survive.
         tool_dict = asdict(replace(metadata, factory=None, approval_aliases={}))
+        tool_dict.pop("ai_service_tool")
         tool_dict["category"] = metadata.category.value
         tool_dict["status"] = metadata.status.value
         tool_dict["setup_type"] = metadata.setup_type.value
@@ -895,9 +943,12 @@ def export_tools_metadata(tool_metadata: Mapping[str, ToolMetadata]) -> list[dic
             tool_dict.pop("oauth_fallback_fields", None)
         if not metadata.requires_primary_runtime:
             tool_dict.pop("requires_primary_runtime", None)
+        tool_dict.pop("requires_native_run", None)
         tool_dict.pop("approval_aliases", None)
         tool_dict.pop("action_scoped_grants", None)
         tool_dict.pop("retired_functions", None)
+        tool_dict.pop("function_action_toggles")
+        tool_dict.pop("disabled_function_rules")
         tool_dict.pop("authored_override_validator", None)
         tool_dict.pop("managed_init_args", None)
         tool_dict.pop("workspace_writers", None)
@@ -911,6 +962,28 @@ def export_tools_metadata(tool_metadata: Mapping[str, ToolMetadata]) -> list[dic
 
     tools.sort(key=lambda tool: (tool["category"], tool["name"]))
     return tools
+
+
+def validate_script_allowed_tools(value: object) -> list[str] | None:
+    """Validate the effective script allowlist before saving dashboard settings or starting a run."""
+    path = "script.allowed_tools"
+    msg = f"{path}: expected a list of strings; save a valid list in Background Scripts → Allowed Tools."
+    try:
+        names = _normalize_string_array_override(value, preserve_empty_list=True)
+    except TypeError as exc:
+        raise ToolConfigOverrideError(msg) from exc
+    _reject_retired_script_allowlist(names, path=path)
+    # Parse stored text only for retirement guidance: it must never become a grant or an unset restriction.
+    if isinstance(value, str):
+        raise ToolConfigOverrideError(msg)
+    return names
+
+
+def _reject_retired_script_allowlist(names: list[str] | None, *, path: str) -> None:
+    for name in names or ():
+        if guidance := retired_tool_message(name):
+            msg = f"{path}: {guidance}"
+            raise ToolConfigOverrideError(msg)
 
 
 def _normalize_string_array_override(

@@ -16,6 +16,8 @@ from mindroom.api import sandbox_exec
 from mindroom.api import sandbox_runner as sandbox_runner_module
 from mindroom.api.sandbox_runner_app import app as sandbox_runner_app
 from mindroom.constants import resolve_primary_runtime_paths, write_startup_manifest
+from mindroom.tool_system.metadata import get_tool_by_name
+from mindroom.tool_system.plugins import refresh_plugins
 from mindroom.tool_system.sandbox_proxy import _format_named_worker_result, _sandbox_agent_workspace_output_path
 from mindroom.tool_system.worker_routing import (
     ToolExecutionIdentity,
@@ -286,7 +288,7 @@ def test_readonly_mount_dir_keeps_home_writable_skips_hook_and_autosave(
     (mounted_dir / "input.txt").write_text("hello", encoding="utf-8")
 
     observed_shared_services: list[object] = []
-    real_get_tool = sandbox_runner_module.get_tool_by_name
+    real_get_tool = get_tool_by_name
 
     def _spy_get_tool(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
         observed_shared_services.append(kwargs.get("allowed_shared_services"))
@@ -379,7 +381,7 @@ def test_resolve_entrypoint_sandbox_forces_empty_allowed_shared_services(
     """_resolve_entrypoint passes allowed_shared_services=frozenset() whenever sandbox=True."""
     _client, _storage_root = sandbox_runner_env
     observed: list[object] = []
-    real_get_tool = sandbox_runner_module.get_tool_by_name
+    real_get_tool = get_tool_by_name
 
     def _spy_get_tool(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
         observed.append(kwargs.get("allowed_shared_services"))
@@ -388,7 +390,7 @@ def test_resolve_entrypoint_sandbox_forces_empty_allowed_shared_services(
     monkeypatch.setattr(sandbox_runner_module, "get_tool_by_name", _spy_get_tool)
     runtime_paths = sandbox_runner_module.app_runtime_paths(sandbox_runner_app)
     config = sandbox_runner_module.app_runtime_config(sandbox_runner_app)
-    tools = sandbox_runner_module.refresh_plugins(config, runtime_paths).tools
+    tools = refresh_plugins(config, runtime_paths).tools
     sandbox_runner_module._resolve_entrypoint(
         runtime_paths=runtime_paths,
         config=config,
@@ -470,7 +472,7 @@ def test_stream_io_sandbox_mount_dir_readonly_end_to_end(
             "worker": "ro-stream",
             "mount_dir": "ro_stream",
             "mount_read_only": True,
-            "timeout": 5,
+            "kill_after": 5,
             "workdir": str(outside),
         },
         sandbox=True,
@@ -498,7 +500,7 @@ def test_named_worker_reports_invalid_workdir_as_a_tool_failure(
         client,
         worker_key=named_worker_key(_NORMAL_KEY, "a" * 32),
         args=["pwd"],
-        kwargs={"worker": "bad-cwd", "timeout": 5, "workdir": "missing-workdir"},
+        kwargs={"worker": "bad-cwd", "kill_after": 5, "workdir": "missing-workdir"},
         sandbox=True,
         stream_io=stream_io,
         structured_result=structured,
@@ -635,21 +637,22 @@ def test_writable_mount_dir_autosaves_and_refuses_explicit_output_path(
         worker_key=worker_key,
         base_dir=base_dir,
         args=["awk 'BEGIN { for (i=0; i<10001; i++) print \"z\" }'"],
-        kwargs={"worker": "rw", "mount_dir": mount_dir, "tail": 1},
+        kwargs={"worker": "rw", "mount_dir": mount_dir},
         sandbox=True,
     )[-1]
     assert spilled["ok"] is True
-    inline = spilled["result"]
-    assert isinstance(inline, str)
-    (file,) = (mounted_dir / "mindroom_tool_outputs").glob("shell-spill-*.txt")
-    relative = file.relative_to(mounted_dir).as_posix()
-    assert f"saved to {relative} " in inline
-    assert _format_named_worker_result(
-        inline,
-        header="Worker: rw",
+    receipt = spilled["result"]["mindroom_tool_output"]
+    assert receipt["preview_position"] == "tail"
+    result = _format_named_worker_result(
+        spilled["result"],
+        header="[worker: rw]",
         admitted_sandbox=WorkerSandboxConfig(mount_dir),
-    ) == ("Worker: rw\n" + inline.replace(f"saved to {relative} ", f"saved to {mount_dir}/{relative} ", 1))
-    assert (agent_workspace / mount_dir / relative).read_bytes() == b"z\n" * 10001
+    )
+    assert isinstance(result, dict)
+    routed = result["mindroom_tool_output"]
+    assert routed["path"] == f"{mount_dir}/{receipt['path']}"
+    assert routed["preview"].startswith("[worker: rw]\n")
+    assert (agent_workspace / routed["path"]).read_bytes() == b"z\n" * 10001
 
     for stream_io in (False, True):
         refused = _post_execute(

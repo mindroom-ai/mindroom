@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from mindroom.approval.tool_approval import tool_may_require_approval, toolkit_approval_alias
-from mindroom.hooks import HookBindings
+from mindroom.hooks.context import HookBindings
 from mindroom.mcp_gateway.execution import run_gateway_sync
 from mindroom.mcp_gateway.toolkits import run_toolkit_operation
 from mindroom.mcp_gateway.types import (
@@ -18,7 +18,6 @@ from mindroom.mcp_gateway.types import (
     GatewayErrorCode,
     GatewayErrorDetail,
     GatewayErrorResponse,
-    GatewaySuccessResponse,
     InvocationResponse,
     InvocationResult,
     SearchItem,
@@ -38,7 +37,7 @@ from mindroom.tool_system.invocation import (
     run_tool_call,
 )
 from mindroom.tool_system.runtime_context import detached_tool_scope
-from mindroom.tool_system.tool_access import search_tool_metadata, validate_tool_arguments
+from mindroom.tool_system.tool_access import InvalidToolArgumentsError, search_tool_metadata, validate_tool_arguments
 from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.toolkits import adapt_toolkit, toolkit_function
@@ -52,6 +51,8 @@ if TYPE_CHECKING:
     from mindroom.mcp.manager import MCPServerManager
     from mindroom.tool_system.authoring import Toolkit
     from mindroom.tool_system.tool_function import ToolFunction
+
+__all__ = ["get_tool", "invoke_tool", "may_need_approval", "search_agents", "search_tools"]
 
 _MESSAGES: dict[GatewayErrorCode, str] = {
     GatewayErrorCode.CONNECTION_REQUIRED: "Connect this service to continue.",
@@ -104,9 +105,11 @@ def _require_entry(context: AgentToolContext, name: str) -> EffectiveToolConfig:
 
 
 def may_need_approval(context: AgentToolContext, toolkit_name: str, function: ToolFunction) -> bool:
-    """Return whether a call of ``function`` may need approval: its gate confirms, or an approval rule may ask."""
+    """Return whether a function needs chat review or may be gated by approval policy."""
+    if function.reviews_in_job or function.gate is ToolGate.CONFIRM:
+        return True
     alias = toolkit_approval_alias(context.config, context.plugins.tools, toolkit_name, function.name)
-    return function.gate is ToolGate.CONFIRM or tool_may_require_approval(
+    return tool_may_require_approval(
         context.config,
         function.name,
         alias,
@@ -139,6 +142,8 @@ def _schema_payload(agent: str, toolkit: str, function: ToolFunction) -> ToolSch
 def _validate_arguments(function: ToolFunction, arguments: dict[str, object]) -> None:
     try:
         validate_tool_arguments(function, arguments)
+    except InvalidToolArgumentsError as exc:
+        raise GatewayError(code=GatewayErrorCode.INVALID_ARGUMENTS, message=str(exc)) from exc
     except ValueError as exc:
         raise GatewayError(code=GatewayErrorCode.INVALID_ARGUMENTS) from exc
 
@@ -162,7 +167,7 @@ async def _selected_operation[T](
         return await run_toolkit_operation(context, entry, manager, authorized, require_current_access)
 
 
-async def _guard[T: GatewaySuccessResponse](
+async def _guard[T](
     context: AgentToolContext,
     operation: Awaitable[T],
 ) -> T | GatewayErrorResponse:
@@ -176,8 +181,38 @@ async def _guard[T: GatewaySuccessResponse](
         return _error(context, GatewayErrorCode.TOOL_UNAVAILABLE)
 
 
+def _valid_search_arguments(query: object, limit: object) -> bool:
+    return isinstance(query, str) and len(query) <= 256 and isinstance(limit, int) and not isinstance(limit, bool)
+
+
+async def _toolkit_metadata(
+    context: AgentToolContext,
+    allowed_toolkits: tuple[str, ...] | None,
+) -> list[SearchItem]:
+    entries = await run_gateway_sync(_entries, context)
+    items: list[SearchItem] = []
+    for name in entries:
+        if not _handle(name) or (allowed_toolkits is not None and name not in allowed_toolkits):
+            continue
+        metadata = context.plugins.tools.get(name)
+        server_id = metadata.mcp_server_id if metadata is not None else None
+        if server_id is not None:
+            description = context.config.mcp_servers[server_id].description or "Remote tools"
+        else:
+            description = metadata.description if metadata else name
+        items.append(
+            {
+                "agent": context.agent_name,
+                "toolkit": name,
+                "description": description[:256],
+                "next": "Search this agent and toolkit to see its functions.",
+            },
+        )
+    return items
+
+
 def _search_results(items: list[SearchItem], query: str, limit: int) -> SearchResponse:
-    result: SearchResponse = {"results": search_tool_metadata(items, query, limit)}
+    result: SearchResponse = {"results": search_tool_metadata(items, query, max(1, min(limit, 10)))}
     while result["results"] and _json_size(result) > 16384:
         result["results"].pop()
     return result
@@ -194,9 +229,8 @@ async def search_tools(
     allowed_toolkits: tuple[str, ...] | None = None,
 ) -> SearchResult:
     """Search assigned toolkit metadata or one selected function catalog without schemas."""
-    if not isinstance(query, str) or len(query) > 256 or not isinstance(limit, int) or isinstance(limit, bool):
+    if not _valid_search_arguments(query, limit):
         return _error(context, GatewayErrorCode.INVALID_ARGUMENTS)
-    limit = max(1, min(limit, 10))
 
     async def search() -> SearchResponse:
         if toolkit is not None:
@@ -218,26 +252,7 @@ async def search_tools(
                 return _search_results(items, query, limit)
 
             return await _selected_operation(context, selected_toolkit, manager, selected, require_current_access)
-        entries = await run_gateway_sync(_entries, context)
-        items: list[SearchItem] = []
-        for name in entries:
-            if not _handle(name) or (allowed_toolkits is not None and name not in allowed_toolkits):
-                continue
-            metadata = context.plugins.tools.get(name)
-            server_id = metadata.mcp_server_id if metadata is not None else None
-            description = (
-                (context.config.mcp_servers[server_id].description or "Remote tools")
-                if server_id is not None
-                else (metadata.description if metadata else name)
-            )
-            items.append(
-                {
-                    "agent": context.agent_name,
-                    "toolkit": name,
-                    "description": description[:256],
-                    "next": "Search this agent and toolkit to see its functions.",
-                },
-            )
+        items = await _toolkit_metadata(context, allowed_toolkits)
         if require_current_access is not None:
             await run_gateway_sync(require_current_access)
         return _search_results(items, query, limit)
@@ -252,20 +267,18 @@ async def search_agents(
     limit: int = 5,
     toolkits_by_agent: dict[str, tuple[str, ...] | None] | None = None,
 ) -> SearchResult:
-    """Aggregate metadata with one global result and byte limit, without constructing tools."""
+    """Rank the selected agents' metadata as one catalog, without constructing tools."""
+    if not contexts:
+        return {"results": []}
+    if not _valid_search_arguments(query, limit):
+        return _error(contexts[0], GatewayErrorCode.INVALID_ARGUMENTS)
     items: list[SearchItem] = []
     for context in contexts:
-        response = await search_tools(
-            context,
-            query=query,
-            limit=limit,
-            allowed_toolkits=toolkits_by_agent.get(context.agent_name, ()) if toolkits_by_agent is not None else None,
-        )
-        if "error" in response:
-            return response
-        items.extend(response["results"])
-        if len(items) >= limit:
-            break
+        allowed = toolkits_by_agent.get(context.agent_name, ()) if toolkits_by_agent is not None else None
+        metadata = await _guard(context, _toolkit_metadata(context, allowed))
+        if not isinstance(metadata, list):
+            return metadata
+        items.extend(metadata)
     return _search_results(items, query, limit)
 
 
@@ -287,9 +300,15 @@ async def get_tool(
     return await _guard(context, _selected_operation(context, toolkit, manager, selected, require_current_access))
 
 
-def _invocation_response(outcome: CallResult) -> InvocationResponse:
+def _invocation_response(
+    outcome: CallResult,
+    target: ToolFunction,
+    arguments: dict[str, object],
+) -> InvocationResponse:
     """Return the gateway's answer for what one call came to, raising the error a client reads for a failed one."""
     if outcome.error is not None:
+        if arg_error := InvalidToolArgumentsError.from_unexpected_keyword(target.parameters, arguments, outcome.error):
+            raise GatewayError(code=GatewayErrorCode.INVALID_ARGUMENTS, message=str(arg_error)) from outcome.error
         raise GatewayError(code=GatewayErrorCode.TOOL_UNAVAILABLE) from outcome.error
     if outcome.status == "declined":
         raise GatewayError(code=GatewayErrorCode.TOOL_DECLINED, message=outcome.failure_text)
@@ -297,7 +316,7 @@ def _invocation_response(outcome: CallResult) -> InvocationResponse:
         raise GatewayError(code=GatewayErrorCode.TOOL_FAILED, message=outcome.failure_text)
     if outcome.status == "connection_required":
         raise GatewayError(code=GatewayErrorCode.CONNECTION_REQUIRED)
-    return {"result": to_json_compatible(client_tool_result(outcome.value))}
+    return {"result": to_json_compatible(client_tool_result(outcome.value, structured=False))}
 
 
 def _guard_dispatch(function: ToolFunction, require_current_config: Callable[[], None]) -> ToolFunction:
@@ -355,7 +374,7 @@ async def invoke_tool(
             user_id=context.requester_id,
         )
         outcome = await run_tool_call(target, arguments, call_context, middleware=(policy,))
-        payload = _invocation_response(outcome)
+        payload = _invocation_response(outcome, target, arguments)
         if _json_size(payload) > 65536:
             raise GatewayError(code=GatewayErrorCode.RESULT_TOO_LARGE)
         return payload

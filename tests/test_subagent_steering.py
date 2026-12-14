@@ -15,25 +15,28 @@ from mindroom.approval import manager as approval_manager
 from mindroom.config.models import CompactionConfig, ModelConfig
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation.background import delegation_child
+from mindroom.delegation.lifecycle import observe_child_event
 from mindroom.delegation.sessions import reserve_subagent_turn
 from mindroom.delegation.steering import STEERING_UNAVAILABLE, steering_channel
-from mindroom.event_journal import BackgroundApprovalDecision
+from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.history.conversation_text import utterances
 from mindroom.history.interrupted_replay import _is_turn_input
 from mindroom.history.mid_turn_compaction import _current_prompt
 from mindroom.history.summary_message import is_compaction_summary
 from mindroom.llm.events import RunFinished
-from mindroom.llm.messages import Message, MessageMeta, is_parent_steering_message
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import Message, is_parent_steering_message
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.tool_jobs.execution import wait_mode
 from mindroom.tool_jobs.execution_authority import JobTool
+from mindroom.tool_jobs.results import read_result_payload
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.toolkits import adapt_toolkit
-from tests.conftest import install_model_providers
 from tests.delegation_helpers import registered_report_tool, turn_tool_context
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.fakes.summary_model import summary_model
 from tests.scripted_agent_helpers import PROBE_TOOL, registered_probe_tools
+from tests.support.turn_mocks import install_model_providers
 from tests.test_background_subagent_behavior import _IDENTITY, _Conversation
 from tests.tool_job_helpers import JOB_TEST_TIMEOUT, JobApprovalCards, answer_of, delegating_config, wait_for_status
 
@@ -44,8 +47,8 @@ if TYPE_CHECKING:
     from mindroom.llm.events import RunEvent
 
 
-async def _start(conversation: _Conversation) -> tuple[str, str]:
-    call = tool_call("run_subagent", "start", title="Report", task="Report", agent_name="code", background_after=0)
+async def _start(conversation: _Conversation, agent_name: str = "code") -> tuple[str, str]:
+    call = tool_call("run_subagent", "start", title="Report", task="Report", agent_name=agent_name, background_after=0)
     run = await conversation.reply(calls(call), answer("Parent free"))
     handle = json.loads(str(answer_of(run, "start").content))
     return handle["job_id"], handle["subagent_id"]
@@ -213,7 +216,7 @@ async def test_steer_at_text_exit(  # noqa: PLR0915
     conversation = _Conversation(tmp_path, monkeypatch, config=config)
     text = answer("Draft")
     if timing == "finishing":
-        observe = ai.observe_child_event
+        observe = observe_child_event
 
         async def observe_terminal(event: RunEvent) -> None:
             if isinstance(event, RunFinished):
@@ -258,8 +261,10 @@ async def test_steer_at_text_exit(  # noqa: PLR0915
         }[timing]
         if timing == "cap":
             assert notes[-1]["message"] == "Feedback"
-            result = (await conversation.job(job_id)).result
-            assert "Note: 1 parent steering message(s) arrived too late" in str(result)
+            job = await conversation.job(job_id)
+            payload = await read_result_payload(conversation.runtime, job)
+            assert isinstance(payload.value, str)
+            assert json.loads(payload.value)["runtime"]["undelivered_steers"] == 1
         assert "status: completed" in await _steer(conversation, subagent_id, "Try later")
     finally:
         await conversation.close()
@@ -307,7 +312,7 @@ async def test_steer_reports_a_jobs_human_decision_wait(tmp_path: Path, monkeypa
     try:
         job_id, subagent_id = await _start(conversation)
         await asyncio.wait_for(started.wait(), JOB_TEST_TIMEOUT)
-        async with conversation.runtime.human_decision_wait(job_id):
+        async with conversation.runtime.human_decision_wait(job_id, kind="desktop"):
             receipt = json.loads(await _steer(conversation, subagent_id, "Wait for the decision"))
             assert receipt["child_status"] == "awaiting_approval"
             assert "resumes after approval" in receipt["note"]
@@ -358,6 +363,9 @@ async def test_steering_scope_live_grant_and_native_schema(tmp_path: Path, monke
             assert "steer_subagent" not in unavailable.functions
 
         await asyncio.wait_for(started.wait(), JOB_TEST_TIMEOUT)
+        workflow_id, direct_id, missing_id = (digit * 32 for digit in "0123".replace(subagent_id[0], "")[:3])
+        spliced = subagent_id[:12] + workflow_id[12:]
+        hint = f'Subagent ID is not available in this conversation. Did you mean "{subagent_id}"?'
         for other in (
             replace(context, target=replace(context.target, resolved_thread_id="$other", session_id="other")),
             replace(context, requester_id="@other:example.org"),
@@ -366,24 +374,69 @@ async def test_steering_scope_live_grant_and_native_schema(tmp_path: Path, monke
         ):
             with tool_runtime_context(other):
                 assert await toolkit.steer_subagent(subagent_id, "Probe") == STEERING_UNAVAILABLE
+                assert await toolkit.steer_subagent(spliced, "Probe") == STEERING_UNAVAILABLE
         workflow = replace(
             delegation_child(await conversation.job(job_id)),
-            subagent_id=uuid4().hex,
+            subagent_id=workflow_id,
             workflow_run_id="wf",
         )
-        direct = replace(workflow, subagent_id=uuid4().hex, workflow_run_id=None)
+        direct = replace(workflow, subagent_id=direct_id, workflow_run_id=None)
         for retained in (workflow, direct):
             await reserve_subagent_turn(retained, owner=context.execution_identity, runtime_paths=conversation.paths)
         with tool_runtime_context(context):
+            assert await toolkit.steer_subagent(spliced, "Probe") == hint
+            assert await toolkit.steer_subagent(subagent_id + "0", "Probe") == hint
             refusal = await toolkit.steer_subagent(direct.subagent_id, "Probe")
             assert "running without an active steering channel" in refusal
             assert "continue_subagent" not in refusal
             assert await toolkit.steer_subagent(workflow.subagent_id, "Probe") == STEERING_UNAVAILABLE
-            assert await toolkit.steer_subagent(uuid4().hex, "Probe") == STEERING_UNAVAILABLE
+            assert await toolkit.steer_subagent(workflow_id[:12] + subagent_id[12:], "Probe") == STEERING_UNAVAILABLE
+            assert await toolkit.steer_subagent(missing_id, "Probe") == STEERING_UNAVAILABLE
         revoked = config.model_copy(deep=True)
         revoked.agents["leader"].delegate_to = []
         with tool_runtime_context(replace(context, config_provider=lambda: revoked)):
             assert "no longer an allowed target" in await toolkit.steer_subagent(subagent_id, "Probe")
+        release.set()
+        await wait_for_status(conversation.runtime, job_id, "completed")
+        with tool_runtime_context(context):
+            assert await toolkit.steer_subagent(spliced, "Probe") == hint
+    finally:
+        release.set()
+        await conversation.close()
+
+
+@pytest.mark.asyncio
+async def test_steering_rechecks_the_running_self_copy_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Steering checks the child's saved model, not the parent's model or its new self-copy default."""
+    config = delegating_config()
+    config.models["fast"] = ModelConfig(provider="openai", id="fast")
+    leader = config.agents["leader"]
+    leader.delegate_to = ["leader"]
+    leader.default_subagent_model, leader.allowed_subagent_models = "fast", ["fast"]
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def hold() -> None:
+        started.set()
+        await release.wait()
+
+    conversation = _Conversation(tmp_path, monkeypatch, config=config)
+    await conversation.open([Await(hold), *answer("Draft")], answer("Done"))
+    install_model_providers(monkeypatch, {"fast": _child_model(conversation)})
+    try:
+        job_id, subagent_id = await _start(conversation, "leader")
+        await asyncio.wait_for(started.wait(), JOB_TEST_TIMEOUT)
+        assert json.loads(await _steer(conversation, subagent_id, "Add a summary"))["status"] == "queued"
+        live = config.model_copy(deep=True)
+        live.agents["leader"].default_subagent_model = None
+        live.agents["leader"].allowed_subagent_models = ["default"]
+        context = replace(turn_tool_context(config, conversation.paths, _IDENTITY), config_provider=lambda: live)
+        toolkit = DelegateTools("leader", conversation.paths, config, tmp_path, _IDENTITY, calls_as_jobs=True)
+        with tool_runtime_context(context):
+            assert await toolkit.steer_subagent(subagent_id, "Another note") == (
+                "Cannot delegate: model is not allowed. Allowed models: default."
+            )
+        release.set()
+        await wait_for_status(conversation.runtime, job_id, "completed")
     finally:
         release.set()
         await conversation.close()

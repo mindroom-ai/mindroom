@@ -36,19 +36,21 @@ from mindroom.history.runtime import (
 from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.types import HistoryScope, ScopeSummary
 from mindroom.llm.media import Image
-from mindroom.llm.messages import EMPTY_META, Message, MessageMeta, ModelProvenance, stable_serialize
+from mindroom.llm.message_meta import EMPTY_META, MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message, stable_serialize
 from mindroom.llm.provider import ModelRequest, NativeCompactionReplay
 from mindroom.llm.usage import MessageMetrics, TokenCounts
-from mindroom.providers.openai.replay_estimate import responses_replay_uses_visual_tokens
-from mindroom.providers.openai.responses_wire import conversation_digest, responses_input, responses_replay
+from mindroom.providers.openai.replay_estimate import responses_visual_patch_version
+from mindroom.providers.openai.responses_wire import _responses_input, _responses_replay, conversation_digest
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.token_counting.counts import count, opaque_tokens
 from mindroom.token_counting.requests import MEDIA_ALLOWANCE_TOKENS
-from tests.conftest import request_frame, seed_session
 from tests.fakes.scripted_model import ScriptedModel
 from tests.history_helpers import _completed_run, _make_config, _session, record_native_checkpoint
 from tests.providers.golden_support import pipeline_provider
 from tests.providers.openai_family_support import responses_adapter
+from tests.support.sessions import seed_session
+from tests.support.turn_preparation import request_frame
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -60,8 +62,8 @@ _SCOPE = HistoryScope(kind="agent", scope_id="test_agent")
 
 def _replayed_input(adapter: ResponsesAdapter, messages: list[Message]) -> list[Any]:
     """Return the ``input`` an explicitly replayed request on ``adapter`` sends for ``messages``."""
-    return responses_input(
-        responses_replay(messages, store=False, portable_replay=True, native_compaction=None),
+    return _responses_input(
+        _responses_replay(messages, store=False, portable_replay=True, native_compaction=None),
         cache_system_prompt=adapter.settings.cache_system_prompt,
         explicit_breakpoint=adapter.wire.explicit_breakpoint,
         provider=adapter.identity.provider,
@@ -175,8 +177,8 @@ def test_a_model_without_a_patch_budget_prices_an_image_as_its_replay_sends_it(
         compress_level=0,
     )
     adapter = responses_adapter(tmp_path, "unrecognized-image-model")
-    assert not responses_replay_uses_visual_tokens(adapter.identity.id)
-    assert responses_replay_uses_visual_tokens(responses_adapter(tmp_path).identity.id)
+    assert responses_visual_patch_version(adapter.identity.id) is None
+    assert responses_visual_patch_version(responses_adapter(tmp_path).identity.id) == (6, 0)
     if representation == "content_block":
         block = {"type": "input_image", "image_url": "data:image/png;base64," + b64encode(buffer.getvalue()).decode()}
         message = Message(role="user", content=[block])
@@ -208,6 +210,41 @@ def test_responses_image_budget_preserves_visual_cost_and_ignores_png_encoding_s
     assert estimates[0] == estimates[1]
     assert 77 <= estimates[0] < 500
     assert estimates[0] > _sized(adapter, Message(role="user", content="Describe."))
+
+
+@pytest.mark.parametrize(
+    ("model_id", "extra_kwargs", "visual"),
+    [
+        pytest.param("openai/gpt-6.2-sol", {}, True, id="fixed"),
+        pytest.param("openai/gpt-6.2-sol", {"request_params": {"model": "openai/gpt-4o"}}, False, id="override"),
+        pytest.param("openai/gpt-4o", {"extra_body": {"model": "openai/gpt-6.2-sol"}}, True, id="override-to-patch"),
+        pytest.param("openai/gpt-6.2-sol", {"extra_body": {"models": ["openai/gpt-4o"]}}, False, id="models"),
+        pytest.param("openai/gpt-6.2-sol", {"request_params": {"route": "fallback"}}, False, id="route"),
+        pytest.param("openai/gpt-6.2-sol", {"extra_body": {"preset": "fast"}}, False, id="preset"),
+        pytest.param("openai/gpt-6.2-sol@preset/fast", {}, False, id="preset-slug"),
+    ],
+)
+def test_openrouter_responses_image_sizing_uses_only_a_fixed_sent_model(
+    tmp_path: Path,
+    model_id: str,
+    extra_kwargs: dict[str, Any],
+    *,
+    visual: bool,
+) -> None:
+    """An attachment and an inline block use patch costs only when the model sent is known."""
+    adapter = responses_adapter(tmp_path, model_id, base_url="https://openrouter.ai/api/v1", **extra_kwargs)
+    png = _png((2048, 2048))
+    text = Message(role="user", content="Describe.")
+    attachment = replace(text, images=[Image(content=png, format="png", detail="high")])
+    image_url = "data:image/png;base64," + b64encode(png).decode()
+    inline = Message(role="user", content=[{"type": "input_image", "image_url": image_url, "detail": "high"}])
+    tokens = _sized(adapter, attachment, inline)
+    if visual:
+        # Two 2048px squares at high detail, 2,500 patches each at 1.2 tokens per patch, plus framing.
+        assert 6000 <= tokens < 6100
+    else:
+        replay = _replayed_input(adapter, [text, inline])
+        assert tokens == count(adapter.token_counter, stable_serialize(replay)) + MEDIA_ALLOWANCE_TOKENS
 
 
 def test_responses_image_budget_reads_only_bounded_header_bytes(
@@ -364,9 +401,12 @@ def test_responses_unknown_image_dimensions_use_documented_allowance(
         ("gpt-6-astra", (2048, 2048), "high", 3000),
         ("gpt-6-astra", (2048, 2048), "original", 4916),
         ("gpt-6-astra", (4096, 512), "high", 2458),
+        ("openai/gpt-6.2-sol", (4096, 512), "high", 2458),
+        ("gpt-7", (4096, 512), "high", 2458),
         ("gpt-5.6-sol", (2048, 2048), "auto", 4916),
         ("gpt-5.5", (2048, 2048), "auto", 4916),
         ("gpt-5.4", (2048, 2048), "auto", 3000),
+        ("ft:gpt-5.4-2026-01-01:org::abc", (2048, 2048), "auto", 3000),
     ],
 )
 def test_responses_image_budget_obeys_documented_patch_bounds(
@@ -377,8 +417,9 @@ def test_responses_image_budget_obeys_documented_patch_bounds(
     visual_tokens: int,
 ) -> None:
     """Documented patch examples and default detail policies constrain image sizing."""
+    route = {"base_url": "https://openrouter.ai/api/v1"} if model_id.startswith("openai/") else {}
     tokens = _sized(
-        responses_adapter(tmp_path, model_id),
+        responses_adapter(tmp_path, model_id, **route),
         Message(role="user", content="Describe.", images=[Image(content=_png(size), format="png", detail=detail)]),
     )
     assert visual_tokens <= tokens < visual_tokens + 100
@@ -480,7 +521,7 @@ def test_a_chained_request_charges_the_reasoning_of_the_runs_own_answers(
     )
     follow_up = Message(role="user", content="Book it.")
     request = ModelRequest(messages=(question, answer, follow_up))
-    assert responses_replay(
+    assert _responses_replay(
         request.messages,
         store=True,
         portable_replay=False,

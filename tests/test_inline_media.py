@@ -13,24 +13,17 @@ import pytest
 from mindroom.attachments.storage import register_local_attachment
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.constants import (
-    AI_RUN_METADATA_KEY,
-    INLINE_MEDIA_CONTENT_KEY,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_STREAMING,
-    TOOL_TRACE_CONTENT_KEY,
-    resolve_runtime_paths,
-)
+from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.custom_tools.matrix_api import MatrixApiTools
 from mindroom.custom_tools.matrix_conversation_operations import _message_payload
 from mindroom.delivery_gateway import DeliveryGateway, DeliveryGatewayDeps, _reply_row_wire_content
-from mindroom.event_journal import DeliveryStage
 from mindroom.event_journal.models import MatrixDelivery, ReplyRowFacts
 from mindroom.matrix.client_delivery import (
     build_edit_event_content,
     edit_message_outcome,
     prepare_message_content,
+    send_frozen_outcome,
     send_message_outcome,
 )
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
@@ -38,9 +31,19 @@ from mindroom.matrix.encrypted_file import encrypted_file_content_from_values
 from mindroom.matrix.inline_media import _REGISTRY, attach_inline_media, register_inline_media
 from mindroom.matrix.large_messages import prepare_large_message
 from mindroom.matrix.message_builder import build_message_content
+from mindroom.matrix.provenance import FrozenContent
 from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
 from mindroom.matrix.segmented_messages import segment_matrix_content
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
+from mindroom.matrix_content_keys import (
+    INLINE_MEDIA_CONTENT_KEY,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_STREAMING,
+    TOOL_TRACE_CONTENT_KEY,
+)
 from mindroom.message_target import MessageTarget
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.tool_system.runtime_context import (
     ToolRuntimeContext,
     register_tool_runtime_media_attachment,
@@ -48,12 +51,14 @@ from mindroom.tool_system.runtime_context import (
 )
 from tests.access_schema_support import with_current_room_member_access
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import bind_runtime_paths, make_relation_lookup
+from tests.runtime_fixture_helpers import bind_runtime_paths, make_relation_lookup
 from tests.test_media_delivery import image_bytes
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
+
+    from mindroom.event_journal.store import EventJournalStore
 
 
 @pytest.fixture(autouse=True)
@@ -88,6 +93,7 @@ def _encrypted_client(room_id: str, *, encrypted: bool = True, has_olm: bool = T
     client.olm = MagicMock() if has_olm else None
     client.user_id = "@mindroom_agent:localhost"
     client.room_send = AsyncMock(return_value=nio.RoomSendResponse(event_id="$sent", room_id=room_id))
+    client.room_get_state = AsyncMock(return_value=nio.RoomGetStateResponse([], room_id))
     return client
 
 
@@ -164,7 +170,7 @@ async def test_inline_image_encrypted_upload_registers_and_attaches_only_referen
         '```html\n<img src="mxc://hs/img2">\n```'
     )
     content = build_message_content(body)
-    outcome = await send_message_outcome(ctx.client, "!enc:localhost", content)
+    outcome = await send_message_outcome(ctx.client, "!enc:localhost", content, provenance=SYSTEM_OUTPUT)
     assert outcome is not None
     sent = ctx.client.room_send.await_args.kwargs["content"]
     assert sent[INLINE_MEDIA_CONTENT_KEY] == {"mxc://hs/img1": file1}
@@ -172,12 +178,22 @@ async def test_inline_image_encrypted_upload_registers_and_attaches_only_referen
 
     # Cross-room isolation: another encrypted room cannot attach !enc:localhost's key.
     other_client = _encrypted_client("!other:localhost", encrypted=True)
-    await send_message_outcome(other_client, "!other:localhost", build_message_content(res1["markdown"]))
+    await send_message_outcome(
+        other_client,
+        "!other:localhost",
+        build_message_content(res1["markdown"]),
+        provenance=SYSTEM_OUTPUT,
+    )
     assert INLINE_MEDIA_CONTENT_KEY not in other_client.room_send.await_args.kwargs["content"]
 
     # Plaintext room: never attaches inline_media, even for the same room_id.
     plain_client = _encrypted_client("!enc:localhost", encrypted=False)
-    await send_message_outcome(plain_client, "!enc:localhost", build_message_content(res1["markdown"]))
+    await send_message_outcome(
+        plain_client,
+        "!enc:localhost",
+        build_message_content(res1["markdown"]),
+        provenance=SYSTEM_OUTPUT,
+    )
     assert INLINE_MEDIA_CONTENT_KEY not in plain_client.room_send.await_args.kwargs["content"]
 
 
@@ -228,6 +244,7 @@ async def test_edit_puts_inline_media_only_in_new_content_and_recomputes_per_rev
         "$orig",
         build_message_content("![one](mxc://hs/edit1) ![two](mxc://hs/edit2)"),
         "![one](mxc://hs/edit1) ![two](mxc://hs/edit2)",
+        provenance=SYSTEM_OUTPUT,
     )
     first_edit = client.room_send.await_args.kwargs["content"]
     assert INLINE_MEDIA_CONTENT_KEY not in first_edit
@@ -243,12 +260,20 @@ async def test_edit_puts_inline_media_only_in_new_content_and_recomputes_per_rev
         "$orig",
         build_message_content("Only ![two](mxc://hs/edit2)"),
         "Only ![two](mxc://hs/edit2)",
+        provenance=SYSTEM_OUTPUT,
     )
     second_edit = client.room_send.await_args.kwargs["content"]
     assert INLINE_MEDIA_CONTENT_KEY not in second_edit
     assert second_edit["m.new_content"][INLINE_MEDIA_CONTENT_KEY] == {"mxc://hs/edit2": file2}
 
-    await edit_message_outcome(client, room_id, "$orig", build_message_content("No images now"), "No images now")
+    await edit_message_outcome(
+        client,
+        room_id,
+        "$orig",
+        build_message_content("No images now"),
+        "No images now",
+        provenance=SYSTEM_OUTPUT,
+    )
     third_edit = client.room_send.await_args.kwargs["content"]
     assert INLINE_MEDIA_CONTENT_KEY not in third_edit
     assert INLINE_MEDIA_CONTENT_KEY not in third_edit["m.new_content"]
@@ -262,12 +287,17 @@ async def test_prepare_message_content_freezes_inline_media_across_registry_clea
     file1 = _encrypted_file("mxc://hs/frozen1")
     register_inline_media(room_id, "mxc://hs/frozen1", file1)
 
-    prepared = await prepare_message_content(client, room_id, build_message_content("![a](mxc://hs/frozen1)"))
+    prepared = await prepare_message_content(
+        client,
+        room_id,
+        build_message_content("![a](mxc://hs/frozen1)"),
+        provenance=SYSTEM_OUTPUT,
+    )
     assert isinstance(prepared, dict)
     assert prepared[INLINE_MEDIA_CONTENT_KEY] == {"mxc://hs/frozen1": file1}
 
     _REGISTRY.clear()
-    await send_message_outcome(client, room_id, prepared, content_is_prepared=True)
+    await send_frozen_outcome(client, room_id, FrozenContent(prepared))
     assert client.room_send.await_args.kwargs["content"][INLINE_MEDIA_CONTENT_KEY] == {"mxc://hs/frozen1": file1}
 
 
@@ -429,48 +459,53 @@ def test_segmented_messages_never_splits_inline_image_token_in_half() -> None:
 
 
 @pytest.mark.asyncio
-async def test_delivery_gateway_prepared_for_wire_attaches_inline_media_in_encrypted_rooms_only(tmp_path: Path) -> None:
-    """DeliveryGateway._prepared_for_the_wire attaches keys before sizing/freezing in encrypted rooms only."""
+@pytest.mark.parametrize("encrypted_at_recovery", [True, False])
+async def test_durable_intent_keeps_inline_media_across_registry_loss(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+    encrypted_at_recovery: bool,
+) -> None:
+    """Capture before enqueue; retain the captured keys only if recovery still sends to an encrypted room."""
     room_id = "!enc:localhost"
-    file1 = _encrypted_file("mxc://hs/gw1")
-    register_inline_media(room_id, "mxc://hs/gw1", file1)
-
+    uri = "mxc://hs/gw1"
+    file = _encrypted_file(uri)
+    register_inline_media(room_id, uri, file)
     runtime_paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path)
     config = bind_runtime_paths(Config(agents={"agent": AgentConfig(display_name="Agent")}), runtime_paths)
-    outbox = SimpleNamespace(principal_id="p1", load_matrix_delivery=AsyncMock(return_value=None))
-
-    def _make_gateway(*, encrypted: bool) -> DeliveryGateway:
-        client = _encrypted_client(room_id, encrypted=encrypted)
-        return DeliveryGateway(
-            DeliveryGatewayDeps(
-                runtime=SimpleNamespace(client=client, config=config, orchestrator=None),
-                runtime_paths=runtime_paths,
-                agent_name="agent",
-                logger=MagicMock(),
-                resolver=SimpleNamespace(),
-                response_hooks=SimpleNamespace(),
-                outbox=outbox,
-                turn_handoff=None,
-                sending_device_id=lambda: "DEV1",
-            ),
-        )
-
-    content = build_message_content("![gw](mxc://hs/gw1)")
-    enc_prepared = await _make_gateway(encrypted=True)._prepared_for_the_wire(
-        room_id=room_id,
-        turn_id="turn-1",
-        stage=DeliveryStage.FINAL,
-        content=content,
+    outbox = journal_store.principal("agent@alice")
+    client = _encrypted_client(room_id)
+    runtime = SimpleNamespace(client=client, config=config, orchestrator=None)
+    deps = DeliveryGatewayDeps(
+        runtime=runtime,
+        runtime_paths=runtime_paths,
+        agent_name="agent",
+        logger=MagicMock(),
+        resolver=SimpleNamespace(),
+        response_hooks=SimpleNamespace(),
+        outbox=outbox,
+        turn_handoff=None,
+        sending_device_id=lambda: "DEV1",
     )
-    assert enc_prepared.content[INLINE_MEDIA_CONTENT_KEY] == {"mxc://hs/gw1": file1}
-
-    plain_prepared = await _make_gateway(encrypted=False)._prepared_for_the_wire(
-        room_id=room_id,
-        turn_id="turn-2",
-        stage=DeliveryStage.FINAL,
-        content=content,
+    intent = await DeliveryGateway(deps)._capture_response_intent(
+        MessageTarget.resolve(room_id, None, None),
+        build_message_content(f"![gw]({uri})"),
+        provenance=SYSTEM_OUTPUT,
     )
-    assert INLINE_MEDIA_CONTENT_KEY not in plain_prepared.content
+    assert isinstance(intent, dict)
+    assert intent["content"][INLINE_MEDIA_CONTENT_KEY] == {uri: file}
+    await outbox.enqueue_matrix_delivery(
+        delivery_id="turn-1",
+        stage=DeliveryStage.FINAL,
+        room_id=room_id,
+        thread_id=None,
+        response_intent=intent,
+    )
+    _REGISTRY.clear()
+    runtime.client = _encrypted_client(room_id, encrypted=encrypted_at_recovery)
+    worker = DeliveryGateway(deps)._recovery_worker()
+    assert (await worker.recover()).recovered == 1
+    sent = runtime.client.room_send.await_args.kwargs["content"]
+    assert sent.get(INLINE_MEDIA_CONTENT_KEY) == ({uri: file} if encrypted_at_recovery else None)
 
 
 def test_attach_inline_media_strips_preexisting_map_when_unencrypted() -> None:
@@ -523,7 +558,12 @@ async def test_model_read_boundaries_strip_inline_media_keys(tmp_path: Path) -> 
     register_inline_media(room_id, "mxc://hs/read1", file1)
     ctx = _tool_context(tmp_path, room_id=room_id, encrypted=True)
 
-    await send_message_outcome(ctx.client, room_id, build_message_content("![a](mxc://hs/read1)"))
+    await send_message_outcome(
+        ctx.client,
+        room_id,
+        build_message_content("![a](mxc://hs/read1)"),
+        provenance=SYSTEM_OUTPUT,
+    )
     sent = ctx.client.room_send.await_args.kwargs["content"]
     assert INLINE_MEDIA_CONTENT_KEY in sent
 
@@ -552,7 +592,18 @@ async def test_model_read_boundaries_strip_inline_media_keys(tmp_path: Path) -> 
             "content": edit_with_keys,
         },
     )
-    ctx.client.room_get_event = AsyncMock(return_value=raw_response)
+    original = nio.RoomGetEventResponse.from_dict(
+        {
+            "type": "m.room.message",
+            "event_id": "$e1",
+            "sender": "@mindroom_agent:localhost",
+            "origin_server_ts": 999,
+            "content": sent,
+        },
+    )
+    ctx.client.room_get_event = AsyncMock(
+        side_effect=lambda _, event_id: {"$e1": original, "$e2": raw_response}[event_id],
+    )
     with tool_runtime_context(ctx):
         api_payload = json.loads(await MatrixApiTools().matrix_api_read(action="get_event", event_id="$e2"))
     assert api_payload["status"] == "ok"

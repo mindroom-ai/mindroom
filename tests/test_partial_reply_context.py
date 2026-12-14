@@ -5,25 +5,10 @@ from __future__ import annotations
 import tempfile
 from itertools import count
 from pathlib import Path
-from unittest.mock import AsyncMock
 
 import pytest
 
 from mindroom.config.main import Config
-from mindroom.constants import (
-    COMPACTION_NOTICE_CONTENT_KEY,
-    COMPACTIONS_CONTENT_KEY,
-    SKILL_REVIEW_NOTICE_CONTENT_KEY,
-    STREAM_STATUS_CANCELLED,
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_ERROR,
-    STREAM_STATUS_INTERRUPTED,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_PENDING,
-    STREAM_STATUS_STREAMING,
-    THREAD_SUMMARY_CONTENT_KEY,
-    UI_ACTION_CONTENT_KEY,
-)
 from mindroom.execution_preparation import (
     _classify_partial_reply,
     _get_unseen_event_ids_for_metadata,
@@ -37,28 +22,34 @@ from mindroom.history.interrupted_replay import (
     _render_interrupted_replay_content,
 )
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage, _stream_status_from_content
-from mindroom.message_target import MessageTarget
+from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
+from mindroom.matrix_content_keys import (
+    COMPACTION_NOTICE_CONTENT_KEY,
+    COMPACTIONS_CONTENT_KEY,
+    SKILL_REVIEW_NOTICE_CONTENT_KEY,
+    STREAM_STATUS_CANCELLED,
+    STREAM_STATUS_COMPLETED,
+    STREAM_STATUS_ERROR,
+    STREAM_STATUS_INTERRUPTED,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_PENDING,
+    STREAM_STATUS_STREAMING,
+    THREAD_SUMMARY_CONTENT_KEY,
+    UI_ACTION_CONTENT_KEY,
+)
 from mindroom.prompt_message_tags import render_msg_tag
-from mindroom.streaming import (
-    _INTERRUPTED_RESPONSE_NOTE,
-    _PROGRESS_PLACEHOLDER,
-    CANCELLED_RESPONSE_NOTE,
-    RESTART_INTERRUPTED_RESPONSE_NOTE,
+from mindroom.reply_presentation import (
+    _CANCELLED_RESPONSE_NOTE,
+    _RESTART_INTERRUPTED_RESPONSE_NOTE,
     TEAM_PROGRESS_PLACEHOLDER,
-    StreamingResponse,
     clean_partial_reply_text,
 )
-from tests.conftest import (
-    bind_runtime_paths,
-    build_unseen_context_messages_for_test,
-    delivered_matrix_event,
-    push_stream_chunk,
-    runtime_paths_for,
-    test_runtime_paths,
-)
+from mindroom.reply_presentation import INTERRUPTED_RESPONSE_NOTE as _INTERRUPTED_RESPONSE_NOTE
+from mindroom.reply_presentation import PROGRESS_PLACEHOLDER as _PROGRESS_PLACEHOLDER
 from tests.history_helpers import stored_turn
 from tests.identity_helpers import entity_ids
-from tests.streaming_helpers import FakeReplyRecords
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.support.turn_preparation import build_unseen_context_messages_for_test
 
 _VISIBLE_MESSAGE_IDS = count(1)
 
@@ -241,9 +232,9 @@ class TestClassifyPartialReply:
     @pytest.mark.parametrize(
         "body",
         [
-            f"Legacy partial\n\n{CANCELLED_RESPONSE_NOTE}",
+            f"Legacy partial\n\n{_CANCELLED_RESPONSE_NOTE}",
             f"Legacy partial\n\n{_INTERRUPTED_RESPONSE_NOTE}",
-            f"Legacy partial\n\n{RESTART_INTERRUPTED_RESPONSE_NOTE}",
+            f"Legacy partial\n\n{_RESTART_INTERRUPTED_RESPONSE_NOTE}",
             "Legacy partial\n\n**[Response interrupted by an error: boom]**",
             "Legacy partial [cancelled]",
             "Legacy partial [error]",
@@ -276,9 +267,9 @@ class TestCleanPartialReplyBody:
     @pytest.mark.parametrize(
         ("body", "expected"),
         [
-            (f"Partial answer\n\n{CANCELLED_RESPONSE_NOTE}", "Partial answer"),
+            (f"Partial answer\n\n{_CANCELLED_RESPONSE_NOTE}", "Partial answer"),
             (f"Partial answer\n\n{_INTERRUPTED_RESPONSE_NOTE}", "Partial answer"),
-            (f"Partial answer\n\n{RESTART_INTERRUPTED_RESPONSE_NOTE}", "Partial answer"),
+            (f"Partial answer\n\n{_RESTART_INTERRUPTED_RESPONSE_NOTE}", "Partial answer"),
             ("Partial answer [cancelled]", "Partial answer"),
             ("Partial answer [error]", "Partial answer"),
             ("Partial answer\n\n**[Response interrupted by an error: boom]**", "Partial answer"),
@@ -297,10 +288,10 @@ class TestCleanPartialReplyBody:
     def test_replay_text_byte_identical_across_cancel_sources(self) -> None:
         """Canonical interrupted replay text must stay byte-identical across cancel sources."""
         rendered = [
-            _render_normalized_interrupted_replay(f"Partial answer\n\n{CANCELLED_RESPONSE_NOTE}").encode("utf-8"),
+            _render_normalized_interrupted_replay(f"Partial answer\n\n{_CANCELLED_RESPONSE_NOTE}").encode("utf-8"),
             _render_normalized_interrupted_replay(f"Partial answer\n\n{_INTERRUPTED_RESPONSE_NOTE}").encode("utf-8"),
             _render_normalized_interrupted_replay(
-                f"Partial answer\n\n{RESTART_INTERRUPTED_RESPONSE_NOTE}",
+                f"Partial answer\n\n{_RESTART_INTERRUPTED_RESPONSE_NOTE}",
             ).encode("utf-8"),
         ]
 
@@ -321,7 +312,7 @@ class TestUnseenMessagesPartialReplies:
             _make_visible_message(
                 event_id="e1",
                 sender=agent_id,
-                body=f"Partial answer\n\n{CANCELLED_RESPONSE_NOTE}",
+                body=f"Partial answer\n\n{_CANCELLED_RESPONSE_NOTE}",
                 stream_status=STREAM_STATUS_CANCELLED,
             ),
             _make_visible_message(event_id="e2", sender="@user:localhost", body="Continue"),
@@ -457,7 +448,7 @@ class TestUnseenMessagesPartialReplies:
                 _make_visible_message(
                     event_id="e2",
                     sender=agent_id,
-                    body=f"Interrupted answer\n\n{CANCELLED_RESPONSE_NOTE}",
+                    body=f"Interrupted answer\n\n{_CANCELLED_RESPONSE_NOTE}",
                     stream_status=STREAM_STATUS_CANCELLED,
                 ),
                 _make_visible_message(
@@ -476,6 +467,44 @@ class TestUnseenMessagesPartialReplies:
         assert sanitized[0].sender == "You (reply still streaming)"
         assert sanitized[0].body == "Live answer"
 
+    @pytest.mark.parametrize("edited", [False, True])
+    def test_workflow_cards_are_not_prompt_turns(self, edited: bool) -> None:
+        """Neither a run card nor its latest edit is read or consumed, unlike a reply with the same text."""
+        config = _make_config()
+        agent_id = entity_ids(config, runtime_paths_for(config))["helper"].full_id
+        body = "Workflow completed: Release checklist"
+        notice = {"msgtype": "m.notice"}
+        run_card = {**notice, "body": body, WORKFLOW_RUN_CONTENT_KEY: {"run_id": "wf-1"}}
+        card = _make_visible_message(
+            event_id="$card",
+            sender=agent_id,
+            body=body,
+            content=notice if edited else run_card,
+        )
+        if edited:
+            card.apply_edit(body=body, timestamp=1, latest_event_id="$edit", content=run_card)
+        reply = _make_visible_message(event_id="$reply", sender=agent_id, body=body, content=notice)
+        history = [card, reply]
+
+        turn, consumed = build_unseen_context_messages_for_test(
+            "Continue.",
+            history,
+            seen_event_ids=set(),
+            current_event_id="$prompt",
+            active_event_ids=set(),
+            response_sender_id=agent_id,
+            config=config,
+        )
+
+        assert [msg.content for msg in turn.in_request_order()] == [
+            render_msg_tag(sender=agent_id, body=body, event_id="$reply", sent_by_you=True),
+            "Continue.",
+        ]
+        assert consumed == ["$reply"]
+        assert _sanitize_thread_history_for_replay(history, response_sender_id=agent_id, active_event_ids=()) == (
+            reply,
+        )
+
     def test_interrupted_self_reply_leaves_only_newer_external_messages_in_unseen_prompt(self) -> None:
         """Interrupted self replies should not trigger unseen-context continuation headers anymore."""
         config = _make_config()
@@ -486,7 +515,7 @@ class TestUnseenMessagesPartialReplies:
             _make_visible_message(
                 event_id="e1",
                 sender=agent_id,
-                body=f"Partial answer\n\n{CANCELLED_RESPONSE_NOTE}",
+                body=f"Partial answer\n\n{_CANCELLED_RESPONSE_NOTE}",
                 stream_status=STREAM_STATUS_CANCELLED,
             ),
             _make_visible_message(event_id="e2", sender="@user:localhost", body="Continue"),
@@ -662,7 +691,7 @@ class TestUnseenMessagesPartialReplies:
                 _make_visible_message(
                     event_id="e1",
                     sender=agent_id,
-                    body=f"Partial reply\n\n{RESTART_INTERRUPTED_RESPONSE_NOTE}",
+                    body=f"Partial reply\n\n{_RESTART_INTERRUPTED_RESPONSE_NOTE}",
                     stream_status=STREAM_STATUS_STREAMING,
                     timestamp=599_000,
                 ),
@@ -717,7 +746,7 @@ class TestUnseenMessagesPartialReplies:
                 _make_visible_message(
                     event_id="e1",
                     sender=agent_id,
-                    body=f"Partial reply\n\n{CANCELLED_RESPONSE_NOTE}",
+                    body=f"Partial reply\n\n{_CANCELLED_RESPONSE_NOTE}",
                     stream_status=STREAM_STATUS_CANCELLED,
                 ),
                 _make_visible_message(event_id="e2", sender="@user:localhost", body="Continue"),
@@ -741,7 +770,7 @@ class TestUnseenMessagesPartialReplies:
                 _make_visible_message(
                     event_id="e1",
                     sender=agent_id,
-                    body=f"Partial reply\n\n{CANCELLED_RESPONSE_NOTE}",
+                    body=f"Partial reply\n\n{_CANCELLED_RESPONSE_NOTE}",
                     stream_status=STREAM_STATUS_CANCELLED,
                 ),
                 _make_visible_message(event_id="e3", sender="@user:localhost", body="New question"),
@@ -801,7 +830,7 @@ class TestUnseenMessagesPartialReplies:
                 _make_visible_message(
                     event_id="e1",
                     sender=agent_id,
-                    body=f"Partial reply\n\n{CANCELLED_RESPONSE_NOTE}",
+                    body=f"Partial reply\n\n{_CANCELLED_RESPONSE_NOTE}",
                     stream_status=STREAM_STATUS_CANCELLED,
                 ),
                 _make_visible_message(event_id="e3", sender="@user:localhost", body="Continue"),
@@ -828,31 +857,3 @@ class TestThreadHistoryStreamStatus:
         assert _stream_status_from_content(None) is None
         assert _stream_status_from_content({}) is None
         assert _stream_status_from_content({"unrelated": "key"}) is None
-
-
-class TestStreamingFinalizeStatuses:
-    """Test persisted stream-status values on finalize paths."""
-
-    @pytest.mark.asyncio
-    async def test_finalize_sets_completed_status(self) -> None:
-        """Persist completed status on the final successful edit."""
-        config = _make_config()
-        runtime_paths = runtime_paths_for(config)
-        client = AsyncMock()
-
-        mock_send_message = AsyncMock(return_value=delivered_matrix_event("$event1"))
-        mock_edit_message = AsyncMock(return_value=delivered_matrix_event("$edit1"))
-        streaming = StreamingResponse(
-            target=MessageTarget.resolve("!room:localhost", None, None),
-            config=config,
-            runtime_paths=runtime_paths,
-            **FakeReplyRecords(send=mock_send_message, edit=mock_edit_message).hooks(),
-        )
-
-        await push_stream_chunk(streaming, "Partial answer", client)
-        await streaming.finalize(client)
-
-        initial_content = mock_send_message.await_args.args[2]
-        final_content = mock_edit_message.await_args.args[3]
-        assert initial_content[STREAM_STATUS_KEY] == STREAM_STATUS_PENDING
-        assert final_content[STREAM_STATUS_KEY] == STREAM_STATUS_COMPLETED

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from typing import TYPE_CHECKING
 
@@ -10,8 +11,34 @@ from mindroom.constants import RuntimePaths, runtime_matrix_server_name, runtime
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
+__all__ = [
+    "agent_username_localpart",
+    "authored_rooms_match",
+    "extract_server_name_from_homeserver",
+    "has_agent_username",
+    "is_concrete_matrix_user_id",
+    "is_managed_room_key",
+    "managed_room_alias",
+    "managed_room_alias_localpart",
+    "managed_room_key_for_alias",
+    "managed_space_alias_localpart",
+    "namespaced_username_localpart",
+    "server_emoji_alias_localpart",
+    "split_concrete_matrix_user_ids",
+    "split_matrix_user_id",
+    "storable_matrix_id",
+    "storable_text",
+    "unnamespaced_agent_name_from_username_localpart",
+    "valid_matrix_server_name",
+    "validate_matrix_user_id",
+]
+
 _AGENT_USERNAME_PREFIX = "mindroom_"
 _NAMESPACE_PATTERN = re.compile(r"^[a-z0-9]{4,32}$")
+_MAX_MATRIX_ID_BYTES = 255  # Matrix limits complete IDs to 255 UTF-8 bytes.
+_CURRENT_USER_LOCALPART_PATTERN = re.compile(r"^[a-z0-9._=/+-]+$")
+_SERVER_DNS_LABEL_PATTERN = re.compile(r"^[A-Za-z0-9-]{1,63}$")
+_SERVER_IPV6_LITERAL_PATTERN = re.compile(r"^[0-9A-Fa-f:.]{2,45}$")
 
 
 def _normalize_namespace(namespace: str | None) -> str | None:
@@ -56,8 +83,9 @@ def unnamespaced_agent_name_from_username_localpart(username_localpart: str) -> 
 def has_agent_username(user_id: object) -> bool:
     """Return whether a Matrix user ID has the username prefix MindRoom gives its agents, on any homeserver.
 
-    A send takes the tool markers out of such an account's text, and every read, here and in MindRoom Chat, puts them
-    back for it and for no other. Anyone can register the name elsewhere, so it trusts the account with nothing.
+    This is a cross-version wire-format convention, not proof of identity. Sends strip tool markers from prefixed
+    accounts' text and reads restore them by the same prefix. Custom-named agents keep markers inline so older
+    servers, older Chat builds, Watch, and foreign guests can read them losslessly.
     """
     return isinstance(user_id, str) and user_id.lower().startswith(f"@{_AGENT_USERNAME_PREFIX}")
 
@@ -73,6 +101,14 @@ def managed_room_alias_localpart(room_key: str, runtime_paths: RuntimePaths) -> 
     if not namespace:
         return room_key
     return f"{room_key}_{namespace}"
+
+
+def authored_rooms_match(left: str, right: str) -> bool:
+    """Match mixed room references by the unnamespaced localpart, but never conflate IDs or aliases of the same form."""
+    if left[:1] == right[:1]:
+        return left == right
+    left_part, right_part = (ref if is_managed_room_key(ref) else ref[1:].partition(":")[0] for ref in (left, right))
+    return left_part == right_part
 
 
 def managed_room_alias(room_key: str, server_name: str, runtime_paths: RuntimePaths) -> str:
@@ -96,6 +132,119 @@ def managed_room_key_for_alias(room_alias: str, server_name: str, runtime_paths:
     namespace = _mindroom_namespace(runtime_paths)
     room_key = alias_localpart.removesuffix(f"_{namespace}") if namespace else alias_localpart
     return room_key if managed_room_alias(room_key, server_name, runtime_paths) == room_alias else None
+
+
+def _storable_text(value: object, *, max_bytes: int | None) -> str | None:
+    if type(value) is not str or not value or "\x00" in value:
+        return None
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    if max_bytes is not None and len(encoded) > max_bytes:
+        return None
+    return value
+
+
+def storable_text(value: object) -> str | None:
+    """Return non-empty text the journal backends can bind as UTF-8."""
+    return _storable_text(value, max_bytes=None)
+
+
+def storable_matrix_id(value: object) -> str | None:
+    """Return storable ID text within Matrix's byte limit, without imposing an ID format."""
+    return _storable_text(value, max_bytes=_MAX_MATRIX_ID_BYTES)
+
+
+def split_matrix_user_id(matrix_id: str) -> tuple[str, str]:
+    """Split a Matrix user ID without imposing the current creation grammar."""
+    if not matrix_id.startswith("@"):
+        msg = f"Invalid Matrix ID: {matrix_id}"
+        raise ValueError(msg)
+    username, separator, domain = matrix_id[1:].partition(":")
+    if not separator:
+        msg = f"Invalid Matrix ID, missing domain: {matrix_id}"
+        raise ValueError(msg)
+    if "\x00" in username:
+        msg = f"Invalid Matrix ID localpart: {matrix_id}"
+        raise ValueError(msg)
+    return username, domain
+
+
+def validate_matrix_user_id(matrix_id: str, *, allow_historical_localpart: bool = False) -> None:
+    """Validate a complete ID against the current grammar unless legacy localparts are allowed."""
+    username, domain = split_matrix_user_id(matrix_id)
+    invalid_localpart = (
+        any(0xD800 <= ord(char) <= 0xDFFF for char in username)
+        if allow_historical_localpart
+        else _CURRENT_USER_LOCALPART_PATTERN.fullmatch(username) is None
+    )
+    if invalid_localpart:
+        msg = f"Invalid Matrix ID localpart: {matrix_id}"
+        raise ValueError(msg)
+    if not valid_matrix_server_name(domain):
+        msg = f"Invalid Matrix ID server name: {matrix_id}"
+        raise ValueError(msg)
+    try:
+        encoded_matrix_id = matrix_id.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        msg = f"Invalid Matrix ID: {matrix_id}"
+        raise ValueError(msg) from exc
+    if len(encoded_matrix_id) > _MAX_MATRIX_ID_BYTES:
+        msg = f"Invalid Matrix ID length: {matrix_id}"
+        raise ValueError(msg)
+
+
+def valid_matrix_server_name(server_name: str) -> bool:
+    """Return whether a value matches the Matrix server_name grammar."""
+    if not server_name:
+        return False
+
+    if server_name.startswith("["):
+        return _valid_bracketed_ipv6_server_name(server_name)
+
+    if ":" in server_name:
+        host, port = server_name.rsplit(":", 1)
+        return _valid_unbracketed_server_host(host) and _valid_port(port)
+
+    return _valid_unbracketed_server_host(server_name)
+
+
+def _valid_unbracketed_server_host(host: str) -> bool:
+    if not host or len(host) > 255:
+        return False
+    return all(_SERVER_DNS_LABEL_PATTERN.fullmatch(label) is not None for label in host.split("."))
+
+
+def _valid_bracketed_ipv6_server_name(server_name: str) -> bool:
+    host, port = _split_bracketed_server_name(server_name)
+    if host is None or not _valid_port(port):
+        return False
+    ipv6_literal = host[1:-1]
+    if _SERVER_IPV6_LITERAL_PATTERN.fullmatch(ipv6_literal) is None:
+        return False
+    try:
+        ipaddress.IPv6Address(ipv6_literal)
+    except ValueError:
+        return False
+    return True
+
+
+def _split_bracketed_server_name(server_name: str) -> tuple[str | None, str | None]:
+    closing_bracket_index = server_name.find("]")
+    if closing_bracket_index == -1:
+        return None, None
+    host = server_name[: closing_bracket_index + 1]
+    remainder = server_name[closing_bracket_index + 1 :]
+    if not remainder:
+        return host, None
+    if not remainder.startswith(":"):
+        return None, None
+    return host, remainder[1:]
+
+
+def _valid_port(port: str | None) -> bool:
+    return port is None or (1 <= len(port) <= 5 and port.isdecimal() and int(port) <= 65535)
 
 
 def is_concrete_matrix_user_id(user_id: str) -> bool:

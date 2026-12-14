@@ -16,8 +16,8 @@ from pydantic import ValidationError
 from typer.testing import CliRunner
 
 from mindroom.cli.main import app
-from mindroom.external_triggers import HEARTBEAT_TRIGGER_KIND, ExternalTriggerPayload
 from mindroom.external_triggers.auth import verify_trigger_request
+from mindroom.external_triggers.models import HEARTBEAT_TRIGGER_KIND, ExternalTriggerPayload
 
 runner = CliRunner()
 

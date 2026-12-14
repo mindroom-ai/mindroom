@@ -6,16 +6,20 @@ from dataclasses import dataclass
 from html import escape
 from typing import TYPE_CHECKING
 
-from mindroom.constants import CALL_TRANSCRIPT_CONTENT_KEY, SKIP_MENTIONS_KEY
+from mindroom.constants import SKIP_MENTIONS_KEY
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import send_message_result
 from mindroom.matrix.message_builder import build_message_content
+from mindroom.matrix.provenance import TurnOutput
+from mindroom.matrix_content_keys import CALL_TRANSCRIPT_CONTENT_KEY
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Awaitable, Callable, Sequence
 
     from mindroom.matrix_rtc.call_origin import CallOrigin
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
+
+__all__ = ["call_writeback_eligible", "format_call_writeback", "post_call_writeback"]
 
 logger = get_logger(__name__)
 
@@ -36,6 +40,11 @@ class _CallWriteback:
     transcript: dict[str, object]
 
 
+def call_writeback_eligible(turns: Sequence[tuple[str, str, int]], duration_seconds: float) -> bool:
+    """Post only real conversations lasting at least ten seconds."""
+    return duration_seconds >= _MIN_WRITEBACK_SECONDS and any(role == "user" for role, _, _ in turns)
+
+
 def format_call_writeback(
     *,
     turns: Sequence[tuple[str, str, int]],
@@ -49,7 +58,7 @@ def format_call_writeback(
 
     Labels and spoken text are folded onto one line and HTML-escaped, so neither can start a speaker line or add markup.
     """
-    if duration_seconds < _MIN_WRITEBACK_SECONDS or not any(role == "user" for role, _, _ in turns):
+    if not call_writeback_eligible(turns, duration_seconds):
         return None
     minutes = max(1, round(duration_seconds / 60))
     heading = f"📞 Voice call · {minutes} min"
@@ -71,12 +80,21 @@ def format_call_writeback(
     )
 
 
-async def post_call_writeback(*, context: ToolRuntimeContext, origin: CallOrigin, writeback: _CallWriteback) -> None:
-    """Send one transcript message into the origin thread or room."""
+async def post_call_writeback(
+    *,
+    context: ToolRuntimeContext,
+    origin: CallOrigin,
+    writeback: _CallWriteback,
+    recheck: Callable[[], Awaitable[bool]] | None = None,
+) -> str | None:
+    """Send one transcript into the origin thread or room and return its delivered event ID."""
     latest_thread_event_id = await context.conversation_reader.latest_thread_event_id(
         room_id=origin.room_id,
         thread_id=origin.thread_id,
     )
+    if recheck is not None and not await recheck():
+        logger.info("call_writeback_skipped_access_revoked", room_id=origin.room_id)
+        return None
     content = build_message_content(
         writeback.body,
         formatted_body=writeback.formatted_body,
@@ -88,9 +106,11 @@ async def post_call_writeback(*, context: ToolRuntimeContext, origin: CallOrigin
         context.client,
         origin.room_id,
         content,
+        provenance=TurnOutput(context.turn_restrictions),
         operation="call_transcript_writeback",
     )
     if delivered is None:
         logger.warning("call_writeback_send_failed", room_id=origin.room_id, thread_id=origin.thread_id)
-        return
+        return None
     logger.info("call_writeback_sent", room_id=origin.room_id, thread_id=origin.thread_id)
+    return delivered.event_id

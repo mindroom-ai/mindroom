@@ -108,6 +108,18 @@ const SETTINGS_SECTIONS: readonly SettingsSection[] = [
     entries: [{ root: "reranker" }],
   },
   {
+    id: "judgments",
+    title: "Judgments",
+    description: "Named judgment backends and default agent judgment settings.",
+    entries: [
+      { root: "judgments" },
+      {
+        root: "defaults",
+        keys: ["participation", "mid_turn", "cold_cache", "cheap_model"],
+      },
+    ],
+  },
+  {
     id: "router",
     title: "Router",
     description:

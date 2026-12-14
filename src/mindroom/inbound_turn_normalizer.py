@@ -50,6 +50,16 @@ if TYPE_CHECKING:
     from mindroom.llm.media import Image
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 
+__all__ = [
+    "BatchMediaAttachmentRequest",
+    "DispatchPayload",
+    "DispatchPayloadWithAttachmentsRequest",
+    "InboundTurnNormalizer",
+    "InboundTurnNormalizerDeps",
+    "TextNormalizationRequest",
+    "VoiceNormalizationRequest",
+]
+
 
 @dataclass(frozen=True)
 class TextNormalizationRequest:
@@ -209,6 +219,7 @@ class InboundTurnNormalizer:
                 self.deps.runtime.config,
                 runtime_paths=self.deps.runtime_paths,
                 thread_id=effective_thread_id,
+                membership_index=self.deps.runtime.agent_reply_memberships,
             )
             return _VoiceNormalizationResult(
                 event=PreparedIngress(

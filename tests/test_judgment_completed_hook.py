@@ -14,8 +14,10 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom.background_tasks import drain_tasks
-from mindroom.config.judgment import OpenAIDecisionsJudgmentConfig
+from mindroom.config.ai_policy import AIPolicyConfig
+from mindroom.config.judgment import LLMJudgmentConfig, OpenAIDecisionsJudgmentConfig
 from mindroom.config.main import Config
+from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.hooks import execution
 from mindroom.hooks.context import HookBindings, JudgmentCompletedContext
 from mindroom.hooks.execution import judgment_observation
@@ -28,24 +30,29 @@ from mindroom.hooks.types import (
     validate_event_name,
 )
 from mindroom.judgment.client import JudgmentClient
-from mindroom.judgment.evaluator import BatchEvaluator, _logged_evaluator
+from mindroom.judgment.evaluator import BatchEvaluator, _logged_evaluator, create_judgment_evaluator
 from mindroom.judgment.execution import JudgmentCapacity
 from mindroom.judgment.observation import current_judgment_observer
 from mindroom.judgment.openai_decisions import OPENAI_DECISIONS
 from mindroom.judgment.rerank import _JudgmentReranker
 from mindroom.judgment.state import ChoiceQuestion, JudgmentMessage, JudgmentQuestion, build_judgment_request
+from mindroom.llm.provider import ModelIdentity
 from mindroom.matrix.guarded_rooms import allowed_send, guarded_room
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn import MidTurnGate, MidTurnOutcome, QueuedMessage
 from mindroom.model_defaults import OPENAI_DECISIONS_MODEL
-from mindroom.tool_system.runtime_context import get_tool_runtime_context, tool_runtime_context
+from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
+from tests.fakes.scripted_model import ScriptedModel, answer, usage
+from tests.providers.golden_support import pipeline_provider
+from tests.runtime_fixture_helpers import (
     make_conversation_reader_mock,
     make_matrix_client_mock,
     make_relation_lookup,
     test_runtime_paths,
 )
+from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
     from contextlib import AbstractContextManager
@@ -139,6 +146,7 @@ def _boolean_evaluator(
         partial(client.judge, owner="private owner", allow_network=True),
         _SETTINGS,
         question_id=question_id,
+        threshold=0.8,
         summary_question_id=summary_question_id,
     )
 
@@ -197,6 +205,65 @@ async def test_boolean_summary(
 
 
 @pytest.mark.asyncio
+async def test_policy_blocked_probability_judgment_has_no_provider_attempt(
+    tmp_path: Path,
+    observations: tuple[HookBindings, asyncio.Queue[JudgmentCompletedContext]],
+) -> None:
+    """A policy denial still emits the hook, without implying a provider was called or charged."""
+    bindings, events = observations
+    config = Config(ai_policy=AIPolicyConfig(default=[]), judgments={"judge": _SETTINGS})
+    evaluate = create_judgment_evaluator(
+        config.judgments["judge"],
+        config,
+        test_runtime_paths(tmp_path),
+        owner="agent",
+        question_id=_QUESTION.id,
+        threshold=0.8,
+    )
+    assert evaluate is not None
+    request = build_judgment_request(_QUESTION, _MESSAGES, instructions="")
+    with _observe(tmp_path, bindings):
+        result = await evaluate(request)
+    summary = (await asyncio.wait_for(events.get(), 1)).summary
+    assert summary.failure == result.failure == "policy_blocked"
+    assert summary.state_bytes == result.state_bytes == request.state_bytes
+    assert summary.decision is None
+    assert summary.provider_calls == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("priced", [True, False], ids=["priced", "unpriced"])
+async def test_llm_judgment_hook_projects_attempt_price(
+    tmp_path: Path,
+    observations: tuple[HookBindings, asyncio.Queue[JudgmentCompletedContext]],
+    monkeypatch: pytest.MonkeyPatch,
+    priced: bool,
+) -> None:
+    """Public judgment summaries carry the same per-attempt pricing as reply hooks."""
+    bindings, events = observations
+    model = ModelConfig(provider="openai", id="judge", pricing=ModelPricing(input=1, output=2) if priced else None)
+    config = Config(models={"judge": model})
+    identity = ModelIdentity(provider="OpenAI", id=model.id)
+    scripted = ScriptedModel([answer('{"decision": true}', usage(10, 2))], identity=identity)
+    install_model_providers(monkeypatch, {"judge": pipeline_provider(scripted)})
+    evaluate = create_judgment_evaluator(
+        LLMJudgmentConfig(provider="llm", model="judge"),
+        config,
+        test_runtime_paths(tmp_path),
+        owner="agent",
+        question_id=_QUESTION.id,
+        threshold=0.8,
+    )
+    assert evaluate is not None
+    with _observe(tmp_path, bindings):
+        result = await evaluate(build_judgment_request(_QUESTION, _MESSAGES, instructions=""))
+    assert result.decision is True
+    [call] = (await asyncio.wait_for(events.get(), 1)).summary.provider_calls
+    assert call.cost_usd == (pytest.approx(0.000014) if priced else None)
+    assert call.cost_unknown is not priced
+
+
+@pytest.mark.asyncio
 async def test_choice_and_cached_reranker(
     tmp_path: Path,
     observations: tuple[HookBindings, asyncio.Queue[JudgmentCompletedContext]],
@@ -221,6 +288,7 @@ async def test_choice_and_cached_reranker(
         partial(client.judge_choice, owner="fake", allow_network=True),
         _SETTINGS,
         question_id="example",
+        threshold=0.8,
         kind="choice",
     )
     choice_request = build_judgment_request(
@@ -233,6 +301,7 @@ async def test_choice_and_cached_reranker(
             partial(client.judge_many, owner="fake", allow_network=True),
             _SETTINGS,
             question_id="batch",
+            threshold=0.8,
             kind="batch",
             summary_question_id="knowledge_rerank",
         ),

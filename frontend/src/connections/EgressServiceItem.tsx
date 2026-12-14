@@ -243,6 +243,7 @@ export function EgressServiceItem({
     action: (signal: AbortSignal) => Promise<unknown>,
   ) => {
     setConfirm(null);
+    operation.current?.abort();
     const controller = new AbortController();
     operation.current = controller;
     setBusy(kind);

@@ -15,7 +15,7 @@ Budgets need prices for the models you pay for and a `budgets` section:
 models:
   astra:
     provider: openai
-    id: gpt-6.2-astra
+    id: gpt-6.3-astra
     pricing:
       input: 8.0
       output: 40.0
@@ -37,7 +37,7 @@ budgets:
 
 Prices are USD per million tokens, set with the `pricing` field described in [Model Config Fields](configuration/models.md#model-config-fields).
 Give each paid model prices on one of its model entries: they apply to every entry with the same provider and model ID, including entries that differ only in API transport or ID prefix.
-The dashboard **Budgets** page edits the same settings and prices.
+The dashboard **Budgets** page edits base prices and preserves any [long-context tiers](configuration/models.md#long-context-pricing) set in `config.yaml`.
 To give a user a cap other than the default, see [Per-User Caps](#per-user-caps).
 
 ## Fields
@@ -68,12 +68,18 @@ Usage of models without prices, such as local models or subscription logins, cos
 `claude_agent` coding sessions are charged at the prices of the Anthropic model entry with the same model ID, however Claude Code is signed in.
 Memory extraction with `memory.llm.provider: openai` is charged at the prices of an `openai` model entry with the same model ID.
 A realtime voice call's speech tokens are charged at the prices of an `openai` model entry with the same model ID, and a live call's billed duration is not charged.
+Long-context rates apply to each request, not to the combined tokens of a reply or day.
+When retained request boundaries are unavailable, budgets and 7-day usage analytics estimate spend for the unsplit usage using the cheapest reachable rate for each recorded token component.
+In 7-day analytics, a retained row with only `total_tokens` has no cost estimate (`None`).
+This uses base rates when tiers only raise prices, and lower rates for components with reachable tier discounts.
+Live cost displays can mark such spend as partial if the combined prompt tokens could have crossed a pricing threshold.
 Reasoning and thinking tokens are charged at the output price.
 Audio tokens count at the model's text prices.
 Internal work with no requester (`system:internal`) and usage without a date or requester are not charged.
 A completed agent or team reply's cost counts as soon as the reply finishes, in chat and on the [OpenAI-compatible API](openai-api.md).
+Composer edits (`composer_edit`) also count toward the requester's cap immediately when the provider reports usage, including on model refusals.
 A reply that is stopped, fails, or finishes after a tool approval counts once spend is recounted from recorded usage, which such a reply starts soon after it ends.
-Other usage, such as delegated agents, voice calls, and helper work, counts at the next recount: at startup, about every six hours, when the month starts, when budgets are turned on, and after a config change that adds or removes agents or teams, makes an agent private or shared, or changes model prices, bot accounts, the internal user, or bridge aliases.
+Other usage, such as delegated agents, voice calls, and other helper work, counts at the next recount: at startup, about every six hours, when the month starts, when budgets are turned on, and after a config change that adds or removes agents or teams, makes an agent private or shared, or changes model prices, bot accounts, the internal user, or bridge aliases.
 A reply that already started finishes on its model, so the reply that reaches the cap still uses its model and the user's next reply uses the fallback.
 
 ## Over-Budget Replies

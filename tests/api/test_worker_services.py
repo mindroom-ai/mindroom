@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import gzip
 import json
+import os
 import random
 import re
 import shutil
@@ -46,20 +47,18 @@ from mindroom.plugin_worker_services import (
     stop_worker_service,
 )
 from mindroom.previews import listeners
+from mindroom.previews.listeners import group_sockets
 from mindroom.tool_system import sandbox_proxy
 from mindroom.tool_system.plugins import PLUGIN_NAME_SCOPE_KEY
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_target, subagent_worker_key
-from mindroom.workers.compatibility import WORKER_PROTOCOL_VERSION
 from mindroom.workers.in_flight import touch_workers_in_flight
 from mindroom.workers.models import WorkerHandle, WorkerSpec
 from mindroom.workers.placements import DedicatedWorkerPlacement, dedicated_worker_placement
+from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
-    bind_runtime_paths,
-    make_conversation_reader_mock,
-    make_relation_lookup,
-    publish_test_plugins,
-)
+from tests.process_helpers import linux_pid_is_running
+from tests.runtime_fixture_helpers import bind_runtime_paths, make_conversation_reader_mock, make_relation_lookup
+from tests.support.plugins import publish_test_plugins
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator
@@ -164,6 +163,8 @@ def _body(module: str = "hello.py", idle_timeout_seconds: float = 600.0) -> dict
 @asynccontextmanager
 async def _runner(tmp_path: Path, *, dedicated: bool = True) -> AsyncIterator[_Runner]:
     """Serve the runner app over TCP as a dedicated worker's runner whose config loads the ``demo`` plugin."""
+    if sys.platform != "linux":
+        pytest.skip("Worker services require Linux.")
     plugin_root = tmp_path / "plugins" / "demo"
     plugin_root.mkdir(parents=True)
     (plugin_root / "mindroom.plugin.json").write_text('{"name": "demo"}')
@@ -206,11 +207,6 @@ async def _call(
     async with aiohttp.ClientSession() as client, client.request(method, url, json=body, headers=headers) as response:
         text = await response.text()
         return response.status, json.loads(text) if text and response.content_type == "application/json" else text
-
-
-def _pid_alive(pid: int) -> bool:
-    status = Path(f"/proc/{pid}/status")
-    return status.exists() and "State:\tZ" not in status.read_text()
 
 
 async def _until(condition: Callable[[], bool], seconds: float = 10.0) -> None:
@@ -263,9 +259,8 @@ async def test_a_service_s_port_lies_outside_the_range_the_kernel_numbers_other_
         assert state["port"] not in _kernel_port_range()
 
 
-def _service_port_listener() -> socket.socket:
-    """Listen on an available port from this test worker's service range."""
-    ports = worker_services_module._SERVICE_PORTS
+def _service_port_listener(ports: range) -> socket.socket:
+    """Listen on an available port from the given range."""
     for port in random.sample(ports, len(ports)):
         with suppress(OSError):
             return socket.create_server(("127.0.0.1", port))
@@ -279,8 +274,9 @@ async def test_a_service_whose_first_candidate_port_another_server_holds_runs_on
 ) -> None:
     """The probe passes over the first candidate port, which another process listens on."""
     _local_port_range(monkeypatch, tmp_path, 32768, 60999)
+    ports = range(15000, 16000)  # Outside the service range other xdist workers use.
     async with _runner(tmp_path) as runner:
-        with _service_port_listener() as other, _service_port_listener() as freed:
+        with _service_port_listener(ports) as other, _service_port_listener(ports) as freed:
             taken, free = other.getsockname()[1], freed.getsockname()[1]
             freed.close()
             monkeypatch.setattr(worker_services_module, "_SERVICE_PORTS", [taken, free])
@@ -367,8 +363,9 @@ async def test_without_a_free_port_outside_the_kernel_s_range_a_service_gets_one
 def test_kernel_assigned_port_skips_a_reserved_port(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The fallback holds a rejected port open so the kernel has to pick a different one."""
     _local_port_range(monkeypatch, tmp_path, 1024, 65535)
-    with _service_port_listener() as listener:
+    with _service_port_listener(worker_services_module._SERVICE_PORTS) as listener:
         reserved = listener.getsockname()[1]
+    monkeypatch.setattr(worker_services_module, "_SERVICE_PORTS", [reserved])
 
     bind = socket.socket.bind
 
@@ -424,8 +421,8 @@ async def test_stop_ends_the_service_and_the_next_ensure_starts_it_again(tmp_pat
         # The stop waits for the processes that end on the TERM signal, not for its whole grace period.
         async with asyncio.timeout(3):
             assert (await _call("DELETE", runner.url(), headers=_AUTH))[0] == 204
-        await _until(lambda: not _pid_alive(int(record["child"])))
-        assert not _pid_alive(int(record["pid"]))
+        await _until(lambda: not linux_pid_is_running(int(record["child"])))
+        assert not linux_pid_is_running(int(record["pid"]))
         assert (runner.workspace / "child-term").exists()
         pid = record["pid"]
         _, state = await _call("POST", runner.url(), _body(), _AUTH)
@@ -444,8 +441,8 @@ async def test_a_service_that_ignores_the_stop_signal_is_killed(
         await _call("POST", runner.url("stubborn"), _body("stubborn.py"), _AUTH)
         record = runner.record()
         assert (await _call("DELETE", runner.url("stubborn"), headers=_AUTH))[0] == 204
-        assert not _pid_alive(int(record["pid"]))
-        await _until(lambda: not _pid_alive(int(record["child"])))
+        assert not linux_pid_is_running(int(record["pid"]))
+        await _until(lambda: not linux_pid_is_running(int(record["child"])))
 
 
 @pytest.mark.asyncio
@@ -463,7 +460,7 @@ async def test_each_ensure_resets_the_idle_timer(tmp_path: Path) -> None:
             services.touch("demo", "hello")
         await asyncio.sleep(0.05)
         assert services.instance("demo", "hello") is instance
-        assert _pid_alive(int(runner.record()["pid"]))
+        assert linux_pid_is_running(int(runner.record()["pid"]))
 
 
 @pytest.mark.asyncio
@@ -473,7 +470,7 @@ async def test_an_idle_service_stops_after_its_timeout(tmp_path: Path) -> None:
         # Long enough for the program to start on a busy machine.
         await _call("POST", runner.url(), _body(idle_timeout_seconds=2.0), _AUTH)
         pid = int(runner.record()["pid"])
-        await _until(lambda: not _pid_alive(pid), seconds=20)
+        await _until(lambda: not linux_pid_is_running(pid), seconds=20)
         assert worker_services(sandbox_runner_app.app).instance("demo", "hello") is None
 
 
@@ -499,7 +496,7 @@ async def test_a_changed_program_starts_again_on_the_next_ensure(tmp_path: Path)
         (runner.plugin_root / "hello.py").write_text(_HELLO + "\n# changed\n")
         _, state = await _call("POST", runner.url(), _body(), _AUTH)
         assert state["state"] == "running"
-        assert not _pid_alive(pid)
+        assert not linux_pid_is_running(pid)
         assert runner.record()["pid"] != pid
 
 
@@ -510,7 +507,7 @@ async def test_the_runner_stopping_ends_its_services(tmp_path: Path) -> None:
         async with sandbox_runner_app._lifespan(sandbox_runner_app.app):
             await _call("POST", runner.url(), _body(), _AUTH)
             pid = int(runner.record()["pid"])
-        assert not _pid_alive(pid)
+        assert not linux_pid_is_running(pid)
 
 
 @pytest.mark.asyncio
@@ -1214,7 +1211,7 @@ async def test_the_relay_reads_a_services_holders_again_only_once_another_socket
 ) -> None:
     """Relaying to a running service reads which processes hold its port once, and again once another socket joins it."""
     reads: list[int] = []
-    read = worker_preview.group_sockets
+    read = group_sockets
 
     def counted(sockets: frozenset[int], group: int) -> frozenset[int]:
         reads.append(group)
@@ -1263,7 +1260,7 @@ def _end_holders(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     def ended(pid: int) -> int:
         raise ProcessLookupError(pid)
 
-    monkeypatch.setattr(listeners.os, "getpgid", ended)
+    monkeypatch.setattr(os, "getpgid", ended)
 
 
 @pytest.mark.parametrize("unknown", [_hide_holders, _end_holders], ids=["unreadable", "ended"])

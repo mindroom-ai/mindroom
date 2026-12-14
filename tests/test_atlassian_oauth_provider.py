@@ -43,8 +43,9 @@ def test_default_provider_declares_per_user_atlassian_contract() -> None:
 
 
 def test_default_provider_requests_minimal_scopes_for_every_function() -> None:
-    """Classic scopes cover everything except Confluence writes, which exist only as v2 granular scopes."""
-    assert atlassian_oauth_provider().scopes == (
+    """Classic scopes cover everything except Confluence page and comment writes."""
+    provider = atlassian_oauth_provider()
+    assert provider.required_scopes == (
         "offline_access",
         "read:jira-work",
         "write:jira-work",
@@ -55,6 +56,8 @@ def test_default_provider_requests_minimal_scopes_for_every_function() -> None:
         "write:page:confluence",
         "write:comment:confluence",
     )
+    assert provider.scopes == (*provider.required_scopes, "write:confluence-file")
+    assert provider.optional_scopes == {"write:confluence-file": "Confluence attachment uploads"}
 
 
 @pytest.mark.parametrize(
@@ -80,7 +83,9 @@ def test_scopes_follow_enabled_products_and_write_access(
     expected: tuple[str, ...],
 ) -> None:
     """Connections request only the scopes their enabled functions call."""
-    assert atlassian_oauth_provider(products=products, write=write).scopes == expected
+    provider = atlassian_oauth_provider(products=products, write=write)
+    assert provider.scopes == provider.required_scopes == expected
+    assert not provider.optional_scopes
 
 
 def test_builtin_registry_exposes_atlassian_provider(tmp_path: Path) -> None:
@@ -91,7 +96,8 @@ def test_builtin_registry_exposes_atlassian_provider(tmp_path: Path) -> None:
     assert providers["atlassian"].credential_service == "atlassian_oauth"
 
 
-def test_authorization_url_carries_audience_consent_and_callback(tmp_path: Path) -> None:
+@pytest.mark.parametrize("include_optional_scopes", [False, True])
+def test_authorization_url_carries_audience_consent_and_callback(tmp_path: Path, include_optional_scopes: bool) -> None:
     """Atlassian requires the API audience and consent prompt on every authorization request."""
     paths = _runtime_paths(tmp_path)
     get_runtime_credentials_manager(paths).save_credentials(
@@ -100,7 +106,9 @@ def test_authorization_url_carries_audience_consent_and_callback(tmp_path: Path)
     )
     provider = atlassian_oauth_provider()
 
-    url = asyncio.run(oauth_authorization_url(provider, paths, state="opaque-state"))
+    url = asyncio.run(
+        oauth_authorization_url(provider, paths, state="opaque-state", include_optional_scopes=include_optional_scopes),
+    )
 
     parsed = urlparse(url)
     query = parse_qs(parsed.query)
@@ -111,7 +119,8 @@ def test_authorization_url_carries_audience_consent_and_callback(tmp_path: Path)
     assert query["client_id"] == ["atlassian-client"]
     assert query["state"] == ["opaque-state"]
     assert query["redirect_uri"] == ["https://chat.example.com/api/oauth/atlassian/callback"]
-    assert query["scope"] == [" ".join(provider.scopes)]
+    assert query["scope"] == [" ".join(provider.scopes if include_optional_scopes else provider.required_scopes)]
+    assert ("write:confluence-file" in query["scope"][0].split()) is include_optional_scopes
 
 
 def test_docs_scope_table_lists_each_scope_s_functions() -> None:

@@ -24,9 +24,11 @@ IGNORED_GROUPS: set[str] = {
     "aws_bedrock",
     "chromadb",
     "coding",  # Earlier name of filesystem, kept so `uv sync --extra coding` still resolves.
-    "dynamic_workflow",  # Earlier name of workflow, kept so `uv sync --extra dynamic_workflow` still resolves.
+    "dynamic_workflow",  # Retired toolkit, kept so `uv sync --extra dynamic_workflow` still resolves.
     "external_trigger_manager",  # Earlier name of triggers, kept so `uv sync --extra external_trigger_manager` still resolves.
     "file",  # Earlier name of filesystem, kept so `uv sync --extra file` still resolves.
+    "github_copilot",  # Model provider, not a registered tool.
+    "knowledge_excel",  # Knowledge file readers, not a registered tool.
     "kubernetes",
     "matrix-e2ee",
     "matrix_calls",

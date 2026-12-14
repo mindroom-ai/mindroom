@@ -16,14 +16,14 @@ import pytest
 
 from mindroom.constants import resolve_runtime_paths
 from mindroom.debug_report import _session_databases
-from mindroom.session_storage.legacy_agno3_conversion import BACKUP_SUFFIX, migrate_conversation_storage
+from mindroom.session_storage.legacy_agno3_conversion import _BACKUP_SUFFIX, migrate_conversation_storage
 from mindroom.session_storage.legacy_conversion_backup import (
     ConversionSpaceError,
     write_conversion_backup,
 )
 from mindroom.session_storage.store import connect_conversation_database
-from tests.conftest import create_agno_2_sessions_db
 from tests.session_storage.goldens import GoldenStore, golden_stores
+from tests.support.sessions import create_agno_2_sessions_db
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -46,11 +46,11 @@ def _database(tmp_path: Path) -> Path:
 
 
 def _backup_name(database: Path) -> Path:
-    return database.with_name(f"{database.name}{BACKUP_SUFFIX}")
+    return database.with_name(f"{database.name}{_BACKUP_SUFFIX}")
 
 
 def _temporary_name(database: Path) -> Path:
-    return database.with_name(f"{database.name}{BACKUP_SUFFIX}.tmp")
+    return database.with_name(f"{database.name}{_BACKUP_SUFFIX}.tmp")
 
 
 def _write_backup(database: Path) -> Path:
@@ -58,7 +58,7 @@ def _write_backup(database: Path) -> Path:
     with ExitStack() as descriptors, closing(connect_conversation_database(database)) as connection:
         connection.execute("BEGIN IMMEDIATE")
         connection.execute("SELECT count(*) FROM sqlite_schema").fetchone()
-        write_conversion_backup(database, descriptors, suffix=BACKUP_SUFFIX, size_factor=2.5, copied_bytes=0)
+        write_conversion_backup(database, descriptors, suffix=_BACKUP_SUFFIX, size_factor=2.5, copied_bytes=0)
         connection.rollback()
     return _backup_name(database)
 
@@ -195,7 +195,7 @@ def test_a_temporary_file_hard_linked_after_its_creation_is_refused(
 def test_a_linked_database_or_sessions_directory_is_not_backed_up(tmp_path: Path, link: str) -> None:
     """The copy follows no link for the database or its directory, so it never reads a file the link names."""
     elsewhere = _database(tmp_path / "elsewhere")
-    database = tmp_path / "state" / "agents" / "code" / "sessions" / "code.db"
+    database = tmp_path / "state" / "agent_state" / "agents" / "code" / "sessions" / "code.db"
     if link == "database":
         database.parent.mkdir(parents=True)
         database.symlink_to(elsewhere)
@@ -308,7 +308,7 @@ def test_the_write_lock_outlives_the_backup(tmp_path: Path) -> None:
     with ExitStack() as descriptors:
         with closing(connect_conversation_database(database)) as connection:
             connection.execute("BEGIN IMMEDIATE")
-            write_conversion_backup(database, descriptors, suffix=BACKUP_SUFFIX, size_factor=2.5, copied_bytes=0)
+            write_conversion_backup(database, descriptors, suffix=_BACKUP_SUFFIX, size_factor=2.5, copied_bytes=0)
 
             assert _other_process_takes_write_lock(database) == "database is locked"
 
@@ -326,7 +326,7 @@ async def test_neither_the_startup_sweep_nor_the_debug_report_takes_a_backup_for
     """The backup name does not end in ``.db``, so it is never converted or reported as a conversation database."""
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "state", process_env={})
     root = paths.storage_root
-    database = create_agno_2_sessions_db(root / "agents" / "code" / "sessions" / "code.db")
+    database = create_agno_2_sessions_db(root / "agent_state" / "agents" / "code" / "sessions" / "code.db")
     backup = _write_backup(database)
     backup_bytes = backup.read_bytes()
 
@@ -335,4 +335,4 @@ async def test_neither_the_startup_sweep_nor_the_debug_report_takes_a_backup_for
     with closing(sqlite3.connect(database)) as connection:
         assert connection.execute("SELECT count(*) FROM code_sessions_usage").fetchone() == (3,)
     assert backup.read_bytes() == backup_bytes
-    assert _session_databases(root) == [database]
+    assert _session_databases(root, agent_root=root / "agent_state") == [database]

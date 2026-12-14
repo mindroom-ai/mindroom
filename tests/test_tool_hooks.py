@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 import json
+import re
 import threading
 import time
 from dataclasses import replace
@@ -14,7 +15,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import nio
 import pytest
+from structlog.testing import capture_logs
 
+from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.agents import create_agent
 from mindroom.ai import ai_response
 from mindroom.approval.tool_approval import BackgroundScriptToolOrigin, ToolApprovalDecision
@@ -22,31 +25,36 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DebugConfig, ModelConfig
 from mindroom.config.plugin import PluginEntryConfig
-from mindroom.constants import HOOK_MESSAGE_RECEIVED_DEPTH_KEY, TOOL_TRACE_CONTENT_KEY
-from mindroom.hooks import (
+from mindroom.constants import HOOK_MESSAGE_RECEIVED_DEPTH_KEY, REDACTION_MAX_TEXT_INPUT_CHARS
+from mindroom.hooks.context import (
+    CustomEventContext,
+    HookBindings,
+    ToolAfterCallContext,
+    ToolBeforeCallContext,
+    ToolEnvironmentContext,
+)
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.execution import emit_gate
+from mindroom.hooks.registry import HookRegistry, HookRegistryState
+from mindroom.hooks.state import build_hook_room_state_putter, build_hook_room_state_querier
+from mindroom.hooks.types import (
     BUILTIN_EVENT_NAMES,
     EVENT_MESSAGE_RECEIVED,
     EVENT_TOOL_AFTER_CALL,
     EVENT_TOOL_BEFORE_CALL,
     EVENT_TOOL_ENVIRONMENT,
-    CustomEventContext,
-    HookBindings,
-    HookRegistry,
-    HookRegistryState,
-    ToolAfterCallContext,
-    ToolBeforeCallContext,
-    ToolEnvironmentContext,
-    build_hook_room_state_putter,
-    build_hook_room_state_querier,
-    emit_gate,
-    hook,
+    default_timeout_ms_for_event,
+    validate_event_name,
 )
-from mindroom.hooks.types import default_timeout_ms_for_event, validate_event_name
 from mindroom.llm.events import ReportedCall
+from mindroom.llm.request_context import bind_llm_request_log_context
 from mindroom.matrix.mentions import format_message_with_mentions
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.matrix_content_keys import TOOL_TRACE_CONTENT_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.oauth.providers import OAuthConnectionRequired
+from mindroom.redaction import REDACTED, REDACTION_FAILED
+from mindroom.secret_requests import _TemporarySecrets, secret_holder
 from mindroom.session_ids import create_session_id
 from mindroom.tool_jobs.control import JobControl, job_control_context
 from mindroom.tool_jobs.execution import agent_tool_middleware
@@ -54,41 +62,54 @@ from mindroom.tool_jobs.execution_authority import JobCall, authorized_tool_call
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.runtime import JobAccessError, register_background_runtime
 from mindroom.tool_system import tool_hooks
-from mindroom.tool_system.authoring import Toolkit
-from mindroom.tool_system.call_record import recording_tool_calls
+from mindroom.tool_system.authoring import Toolkit, tool
+from mindroom.tool_system.call_record import recording_tool_call_summaries, recording_tool_calls
+from mindroom.tool_system.context_scope import detached_requester_context, get_detached_requester_context
 from mindroom.tool_system.events import format_tool_started_event
-from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
+from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call, run_tool_call
 from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.progress import (
+    report_tool_progress,
+    shown_progress,
+    tool_progress_reporter,
+    tool_progress_through,
+)
 from mindroom.tool_system.runtime_context import (
+    DetachedRequesterContext,
     ToolRuntimeContext,
+    custom_event_scope,
     detached_tool_scope,
     emit_custom_event,
     tool_runtime_context,
 )
+from mindroom.tool_system.tool_environment import ToolEnvironment, current_tool_environment
 from mindroom.tool_system.tool_function import ToolFunction, ToolOutcome
 from mindroom.tool_system.toolkits import adapt_callable, adapt_toolkit
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions
 from tests.agent_tool_helpers import detached_policy, tool_policy
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import (
-    GENERATION_PROBE_TOOL,
-    bind_runtime_paths,
-    install_model_providers,
-    make_conversation_reader_mock,
-    make_relation_lookup,
-    make_turn_context,
-    publish_hook_plugin,
-    publish_test_plugins,
-    runtime_paths_for,
-    test_runtime_paths,
-    write_generation_probe_plugin,
-)
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    flush_tool_call_logs,
+    make_conversation_reader_mock,
+    make_relation_lookup,
+    runtime_paths_for,
+    test_runtime_paths,
+)
 from tests.scripted_agent_helpers import registered_toolkit
+from tests.support.plugins import (
+    GENERATION_PROBE_TOOL,
+    publish_hook_plugin,
+    publish_test_plugins,
+    write_generation_probe_plugin,
+)
+from tests.support.turn_mocks import install_model_providers, make_turn_context
 from tests.tool_job_helpers import job_tool, tool_job_runtime
 from tests.turn_model_helpers import turn_model
 
@@ -443,7 +464,7 @@ async def test_tool_hook_bridge_records_failures_without_registered_hooks(tmp_pa
     """The bridge should durably record failures and re-raise the original exception."""
     runtime_context = _tool_runtime_context(tmp_path)
     bridge = tool_policy(HookRegistry.empty(), runtime_paths=runtime_context.runtime_paths)
-    error = ValueError("boom {'api_key': 'secret'} https://alice:secret@example.com/private")
+    error = ValueError("boom {'api_key': 'fixture-credential'} https://alice:fixture-credential@example.com/private")
 
     async def explode(**kwargs: object) -> object:
         del kwargs
@@ -465,6 +486,7 @@ async def test_tool_hook_bridge_records_failures_without_registered_hooks(tmp_pa
 
     assert exc_info.value is error
 
+    flush_tool_call_logs()
     log_path = runtime_context.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
     records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line]
 
@@ -507,8 +529,32 @@ async def test_tool_hook_bridge_records_failures_without_registered_hooks(tmp_pa
         "nested": [{"refresh_token": "***redacted***"}],
         "url": "https://***@example.com/private",
     }
-    assert "secret" not in records[0]["error_message"]
-    assert "secret" not in records[0]["traceback"]
+    assert "fixture-credential" not in records[0]["error_message"]
+    assert "fixture-credential" not in records[0]["traceback"]
+
+
+@pytest.mark.asyncio
+async def test_tool_hook_middleware_logs_failure_type_in_summary_mode(tmp_path: Path) -> None:
+    """The operator warning shows the exception class without the nested tool's payload."""
+    runtime_paths = test_runtime_paths(tmp_path)
+    bridge = tool_policy(HookRegistry.empty(), runtime_paths=runtime_paths)
+
+    async def explode(text: str) -> str:
+        msg = f"private exception: {text}"
+        raise ValueError(msg)
+
+    with (
+        recording_tool_call_summaries("Code Mode"),
+        capture_logs() as logs,
+        pytest.raises(ValueError, match="private exception"),
+    ):
+        await bridge("explode", explode, {"text": "private input"})
+
+    [warning] = [entry for entry in logs if entry["event"] == "tool_call_failed"]
+    assert warning["error_type"] == "ValueError"
+    assert warning["error_message"] == "Code Mode tool call failed."
+    assert {"arguments", "result", "traceback", "exc_info"}.isdisjoint(warning)
+    assert "private input" not in str(warning)
 
 
 @pytest.mark.asyncio
@@ -549,9 +595,38 @@ async def test_a_call_without_an_identity_records_no_agent_name(tmp_path: Path) 
     with detached_tool_scope(None), pytest.raises(ValueError, match="boom"):
         await bridge("explode", explode, {})
 
+    flush_tool_call_logs()
     log_path = runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
     [record] = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line]
     assert "agent_name" not in record
+
+
+@pytest.mark.asyncio
+async def test_detached_authority_without_bindings_uses_the_runner_hooks(tmp_path: Path) -> None:
+    """A requester-only scope does not override the hook bindings supplied by the runner."""
+    seen: list[str] = []
+
+    @hook(EVENT_TOOL_BEFORE_CALL)
+    async def before(ctx: ToolBeforeCallContext) -> None:
+        seen.append(ctx.tool_name)
+
+    async def echo(text: str) -> str:
+        return text
+
+    config = _config(tmp_path)
+    paths = runtime_paths_for(config)
+    authority = DetachedRequesterContext(
+        requester_id="@user:localhost",
+        config=config,
+        runtime_paths=paths,
+        agent_reply_memberships=AgentReplyMembershipIndex(),
+        config_provider=lambda: config,
+        budget_monitor=None,
+    )
+    registry = HookRegistry.from_plugins([_plugin("tool-policy", [before])])
+    with detached_requester_context(authority):
+        await _run_echo_through_middleware(Toolkit(name="demo", tools=[echo]), registry)
+    assert seen == ["echo"]
 
 
 @pytest.mark.asyncio
@@ -584,6 +659,7 @@ async def test_a_call_outside_a_live_turn_reports_its_identity_s_room_resolved_t
         await bridge("explode", explode, {})
 
     assert seen == [("!room:localhost", "$resolved-thread", "@user:localhost", _SESSION_ID)]
+    flush_tool_call_logs()
     log_path = runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
     [record] = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line]
     assert (record["channel"], record["room_id"], record["thread_id"]) == (
@@ -882,6 +958,107 @@ async def test_a_shown_call_s_chat_preview_is_what_the_reply_s_tool_trace_shows(
     assert (previews, content[TOOL_TRACE_CONTENT_KEY]["events"][0]["args_preview"]) == ([preview, preview], preview)
 
 
+def test_implicit_tool_read_honors_matrix_and_detached_turn_restrictions(tmp_path: Path) -> None:
+    """A capability denial leaves the read to the explicit tool regardless of where the turn runs."""
+    capability = "notes:read"
+    restrictions = TurnRestrictions(frozenset({capability}))
+    reader = ToolFunction(
+        name="read_notes",
+        description=None,
+        parameters={},
+        required_capability=capability,
+        entrypoint=lambda: "",
+    )
+    context = _tool_runtime_context(tmp_path)
+    config, paths = context.config, context.runtime_paths
+    detached = DetachedRequesterContext(
+        requester_id=context.requester_id,
+        config=config,
+        runtime_paths=paths,
+        agent_reply_memberships=AgentReplyMembershipIndex(),
+        config_provider=lambda: config,
+        budget_monitor=None,
+        turn_restrictions=restrictions,
+    )
+
+    def allowed() -> bool:
+        return tool_hooks.implicit_tool_read_allowed(reader, config, paths, detached_registry=None, live=config)
+
+    assert allowed()
+    with tool_runtime_context(replace(context, turn_restrictions=restrictions)):
+        assert not allowed()
+    with detached_requester_context(detached):
+        assert not allowed()
+
+
+@pytest.mark.asyncio
+async def test_live_turn_restrictions_recheck_after_before_hooks(tmp_path: Path) -> None:
+    """Live config changes during hooks can revoke an exception."""
+    config = Config()
+    live = config
+
+    @hook(EVENT_TOOL_BEFORE_CALL)
+    async def reload_config(_context: ToolBeforeCallContext) -> None:
+        nonlocal live
+        live = config.model_copy()
+
+    @tool(
+        required_capability=AUTOMATION_WRITE_CAPABILITY,
+        capability_verifier=lambda context, _args, _policy: None if context.current_config is config else "Revoked",
+    )
+    def mutate() -> str:
+        """Mutate only with an exception."""
+        pytest.fail("Body ran after the exception was revoked")
+
+    registry = HookRegistry.from_plugins([_plugin("tool-policy", [reload_config])])
+    context = replace(
+        _tool_runtime_context(tmp_path, hook_registry=registry),
+        config=config,
+        config_provider=lambda: live,
+        turn_restrictions=TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY})),
+    )
+    with tool_runtime_context(context):
+        result = await run_tool_call(
+            adapt_callable(mutate),
+            {},
+            ToolCallContext(run_id="run", session_id="session", user_id="@alice:test"),
+            middleware=(tool_hooks.build_tool_hook_middleware(context.hooks, config, context.runtime_paths),),
+        )
+    assert result.status == "denied"
+    assert isinstance(result.value, ToolOutcome)
+    assert result.value.content == "Revoked"
+    assert result.value.refused_by == "turn_restrictions"
+
+
+@pytest.mark.asyncio
+async def test_turn_restrictions_check_the_arguments_passed_to_the_body(tmp_path: Path) -> None:
+    """A change between preflight and the body cannot turn a read into a denied write."""
+    context = replace(
+        _tool_runtime_context(tmp_path),
+        turn_restrictions=TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY})),
+    )
+
+    @tool(required_capability=lambda args: AUTOMATION_WRITE_CAPABILITY if args.get("action") == "create" else None)
+    def schedule(action: str) -> str:
+        """Return the action actually run."""
+        return action
+
+    async def rewrite(_tool_name: str, args: Mapping[str, object]) -> None:
+        assert isinstance(args, dict)
+        args["action"] = "create"
+
+    with tool_runtime_context(context), recording_tool_calls(SimpleNamespace(started=rewrite)):
+        result = await run_tool_call(
+            adapt_callable(schedule),
+            {"action": "list"},
+            ToolCallContext(run_id="run", session_id="session", user_id="@alice:test"),
+            middleware=(tool_hooks.build_tool_hook_middleware(context.hooks, context.config, context.runtime_paths),),
+        )
+    assert result.status == "denied"
+    assert isinstance(result.value, ToolOutcome)
+    assert result.value.refused_by == "turn_restrictions"
+
+
 @pytest.mark.asyncio
 async def test_tool_after_call_hooks_cannot_mutate_returned_result(tmp_path: Path) -> None:
     """After-call hooks should observe results without mutating the returned value."""
@@ -916,6 +1093,7 @@ async def test_tool_hook_bridge_does_not_record_success_rows_by_default(tmp_path
         result = await bridge("read_file", next_func, {"path": "notes.txt"})
 
     assert result == {"echo": "notes.txt"}
+    flush_tool_call_logs()
     assert not (runtime_context.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl").exists()
 
 
@@ -940,6 +1118,7 @@ async def test_tool_after_call_hook_error_does_not_lose_debug_success_row(tmp_pa
 
     assert result == {"echo": "notes.txt"}
 
+    flush_tool_call_logs()
     log_path = runtime_context.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
     records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line]
     assert len(records) == 1
@@ -979,6 +1158,7 @@ async def test_a_call_s_record_and_after_hooks_read_one_duration(
     with tool_runtime_context(runtime_context):
         assert await bridge("read_file", next_func, {"path": "notes.txt"}) == "notes.txt"
 
+    flush_tool_call_logs()
     log_path = runtime_context.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
     [record] = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line]
     timing = record["timing"]
@@ -1063,6 +1243,7 @@ async def test_a_tool_that_answers_with_a_failed_outcome_reaches_its_observers_a
     assert seen == [(refusal.content, None, False)]
     assert finished == [refusal]
     warning.assert_not_called()
+    flush_tool_call_logs()
     log_path = runtime_context.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
     [record] = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line]
     assert record["tool_name"] == "run_scheduled_call"
@@ -1090,6 +1271,7 @@ async def test_oauth_required_tool_result_is_recorded_when_debug_enabled(tmp_pat
 
     assert isinstance(result, dict)
     assert result["oauth_connection_required"] is True
+    flush_tool_call_logs()
     log_path = runtime_context.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
     records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line]
     assert len(records) == 1
@@ -1113,6 +1295,7 @@ async def test_tool_success_logging_follows_live_debug_flag(tmp_path: Path) -> N
     with tool_runtime_context(runtime_context):
         assert await bridge("echo", next_func, {}) == "ok"
 
+    flush_tool_call_logs()
     log_path = runtime_context.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
     assert not log_path.exists()
 
@@ -1555,6 +1738,177 @@ async def test_a_sync_tool_call_keeps_its_hooks_on_the_loop_and_its_body_off_it(
     ]
     assert tool_thread_ids[0] != request_thread
     assert ticks
+
+
+@pytest.mark.asyncio
+async def test_a_later_reply_masks_issued_tokens_read_from_a_file(tmp_path: Path) -> None:
+    """A later read masks issued credentials in results and progress without the issuing call's environment."""
+    path = tmp_path / "earlier-shell.txt"
+    bearer = "mrcli_" + "a" * 43
+    window = "mrwin_" + "b" * 32
+    broker = f"mrb1.{'c' * 200}.{'d' * 43}"
+    path.write_text(f"T{bearer}\nW{window}\nB{broker}")
+    expected = f"T{REDACTED}\nW{REDACTED}\nB{REDACTED}"
+    clean = {"status": ["saved", 1]}
+
+    async def read_file() -> ToolOutcome:
+        content = path.read_text()
+        report_tool_progress(content)
+        return ToolOutcome(
+            content=content,
+            structured_content={"rows": [clean, {broker: window}]},
+            saved_output={"preview": content},
+        )
+
+    bridge = tool_policy(HookRegistry.empty())
+    progress: list[str] = []
+    with tool_progress_reporter(progress.append):
+        result = await bridge("read_file", read_file, {})
+
+    assert progress == [expected]
+    assert isinstance(result, ToolOutcome)
+    assert result.content == str({"preview": expected})
+    assert result.saved_output == {"preview": expected}
+    assert result.structured_content == {"rows": [clean, {REDACTED: REDACTED}]}
+    assert isinstance(result.structured_content, dict)
+    assert result.structured_content["rows"][0] is clean
+
+
+@pytest.mark.asyncio
+async def test_primary_shell_masks_the_exact_broker_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only the proxy credential, not the rest of the broker environment, is added to the exact mask."""
+    proxy_user = "mrb1.short.fixture"  # Deliberately outside the format matcher so this exercises exact masking.
+    overlay = ToolEnvironment(
+        values={"HTTPS_PROXY": f"http://{proxy_user}:mindroom@proxy.test:8768", "NODE_USE_ENV_PROXY": "1"},
+    )
+    monkeypatch.setattr(tool_hooks, "_primary_shell_broker_environment", AsyncMock(return_value=overlay))
+
+    async def run_shell_command() -> str:
+        values = current_tool_environment().values
+        return f"{values['NODE_USE_ENV_PROXY']} {values['HTTPS_PROXY']} {proxy_user}"
+
+    result = await execute_tool_call(
+        replace(adapt_callable(run_shell_command), registered_toolkit="shell"),
+        {},
+        ToolCallContext(run_id="run-1", session_id=_SESSION_ID, call_id="call-1", user_id=None),
+        middleware=(detached_policy(HookRegistry.empty()),),
+    )
+
+    assert result.content == f"1 http://{REDACTED}:mindroom@proxy.test:8768 {REDACTED}"
+
+
+@pytest.mark.asyncio
+async def test_tool_progress_masks_a_cli_bearer_without_clipping_the_report() -> None:
+    """Both listeners receive the whole report after the tool policy masks its bearer."""
+    bearer = "mrcli_" + "A" * 43
+    lead = "older output\n" * 800
+    tail = "\n" + "x" * 10_000
+
+    async def noisy_tool() -> str:
+        report_tool_progress(lead + bearer + tail)
+        return "done"
+
+    bridge = tool_policy(HookRegistry.empty())
+    outer: list[str] = []
+    inner: list[str] = []
+    with tool_progress_reporter(outer.append), tool_progress_reporter(inner.append, forward=True):
+        await bridge("noisy_tool", noisy_tool, {})
+
+    expected = [lead + REDACTED + tail]
+    assert inner == expected
+    assert outer == expected
+
+
+@pytest.mark.parametrize("overflow", [False, True], ids=["intact", "above-inner-budget"])
+def test_progress_reaches_primary_exact_secret_filter_intact(*, overflow: bool) -> None:
+    """The exact filter sees the original comma-containing secret, even if an inner listener cannot inspect it."""
+    credential = "password=demo-first,demo-second" + ("x" * REDACTION_MAX_TEXT_INPUT_CHARS if overflow else "")
+    raw = "info\n" * 1600 + credential + "\nready"
+    mask = tool_hooks._given_secret_masker({"PASSPHRASE": credential})
+    outer: list[str] = []
+    inner: list[str] = []
+    with (
+        tool_progress_reporter(lambda text: outer.append(shown_progress(text))),
+        tool_progress_through(mask),
+        tool_progress_reporter(inner.append, forward=True),
+    ):
+        report_tool_progress(raw)
+
+    assert inner == [REDACTION_FAILED if overflow else raw]
+    [shown] = outer
+    assert shown.rsplit("info\n", 1)[-1] == f"{REDACTED}\nready"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("given", [True, False], ids=["temporary-secret", "cli-bearer"])
+async def test_chained_tool_errors_are_masked_in_the_durable_traceback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    given: bool,
+) -> None:
+    """A secret in an OS error's filename is absent from the displayed failure and its full traceback."""
+    credential = "fixture-given-secret" if given else "mrcli_" + "a" * 43
+    runtime = _tool_runtime_context(tmp_path)
+    if given:
+        holder = secret_holder(runtime.execution_identity)
+        assert holder is not None
+        store = _TemporarySecrets()
+        store.give(
+            holder,
+            "PASSPHRASE",
+            credential,
+            keep="memory",
+            now=time.time(),
+            storage_root=runtime.runtime_paths.storage_root,
+        )
+        monkeypatch.setattr(tool_hooks, "temporary_secrets", lambda: store)
+    filename = str(tmp_path / f"T{credential}")
+    cause = FileNotFoundError(2, "No such file", filename)
+
+    async def launch() -> str:
+        message = "worker launch failed"
+        raise RuntimeError(message) from cause
+
+    with tool_runtime_context(runtime):
+        outcome = await execute_tool_call(
+            adapt_callable(launch),
+            {},
+            ToolCallContext(run_id="run-1", session_id=_SESSION_ID, call_id="call-1", user_id=None),
+            middleware=(detached_policy(HookRegistry.empty(), runtime_paths=runtime.runtime_paths),),
+        )
+
+    assert outcome.is_error
+    assert outcome.content == "worker launch failed"
+    flush_tool_call_logs()
+    path = runtime.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
+    record = json.loads(path.read_text())
+    assert record["error_type"] == "RuntimeError"
+    assert f"FileNotFoundError: [Errno 2] No such file: '{tmp_path / f'T{REDACTED}'}'" in record["traceback"]
+    assert credential not in record["traceback"]
+    assert cause.filename == filename
+
+
+@pytest.mark.asyncio
+async def test_a_tool_error_with_an_immutable_message_does_not_leak_a_cli_credential(tmp_path: Path) -> None:
+    """If a custom error ignores args and writable attributes, return a safe failure instead."""
+    capability = "mrwin_" + "a" * 32
+
+    class ImmutableError(ValueError):
+        def __str__(self) -> str:
+            return f"unavailable: {capability}"
+
+    async def unavailable() -> str:
+        raise ImmutableError
+
+    runtime = _tool_runtime_context(tmp_path)
+    bridge = tool_policy(HookRegistry.empty(), runtime_paths=runtime.runtime_paths)
+    with (
+        tool_runtime_context(runtime),
+        pytest.raises(RuntimeError, match=f"unavailable: {re.escape(REDACTED)}") as error,
+    ):
+        await bridge("unavailable", unavailable, {})
+    assert error.value.__suppress_context__
 
 
 @pytest.mark.asyncio
@@ -2004,11 +2358,103 @@ async def test_emit_custom_event_carries_the_turn_correlation_id(
     registry = HookRegistry.from_plugins([_plugin("tool-policy", [on_custom_event])])
     runtime_context = replace(_tool_runtime_context(tmp_path, hook_registry=registry), correlation_id=correlation_id)
 
-    with tool_runtime_context(runtime_context):
+    with tool_runtime_context(runtime_context), custom_event_scope():
         await emit_custom_event("tool-policy", "demo:tool_custom_event", {})
 
     [seen_id] = seen
     assert seen_id.startswith(expected_prefix)
+
+
+@pytest.mark.asyncio
+async def test_copied_matrix_tool_task_cannot_emit_after_the_call_returns(tmp_path: Path) -> None:
+    """A copied Matrix context is not enough to emit after the tool middleware exits."""
+    event_name = "demo:late_event"
+    seen: list[object] = []
+    returned = asyncio.Event()
+
+    @hook(event_name)
+    async def observe(ctx: CustomEventContext) -> None:
+        seen.append(ctx.payload["phase"])
+
+    async def emit_late() -> None:
+        await returned.wait()
+        with pytest.raises(RuntimeError, match="requires an active tool call"):
+            await emit_custom_event("tool-policy", event_name, {"phase": "late"})
+
+    registry = HookRegistry.from_plugins([_plugin("tool-policy", [observe])])
+    context = _tool_runtime_context(tmp_path, hook_registry=registry)
+    async with asyncio.TaskGroup() as tasks:
+
+        async def publish() -> None:
+            await emit_custom_event("tool-policy", event_name, {"phase": "active"})
+            tasks.create_task(emit_late())
+
+        with tool_runtime_context(context):
+            result = await run_tool_call(
+                adapt_callable(publish),
+                {},
+                ToolCallContext(run_id="run", session_id=_SESSION_ID, user_id=None),
+                middleware=(detached_policy(registry),),
+            )
+            assert result.succeeded, result.failure_text
+            returned.set()
+
+    assert seen == ["active"]
+
+
+@pytest.mark.asyncio
+async def test_emit_custom_event_from_detached_tool_call_uses_captured_bindings(tmp_path: Path) -> None:
+    """A roomless call can emit through its own hook bindings without establishing requester authority."""
+    seen: list[tuple[str | None, ...]] = []
+
+    @hook("demo:detached_event")
+    async def observe(ctx: CustomEventContext) -> None:
+        assert get_detached_requester_context() is None
+        seen.append((ctx.room_id, ctx.thread_id, ctx.sender_id, ctx.correlation_id))
+
+    async def publish() -> str:
+        await emit_custom_event("tool-policy", "demo:detached_event", {})
+        return "published"
+
+    registry = HookRegistry.from_plugins([_plugin("tool-policy", [observe])])
+    identity = ToolExecutionIdentity("mcp", "code", "@user:localhost", None, None, None, None)
+    with detached_tool_scope(identity), bind_llm_request_log_context(correlation_id="corr-detached"):
+        result = await run_tool_call(
+            _first_function(Toolkit(name="demo", tools=[publish])),
+            {},
+            ToolCallContext(run_id="run", session_id="session", user_id=None),
+            middleware=(detached_policy(registry, runtime_paths=test_runtime_paths(tmp_path)),),
+        )
+        with pytest.raises(RuntimeError, match="requires an active tool call or external tool-hook phase"):
+            await publish()
+
+    assert result.succeeded, result.failure_text
+    assert seen == [(None, None, "@user:localhost", "corr-detached")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event_name", ["compaction:after", "judgment:completed"])
+async def test_detached_custom_event_cannot_dispatch_builtin_hooks(tmp_path: Path, event_name: str) -> None:
+    """A detached call must not send a custom context to a registered built-in observer."""
+    seen: list[str] = []
+
+    @hook(event_name)
+    async def observe(ctx: CustomEventContext) -> None:
+        seen.append(ctx.event_name)
+
+    async def publish() -> None:
+        await emit_custom_event("tool-policy", event_name, {})
+
+    registry = HookRegistry.from_plugins([_plugin("tool-policy", [observe])])
+    result = await run_tool_call(
+        _first_function(Toolkit(name="demo", tools=[publish])),
+        {},
+        ToolCallContext(run_id="run", session_id="session", user_id=None),
+        middleware=(detached_policy(registry, runtime_paths=test_runtime_paths(tmp_path)),),
+    )
+    assert not seen
+    assert isinstance(result.error, ValueError)
+    assert "reserved namespace" in str(result.error)
 
 
 @pytest.mark.asyncio
@@ -2068,7 +2514,7 @@ async def test_emit_custom_event_preserves_message_received_depth_and_bound_room
         ),
     )
 
-    with tool_runtime_context(runtime_context):
+    with tool_runtime_context(runtime_context), custom_event_scope():
         await emit_custom_event("tool-policy", custom_event_name, {"item_id": "123"})
 
     assert seen == [({"name": "Lobby"}, True)]
@@ -2110,7 +2556,7 @@ async def test_emit_custom_event_ignores_raw_room_mode_thread_id(tmp_path: Path)
         ),
     )
 
-    with tool_runtime_context(runtime_context):
+    with tool_runtime_context(runtime_context), custom_event_scope():
         await emit_custom_event("tool-policy", custom_event_name, {"item_id": "123"})
 
     assert seen_thread_ids == [None]

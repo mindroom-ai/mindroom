@@ -22,14 +22,18 @@ from mindroom.api.script_gateway import router as script_router
 from mindroom.api.workflow_gateway import bind_workflow_engine
 from mindroom.orchestration import tool_job_runtime as coordinator_module
 from mindroom.script_runs import manager as manager_module
+from mindroom.script_runs.launch_contract import FRESH_ATTEMPT_FILE_NAME
 from mindroom.script_runs.manager import ScriptRunManager, ScriptRunManagerError
 from mindroom.script_runs.models import TERMINAL_SCRIPT_RUN_STATES, ScriptRunState
 from mindroom.script_runs.reasons import MAX_RUNTIME_EXCEEDED, RUNTIME_RESTARTED
+from mindroom.script_runs.supervised import launch_supervised_script
 from mindroom.script_runs.worker_client import ScriptWorkerClient
 from mindroom.shell.supervisor import background_script_supervision_supported
 from mindroom.workflow_runs.engine import WorkflowEngine
+from mindroom.workflow_runs.graph import graph_rows
 from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, bound_worker_launch_config
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.turn_inputs import bound_worker_launch_config
 from tests.tool_job_helpers import wait_for_status
 from tests.workflow_helpers import WorkflowStack, set_run, workflow_stack
 
@@ -39,6 +43,7 @@ if TYPE_CHECKING:
 
     from fastapi import FastAPI
 
+    from mindroom.script_runs.supervised import ScriptSnapshot
     from mindroom.tool_jobs.runtime import BackgroundJob
 
 pytestmark = pytest.mark.skipif(
@@ -140,6 +145,19 @@ async def local_stack(tmp_path: Path) -> AsyncIterator[LocalWorkflowStack]:
             await stack.close()
 
 
+@pytest.fixture
+def fresh_markers(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
+    """Observe launch snapshots before their processes can exit and have them cleaned up."""
+    markers: list[bool] = []
+
+    async def record(*args: object, snapshot: ScriptSnapshot, **kwargs: object) -> str | None:
+        markers.append(snapshot.source.with_name(FRESH_ATTEMPT_FILE_NAME).is_file())
+        return await launch_supervised_script(*args, snapshot=snapshot, **kwargs)
+
+    monkeypatch.setattr(manager_module, "launch_supervised_script", record)
+    return markers
+
+
 @pytest.mark.asyncio
 async def test_real_local_script_returns_its_report(local_stack: LocalWorkflowStack) -> None:
     """A real script reads its arguments, logs, calls a tool and the shell, and its return value is the run's result."""
@@ -154,8 +172,66 @@ async def test_real_local_script_returns_its_report(local_stack: LocalWorkflowSt
     _, nodes = local_stack.status(run.run_id)
     assert [(node.label, node.state) for node in nodes] == [
         ("counter.append", WorkflowNodeState.COMPLETED),
-        ("shell.run_shell_command", WorkflowNodeState.COMPLETED),
+        ("Shell · exit", WorkflowNodeState.COMPLETED),
     ]
+
+
+@pytest.mark.asyncio
+async def test_nested_fanout_graph_preserves_branch_labels_and_order(local_stack: LocalWorkflowStack) -> None:
+    """The real SDK and gateway persist labels and order through three nested fan-outs."""
+    run = await local_stack.start("""\
+from mindroom.workflow import foreach, parallel, shell
+
+
+def _collect_samples():
+    return foreach(
+        ["First", {"title": "Second"}],
+        lambda _: shell("printf sample").ok,
+        item_label=lambda item: item if isinstance(item, str) else item["title"],
+    )
+
+
+def main(args):
+    return foreach(["West", "East"], lambda _: parallel([
+        _collect_samples, lambda: shell("printf sample", name="Tail check").ok,
+    ]), name="Sample collection", item_label=str)
+""")
+    done = await local_stack.engine.wait(run.run_id)
+    assert (done.state, done.result) == (WorkflowRunState.COMPLETED, [[[True, True], True]] * 2)
+    graph = graph_rows(local_stack.store.nodes(run.run_id, light=True), {}, (), ())
+    (root,) = [row for row in graph.groups if "parent" not in row]
+    assert (root["label"], root["order"], root["branches"]) == ("Sample collection", [0, 0], 2)
+    for branch, item in enumerate(("West", "East")):
+        (middle,) = [row for row in graph.groups if row.get("parent") == root["id"] and row["label"] == item]
+        (inner,) = [row for row in graph.groups if row.get("parent") == middle["id"]]
+        assert (middle["order"], middle["branches"]) == ([branch, 0], 2)
+        assert (inner["label"], inner["order"], inner["branches"]) == ("collect samples", [0, 0], 2)
+        assert sorted((row["order"], row["label"]) for row in graph.nodes if row["group"] == inner["id"]) == [
+            ([0, 0], "First · shell"),
+            ([1, 0], "Second · shell"),
+        ]
+        assert [(row["order"], row["label"]) for row in graph.nodes if row["group"] == middle["id"]] == [
+            ([1, 0], "Tail check"),
+        ]
+
+
+@pytest.mark.asyncio
+async def test_foreach_inputs_do_not_become_persisted_labels(local_stack: LocalWorkflowStack) -> None:
+    """A real workflow keeps raw items out of its stored display labels by default."""
+    run = await local_stack.start(
+        """\
+from mindroom.workflow import foreach, shell
+
+def main(args):
+    return foreach(args["items"], lambda _: shell("printf sample").ok)
+""",
+        args={"items": ["(202) 555-0147", "604231", "4111 1111 1111 1111"]},
+    )
+    done = await local_stack.engine.wait(run.run_id)
+    assert (done.state, done.result) == (WorkflowRunState.COMPLETED, [True] * 3)
+    graph = graph_rows(local_stack.store.nodes(run.run_id, light=True), {}, (), ())
+    assert "label" not in graph.groups[0]
+    assert [row["label"] for row in graph.nodes] == ["Shell · printf"] * 3
 
 
 @pytest.mark.asyncio
@@ -200,6 +276,7 @@ else:
 @pytest.mark.asyncio
 async def test_real_script_fans_out_in_parallel_and_a_resume_runs_only_what_it_names_and_what_follows(
     local_stack: LocalWorkflowStack,
+    fresh_markers: list[bool],
 ) -> None:
     """A real `foreach` and `parallel`: every item's call is saved in its own lane, and the named one alone runs again."""
     lines = ["a", "bad", "b", "c"]
@@ -239,6 +316,7 @@ async def test_real_script_fans_out_in_parallel_and_a_resume_runs_only_what_it_n
     assert sorted(local_stack.counting_tool.lines) == ["a", "b", "c", "x", "x", "y", "y"]
     _, nodes = local_stack.status(run.run_id)
     assert sorted(node.generation for node in nodes if node.kind == "tool") == [1, 1, 1, 2, 2, 2]
+    assert fresh_markers == [True, False, False]  # Manual resume clears the script run ID, not the attempt number.
 
 
 @pytest.mark.asyncio
@@ -305,6 +383,7 @@ async def test_real_run_killed_after_the_receipt_resumes_writes_once_and_reports
     local_stack: LocalWorkflowStack,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    fresh_markers: list[bool],
 ) -> None:
     """The acceptance test with a real script process, receipt saved: one write, the node reused, one report."""
     handle, first = await _kill_at(local_stack, tmp_path, "before_settle", monkeypatch)
@@ -324,6 +403,7 @@ async def test_real_run_killed_after_the_receipt_resumes_writes_once_and_reports
     [follow_up] = await local_stack.follow_ups()
     assert (job.job_id, await local_stack.follow_ups()) == (handle["job_id"], [follow_up])
     assert len(local_stack.script_store.list_runs()) == 2
+    assert fresh_markers == [True, False]
 
 
 @pytest.mark.asyncio

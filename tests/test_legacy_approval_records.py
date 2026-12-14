@@ -22,36 +22,27 @@ import pytest
 from mindroom.approval.manager import ToolApprovalTransportError
 from mindroom.approval.recovery import ApprovalRecovery
 from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
-from mindroom.event_journal import (
-    JOB_ENDED_REASON,
-    ApprovalCardReservation,
-    ApprovalCardView,
-    ApprovalDecision,
-    ApprovalDecisionMetadata,
-    ApprovalFailure,
-    CallKey,
-    DeliveryStage,
-    EventJournalStore,
-    MatrixDelivery,
-    ScheduledCallClaim,
-    scheduled_approvals,
-)
+from mindroom.event_journal import scheduled_approvals
+from mindroom.event_journal.approval_calls import JOB_ENDED_REASON, ApprovalDecision, CallKey
+from mindroom.event_journal.approval_cards import ApprovalCardReservation, ApprovalCardView, ApprovalDecisionMetadata
+from mindroom.event_journal.approval_continuations import ApprovalFailure
+from mindroom.event_journal.scheduled_approvals import ScheduledCallClaim
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.reply_lifecycle import ApprovalFailureKind
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.tool_approval_grants import ApprovalOperation
 from tests.approval_card_helpers import terminal_edit
-from tests.conftest import (
-    approval_manager_for_test,
-    handle_card_response_for_test,
-    postgres_journal_schema_url,
-    test_runtime_paths,
-)
 from tests.journal_membership_helpers import admit_room_membership
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.approvals import approval_manager_for_test, handle_card_response_for_test
+from tests.support.postgres import postgres_journal_schema_url
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from typing import LiteralString
 
     from mindroom.approval.manager import ApprovalManager
+    from mindroom.event_journal.models import MatrixDelivery
 
 _FIXTURES = Path(__file__).parent / "fixtures" / "approval_records"
 _ROUTER = "router@@mindroom_router:example.org"
@@ -267,6 +258,29 @@ async def test_every_recording_converts_to_consistent_rows_once(
     converted = _snapshot(journal)
     await journal.open().close()
     assert _snapshot(journal) == converted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("thread_id", ["$old\x00thread", "$" + "a" * 5_000], ids=["nul", "overlong"])
+async def test_upgrade_preserves_historical_sqlite_thread_ids(tmp_path: Path, thread_id: str) -> None:
+    """Startup must copy historical thread keys as-is, not fail or turn them into room-wide keys."""
+    path = tmp_path / "journal.db"
+    with closing(_legacy("12_scheduled_calls.sql")) as source, closing(sqlite3.connect(path)) as target:
+        source.backup(target)
+        with target:
+            target.execute(
+                "UPDATE scheduled_call_approvals SET thread_id = ? WHERE task_id = 'task-consumed'",
+                (thread_id,),
+            )
+
+    await EventJournalStore.open_sqlite(path).close()
+
+    with closing(sqlite3.connect(path)) as upgraded:
+        rows = upgraded.execute(
+            "SELECT thread_id FROM approval_cards "
+            "WHERE delivery_id IN ('scheduled-approval:task-consumed', 'scheduled-receipt:task-consumed')",
+        ).fetchall()
+    assert rows == [(thread_id,), (thread_id,)]
 
 
 def _manager(
@@ -711,6 +725,43 @@ async def test_timed_grants_keep_their_scope_receipts_and_revocation(
         ("receipt-retired", "00000000-0000-0000-0000-00000000000c"),
         ("revoked", "00000000-0000-0000-0000-000000000013"),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("thread_id", ["$old\x00thread", "$" + "a" * 5_000], ids=["nul", "overlong"])
+async def test_startup_acknowledges_a_legacy_grant_revocation_with_an_unstorable_thread(
+    tmp_path: Path,
+    thread_id: str,
+) -> None:
+    """Recovery edits the originating card without rewriting the historical grant's scope."""
+    path = tmp_path / "journal.db"
+    grant_id = "00000000-0000-0000-0000-000000000013"
+    delivery_id = f"approval-grant-revoked:{grant_id}"
+    with closing(_legacy("13_timed_grants.sql")) as source, closing(sqlite3.connect(path)) as target:
+        source.backup(target)
+        with target:
+            target.execute("UPDATE approval_grant_cards SET thread_id = ? WHERE grant_id = ?", (thread_id, grant_id))
+            target.execute("UPDATE approval_grants SET thread_id = ? WHERE grant_id = ?", (thread_id, grant_id))
+            target.execute("DELETE FROM matrix_delivery_outbox WHERE delivery_id = ?", (delivery_id,))
+
+    store = EventJournalStore.open_sqlite(path)
+    sent: list[MatrixDelivery] = []
+    manager = _manager(tmp_path, store, sent)
+    try:
+        assert (await manager.recover_cards_on_startup()).complete
+
+        (edit,) = [delivery for delivery in sent if delivery.delivery_id == delivery_id]
+        assert (edit.thread_id, edit.edits_event_id) == (None, "$revoked-0-0")
+        cards = store.principal(_ROUTER)
+        acknowledged = await cards.load_matrix_delivery(delivery_id=delivery_id, stage=DeliveryStage.FINAL)
+        assert acknowledged is not None
+        assert acknowledged.acknowledged_event_id == f"${delivery_id}:final"
+        grant = await cards.approvals.approval_grant_for_card(room_id=_ROOM, card_event_id="$revoked-0-0")
+        assert grant is not None
+        assert grant.thread_id == thread_id
+    finally:
+        await manager.shutdown()
+        await store.close()
 
 
 @pytest.mark.asyncio

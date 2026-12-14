@@ -18,7 +18,7 @@ from mindroom.config.models import ModelConfig
 from mindroom.constants import (
     ROUTER_AGENT_NAME,
 )
-from mindroom.event_journal import (
+from mindroom.event_journal.models import (
     DepartureSource,
     IngestionBatchAdmission,
     IngestionRecordAdmission,
@@ -40,6 +40,7 @@ from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import (
     AgentBotTestBase,
     _make_matrix_client_mock,
+    _matrix_room,
     _runtime_bound_config,
     _turn_store,
     _visible_message,
@@ -51,17 +52,15 @@ from tests.bot_helpers import (
     owned_matrix_login,
     unique_room_send_responses,
 )
-from tests.conftest import (
-    TEST_PASSWORD,
-    drain_coalescing,
-    runtime_paths_for,
-    wrap_extracted_collaborators,
-)
 from tests.identity_helpers import entity_ids, persist_entity_accounts
 from tests.journal_helpers import membership_position
 from tests.matrix_state_helpers import save_matrix_state
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import runtime_paths_for
+from tests.support.common import TEST_PASSWORD
+from tests.support.turn_deps import wrap_extracted_collaborators
+from tests.support.turn_inputs import drain_coalescing
 from tests.threading_helpers import seed_thread_history
 
 if TYPE_CHECKING:
@@ -902,8 +901,8 @@ class TestAgentBot(AgentBotTestBase):
         # Each send creates its own event, as a homeserver does.
         unique_room_send_responses(bot.client)
 
-        mock_room = MagicMock()
-        mock_room.room_id = "!test:localhost"
+        room = _matrix_room("!test:localhost", mention_id, user_ids=(mention_id, "@user:localhost"))
+        bot.client.rooms[room.room_id] = room
 
         mock_event = MagicMock()
         mock_event.sender = "@user:localhost"
@@ -918,7 +917,7 @@ class TestAgentBot(AgentBotTestBase):
             },
         }
 
-        await bot._on_message(mock_room, mock_event)
+        await bot._on_message(room, mock_event)
         await drain_coalescing(bot)
 
         # Both delivery modes run the agent's turn stream once; a whole delivery collects it.
@@ -1239,7 +1238,7 @@ class TestAgentBot(AgentBotTestBase):
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("enable_streaming", [True, False])
-    @patch("mindroom.teams.members.resolve_agent_knowledge_access")
+    @patch("mindroom.teams.members.resolve_agent_knowledge_access_async")
     @patch("mindroom.response_runner.stream_agent_response")
     @patch("mindroom.response_runner.should_use_streaming")
     async def test_agent_bot_thread_response(  # noqa: PLR0915

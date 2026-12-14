@@ -6,6 +6,7 @@ import json
 import time
 from typing import TYPE_CHECKING, Any
 
+from mindroom.session_storage.codec import decoded_mapping
 from mindroom.session_storage.legacy_agno2_runs import (
     has_blob_column,
     insert_run_entry,
@@ -26,13 +27,14 @@ from mindroom.session_storage.legacy_scope_metadata import (
     scope_states,
 )
 from mindroom.session_storage.schema import quote_identifier, table_names
-from mindroom.session_storage.store import decoded_mapping
 
 if TYPE_CHECKING:
     import sqlite3
     from collections.abc import Collection
 
     from mindroom.session_storage.legacy_agno3_schema import AgnoTableNames
+
+__all__ = ["adopt_summary_rows", "adoption_copy_bytes"]
 
 # LEGACY_COMPAT: Destructive compaction state without an archive.
 # Legacy format: A v2 ``mindroom_compaction`` scope state holding ``compacted_run_ids``

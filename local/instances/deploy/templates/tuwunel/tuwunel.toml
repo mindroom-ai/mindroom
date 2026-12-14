@@ -78,5 +78,6 @@ log = "info"
 log_colors = true
 
 # Admin settings
+grant_admin_to_first_user = false
 admin_room_notices = true
-admin_escape_commands = true
+admin_escape_commands = false

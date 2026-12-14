@@ -9,23 +9,15 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
+from mindroom.ai_policy import entity_ai_policy_scope, with_ai_policy_scope
 from mindroom.attachments.storage import parse_attachment_ids_from_event_source
-from mindroom.authorization import addressable_responder_names, is_requester_joined_to_room
+from mindroom.authorization import ReplyMembershipPendingError, addressable_responder_names, is_requester_joined_to_room
 from mindroom.background_tasks import create_background_task
 from mindroom.bot_runtime_view import RunPhase
 from mindroom.constants import (
     ATTACHMENT_IDS_KEY,
     ORIGINAL_SENDER_KEY,
-    ROUTE_EVENT_TYPE,
-    ROUTE_PROMPT_FILE_KEY,
-    ROUTE_PROMPT_STRUCTURED_KEY,
-    ROUTE_REVISION_KEY,
-    ROUTE_TEAM_OWNER_KEY,
-    ROUTE_TOO_LARGE_KEY,
-    ROUTE_TOO_LARGE_NOTICE,
-    ROUTE_VOICE_TRANSCRIPTS_KEY,
-    SCHEDULED_HISTORY_LIMIT_KEY,
-    SCHEDULED_MODEL_KEY,
+    ROUTER_AGENT_NAME,
     VOICE_PREFIX,
     VOICE_RAW_AUDIO_FALLBACK_KEY,
     VOICE_TRANSCRIPT_KEY,
@@ -37,12 +29,15 @@ from mindroom.dispatch_replay_guard import (
     has_newer_unresponded_journal_thread_event,
 )
 from mindroom.dispatch_source import (
+    EXTERNAL_TRIGGER_SOURCE_KIND,
+    REACTIVE_TRIGGER_SOURCE_KIND,
+    SCHEDULED_SOURCE_KIND,
     ScheduledHistoryBudget,
     scheduled_history_limit_from_content,
 )
-from mindroom.entity_resolution import entity_identity_registry
-from mindroom.hooks import MessageEnvelope, hook_ingress_policy
+from mindroom.entity_resolution import current_internal_sender_ids, entity_identity_registry
 from mindroom.hooks.execution import bot_judgment_observation
+from mindroom.hooks.ingress import hook_ingress_policy
 from mindroom.logging_config import bound_log_context
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.media import is_matrix_media_msgtype
@@ -50,6 +45,25 @@ from mindroom.matrix.member_display_names import room_member_display_names
 from mindroom.matrix.thread_diagnostics import is_thread_history_degraded
 from mindroom.matrix.thread_forks import fork_parent_thread_id, fork_reference
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
+from mindroom.matrix_content_keys import (
+    EXTERNAL_TRIGGER_ID_KEY,
+    NON_TURN_META_NOTICE_CONTENT_KEYS,
+    REACTIVE_TRIGGER_ID_KEY,
+    ROUTE_EVENT_TYPE,
+    ROUTE_HAS_MEDIA_KEY,
+    ROUTE_PROMPT_FILE_KEY,
+    ROUTE_PROMPT_STRUCTURED_KEY,
+    ROUTE_REVISION_KEY,
+    ROUTE_TEAM_OWNER_KEY,
+    ROUTE_TOO_LARGE_KEY,
+    ROUTE_TOO_LARGE_NOTICE,
+    ROUTE_VOICE_TRANSCRIPTS_KEY,
+    SCHEDULED_HISTORY_LIMIT_KEY,
+    SCHEDULED_MODEL_KEY,
+    SCHEDULED_TASK_ID_KEY,
+    SILENT_SCHEDULE_RUN_CONTENT_KEY,
+    THREAD_SUMMARY_CONTENT_KEY,
+)
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.response_payload_preparation import (
@@ -58,12 +72,19 @@ from mindroom.response_payload_preparation import (
 )
 from mindroom.response_sources import ResponseSources
 from mindroom.router.relay import execute_router_relay
-from mindroom.teams.formation import TeamIntent, select_ad_hoc_team_mode
-from mindroom.teams.spec import TeamMode
+from mindroom.teams.formation import TeamIntent
 from mindroom.thread_models import apply_root_thread_model, copy_thread_model_override
-from mindroom.thread_summary.automatic import maybe_generate_prompt_summary
-from mindroom.thread_summary.schedule import first_reply_reaches_first_threshold
-from mindroom.thread_utils import mentions_another_participant
+from mindroom.thread_summary.automatic import (
+    maybe_generate_prompt_summary,
+    maybe_generate_thread_summary,
+    read_countable_thread_history,
+)
+from mindroom.thread_summary.schedule import (
+    first_reply_reaches_first_threshold,
+    should_queue_thread_summary,
+    thread_summary_message_count_hint,
+)
+from mindroom.thread_utils import get_agents_in_thread, mentions_another_participant
 from mindroom.timestamp_formatting import normalize_timestamp_ms
 from mindroom.timing import (
     DispatchPipelineTiming,
@@ -72,12 +93,18 @@ from mindroom.timing import (
     get_dispatch_pipeline_timing,
 )
 from mindroom.timing import timing_scope as timing_scope_context
-from mindroom.turn_origin import TurnIntent
+from mindroom.turn_origin import TurnIntent, TurnTrust
 from mindroom.turn_policy import PreparedDispatch, ResponseAction
-from mindroom.turn_record import TurnRecord, canonicalize_turn_record
+from mindroom.turn_record import (
+    FixedReply,
+    RevisionSnapshotChangedError,
+    SourceDisposition,
+    TurnRecord,
+    canonicalize_turn_record,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 
     import nio
     import structlog
@@ -88,7 +115,8 @@ if TYPE_CHECKING:
     from mindroom.conversation_resolver import ConversationResolver, MessageContext
     from mindroom.delivery_gateway import DeliveryGateway
     from mindroom.dispatch_handoff import DispatchEvent
-    from mindroom.event_journal import PendingTurnView
+    from mindroom.event_journal.views import PendingTurnView
+    from mindroom.hooks.context import MessageEnvelope
     from mindroom.hooks.ingress import IngressHookRunner
     from mindroom.inbound_turn_normalizer import InboundTurnNormalizer
     from mindroom.ingress_validation import IngressValidator
@@ -98,11 +126,14 @@ if TYPE_CHECKING:
     from mindroom.response_runner import ResponseRunner
     from mindroom.response_sources import SourceFate
     from mindroom.turn_policy import DispatchPlan, TurnPolicy
+    from mindroom.turn_record import SourceEventRevision
     from mindroom.turn_store import TurnClaim, TurnStore
-    from mindroom.turns.facts import RunIdentity
+    from mindroom.turns.facts import IngressFacts, RunIdentity
     from mindroom.turns.interactive_selection import InteractiveSelections
     from mindroom.visible_response_reconciliation import VisibleResponseReconciler
     from mindroom.voice.visible_voice_echo import VisibleVoiceEchoLifecycle
+
+__all__ = ["TurnDispatchDeps", "TurnDispatcher", "run_response_action"]
 
 
 def _room_level_context_event(event: PreparedIngress) -> PreparedIngress:
@@ -115,11 +146,19 @@ def _room_level_context_event(event: PreparedIngress) -> PreparedIngress:
     return replace(event, source={**event.source, "content": stripped_content})
 
 
+_PASSIVE_THREAD_SUMMARY_MAX_EVENT_AGE_MS = 3_600_000
+
+
 # Ingress treats only a human's router relay as a handoff, so the router's relay of a
 # task a bot account scheduled arrives as a notice and must keep its per-run settings too.
 _SCHEDULED_RUN_INTENTS = frozenset({TurnIntent.SCHEDULED_FIRE, TurnIntent.ROUTER_HANDOFF, TurnIntent.ROUTER_NOTICE})
 # Hook dispatches come only from managed senders, such as automations choosing a model for their prompt.
 _PER_RUN_MODEL_INTENTS = _SCHEDULED_RUN_INTENTS | {TurnIntent.HOOK_DISPATCH}
+_VISIBLE_AUTOMATION_ID_KEYS = {
+    SCHEDULED_SOURCE_KIND: SCHEDULED_TASK_ID_KEY,
+    REACTIVE_TRIGGER_SOURCE_KIND: REACTIVE_TRIGGER_ID_KEY,
+    EXTERNAL_TRIGGER_SOURCE_KIND: EXTERNAL_TRIGGER_ID_KEY,
+}
 
 
 def _same_room_fork_parent_thread_id(
@@ -142,8 +181,6 @@ def _coalesced_prompt_summary_inputs(
 ) -> tuple[str | None, tuple[str, ...]] | None:
     """Resolve ``(prompt, prompt_event_ids)`` for a coalesced first turn, or None to skip."""
     prompt_event_ids = turn.handled_turn.source_event_ids
-    if thread_id not in prompt_event_ids:
-        return None
     if _same_room_fork_parent_thread_id(thread_history, thread_id, room_id=turn.room.room_id) is not None:
         # A same-room fork's first title is its parent's, which needs no prompt, only its root.
         return None, (thread_id,)
@@ -157,6 +194,67 @@ def _coalesced_prompt_summary_inputs(
     source_prompts = turn.handled_turn.source_event_prompts or {}
     prompt = "\n".join(source_prompts[event_id] for event_id in prompt_event_ids if event_id in source_prompts)
     return prompt, prompt_event_ids
+
+
+def _split_opening_prompt_summary_inputs(
+    prepared: _PreparedTextDispatch,
+    thread_id: str,
+    *,
+    trusted_sender_ids: Collection[str],
+) -> tuple[str, tuple[str, ...]] | None:
+    """Reconstruct the unanswered opening when the answering turn does not include the root."""
+    turn, context = prepared.turn, prepared.dispatch.context
+    if turn.facts.sender_is_managed or turn.payload.raw_audio_fallback:
+        return None
+    history = context.thread_history
+    if (
+        is_thread_history_degraded(history)
+        or (isinstance(history, ThreadHistoryResult) and not history.is_full_history)
+        or fork_parent_thread_id(history, thread_id) is not None
+    ):
+        return None
+    root_index = next(
+        (i for i, m in enumerate(history) if m.event_id == thread_id and m.room_id in (None, turn.room.room_id)),
+        None,
+    )
+    if root_index is None:
+        return None
+    own_history = [
+        m
+        for m in history[root_index:]
+        if not (m.sender in trusted_sender_ids and any(key in m.content for key in NON_TURN_META_NOTICE_CONTENT_KEYS))
+    ]
+    if any(
+        THREAD_SUMMARY_CONTENT_KEY in m.content
+        or m.event_id in context.command_event_ids
+        or m.latest_event_id != m.event_id
+        or m.sender != turn.facts.physical_sender
+        for m in own_history
+    ):
+        return None
+
+    current_ids = turn.handled_turn.source_event_ids if turn.handled_turn.is_coalesced else (turn.event.event_id,)
+    current_id_set = set(current_ids)
+    # The dispatch snapshot may not contain the current turn. Either way, the server reread verifies the exact set.
+    split = next((i for i, m in enumerate(own_history) if m.event_id in current_id_set), len(own_history))
+    earlier = own_history[:split]
+    if (
+        not earlier
+        or earlier[0].event_id != thread_id
+        or any(m.event_id not in current_id_set for m in own_history[split:])
+    ):
+        return None
+
+    prompt_parts = [m.body for m in earlier if m.body]
+    if turn.handled_turn.is_coalesced:
+        source_prompts = turn.handled_turn.source_event_prompts or {}
+        prompt_parts.extend(source_prompts[event_id] for event_id in current_ids if event_id in source_prompts)
+    else:
+        body = turn.event.body
+        prompt_parts.append(body.removeprefix(VOICE_PREFIX) if turn.payload.voice_transcript else body)
+    prompt = "\n".join(prompt_parts)
+    all_prompt_event_ids = (*(m.event_id for m in earlier), *current_ids)
+    return (prompt, all_prompt_event_ids) if prompt.strip() else None
 
 
 def _apply_root_thread_model(
@@ -259,6 +357,47 @@ def _scheduled_history_budget_for_dispatch(
     return ScheduledHistoryBudget(limit=history_limit, source_event_id=source_event_id)
 
 
+def _silent_run_source(
+    event: DispatchEvent,
+    dispatch: PreparedDispatch,
+    source_event_ids: tuple[str, ...],
+    route_ids: tuple[str, ...],
+) -> dict[str, str] | None:
+    """Attribute a silent wake or a single trusted direct wake eligible to report nothing."""
+    origin = dispatch.envelope.origin
+    content = event.source.get("content", {})
+    if origin.silent:
+        schedule = content.get(SILENT_SCHEDULE_RUN_CONTENT_KEY)
+        if not isinstance(schedule, dict):
+            return None
+        task_id, description = schedule.get("task_id"), schedule.get("description")
+        if not isinstance(task_id, str) or not task_id.strip():
+            return None
+        source = {"task_id": task_id, "trigger_event_id": route_ids[-1] if route_ids else event.event_id}
+        if isinstance(description, str) and description:
+            source["description"] = description[:200]
+        thread_id = dispatch.target.source_thread_id
+    else:
+        id_key = _VISIBLE_AUTOMATION_ID_KEYS.get(origin.source_kind)
+        if (
+            id_key is None
+            or origin.trust is not TurnTrust.TRUSTED_INTERNAL
+            or origin.acts_for_requester
+            or route_ids
+            or source_event_ids != (event.event_id,)
+        ):
+            return None
+        task_id = content.get(id_key)
+        source = {
+            "task_id": task_id if isinstance(task_id, str) and task_id.strip() else event.event_id,
+            "trigger_event_id": event.event_id,
+        }
+        thread_id = dispatch.target.resolved_thread_id
+    if thread_id is not None:
+        source["thread_id"] = thread_id
+    return source
+
+
 @dataclass(frozen=True)
 class _PreparedTextDispatch:
     turn: PreparedTurn
@@ -305,17 +444,15 @@ async def run_response_action(
     runner: ResponseRunner,
     request: ResponseRequest,
     action: ResponseAction,
-    *,
-    team_mode: TeamMode | None = None,
 ) -> SourceFate:
-    """Run one prepared request through the runner entry its team or individual response action names.
-
-    ``team_mode`` replaces the team's resolved mode, as the mode chosen for an ad hoc team does.
-    """
+    """Run the selected fixed, team, or individual response through its reply lifecycle."""
+    if action.kind == "reject":
+        assert action.rejection_message is not None
+        return await runner.deliver_fixed_reply(request, FixedReply(action.rejection_message))
     if action.kind != "team":
         return await runner.generate_response(request)
     assert action.form_team is not None
-    mode = action.form_team.mode if team_mode is None else team_mode
+    mode = action.form_team.mode
     assert mode is not None
     return await runner.generate_team_response_helper(
         request,
@@ -365,15 +502,15 @@ class TurnDispatcher:
     async def handle_prepared_turn(self, turn: PreparedTurn) -> None:
         """Dispatch one logical turn emitted directly by the coalescing gate.
 
-        Releases ``turn.queued_follow_up_notices`` immediately on gate exit so
-        edits to held-back messages cannot re-arm them against this turn, and
-        holds ``turn.notices`` across pre-lock dispatch preparation until a
-        detached response task takes ownership (or releases them on early exit).
+        Disarm held-back follow-ups at gate exit so they cannot interrupt this turn.
+        Keep this turn's notices through pre-lock preparation until a detached
+        response task takes ownership, or close them on early exit.
         """
         if await self.deps.selections.dispatch_selection_turn(turn):
             _release_notices(turn.notices)
             return
-        _release_notices(turn.queued_follow_up_notices)
+        for notice in turn.queued_follow_up_notices:
+            notice.disarm()
         detached = False
 
         def detach_notices() -> None:
@@ -464,7 +601,9 @@ class TurnDispatcher:
                 turn.facts.run_requester_id,
                 turn.room.room_id,
                 unanswered=prepared.handled_turn.source_event_ids,
-                or_routed=True,
+                # A steward that only routes this requester's messages runs no command of theirs.
+                or_routed=turn.command is None,
+                or_desktop_disconnect=self._desktop_disconnect_admission(turn),
             ) as allowed:
                 if not allowed:
                     return
@@ -479,9 +618,15 @@ class TurnDispatcher:
                 )
                 if dispatch_timing is not None:
                     dispatch_timing.mark("dispatch_plan_ready")
-                # Only a turn this agent or its team answers; a routed one gets its title from its responder.
-                if plan.response_action is not None and plan.response_action.kind in {"individual", "team"}:
-                    self._queue_prompt_summary(prepared)
+                action = plan.response_action
+                disposition = prepared.handled_turn.disposition_for()
+                if (
+                    not turn.facts.routed_event_ids
+                    and action is not None
+                    and action.kind in {"individual", "team"}
+                    and (disposition is None or disposition.fixed_reply is None)
+                ):
+                    self._queue_prompt_summary(prepared, action)
                 await self._apply_turn_plan(prepared, plan, take_claim=take_claim, detach_notices=detach_notices)
         finally:
             if held is not None:
@@ -489,14 +634,27 @@ class TurnDispatcher:
             if timing_scope_token is not None:
                 timing_scope_context.reset(timing_scope_token)
 
-    def _queue_prompt_summary(self, prepared: _PreparedTextDispatch) -> None:
+    @with_ai_policy_scope(
+        lambda *, self, _action, **_: entity_ai_policy_scope(
+            self.deps.runtime.config,
+            self.deps.agent_name,
+            _action.form_team.eligible_member_names if _action.form_team is not None else (),
+        ),
+    )
+    def _queue_prompt_summary(self, prepared: _PreparedTextDispatch, _action: ResponseAction) -> None:
         """Start a new thread's title once selected to respond, before execution can block."""
         turn = prepared.turn
         thread_id = prepared.dispatch.target.resolved_thread_id
-        if thread_id is None or not first_reply_reaches_first_threshold(self.deps.runtime.config):
+        if (
+            thread_id is None
+            or prepared.dispatch.envelope.origin.restrictions.no_tools
+            or not first_reply_reaches_first_threshold(self.deps.runtime.config)
+        ):
             return
         prompt: str | None
-        prompt_event_ids = turn.handled_turn.source_event_ids
+        prompt_event_ids = (
+            turn.handled_turn.source_event_ids if turn.handled_turn.is_coalesced else (turn.event.event_id,)
+        )
         routed_event_ids = turn.facts.routed_event_ids
         if routed_event_ids:
             unreadable = turn.payload.raw_audio_fallback or turn.event.source["content"].get(ROUTE_TOO_LARGE_KEY)
@@ -505,15 +663,23 @@ class TurnDispatcher:
             # The person's messages are titled as the thread shows them.
             prompt = None
             prompt_event_ids = routed_event_ids
+        elif thread_id not in prompt_event_ids:
+            split = _split_opening_prompt_summary_inputs(
+                prepared,
+                thread_id,
+                trusted_sender_ids=current_internal_sender_ids(self.deps.runtime.config, self.deps.runtime_paths),
+            )
+            if split is None:
+                return
+            prompt, prompt_event_ids = split
         elif turn.handled_turn.is_coalesced:
             coalesced = _coalesced_prompt_summary_inputs(turn, thread_id, prepared.dispatch.context.thread_history)
             if coalesced is None:
                 return
             prompt, prompt_event_ids = coalesced
-        elif thread_id != turn.event.event_id or turn.payload.raw_audio_fallback:
+        elif turn.payload.raw_audio_fallback:
             return
         else:
-            prompt_event_ids = (thread_id,)
             # A single-event turn has no coalescing wrapper or reply enrichment;
             # voice normalization has already replaced the audio filename with text.
             prompt = turn.event.body
@@ -538,6 +704,91 @@ class TurnDispatcher:
             owner=self.deps.runtime,
         )
 
+    async def _maybe_queue_passive_thread_summary(
+        self,
+        prepared: _PreparedTextDispatch,
+        *,
+        after_route: bool = False,
+    ) -> None:
+        """Title a live Matrix thread reply when the room steward has nobody to answer it."""
+        turn, dispatch = prepared.turn, prepared.dispatch
+        room, event = turn.room, turn.event
+        room_id = room.room_id
+        config, paths = self.deps.runtime.config, self.deps.runtime_paths
+        policy = self.deps.turn_policy
+        if (
+            not config.defaults.thread_summary_passive
+            or dispatch.envelope.origin.restrictions.no_tools
+            or not policy.is_room_steward(room_id)
+            or turn.command is not None
+            or (
+                (disposition := prepared.handled_turn.disposition_for()) is not None
+                and disposition.fixed_reply is not None
+            )
+            or turn.facts.sender_is_managed
+            or turn.facts.routed_event_ids
+            or dispatch.context.mentioned_agents
+        ):
+            return
+        event_info = EventInfo.from_event(event.source)
+        thread_id = event_info.thread_id
+        timestamp_ms = normalize_timestamp_ms(event.server_timestamp)
+        if (
+            not event_info.is_thread
+            or thread_id is None
+            or thread_id == event.event_id
+            or (
+                timestamp_ms is not None
+                and time.time() * 1000 - timestamp_ms > _PASSIVE_THREAD_SUMMARY_MAX_EVENT_AGE_MS
+            )
+        ):
+            return
+
+        # A successful handoff also returns None, but records its sources as answered.
+        source_ids = prepared.handled_turn.source_event_ids
+        # An active reply may belong to a different requester, so check before looking up candidates.
+        if (after_route and await self.deps.turn_store.handled_among(room_id, source_ids)) or any(
+            thread_id in bot.active_thread_ids_for_room(room_id)
+            for name, bot in self.deps.runtime.orchestrator.agent_bots.items()
+            if name != ROUTER_AGENT_NAME
+        ):
+            return
+        try:
+            available_responders = await policy.responder_candidates_for_room(room, dispatch.requester_user_id)
+        except ReplyMembershipPendingError:
+            return  # Unknown membership does not mean nobody will answer.
+        if available_responders and config.get_room_reply_mode(paths, room_id) != "mentions":
+            return
+
+        reader = self.deps.resolver.deps.conversation_reader
+        history = dispatch.context.thread_history if dispatch.target.source_thread_id == thread_id else None
+        if available_responders and history is None:
+            # Room-level dispatch context cannot prove who has replied in a native thread.
+            history = await read_countable_thread_history(reader, room_id, thread_id)
+        if available_responders and (history is None or get_agents_in_thread(history, config, paths, room_id=room_id)):
+            return
+
+        count_hint = None
+        if history is not None:
+            trusted_sender_ids = current_internal_sender_ids(config, paths)
+            count_hint = max(0, thread_summary_message_count_hint(history, trusted_sender_ids=trusted_sender_ids) - 1)
+        if should_queue_thread_summary(room_id, thread_id, config, paths, message_count_hint=count_hint):
+            create_background_task(
+                maybe_generate_thread_summary(
+                    self._client(),
+                    room_id,
+                    thread_id,
+                    config,
+                    paths,
+                    conversation_reader=reader,
+                    entity_name=self.deps.agent_name,
+                    membership_index=self.deps.runtime.agent_reply_memberships,
+                    delivered_response=None,
+                ),
+                name=f"passive_thread_summary_{room_id}_{thread_id}",
+                owner=self.deps.runtime,
+            )
+
     async def _with_routed_text(self, turn: PreparedTurn) -> PreparedTurn | None:
         """Return a routed turn with its steward's prompt, the route's text or its long-text file's, or None while unread."""
         if not turn.facts.routed_event_ids:
@@ -550,7 +801,16 @@ class TurnDispatcher:
             self.deps.logger.warning("Cannot read a route's prompt; its turn waits", event_id=turn.event.event_id)
             return None
         structured = content.get(ROUTE_PROMPT_STRUCTURED_KEY) is True
-        return replace(turn, event=replace(turn.event, body=body), current_prompt_is_structured=structured)
+        record = turn.handled_turn
+        if prompt_file and record.source_event_ids == (turn.event.event_id,) and len(turn.facts.routed_event_ids) == 1:
+            # Keep the full prompt only if redacting its one original can scrub all of it.
+            record = canonicalize_turn_record(record, source_event_prompts={turn.event.event_id: body})
+        return replace(
+            turn,
+            event=replace(turn.event, body=body),
+            handled_turn=record,
+            current_prompt_is_structured=structured,
+        )
 
     async def _prepare_text_dispatch(
         self,
@@ -586,16 +846,16 @@ class TurnDispatcher:
         event = prepared.turn.event
         visible_responses = self.deps.visible_responses
         if prepared.turn.command is not None:
-            # A steward that only routes this requester's messages runs no command of theirs.
-            command_owned = self.deps.turn_policy.can_reply_to_sender_in_room(
-                requester_user_id,
-                room.room_id,
-            ) and await self.deps.command_executor.execute_if_owned(
+            facts = prepared.turn.facts
+            command_owned = await self.deps.command_executor.execute_if_owned(
                 room=room,
                 event=event,
                 requester_user_id=requester_user_id,
-                acts_for_requester=prepared.turn.facts.acts_for_requester,
+                acts_for_requester=facts.acts_for_requester,
+                contact_owner_substituted=facts.contact_owner_substituted,
+                has_turn_restrictions=facts.restrictions.is_restricted,
                 command=prepared.turn.command,
+                plugins=facts.command_plugins,
                 dispatch=prepared.dispatch,
                 handled_turn=prepared.handled_turn,
             )
@@ -606,6 +866,8 @@ class TurnDispatcher:
         may_be_superseded = (
             prepared.dispatch.envelope.origin.may_be_superseded_by_newer_requester_turn
             and prepared.handled_turn.sources_all_from_requester(requester_user_id)
+            # A later prompt cannot stand in for an authored goal change before admission applies it.
+            and prepared.dispatch.source_disposition not in {SourceDisposition.GOAL, SourceDisposition.GOAL_RESUME}
             # A later turn's history shows a voice message only as a file: its transcript is posted,
             # and read, only by the turn that answers it.
             and not (prepared.turn.payload.voice_transcript or prepared.turn.payload.raw_audio_fallback)
@@ -632,6 +894,7 @@ class TurnDispatcher:
                 classify=partial(self.deps.ingress.classify_source, room_id=room.room_id),
                 is_handled=partial(self.deps.turn_store.handled_among, room.room_id),
                 for_another_participant=partial(self._for_another_participant, room),
+                has_command_claim=partial(self.deps.turn_policy.has_command_claim, room.room_id),
                 logger=self.deps.logger,
             )
             if may_be_superseded and not newer_turn_found:
@@ -671,14 +934,15 @@ class TurnDispatcher:
         visible_responses = self.deps.visible_responses
         if plan.kind == "ignore":
             await visible_responses.settle_source_events_ignored(prepared.handled_turn)
+            await self._maybe_queue_passive_thread_summary(prepared)
             return
         message_attachment_ids, trusted_attachment_ids, route_extra_content = _attachment_parts(prepared)
         if plan.kind == "route":
             local_action = await self._execute_route_plan(prepared, route_extra_content or None)
             if local_action is None:
+                await self._maybe_queue_passive_thread_summary(prepared, after_route=True)
                 return
             response_action = local_action
-            self._queue_prompt_summary(prepared)
         else:
             assert plan.response_action is not None
             response_action = plan.response_action
@@ -688,6 +952,7 @@ class TurnDispatcher:
         # Orderly shutdown has closed task ownership, so no response is planned after it.
         if self.deps.runtime.phase is RunPhase.SHUTTING_DOWN:
             raise ResponseAdmissionRefusedError
+        # Keep a configured team's scope even if its execution action rejects because a member is unavailable.
         response_history_scope = (
             self.deps.turn_store.response_history_scope(
                 response_action,
@@ -696,6 +961,11 @@ class TurnDispatcher:
             if response_action.kind in {"individual", "team"}
             else None
         )
+        response_action = self.deps.turn_policy.effective_response_action(response_action)
+        disposition = prepared.handled_turn.disposition_for()
+        fixed = response_action.kind == "reject" or (disposition is not None and disposition.fixed_reply is not None)
+        if plan.kind == "route" and not fixed:
+            self._queue_prompt_summary(prepared, response_action)
 
         payload_inputs = DispatchPayloadInputs(
             message_attachment_ids=tuple(message_attachment_ids),
@@ -704,45 +974,89 @@ class TurnDispatcher:
             raw_audio_fallback=prepared.turn.payload.raw_audio_fallback is True,
             voice_transcript=prepared.turn.payload.voice_transcript is True,
         )
+        routed_media = (
+            prepared.turn.event.source.get(ROUTE_HAS_MEDIA_KEY) if prepared.turn.facts.router_relay else False
+        )
+        has_media = payload_inputs.has_media or payload_inputs.voice_transcript
         handled_turn = self.deps.turn_store.attach_response_context(
             prepared.handled_turn,
             history_scope=response_history_scope,
             conversation_target=prepared.dispatch.target,
+            has_media=True if has_media else routed_media if isinstance(routed_media, bool) else None,
         )
         pending_turn = await self.deps.turn_store.record_pending_turn(handled_turn)
         if pending_turn is None or await visible_responses.settle_deleted_sources(pending_turn, room_id=room.room_id):
             return
-        handled_turn = pending_turn.record
+        await self._handoff_pending_response(
+            prepared,
+            response_action,
+            payload_inputs,
+            pending_turn.record,
+            fixed=fixed,
+            take_claim=take_claim,
+            detach_notices=detach_notices,
+        )
+
+    async def _handoff_pending_response(
+        self,
+        prepared: _PreparedTextDispatch,
+        response_action: ResponseAction,
+        payload_inputs: DispatchPayloadInputs,
+        handled_turn: TurnRecord,
+        *,
+        fixed: bool,
+        take_claim: Callable[[], TurnClaim],
+        detach_notices: Callable[[], None],
+    ) -> None:
+        """Transfer a stored turn's claim and notices to its runner-owned response task."""
+        turn = prepared.turn
+        routed = bool(turn.facts.routed_event_ids)
         publish_voice = (
             partial(self._publish_voice_transcripts, prepared, handled_turn)
-            if response_history_scope is not None and prepared.turn.payload.voice_transcript
+            if payload_inputs.voice_transcript and (not fixed or routed) and response_action.kind != "reject"
             else None
         )
-        # An adaptive agent's plan only invites it to decide: it posts once its participation approves the reply.
-        if publish_voice is not None and response_action.participation is None:
-            await publish_voice()
+        # Adaptive replies echo on approval. Routed replies without a gate wait for the locked revision:
+        # an edit can switch between a fixed reply and a model response.
+        ungated_voice = publish_voice if response_action.participation is None else None
+        if not routed and ungated_voice is not None:
+            await ungated_voice()
 
-        # The inbox handoff is complete once the runner takes the conversation's
-        # response lock; the response itself keeps running on a runner-owned task.
-        own_notices = prepared.turn.notices
-        response_started = asyncio.Event()
+        async def on_model_response_selected() -> None:
+            self._queue_prompt_summary(prepared, response_action)
+            if ungated_voice is not None:
+                await ungated_voice()
+
+        # Room-scope roots share a batching lane, not necessarily a conversation.
+        # Once queued on their thread lock, let other roots proceed. A lane for one
+        # conversation still waits for lock acquisition before planning its next turn.
+        handoff_on_reservation = (
+            turn.coalescing_key.thread_id is None and prepared.dispatch.target.resolved_thread_id is not None
+        )
+        own_notices = turn.notices
+        handed_off = asyncio.Event()
         response_task = self.deps.response_runner.inbox.track_inbox_response(
             self._execute_response_action(
-                room,
-                prepared.turn.event,
+                turn.room,
+                turn.event,
                 prepared.dispatch,
                 response_action,
                 payload_inputs,
                 dispatch_started_at=prepared.dispatch_started_at,
                 handled_turn=handled_turn,
                 matrix_run_metadata=self.deps.turn_store.build_run_metadata(handled_turn),
-                on_lifecycle_lock_acquired=response_started.set,
-                on_participation_approved=publish_voice,
-                reconcile_visible_response=pending_turn.resumes_response,
+                on_lifecycle_reserved=handed_off.set if handoff_on_reservation else None,
+                on_lifecycle_lock_acquired=None if handoff_on_reservation else handed_off.set,
+                on_participation_approved=publish_voice if response_action.participation is not None else None,
+                human_route=turn.facts.human_route,
+                mention_names=turn.facts.mention_names,
+                on_model_response_selected=on_model_response_selected
+                if routed and response_action.kind in {"individual", "team"}
+                else None,
                 notices=own_notices,
             ),
-            name=f"inbox_response:{prepared.turn.event.event_id}",
-            room_id=room.room_id,
+            name=f"inbox_response:{turn.event.event_id}",
+            room_id=turn.room.room_id,
             recovery_proof_ready=lambda: self.deps.turn_store.response_recovery_ready(handled_turn),
             # The claim moves to the response task, which releases it when it ends. If this dispatch is
             # cancelled while waiting for the lifecycle lock, it must not reopen the source meanwhile.
@@ -756,18 +1070,15 @@ class TurnDispatcher:
         if own_notices:
             response_task.add_done_callback(lambda _task, held=own_notices: _release_notices(held))
         detach_notices()
-        started_wait = asyncio.ensure_future(response_started.wait())
+        handoff_wait = asyncio.create_task(handed_off.wait())
         try:
-            await asyncio.wait({started_wait, response_task}, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait({handoff_wait, response_task}, return_when=asyncio.FIRST_COMPLETED)
         finally:
-            started_wait.cancel()
-        # Surface pre-lock failures to the caller's containment; post-lock
-        # failures (including a fast failure racing the FIRST_COMPLETED wait)
-        # belong to the runner-owned task. Pre-lock CANCELLATION is
-        # deliberately NOT surfaced: this coroutine was not itself cancelled,
-        # and re-raising CancelledError here would corrupt the gate drain's
-        # own cancellation state.
-        if response_task.done() and not response_task.cancelled() and not response_started.is_set():
+            handoff_wait.cancel()
+        # Surface failures before readiness to the gate; later failures belong
+        # to the inbox even if they race FIRST_COMPLETED. Cancellation of the
+        # inbox task is not cancellation of the gate drain.
+        if response_task.done() and not response_task.cancelled() and not handed_off.is_set():
             response_task.result()
 
     async def _publish_voice_transcripts(self, prepared: _PreparedTextDispatch, handled_turn: TurnRecord) -> None:
@@ -818,11 +1129,12 @@ class TurnDispatcher:
                     prepared.dispatch.target.resolved_thread_id,
                     message=turn.event.body if turn.media_events else None,
                     requester_user_id=prepared.dispatch.requester_user_id,
+                    restrictions=turn.facts.restrictions,
+                    command_event_ids=prepared.dispatch.context.command_event_ids,
+                    requires_model_history_refresh=prepared.dispatch.context.requires_model_history_refresh,
                     extra_content=extra_content,
                     media_events=list(turn.media_events) or None,
-                    handled_turn=None
-                    if ids in ((), (turn.event.event_id,), (route_event.event_id,))
-                    else prepared.handled_turn,
+                    handled_turn=prepared.handled_turn,
                     prompt_is_structured=turn.current_prompt_is_structured,
                     mid_turn_mode=prepared.dispatch.mid_turn_mode,
                 )
@@ -846,10 +1158,17 @@ class TurnDispatcher:
             classify=partial(self.deps.ingress.classify_source, room_id=room.room_id),
             is_handled=partial(self.deps.turn_store.handled_among, room.room_id),
             for_another_participant=partial(self._for_another_participant, room),
+            has_command_claim=partial(self.deps.turn_policy.has_command_claim, room.room_id),
             logger=self.deps.logger,
         )
 
-    async def _for_another_participant(self, room: nio.MatrixRoom, event_id: str, source: Mapping[str, object]) -> bool:
+    async def _for_another_participant(
+        self,
+        room: nio.MatrixRoom,
+        event_id: str,
+        source: Mapping[str, object],
+        facts: IngressFacts,
+    ) -> bool:
         """Return whether a message may be for other agents or people only, so this agent may never answer it.
 
         A voice message is judged by the transcript ingress stored for this agent;
@@ -865,6 +1184,9 @@ class TurnDispatcher:
             self.deps.runtime.config,
             self.deps.runtime_paths,
             room=room,
+            requester_user_id=facts.run_requester_id,
+            membership_index=self.deps.runtime.agent_reply_memberships,
+            trust_skip_mentions=facts.sender_is_managed,
         )
         if mentions is None:
             return isinstance(content, dict) and is_matrix_media_msgtype(
@@ -947,6 +1269,11 @@ class TurnDispatcher:
         await self.deps.visible_responses.settle_source_events_ignored(handled_turn)
         return True
 
+    def _desktop_disconnect_admission(self, turn: PreparedTurn) -> Callable[[], Awaitable[bool]] | None:
+        if turn.command is None:
+            return None
+        return partial(self.deps.ingress.can_disconnect_own_desktop, turn.room, turn.facts, turn.command)
+
     async def _message_received_hook_settles_turn(
         self,
         *,
@@ -954,6 +1281,7 @@ class TurnDispatcher:
         envelope: MessageEnvelope,
         handled_turn: TurnRecord,
         routed: bool,
+        or_desktop_disconnect: Callable[[], Awaitable[bool]] | None = None,
     ) -> bool:
         """Run the authorized ingress hook and settle when it blocks dispatch."""
         hooks_start = time.monotonic()
@@ -962,10 +1290,11 @@ class TurnDispatcher:
             room.room_id,
             unanswered=handled_turn.source_event_ids,
             or_routed=True,
+            or_desktop_disconnect=or_desktop_disconnect,
         ) as allowed:
             if not allowed:
                 return True
-            # A steward that only routes this requester's messages runs none of its own hooks on them.
+            # Routing and revoking a Desktop pairing grant neither chat access nor access to its hooks.
             suppressed = self.deps.turn_policy.can_reply_to_sender_in_room(
                 envelope.requester_id,
                 room.room_id,
@@ -1060,6 +1389,7 @@ class TurnDispatcher:
             envelope=envelope,
             handled_turn=handled_turn,
             routed=bool(facts.routed_event_ids),
+            or_desktop_disconnect=self._desktop_disconnect_admission(turn),
         ):
             return None
 
@@ -1096,7 +1426,34 @@ class TurnDispatcher:
             source_thread_id=EventInfo.from_event(event.source).thread_id,
             scheduled_history_budget=_scheduled_history_budget_for_dispatch(event, origin.intent),
             scheduled_model=_scheduled_model_for_dispatch(event, origin.intent),
+            source_disposition=handled_turn.disposition_for(),
         )
+
+    async def _commit_routed_edit(
+        self,
+        record: TurnRecord,
+        event_id: str,
+        *,
+        prompt: str,
+        revision: SourceEventRevision,
+        disposition: SourceDisposition | None,
+    ) -> dict[str, Any] | None:
+        store = self.deps.turn_store
+        await store.record_edit(
+            record,
+            edited_event_id=event_id,
+            prompt=prompt,
+            revision=revision,
+            disposition=disposition,
+        )
+        current = await store.get_turn_record(record.source_event_ids[0])
+        if (
+            current is None
+            or (current.source_event_revisions or {}).get(record.prompt_source_event_id(event_id)) != revision
+        ):
+            msg = "Routed edit changed before locked response preparation"
+            raise RevisionSnapshotChangedError(msg)
+        return store.build_run_metadata(current)
 
     async def _execute_response_action(
         self,
@@ -1109,13 +1466,15 @@ class TurnDispatcher:
         dispatch_started_at: float,
         handled_turn: TurnRecord,
         matrix_run_metadata: dict[str, Any] | None = None,
+        on_lifecycle_reserved: Callable[[], None] | None = None,
         on_lifecycle_lock_acquired: Callable[[], None] | None = None,
         on_participation_approved: Callable[[], Awaitable[None]] | None = None,
-        reconcile_visible_response: bool = False,
+        human_route: bool = False,
+        mention_names: tuple[str, ...] = (),
+        on_model_response_selected: Callable[[], Awaitable[None]] | None = None,
         notices: tuple[QueuedHumanNoticeReservation, ...] = (),
     ) -> None:
-        """Execute one final response path for a prepared dispatch action."""
-        action = self.deps.turn_policy.effective_response_action(action)
+        """Execute one final response path for the resolved dispatch action."""
         dispatch_timing = get_dispatch_pipeline_timing(event.source)
         if dispatch_timing is not None:
             dispatch_timing.note(response_action_kind=action.kind)
@@ -1129,33 +1488,6 @@ class TurnDispatcher:
             reply_to_event_id=event.event_id,
             correlation_id=dispatch.correlation_id,
         ):
-            if action.kind == "reject":
-                assert action.rejection_message is not None
-                response_event_id = (
-                    await self.deps.visible_responses.recovered_response_event_id(
-                        handled_turn,
-                        room_id=dispatch.target.room_id,
-                    )
-                    if reconcile_visible_response
-                    else None
-                )
-                response_event_id = await self.deps.visible_responses.deliver_recoverable_text(
-                    handled_turn,
-                    target=dispatch.target,
-                    response_text=action.rejection_message,
-                    # One rejection, then the turn is terminal, so this send
-                    # satisfies the outbox's once-per-(turn, stage) rule.
-                    recovered_response_event_id=response_event_id,
-                )
-                await self.deps.turn_store.record_responded_turn(
-                    canonicalize_turn_record(handled_turn, response_event_id=response_event_id),
-                )
-                if dispatch_timing is not None and response_event_id is not None:
-                    dispatch_timing.mark_first_visible_reply("final", substantive=True)
-                    dispatch_timing.mark("response_complete")
-                    dispatch_timing.emit_summary(self.deps.logger, outcome="reject")
-                return
-
             if not dispatch.context.am_i_mentioned:
                 self.deps.logger.info("Will respond to unmentioned turn")
 
@@ -1166,43 +1498,45 @@ class TurnDispatcher:
 
             self.deps.logger.info("Processing", event_id=event.event_id)
             current_timestamp_ms = normalize_timestamp_ms(event.server_timestamp)
-            target_member_names: tuple[str, ...] | None = None
-            team_mode: TeamMode | None = None
             turn_id = uuid4().hex
-            if action.kind == "team":
-                assert action.form_team is not None
-                assert action.form_team.mode is not None
-                target_member_names = action.form_team.eligible_member_names
-                if action.form_team.intent is not TeamIntent.CONFIGURED_TEAM and event.body:
-                    with bot_judgment_observation(
-                        self.deps.ingress_hook_runner.hook_context,
-                        correlation_id=dispatch.correlation_id,
-                        room_id=dispatch.target.room_id,
-                        thread_id=dispatch.target.resolved_thread_id,
-                        turn_id=turn_id,
-                    ):
-                        team_mode = await select_ad_hoc_team_mode(
-                            event.body,
-                            action.form_team.eligible_member_names,
-                            self.deps.runtime.config,
-                            self.deps.runtime_paths,
-                            fallback_mode=TeamMode.COLLABORATE if dispatch.routed_team else action.form_team.mode,
-                        )
-            payload_preparation = ResponsePayloadPreparation(
-                dispatch=dispatch,
-                prompt=event.body,
-                action_kind=action.kind,
-                payload_inputs=payload_inputs,
-                target_member_names=target_member_names,
-                dispatch_started_at=dispatch_started_at,
-                context_ready_monotonic=context_ready_monotonic,
-                routed_revision=event.source.get("content", {}).get(ROUTE_REVISION_KEY),
+            team = action.form_team if action.kind == "team" else None
+            route_ids = tuple(event.source.get(ROUTE_EVENT_TYPE, ()))
+            prompt = event.body
+            routed_revision = event.source.get("content", {}).get(ROUTE_REVISION_KEY)
+            commit_routed_edit = None
+            if len(route_ids) == 1 and handled_turn.turn_key is not None:
+                source_id = handled_turn.prompt_source_event_id(route_ids[0])
+                prompt = (handled_turn.source_event_prompts or {}).get(source_id, "")
+                if selected := (handled_turn.source_event_revisions or {}).get(source_id):
+                    routed_revision = list(selected)
+                commit_routed_edit = partial(self._commit_routed_edit, handled_turn, route_ids[0])
+            too_large = bool(route_ids and event.source["content"].get(ROUTE_TOO_LARGE_KEY))
+            payload_preparation = (
+                None
+                if action.kind == "reject" and (not route_ids or too_large)
+                else ResponsePayloadPreparation(
+                    dispatch=dispatch,
+                    room=room,
+                    prompt=prompt,
+                    action_kind=action.kind,
+                    payload_inputs=payload_inputs,
+                    target_member_names=team.eligible_member_names if team is not None else None,
+                    dispatch_started_at=dispatch_started_at,
+                    context_ready_monotonic=context_ready_monotonic,
+                    routed_revision=routed_revision,
+                    human_route=human_route,
+                    commit_routed_edit=commit_routed_edit,
+                    on_model_response_selected=on_model_response_selected,
+                    select_team_mode=team is not None and team.intent is not TeamIntent.CONFIGURED_TEAM,
+                )
             )
 
             response_request = ResponseRequest(
                 thread_history=dispatch.context.thread_history,
                 member_display_names=room_member_display_names(room),
-                prompt=event.body,
+                prompt=prompt,
+                mention_names=mention_names,
+                disposition=None if too_large else handled_turn.disposition_for(),
                 sources=ResponseSources(
                     pending_event_ids=tuple(
                         dict.fromkeys((event.event_id, *handled_turn.source_event_ids)),
@@ -1210,7 +1544,7 @@ class TurnDispatcher:
                     logical_source_event_ids=handled_turn.source_event_ids,
                     discovery_event_ids=handled_turn.discovery_event_ids,
                 ),
-                prompt_source_event_ids=tuple(event.source.get(ROUTE_EVENT_TYPE, ())),
+                prompt_source_event_ids=route_ids,
                 user_id=dispatch.requester_user_id,
                 # A replay finds the reply its earlier attempt left through the reply's records.
                 response_envelope=dispatch.envelope,
@@ -1220,6 +1554,7 @@ class TurnDispatcher:
                 requires_model_history_refresh=dispatch.context.requires_model_history_refresh,
                 scheduled_history_budget=dispatch.scheduled_history_budget,
                 scheduled_model=dispatch.scheduled_model,
+                silent_schedule=_silent_run_source(event, dispatch, handled_turn.source_event_ids, route_ids),
                 participation=action.participation,
                 on_participation_approved=on_participation_approved,
                 payload_preparation=payload_preparation,
@@ -1227,6 +1562,7 @@ class TurnDispatcher:
                 current_prompt_is_structured=dispatch.current_prompt_is_structured,
                 mid_turn_mode=dispatch.mid_turn_mode,
                 pipeline_timing=dispatch_timing,
+                on_lifecycle_reserved=on_lifecycle_reserved,
                 on_lifecycle_lock_acquired=on_lifecycle_lock_acquired,
                 notices=notices,
                 prepare_source_turn=lambda history: self.deps.turn_store.prepare_pending_response_source(
@@ -1235,11 +1571,6 @@ class TurnDispatcher:
                     thread_history=history,
                 ),
             )
-            fate = await run_response_action(
-                self.deps.response_runner,
-                response_request,
-                action,
-                team_mode=team_mode,
-            )
+            fate = await run_response_action(self.deps.response_runner, response_request, action)
             # A reply's records settle the sources it took and record the turn answered; the rest settle here.
             await self.deps.visible_responses.settle_turn_fate(fate, handled_turn, room_id=dispatch.target.room_id)

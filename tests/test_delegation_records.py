@@ -28,10 +28,10 @@ from mindroom.delegation.records import (
     DelegationRecordOwner,
 )
 from mindroom.delegation.state import SubagentPersona
-from mindroom.private_storage.private_instance_identity import private_instances_for_agent
+from mindroom.private_storage.private_instance_identity_store import private_instances_for_agent
 from mindroom.redaction import REDACTED
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-from tests.conftest import test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -83,6 +83,22 @@ async def test_interrupted_event_publication_preserves_committed_log(
     assert [event["sequence"] for event in events] == [1, 2, 3]
     assert [event["data"].get("content") for event in events[:2]] == [None, "Resumed"]
     assert _read_json(_record_dir(handle) / "run.json")["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_finish_settles_a_record_with_a_malformed_started_at(tmp_path: Path) -> None:
+    """An invalid audit timestamp does not interfere with the committed delegation outcome."""
+    owner = DelegationRecordOwner(_config(), test_runtime_paths(tmp_path))
+    handle = await _start(owner)
+    state_path = handle.state_dir / "state.json"
+    state = _read_json(state_path)
+    state["run"]["started_at"] = "not an ISO timestamp"
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+
+    await owner.finish(handle, status="completed")
+
+    assert _read_json(_record_dir(handle) / "run.json")["status"] == "completed"
+    assert _read_events(_record_dir(handle) / "events.jsonl")[-1]["kind"] == "delegation_finished"
 
 
 @pytest.mark.asyncio

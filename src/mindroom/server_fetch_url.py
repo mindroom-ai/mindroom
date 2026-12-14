@@ -17,6 +17,15 @@ from httpcore._backends.base import SOCKET_OPTION  # noqa: TC002
 from httpx._config import DEFAULT_LIMITS, create_ssl_context
 from httpx._types import CertTypes  # noqa: TC002
 
+__all__ = [
+    "ServerFetchAsyncHTTPTransport",
+    "ServerFetchUrlError",
+    "connect_validated_async",
+    "is_loopback_url_target",
+    "validate_server_fetch_url",
+    "validated_connect_addresses",
+]
+
 _ALLOWED_SCHEMES = frozenset({"http", "https"})
 _GENERIC_DENY_MESSAGE = "URL is not allowed for server-side fetching"
 _LOCAL_HOSTNAMES = frozenset({"localhost", "localhost.localdomain"})
@@ -97,6 +106,43 @@ def _ip_address_from_host(host: str) -> _IPAddress | None:
         return None
 
 
+def _unmapped_ip_address(address: _IPAddress) -> _IPAddress:
+    """Return the embedded IPv4 address for IPv4-mapped IPv6 literals, otherwise ``address``."""
+    return (address.ipv4_mapped or address) if isinstance(address, ipaddress.IPv6Address) else address
+
+
+def _is_loopback_hostname(hostname: str) -> bool:
+    """Return whether ``hostname`` is ``localhost`` or a valid ``*.localhost`` subdomain."""
+    host = hostname.rstrip(".").lower()
+    if not host or "%" in host:
+        return False
+    try:
+        ascii_host = host.encode("idna").decode("ascii")
+    except UnicodeError:
+        return False
+    return ascii_host == "localhost" or ascii_host.endswith(".localhost")
+
+
+def is_loopback_url_target(url: str) -> bool:
+    """Return whether ``url`` is an HTTP(S) URL targeting ``localhost``, ``*.localhost``, or a loopback IP literal."""
+    try:
+        parsed = urlsplit(url.strip())
+        if parsed.scheme.lower() not in _ALLOWED_SCHEMES:
+            return False
+        hostname = parsed.hostname
+    except ValueError:
+        return False
+    if hostname is None:
+        return False
+    host = hostname.rstrip(".").lower()
+    if not host or "%" in host:
+        return False
+    direct_address = _ip_address_from_host(host)
+    if direct_address is not None:
+        return _unmapped_ip_address(direct_address).is_loopback
+    return _is_loopback_hostname(host)
+
+
 def _is_local_hostname(host: str) -> bool:
     """Return whether a hostname is local-only by convention."""
     return host in _LOCAL_HOSTNAMES or host.endswith((".localhost", ".local"))
@@ -132,14 +178,14 @@ def _validate_ip_address(
     address: _IPAddress,
     *,
     allow_private_networks: bool,
-    allow_loopback: bool = False,
+    allow_loopback: bool | None = None,
     private_networks: tuple[_IPNetwork, ...] = (),
 ) -> None:
     """Reject addresses that are unsafe for the selected fetch policy.
 
     A private address inside one of `private_networks` is allowed, unless it or an address it embeds is loopback.
     """
-    unmapped_address = (address.ipv4_mapped or address) if isinstance(address, ipaddress.IPv6Address) else address
+    unmapped_address = _unmapped_ip_address(address)
     if allow_loopback and unmapped_address.is_loopback:
         return
     checked_addresses = (address, *_embedded_ipv4_addresses(address))
@@ -148,6 +194,8 @@ def _validate_ip_address(
             _deny("metadata_address")
 
         if checked_address.is_loopback and allow_private_networks:
+            if allow_loopback is False:
+                _deny("private_address")
             continue
 
         if (
@@ -218,7 +266,7 @@ def _validated_host_addresses(
     scheme: str,
     allow_private_networks: bool,
     resolve_hostnames: bool,
-    allow_loopback: bool = False,
+    allow_loopback: bool | None = None,
     private_networks: tuple[_IPNetwork, ...] = (),
     resolve_lan_names: bool = False,
 ) -> list[_IPAddress]:
@@ -238,7 +286,9 @@ def _validated_host_addresses(
     if _is_metadata_hostname(ascii_host):
         _deny("metadata_hostname")
 
-    loopback_hostname = ascii_host == "localhost" or ascii_host.endswith(".localhost")
+    loopback_hostname = _is_loopback_hostname(ascii_host)
+    if loopback_hostname and allow_loopback is False:
+        _deny("private_hostname")
     allowed = allow_private_networks or (resolve_lan_names and ascii_host.endswith(".local"))
     if _is_local_hostname(ascii_host) and not (allowed or (allow_loopback and loopback_hostname)):
         _deny("private_hostname")
@@ -247,13 +297,15 @@ def _validated_host_addresses(
 
     addresses = _resolve_host_addresses(ascii_host, port=port, scheme=scheme)
     for address in addresses:
-        local_address = (address.ipv4_mapped or address) if isinstance(address, ipaddress.IPv6Address) else address
+        local_address = _unmapped_ip_address(address)
         if allow_loopback and loopback_hostname and not local_address.is_loopback:
             _deny("private_hostname")
         _validate_ip_address(
             address,
             allow_private_networks=allow_private_networks,
-            allow_loopback=allow_loopback,
+            # Only a loopback name gets the loopback-only exception. Private browsing still allows
+            # DNS aliases for loopback unless loopback was explicitly disabled.
+            allow_loopback=None if allow_loopback and not loopback_hostname else allow_loopback,
             private_networks=private_networks,
         )
     return addresses
@@ -264,7 +316,7 @@ def _validate_server_fetch_url(
     *,
     allow_private_networks: bool,
     resolve_hostnames: bool,
-    allow_loopback: bool = False,
+    allow_loopback: bool | None = None,
     private_networks: tuple[_IPNetwork, ...] = (),
 ) -> str:
     """Validate a server-fetch URL, optionally resolving hostnames immediately."""
@@ -298,14 +350,15 @@ def validate_server_fetch_url(
     url: str,
     *,
     allow_private_networks: bool = False,
-    allow_loopback: bool = False,
+    allow_loopback: bool | None = None,
     resolve_hostnames: bool = True,
     private_networks: tuple[_IPNetwork, ...] = (),
 ) -> str:
     """Validate that a URL is safe for a server-side HTTP(S) request.
 
     Callers that validate the dialed address at connect time may skip hostname resolution here.
-    A private address inside `private_networks` is allowed; loopback and metadata addresses never are.
+    A private address inside `private_networks` is allowed, but that list never grants loopback access.
+    Omitting `allow_loopback` lets `allow_private_networks` cover loopback; explicitly passing `False` denies it.
     """
     return _validate_server_fetch_url(
         url,
@@ -321,14 +374,15 @@ def validated_connect_addresses(
     *,
     port: int,
     allow_private_networks: bool,
-    allow_loopback: bool = False,
+    allow_loopback: bool | None = None,
     private_networks: tuple[_IPNetwork, ...] = (),
     resolve_lan_names: bool = False,
 ) -> list[_IPAddress]:
     """Resolve and validate the addresses used for an actual TCP connection.
 
     Private addresses are refused unless `allow_private_networks` is set or they fall inside `private_networks`,
-    which never opens loopback or metadata addresses.
+    which never opens loopback or metadata addresses. An explicit `allow_loopback=False` excludes loopback
+    even when private networks are allowed.
     """
     return _validated_host_addresses(
         host,

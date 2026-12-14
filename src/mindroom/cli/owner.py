@@ -5,6 +5,8 @@ from __future__ import annotations
 from mindroom.constants import OWNER_MATRIX_USER_ID_PLACEHOLDER
 from mindroom.matrix.identity import parse_current_matrix_user_id
 
+__all__ = ["parse_owner_matrix_user_id", "replace_owner_placeholders_in_text"]
+
 
 def parse_owner_matrix_user_id(raw_value: object) -> str | None:
     """Parse an optional owner Matrix user ID in the current user ID grammar."""

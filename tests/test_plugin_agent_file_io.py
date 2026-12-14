@@ -19,12 +19,13 @@ from mindroom.tool_system.toolkit_builder import build_agent_toolkit
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
 from tests.agent_tool_helpers import call_entrypoint, toolkit_offers
 from tests.api.sandbox_runner_support import execute_call
-from tests.conftest import publish_test_plugins
+from tests.support.plugins import publish_test_plugins
 
 if TYPE_CHECKING:
     from mindroom.config.models import FileAccess
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.tool_function import ToolFunction
+    from mindroom.workers.protocol import ExecuteResponse
 
 # The example tool of docs/plugins.md's "Agent files" section, which imports only the supported plugin surface.
 _AGENT_FILES_EXAMPLE = re.search(
@@ -106,7 +107,7 @@ async def test_plugin_tool_reads_back_a_home_path_it_wrote(
     file_access: FileAccess,
     outside_written: bool,
 ) -> None:
-    """Writing and reading resolve `~` alike, so a note saved under the home directory reads back from there."""
+    """Writing and reading resolve `~` alike: unrestricted expands HOME, workspace keeps `~` literal."""
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
@@ -116,13 +117,12 @@ async def test_plugin_tool_reads_back_a_home_path_it_wrote(
         await call_entrypoint(save_note, path="~/note.md", text="From home")
         assert (home / "note.md").read_text() == "From home"
         assert await call_entrypoint(read_note, path="~/note.md") == "From home"
+        assert not (workspace / "~").exists()
     else:
-        with pytest.raises(ValueError, match="outside base_dir"):
-            await call_entrypoint(save_note, path="~/note.md", text="From home")
-        with pytest.raises(ValueError, match="inside the agent workspace"):
-            await call_entrypoint(read_note, path="~/note.md")
+        await call_entrypoint(save_note, path="~/note.md", text="From workspace")
+        assert (workspace / "~" / "note.md").read_text() == "From workspace"
+        assert await call_entrypoint(read_note, path="~/note.md") == "From workspace"
         assert not (home / "note.md").exists()
-    assert not (workspace / "~").exists()
 
 
 @pytest.mark.asyncio
@@ -165,7 +165,7 @@ async def test_plugin_tool_writes_and_reads_agent_files_in_a_worker(
     """A worker gives the tool the agent's workspace there and the agent's file_access from the request's config."""
     config, runtime_paths = _notes_runtime(tmp_path, file_access)
 
-    async def call(function_name: str, **kwargs: str) -> sandbox_runner_module.ExecuteResponse:
+    async def call(function_name: str, **kwargs: str) -> ExecuteResponse:
         request = execute_call(
             runtime_paths,
             config,

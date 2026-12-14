@@ -3,250 +3,279 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
+from mindroom.desktop.accessibility import (
+    PRIMARY_SCREEN_APP_ID,
+    AccessibilityError,
+    BoundedBackoff,
+    app_access_refusal,
+    matches_wait_condition,
+)
 from mindroom.desktop.command_parameters import (
     optional_int_parameter,
     optional_str_parameter,
-    reject_unexpected_parameters,
-    required_int_parameter,
     required_str_parameter,
 )
-from mindroom.desktop.input import normalize_key_chord
-from mindroom.desktop.protocol import DesktopProtocolError
+from mindroom.desktop.os_safety import UserInterruptedError
+from mindroom.desktop.protocol import (
+    DESKTOP_SEMANTIC_CONTROL_ACTIONS,
+    MAX_BATCH_STEP_WAIT_MS,
+    DesktopProtocolError,
+    desktop_wait_state,
+    normalize_gui_control_action,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
+    from mindroom.desktop.accessibility import AccessibilityState, InputDestination
+    from mindroom.desktop.os_safety import AppAccessRefusal
     from mindroom.desktop.protocol import DesktopAction, DesktopCommand
     from mindroom.desktop.provider import DesktopProvider
 
-_SEMANTIC_CONTROL_ACTIONS = frozenset({"click_element", "set_value", "scroll_element", "perform_action"})
+__all__ = ["execute_batch_step", "execute_fallback_control", "execute_semantic_control"]
+
+_GUI_COMMAND_ENVELOPE_KEYS = frozenset({"app", "state_id"})
+_BATCH_WAIT_FOR_BACKOFF_SECONDS = (0.05, 0.1, 0.15, 0.25)
+
+
+def _drop_default_click_options(args: dict[str, object]) -> None:
+    if args.get("click_count") == 1:
+        args.pop("click_count")
+    if args.get("modifiers") == []:
+        args.pop("modifiers")
 
 
 async def execute_semantic_control(
     provider: DesktopProvider,
     command: DesktopCommand,
     *,
-    app_id: str,
-    state_id: str,
+    destination: InputDestination,
+    allow_value_change: bool = False,
+    is_interrupted: Callable[[], bool] | None = None,
 ) -> None:
     """Run one accessibility action on an element of the observed app state."""
-    parameters = command.parameters
-    if command.action == "click_element":
-        reject_unexpected_parameters(parameters, allowed=frozenset({"app", "state_id", "element_index"}))
-        await asyncio.to_thread(
-            provider.click_element,
-            app_id=app_id,
-            state_id=state_id,
-            element_index=required_int_parameter(parameters, "element_index"),
-        )
-    elif command.action == "set_value":
-        reject_unexpected_parameters(
-            parameters,
-            allowed=frozenset({"app", "state_id", "element_index", "value"}),
-        )
-        await asyncio.to_thread(
-            provider.set_value,
-            app_id=app_id,
-            state_id=state_id,
-            element_index=required_int_parameter(parameters, "element_index"),
-            value=required_str_parameter(parameters, "value", allow_empty=True),
-        )
-    elif command.action == "scroll_element":
-        reject_unexpected_parameters(
-            parameters,
-            allowed=frozenset({"app", "state_id", "element_index", "direction", "pages"}),
-        )
-        await asyncio.to_thread(
-            provider.scroll_element,
-            app_id=app_id,
-            state_id=state_id,
-            element_index=required_int_parameter(parameters, "element_index"),
-            direction=required_str_parameter(parameters, "direction"),
-            pages=required_int_parameter(parameters, "pages"),
-        )
-    elif command.action == "perform_action":
-        reject_unexpected_parameters(
-            parameters,
-            allowed=frozenset({"app", "state_id", "element_index", "action_name"}),
-        )
-        await asyncio.to_thread(
-            provider.perform_action,
-            app_id=app_id,
-            state_id=state_id,
-            element_index=required_int_parameter(parameters, "element_index"),
-            action_name=required_str_parameter(parameters, "action_name"),
-        )
-    else:
+    semantic_executors: dict[str, Callable[..., None]] = {
+        "click_element": provider.click_element,
+        "set_value": provider.set_value,
+        "scroll_element": provider.scroll_element,
+        "perform_action": provider.perform_action,
+        "select_text": provider.select_text,
+    }
+    executor = semantic_executors.get(command.action)
+    if executor is None:
         msg = f"Unsupported semantic desktop action: {command.action}."
         raise DesktopProtocolError(msg)
+    args = normalize_gui_control_action(
+        command.action,
+        command.parameters,
+        allow_element_ref=False,
+        allowed_extra_keys=_GUI_COMMAND_ENVELOPE_KEYS,
+    )
+    if command.action == "click_element":
+        _drop_default_click_options(args)
+    elif command.action in {"set_value", "select_text"}:
+        args["allow_value_change"] = allow_value_change
+    await asyncio.to_thread(executor, destination=destination, is_interrupted=is_interrupted, **args)
 
 
 async def execute_fallback_control(
     provider: DesktopProvider,
     command: DesktopCommand,
     *,
-    app_id: str,
-    state_id: str,
-    allow_window_fallback: bool = False,
+    destination: InputDestination,
+    allow_value_change: bool = False,
+    is_interrupted: Callable[[], bool] | None = None,
+    deadline_monotonic: float | None = None,
 ) -> None:
-    """Run one pointer, text, scroll, or key-chord input against the observed app state."""
-    parameters = command.parameters
-    fallback_kwargs: dict[str, bool] = {"allow_window_fallback": True} if allow_window_fallback else {}
-    if command.action in {"click", "double_click"}:
-        reject_unexpected_parameters(
-            parameters,
-            allowed=frozenset({"app", "state_id", "x", "y", "button"}),
-        )
-        await asyncio.to_thread(
-            provider.double_click if command.action == "double_click" else provider.click,
-            app_id=app_id,
-            state_id=state_id,
-            x=required_int_parameter(parameters, "x"),
-            y=required_int_parameter(parameters, "y"),
-            button=optional_str_parameter(parameters, "button", default="left"),
-            **fallback_kwargs,
-        )
-    elif command.action == "hover":
-        reject_unexpected_parameters(parameters, allowed=frozenset({"app", "state_id", "x", "y"}))
-        await asyncio.to_thread(
-            provider.hover,
-            app_id=app_id,
-            state_id=state_id,
-            x=required_int_parameter(parameters, "x"),
-            y=required_int_parameter(parameters, "y"),
-            **fallback_kwargs,
-        )
-    elif command.action == "drag":
-        reject_unexpected_parameters(
-            parameters,
-            allowed=frozenset(
-                {
-                    "app",
-                    "state_id",
-                    "start_x",
-                    "start_y",
-                    "end_x",
-                    "end_y",
-                    "duration_ms",
-                },
-            ),
-        )
-        await asyncio.to_thread(
-            provider.drag,
-            app_id=app_id,
-            state_id=state_id,
-            start_x=required_int_parameter(parameters, "start_x"),
-            start_y=required_int_parameter(parameters, "start_y"),
-            end_x=required_int_parameter(parameters, "end_x"),
-            end_y=required_int_parameter(parameters, "end_y"),
-            duration_ms=required_int_parameter({"duration_ms": 500, **parameters}, "duration_ms"),
-            **fallback_kwargs,
-        )
-    elif command.action == "type_text":
-        reject_unexpected_parameters(parameters, allowed=frozenset({"app", "state_id", "text", "element_index"}))
-        text = required_str_parameter(parameters, "text")
-        if "element_index" in parameters:
-            await asyncio.to_thread(
-                provider.type_text,
-                app_id=app_id,
-                state_id=state_id,
-                text=text,
-                element_index=required_int_parameter(parameters, "element_index"),
-            )
-        else:
-            await asyncio.to_thread(
-                provider.type_text,
-                app_id=app_id,
-                state_id=state_id,
-                text=text,
-                **fallback_kwargs,
-            )
-    elif command.action == "scroll":
-        reject_unexpected_parameters(
-            parameters,
-            allowed=frozenset({"app", "state_id", "direction", "pages", "x", "y"}),
-        )
-        await asyncio.to_thread(
-            provider.scroll,
-            app_id=app_id,
-            state_id=state_id,
-            direction=required_str_parameter(parameters, "direction"),
-            pages=required_int_parameter(parameters, "pages"),
-            x=optional_int_parameter(parameters, "x"),
-            y=optional_int_parameter(parameters, "y"),
-            **fallback_kwargs,
-        )
-    elif command.action == "keypress":
-        reject_unexpected_parameters(parameters, allowed=frozenset({"app", "state_id", "keys", "element_index"}))
-        keys = _required_str_list_parameter(parameters, "keys")
-        if "element_index" in parameters:
-            await asyncio.to_thread(
-                provider.keypress,
-                app_id=app_id,
-                state_id=state_id,
-                keys=keys,
-                element_index=required_int_parameter(parameters, "element_index"),
-            )
-        else:
-            await asyncio.to_thread(
-                provider.keypress,
-                app_id=app_id,
-                state_id=state_id,
-                keys=keys,
-                **fallback_kwargs,
-            )
-    else:
-        msg = f"Unsupported fallback desktop action: {command.action}."
+    """Run one pointer, text, paste, scroll, or key-chord input against the observed app state."""
+    action = command.action
+    fallback_executors: dict[str, Callable[..., None]] = {
+        "click": provider.click,
+        "double_click": provider.double_click,
+        "hover": provider.hover,
+        "drag": provider.drag,
+        "type_text": provider.type_text,
+        "paste": provider.paste,
+        "scroll": provider.scroll,
+        "keypress": provider.keypress,
+    }
+    executor = fallback_executors.get(action)
+    if executor is None:
+        msg = f"Unsupported fallback desktop action: {action}."
         raise DesktopProtocolError(msg)
+    args = normalize_gui_control_action(
+        action,
+        command.parameters,
+        allow_element_ref=False,
+        allowed_extra_keys=_GUI_COMMAND_ENVELOPE_KEYS,
+    )
+    if action == "click":
+        _drop_default_click_options(args)
+    elif action == "paste":
+        args["fmt"] = args.pop("format")
+        args["deadline_monotonic"] = deadline_monotonic
+    if action in {"type_text", "paste"}:
+        args["allow_value_change"] = allow_value_change
+    args["is_interrupted"] = is_interrupted
+    if "element_index" in args and destination.validation == "same_window":
+        destination = replace(destination, validation="fresh_state")
+    await asyncio.to_thread(executor, destination=destination, **args)
+
+
+def _raise_if_interrupted(is_interrupted: Callable[[], bool] | None) -> None:
+    if is_interrupted is not None and is_interrupted():
+        raise UserInterruptedError(input_sent=False)
+
+
+def _parse_batch_wait_for_parameters(
+    app_id: str,
+    step_parameters: dict[str, object],
+    pinned_window_id: int | None,
+) -> tuple[str | None, str | None, bool, int, int | None]:
+    if app_id == PRIMARY_SCREEN_APP_ID:
+        msg = "wait_for requires an application with an accessibility tree; primary-screen is not supported."
+        raise DesktopProtocolError(msg)
+    text = optional_str_parameter(step_parameters, "text")
+    role = optional_str_parameter(step_parameters, "role")
+    if text is None and role is None:
+        msg = "wait_for requires at least one of text or role."
+        raise DesktopProtocolError(msg)
+    absent = desktop_wait_state(step_parameters.get("state", "present")) == "absent"
+    timeout_ms = optional_int_parameter(step_parameters, "timeout_ms")
+    resolved_timeout_ms = MAX_BATCH_STEP_WAIT_MS if timeout_ms is None else timeout_ms
+    if not 1 <= resolved_timeout_ms <= MAX_BATCH_STEP_WAIT_MS:
+        msg = f"Batch wait_for timeout_ms must be between 1 and {MAX_BATCH_STEP_WAIT_MS}."
+        raise DesktopProtocolError(msg)
+    step_window_id = optional_int_parameter(step_parameters, "window_id")
+    effective_window_id = pinned_window_id if step_window_id is None else step_window_id
+    return text, role, absent, resolved_timeout_ms, effective_window_id
+
+
+async def _execute_batch_wait_for(
+    provider: DesktopProvider,
+    *,
+    app_id: str,
+    step_parameters: dict[str, object],
+    pinned_window_id: int | None,
+    sleep: Callable[[float], Awaitable[None]],
+    monotonic_clock: Callable[[], float],
+    deadline_monotonic: float | None,
+    is_interrupted: Callable[[], bool] | None,
+    check_wait: Callable[[], AppAccessRefusal | str | None] | None,
+) -> None:
+    text, role, absent, resolved_timeout_ms, effective_window_id = _parse_batch_wait_for_parameters(
+        app_id,
+        step_parameters,
+        pinned_window_id,
+    )
+    started_at = monotonic_clock()
+    wait_deadline = started_at + resolved_timeout_ms / 1000.0
+    if deadline_monotonic is not None:
+        wait_deadline = min(wait_deadline, deadline_monotonic)
+    backoff = BoundedBackoff(
+        delays=_BATCH_WAIT_FOR_BACKOFF_SECONDS,
+        budget_seconds=max(0.0, wait_deadline - started_at),
+        deadline=wait_deadline,
+    )
+
+    def check_poll() -> None:
+        _raise_if_interrupted(is_interrupted)
+        error = app_access_refusal(app_id) if check_wait is None else check_wait()
+        if error is not None:
+            raise AccessibilityError(error)
+
+    last_state: AccessibilityState | None = None
+    while True:
+        check_poll()
+        if last_state is not None and monotonic_clock() >= wait_deadline:
+            break
+        polled = await asyncio.to_thread(
+            provider.get_app_state,
+            app_id,
+            include_elements=True,
+            window_id=effective_window_id,
+            deadline_monotonic=wait_deadline,
+            replace_state_id=None if last_state is None else last_state.state_id,
+        )
+        check_poll()
+        last_state = polled
+        if matches_wait_condition(last_state, text=text, role=role, absent=absent):
+            return
+        delay = backoff.next_delay(monotonic_clock(), hard_deadline=deadline_monotonic)
+        if delay is None:
+            break
+        await sleep(delay)
+    if absent and last_state is not None and last_state.truncated:
+        msg = "Accessibility tree was truncated; wait_for absence could not be confirmed."
+        raise AccessibilityError(msg)
+    msg = f"Batch wait_for timed out after {resolved_timeout_ms}ms without matching."
+    raise AccessibilityError(msg)
 
 
 async def execute_batch_step(
     provider: DesktopProvider,
     command: DesktopCommand,
     *,
-    app_id: str,
     step_action: str,
     step_parameters: dict[str, object],
-    state_id: str | None = None,
-    allow_window_fallback: bool = False,
+    destination: InputDestination | None = None,
     prior_mutated: bool = False,
+    allow_value_change: bool = False,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    is_interrupted: Callable[[], bool] | None = None,
+    monotonic_clock: Callable[[], float] = time.monotonic,
+    deadline_monotonic: float | None = None,
+    wait_window_id: int | None = None,
+    check_wait: Callable[[], AppAccessRefusal | str | None] | None = None,
 ) -> None:
-    """Run one pre-validated batch step: semantic action, fallback input, or bounded wait."""
+    """Run one pre-validated batch step: semantic action, fallback input, wait_for, or bounded wait."""
     if step_action == "wait":
+        _raise_if_interrupted(is_interrupted)
         await sleep(cast("int", step_parameters["ms"]) / 1000)
+        _raise_if_interrupted(is_interrupted)
         return
-    assert state_id is not None
+    if step_action == "wait_for":
+        await _execute_batch_wait_for(
+            provider,
+            app_id=required_str_parameter(command.parameters, "app"),
+            step_parameters=step_parameters,
+            pinned_window_id=wait_window_id,
+            sleep=sleep,
+            monotonic_clock=monotonic_clock,
+            deadline_monotonic=deadline_monotonic,
+            is_interrupted=is_interrupted,
+            check_wait=check_wait,
+        )
+        return
+    assert destination is not None
     step_command = replace(
         command,
         action=cast("DesktopAction", step_action),
-        parameters={"app": app_id, "state_id": state_id, **step_parameters},
+        parameters=step_parameters,
     )
-    if step_action in _SEMANTIC_CONTROL_ACTIONS:
-        await execute_semantic_control(provider, step_command, app_id=app_id, state_id=state_id)
+    if step_action in DESKTOP_SEMANTIC_CONTROL_ACTIONS:
+        await execute_semantic_control(
+            provider,
+            step_command,
+            destination=destination,
+            allow_value_change=allow_value_change,
+            is_interrupted=is_interrupted,
+        )
         return
     # After an earlier step mutates the AX tree, untargeted keyboard input may still bind to the pinned
     # window (PID/window_id/bounds + normalized chord), while coordinate fallbacks never relax _fresh_state.
-    untargeted_keyboard = step_action in {"keypress", "type_text"} and "element_index" not in step_parameters
-    effective_window_fallback = allow_window_fallback or (prior_mutated and untargeted_keyboard)
+    untargeted_keyboard = step_action in {"keypress", "paste", "type_text"} and "element_index" not in step_parameters
+    if prior_mutated and untargeted_keyboard and not destination.is_screen:
+        destination = replace(destination, validation="same_window")
     await execute_fallback_control(
         provider,
         step_command,
-        app_id=app_id,
-        state_id=state_id,
-        allow_window_fallback=effective_window_fallback,
+        destination=destination,
+        allow_value_change=allow_value_change,
+        is_interrupted=is_interrupted,
+        deadline_monotonic=deadline_monotonic,
     )
-
-
-def _required_str_list_parameter(parameters: dict[str, object], key: str) -> list[str]:
-    value = parameters.get(key)
-    if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
-        msg = f"Desktop parameter {key} must contain a safe app-local key chord."
-        raise DesktopProtocolError(msg)
-    try:
-        return list(normalize_key_chord(cast("list[str]", value)))
-    except ValueError as exc:
-        raise DesktopProtocolError(str(exc)) from exc

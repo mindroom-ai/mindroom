@@ -21,8 +21,8 @@ from mindroom.config.main import Config
 from mindroom.embeddings.batching import RefreshEmbedder
 from mindroom.knowledge.chunking import (
     KnowledgeChunk,
+    _chunk_memory_entries,
     chunk_fixed,
-    chunk_memory_entries,
     chunk_paragraphs,
     chunk_rows,
     chunk_text,
@@ -36,8 +36,8 @@ from mindroom.knowledge.readers import (
     read_knowledge_file,
 )
 from mindroom.knowledge.vector_store import KnowledgeCollection
-from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.knowledge_test_support import _FakeEmbedder, collection_meta
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -363,7 +363,7 @@ def test_chunk_memory_entries_splits_entries_and_falls_back_when_empty() -> None
         ("- [id=m_20260101120100_bbbb] second fact", {"chunk": 2, "chunk_size": 40}),
     ]
 
-    fallback = chunk_memory_entries("# Lone heading\n", name="topic.md", chunk_size=200)
+    fallback = _chunk_memory_entries("# Lone heading\n", name="topic.md", chunk_size=200)
     assert [(chunk.text, chunk.metadata) for chunk in fallback] == [
         ("# Lone heading ", {"chunk": 1, "chunk_size": 15}),
     ]

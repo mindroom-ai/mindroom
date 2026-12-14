@@ -16,6 +16,8 @@ from mindroom.tool_system.registration import register_tool_with_metadata
 if TYPE_CHECKING:
     from mindroom.custom_tools.microsoft_meetings import MicrosoftMeetingsTools
 
+__all__ = ["microsoft_meetings_tools"]
+
 
 @register_tool_with_metadata(
     name="microsoft_meetings",

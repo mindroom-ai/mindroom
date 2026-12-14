@@ -18,6 +18,8 @@ from mindroom.tool_system.registration import register_tool_with_metadata
 if TYPE_CHECKING:
     from mindroom.custom_tools.eleven_labs import ElevenLabsTools
 
+__all__ = ["eleven_labs_tools"]
+
 
 @register_tool_with_metadata(
     name="eleven_labs",

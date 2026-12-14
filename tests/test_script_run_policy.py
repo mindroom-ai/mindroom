@@ -10,7 +10,7 @@ import pytest
 
 import mindroom.tool_system.plugins as plugins_module
 import mindroom.tools  # noqa: F401
-from mindroom.approval.tool_approval import _matching_tool_approval_rule, tool_may_require_approval
+from mindroom.approval.tool_approval import evaluate_tool_approval, tool_may_require_approval
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
@@ -25,16 +25,14 @@ from mindroom.tool_system import toolkit_builder, toolkits
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.automation_approval import build_automation_approval_config
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
-    GENERATION_PROBE_TOOL,
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
     make_relation_lookup,
-    publish_test_plugins,
     runtime_paths_for,
     test_runtime_paths,
-    write_generation_probe_plugin,
 )
+from tests.support.plugins import GENERATION_PROBE_TOOL, publish_test_plugins, write_generation_probe_plugin
 from tests.test_dynamic_toolkits import _egress_broker_env
 from tests.test_dynamic_toolkits import _runtime_paths as _toolkit_runtime_paths
 
@@ -250,6 +248,28 @@ def test_launch_toolkits_include_egress_credentials_only_while_the_broker_is_on(
     assert ("egress_credentials" in names) is broker_on
 
 
+def test_egress_service_edit_cannot_be_granted_to_a_script_or_workflow(tmp_path: Path) -> None:
+    """Listing remains available, but the edit's own approval card requires a managed conversation job."""
+    context = _context_for_config(
+        tmp_path,
+        Config(
+            agents={"general": AgentConfig(display_name="General Agent", tools=["egress_credentials"])},
+            defaults=DefaultsConfig(tools=[]),
+            models={"default": ModelConfig(provider="anthropic", id="claude-sonnet-5")},
+        ),
+        _toolkit_runtime_paths(tmp_path, **_egress_broker_env(broker_on=True)),
+    )
+    list_credentials = ScriptToolGrant("egress_credentials", "list_egress_credentials")
+    edit_service = ScriptToolGrant("egress_credentials", "edit_egress_service")
+
+    grants = resolve_script_launch_grants(context)
+    assert list_credentials in grants
+    assert edit_service not in grants
+    for run_kind in ("script", "workflow"):
+        assert resolve_current_script_tool(context, list_credentials, run_kind=run_kind) is not None
+        assert resolve_current_script_tool(context, edit_service, run_kind=run_kind) is None
+
+
 @pytest.mark.parametrize("restricted", ["agent_manager", "contacts", "skill_manage", "workflow"])
 def test_launch_grants_exclude_chat_only_tools(tmp_path: Path, restricted: str) -> None:
     """Like self_config, these stay with the agent's chat even when the agent lists them.
@@ -446,7 +466,8 @@ def test_a_call_adapts_only_its_granted_function(tmp_path: Path, monkeypatch: py
     )
 
 
-def test_background_approval_overlay_never_preapproves_system_mutation() -> None:
+@pytest.mark.asyncio
+async def test_background_approval_overlay_never_preapproves_system_mutation(tmp_path: Path) -> None:
     """Wildcard automation preapproval excludes system-mutating toolkit owners."""
     config = Config.model_validate(
         {
@@ -467,12 +488,11 @@ def test_background_approval_overlay_never_preapproves_system_mutation() -> None
         never_preapprove_toolkits=frozenset({"claude_agent", "config_manager", "scheduler"}),
     )
 
-    read_rule = _matching_tool_approval_rule(resolved, "read_url")
-    update_rule = _matching_tool_approval_rule(resolved, "update_config")
-    assert read_rule is not None
-    assert update_rule is not None
-    assert read_rule.action == "auto_approve"
-    assert update_rule.action == "require_approval"
+    paths = test_runtime_paths(tmp_path)
+    read_requires_approval, _ = await evaluate_tool_approval(resolved, paths, "read_url", {}, "general", None)
+    update_requires_approval, _ = await evaluate_tool_approval(resolved, paths, "update_config", {}, "general", None)
+    assert not read_requires_approval
+    assert update_requires_approval
 
 
 def test_background_approval_overlay_keeps_colliding_owner_gated() -> None:

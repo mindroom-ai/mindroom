@@ -14,27 +14,25 @@ import pytest
 from mindroom.cancellation import request_task_cancel
 from mindroom.conversation_resolver import MessageContext
 from mindroom.dispatch_source import EDIT_SOURCE_KIND
-from mindroom.event_journal import DeliveryStage, EventClass, EventKind
+from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.history.types import HistoryScope
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.message_target import MessageTarget
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.response_sources import ResponseSources
 from mindroom.turn_record import TurnRecord
-from tests.conftest import (
-    make_ingress_facts,
-    patch_response_runner_module,
-    replace_response_runner_deps,
-    unwrap_extracted_collaborator,
-)
 from tests.reply_span_helpers import seed_finished_reply
 from tests.response_runner_helpers import _bot, _noop_typing, streamed_answer
+from tests.support.turn_deps import replace_response_runner_deps, unwrap_extracted_collaborator
+from tests.support.turn_inputs import make_ingress_facts
+from tests.support.turn_mocks import patch_response_runner_module
 from tests.test_turn_store import _store
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
 
 
 @pytest.mark.asyncio

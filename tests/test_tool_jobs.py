@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import json
+import re
 import sqlite3
 from contextlib import asynccontextmanager, closing
 from dataclasses import asdict, replace
@@ -18,11 +19,15 @@ from structlog.testing import capture_logs
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig
+from mindroom.constants import ToolTracePreviewLimits
 from mindroom.custom_tools.job import JobTools
-from mindroom.delegation.background import ACKNOWLEDGED_BY, _job_acknowledgers, carried_job_receipts
+from mindroom.delegation.background import _job_acknowledgers, carried_job_cost
 from mindroom.delegation.cost import receipts_metadata
 from mindroom.event_journal import tool_jobs as event_journal_tool_jobs
 from mindroom.event_journal.schema import SQLITE_DIALECT, schema_statements
+from mindroom.event_journal.store import ToolJobStore
+from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
+from mindroom.llm.events import ReportedCall
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.mid_turn import MidTurnGate, MidTurnMode
 from mindroom.response_lifecycle import _Conversation
@@ -31,11 +36,28 @@ from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_jobs import runtime as runtime_module
 from mindroom.tool_jobs.consumption import ConsumptionOwner
 from mindroom.tool_jobs.control import job_checkpoint, pending_human_messages_context
-from mindroom.tool_jobs.conversation import ConversationKey
+from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_background_tool_jobs
+from mindroom.tool_jobs.notices import _job_notice_text
 from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload, read_result_payload
-from mindroom.tool_jobs.runtime import BackgroundOutcome, JobAccessError, ToolJobRuntime, register_background_runtime
+from mindroom.tool_jobs.runtime import (
+    DETACHED_WORKFLOW_ADMISSION,
+    BackgroundJob,
+    BackgroundOutcome,
+    JobAccessError,
+    ToolJobRuntime,
+    call_job_id,
+    describe_job,
+    format_job_handle,
+    job_summary,
+    legacy_call_job_id,
+    register_background_runtime,
+)
+from mindroom.tool_system.events import format_tool_completed_event, serialize_tool_trace_entry
+from mindroom.tool_system.progress import report_tool_progress
 from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.workflow_constants import JOB_ACKNOWLEDGED_BY_KEY
+from tests.agent_tool_helpers import toolkit_offers
 from tests.delegation_helpers import _delegate_runtime_context, _runtime_paths
 from tests.tool_job_helpers import (
     JOB_TEST_TIMEOUT,
@@ -58,10 +80,10 @@ from tests.tool_job_helpers import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable, Mapping
     from pathlib import Path
 
-    from mindroom.event_journal import ToolJobStore
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.judgment.state import JudgmentRequest
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -73,6 +95,95 @@ async def test_wait_rejects_unrepresentable_timeout_before_lookup(tmp_path: Path
     try:
         with pytest.raises(ValueError, match="finite"):
             await runtime.wait("unknown", owner=job_owner(), depth=0, timeout=10**400)
+    finally:
+        await runtime.shutdown()
+
+
+@pytest.mark.parametrize("service", [False, True], ids=["work", "service"])
+def test_access_pending_handle_only_promises_reports_for_work(service: bool) -> None:
+    """Both jobs support retrieval after access is confirmed, but only work jobs report back automatically."""
+    job = BackgroundJob(
+        job_id="job-1",
+        owner=job_owner(),
+        tool_name="run_shell_command",
+        depth=0,
+        adapter={"service": True} if service else {},
+    )
+    handle = json.loads(format_job_handle(job, access_pending=True, wait_guidance=True))
+    assert handle["access"] == "pending"
+    assert 'you can retrieve a saved result with job(action="wait")' in handle["note"]
+    assert ("uncollected results are reported here or " in handle["note"]) is not service
+
+
+def test_saved_tool_trace_does_not_strip_a_tool_authored_wait_note() -> None:
+    """A note that quotes the exact generated advice but adds tool detail gets ordinary truncation."""
+    job = BackgroundJob("0123456789abcdef", job_owner(), "build", depth=0)
+    handle = json.loads(format_job_handle(job, wait_guidance=True))
+    handle["note"] += " The build is verifying checksums before it returns."
+    result = json.dumps(handle)
+    limit = len(result) - 10
+    call = ReportedCall("call", job.tool_name, {}, result=result)
+    trace = format_tool_completed_event(call, preview_limits=ToolTracePreviewLimits(max_result_chars=limit))
+
+    saved = serialize_tool_trace_entry(trace)
+    assert saved["result_preview"] == f"{result[: limit - 1]}…"
+    assert saved["truncated"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "wake_reason"),
+    [
+        ("service", None),
+        ("detached", None),
+        ("revision-timeout", "timeout"),
+        ("revision-progress", "progress"),
+        ("headless-timeout", "timeout"),
+        ("headless-release", "released"),
+    ],
+)
+async def test_running_wait_handle_without_matrix_guidance(tmp_path: Path, mode: str, wake_reason: str | None) -> None:
+    """Services have their own note; turn-bounded jobs and wake reasons do not promise Matrix follow-ups."""
+    runtime, owner = await tool_job_runtime(tmp_path), job_owner()
+
+    async def operation() -> BackgroundOutcome:
+        await asyncio.Event().wait()
+        return BackgroundOutcome("completed", "done")
+
+    adapter: dict[str, object] = {"service": True} if mode == "service" else {}
+    if mode == "detached":
+        adapter = {DETACHED_WORKFLOW_ADMISSION: "fingerprint"}
+    release = asyncio.Event() if mode.startswith("headless-") else None
+    if release is not None and mode == "headless-release":
+        release.set()
+    try:
+        job = await start_job(
+            runtime,
+            "running",
+            tool_name="tool",
+            depth=0,
+            adapter=adapter,
+            owner=owner,
+            kind="tool" if mode == "service" else "workflow",
+            progress_revision=1 if mode == "revision-progress" else None,
+            operation=operation,
+        )
+        waited = await runtime.wait(
+            job.job_id,
+            owner=owner,
+            depth=0,
+            timeout=0,
+            after_revision=0 if mode.startswith("revision-") else None,
+            release=release,
+        )
+        handle = json.loads(waited.handle())
+        assert handle["status"] == "running"
+        assert handle.get("wake_reason") == wake_reason
+        if mode == "service":
+            assert "Running service" in handle["note"]
+            assert "will not automatically report back" in handle["note"]
+        else:
+            assert "note" not in handle
     finally:
         await runtime.shutdown()
 
@@ -111,13 +222,38 @@ async def test_a_wait_whose_access_is_still_resolving_is_released_not_refused(
         assert waited.claim is None
         assert waited.job.status == "completed"
         assert not waited.job.consumed
+        assert waited.access_pending is True
+        assert (waited.job.result, waited.job.summary_truncated, waited.job.progress) == (None, False, None)
         # Once the grant resolves, the outcome is still there to retrieve.
         grant["access"] = "allowed"
         retrieved = await runtime.wait("job-1", owner=owner, depth=0)
         assert retrieved.claim is not None
+        assert not retrieved.access_pending
+        assert retrieved.job.result == "paid"
         await runtime.release_wait("job-1", retrieved.claim)
     finally:
         finish.set()
+        await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_reattach_with_pending_access_withholds_the_saved_result(tmp_path: Path) -> None:
+    """Reattaching does not read the saved output while the original caller's grant is unresolved."""
+    grant = {"access": "allowed"}
+    runtime = await tool_job_runtime(tmp_path, grant=lambda _job: grant["access"])
+
+    async def operation() -> BackgroundOutcome:
+        return BackgroundOutcome("completed", "paid " * 200)
+
+    options = {"tool_name": "pay", "depth": 0, "adapter": {}, "owner": job_owner(), "operation": operation}
+    try:
+        await start_job(runtime, "job-1", **options)
+        await wait_for_status(runtime, "job-1", "completed")
+        grant["access"] = "pending"
+
+        job, claim = await runtime.start("job-1", reattach=True, **options)
+        assert (job.status, claim, job.result, job.summary_truncated) == ("completed", None, None, False)
+    finally:
         await runtime.shutdown()
 
 
@@ -130,21 +266,38 @@ async def test_a_wait_that_starts_while_access_resolves_gives_back_its_claim(tmp
         grant=lambda _job: grant["access"],
     )
     owner = job_owner()
+    working, finish = asyncio.Event(), asyncio.Event()
 
     async def operation() -> BackgroundOutcome:
+        report_tool_progress("processing payment")
+        # The runtime schedules the progress update on this loop, before this event wakes the test.
+        asyncio.get_running_loop().call_soon(working.set)
+        await finish.wait()
         return BackgroundOutcome("completed", "paid")
 
     try:
         _, claim = await runtime.start("job-1", tool_name="pay", depth=0, adapter={}, owner=owner, operation=operation)
+        await asyncio.wait_for(working.wait(), JOB_TEST_TIMEOUT)
+        other = await runtime.wait("job-1", owner=owner, depth=0, timeout=0)
+        assert other.claim is None
+        assert not other.access_pending
+        assert other.job.progress == "processing payment"
+        assert "note" not in json.loads(other.handle())
+
         grant["access"] = "pending"
         waited = await runtime.wait("job-1", owner=owner, depth=0, claim=claim)
         assert waited.claim is None
+        assert waited.access_pending is True
+        assert (waited.job.result, waited.job.summary_truncated, waited.job.progress) == (None, False, None)
+        finish.set()
         await wait_for_status(runtime, "job-1", "completed")
         grant["access"] = "allowed"
         retrieved = await runtime.wait("job-1", owner=owner, depth=0, timeout=0)
         assert retrieved.claim is not None
+        assert retrieved.job.result == "paid"
         await runtime.release_wait("job-1", retrieved.claim)
     finally:
+        finish.set()
         await runtime.shutdown()
 
 
@@ -614,14 +767,14 @@ async def test_a_subagent_job_keeps_the_run_that_first_acknowledged_its_outcome(
         )
         waited = await runtime.wait(job_id, owner=job_owner(), depth=0)
         assert not any(_job_acknowledgers([waited.job]).values())
-        acknowledged = {ACKNOWLEDGED_BY: "first-run"} if kind == "delegation" else None
+        acknowledged = {JOB_ACKNOWLEDGED_BY_KEY: "first-run"} if kind == "delegation" else None
         await runtime.acknowledge_wait(job_id, waited.claim, adapter=acknowledged)
     await runtime.shutdown()
     restored = await tool_job_runtime(tmp_path)
     try:
         await restored.recover()
         reread = await restored.wait("subagent", owner=job_owner(), depth=0)
-        await restored.acknowledge_wait("subagent", reread.claim, adapter={ACKNOWLEDGED_BY: "a-later-reader"})
+        await restored.acknowledge_wait("subagent", reread.claim, adapter={JOB_ACKNOWLEDGED_BY_KEY: "a-later-reader"})
         jobs = {job.job_id: job for job in restored.retained_jobs()}
         assert jobs["subagent"].consumed
         assert _job_acknowledgers(jobs.values()) == {child["child"]["delegation_id"]: "first-run"}
@@ -657,7 +810,7 @@ async def test_an_instance_that_runs_no_jobs_reads_the_saved_ones_that_parse_and
         await runtime._store.accept("unparsable", "{}")
         assert [(job.job_id, job.consumed) for job in await runtime_module.saved_jobs(journal)] == [("kept", False)]
         # The runtime still owns the jobs, so its acknowledgement lands, and the next read finds it.
-        await runtime.acknowledge_wait("kept", waited.claim, adapter={ACKNOWLEDGED_BY: "first-run"})
+        await runtime.acknowledge_wait("kept", waited.claim, adapter={JOB_ACKNOWLEDGED_BY_KEY: "first-run"})
         assert list(_job_acknowledgers(await runtime_module.saved_jobs(journal)).values()) == ["first-run"]
     finally:
         await journal.close()
@@ -1110,6 +1263,7 @@ async def test_human_followup_releases_wait_without_pausing_next_tool(tmp_path: 
         signal.clear()
         assert result.job.status == "running"
         assert result.claim is None
+        assert "note" not in json.loads(result.handle())
         proceed.set()
         await asyncio.wait_for(finished.wait(), JOB_TEST_TIMEOUT)
         assert (await runtime.wait(job.job_id, owner=job_owner(), depth=0)).job.result == "done"
@@ -1194,6 +1348,41 @@ async def test_message_the_mid_turn_judge_lets_wait_keeps_the_wait(
             assert judged == [("Thanks",), ("Thanks", "No rush")]
     finally:
         proceed.set()
+        await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_cancelling_one_human_wait_does_not_leave_its_job_waiting(tmp_path: Path) -> None:
+    """An inner call can be cancelled without stopping the job that ran it."""
+    runtime = await tool_job_runtime(tmp_path)
+    entered, cancel_call, unwound, finish = (asyncio.Event() for _ in range(4))
+
+    async def wait_for_secret() -> None:
+        async with runtime.human_decision_wait("work", kind="secret"):
+            entered.set()
+            await asyncio.Event().wait()
+
+    async def operation() -> BackgroundOutcome:
+        async with asyncio.TaskGroup() as calls:
+            call = calls.create_task(wait_for_secret())
+            await cancel_call.wait()
+            call.cancel()
+        unwound.set()
+        await finish.wait()
+        return BackgroundOutcome("completed", "done")
+
+    owner = job_owner()
+    try:
+        await start_job(runtime, "work", tool_name="tool", depth=0, adapter={}, owner=owner, operation=operation)
+        await asyncio.wait_for(entered.wait(), JOB_TEST_TIMEOUT)
+        assert runtime.waiting_on_by_job() == {"work": "secret"}
+        cancel_call.set()
+        await asyncio.wait_for(unwound.wait(), JOB_TEST_TIMEOUT)
+        assert (await lookup(runtime, "work", owner=owner, depth=0)).status == "running"
+        assert runtime.waiting_on_by_job() == {}
+        finish.set()
+        await wait_for_status(runtime, "work", "completed")
+    finally:
         await runtime.shutdown()
 
 
@@ -1563,7 +1752,7 @@ async def test_a_stopped_caller_does_not_wait_for_work_that_ignores_cancellation
         release.set()
         drain = runtime._entries["stubborn"].drain
         assert drain is not None
-        assert (await asyncio.wait_for(drain, JOB_TEST_TIMEOUT)).status in runtime_module.TERMINAL_STATUSES
+        assert (await asyncio.wait_for(drain, JOB_TEST_TIMEOUT)).status in TERMINAL_STATUSES
     finally:
         release.set()
         await runtime.shutdown()
@@ -1651,13 +1840,15 @@ async def test_failed_cancellation_persistence_can_be_retried(
         entry: runtime_module._Entry,
         job: runtime_module.BackgroundJob,
         payload: runtime_module.EncodedResultPayload | None = None,
+        *,
+        adapter_patch: Mapping[str, object] | None = None,
     ) -> None:
         nonlocal writes
         writes += 1
         if writes == failed_write:
             msg = "injected durable write failure"
             raise OSError(msg)
-        await original_publish(entry, job, payload)
+        await original_publish(entry, job, payload, adapter_patch=adapter_patch)
 
     runtime._publish = publish
     try:
@@ -1687,7 +1878,7 @@ async def test_failed_receipt_save_preserves_the_previous_saved_job(
     """A receipt save that fails changes nothing saved or current, and the claim can still acknowledge."""
     runtime = await tool_job_runtime(tmp_path)
     adapter = {"child": asdict(job_child())} if kind == "delegation" else {}
-    acknowledged = {ACKNOWLEDGED_BY: "a-run"} if kind == "delegation" else None
+    acknowledged = {JOB_ACKNOWLEDGED_BY_KEY: "a-run"} if kind == "delegation" else None
 
     async def operation() -> BackgroundOutcome:
         return BackgroundOutcome("completed", "saved")
@@ -1752,6 +1943,8 @@ async def test_cancellation_retry_propagates_failed_terminal_persistence(tmp_pat
         entry: runtime_module._Entry,
         job: runtime_module.BackgroundJob,
         payload: runtime_module.EncodedResultPayload | None = None,
+        *,
+        adapter_patch: Mapping[str, object] | None = None,
     ) -> None:
         nonlocal writes
         writes += 1
@@ -1763,7 +1956,7 @@ async def test_cancellation_retry_propagates_failed_terminal_persistence(tmp_pat
             await release_retry_write.wait()
             msg = "retry terminal write failed"
             raise OSError(msg)
-        await original_publish(entry, job, payload)
+        await original_publish(entry, job, payload, adapter_patch=adapter_patch)
 
     runtime._publish = publish
     retry: asyncio.Task[runtime_module.BackgroundJob] | None = None
@@ -1817,6 +2010,7 @@ async def test_shutdown_cancels_operation_after_failed_cancellation_admission(tm
         _entry: runtime_module._Entry,
         _job: runtime_module.BackgroundJob,
         _payload: runtime_module.EncodedResultPayload | None = None,
+        **_kwargs: object,
     ) -> None:
         msg = "injected durable write failure"
         raise OSError(msg)
@@ -1926,6 +2120,7 @@ async def test_terminal_operation_stays_pending_until_cancellation_cleanup_settl
         waiting = await runtime.wait(job.job_id, owner=job_owner(), depth=0, timeout=0)
         assert waiting.claim is None
         assert waiting.job.status == "cancel_requested"
+        assert "note" not in json.loads(waiting.handle())
         assert pending_outcomes(runtime) == []
         assert not cancelling.done()
     finally:
@@ -2037,6 +2232,7 @@ async def test_wait_budget_never_cancels_owned_execution(tmp_path: Path, budget:
             operation=operation,
         )
         await started.wait()
+        assert "note" not in json.loads(format_job_handle(job))
         waiter = asyncio.create_task(runtime.wait(job.job_id, owner=job_owner(), depth=0, timeout=budget))
         if budget is None:
             with pytest.raises(TimeoutError):
@@ -2050,11 +2246,35 @@ async def test_wait_budget_never_cancels_owned_execution(tmp_path: Path, budget:
             finish.set()
             result = await runtime.wait(job.job_id, owner=job_owner(), depth=0)
         assert result.job.result == "once"
+        assert "note" not in json.loads(result.handle())
         assert calls == 1
     finally:
         if waiter is not None:
             waiter.cancel()
             await asyncio.gather(waiter, return_exceptions=True)
+        await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_approval_wait_handles_omit_running_guidance(tmp_path: Path) -> None:
+    """A job waiting on approval does not tell the parent to keep waiting instead of answering."""
+    runtime, owner = await tool_job_runtime(tmp_path), job_owner()
+
+    async def operation() -> BackgroundOutcome:
+        await asyncio.Event().wait()
+        return BackgroundOutcome("completed", "done")
+
+    try:
+        await start_job(runtime, "approval", tool_name="tool", depth=0, adapter={}, owner=owner, operation=operation)
+        await runtime.set_awaiting_approval("approval", awaiting=True)
+        async with asyncio.timeout(JOB_TEST_TIMEOUT):
+            timed_out = await runtime.wait("approval", owner=owner, depth=0, approval_timeout=0)
+            mismatched = await runtime.wait("approval", owner=owner, depth=0, while_waiting_on="user")
+        for waited in (timed_out, mismatched):
+            handle = json.loads(waited.handle())
+            assert handle["status"] == "awaiting_approval"
+            assert "note" not in handle
+    finally:
         await runtime.shutdown()
 
 
@@ -2574,6 +2794,45 @@ async def test_an_adapter_save_keeps_the_jobs_status_and_leaves_an_ended_job_alo
         await runtime.shutdown()
 
 
+@pytest.mark.asyncio
+async def test_failed_adapter_save_does_not_publish_its_patch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only a successful save updates the exact mapping owned by the running operation."""
+    runtime = await tool_job_runtime(tmp_path)
+    adapter = {"step": "admitted"}
+
+    async def operation() -> BackgroundOutcome:
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    def fail(_job: dict[str, object], _payload: object) -> None:
+        msg = "save failed"
+        raise OSError(msg)
+
+    try:
+        await start_job(
+            runtime,
+            "saved",
+            tool_name="tool",
+            depth=0,
+            adapter=adapter,
+            owner=job_owner(),
+            operation=operation,
+        )
+        with monkeypatch.context() as patches:
+            intercept_job_saves(patches, before=fail)
+            with pytest.raises(OSError, match="save failed"):
+                await runtime.save_adapter("saved", step="started")
+        assert runtime.owns_execution("saved", adapter)
+        assert runtime._entries["saved"].job.adapter is adapter
+        assert adapter == {"step": "admitted"}
+
+        await runtime.save_adapter("saved", other="kept")
+        assert runtime._entries["saved"].job.adapter is adapter
+        assert adapter == (await saved_jobs(tmp_path))["saved"].adapter == {"step": "admitted", "other": "kept"}
+    finally:
+        await runtime.shutdown()
+
+
 async def _start_done(
     runtime: ToolJobRuntime,
     job_id: str,
@@ -2594,8 +2853,10 @@ async def _start_done(
 @asynccontextmanager
 async def _job_tools_harness(
     tmp_path: Path,
+    *,
+    grant: Callable[[runtime_module.BackgroundJob], runtime_module.JobGrant] = lambda _job: "allowed",
 ) -> AsyncIterator[tuple[ToolJobRuntime, ToolExecutionIdentity, JobTools]]:
-    runtime, paths = await tool_job_runtime(tmp_path), _runtime_paths(tmp_path)
+    runtime, paths = await tool_job_runtime(tmp_path, grant=grant), _runtime_paths(tmp_path)
     config = Config(
         background_tool_jobs=BackgroundToolJobsConfig(enabled=True),
         agents={"leader": AgentConfig(display_name="Leader")},
@@ -2610,6 +2871,43 @@ async def _job_tools_harness(
     finally:
         release_background_tool_jobs(paths, instance)
         await runtime.shutdown()
+
+
+def test_job_wait_instructions(tmp_path: Path) -> None:
+    """Matrix callers are told how to wait without polling, while headless callers must finish in this send."""
+    paths = _runtime_paths(tmp_path)
+    tools = JobTools(paths)
+    assert tools.instructions is not None
+    assert 'job(action="wait", job_id=...)' in tools.instructions
+    assert "without `wait_timeout` instead of polling" in tools.instructions
+    assert JobTools(paths, detached=True).instructions == (
+        "Headless workflow jobs run only inside this send; wait or collect before answering."
+    )
+    description = toolkit_offers(tools, "job").parameters["properties"]["wait_timeout"]["description"]
+    assert "newer user message" in description
+    assert "unread blocker" in description
+    assert "even one sent before the wait" in description
+
+
+@pytest.mark.asyncio
+async def test_job_wait_marks_pending_access_without_output(tmp_path: Path) -> None:
+    """The management tool does not disclose an ended job's output until its grant resolves."""
+    access: runtime_module.JobGrant = "allowed"
+    async with _job_tools_harness(tmp_path, grant=lambda _job: access) as (runtime, owner, tools):
+        job_id = "a" * 64
+        await _start_done(runtime, job_id, owner, "paid" * 200)
+        access = "pending"
+
+        result = await tools.job(action="wait", job_id=job_id)
+        assert isinstance(result, str)
+        handle = json.loads(result)
+        assert (handle["status"], handle["access"], handle["summary"], handle["summary_truncated"]) == (
+            "completed",
+            "pending",
+            None,
+            False,
+        )
+        assert "paid" not in result
 
 
 @pytest.mark.asyncio
@@ -2660,7 +2958,11 @@ async def test_prefix_wait_timeout_releases_claim_for_followup_and_collect(tmp_p
     async with _job_tools_harness(tmp_path) as (runtime, owner, tools):
         try:
             await start_job(runtime, full_id, tool_name="tool", depth=0, adapter={}, owner=owner, operation=running_op)
-            assert full_id in str(await tools.job("wait", job_id=prefix, wait_timeout=0.01))
+            handle = json.loads(await tools.job("wait", job_id=prefix, wait_timeout=0.01))
+            assert (handle["job_id"], handle["status"]) == (full_id, "running")
+            assert f'job(action="wait", job_id="{full_id}")' in handle["note"]
+            assert "omit wait_timeout" in handle["note"]
+            assert "follow up here" in handle["note"]
             assert runtime.awaited_job_ids() == frozenset()
 
             release.set()
@@ -2756,7 +3058,7 @@ async def test_recover_parses_pending_jobs_in_one_thread_offload_and_surfaces_in
     restored = await tool_job_runtime(tmp_path)
     try:
         with monkeypatch.context() as patch:
-            patch.setattr(runtime_module.asyncio, "to_thread", counting_to_thread)
+            patch.setattr(asyncio, "to_thread", counting_to_thread)
             await restored.recover()
         assert parse_offloads == [3]
         for job_id in ("job-1", "job-2", "job-3"):
@@ -2854,6 +3156,49 @@ async def _finish_and_ack(
 
 
 @pytest.mark.asyncio
+async def test_current_and_legacy_job_ids_survive_restart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """New handles use 16 hex characters while both stored formats support lookup and access checks."""
+    owner = job_owner()
+    current = call_job_id(owner, "run", "new-call")
+    legacy = legacy_call_job_id(owner, "run", "old-call")
+    assert re.fullmatch(r"[a-f0-9]{16}", current)
+    assert current == legacy_call_job_id(owner, "run", "new-call")[:16]
+    assert re.fullmatch(r"[a-f0-9]{64}", legacy)
+
+    async with _open_runtime(tmp_path) as runtime:
+        await _finish_and_ack(runtime, current, owner=owner)
+        await _start_done(runtime, legacy, owner)
+    assert set(await saved_jobs(tmp_path)) == {current, legacy}
+
+    monkeypatch.setattr(ToolJobStore, "load_all", AsyncMock(side_effect=AssertionError("Startup read cold snapshots")))
+    grant: runtime_module.JobGrant = "allowed"
+    restored = await tool_job_runtime(tmp_path, grant=lambda _job: grant)
+    try:
+        await restored.recover()
+        assert restored.retained_job(current) is None  # A consumed job is cold after restart.
+        assert restored.retained_job(legacy) is not None
+        for job_id in (current, legacy):
+            job = await lookup(restored, job_id, owner=owner, depth=0)
+            assert job.job_id == json.loads(format_job_handle(job))["job_id"] == job_summary(job)["job_id"] == job_id
+            assert describe_job(job, short=True) == f"`{job_id[:8]}` (tool)"
+            assert f"`{job_id}` (tool) completed" in _job_notice_text([job], "Collect it.")
+            for length in range(8, len(job_id)):
+                assert (await lookup(restored, job_id[:length], owner=owner, depth=0)).job_id == job_id
+
+        grant = "pending"
+        for job_id in (current, legacy):
+            waited = await restored.wait(job_id, owner=owner, depth=0, timeout=0)
+            assert (waited.job.job_id, waited.job.result, waited.claim, waited.access_pending) == (
+                job_id,
+                None,
+                None,
+                True,
+            )
+    finally:
+        await restored.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_recover_skips_cold_jobs_with_lookup_and_reattach_parity(tmp_path: Path) -> None:
     """recover() keeps cold consumed non-workflow jobs out of memory while preserving lookup, prefix, and reattach parity."""
     owner = job_owner()
@@ -2909,7 +3254,7 @@ async def test_cold_jobs_list_team_visibility_and_carried_receipts_parity(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """list_jobs merges hot + cold with tie-break parity; carried_job_receipts and delegation_jobs handle cold promotion."""
+    """list_jobs merges hot + cold with tie-break parity; carried_job_cost and delegation_jobs handle cold promotion."""
     owner = job_owner()
     team_member = replace(owner, agent_name="member", transport_agent_name="team", room_id="!team:test")
     team_caller = replace(owner, agent_name="team", transport_agent_name=None, room_id="!team:test")
@@ -2921,6 +3266,7 @@ async def test_cold_jobs_list_team_visibility_and_carried_receipts_parity(
     async with _open_runtime(tmp_path) as runtime:
         await _finish_and_ack(runtime, cold_tool_id, owner=owner)
         await _finish_and_ack(runtime, cold_team_id, owner=team_member)
+        await _finish_and_ack(runtime, "other-session", owner=replace(team_member, session_id="other-session"))
         await _finish_and_ack(
             runtime,
             cold_deleg_id,
@@ -2928,7 +3274,7 @@ async def test_cold_jobs_list_team_visibility_and_carried_receipts_parity(
             kind="delegation",
             tool_name="worker",
             adapter=deleg_adapter,
-            ack_adapter={ACKNOWLEDGED_BY: "run-1"},
+            ack_adapter={JOB_ACKNOWLEDGED_BY_KEY: "run-1"},
         )
         await _finish_and_ack(
             runtime,
@@ -2948,8 +3294,12 @@ async def test_cold_jobs_list_team_visibility_and_carried_receipts_parity(
             operation=_completed,
         )
 
-    for jid in (cold_tool_id, hot_unconsumed_id, cold_deleg_id):
-        await rewrite_saved_job(tmp_path, jid, updated_at="2026-11-27T12:00:00+00:00")
+    for jid, timestamp in (
+        (cold_tool_id, "2026-11-27T12:00:00+00:00"),
+        (hot_unconsumed_id, "2026-11-27T07:00:00-05:00"),
+        (cold_deleg_id, "2026-11-27T12:00:00.000000Z"),
+    ):
+        await rewrite_saved_job(tmp_path, jid, updated_at=timestamp)
 
     async with _open_runtime(tmp_path, recover=True) as restored:
         assert set(restored._entries) == {hot_unconsumed_id, workflow_node_id}
@@ -2962,10 +3312,10 @@ async def test_cold_jobs_list_team_visibility_and_carried_receipts_parity(
         assert [j.job_id for j in await restored.list_jobs(owner=team_caller, depth=0)] == [cold_team_id]
 
         fail_load = AsyncMock(side_effect=AssertionError)
-        assert await carried_job_receipts({"empty": {}}, fail_load) == {}
+        assert (await carried_job_cost({"empty": {}}, fail_load)).receipts == {}
         fail_load.assert_not_called()
         ran = {"run-1": receipts_metadata({"cold-deleg-1": 0.42})}
-        assert await carried_job_receipts(ran, restored.delegation_jobs) == {"cold-deleg-1": 0.42}
+        assert (await carried_job_cost(ran, restored.delegation_jobs)).receipts == {"cold-deleg-1": 0.42}
 
         store_cls = type(restored._store)
         original_load = store_cls.load_by_delegation_ids
@@ -2977,7 +3327,7 @@ async def test_cold_jobs_list_team_visibility_and_carried_receipts_parity(
                 tool_name="worker",
                 depth=0,
                 kind="delegation",
-                adapter={**deleg_adapter, ACKNOWLEDGED_BY: "run-1"},
+                adapter={**deleg_adapter, JOB_ACKNOWLEDGED_BY_KEY: "run-1"},
                 owner=owner,
                 operation=_completed,
                 reattach=True,
@@ -2989,6 +3339,194 @@ async def test_cold_jobs_list_team_visibility_and_carried_receipts_parity(
             patch.setattr(store_cls, "load_by_delegation_ids", promote_mid_await)
             assert [j.job_id for j in await restored.delegation_jobs(("cold-deleg-1",))] == [cold_deleg_id]
         assert cold_deleg_id in restored._entries
+
+
+@pytest.mark.asyncio
+async def test_listing_pages_past_hidden_cold_rows_without_holding_runtime_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An entirely hidden page advances by its raw last row; an in-flight read does not block runtime work."""
+    owner = job_owner()
+    reading, resume = asyncio.Event(), asyncio.Event()
+    async with _open_runtime(tmp_path) as runtime:
+        shadow = runtime_module.BackgroundJob(
+            "a-shadow",
+            runtime._canonical_owner(owner),
+            "tool",
+            0,
+            status="completed",
+            consumed=True,
+            updated_at="2026-11-27T12:00:00+00:00",
+        )
+        await runtime._store.accept(shadow.job_id, json.dumps(asdict(shadow)))
+        waited = await runtime.wait(shadow.job_id, owner=owner, depth=0)
+        assert waited.claim is not None
+        runtime.hold_inline(shadow.job_id, waited.claim)
+        for n in range(19):
+            hidden = asdict(replace(shadow, job_id=f"b-hidden-{n:02}", depth=1))
+            if n == 18:
+                del hidden["tool_name"]
+            await runtime._store.accept(hidden["job_id"], json.dumps(hidden))
+        for n in range(22):
+            job = replace(shadow, job_id=f"c-visible-{n:02}")
+            await runtime._store.accept(job.job_id, json.dumps(asdict(job)))
+
+        load = AsyncMock(wraps=runtime._store.load_listable)
+
+        async def gated_load(_store: ToolJobStore, **kwargs: str | int | None) -> object:
+            if not reading.is_set():
+                reading.set()
+                await resume.wait()
+            return await load(**kwargs)
+
+        monkeypatch.setattr(ToolJobStore, "load_listable", gated_load)
+        listing = asyncio.create_task(runtime.list_jobs(owner=owner, depth=0, limit=2, offset=1))
+        try:
+            await asyncio.wait_for(reading.wait(), JOB_TEST_TIMEOUT)
+            assert not runtime._lock.locked()
+            await start_job(
+                runtime,
+                "added-during-list",
+                tool_name="tool",
+                depth=0,
+                adapter={},
+                owner=owner,
+                operation=_completed,
+            )
+        finally:
+            resume.set()
+            result = await listing
+
+        assert [job.job_id for job in result] == ["c-visible-01", "c-visible-02"]
+        assert load.await_count == 2
+        assert load.await_args_list[1].kwargs["after_job_id"] == "b-hidden-18"
+
+
+@pytest.mark.asyncio
+async def test_listing_stops_at_hot_terminal_cutoff(
+    journal_store: EventJournalStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Retained acknowledged jobs also match the DB query, but must not cause a full scan."""
+    owner = job_owner()
+    store = journal_store.tool_jobs("runtime")
+    await store.take_ownership()
+    runtime = ToolJobRuntime(store, grant=lambda _: "allowed", authorize_execution=lambda *_: None, cancel=AsyncMock())
+    template = runtime_module.BackgroundJob(
+        "hot-017-tied",
+        runtime._canonical_owner(owner),
+        "tool",
+        0,
+        status="completed",
+        consumed=True,
+        updated_at="2026-11-27T12:00:00+00:00",
+    )
+    hot_ids = [f"hot-{n:03}" for n in range(200)]
+    for job_id in hot_ids:
+        await store.accept(job_id, json.dumps(asdict(replace(template, job_id=job_id))))
+        waited = await runtime.wait(job_id, owner=owner, depth=0)
+        await runtime.release_wait(job_id, waited.claim)
+    newer = replace(template, job_id="cold-newer", updated_at="2026-11-27T12:00:01+00:00")
+    for job in (template, newer, replace(newer, job_id="cold-hidden", depth=1)):
+        await store.accept(job.job_id, json.dumps(asdict(job)))
+
+    assert {job.job_id for job in runtime.retained_jobs()} == set(hot_ids)
+    load = AsyncMock(wraps=store.load_listable)
+    monkeypatch.setattr(ToolJobStore, "load_listable", load)
+
+    page = await runtime.list_jobs(owner=owner, depth=0, limit=20)
+    assert [job.job_id for job in page] == ["cold-newer", *hot_ids[:18], "hot-017-tied"]
+    assert load.await_count <= 2
+
+
+@pytest.mark.asyncio
+async def test_listing_stops_when_hot_and_cold_outcomes_fill_page(
+    journal_store: EventJournalStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A mixed full page need not scan the rest of a session for the same requester."""
+    owner = job_owner()
+    store = journal_store.tool_jobs("runtime")
+    await store.take_ownership()
+    runtime = ToolJobRuntime(store, grant=lambda _: "allowed", authorize_execution=lambda *_: None, cancel=AsyncMock())
+    cold = runtime_module.BackgroundJob(
+        "visible-cold",
+        runtime._canonical_owner(owner),
+        "tool",
+        0,
+        status="completed",
+        consumed=True,
+        updated_at="2026-11-27T12:00:00+00:00",
+    )
+    hot_ids = [f"hot-{n:02}" for n in range(19)]
+    for job_id in hot_ids:
+        await store.accept(job_id, json.dumps(asdict(replace(cold, job_id=job_id))))
+        waited = await runtime.wait(job_id, owner=owner, depth=0)
+        await runtime.release_wait(job_id, waited.claim)
+    await store.accept(cold.job_id, json.dumps(asdict(cold)))
+    hidden = replace(cold, owner=replace(cold.owner, requester_id="@other:test"), updated_at="2026-11-27T11:59:59Z")
+    for n in range(200):
+        job = replace(hidden, job_id=f"hidden-{n:03}")
+        await store.accept(job.job_id, json.dumps(asdict(job)))
+
+    assert {job.job_id for job in runtime.retained_jobs()} == set(hot_ids)
+    load = AsyncMock(wraps=store.load_listable)
+    monkeypatch.setattr(ToolJobStore, "load_listable", load)
+
+    page = await runtime.list_jobs(owner=owner, depth=0, limit=20)
+    assert [job.job_id for job in page] == [*hot_ids, cold.job_id]
+    assert load.await_count <= 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read_before_shutdown", [False, True])
+async def test_listing_reports_runtime_closed_when_shutdown_overlaps_cold_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    read_before_shutdown: bool,
+) -> None:
+    """An in-flight listing reports closure consistently, whether the journal read lands or not."""
+    reading, resume = asyncio.Event(), asyncio.Event()
+    async with _open_runtime(tmp_path) as runtime:
+        load = AsyncMock(wraps=runtime._store.load_listable)
+
+        async def gated_load(_store: ToolJobStore, **kwargs: str | int | None) -> object:
+            rows = await load(**kwargs) if read_before_shutdown else None
+            reading.set()
+            await resume.wait()
+            return rows if rows is not None else await load(**kwargs)
+
+        monkeypatch.setattr(ToolJobStore, "load_listable", gated_load)
+        listing = asyncio.create_task(runtime.list_jobs(owner=job_owner(), depth=0))
+        try:
+            await asyncio.wait_for(reading.wait(), JOB_TEST_TIMEOUT)
+            await runtime.shutdown()
+        finally:
+            resume.set()
+            with pytest.raises(JobAccessError, match="Tool job runtime is closed"):
+                await listing
+
+
+@pytest.mark.asyncio
+async def test_listing_skips_db_when_active_jobs_fill_page(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The active-only fast path honors offset, ID ties, and the empty-session guard without reading SQLite."""
+    owner = job_owner()
+    finish = asyncio.Event()
+
+    async def running() -> BackgroundOutcome:
+        await finish.wait()
+        return await _completed()
+
+    async with _open_runtime(tmp_path) as runtime:
+        for jid in ("b", "a"):
+            await start_job(runtime, jid, tool_name="tool", depth=0, adapter={}, owner=owner, operation=running)
+            backdate_job(runtime, jid, datetime(2026, 11, 27, tzinfo=UTC))
+        load = AsyncMock(side_effect=AssertionError("active page must not read SQLite"))
+        monkeypatch.setattr(ToolJobStore, "load_listable", load)
+        assert [job.job_id for job in await runtime.list_jobs(owner=owner, depth=0, limit=1, offset=1)] == ["b"]
+        assert await runtime.list_jobs(owner=replace(owner, session_id=None), depth=0) == []
+        load.assert_not_awaited()
 
 
 @pytest.mark.asyncio

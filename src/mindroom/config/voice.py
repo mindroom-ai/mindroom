@@ -7,9 +7,12 @@ from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from mindroom.config.ai_policy import AITags  # noqa: TC001 - Pydantic needs the runtime type
 from mindroom.config.schema_hints import dashboard_hint
 from mindroom.config.validation import CredentialServiceName, OptionalNonBlankStr  # noqa: TC001
 from mindroom.model_defaults import OPENAI_TRANSCRIPTION
+
+__all__ = ["SpeechServiceConfig", "VoiceConfig", "VoiceSTTConfig", "normalize_speech_base_url"]
 
 _RESERVED_SPEECH_OPTION_NAMES = frozenset({"api_key", "base_url", "client", "model"})
 
@@ -32,6 +35,7 @@ class SpeechServiceConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    tags: AITags = Field(default_factory=list, description="AI policy tags for this speech backend")
     provider: Literal["openai", "openai_compatible"] = Field(
         default="openai",
         description="Speech provider adapter (OpenAI or an OpenAI-compatible endpoint)",

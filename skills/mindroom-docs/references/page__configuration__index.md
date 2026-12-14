@@ -1,7 +1,7 @@
 # Configuration
 
 MindRoom is configured through one `config.yaml` file, optionally split across included files, plus environment variables.
-This page covers where the file lives, a minimal working configuration, which page owns each top-level section, splitting the file, built-in prompt overrides, and the environment variable reference.
+This page covers where the file lives, a minimal working configuration, which page owns each top-level section, AI policy, splitting the file, built-in prompt overrides, and the environment variable reference.
 
 ## Configuration File
 
@@ -56,8 +56,10 @@ Keep `models.default` configured, because room topic generation and automatic th
 | --- | --- | --- |
 | `agents` | Individual AI agents | [Agents](https://docs.mindroom.chat/configuration/agents/) |
 | `models` | Model providers and IDs | [Models](https://docs.mindroom.chat/configuration/models/) |
+| `ai_policy` | Allow AI destinations by trust tag and purpose | [AI Policy & Trust Zones](https://docs.mindroom.chat/ai-policy/) |
 | `teams` | Multi-agent collaboration | [Teams](https://docs.mindroom.chat/configuration/teams/) |
 | `router` | Message routing | [Router](https://docs.mindroom.chat/configuration/router/) |
+| `judgments` | Named decision backends shared by routing, agent features, contact checks, and trigger triage | [Judgments & Decisions](https://docs.mindroom.chat/configuration/judgments/) |
 | `defaults` | Fallback values for agent settings and global-only behavior | [Agents — Defaults](https://docs.mindroom.chat/configuration/agents/#defaults) |
 | `memory` | Memory backends and embedder | [Memory](https://docs.mindroom.chat/memory/) |
 | `knowledge_bases` | File-backed knowledge bases | [Knowledge Bases](https://docs.mindroom.chat/knowledge/) |
@@ -91,6 +93,14 @@ Keep `models.default` configured, because room topic generation and automatic th
 | `mindroom_user` | Internal MindRoom user account | [Internal User](https://docs.mindroom.chat/matrix/#internal-user) |
 
 Tools that stay out of the model's context until the agent searches for them are configured as described in [Dynamic Tools](https://docs.mindroom.chat/tools/dynamic-tools/), and skills in [Skills](https://docs.mindroom.chat/skills/).
+
+## AI Policy (`ai_policy`)
+
+Use [`ai_policy`](https://docs.mindroom.chat/ai-policy/#instance-policy-ai_policy) to limit which configured AI destinations MindRoom can use by purpose and trust tag.
+
+### Agent trust zones (`allow_ai_tags`)
+
+Use [`allow_ai_tags`](https://docs.mindroom.chat/ai-policy/#agent-trust-zones-allow_ai_tags) to restrict AI destinations for one agent, even when no instance-wide policy is configured.
 
 ## Splitting the Configuration Into Multiple Files
 
@@ -235,7 +245,7 @@ Container `env_file`/`--env-file` injection sets process variables and therefore
 | `MATRIX_HOMESERVER` | Matrix homeserver URL; use the default URL for hosted pairing or your own URL for self-hosting | `https://mindroom.chat` |
 | `MATRIX_SERVER_NAME` | Server name for federation | _(derived from homeserver)_ |
 | `MATRIX_SSL_VERIFY` | Set to `false` for a dev or self-signed homeserver; it covers `MATRIX_HOMESERVER` and its MatrixRTC voice-call requests, never the provisioning service or other homeservers (see [TLS Trust](https://docs.mindroom.chat/matrix/#tls-trust)) | `true` |
-| `MATRIX_REGISTRATION_TOKEN` | Registration token for creating managed agent accounts on a self-hosted homeserver | _(unset)_ |
+| `MATRIX_REGISTRATION_TOKEN` | Registration token for creating managed agent accounts on a self-hosted homeserver. MindRoom sends a token loaded from `.env` only to the `MATRIX_HOMESERVER` configured there (or its default); to use a different homeserver, export `MATRIX_REGISTRATION_TOKEN` in the process environment or update `.env`. | _(unset)_ |
 | `MATRIX_REGISTRATION_SHARED_SECRET`, `MATRIX_REGISTRATION_SHARED_SECRET_FILE` | Synapse shared registration secret, or a file containing it, for creating managed agent accounts without pairing | _(unset)_ |
 | `MATRIX_MANAGED_ACCOUNT_AUTH` | `password` or `appservice` authentication for accounts MindRoom creates and operates (see [Agent Users](https://docs.mindroom.chat/matrix/#agent-users)) | `password` |
 | `MATRIX_APPSERVICE_TOKEN`, `MATRIX_APPSERVICE_TOKEN_FILE` | Application-service token, or a file containing it, used when `MATRIX_MANAGED_ACCOUNT_AUTH=appservice` | _(unset)_ |
@@ -260,7 +270,8 @@ Provider keys from the environment or `.env` also supply shared credentials, as 
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `MINDROOM_API_KEY` | API key for dashboard/API requests; `mindroom config init` and first-run `mindroom run` add a generated key to `.env` when it has none; unset or empty means open access | _(none)_ |
+| `MINDROOM_API_KEY` | API key for dashboard/API requests; an explicit `MINDROOM_API_KEY=` **in `.env`** keeps standalone access open if no other credential is set. A blank process variable, such as the one Docker Compose can pass through, does not opt out. | Generated by `mindroom config init`, or by `mindroom run` when binding beyond loopback without other dashboard authentication and no key is set |
+| `MINDROOM_ALLOW_UNAUTHENTICATED_DASHBOARD` | Set by the Helm `allowUnauthenticatedPrimary` option to skip automatic key generation for non-loopback binds. Does not disable existing authentication or key generation for dedicated workers. | `false` |
 | `MINDROOM_PORT` | Port in the default OAuth callback URL, the default [Connections token audience](https://docs.mindroom.chat/connections-portal/#token-binding), and the address MindRoom Chat finds when `MINDROOM_PUBLIC_URL` is unset, also read by deployment tooling; it does not set the API server's bind port, which is `mindroom run --api-port`, and when unset it follows that port | the `--api-port` port, `8765` by default |
 | `MINDROOM_DASHBOARD_URL` | Origin, HTTPS or HTTP on a local address, where administrators open the dashboard when another app owns `/` on `MINDROOM_PUBLIC_URL`; prerequisites and effects are in [Dashboard On Its Own Host](https://docs.mindroom.chat/deployment/trusted-upstream-auth/#dashboard-on-its-own-host) | _(unset: the dashboard is at `/` on the public origin)_ |
 | `MINDROOM_DASHBOARD_ALLOWED_HOSTS` | Comma-separated extra host names that unauthenticated dashboard or `/v1` requests may address (see [Authorization](https://docs.mindroom.chat/authorization/#unauthenticated-dashboard-host-names)) | _(none)_ |

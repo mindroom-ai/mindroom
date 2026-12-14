@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+__all__ = ["has_legacy_terminal_suffix", "strip_legacy_terminal_suffixes"]
+
 _LEGACY_TERMINAL_SUFFIXES = (" [cancelled]", " [error]")
 
 # LEGACY_COMPAT: Body-only cancellation and error suffixes.

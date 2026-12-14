@@ -10,16 +10,18 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from mindroom.ai_run_metadata import prior_usage_by_run
 from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.cancellation import request_task_cancel
 from mindroom.config.main import Config
 from mindroom.config.participation import ParticipationConfig
-from mindroom.event_journal import DepartureSource
 from mindroom.event_journal.approval_signals import EndedApproval
+from mindroom.event_journal.models import DepartureSource
 from mindroom.final_delivery import AwaitingApproval, Cancelled, Completed, FinalDeliveryOutcome, Owed, TurnEnd
-from mindroom.hooks import (
+from mindroom.hooks.context import HookContext, TurnLifecycleContext
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import (
     BUILTIN_EVENT_NAMES,
     EVENT_MESSAGE_AFTER_RESPONSE,
     EVENT_MESSAGE_CANCELLED,
@@ -27,11 +29,7 @@ from mindroom.hooks import (
     EVENT_TURN_PAUSED,
     EVENT_TURN_RESUMED,
     EVENT_TURN_STARTED,
-    HookContext,
-    HookRegistry,
-    TurnLifecycleContext,
     default_timeout_ms_for_event,
-    hook,
     validate_event_name,
 )
 from mindroom.llm.provider import TextDelta
@@ -42,23 +40,19 @@ from mindroom.post_response_effects import ResponseOutcome
 from mindroom.reply_lifecycle import ReplyState
 from mindroom.response_turn import CompletedApprovalRun
 from mindroom.session_storage.agent_storage import create_session_storage
-from mindroom.tool_system.runtime_context import get_tool_runtime_context
+from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.usage.turn import prior_usage_by_run
 from tests.approval_continuation_helpers import approval_continuation, dispatch_approval
 from tests.bot_helpers import _hook_plugin
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    bind_runtime_paths,
-    install_model_providers,
-    patch_response_runner_module,
-    publish_hook_plugin,
-    runtime_paths_for,
-    test_runtime_paths,
-    unwrap_extracted_collaborator,
-)
 from tests.fakes.scripted_model import Await, ScriptStep, answer, calls, tool_call, usage
 from tests.journal_membership_helpers import admit_room_membership
 from tests.providers.golden_support import pipeline_provider
 from tests.response_runner_helpers import _noop_typing, _plain_request, _target
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.plugins import publish_hook_plugin
+from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_mocks import install_model_providers, patch_response_runner_module
 from tests.test_cancelled_response_hook import _lifecycle_with, _no_effects, _response_hook_service
 from tests.test_reply_endings_characterization import (  # noqa: F401 - echo_tool is a pytest fixture
     _ECHO_TOOL,
@@ -495,7 +489,7 @@ async def test_a_stop_on_a_paused_reply_ends_its_turn_cancelled(
     assert paused.run is None
     assert ended.run is not None
     assert ended.run.run_id == pre_pause.run_id == persisted.run_id
-    assert ended.run.provider_calls == (earlier, pre_pause)
+    assert ended.run.provider_calls == (replace(earlier, cost_unknown=True), pre_pause)
     assert seen == [
         (EVENT_TURN_STARTED, request.turn_id, None),
         (EVENT_TURN_PAUSED, request.turn_id, None),

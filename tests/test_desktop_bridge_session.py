@@ -5,8 +5,8 @@ from __future__ import annotations
 import asyncio
 import sys
 import time
+from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
@@ -54,11 +54,28 @@ from tests.desktop_helpers import (
 from tests.desktop_helpers import empty_selected_root as empty_selected_root  # noqa: PLC0414
 from tests.desktop_helpers import login_environment as login_environment  # noqa: PLC0414
 
-if TYPE_CHECKING:
-    from pathlib import Path
-
-
 _CONTROLLER = PinnedMatrixDevice("@controller:example.org", "CLOUD", "fingerprint")
+
+
+@pytest.fixture(scope="module")
+def _browser_relay_socket_root() -> object:
+    import tempfile  # noqa: PLC0415
+
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="mr-bs-") as sock_dir:
+        yield Path(sock_dir)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_browser_relay_socket(
+    _browser_relay_socket_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from uuid import uuid4  # noqa: PLC0415
+
+    monkeypatch.setenv(
+        "MINDROOM_BROWSER_RELAY_SOCKET",
+        str(_browser_relay_socket_root / f"{uuid4().hex[:8]}" / "r.sock"),
+    )
 
 
 def _config(
@@ -106,7 +123,10 @@ class _RecordingBrowser:
 
 
 def _patch_browser(monkeypatch: pytest.MonkeyPatch, browser: object) -> None:
-    monkeypatch.setattr("mindroom.desktop.bridge_session.PlaywrightMCPBrowserProvider", lambda **_kwargs: browser)
+    monkeypatch.setattr(
+        "mindroom.desktop.local_browser.build_desktop_browser_provider",
+        lambda *_args, **_kwargs: browser,
+    )
 
 
 @pytest.mark.asyncio
@@ -132,13 +152,13 @@ async def test_failed_construction_closes_every_built_provider_and_the_matrix_ow
     monkeypatch.setattr("mindroom.desktop.bridge_session.DesktopFilesystem", RecordingFilesystem)
     monkeypatch.setattr("mindroom.desktop.bridge_session.DesktopShell", RecordingShell)
     _patch_browser(monkeypatch, _RecordingBrowser(lifecycle))
-    (tmp_path / "desktop_bridge" / "commands.sqlite3").mkdir(parents=True)
+    (tmp_path / "desktop_bridge" / "commands.sqlite3").mkdir(parents=True, mode=0o700)
     owner = FakeMatrixOwner(lifecycle)
 
-    with pytest.raises(DesktopCommandJournalError):
+    with pytest.raises(DesktopCommandJournalError, match="must be a regular file"):
         await _start(tmp_path, _config(empty_selected_root, browser=True), offline_session_deps(owner))
 
-    assert lifecycle == ["open", "shell_close", "filesystem_close", "browser_close", "owner_close"]
+    assert lifecycle == ["open", "shell_close", "browser_close", "filesystem_close", "owner_close"]
     assert owner.client.to_device_callbacks == []
 
 
@@ -154,7 +174,7 @@ async def test_saved_capabilities_define_the_bridge_without_a_gui_provider(
     def forbidden_gui_provider(**_kwargs: object) -> None:
         pytest.fail("GUI provider constructed without application access")
 
-    monkeypatch.setattr("mindroom.desktop.bridge_session.PyAutoGuiDesktopProvider", forbidden_gui_provider)
+    monkeypatch.setattr("mindroom.desktop.bridge_session.LocalDesktopProvider", forbidden_gui_provider)
 
     session = await _start(
         tmp_path,
@@ -231,7 +251,7 @@ async def test_without_posix_screenshot_only_app_observation_still_starts(
     """Screenshot-only app observation is the Windows target and loads no POSIX-only shell module."""
     provider = object()
     gui_provider = Mock(return_value=provider)
-    monkeypatch.setattr("mindroom.desktop.bridge_session.PyAutoGuiDesktopProvider", gui_provider)
+    monkeypatch.setattr("mindroom.desktop.bridge_session.LocalDesktopProvider", gui_provider)
     monkeypatch.setattr(native_config, "_LOCAL_ACCESS_SUPPORTED", False)
     monkeypatch.setitem(sys.modules, "mindroom.desktop.login_environment", None)
     # App observation reads the session's macOS application events, which this test does not need.
@@ -521,8 +541,15 @@ async def test_shell_first_start_succeeds_without_gui_permissions(
     """Shell-first startup succeeds with primary-screen + shell even when macOS GUI permissions are missing."""
     monkeypatch.setattr("mindroom.desktop.provider.sys.platform", "darwin")
     monkeypatch.setitem(sys.modules, "ApplicationServices", SimpleNamespace(AXIsProcessTrusted=lambda: False))
-    monkeypatch.setitem(sys.modules, "Quartz", SimpleNamespace(CGPreflightScreenCaptureAccess=lambda: False))
-    monkeypatch.setattr("mindroom.desktop.bridge_session.PyAutoGuiDesktopProvider", lambda **_kw: FakeProvider())
+    monkeypatch.setitem(
+        sys.modules,
+        "Quartz",
+        SimpleNamespace(
+            CGPreflightScreenCaptureAccess=lambda: False,
+            CGSessionCopyCurrentDictionary=lambda: {"CGSSessionScreenIsLocked": False},
+        ),
+    )
+    monkeypatch.setattr("mindroom.desktop.bridge_session.LocalDesktopProvider", lambda **_kw: FakeProvider())
     monkeypatch.setattr("mindroom.desktop.bridge._run_macos_application_events", asyncio.Event().wait)
     monkeypatch.setattr("mindroom.desktop.bridge_session.DesktopBridge", ManualBridge)
     monkeypatch.setattr("mindroom.desktop.bridge.authenticated_sender_matches", lambda *_a: True)
@@ -566,8 +593,11 @@ async def test_shell_first_start_succeeds_without_gui_permissions(
                 ),
             )
             await bridge.on_to_device_event(event)
-            await asyncio.gather(bridge.execute_pending(shell_starts=False), bridge.execute_pending(shell_starts=True))
-            await bridge.deliver_pending()
+            await asyncio.gather(
+                bridge._execute_pending(shell_starts=False),
+                bridge._execute_pending(shell_starts=True),
+            )
+            await bridge._deliver_pending()
             return DesktopResponse.from_content(sent.await_args.kwargs["content"])
 
         shell_resp = await run_command(
@@ -636,3 +666,144 @@ async def test_start_verifies_all_configured_controllers_before_publishing_keys(
         assert calls[-1] == ("prepare", None)
     finally:
         await session.close()
+
+
+@pytest.mark.parametrize("browser_enabled", [False, True])
+def test_bridge_session_imports_and_starts_without_playwright_installed(
+    tmp_path: Path,
+    empty_selected_root: Path,
+    browser_enabled: bool,
+) -> None:
+    """Extension-mode and browser-disabled desktop bridges start cleanly in a fresh Python process without playwright."""
+    import os  # noqa: PLC0415
+    import subprocess  # noqa: PLC0415
+    import sys  # noqa: PLC0415
+
+    script = f"""
+import asyncio, sys
+from pathlib import Path
+
+sys.modules["playwright"] = None
+sys.modules["playwright.async_api"] = None
+
+from mindroom.constants import resolve_primary_runtime_paths
+from mindroom.desktop.bridge_session import start_desktop_bridge_session
+from mindroom.desktop.native_config import (
+    NativeBrowserConfig,
+    NativeCaptureConfig,
+    NativeDesktopConfig,
+    NativeFilesConfig,
+    NativeShellConfig,
+)
+from mindroom.desktop.session import DesktopMatrixSession
+from mindroom.matrix.device_identity import PinnedMatrixDevice
+from tests.desktop_helpers import FakeMatrixOwner, offline_session_deps
+
+
+async def main() -> None:
+    config = NativeDesktopConfig(
+        revision=3,
+        enabled=True,
+        controller=PinnedMatrixDevice("@controller:example.org", "CTRL1234", "ed25519-key"),
+        allowed_requester_ids=("@person:example.org",),
+        allowed_agent_names=("mind",),
+        allowed_app_ids=(),
+        capture=NativeCaptureConfig(),
+        browser=NativeBrowserConfig(enabled={browser_enabled!r}),
+        files=NativeFilesConfig((Path({str(empty_selected_root)!r}),)),
+        shell=NativeShellConfig(enabled=True),
+    )
+    session = await start_desktop_bridge_session(
+        config,
+        DesktopMatrixSession("https://matrix.example.org", "@me:example.org", "LOCAL", "secret"),
+        runtime_paths=resolve_primary_runtime_paths(
+            config_path=Path({str(tmp_path / "config.yaml")!r}),
+            storage_path=Path({str(tmp_path)!r}),
+        ),
+        http_headers=None,
+        deps=offline_session_deps(FakeMatrixOwner()),
+    )
+    try:
+        assert session.live is True
+        assert (session.browser is not None) is {browser_enabled!r}
+        assert sys.modules["playwright"] is None
+    finally:
+        await session.close()
+
+
+asyncio.run(main())
+"""
+    repo_root = Path(__file__).resolve().parents[1]
+    proc_env = {**os.environ, "PYTHONPATH": f"{repo_root / 'src'}{os.pathsep}{repo_root}"}
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env=proc_env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == 0, f"Subprocess failed:\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
+
+
+@pytest.mark.asyncio
+async def test_start_session_filters_protected_security_apps_from_provider_and_policy(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Protected macOS security bundle IDs are stripped before constructing GUI provider and bridge policy."""
+    gui_provider = Mock(return_value=FakeProvider())
+    monkeypatch.setattr("mindroom.desktop.bridge_session.LocalDesktopProvider", gui_provider)
+    monkeypatch.setattr("mindroom.desktop.bridge_session.DesktopBridge", ManualBridge)
+    owner = FakeMatrixOwner()
+    config = _config(apps=("com.apple.TextEdit", "com.apple.keychainaccess", "com.apple.SecurityAgent"))
+    session = await start_desktop_bridge_session(
+        config,
+        SAVED_SESSION,
+        runtime_paths=runtime_paths(tmp_path),
+        http_headers=None,
+        deps=offline_session_deps(owner),
+    )
+    try:
+        assert gui_provider.call_args.kwargs["allowed_app_ids"] == frozenset({"com.apple.TextEdit"})
+        assert session.bridge.policy.allowed_app_ids == frozenset({"com.apple.TextEdit"})
+    finally:
+        await session.close()
+
+
+@pytest.mark.asyncio
+async def test_bridge_session_degrades_browser_extension_when_relay_socket_is_occupied(
+    tmp_path: Path,
+    empty_selected_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Another active extension relay socket degrades only extension mode instead of crashing the whole bridge."""
+    import tempfile  # noqa: PLC0415
+
+    from mindroom.desktop.browser_contract import PlaywrightBrowserError  # noqa: PLC0415
+    from mindroom.desktop.browser_extension_hub import BrowserExtensionHub  # noqa: PLC0415
+    from mindroom.desktop.session import DesktopMatrixSession  # noqa: PLC0415
+
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="mr-occ-") as sock_dir:
+        occupied_socket = Path(sock_dir) / "relay.sock"
+        existing_hub = BrowserExtensionHub(socket_path=occupied_socket)
+        await existing_hub.start()
+        try:
+            monkeypatch.setenv("MINDROOM_BROWSER_RELAY_SOCKET", str(occupied_socket))
+            paths = runtime_paths(tmp_path)
+            session = await start_desktop_bridge_session(
+                _config(empty_selected_root, browser=True, shell=False),
+                DesktopMatrixSession("https://matrix.example.org", "@me:example.org", "LOCAL", "secret"),
+                runtime_paths=paths,
+                http_headers=None,
+                deps=offline_session_deps(FakeMatrixOwner()),
+            )
+            try:
+                assert session.live is True
+                assert session.browser is not None
+                with pytest.raises(PlaywrightBrowserError, match="Failed to start browser extension relay hub"):
+                    await session.browser.execute("start", {})
+            finally:
+                await session.close()
+        finally:
+            await existing_hub.stop()

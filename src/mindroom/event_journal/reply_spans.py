@@ -11,6 +11,16 @@ from mindroom.response_sources import ResponseSources
 if TYPE_CHECKING:
     from .backend import Row, Transaction
 
+__all__ = [
+    "for_reply",
+    "latest_for_delivery",
+    "load",
+    "newest_reply_id_for_sources",
+    "record_tool_call",
+    "save",
+    "tool_calls",
+]
+
 _SPAN_COLUMNS = """
     span_id, reply_id, kind, delivery_id, approval_id, bot_generation,
     base_sequence, rollback_json, outcome, claimed_at_ns

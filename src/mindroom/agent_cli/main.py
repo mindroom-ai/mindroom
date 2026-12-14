@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__all__ = ["main", "parse_arguments", "read_call_arguments"]
+__all__ = ["main"]
 
 import argparse
 import base64
@@ -22,12 +22,11 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterator
 
 from mindroom.agent_cli.client import AgentCliClient, AgentCliRefusedError, AgentCliUnavailableError
-from mindroom.agent_cli.json_io import MAX_ENVELOPE_BYTES, canonical_json, read_json
+from mindroom.agent_cli.json_io import MAX_ENVELOPE_BYTES, MAX_LONG_POLL_SECONDS, canonical_json, read_json
 from mindroom.agent_cli.ptc_runner import run_python
 from mindroom.script_runs.launch_contract import RUN_ID_ENV
 from mindroom.script_sdk import MindRoomToolCallError, MindRoomTools
 
-_CALL_TIMEOUT_SECONDS = 30
 # How long a command in a named worker may run when `workers run` names no limit.
 _WORKER_COMMAND_TIMEOUT_SECONDS = 3600
 # `workers run` exits with its command's exit code, so its own failures use codes commands rarely do, as `timeout` and
@@ -53,7 +52,7 @@ _LOCAL_ARGUMENTS = frozenset(
 )
 
 
-def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
+def _parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse only fixed operations; runtime configuration is unnecessary for help."""
     argv, worker_command = _split_worker_command(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(prog="mindroom-agent")
@@ -63,6 +62,8 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
         help="list, search QUERY, describe TOOLKIT [FUNCTION], call TOOLKIT [FUNCTION] (or TOOLKIT.FUNCTION)",
     ).add_subparsers(dest="action", required=True)
     listing = tools.add_parser("list")
+    listing.add_argument("toolkit_name", nargs="?", metavar="TOOLKIT", help="list only this toolkit")
+    listing.add_argument("--toolkit", help="list only this toolkit")
     listing.add_argument("--cursor")
     listing.add_argument("--limit", type=int, default=100)
     search = tools.add_parser("search")
@@ -79,12 +80,11 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
             command.add_argument(
                 "--timeout",
                 type=int,
-                # Unset rather than 30, so a background script, whose calls always wait, can refuse an explicit one.
                 default=None,
                 help=(
-                    "Seconds to wait before returning a pending receipt (exit 3) so one script can start several "
-                    "calls before 'calls wait' (default: 30; 0 returns at once); the enclosing Bash tool still "
-                    "waits for admitted calls to finish"
+                    "Limit waiting to this many seconds (default: wait until completion); return the current receipt "
+                    "(exit 3 if still pending; 0 skips polling after submission). The enclosing Bash tool still waits "
+                    "for admitted calls to finish"
                 ),
             )
             inputs = command.add_mutually_exclusive_group()
@@ -102,8 +102,11 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
             command.add_argument(
                 "--timeout",
                 type=int,
-                default=30,
-                help="Seconds to poll before returning the current receipt (exit 3 if still pending; default: 30)",
+                default=None,
+                help=(
+                    "Limit waiting to this many seconds (default: wait until completion); return the current receipt "
+                    "(exit 3 if still pending; 0 fetches once without long-polling)"
+                ),
             )
     context = groups.add_parser(
         "context",
@@ -124,11 +127,22 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.group == "workers":
         _select_worker_command(parser, args, worker_command)
-    if args.group == "tools" and args.action in {"describe", "call"}:
-        _select_tool(parser, args)
+    if args.group == "tools":
+        if args.action in {"describe", "call"}:
+            _select_tool(parser, args)
+        elif args.action == "list":
+            _select_list_toolkit(parser, args)
     if (args.group, args.action) in {("calls", "wait"), ("tools", "call")} and (args.timeout or 0) < 0:
         parser.error("--timeout must be nonnegative")
     return args
+
+
+def _select_list_toolkit(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    if args.toolkit is None:
+        args.toolkit = args.toolkit_name
+    elif args.toolkit_name is not None and args.toolkit_name != args.toolkit:
+        parser.error("positional TOOLKIT and --toolkit must match")
+    del args.toolkit_name
 
 
 def _split_worker_command(argv: list[str]) -> tuple[list[str], list[str]]:
@@ -211,7 +225,7 @@ def _select_tool(parser: argparse.ArgumentParser, args: argparse.Namespace) -> N
         args.json = args.json_argument
 
 
-def read_call_arguments(namespace: argparse.Namespace) -> dict[str, object]:
+def _read_call_arguments(namespace: argparse.Namespace) -> dict[str, object]:
     """Read one selected bounded argument source, requiring a strict object."""
     if namespace.json_file is not None:
         with namespace.json_file.open("rb") as stream:
@@ -243,25 +257,39 @@ def _progress_revision(result: dict[str, object] | None) -> int | None:
     return revision if type(revision) is int and revision >= 0 else None
 
 
-def _wait(client: AgentCliClient, call_id: str, result: dict[str, object] | None, timeout: int) -> dict[str, object]:
-    """Long-poll a pending receipt until it settles or ``timeout`` seconds pass."""
-    deadline = time.monotonic() + timeout
+def _wait(
+    client: AgentCliClient,
+    call_id: str,
+    result: dict[str, object] | None,
+    timeout: int | None,
+) -> dict[str, object]:
+    """Long-poll until the receipt settles or an explicit timeout expires."""
+    deadline = None if timeout is None else time.monotonic() + timeout
     while result is None or _exit_code(result) == 3:
         poll_started_at = time.monotonic()
-        if (remaining := deadline - poll_started_at) <= 0:
+        remaining = None if deadline is None else deadline - poll_started_at
+        if remaining is not None and remaining <= 0:
             break
         after_progress = _progress_revision(result)
-        result = client.receipt(
-            call_id,
-            timeout=remaining + 5.0,
-            wait=remaining,
-            after_progress=after_progress,
-        )
-        if _exit_code(result) != 3 or (remaining := deadline - (now := time.monotonic())) <= 0:
+        if remaining is None:
+            result = client.receipt(call_id, wait=MAX_LONG_POLL_SECONDS, after_progress=after_progress)
+        else:
+            result = client.receipt(
+                call_id,
+                timeout=remaining + 5.0,
+                wait=remaining,
+                after_progress=after_progress,
+            )
+        if _exit_code(result) != 3:
+            break
+        now = time.monotonic()
+        sleep_seconds = 0.2 if deadline is None else min(0.2, deadline - now)
+        if sleep_seconds <= 0:
             break
         next_progress = _progress_revision(result)
         if now - poll_started_at < 0.05 and (next_progress is None or next_progress == after_progress):
-            time.sleep(min(0.2, remaining))
+            time.sleep(sleep_seconds)
+    # `calls wait --timeout 0` still needs a receipt, unlike `tools call`.
     return client.receipt(call_id) if result is None else result
 
 
@@ -561,7 +589,7 @@ def _worker_run_arguments(args: argparse.Namespace) -> dict[str, object]:
     arguments: dict[str, object] = {
         "args": args.command,
         "worker": args.name,
-        "timeout": args.timeout,
+        "kill_after": args.timeout,
         "tail": args.tail,
     }
     if args.resource_profile is not None:
@@ -690,7 +718,7 @@ def _script_tool_call(args: argparse.Namespace) -> dict[str, object]:
         raise ValueError(msg)
     receipt: dict[str, object] = {"toolkit": args.toolkit, "function": args.function}
     try:
-        outcome = MindRoomTools().call(args.toolkit, args.function, **read_call_arguments(args))
+        outcome = MindRoomTools().call(args.toolkit, args.function, **_read_call_arguments(args))
     except MindRoomToolCallError as exc:
         error = {"error": str(exc), "kind": exc.kind}
         # A failed receipt or a refused submission settles the call; any other error leaves whether the tool ran unknown.
@@ -703,7 +731,7 @@ def _script_tool_call(args: argparse.Namespace) -> dict[str, object]:
 
 def _resolve_single_function(client: AgentCliClient, toolkit: str) -> tuple[str, str]:
     """Resolve one single-function toolkit via ``tools.describe`` before claiming a call ID."""
-    described = client.operation({"operation": "tools.describe", "toolkit": toolkit})
+    described = client.operation({"operation": "tools.describe", "toolkit": toolkit, "require_single": True})
     resolved_toolkit = described.get("toolkit")
     resolved_function = described.get("function")
     if (
@@ -723,7 +751,7 @@ def _submit_tool_call(
     remember_call_id: Callable[[str], None],
 ) -> dict[str, object]:
     """Validate arguments, resolve single-function toolkits, submit ``tools.call``, and wait."""
-    arguments = read_call_arguments(args)
+    arguments = _read_call_arguments(args)
     call_id = str(args.call_id or uuid4())
     # Explicit calls retain their call ID if authority setup fails; shorthand waits until describe succeeds.
     if args.function is not None:
@@ -736,15 +764,14 @@ def _submit_tool_call(
     result = client.operation(payload)
     # The call is admitted; if polling fails, print its submission receipt so `calls wait` can resume.
     with suppress(AgentCliUnavailableError):
-        timeout = _CALL_TIMEOUT_SECONDS if args.timeout is None else args.timeout
-        result = _wait(client, call_id, result, timeout)
+        result = _wait(client, call_id, result, args.timeout)
     return result
 
 
 def _parsed_or_exit_code(argv: list[str]) -> argparse.Namespace | int:
     """Return the parsed arguments, or the exit code of a command line that asked for help or is invalid."""
     try:
-        return parse_arguments(argv)
+        return _parse_arguments(argv)
     except SystemExit as exc:
         if exc.code and argv[:1] != ["workers"]:
             print(canonical_json({"error": "Invalid CLI arguments"}))

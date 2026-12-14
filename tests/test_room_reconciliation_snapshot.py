@@ -9,9 +9,10 @@ import pytest
 
 from mindroom.matrix import client_room_admin, room_reconciliation
 from mindroom.matrix import rooms as matrix_rooms
+from mindroom.plugin_http import RoomPower
 from mindroom.topic_generator import ensure_room_has_topic
 from tests.access_schema_support import membership_config
-from tests.conftest import runtime_paths_for
+from tests.runtime_fixture_helpers import runtime_paths_for
 
 
 @pytest.mark.asyncio
@@ -49,6 +50,32 @@ async def test_one_snapshot_serves_name_join_rule_and_space_children() -> None:
     client.room_get_state.assert_awaited_once_with(room_id)
     client.room_get_state_event.assert_not_awaited()
     client.room_put_state.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_narrow_snapshot_distinguishes_absent_from_unfetched_state() -> None:
+    """A fallback may return more events, but only types the caller requested are covered."""
+    client = AsyncMock()
+    room_id = "!room:example.com"
+    client.room_get_state.return_value = nio.RoomGetStateResponse(
+        [{"type": "m.room.name", "state_key": "", "content": {"name": "Lobby"}}],
+        room_id,
+    )
+    snapshot = await room_reconciliation.read_room_state(client, room_id, event_types=("m.room.topic",))
+    assert snapshot is not None
+    assert snapshot.fetched_types == frozenset({"m.room.topic"})
+    absent = await room_reconciliation.read_state_event(client, room_id, "m.room.topic", snapshot=snapshot)
+    assert isinstance(absent, nio.RoomGetStateEventError)
+    assert absent.status_code == "M_NOT_FOUND"
+    with pytest.raises(ValueError, match=r"m\.room\.name"):
+        await room_reconciliation.read_state_event(client, room_id, "m.room.name", snapshot=snapshot)
+    with pytest.raises(ValueError, match=r"m\.room\.create"):
+        await room_reconciliation.read_room_creators(client, room_id, snapshot=snapshot)
+    with pytest.raises(ValueError, match=r"m\.room\.member"):
+        snapshot.present_user_ids()
+    with pytest.raises(ValueError, match=r"m\.room\.encryption"):
+        RoomPower._from_snapshot(snapshot)
+    client.room_get_state_event.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -90,6 +117,24 @@ async def test_snapshot_transport_failure_is_unavailable(error: Exception) -> No
     client = AsyncMock()
     client.room_get_state.side_effect = error
     assert await room_reconciliation.read_room_state(client, "!room:example.com") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("http_status", "expected"), [(404, False), (503, None)])
+async def test_member_state_not_found_requires_http_404(http_status: int, expected: bool | None) -> None:
+    """An unavailable homeserver cannot prove that a user is not joined."""
+    client = AsyncMock()
+    room_id = "!room:example.com"
+    user_id = "@owner:example.com"
+    client.room_get_state_event.return_value = nio.RoomGetStateEventError(
+        "not found",
+        "M_NOT_FOUND",
+        room_id=room_id,
+        http_status=http_status,
+    )
+
+    assert await room_reconciliation.read_room_member_joined(client, room_id, [user_id]) is expected
+    client.room_get_state_event.assert_awaited_once_with(room_id, "m.room.member", user_id)
 
 
 @pytest.mark.asyncio

@@ -5,12 +5,14 @@ The team continuation still runs through Agno until the team runtime cutover; it
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import pytest
 
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks
+from mindroom.agent_loop.output_limit import OutputLimitPolicy
 from mindroom.agent_loop.run import resume_agent, run_agent
 from mindroom.ai_runtime import (
     queued_message_signal_context,
@@ -19,7 +21,7 @@ from mindroom.ai_runtime import (
 )
 from mindroom.approval.receipt import approval_receipt_hook
 from mindroom.approval.receipt_readers import approval_receipt_context
-from mindroom.event_journal import ApprovalCall, approval_arguments_digest
+from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
 from mindroom.history.request_messages import build_resume_request
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunStatus
@@ -51,6 +53,9 @@ class _QueuedState:
 
     def requester_steer_snapshot(self) -> tuple[QueuedMessage, ...]:
         return ()
+
+    async def wait_for_requester_steer(self) -> None:
+        await asyncio.Event().wait()
 
 
 def _tool_calls() -> list[dict[str, Any]]:
@@ -88,7 +93,7 @@ async def test_approved_batch_notifies_next_real_model_request() -> None:
 
     model = ScriptedModel([calls(*_tool_calls()), calls(tool_call("read_item", "call-3", item=3))])
     agent = spec(model, gated(read_item))
-    hooks = replace(_hooks(), answer_tool_calls=_answer_tool_calls())
+    hooks = replace(_hooks(), answer_tool_calls=_answer_tool_calls(OutputLimitPolicy().answer_tool_calls))
     approved = [
         ApprovalCall(
             tool_call_id=f"call-{item}",

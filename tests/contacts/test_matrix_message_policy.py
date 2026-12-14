@@ -3,38 +3,46 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock
 
 import nio
 import pytest
 
-from mindroom.constants import ORIGINAL_SENDER_KEY, THREAD_SUMMARY_CONTENT_KEY
+from mindroom.config.access import ResponderAccessConfig
+from mindroom.constants import ORIGINAL_SENDER_KEY
 from mindroom.contacts.parties import remote_party
-from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
+from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, _contacts_path, update_contacts
 from mindroom.custom_tools.attachment_helpers import room_access_allowed
 from mindroom.custom_tools.matrix_api import MatrixApiTools
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.custom_tools.matrix_message_idempotency import claim_matrix_message_send
 from mindroom.custom_tools.matrix_room import MatrixRoomTools
 from mindroom.entity_resolution import current_entity_id
-from mindroom.hooks import EVENT_CONTACT_BEFORE_SEND, ContactBeforeSendContext, HookBindings, HookRegistry, hook
+from mindroom.hooks.context import ContactBeforeSendContext, HookBindings
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_CONTACT_BEFORE_SEND
+from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
 from mindroom.matrix.guarded_rooms import guarded_room
 from mindroom.matrix.personal_room_store import PersonalRoomRecord, personal_room_record_path, write_personal_room
+from mindroom.matrix.provenance import TurnOutput
+from mindroom.matrix_content_keys import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.turn_restrictions import UNRESTRICTED
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
+from tests.contacts.test_admission import _contact as _contact_to_bob
+from tests.contacts.test_admission import _event, _validator
+from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fixture_helpers import (
     make_conversation_reader_mock,
-    make_latest_thread_event_id_mock,
     make_matrix_client_mock,
     make_relation_lookup,
-    make_visible_message,
-    serve_conversation_reader,
     test_runtime_paths,
 )
-from tests.contacts.test_admission import _validator
-from tests.identity_helpers import persist_entity_accounts
+from tests.support.delivery import make_latest_thread_event_id_mock, serve_conversation_reader
+from tests.support.turn_mocks import make_visible_message
 from tests.test_generated_agents import BASE, CO_OWNER, OWNER, _load, _personal
 from tests.test_tool_hooks import _plugin
 
@@ -75,6 +83,7 @@ def _setup(tmp_path: Path, *, administrators: tuple[str, ...] = ()) -> tuple[Con
         **BASE,
         "defaults": {**BASE["defaults"], "max_consecutive_agent_replies": 3},
         "administrators": list(administrators),
+        "teams": {"reviewers": {"display_name": "Reviewers", "role": "Review work", "agents": ["creator"]}},
         "personal_rooms": {"agent": "mind", "onboarding_rooms": ["lobby"]},
         "personal_agents": {
             "mind": {"agent": {"display_name": "{user_display_name}'s Mind", "model": "default", "contacts": {}}},
@@ -146,7 +155,7 @@ def _context(
         return_value=nio.JoinedMembersResponse(
             members=[
                 nio.RoomMember(user_id, None, None)
-                for user_id in (_agent(paths, "mind_alice"), _agent(paths, "mind_bob"), CO_OWNER)
+                for user_id in (CO_OWNER, *(_agent(paths, name) for name in [*config.agents, *config.teams]))
             ],
             room_id=CONTACT_ROOM,
         ),
@@ -278,7 +287,12 @@ async def test_send_is_denied_once_the_thread_ends_with_too_many_agent_messages(
         "Not sent: The conversation already has 3 agent messages in a row; wait for a person to write."
     )
     assert _sent(context) == []
-    context.conversation_reader.read.assert_awaited_once_with(room_id=CONTACT_ROOM, thread_id=THREAD_ID, limit=3)
+    context.conversation_reader.read.assert_awaited_once_with(
+        room_id=CONTACT_ROOM,
+        thread_id=THREAD_ID,
+        limit=3,
+        exclude_event_types=POLL_START_EVENT_TYPES,
+    )
 
     serve_conversation_reader(context.conversation_reader, trail[:-1], room_id=CONTACT_ROOM, thread_id=THREAD_ID)
     assert (await _call(context, action="send", message="And one more thing."))["status"] == "ok"
@@ -301,7 +315,12 @@ async def test_new_thread_send_counts_the_room_conversation_its_root_joins(tmp_p
         "Not sent: The conversation already has 3 agent messages in a row; wait for a person to write."
     )
     assert _sent(context) == []
-    context.conversation_reader.read.assert_awaited_once_with(room_id=CONTACT_ROOM, thread_id=None, limit=3)
+    context.conversation_reader.read.assert_awaited_once_with(
+        room_id=CONTACT_ROOM,
+        thread_id=None,
+        limit=3,
+        exclude_event_types=POLL_START_EVENT_TYPES,
+    )
 
 
 @pytest.mark.asyncio
@@ -464,6 +483,7 @@ async def test_contact_turn_cannot_replay_the_owners_keyed_send_in_their_persona
             recipient_user_id=alice_agent,
             thread_id=None,
             starts_thread=True,
+            provenance=TurnOutput(UNRESTRICTED),
         )
     contact = _context(config, paths)
     personal_room = nio.MatrixRoom(PERSONAL_ROOM, alice_agent)
@@ -567,6 +587,41 @@ async def test_normal_turn_sends_into_its_contact_room_for_an_owner_who_only_was
     assert payload["room_id"] == CONTACT_ROOM
     assert seen == ["Alice is free on Friday."]
     assert [content["body"] for content in _sent(context)] == ["Alice is free on Friday."]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_invited_owner_reads_shared_contact_history_from_their_personal_room(tmp_path: Path) -> None:
+    """The owner can read their contact room without joining it or walking membership history."""
+    config, paths = _setup(tmp_path)
+    _contact(paths)
+    context = _context(config, paths, room_id=PERSONAL_ROOM)
+    history = [
+        {
+            "type": "m.room.history_visibility",
+            "state_key": "",
+            "origin_server_ts": 1,
+            "content": {"history_visibility": "shared"},
+        },
+        {"type": "m.room.member", "state_key": OWNER, "origin_server_ts": 3, "content": {"membership": "invite"}},
+    ]
+    context.client.room_get_state.return_value = nio.RoomGetStateResponse(history, CONTACT_ROOM)
+    message = nio.Event.parse_event(
+        {
+            "event_id": "$contact-message",
+            "type": "m.room.message",
+            "sender": CO_OWNER,
+            "origin_server_ts": 2,
+            "content": {"body": "A message before the owner was invited", "msgtype": "m.text"},
+        },
+    )
+    context.client.room_messages.return_value = nio.RoomMessagesResponse(CONTACT_ROOM, [message], "", None)
+
+    payload = await _call(context, action="read", room_id=CONTACT_ROOM, thread_id="room")
+
+    assert payload["status"] == "ok"
+    assert [item["event_id"] for item in payload["messages"]] == ["$contact-message"]
+    context.client.room_get_event.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -679,6 +734,7 @@ async def test_no_send_into_a_contact_room_takes_an_idempotency_key(
             recipient_user_id=None,
             thread_id=THREAD_ID,
             starts_thread=False,
+            provenance=TurnOutput(UNRESTRICTED),
         )
     if status == "removed":
         _remove(paths)
@@ -745,11 +801,21 @@ async def test_the_other_agent_is_a_recipient_in_the_contact_room_and_runs_the_r
     """
     config, paths = _setup(tmp_path)
     _contact(paths)
+    config.agents["creator"].access = config.teams["reviewers"].access = ResponderAccessConfig(users=[OWNER])
     context = _context(config, paths, room_id=room_id)
     bob_agent = _agent(paths, "mind_bob")
 
+    for recipient in ("mind_alice", "creator", "reviewers"):
+        refused = await _call(context, action="send", message="Dinner?", room_id=CONTACT_ROOM, recipient=recipient)
+        assert refused["status"] == "error"
+        assert refused["message"] == (
+            f"Recipient '{recipient}' is not available in this room. Available recipients: mind_bob."
+        )
+    assert _sent(context) == []
+
     with tool_runtime_context(context):
         listed = json.loads(await MatrixRoomTools().matrix_room(action="agents", room_id=CONTACT_ROOM))
+    cast("AsyncMock", context.client.joined_members).assert_not_awaited()
     payload = await _call(
         context,
         action="send",
@@ -759,7 +825,7 @@ async def test_the_other_agent_is_a_recipient_in_the_contact_room_and_runs_the_r
     )
 
     assert listed["status"] == "ok"
-    assert "mind_bob" in [agent["name"] for agent in listed["agents"]]
+    assert [agent["name"] for agent in listed["agents"]] == ["mind_bob"]
     assert payload["status"] == "ok"
     assert payload["room_id"] == CONTACT_ROOM
     (content,) = _sent(context)
@@ -770,18 +836,91 @@ async def test_the_other_agent_is_a_recipient_in_the_contact_room_and_runs_the_r
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
-async def test_a_removed_contacts_other_agent_is_no_recipient(tmp_path: Path) -> None:
-    """Only an active contact makes the other agent a recipient; once it is removed, that agent's access decides again."""
+@pytest.mark.parametrize("status", ["pending", "declined", "removed", "active"])
+async def test_only_accepted_inbound_contacts_restrict_non_parties(tmp_path: Path, status: ContactStatus) -> None:
+    """A remote invite to an ordinary room cannot disable its other agents before acceptance."""
     config, paths = _setup(tmp_path)
-    _contact(paths, status="removed")
+    config.agents["creator"].access = ResponderAccessConfig(users=[CO_OWNER])
+    remote = "@mindroom_mind_dana:other.org"
+    _contact_to_bob(paths, requester=remote_party(remote), status=status, room_id=CONTACT_ROOM)
+    active = status == "active"
+    assert await _admitted_as(paths, config, "creator", _event(CO_OWNER)) == (None if active else CO_OWNER)
+
+    outsider = _context(config, paths, agent_name="creator", requester_id=CO_OWNER)
+    party = _context(config, paths, agent_name="mind_bob", requester_id=CO_OWNER)
+    discovery_cases = (
+        (outsider, [] if active else ["creator", "mind_bob"]),
+        (party, [remote] if active else []),
+    )
+    for context, expected in discovery_cases:
+        with tool_runtime_context(context):
+            listed = json.loads(await MatrixRoomTools().matrix_room(action="agents"))
+        assert listed["status"] == "ok"
+        assert [agent["name"] for agent in listed["agents"]] == expected
+
+    keyed = await _call(party, action="send", message="Dinner?", idempotency_key="dinner")
+    assert (keyed["status"], keyed["message"]) == ("error", CONTACT_ROOM_KEY_ERROR)
+    assert _sent(party) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("agent_name", ["creator", "mind_alice"])
+async def test_unreadable_contacts_gives_a_controlled_tool_error(tmp_path: Path, agent_name: str) -> None:
+    """Neither sending nor discovering recipients falls back to ordinary dispatch when contact status is unknown."""
+    config, paths = _setup(tmp_path)
+    _contact(paths)
+    _contacts_path(paths).write_text("not json", encoding="utf-8")
+    context = _context(config, paths, agent_name=agent_name)
+    with tool_runtime_context(context):
+        listed = json.loads(await MatrixRoomTools().matrix_room(action="agents"))
+    send = await _call(context, action="send", message="Dinner?", recipient="mind_bob")
+    keyed = await _call(context, action="send", message="Dinner?", idempotency_key="dinner")
+
+    for result in (listed, send, keyed):
+        assert (result["status"], result["message"]) == ("error", "Error: contact status is unavailable")
+    assert _sent(context) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_non_party_cannot_dispatch_into_contact_room_from_another_room(tmp_path: Path) -> None:
+    """Even a joined non-party agent cannot target recipients or bypass the keyed-send ban."""
+    config, paths = _setup(tmp_path)
+    _contact(paths)
+    config.agents["creator"].access = ResponderAccessConfig(users=[CO_OWNER])
+    context = _context(config, paths, agent_name="creator", requester_id=CO_OWNER, room_id=OTHER_ROOM)
+
+    refused = await _call(context, action="send", message="Dinner?", room_id=CONTACT_ROOM, recipient="mind_bob")
+    keyed = await _call(context, action="send", message="Dinner?", room_id=CONTACT_ROOM, idempotency_key="dinner")
+
+    assert (refused["status"], refused["message"]) == (
+        "error",
+        "Recipient 'mind_bob' is not available in this room. Available recipients: none.",
+    )
+    assert (keyed["status"], keyed["message"]) == ("error", CONTACT_ROOM_KEY_ERROR)
+    assert _sent(context) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("removed", [False, True], ids=["person", "removed"])
+async def test_contact_without_an_active_counterparty_agent_has_no_recipients(tmp_path: Path, removed: bool) -> None:
+    """Person contacts and removed contacts have no recipient, including the agent itself."""
+    config, paths = _setup(tmp_path)
+    if removed:
+        _contact(paths, status="removed")
+    else:
+        _contact(paths, target=ContactParty(kind="person", id=CO_OWNER, owner=CO_OWNER))
     context = _context(config, paths, room_id=PERSONAL_ROOM)
 
-    payload = await _call(context, action="send", message="Is Bob free?", room_id=CONTACT_ROOM, recipient="mind_bob")
+    with tool_runtime_context(context):
+        listed = json.loads(await MatrixRoomTools().matrix_room(action="agents", room_id=CONTACT_ROOM))
+    recipient = "mind_bob" if removed else "mind_alice"
+    payload = await _call(context, action="send", message="Dinner?", room_id=CONTACT_ROOM, recipient=recipient)
 
+    assert (listed["status"], listed["agents"]) == ("ok", [])
     assert payload["status"] == "error"
-    assert payload["message"] == (
-        "Recipient 'mind_bob' is not available in this room. Available recipients: mind_alice."
-    )
+    assert payload["message"] == f"Recipient '{recipient}' is not available in this room. Available recipients: none."
     assert _sent(context) == []
 
 
@@ -832,7 +971,7 @@ async def test_another_deployments_agent_is_a_recipient_by_its_matrix_id(tmp_pat
         listed = json.loads(await MatrixRoomTools().matrix_room(action="agents", room_id=CONTACT_ROOM))
     payload = await _call(context, action="send", message="Is Dana free on Friday?", recipient=remote)
 
-    assert remote in [agent["name"] for agent in listed["agents"]]
+    assert [agent["name"] for agent in listed["agents"]] == [remote]
     assert payload["status"] == "ok"
     (content,) = _sent(context)
     assert content["m.mentions"] == {"user_ids": [remote]}

@@ -23,10 +23,6 @@ from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.custom_tools import update_awareness
 from mindroom.custom_tools.dynamic_tools import DynamicToolsToolkit
 from mindroom.delegation.state import SubagentPersona
-from mindroom.desktop.credentials import (
-    delete_desktop_credentials,
-    save_desktop_credentials,
-)
 from mindroom.llm.messages import system_text
 from mindroom.llm.provider import ToolSpec
 from mindroom.llm.tool_search import resolve_call_tool_calls
@@ -37,14 +33,16 @@ from mindroom.tool_system.agent_tools import resolve_agent_tools, room_turn_offe
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.dynamic_toolkits import DeferredToolkit, defer_toolkit
 from mindroom.tool_system.invocation import ToolCallContext, parse_tool_arguments, run_tool_call
-from mindroom.tool_system.output_files import OUTPUT_PATH_ARGUMENT
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
+from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT
 from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.agent_tool_helpers import call_entrypoint, offered_function, source_toolkit, toolkit_offers
-from tests.conftest import test_runtime_paths
+from tests.desktop_roster_helpers import disconnect_test_computer, seed_desktop_document
 from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.plugins import register_test_tool
 from tests.test_generated_agents import _created, _load, _personal, _with_template
 from tests.turn_model_helpers import turn_model
 
@@ -53,6 +51,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.agent_loop.build import AgentBuild
+    from mindroom.config.models import ToolDeferMode
     from mindroom.tool_system.tool_function import AdaptedToolkit
 
 
@@ -219,6 +218,31 @@ def test_config_accepts_inline_deferred_tool_flags(tmp_path: Path) -> None:
     ]
 
 
+def test_code_mode_deferral_round_trips_without_injecting_tool_search(tmp_path: Path) -> None:
+    """The alias is canonicalized and the exact mode survives resolution, serialization and revalidation."""
+    raw = _base_config_data()
+    raw["agents"]["code"]["tools"] = [{"file": {"defer": "code_mode", "enable_delete_file": True}}]  # type: ignore[index]
+    config = _validated_config(tmp_path, raw)
+
+    dumped = config.authored_model_dump()
+    assert dumped["agents"]["code"]["tools"] == [{"filesystem": {"defer": "code_mode", "enable_delete_file": True}}]
+    round_tripped = _validated_config(tmp_path, dumped)
+    tools = resolve_agent_tools(round_tripped, "code", builtin_tool_registry())
+    assert tools.candidates(deferred=[], portable_search=True) == ()
+    (entry,) = tools.candidates(portable_search=True)
+    assert (entry.name, entry.defer) == ("filesystem", "code_mode")
+    assert entry.tool_config_overrides == {"enable_delete_file": True}
+
+
+def test_code_mode_deferral_rejects_initial_and_self_deferral() -> None:
+    """Only boolean deferral supports initial and Code Mode cannot hide its own entrypoint."""
+    with pytest.raises(ValidationError, match="initial=true requires defer=true"):
+        ToolConfigEntry(name="calculator", defer="code_mode", initial=True)
+    with pytest.raises(ValidationError, match="'code_mode' cannot use defer='code_mode'"):
+        ToolConfigEntry(name="code_mode", defer="code_mode")
+    assert ToolConfigEntry(name="code_mode", defer=True).defer is True
+
+
 def test_config_rejects_invalid_lazy_flag_locations(tmp_path: Path) -> None:
     """Lazy flags should be valid only on per-agent deferred tool entries."""
     raw = _base_config_data()
@@ -226,7 +250,7 @@ def test_config_rejects_invalid_lazy_flag_locations(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="initial=true requires defer=true"):
         _validated_config(tmp_path, raw)
 
-    for lazy_flags in ({"defer": True}, {"defer": False}, {"initial": False}):
+    for lazy_flags in ({"defer": True}, {"defer": False}, {"defer": "code_mode"}, {"initial": False}):
         raw = _base_config_data()
         raw["defaults"] = {"tools": [{"shell": lazy_flags}]}
         with pytest.raises(ValueError, match=r"defaults\.tools does not support defer or initial flags: shell"):
@@ -553,7 +577,7 @@ async def test_deferred_desktop_uses_only_requester_agent_credentials(tmp_path: 
     result = await alice_desktop.desktop_read("status")
     assert _tool_payload(result.content)["status"] == "setup_required"
 
-    save_desktop_credentials(
+    seed_desktop_document(
         credentials_manager,
         {
             "device_user_id": "@alice-desktop:example.org",
@@ -565,10 +589,10 @@ async def test_deferred_desktop_uses_only_requester_agent_credentials(tmp_path: 
     )
 
     paired = alice_desktop._current_configuration()
-    assert paired.target is not None
-    assert paired.target.user_id == "@alice-desktop:example.org"
+    assert len(paired.devices) == 1
+    assert paired.devices[0].pin.user_id == "@alice-desktop:example.org"
 
-    save_desktop_credentials(
+    seed_desktop_document(
         credentials_manager,
         {
             "device_user_id": "@alice-rotated:example.org",
@@ -579,15 +603,15 @@ async def test_deferred_desktop_uses_only_requester_agent_credentials(tmp_path: 
         agent_name="code",
     )
     rotated = alice_desktop._current_configuration()
-    assert rotated.target is not None
-    assert rotated.target.user_id == "@alice-rotated:example.org"
+    assert len(rotated.devices) == 1
+    assert rotated.devices[0].pin.user_id == "@alice-rotated:example.org"
 
-    delete_desktop_credentials(
+    disconnect_test_computer(
         credentials_manager,
         requester_id="@alice:example.org",
         agent_name="code",
     )
-    assert alice_desktop._current_configuration().target is None
+    assert alice_desktop._current_configuration().devices == ()
 
 
 @pytest.mark.asyncio
@@ -620,7 +644,7 @@ async def test_native_tool_search_keeps_unconfigured_desktop_safe(tmp_path: Path
     assert _tool_payload(result.content)["status"] == "setup_required"
     assert {"desktop_read", "desktop_control"} <= _native_deferred_names(unpaired)
 
-    save_desktop_credentials(
+    seed_desktop_document(
         get_runtime_credentials_manager(runtime_paths),
         {
             "device_user_id": "@alice-desktop:example.org",
@@ -641,8 +665,8 @@ async def test_native_tool_search_keeps_unconfigured_desktop_safe(tmp_path: Path
     )
     paired_desktop = cast("Any", source_toolkit(offered_function(paired, "desktop_read")))
     paired_configuration = paired_desktop._current_configuration()
-    assert paired_configuration.target is not None
-    assert paired_configuration.target.user_id == "@alice-desktop:example.org"
+    assert len(paired_configuration.devices) == 1
+    assert paired_configuration.devices[0].pin.user_id == "@alice-desktop:example.org"
     assert {"desktop_read", "desktop_control"} <= _native_deferred_names(paired)
 
 
@@ -821,9 +845,9 @@ def test_scope_incompatible_deferred_tools_reject_at_config_and_runtime(tmp_path
     assert "homeassistant" not in {entry.name for entry in candidates}
 
 
-@pytest.mark.parametrize("defer", [False, True])
-def test_matrix_metadata_injection_follows_configured_matrix_message(tmp_path: Path, *, defer: bool) -> None:
-    """Matrix prompt metadata appears whenever matrix_message is configured, deferred or not."""
+@pytest.mark.parametrize("defer", [False, True, "code_mode"])
+def test_matrix_metadata_injection_follows_configured_matrix_message(tmp_path: Path, defer: ToolDeferMode) -> None:
+    """Matrix targeting context also matters for code-only matrix_message calls."""
     raw = _base_config_data()
     assert not room_turn_offers(_validated_config(tmp_path, raw), "code", "matrix_message")
 
@@ -849,6 +873,7 @@ def test_native_tool_search_attaches_deferred_toolkits_and_skips_portable_tool_s
     raw["agents"]["code"]["tools"] = [  # type: ignore[index]
         {"sleep": {"defer": True}},
         {"calculator": {"defer": True, "initial": True}},
+        {"website": {"defer": "code_mode"}},
     ]
     config = _validated_config(tmp_path, raw)
 
@@ -857,10 +882,17 @@ def test_native_tool_search_attaches_deferred_toolkits_and_skips_portable_tool_s
     function_names = _function_names(agent)
     assert "sleep" in function_names
     assert "calculate" in function_names
+    assert "website_read_url" in agent.spec.functions
+    assert "website_read_url" not in agent.spec.model_functions
     # Lookup defers alongside sleep; the initial calculator stays eager.
     assert _native_deferred_names(agent) == frozenset({"sleep", "read_tool_output"})
     assert "tool_search" not in function_names
     assert not any(block.startswith("## Deferred Tools\n") for block in agent.prompt.instructions)
+
+    eager = _code_agent(config, tmp_path, eager_deferred_tools=True)
+    assert "website_read_url" in eager.spec.functions
+    assert "website_read_url" not in eager.spec.model_functions
+    assert "website_read_url" not in _native_deferred_names(eager)
 
 
 @pytest.mark.parametrize(
@@ -973,6 +1005,38 @@ def test_native_tool_search_does_not_defer_eager_local_collision_survivor(
         assert "mcp_demo" in discovery_blocks[0]
 
 
+@pytest.mark.parametrize("blank_description", ["", " \t\n "], ids=["empty", "whitespace-only"])
+def test_code_mode_only_catalog_normalizes_metadata_descriptions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    blank_description: str,
+) -> None:
+    """MCP summaries become one line, while toolkits without a description get a bare bullet."""
+    metadata = builtin_tool_registry().entries["calculator"]
+    register_test_tool(monkeypatch, replace(metadata, description=blank_description))
+    raw = _base_config_data()
+    raw["agents"]["code"]["tools"] = [  # type: ignore[index]
+        "code_mode",
+        {"calculator": {"defer": "code_mode"}},
+        {"mcp_demo": {"defer": "code_mode"}},
+    ]
+    raw["mcp_servers"] = {
+        "demo": {
+            "transport": "streamable-http",
+            "url": "https://mcp.example.test/mcp",
+            "summary": "  Search   and\n\tread notes.  ",
+            "auth": {"type": "oauth"},
+        },
+    }
+    agent = _code_agent(_validated_config(tmp_path, raw), tmp_path)
+
+    assert (
+        "Discover and call these toolkits only through `code_mode` (use `search_tools()` and `describe_tool()`):\n"
+        "- calculator [calculate]\n"
+        "- mcp_demo [demo_connection_status, demo_list_tools, demo_call_tool] - Search and read notes."
+    ) in _build_prompt(agent)
+
+
 @pytest.mark.asyncio
 async def test_tool_search_lists_only_the_deferred_mcp_functions_the_run_offers(
     tmp_path: Path,
@@ -998,7 +1062,7 @@ async def test_tool_search_lists_only_the_deferred_mcp_functions_the_run_offers(
     built: dict[str, Toolkit] = {}
     build_agent_toolkit = toolkit_builder.build_agent_toolkit
 
-    def fake_build_agent_toolkit(tool_name: str, **kwargs: object) -> Toolkit | None:
+    def fake_build_agent_toolkit(tool_name: str, **kwargs: Any) -> Toolkit | None:  # noqa: ANN401
         if tool_name == "mcp_demo":
             built[tool_name] = MindRoomMCPToolkit(
                 server_id="demo",
@@ -1164,6 +1228,26 @@ async def test_portable_tool_search_returns_rendered_toolkit_instructions(
         instruction_marker not in (function.description or "")
         for function in _toolkit(agent, "update_awareness").functions
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code_mode", ["eager", "filtered", "deferred"])
+async def test_tool_search_suggests_code_mode_only_when_eager(tmp_path: Path, code_mode: str) -> None:
+    """A filtered or deferred Code Mode function must not be recommended as an alternative."""
+    raw = _base_config_data()
+    code_tool = {"code_mode": {"defer": True}} if code_mode == "deferred" else "code_mode"
+    raw["agents"]["code"]["tools"] = [code_tool, {"calculator": {"defer": True}}]  # type: ignore[index]
+    agent = _code_agent(
+        _validated_config(tmp_path, raw),
+        tmp_path,
+        tool_function_filter=lambda function: code_mode != "filtered" or function.name != "code_mode",
+    )
+
+    assert ("code_mode" in _function_names(agent)) is (code_mode != "filtered")
+    assert ("code_mode" in _portable_deferred_names(agent)) is (code_mode == "deferred")
+    usage = str((await _search(agent, "calculator"))["usage"])
+    assert ("Code Mode-compatible tools, prefer one code_mode snippet" in usage) is (code_mode == "eager")
+    assert ("use search_tools(query) inside the snippet" in usage) is (code_mode == "eager")
 
 
 @pytest.mark.parametrize(

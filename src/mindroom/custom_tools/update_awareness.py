@@ -23,6 +23,8 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
 
+__all__ = ["UpdateAwarenessTools"]
+
 logger = get_logger(__name__)
 
 _PYPI_PROJECT_URL = "https://pypi.org/project/mindroom/"
@@ -200,10 +202,7 @@ def _release_cache_record(
 def _update_available(current_version: str, latest_version: str | None) -> bool | None:
     if current_version == "unknown" or latest_version is None:
         return None
-    try:
-        return Version(current_version) < Version(latest_version)
-    except InvalidVersion:
-        return None
+    return Version(current_version) < Version(latest_version)
 
 
 def _mindroom_release_status(

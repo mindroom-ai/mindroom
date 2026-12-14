@@ -14,6 +14,7 @@ from mindroom.entity_resolution import prepared_entity_names_by_user_id
 from mindroom.logging_config import get_logger
 from mindroom.matrix.room_membership import ensure_room_membership_synced
 from mindroom.matrix.state_failures import StateFailure, state_failure
+from mindroom.matrix_content_keys import ROOM_THREAD_MODE_EVENT_TYPE
 from mindroom.room_settings import THREAD_MODE, refresh_room_setting, resolve_room_setting
 
 if TYPE_CHECKING:
@@ -23,8 +24,9 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = ["reconcile_room_thread_mode"]
+
 logger = get_logger(__name__)
-_THREAD_MODE_EVENT_TYPE = "io.mindroom.thread_mode"
 _LOCKS: WeakValueDictionary[tuple[Path, str], asyncio.Lock] = WeakValueDictionary()
 
 
@@ -94,7 +96,7 @@ async def reconcile_room_thread_mode(  # noqa: C901, PLR0911 - one outcome per c
                     mode = "mixed" if len(modes) > 1 else next(iter(modes))
                 content = {"mode": mode}
                 phase = "state_get"
-                current = await client.room_get_state_event(room_id, _THREAD_MODE_EVENT_TYPE, state_key="")
+                current = await client.room_get_state_event(room_id, ROOM_THREAD_MODE_EVENT_TYPE, state_key="")
                 if (
                     isinstance(current, nio.RoomGetStateEventError)
                     and state_failure(current) is not StateFailure.MISSING
@@ -104,7 +106,7 @@ async def reconcile_room_thread_mode(  # noqa: C901, PLR0911 - one outcome per c
                     return False
                 if not isinstance(current, nio.RoomGetStateEventResponse) or current.content != content:
                     phase = "state_put"
-                    response = await write(room_id, _THREAD_MODE_EVENT_TYPE, content, state_key="")
+                    response = await write(room_id, ROOM_THREAD_MODE_EVENT_TYPE, content, state_key="")
                     if not isinstance(response, nio.RoomPutStateResponse):
                         # A room without a steward, or whose power levels keep it from sending this state, refuses it
                         # on every trigger.

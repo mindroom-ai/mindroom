@@ -33,6 +33,8 @@ if TYPE_CHECKING:
     from mindroom.matrix_rtc.focus import SfuGrant
     from mindroom.matrix_rtc.voice_agent import CallVoiceAgentOptions
 
+__all__ = ["ProcessLiveVoiceBridge", "prewarm_call_audio_process"]
+
 logger = get_logger(__name__)
 
 _CLOSED_TIMEOUT_S = 10.0

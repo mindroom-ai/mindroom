@@ -207,7 +207,19 @@ notify    at most once per hour
 Check whether the run was a runaway loop, such as the same tool call repeated or calls to unknown tools, or legitimate long work.
 Each call to a tool the run does not offer logs a `tool_not_offered` warning, and each call whose arguments cannot be decoded logs an `invalid_tool_arguments` warning with `reason` `decode` or `not_object`; both carry `entity` and `tool_name`, never the arguments.
 For legitimate long work, raise that entity's `max_tool_calls_per_turn`.
-Skill reviews also log this record under the reviewed agent's name, with a fixed `budget` of 16 that `max_tool_calls_per_turn` does not change.
+Skill reviews also log this record under the reviewed agent's name, with a `budget` from `skill_learning.max_tool_calls` rather than `max_tool_calls_per_turn`.
+
+### `model_call_limit_reached`
+
+Logged when an agent or team leader would start another model request but has reached its configured [`max_model_calls_per_turn`](../configuration/agents.md#configuration-options) or explicit headless limit.
+The run ends cleanly with the text and settled tool results it already has.
+Finishing on the last permitted request without needing another does not log this event.
+
+| Field | Meaning |
+|-------|---------|
+| `entity` | Agent or team name |
+| `budget` | Maximum logical requests for this turn |
+| `calls` | Logical requests already started, including those started before an approval pause |
 
 ### `failing_tool_call_refused`
 
@@ -339,20 +351,21 @@ Each `refresh_rejected` record is one connection that must be connected again, w
 
 ### `provider_request_retried`
 
-Logged each time MindRoom sends a model request again: after a transient provider failure, such as a rate limit, an overload, a server error, or a dropped connection, or after a [stalled stream](../configuration/models.md#stalled-streams).
-Each retry delays the reply, and a reply whose request fails every retry logs [`agent_error`](#agent_error).
+Logged each time MindRoom sends a model request again: after a transient provider failure, such as a rate limit, an overload, a server error, or a dropped connection, or after a stream stalls or repeats.
+A reply whose request fails every retry logs [`agent_error`](#agent_error).
 
 | Field | Meaning |
 |-------|---------|
 | `model_id` | Model ID the request was sent to |
-| `reason` | `transient_error` for a failure the provider or the network reported, `stream_stalled` for a stream that went silent past its idle limit |
+| `reason` | `transient_error` for a failure the provider or the network reported, `stream_stalled` for a [stream that went silent past its idle limit](../configuration/models.md#stalled-streams), or `stream_degenerate` for a stream that repeated the same output |
 | `error_type` | `RateLimited` for a throttled request, otherwise `ProviderUnavailable` |
 | `status_code` | HTTP status of the failure, `504` for a stalled stream, or `null` when there is none, as for a dropped connection |
 | `error` | The failure's message, redacted and truncated |
-| `attempt` | Number of this retry for its `reason`, starting at `1` |
-| `max_retries` | Retries allowed for its `reason` |
-| `delay_seconds` | Seconds waited before this retry: the provider's `Retry-After` or Azure's `retry-after-ms` when it asked for at most a minute, otherwise a backoff that doubles with each retry |
+| `attempt` | Number of this retry within its retry budget, starting at `1` |
+| `max_retries` | Retries allowed within that budget |
+| `delay_seconds` | Seconds waited before this retry: `0` for a stalled or repeating stream; for transient errors, the provider's `Retry-After` or Azure's `retry-after-ms` when it asked for at most a minute, otherwise a backoff that doubles with each retry |
 
+`stream_stalled` and `stream_degenerate` share one immediate retry per request.
 Count it grouped by `model_id` and alert when one model is retried far more often than usual.
 `error_type`, `status_code`, and `error` tell throttling apart from an outage or an unresponsive endpoint.
 
@@ -372,7 +385,7 @@ Logged each time an agent's or team's reply fails and the user gets an error mes
 These `error_type` values are stable; any other value is the class name of an unexpected error and can change:
 
 - `RateLimited`: the provider throttled the request, after any retries that were safe.
-- `ProviderUnavailable`: the provider or the network failed, or the stream stalled, after any retries that were safe.
+- `ProviderUnavailable`: the provider or the network failed, or the stream stalled or repeated, after any retries that were safe.
 - `AuthenticationFailed`: the provider rejected the credentials, or none are set up.
 - `ContextWindowExceeded`: the conversation no longer fits the model's context window, or one request is larger than the account's tokens-per-minute limit.
 - `InvalidRequest`: the provider rejected the request, such as a malformed or oversized body or an unknown model.
@@ -384,6 +397,7 @@ These `error_code` values are stable:
 
 - `quota_exhausted`: the provider refused the request over the account's billing, such as no credit left, a spend or usage limit reached, an expired plan, or any HTTP `402` (`error_type` `ProviderError`). MindRoom does not retry it. OpenRouter also sends a `402` while it settles earlier requests against a low balance, which a wait can let through.
 - `missing_api_key`: the model route has no credential set up (`error_type` `AuthenticationFailed`).
+- `stream_degenerate`: the model repeatedly generated the same output (`error_type` `ProviderUnavailable`); this is not a connectivity failure.
 
 An `AuthenticationFailed` with `error_code` `null` is any other credential failure: a key the provider rejected, such as a revoked key, a key whose environment variable is unset, or a missing or expired CLI login.
 Alert on `quota_exhausted` and on `AuthenticationFailed`: they usually last until someone changes the account, the key, or the login.
@@ -407,10 +421,17 @@ To record full provider requests, enable `debug.log_llm_requests`:
 debug:
   log_llm_requests: true
   llm_request_log_dir: null
+  llm_request_log_retention_days: 14
 ```
 
 - `log_llm_requests` (bool, default `false`): write provider requests as JSONL, and record successful tool calls with timing in `<storage>/tracking/tool_calls.jsonl`, where `<storage>` is `MINDROOM_STORAGE_PATH` or the default `mindroom_data` (tool failures are always recorded there).
 - `llm_request_log_dir` (string, default `null`, meaning `<storage>/logs/llm_requests`): directory for the request logs.
+- `llm_request_log_retention_days` (nonnegative integer, default `14`): while request logging is enabled, past days' logs are zstd-compressed (`.jsonl.zst`) and logs older than this many days are deleted.
+  Use `0` to keep compressed past days indefinitely.
+  Today's log stays uncompressed.
+
+Background maintenance checks for closed days on request writes and when a request that spans midnight finishes, and ignores symlinks.
+A retention edit made while idle takes effect on the next logged request.
 
 Request logs hold each request as MindRoom hands it to the provider's client library, with its prompts, messages, tools, and attachments (on Gemini, in google-genai's field names and without the settings under `http_options`), beside the model parameters and requester and source Matrix event metadata.
 Credentials such as tokens, cookies, passwords, API keys, authorization headers, and PEM private keys are redacted, but these files can still contain sensitive prompt, argument, and result data, so leave the flag disabled unless you are actively debugging.

@@ -31,6 +31,7 @@ from mindroom.tailnet_ssh.links import (
     desired_links,
     record_status,
 )
+from mindroom.tailnet_ssh.projection import write_projection
 from mindroom.tailnet_ssh.store import Link, read_links, update_links
 from mindroom.terminal.resolution import agent_terminals
 from mindroom.tool_system import sandbox_proxy
@@ -46,7 +47,7 @@ from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.models import WorkerHandle, WorkerSpec, WorkerSshEndpoint
 from mindroom.workers.protocol import ExecuteRequest
 from tests.access_schema_support import membership_index
-from tests.conftest import bind_runtime_paths
+from tests.runtime_fixture_helpers import bind_runtime_paths
 from tests.test_kubernetes_worker_backend import _answer_worker_setup, _backend, _run_on_one_clock
 
 if TYPE_CHECKING:
@@ -214,9 +215,9 @@ def _wire_connect(
     monkeypatch.setattr(
         links,
         "is_sender_allowed_for_responder",
-        _recorded(calls, "authorization", links.is_sender_allowed_for_responder),
+        _recorded(calls, "authorization", is_sender_allowed_for_responder),
     )
-    monkeypatch.setattr(links, "write_projection", _recorded(calls, "projection", links.write_projection))
+    monkeypatch.setattr(links, "write_projection", _recorded(calls, "projection", write_projection))
     monkeypatch.setattr(links, "agent_terminals", lambda *_args, **_kwargs: SimpleNamespace(stand_ins=object()))
     monkeypatch.setattr(
         links,

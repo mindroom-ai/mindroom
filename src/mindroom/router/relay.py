@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from mindroom.attachments.ids import merge_attachment_ids
@@ -11,26 +10,20 @@ from mindroom.attachments.storage import parse_attachment_ids_from_event_source
 from mindroom.constants import (
     ATTACHMENT_IDS_KEY,
     AUTOMATION_ORIGIN_KEY,
+    HOOK_SOURCE_KEY,
     MID_TURN_MODE_KEY,
     ORIGINAL_SENDER_KEY,
     PER_FIRE_THREAD_ROOT_EVENT_ID_KEY,
     PER_FIRE_THREAD_ROOT_KEY,
-    ROUTE_EVENT_TYPE,
-    ROUTE_PROMPT_STRUCTURED_KEY,
-    ROUTE_REVISION_KEY,
-    ROUTE_TOO_LARGE_KEY,
-    ROUTE_TOO_LARGE_NOTICE,
-    ROUTE_VOICE_TRANSCRIPTS_KEY,
-    ROUTE_VOICE_TRANSCRIPTS_LIMIT,
     SOURCE_KIND_KEY,
     VOICE_RAW_AUDIO_FALLBACK_KEY,
 )
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import (
-    SILENT_SCHEDULE_SOURCE_KIND,
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
     automation_origin_from_content,
     content_owns_per_fire_thread_root,
+    is_silent_wake_content,
     source_kind_from_content,
 )
 from mindroom.entity_resolution import entity_identity_registry
@@ -38,7 +31,15 @@ from mindroom.logging_config import bound_log_context
 from mindroom.matrix.media import is_matrix_media_dispatch_event
 from mindroom.matrix.message_content import MXC_TEXT_MAX_BYTES
 from mindroom.matrix.room_history_reads import UnresolvedOpaqueRoomHistoryError
+from mindroom.matrix.source_provenance import TurnSource
+from mindroom.matrix_content_keys import (
+    ROUTE_DISPOSITION_KEY,
+    SILENT_SCHEDULE_CLEARTEXT_KEY,
+    SILENT_SCHEDULE_RUN_CONTENT_KEY,
+    SUPPRESS_PUSH_KEY,
+)
 from mindroom.mid_turn import MidTurnMode
+from mindroom.router.route_event import build_route_content
 from mindroom.routing import suggest_responder_for_message
 from mindroom.routing_judgment import ResponderSelection, judge_thread_responder
 from mindroom.teams.formation import TeamOutcome
@@ -67,8 +68,11 @@ if TYPE_CHECKING:
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.identity import MatrixID
     from mindroom.turn_policy import TurnPolicy
+    from mindroom.turn_restrictions import TurnRestrictions
     from mindroom.turn_store import TurnStore
     from mindroom.visible_response_reconciliation import VisibleResponseReconciler
+
+__all__ = ["execute_router_relay"]
 
 
 class _RouterRelaySupport(Protocol):
@@ -117,52 +121,75 @@ async def _select_responder(
     thread_id: str | None,
     message: str | None,
     requester_user_id: str,
+    *,
+    fixed_reply: bool,
+    command_event_ids: frozenset[str],
+    current_source_ids: set[str],
+    requires_model_history_refresh: bool,
 ) -> ResponderSelection:
     """Return the solo responder or thread team selected to answer one turn."""
     if not responder_candidates:
         deps.logger.debug("No responders to route to in this room for sender", sender=requester_user_id)
         return ResponderSelection()
+
+    def before_sources(history: Sequence[ResolvedVisibleMessage]) -> Sequence[ResolvedVisibleMessage]:
+        # Hydrated history can already contain the physical events of this turn, including all parts of a batch.
+        end = next((i for i, item in enumerate(history) if item.event_id in current_source_ids), len(history))
+        return history[:end]
+
+    planning_history = before_sources(thread_history)
+
+    async def history_for_ai() -> Sequence[ResolvedVisibleMessage]:
+        if thread_id is not None and requires_model_history_refresh:
+            return before_sources(
+                await deps.resolver.fetch_thread_history(room.room_id, thread_id, requester_id=requester_user_id),
+            )
+        return planning_history
+
     with bound_log_context(room_id=room.room_id, thread_id=thread_id):
         config, paths = deps.runtime.config, deps.runtime_paths
         if thread_id is not None and not has_multiple_non_agent_users_in_thread(
-            thread_history,
+            planning_history,
             config,
             paths,
             current_sender_id=requester_user_id,
             room_id=room.room_id,
+            command_event_ids=command_event_ids,
         ):
             eligible = set(responder_candidates)
-            registry = entity_identity_registry(config, paths)
-            participants = get_agents_in_thread(thread_history, config, paths, room_id=room.room_id)
-            names = [registry.entity_name_or_username(agent) for agent in participants if agent in eligible]
-            if len(participants) >= 2 and len(names) == 1:
-                return ResponderSelection(names[0])
-            if len(names) >= 2:
-                last_responder = get_last_thread_responder(
-                    thread_history,
-                    config,
-                    paths,
-                    room_id=room.room_id,
-                    eligible_agent_names=names,
-                )
-                return await judge_thread_responder(
-                    message or event.body,
-                    names,
-                    last_responder,
-                    config,
-                    paths,
-                    thread_history,
-                    room_id=room.room_id,
-                    thread_id=thread_id,
-                )
-        if len(responder_candidates) > 1:
+            participants = get_agents_in_thread(planning_history, config, paths, room_id=room.room_id)
+            thread_candidates = [agent for agent in participants if agent in eligible]
+            if len(participants) >= 2 and thread_candidates:
+                responder_candidates = thread_candidates
+                if len(thread_candidates) >= 2 and not fixed_reply:
+                    ai_history = await history_for_ai()
+                    registry = entity_identity_registry(config, paths)
+                    names = [registry.entity_name_or_username(agent) for agent in thread_candidates]
+                    last_responder = get_last_thread_responder(
+                        ai_history,
+                        config,
+                        paths,
+                        room_id=room.room_id,
+                        eligible_agent_names=names,
+                    )
+                    return await judge_thread_responder(
+                        message or event.body,
+                        names,
+                        last_responder,
+                        config,
+                        paths,
+                        ai_history,
+                        room_id=room.room_id,
+                        thread_id=thread_id,
+                    )
+        if not fixed_reply and len(responder_candidates) > 1:
             deps.logger.info("Handling AI routing", event_id=event.event_id)
             selection = await suggest_responder_for_message(
                 message or event.body,
                 responder_candidates,
                 deps.runtime.config,
                 deps.runtime_paths,
-                thread_history,
+                await history_for_ai(),
                 room_id=room.room_id,
                 thread_id=thread_id,
             )
@@ -275,10 +302,17 @@ def _router_handoff_extra_content(
 ) -> dict[str, Any]:
     """Return router relay metadata normalized through the handoff origin policy."""
     routed_extra_content = dict(extra_content) if extra_content is not None else {}
-    routed_extra_content.pop(PER_FIRE_THREAD_ROOT_EVENT_ID_KEY, None)
-    routed_extra_content.pop(PER_FIRE_THREAD_ROOT_KEY, None)
-    routed_extra_content.pop(AUTOMATION_ORIGIN_KEY, None)
-    routed_extra_content.pop(MID_TURN_MODE_KEY, None)
+    for key in (
+        PER_FIRE_THREAD_ROOT_EVENT_ID_KEY,
+        PER_FIRE_THREAD_ROOT_KEY,
+        AUTOMATION_ORIGIN_KEY,
+        HOOK_SOURCE_KEY,
+        MID_TURN_MODE_KEY,
+        SILENT_SCHEDULE_CLEARTEXT_KEY,
+        SILENT_SCHEDULE_RUN_CONTENT_KEY,
+        SUPPRESS_PUSH_KEY,
+    ):
+        routed_extra_content.pop(key, None)
     if mid_turn_mode is not MidTurnMode.AUTO:
         routed_extra_content[MID_TURN_MODE_KEY] = mid_turn_mode.value
     inherited_original_sender = routed_extra_content.get(ORIGINAL_SENDER_KEY)
@@ -294,6 +328,7 @@ def _router_handoff_extra_content(
         ),
     )
     routed_extra_content.pop(ORIGINAL_SENDER_KEY, None)
+    routed_extra_content.pop(ROUTE_DISPOSITION_KEY, None)
     if handoff_original_sender is not None:
         routed_extra_content[SOURCE_KIND_KEY] = TRUSTED_INTERNAL_RELAY_SOURCE_KIND
         routed_extra_content[ORIGINAL_SENDER_KEY] = handoff_original_sender
@@ -306,10 +341,13 @@ def _router_handoff_extra_content(
             routed_extra_content[PER_FIRE_THREAD_ROOT_EVENT_ID_KEY] = thread_event_id
     if (automation_origin := automation_origin_from_content(event_content)) is not None:
         routed_extra_content[AUTOMATION_ORIGIN_KEY] = automation_origin
-    if source_kind_from_content(event_content) == SILENT_SCHEDULE_SOURCE_KIND:
-        # A silent schedule's route stays one, so its responder runs it as a trigger that named it: quiet, for
-        # whoever the task runs as, and in reply to nothing where the hidden trigger stands in the room.
-        routed_extra_content[SOURCE_KIND_KEY] = SILENT_SCHEDULE_SOURCE_KIND
+    if is_silent_wake_content(event_content):
+        # The responder runs the same automation, quietly and without replying to the hidden wake.
+        routed_extra_content[SOURCE_KIND_KEY] = source_kind_from_content(event_content)
+        routed_extra_content[SILENT_SCHEDULE_CLEARTEXT_KEY] = True
+        routed_extra_content[SUPPRESS_PUSH_KEY] = True
+        if SILENT_SCHEDULE_RUN_CONTENT_KEY in event_content:
+            routed_extra_content[SILENT_SCHEDULE_RUN_CONTENT_KEY] = event_content[SILENT_SCHEDULE_RUN_CONTENT_KEY]
         routed_extra_content[ORIGINAL_SENDER_KEY] = requester_user_id
     return routed_extra_content
 
@@ -322,8 +360,8 @@ async def _router_handoff_with_attachments(
     event: DispatchEvent,
     media_events: Sequence[MediaDispatchEvent],
     extra_content: dict[str, Any],
-) -> dict[str, Any]:
-    """Register routed media and return handoff metadata with attachment IDs."""
+) -> bool:
+    """Register routed attachments and report whether any original media was present."""
     routed_media_events = list(media_events)
     if not routed_media_events:
         if isinstance(event, PreparedIngress) and event.raw_event is not None:
@@ -331,7 +369,7 @@ async def _router_handoff_with_attachments(
         elif is_matrix_media_dispatch_event(event):
             routed_media_events.append(event)
     if not routed_media_events:
-        return extra_content
+        return False
     register = deps.normalizer.register_routed_attachment
     registered = await asyncio.gather(
         *(register(room_id=room_id, thread_id=thread_id, event=media_event) for media_event in routed_media_events),
@@ -344,19 +382,17 @@ async def _router_handoff_with_attachments(
         extra_content[ATTACHMENT_IDS_KEY] = routed_attachment_ids
     else:
         extra_content.pop(ATTACHMENT_IDS_KEY, None)
-    return extra_content
+    return True
 
 
-async def _voice_transcripts(deps: _RouterRelaySupport, event_ids: list[str]) -> dict[str, dict[str, str]]:
-    """Return route content holding each routed voice message's transcript, which the responder posts first."""
-    transcripts = {
+async def _voice_transcripts(deps: _RouterRelaySupport, event_ids: list[str]) -> dict[str, str]:
+    """Find the prepared transcripts for the responder to post before answering."""
+    return {
         event_id: voice.body
         for event_id in event_ids
         if (voice := await deps.turn_store.prepared_voice_for_source(event_id)) is not None
         and VOICE_RAW_AUDIO_FALLBACK_KEY not in voice.to_content()
     }
-    carried = transcripts and len(json.dumps(transcripts)) <= ROUTE_VOICE_TRANSCRIPTS_LIMIT
-    return {ROUTE_VOICE_TRANSCRIPTS_KEY: transcripts} if carried else {}
 
 
 async def execute_router_relay(  # noqa: PLR0911
@@ -368,6 +404,9 @@ async def execute_router_relay(  # noqa: PLR0911
     message: str | None = None,
     *,
     requester_user_id: str,
+    restrictions: TurnRestrictions,
+    command_event_ids: frozenset[str] = frozenset(),
+    requires_model_history_refresh: bool = False,
     extra_content: dict[str, Any] | None = None,
     media_events: list[MediaDispatchEvent] | None = None,
     handled_turn: TurnRecord | None = None,
@@ -376,26 +415,25 @@ async def execute_router_relay(  # noqa: PLR0911
 ) -> ResponseAction | None:
     """Route as the room's steward, returning a response action only when the steward answers locally."""
     source_turn = handled_turn or TurnRecord.create([event.event_id])
+    disposition = source_turn.disposition_for()
     replayed = await _earlier_attempt_outcome(deps, room, event.event_id)
     if replayed is not None:
         return replayed if replayed is not False else None
 
     responder_pool = await deps.turn_policy.responder_candidates_for_room(room, requester_user_id)
-    current_ids = {*source_turn.source_event_ids, event.event_id}
-    # Hydrated history can already contain this turn's physical events, including all parts of a batch.
-    history_end = next(
-        (i for i, item in enumerate(thread_history) if item.event_id in current_ids),
-        len(thread_history),
-    )
     selection = await _select_responder(
         deps,
         room,
         event,
-        thread_history[:history_end],
+        thread_history,
         responder_pool,
         thread_id,
         message,
         requester_user_id,
+        fixed_reply=disposition is not None and disposition.fixed_reply is not None,
+        command_event_ids=command_event_ids,
+        current_source_ids={*source_turn.source_event_ids, event.event_id},
+        requires_model_history_refresh=requires_model_history_refresh,
     )
     selected_team = _selected_team(deps, selection.team_members, responder_pool) if selection.team_members else None
     if selected_team is not None:
@@ -432,7 +470,7 @@ async def execute_router_relay(  # noqa: PLR0911
         thread_event_id=thread_event_id,
         mid_turn_mode=mid_turn_mode,
     )
-    routed_extra_content = await _router_handoff_with_attachments(
+    has_media = await _router_handoff_with_attachments(
         deps,
         room_id=room.room_id,
         thread_id=thread_event_id,
@@ -457,20 +495,28 @@ async def execute_router_relay(  # noqa: PLR0911
     entity = entity_identity_registry(deps.runtime.config, deps.runtime_paths).current_id(suggested_entity).full_id
     # Every message of the routed batch, the one the answer replies to last.
     event_ids = [*(i for i in turn.source_event_ids if i != event.event_id), event.event_id]
-    thread = {} if thread_event_id is None else {"thread_id": thread_event_id}
-    route = {"entity": entity, "event_ids": event_ids, **thread}
-    if action.form_team is not None:
-        route["entities"] = [member.full_id for member in action.form_team.eligible_members]
+    if (disposition := turn.disposition_for()) is not None:
+        routed_extra_content[ROUTE_DISPOSITION_KEY] = disposition.value
     transcripts = await _voice_transcripts(deps, event_ids)
-    content: dict[str, Any] = {**routed_extra_content, ROUTE_EVENT_TYPE: route, **transcripts}
-    # The route carries its steward's whole prompt or, past what a responder reads of its long-text file, a notice.
-    content |= {"body": message or event.body, ROUTE_PROMPT_STRUCTURED_KEY: prompt_is_structured}
-    # Which edit of a lone message that prompt is, when the message took one while it waited.
-    source_content = event.source.get("content", {})
-    content |= {key: source_content[key] for key in (ROUTE_REVISION_KEY,) if key in source_content}
-    readable = len(json.dumps(content, ensure_ascii=False, separators=(",", ":")).encode()) <= MXC_TEXT_MAX_BYTES
-    content |= {} if readable else {"body": ROUTE_TOO_LARGE_NOTICE, ROUTE_TOO_LARGE_KEY: True}
-    event_id = await deps.delivery_gateway.send_route(room.room_id, content)
+    provenance = TurnSource(restrictions)
+    content = build_route_content(
+        entity=entity,
+        event_ids=event_ids,
+        thread_id=thread_event_id,
+        has_media=has_media,
+        team_members=[member.full_id for member in action.form_team.eligible_members]
+        if action.form_team is not None
+        else None,
+        body=message or event.body,
+        prompt_is_structured=prompt_is_structured,
+        extra_content=routed_extra_content,
+        # A batch prompt is not the revision of any one of its sources.
+        source_content=event.source.get("content", {}) if len(event_ids) == 1 else {},
+        voice_transcripts=transcripts,
+        max_bytes=MXC_TEXT_MAX_BYTES,
+        provenance=provenance,
+    )
+    event_id = await deps.delivery_gateway.send_route(room.room_id, content, provenance=provenance)
     with bound_log_context(**resolved_target.log_context):
         if event_id is None:
             deps.logger.error("Failed to route to entity", entity=suggested_entity)

@@ -343,8 +343,8 @@ async def test_default_start_runs_only_the_named_refreeze_task() -> None:
 def test_probe_logs_bounded_type_histogram_and_rss(monkeypatch: pytest.MonkeyPatch) -> None:
     """One probe logs unfrozen and frozen object totals, the most common types, RSS, and walk time."""
     heap = [_ProbeMarker(), _ProbeMarker(), _ProbeMarker(), {}, {}, []]
-    monkeypatch.setattr(heap_probe.gc, "get_objects", lambda: list(heap))
-    monkeypatch.setattr(heap_probe.gc, "get_freeze_count", lambda: 747_738)
+    monkeypatch.setattr(gc, "get_objects", lambda: list(heap))
+    monkeypatch.setattr(gc, "get_freeze_count", lambda: 747_738)
     monkeypatch.setattr(heap_probe, "_TOP_TYPE_COUNT", 2)
 
     with capture_logs() as logs:
@@ -369,7 +369,7 @@ def test_probe_logs_bounded_type_histogram_and_rss(monkeypatch: pytest.MonkeyPat
 
 def test_probe_logs_allocator_totals_that_separate_live_from_retained_memory(monkeypatch: pytest.MonkeyPatch) -> None:
     """Live and freed-but-retained malloc bytes tell a leak apart from fragmentation."""
-    monkeypatch.setattr(heap_probe.gc, "get_objects", list)
+    monkeypatch.setattr(gc, "get_objects", list)
 
     with capture_logs() as logs:
         _log_heap_type_probe()
@@ -432,7 +432,7 @@ def test_trim_malloc_returns_bool_when_glibc_malloc_trim_is_available() -> None:
 @pytest.mark.asyncio
 async def test_probe_task_logs_once_per_interval_and_stops_on_cancel(monkeypatch: pytest.MonkeyPatch) -> None:
     """The loop waits one interval before each walk and ends cleanly when shutdown cancels it."""
-    monkeypatch.setattr(heap_probe.gc, "get_objects", lambda: [_ProbeMarker()])
+    monkeypatch.setattr(gc, "get_objects", lambda: [_ProbeMarker()])
     sleeps: list[float] = []
     parked = asyncio.Event()
 

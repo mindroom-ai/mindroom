@@ -32,6 +32,8 @@ from mindroom.tools.native_helpers import (
 if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
 
+__all__ = ["google_maps_tools"]
+
 _PlacesAction = Literal["search_places", "geocode", "reverse_geocode", "validate_address", "elevation", "timezone"]
 _RoutesAction = Literal["directions", "distance_matrix"]
 _PLACES_ACTION_FIELDS: dict[str, str] = {

@@ -26,7 +26,7 @@ from mindroom.commands.handler import CommandHandlerContext, handle_command
 from mindroom.commands.parsing import Command, CommandType, command_parser, get_command_help
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, RoomConfig, TeamConfig
 from mindroom.config.main import Config
-from mindroom.constants import ORIGINAL_SENDER_KEY, ROUTER_AGENT_NAME, SOURCE_KIND_KEY, tracking_dir
+from mindroom.constants import MID_TURN_MODE_KEY, ORIGINAL_SENDER_KEY, ROUTER_AGENT_NAME, SOURCE_KIND_KEY, tracking_dir
 from mindroom.conversation_resolver import ConversationResolver
 from mindroom.dispatch_source import (
     EXTERNAL_TRIGGER_SOURCE_KIND,
@@ -36,14 +36,16 @@ from mindroom.dispatch_source import (
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
 )
 from mindroom.entity_resolution import current_entity_id
-from mindroom.event_journal import EventClass, EventKind, RoomMembershipPosition
+from mindroom.event_journal.models import EventClass, EventKind, RoomMembershipPosition
+from mindroom.journal_dispatch import _route_as_message
 from mindroom.llm.media import Audio
 from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE
 from mindroom.message_target import MessageTarget
-from mindroom.mid_turn import MID_TURN_MODE_KEY, MidTurnGate, MidTurnMode
+from mindroom.mid_turn import MidTurnGate, MidTurnMode
 from mindroom.response_lifecycle import ResponseLifecycleCoordinator
 from mindroom.room_settings import (
     REPLY_MODE,
@@ -59,23 +61,22 @@ from mindroom.room_settings import (
 )
 from tests.authorization_helpers import make_test_command_handler_context
 from tests.bot_helpers import _room_file_event, make_test_agent_bot, unique_room_send_responses
-from tests.conftest import (
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    drain_coalescing,
-    install_generate_response_mock,
-    install_runtime_journal_support,
-    make_matrix_client_mock,
-    make_visible_message,
-    message_origin,
-    runtime_paths_for,
-    test_runtime_paths,
-)
 from tests.journal_helpers import admit_dispatch_event
 from tests.matrix_state_helpers import save_matrix_state
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.room_settings_helpers import RoomStateHomeserver as _Homeserver
 from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_matrix_client_mock,
+    runtime_paths_for,
+    test_runtime_paths,
+)
+from tests.support.common import TEST_PASSWORD
+from tests.support.delivery import parsed_route
+from tests.support.turn_deps import install_runtime_journal_support
+from tests.support.turn_inputs import drain_coalescing, message_origin
+from tests.support.turn_mocks import install_generate_response_mock, make_visible_message
 from tests.test_turn_policy import _context, _dispatch, _entity_id, _policy_for, _room_with_members
 
 if TYPE_CHECKING:
@@ -1638,7 +1639,7 @@ async def _queued(bot: AgentBot, event_id: str) -> None:
         while not any(  # noqa: ASYNC110
             pending.event.event_id == event_id
             for key in keys
-            for pending in bot._coalescing_gate.queued_pending_events(key)
+            for pending in bot._coalescing_gate._queued_pending_events(key)
         ):
             await asyncio.sleep(0.001)
 
@@ -1734,7 +1735,7 @@ async def test_edit_keeps_original_queued_mode_when_notice_is_renewed(tmp_path: 
             (pending,) = [
                 pending
                 for key in keys
-                for pending in bot._coalescing_gate.queued_pending_events(key)
+                for pending in bot._coalescing_gate._queued_pending_events(key)
                 if pending.event.event_id == "$follow-up"
             ]
             assert pending.event.source["content"][MID_TURN_MODE_KEY] == "queue"
@@ -1792,7 +1793,7 @@ async def test_a_waiting_message_records_whether_it_mentions_anyone_and_an_edit_
 async def test_editing_a_waiting_message_handed_to_a_later_turn_asks_the_running_response_nothing(
     tmp_path: Path,
 ) -> None:
-    """A waiting message whose notice a split-off turn already released stays released when its sender edits it.
+    """A waiting message whose notice a split-off turn disarmed stays disarmed when its sender edits it.
 
     Another requester's turn that the queue split off now holds the conversation, and this message waits for that turn
     to end; asking it to wrap up would hand its unfinished work to the next requester's turn.
@@ -1807,11 +1808,11 @@ async def test_editing_a_waiting_message_handed_to_a_later_turn_asks_the_running
         (pending,) = [
             pending
             for key in keys
-            for pending in bot._coalescing_gate.queued_pending_events(key)
+            for pending in bot._coalescing_gate._queued_pending_events(key)
             if pending.event.event_id == "$follow-up"
         ]
         assert pending.notice is not None
-        pending.notice.release()
+        pending.notice.disarm()
         assert not running.has_pending_human_messages()
 
         edit = {
@@ -1823,46 +1824,134 @@ async def test_editing_a_waiting_message_handed_to_a_later_turn_asks_the_running
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("released_by_split", [True, False], ids=["released-by-a-split", "still-waiting"])
-async def test_editing_a_waiting_message_away_from_general_and_back_keeps_a_released_notice_released(
+async def test_waiting_badges_follow_admission_order_across_hold_back_and_edits(tmp_path: Path) -> None:
+    """Gate FIFO does not put held or newly edited follow-ups ahead of earlier lock waiters."""
+    research = AgentConfig(display_name="Research", rooms=[ROOM_ID])
+    async with _general_answering_in_its_thread(tmp_path, research=research) as (bot, room, paths, running):
+        running.add_waiting_human_message("$first-lock-waiter")
+        await bot._turn_ingress.handle_text_event(room, _in_thread(paths, "$held", "look here", "general"))
+        await _queued(bot, "$held")
+        (held,) = bot._coalescing_gate._queued_pending_events(active_follow_up_coalescing_key(ROOM_ID, THREAD_ID))
+        assert held.notice is not None
+        held.notice.disarm()
+
+        await bot._turn_ingress.handle_text_event(room, _in_thread(paths, "$edited", "check this", "research"))
+        await _queued(bot, "$edited")
+        running.add_waiting_human_message("$later-lock-waiter")
+        edit = {
+            "m.new_content": {
+                "body": "check this",
+                "msgtype": "m.text",
+                "m.mentions": {"user_ids": [_mention_id(paths, "general")]},
+            },
+            "m.relates_to": {"rel_type": "m.replace", "event_id": "$edited"},
+        }
+        await bot._turn_ingress.handle_text_event(room, _text_message(paths, "$edit", "* check this", **edit))
+
+        target = MessageTarget.resolve(ROOM_ID, THREAD_ID, "$running")
+        snapshot = bot._response_runner.lifecycle_coordinator.pending_mid_turn_callback(target)
+        assert snapshot is not None
+        assert snapshot() == tuple(
+            {"event_id": event_id, "state": "queued"}
+            for event_id in ("$first-lock-waiter", "$held", "$later-lock-waiter", "$edited")
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_routed_waiting_message_shows_live_under_its_visible_sources(tmp_path: Path) -> None:
+    """A steward's hidden route never becomes a badge target, even after its notice is disarmed."""
+    research = AgentConfig(display_name="Research", rooms=[ROOM_ID])
+    async with _general_answering_in_its_thread(tmp_path, research=research) as (bot, room, paths, running):
+        room.add_member(OTHER_HUMAN, "Bob", None)
+        running.bind_active_requester(SENDER)
+        route = parsed_route(
+            {
+                "body": "Can you check this?",
+                ROUTE_EVENT_TYPE: {
+                    "entity": _mention_id(paths, "general"),
+                    "event_ids": ["$human", "$caption"],
+                    "thread_id": THREAD_ID,
+                },
+                SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+                ORIGINAL_SENDER_KEY: OTHER_HUMAN,
+            },
+            sender=_mention_id(paths, "research"),
+            room_id=ROOM_ID,
+        )
+        await bot._turn_ingress.handle_text_event(room, _route_as_message(route))
+        await _queued(bot, "$route")
+        assert [message.event_id for message in running.pending_message_snapshot()] == ["$route"]
+
+        target = MessageTarget.resolve(ROOM_ID, THREAD_ID, "$running")
+        snapshot = bot._response_runner.lifecycle_coordinator.pending_mid_turn_callback(target)
+        assert snapshot is not None
+        visible = ({"event_id": "$human", "state": "queued"}, {"event_id": "$caption", "state": "queued"})
+        assert snapshot() == visible
+
+        running.bind_active_requester(OTHER_HUMAN)
+        running.add_waiting_human_message("$human", requester_id=OTHER_HUMAN, mode=MidTurnMode.STEER)
+        assert snapshot() == ({"event_id": "$human", "state": "steering"}, visible[1])
+        running.consume_waiting_human_message("$human")
+
+        (pending,) = bot._coalescing_gate._queued_pending_events(active_follow_up_coalescing_key(ROOM_ID, THREAD_ID))
+        assert pending.notice is not None
+        pending.notice.disarm()
+        assert running.pending_message_snapshot() == ()
+        assert snapshot() == visible
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disarmed_by_split", [True, False], ids=["held-by-a-split", "still-signaling"])
+async def test_editing_a_waiting_message_away_from_general_and_back_does_not_rearm_a_held_notice(
     tmp_path: Path,
     *,
-    released_by_split: bool,
+    disarmed_by_split: bool,
 ) -> None:
-    """A message whose notice a split-off turn released stays released through an edit to research and back.
+    """A held notice stays disarmed through an edit to research and back.
 
     Otherwise the edit back would ask the next requester's running turn to wrap up. A message that still waits for
     general's running response, edited to research and back, waits for it again.
     """
     research = AgentConfig(display_name="Research", rooms=[ROOM_ID])
     async with _general_answering_in_its_thread(tmp_path, research=research) as (bot, room, paths, running):
-        await bot._turn_ingress.handle_text_event(room, _in_thread(paths, "$follow-up", "look at this"))
+        running.bind_active_requester(SENDER)
+        await bot._turn_ingress.handle_text_event(room, _in_thread(paths, "$follow-up", "look at this", "general"))
         await _queued(bot, "$follow-up")
-        keys = (
-            requester_coalescing_key(ROOM_ID, THREAD_ID, SENDER),
-            active_follow_up_coalescing_key(ROOM_ID, THREAD_ID),
-        )
-        (pending,) = [
-            pending
-            for key in keys
-            for pending in bot._coalescing_gate.queued_pending_events(key)
-            if pending.event.event_id == "$follow-up"
-        ]
-        assert pending.notice is not None
-        if released_by_split:
-            pending.notice.release()
+        (pending,) = bot._coalescing_gate._queued_pending_events(active_follow_up_coalescing_key(ROOM_ID, THREAD_ID))
+        notice = pending.notice
+        assert notice is not None
+        if disarmed_by_split:
+            notice.disarm()
+        running.bind_active_requester(OTHER_HUMAN)
 
-        for edit_id, mentions in (("$to-research", ("research",)), ("$back", ())):
+        target = MessageTarget.resolve(ROOM_ID, THREAD_ID, "$running")
+        snapshot = bot._response_runner.lifecycle_coordinator.pending_mid_turn_callback(target)
+        assert snapshot is not None
+        queued = ({"event_id": "$follow-up", "state": "queued"},)
+        assert snapshot() == queued
+
+        for edit_id, assignee in (("$to-research", "research"), ("$back", "general"), ("$unmentioned", None)):
             edit = {
                 "m.new_content": {
                     "body": "look at this",
                     "msgtype": "m.text",
-                    "m.mentions": {"user_ids": [_mention_id(paths, name) for name in mentions]},
+                    "m.mentions": {"user_ids": [_mention_id(paths, assignee)] if assignee is not None else []},
                 },
                 "m.relates_to": {"rel_type": "m.replace", "event_id": "$follow-up"},
             }
             await bot._turn_ingress.handle_text_event(room, _text_message(paths, edit_id, "* look at this", **edit))
-        assert running.has_pending_human_messages() is (not released_by_split)
+            assert snapshot() == (queued if assignee == "general" else ())
+            if disarmed_by_split:
+                assert pending.notice is notice
+                assert not notice.active
+            elif assignee == "research":
+                assert pending.notice is None
+                assert not notice.active
+            else:
+                assert pending.notice is not None
+                assert pending.notice is not notice
+                assert pending.notice.active
+        assert running.has_pending_human_messages() is (not disarmed_by_split)
 
 
 @pytest.mark.asyncio
@@ -1906,9 +1995,10 @@ async def test_a_voice_message_waits_for_generals_running_response_once_transcri
     """General's running response hears of a voice message once it is transcribed; its judge reads the transcript.
 
     The message records whom the transcript mentions, as text does. One that cannot be transcribed waits unjudged, and
-    whom it mentions is unknown, so it counts as mentioning someone.
+    whom it mentions is unknown, so it stays visible as queued even after a requester handoff.
     """
     async with _general_answering_in_its_thread(tmp_path, voice=True) as (bot, room, _paths, running):
+        running.bind_active_requester(OTHER_HUMAN)
 
         async def transcribe(*_args: object, **_kwargs: object) -> str | None:
             assert not running.has_pending_human_messages()
@@ -1936,6 +2026,19 @@ async def test_a_voice_message_waits_for_generals_running_response_once_transcri
             (message.event_id, message.text, message.mentions_nobody) for message in running.pending_message_snapshot()
         ] == [("$voice", judged_text, mentions_nobody)]
 
+        target = MessageTarget.resolve(ROOM_ID, THREAD_ID, "$running")
+        snapshot = bot._response_runner.lifecycle_coordinator.pending_mid_turn_callback(target)
+        assert snapshot is not None
+        expected = () if mentions_nobody else ({"event_id": "$voice", "state": "queued"},)
+        assert snapshot() == expected
+
+        (pending,) = bot._coalescing_gate._queued_pending_events(active_follow_up_coalescing_key(ROOM_ID, THREAD_ID))
+        assert pending.notice is not None
+        pending.notice.disarm()
+        running.bind_active_requester(ADMIN)
+        assert running.pending_message_snapshot() == ()
+        assert snapshot() == expected
+
 
 @pytest.mark.asyncio
 async def test_editing_a_waiting_answer_to_a_question_asks_for_no_wrap_up(tmp_path: Path) -> None:
@@ -1955,7 +2058,7 @@ async def test_editing_a_waiting_answer_to_a_question_asks_for_no_wrap_up(tmp_pa
         (pending,) = [
             pending
             for key in keys
-            for pending in bot._coalescing_gate.queued_pending_events(key)
+            for pending in bot._coalescing_gate._queued_pending_events(key)
             if pending.event.event_id == "$answer"
         ]
         pending.selection = MagicMock()

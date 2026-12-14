@@ -10,6 +10,8 @@ from mindroom.tool_system.registration import register_tool_with_metadata
 if TYPE_CHECKING:
     from mindroom.custom_tools.stop_reply import StopReplyTools
 
+__all__ = ["stop_reply_tools"]
+
 
 @register_tool_with_metadata(
     name="stop_reply",

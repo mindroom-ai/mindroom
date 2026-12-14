@@ -17,8 +17,9 @@ from mindroom.config.main import Config
 from mindroom.config.runtime import load_config
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix_identifiers import managed_space_alias_localpart
-from tests.conftest import TEST_PASSWORD, load_config_yaml
 from tests.matrix_state_helpers import save_matrix_state
+from tests.support.common import TEST_PASSWORD
+from tests.support.config_reload import load_config_yaml
 
 _RUNTIME_GLOBAL_NAMES = {
     "MATRIX_HOMESERVER",
@@ -52,12 +53,14 @@ _DETACHED_EXECUTION_IDENTITY_ALLOWLIST = {
     "src/mindroom/tool_system/runtime_context.py",
     "src/mindroom/tool_system/worker_routing.py",
 }
-# Runners without a Matrix conversation: the OpenAI-compatible API, headless runs, the MCP gateway, and their delegated children.
+# Runners without a Matrix conversation: OpenAI-compatible agent turns, detached team turns, headless runs,
+# the MCP gateway, and their delegated children.
 _DETACHED_TOOL_SCOPE_ALLOWLIST = {
     "src/mindroom/ai.py",
     "src/mindroom/api/openai_compat.py",
     "src/mindroom/headless.py",
     "src/mindroom/mcp_gateway/tools.py",
+    "src/mindroom/teams/envelope.py",
     "src/mindroom/tool_system/runtime_context.py",
 }
 _AGENT_STORAGE_HELPERS = {"create_session_storage"}
@@ -385,6 +388,19 @@ class TestFindConfigPath:
         result = constants_mod.find_config_path(process_env={"MINDROOM_CONFIG_PATH": "~/my_config.yaml"})
         assert result == Path("~/my_config.yaml").expanduser().resolve()
         assert "~" not in str(result)
+
+
+def test_configured_config_path_preserves_symlink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Explicit discovery expands home without pinning the target of a logical path."""
+    target = tmp_path / "release.yaml"
+    target.touch()
+    link = tmp_path / "config.yaml"
+    link.symlink_to(target)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("MINDROOM_CONFIG_PATH", "  ~/config.yaml  ")
+
+    assert constants_mod.configured_config_path() == link
+    assert constants_mod.configured_config_path({}) is None
 
 
 class TestConfigSearchLocations:

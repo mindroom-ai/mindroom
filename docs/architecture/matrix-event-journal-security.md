@@ -10,7 +10,7 @@ One database holds every bot in a runtime, and its content rows are owned by a p
 The Matrix account alone is not a sufficient owner, because two agents can be configured onto one account and neither should read the other's conversations.
 Room membership is not the boundary either, because two bots joined to the same room can hold different encryption keys and therefore decrypt different subsets of it.
 
-Approval coordination is the one place that deliberately crosses principals, because one principal keeps every approval card and grant while the responding entity owns the paused continuation.
+Approval coordination deliberately crosses principals, because one principal keeps every approval card and grant while the responding entity owns the paused continuation.
 It does so only by validating persisted card-to-continuation relationships inside the runtime, and it is not a way for ordinary conversation readers to select another principal.
 Turn rows and redactions are scoped to the agent name alone, so a re-login under a new Matrix ID neither answers every outstanding message again nor forgets a deletion, and turn rows still hold conversation-derived text.
 A redaction one login observes is applied to the projection, pending journal rows, and replies of every login of that agent, and never to another agent's rows; the logins share the deletion fact, not content.
@@ -18,6 +18,7 @@ A redaction one login observes is applied to the projection, pending journal row
 ## Where durable plaintext lives
 
 - `journal_events.source_json` holds the full decrypted event only while that event still owes semantic work.
+  A reaction rerun stores the target event ID and optional model alias, not a copy of the original prompt.
   Settlement blanks it and keeps the row as proof the event already had its one turn, and context-only events are admitted settled without a payload.
   Unreadable history keeps only a settled envelope identity without its ciphertext, so a later decryption can add conversation context but never make the event actionable.
 - `visible_messages.content_json` holds the current visible body of each logical message and keeps no edit history.
@@ -33,13 +34,21 @@ A redaction one login observes is applied to the projection, pending journal row
   A redaction clears, in the transaction that admits it, the prompt and checkpoint of the source it deletes and of a source whose selected edit it is, and every later write is checked against it, so text written after a deletion is never stored.
   Turns follow age and count retention once no unsettled source or unfinished turn fact protects them.
 - `event_redactions` holds only the ids of each redacted event and its room, per agent, and is kept indefinitely, because history cleanup and replay derive from it; `legacy_summary_revisions` holds only ids an upgrade copied from older turn records.
-- `matrix_delivery_outbox.payload_json` holds each response or tool-approval event frozen before it is sent, `result_json` holds local completion facts, which can include final response text and interactive metadata, and `reply_row_json` can hold the reply text that delivery writes.
+- `matrix_delivery_outbox.payload_json` holds each frozen response, tool-approval event, or silent scheduled-run audit (including bounded prompt and tool previews) before it is sent, `response_intent_json` holds the unmaterialized response (including any encrypted inline-media descriptors) until its wire payload is installed, `result_json` holds local completion facts, which can include final response text and interactive metadata, and `reply_row_json` can hold the reply text that delivery writes.
+  Before rolling back to a binary that expects every outbox row to have a wire payload, verify there are no `payload_json IS NULL` rows, including permanently failed or retired rows that recovery skips.
   Rows an earlier release wrote can also hold source prompts inside a serialized prepared edit turn record.
 - `approval_continuations.context_json` can hold the original `request_body`, `memory_prompt`, and `memory_thread_history[*].body` needed to resume an approved call, and `failure_detail` can hold the unredacted text of the error that failed a paused reply, which is redacted only where it is shown; both are deleted with the continuation after terminal delivery or cleanup.
+  The same context can hold `memory_exposures` in plaintext until the continuation is deleted, so providers must use non-secret references, never memory text or credentials.
+  The context also keeps IDs of retained files produced in the paused turn so approval can resume with those files, but stores no file bytes or ephemeral media handles and does not publish those IDs as reply attachment metadata.
 - `approval_calls.reason` can hold the text of a human's denial reply to any approval card, and `tool_name`, `invoking_agent`, `approver_user_id`, and `resolved_by` name the call and the people involved.
   A paused reply's call is deleted with its continuation, or when the last card that shows it retires if that is later; a scheduled call's goes with its binding, and a script or job run's when retention prunes the run, never before its cards retire.
+- `conversation_goals` holds the current or last completed objective, requester and owner, thread and reply identifiers, wake counters, outcome, and wait, pause or completion text until cleared, replaced or redacted.
+  Goal status and control metadata are shared across responders, but `/goal` shows the objective only to the owner or a bot whose own projection has readable content for every source.
+  Only the owner shows the reason because it may contain text from a later turn.
+  `conversation_goal_sources` binds the goal to its original event IDs, including edits and coalesced sources, even after later replies take over.
+  A redaction of any source observed by the owner deletes the goal and its bindings in the same transaction; the owner's tombstone also prevents a late start.
 - `reply_messages.presentation_json` and `possibly_shown_json` hold what each AI reply shows and what its latest progress edit may have shown: visible text, tool trace, and team presentation state.
-  `reply_messages.owed_write_json` can hold reply text a Matrix write still owes, and `reply_spans.rollback_json` holds the presentation a claimed span restores if it rolls back.
+  `reply_messages.owed_write_json` can hold reply text and schedule attribution a Matrix write still owes, and `reply_spans.rollback_json` holds the presentation a claimed span restores if it rolls back.
   `reply_tool_calls.entry_json` records every tool call before it runs, with its redacted argument preview and, once it returns, its redacted result preview, whether or not the reply shows tool calls.
   These traces also carry internal tool-call and member-scope identities that Matrix message metadata omits, and a finished reply, its spans, and its tool calls are deleted with handled-turn retention.
 - Approval terminal edits are frozen outbox stages stripped of full-argument transport fields and pending duration choices, keeping the compact argument preview and grant acknowledgement.

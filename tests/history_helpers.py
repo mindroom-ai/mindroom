@@ -30,9 +30,10 @@ from mindroom.constants import (
 from mindroom.history import session_runs
 from mindroom.history.storage import (
     append_compaction_chunk,
+    latest_summary_row_id,
     new_scope_session,
     read_chunk_basis,
-    with_force_compaction,
+    set_pending_idle_compaction,
 )
 from mindroom.history.summarizer import Summarizer, SummaryModel
 from mindroom.history.summary_input import build_summary_input
@@ -43,14 +44,15 @@ from mindroom.history.types import (
     CompactionOutcome,
     HistoryPolicy,
     HistoryScope,
+    PendingIdleCompaction,
     ResolvedHistorySettings,
     owner_scope,
+    with_force_compaction,
 )
-from mindroom.hooks import (
-    HookBindings,
-    HookRegistry,
-)
-from mindroom.llm.messages import Message, MessageMeta
+from mindroom.hooks.context import HookBindings
+from mindroom.hooks.registry import HookRegistry
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
     Capabilities,
     ModelIdentity,
@@ -64,13 +66,13 @@ from mindroom.llm.provider import (
     TurnCompleted,
     UsageReported,
 )
-from mindroom.llm.request_identity import cache_routing_digest, request_prefixes
+from mindroom.llm.request_identity import request_prefixes
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.message_target import MessageTarget
 from mindroom.native_compaction import native_checkpoint_state
 from mindroom.prompts import COMPACTION_SUMMARY_PROMPT
-from mindroom.providers.assistant_turn import stamp_model
+from mindroom.providers.assistant_turn import _stamp_model
 from mindroom.session_storage import store as store_module
 from mindroom.session_storage import summary_rows
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -79,21 +81,15 @@ from mindroom.session_storage.types import ConversationSession
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
-from tests.conftest import (
-    bind_runtime_paths,
-    make_conversation_reader_mock,
-    make_relation_lookup,
-    persist_session,
-    seed_session,
-    seed_session_row,
-)
 from tests.fakes.request_sizing import PlainRequestSizing
 from tests.fakes.scripted_model import ScriptedModel
 from tests.fakes.summary_model import summary_model
 from tests.fakes.token_counter import fake_token_counter, quarter_tokens
+from tests.runtime_fixture_helpers import bind_runtime_paths, make_conversation_reader_mock, make_relation_lookup
+from tests.support.sessions import persist_session, seed_session, seed_session_row
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
 
     import pytest
 
@@ -176,18 +172,14 @@ def checkpointed_answer(item: dict[str, object], basis: str) -> Message:
 
 
 def stamp_request_identity(answer: Message, model: ModelProvider, request: ModelRequest) -> None:
-    """Record on ``answer`` the identity of ``request`` and any cache-routing digest, as the model loop does.
-
-    A request without an identity, such as one holding media at a URL, leaves ``request_identity`` unstamped.
-    """
-    identity = request_prefixes(model, request)[-1]
-    routing = cache_routing_digest(model.model_params)
-    if identity is not None or routing is not None:
-        answer.meta = replace(
-            answer.meta,
-            request_identity=identity if identity is not None else answer.meta.request_identity,
-            cache_routing=routing if routing is not None else answer.meta.cache_routing,
-        )
+    """Fill missing request and routing stamps, preserving identity recorded at dispatch."""
+    if answer.meta.attempt_rewritten:
+        return
+    answer.meta = replace(
+        answer.meta,
+        request_identity=answer.meta.request_identity or request_prefixes(model, request)[-1],
+        cache_routing=answer.meta.cache_routing or model.cache_route_key,
+    )
 
 
 def record_native_checkpoint(
@@ -215,7 +207,7 @@ def _summarizer(
     """Return a summarizer for the test agent's scope, by default with the production summary prompt."""
     return Summarizer(
         model=SummaryModel(model or summary_model(), name, input_budget_tokens),
-        fallback=fallback,
+        fallbacks=(fallback,) if fallback is not None else (),
         prompt=prompt,
         timeout_seconds=timeout_seconds,
         history_settings=history_settings,
@@ -249,6 +241,9 @@ class RecordingCompactionLifecycle:
 
     events: list[object] = field(default_factory=list)
     start_event_id: str | None = "$compaction"
+
+    def record_idle(self, pending: PendingIdleCompaction, on_delivered: Callable[[], Awaitable[None]]) -> bool:  # noqa: ARG002
+        return False
 
     async def start(self, event: CompactionLifecycleStart) -> str | None:
         self.events.append(event)
@@ -588,15 +583,20 @@ def compact_runs(
 ) -> None:
     """Append one compaction chunk folding ``run_ids`` behind ``summary`` in ``session``'s scope, as compaction does."""
     latest = summary_rows.latest_row(storage, session_id=session.session_id, scope_key=owner_scope(session).key)
+    by_id = {run.run_id: run for run in session.runs}
+    runs = [by_id.get(run_id) or storage.get_run(run_id) for run_id in run_ids]
+    assert all(run is not None for run in runs)
+    basis = read_chunk_basis(
+        storage,
+        session,
+        [run for run in runs if run is not None],
+        previous_summary=latest.summary if latest is not None else None,
+    )
+    assert basis is not None
     assert append_compaction_chunk(
         storage=storage,
         session=session,
-        basis=read_chunk_basis(
-            storage,
-            session,
-            run_ids,
-            previous_summary=latest.summary if latest is not None else None,
-        ),
+        basis=basis,
         included_run_ids=run_ids,
         summary=summary,
     )
@@ -610,11 +610,51 @@ def seed_summary(storage: ConversationStore, session: ConversationSession, scope
         storage,
         session_id=session.session_id,
         scope_key=scope.key,
-        based_on=latest.id if latest is not None else None,
-        covered=[],
+        proof=summary_rows.StoredPrefixProof(based_on=latest.id if latest is not None else None, covered=()),
         summary=summary,
         session=session,
     )
+
+
+def seed_pending_idle_compaction(storage: ConversationStore, session: ConversationSession) -> PendingIdleCompaction:
+    """Seed a completed idle compaction on a session's current summary row."""
+    seed_summary(storage, session, owner_scope(session), "Earlier work summarized")
+    row_id = latest_summary_row_id(storage, session)
+    assert row_id is not None
+    pending = PendingIdleCompaction("idle-entry", 123, 45, "default", 1800, 80, 2, 2, summary_row_id=row_id)
+    set_pending_idle_compaction(storage, session=session, pending=pending)
+    return pending
+
+
+def seed_folded_tool_output(
+    storage: ConversationStore,
+    session_id: str,
+    scope: HistoryScope,
+    output: Message,
+    *,
+    metadata: dict[str, Any] | None = None,
+) -> ConversationSession:
+    """Seed one completed run and cover it with a summary, leaving only disk recall for its tool output."""
+    run_id = "previous-turn"
+    run = (
+        _completed_run(run_id, agent_id=scope.scope_id, messages=[output])
+        if scope.kind == "agent"
+        else _completed_team_run(run_id, team_id=scope.scope_id, messages=[output])
+    )
+    run.session_id = session_id
+    run.metadata = metadata
+    session = new_scope_session(session_id=session_id, scope=scope)
+    storage.save_run(session, run, record_usage=False)
+    basis = read_chunk_basis(storage, session, [run], previous_summary=None)
+    assert basis is not None
+    assert append_compaction_chunk(
+        storage,
+        session=session,
+        basis=basis,
+        included_run_ids=(run_id,),
+        summary="Earlier work was summarized.",
+    )
+    return session
 
 
 def store_fold(
@@ -639,8 +679,7 @@ def store_fold(
         storage,
         session_id=session_id,
         scope_key=scope.key,
-        based_on=latest.id if latest is not None else None,
-        covered=[],
+        proof=summary_rows.StoredPrefixProof(based_on=latest.id if latest is not None else None, covered=()),
         summary="FOLD",
         fold=summary_rows.Fold(
             run=run,
@@ -751,7 +790,7 @@ class ToolLoopModel(PlainRequestSizing):
         for call in message.tool_calls or []:
             yield ToolCallReady(call)
         yield UsageReported(message.metrics)
-        stamp_model(message, self.identity)
+        _stamp_model(message, self.identity)
         yield TurnCompleted(message=message, stop_reason="tool_use" if message.tool_calls else "end")
 
 
@@ -763,6 +802,7 @@ class SummaryCalls:
     """
 
     inputs: list[str] = field(default_factory=list)
+    prompts: list[str] = field(default_factory=list)
     fail: bool = False
     cancel: bool = False
     summary: str | None = None
@@ -772,13 +812,14 @@ class SummaryCalls:
         *,
         model: ModelProvider,
         summary_input: str,
-        summary_prompt: str,  # noqa: ARG002
+        summary_prompt: str,
         timeout_seconds: float,  # noqa: ARG002
         on_usage: SummaryUsageRecorder | None = None,
         keep_thinking_setting: bool = False,  # noqa: ARG002
-        allow_transient_fallback: bool = False,  # noqa: ARG002
+        committed_work: asyncio.Event | None = None,  # noqa: ARG002
     ) -> str:
         self.inputs.append(summary_input)
+        self.prompts.append(summary_prompt)
         if on_usage is not None:
             await on_usage(model.identity, MessageMetrics(tokens=TokenCounts(input_tokens=7, output_tokens=3)))
         if self.cancel:
@@ -854,8 +895,13 @@ def trace_store_statements(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     statements: list[str] = []
     connect = store_module.connect_conversation_database
 
-    def traced_connect(path: Path) -> sqlite3.Connection:
-        connection = connect(path)
+    def traced_connect(
+        path: Path,
+        *,
+        timeout: float = store_module.BUSY_TIMEOUT_SECONDS,
+        create: bool = True,
+    ) -> sqlite3.Connection:
+        connection = connect(path, timeout=timeout, create=create)
         connection.set_trace_callback(statements.append)
         return connection
 

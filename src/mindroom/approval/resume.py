@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Protocol
 from mindroom.agent_loop.run import resume_agent
 from mindroom.agent_loop.spec import RunContext
 from mindroom.approval.receipt_readers import add_approval_receipt_reader
-from mindroom.history.native import restore_native_history, with_native_history
+from mindroom.history.native import rebase_resumed_native_history, restore_native_history, with_native_history
 from mindroom.history.replay import configured_replay_plan
 from mindroom.history.request_messages import build_resume_request, replayed_history
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
@@ -26,26 +26,38 @@ from mindroom.providers.pipeline.prompt_hold import prompt_hold_path
 from mindroom.response_turn import stream_with_llm_request_log_context
 from mindroom.run_storage import TerminalRecord, persist_into
 from mindroom.tool_system.context_bound_streams import closing_async_stream
-from mindroom.tool_system.runtime_context import get_tool_runtime_context
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 
     from mindroom.agent_loop.build import AgentBuild
-    from mindroom.agent_loop.model_loop import LoopHooks, LoopState
+    from mindroom.agent_loop.model_loop import ContinueAfterTextHook, LoopHooks, LoopState
     from mindroom.agent_loop.run import Persist
     from mindroom.agent_loop.spec import AgentSpec
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.event_journal import ApprovalCall
-    from mindroom.history.types import HistoryScope, ResolvedHistorySettings, ResolvedReplayPlan
+    from mindroom.event_journal.approval_calls import ApprovalCall
+    from mindroom.history.tool_output_lookup import ToolOutputReader
+    from mindroom.history.turn_recorder import TurnRecorder
+    from mindroom.history.types import (
+        HistoryScope,
+        MidTurnCompactionRequest,
+        ResolvedHistorySettings,
+        ResolvedReplayPlan,
+    )
     from mindroom.llm.events import RunEvent
     from mindroom.llm.messages import Message
-    from mindroom.llm.provider import ModelRequest
+    from mindroom.llm.provider import ModelRequest, ModelSelected
     from mindroom.llm.runs import AnyRunRecord, RunRecord
     from mindroom.run_storage import RunStorage
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 type ResumeEvents = Callable[[RunEvent], None]
+
+
+class _PrepareWire(Protocol):
+    async def __call__(self, spec: AgentSpec, hooks: LoopHooks, *, run: RunContext) -> tuple[AgentSpec, LoopHooks]: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,7 +107,8 @@ def resume_inputs(
     user_id: str | None,
     model_name: str,
     history_scope: HistoryScope | None,
-    compaction_requests: set[HistoryScope] | None = None,
+    compaction_requests: dict[HistoryScope, MidTurnCompactionRequest] | None = None,
+    tool_output_reader: ToolOutputReader | None = None,
 ) -> tuple[list[Message], Callable[[str], RunContext]]:
     """Return the resume request of ``paused`` where ``storage`` stores it, and the context of its resumed run.
 
@@ -114,8 +127,8 @@ def resume_inputs(
             session=session,
             history_scope=history_scope,
             model_name=model_name,
-            compaction_requests=set() if compaction_requests is None else compaction_requests,
-            tool_output_reader=bind_tool_output_reader(storage),
+            compaction_requests={} if compaction_requests is None else compaction_requests,
+            tool_output_reader=tool_output_reader or bind_tool_output_reader(storage, replay_plan=plan),
         ),
     )
 
@@ -133,7 +146,9 @@ def resume_from_session(
     persist: Persist[RunRecord],
     request_template: ModelRequest,
     model_name: str,
-    compaction_requests: set[HistoryScope] | None = None,
+    compaction_requests: dict[HistoryScope, MidTurnCompactionRequest] | None = None,
+    tool_output_reader: ToolOutputReader | None = None,
+    prepare_wire: _PrepareWire | None = None,
 ) -> AsyncIterator[RunEvent]:
     """Resume ``paused`` where ``storage`` stores it with ``decisions``: the history ``plan`` replays, then the request.
 
@@ -150,22 +165,46 @@ def resume_from_session(
         model_name=model_name,
         history_scope=None,
         compaction_requests=compaction_requests,
+        tool_output_reader=tool_output_reader,
     )
-    return resume_agent(
-        spec,
-        paused,
-        request,
-        approved=decisions.approved,
-        denied=decisions.denied,
-        # An agent's run waits only for calls of its own; a result naming a member answers none of them.
-        external_results={
-            call_id: result for (member, call_id), result in decisions.external_results.items() if member is None
-        },
-        context=context,
-        hooks=hooks,
-        persist=persist,
-        request_template=request_template,
+    template = rebase_resumed_native_history(
+        spec.model,
+        request_template,
+        persisted_run=paused,
+        session=storage.session if storage.scope is not None else None,
+        replay_plan=plan,
+        history_settings=settings,
     )
+
+    def start(wire: AgentSpec, loop_hooks: LoopHooks, run: RunContext) -> AsyncIterator[RunEvent]:
+        return resume_agent(
+            wire,
+            paused,
+            request,
+            approved=decisions.approved,
+            denied=decisions.denied,
+            # An agent's run waits only for calls of its own; a result naming a member answers none of them.
+            external_results={
+                call_id: result for (member, call_id), result in decisions.external_results.items() if member is None
+            },
+            context=lambda _run_id: run,
+            hooks=loop_hooks,
+            persist=persist,
+            request_template=template,
+        )
+
+    run = context(paused.run_id)
+    if prepare_wire is None:
+        return start(spec, hooks, run)
+
+    async def bound(prepare: _PrepareWire) -> AsyncIterator[RunEvent]:
+        wire, loop_hooks = await prepare(spec, hooks, run=run)
+        events = start(wire, loop_hooks, run)
+        async with closing_async_stream(events):
+            async for event in events:
+                yield event
+
+    return bound(prepare_wire)
 
 
 def with_resumed_turn_log_context[EventT](
@@ -233,20 +272,35 @@ class ResumeRunner:
     model_name: str
     storage: RunStorage
     user_id: str | None
+    execution_identity: ToolExecutionIdentity | None = None
+    turn_recorder: TurnRecorder | None = None
+    replay_stored_history: bool = True
     steering: bool = False
     """Whether the resumed run owns its reply, as a top-level approval's does; a delegated child's does not."""
+    continue_after_text: tuple[ContinueAfterTextHook, ...] = ()
     checkpoints: bool = False
-    """Whether the resume saves checkpoints: a paused reply's approval settles from the paused row, so its does not."""
+    """Whether to checkpoint work before another request, including a goal's completion receipt."""
+    prepare_wire: _PrepareWire | None = None
     on_usage_updated: Callable[[AnyRunRecord, Sequence[Message]], None] | None = None
     """Receives the live record and messages as the resumed run's usage, model, or tool calls advance."""
+    on_login_fallback: Callable[[ModelSelected], None] | None = None
 
     @cached_property
     def _replay_plan(self) -> ResolvedReplayPlan:
-        return configured_replay_plan(history_settings=self.build.history_settings, estimated_tokens=0)
+        return configured_replay_plan(
+            history_settings=self.build.history_settings,
+            estimated_tokens=0,
+            add_history_to_context=self.replay_stored_history,
+        )
 
     @cached_property
-    def _compaction_requests(self) -> set[HistoryScope]:
-        return set()
+    def _compaction_requests(self) -> dict[HistoryScope, MidTurnCompactionRequest]:
+        return {}
+
+    @cached_property
+    def _tool_output_reader(self) -> ToolOutputReader:
+        # Live delegations keep this run's new folds, but approval entry must not expose earlier disk folds.
+        return bind_tool_output_reader(self.storage, replay_plan=self._replay_plan)
 
     @cached_property
     def _hooks(self) -> LoopHooks:
@@ -265,8 +319,12 @@ class ResumeRunner:
                 storage=self.storage,
                 replay_plan=self._replay_plan,
                 prompt_id=None,
+                execution_identity=self.execution_identity,
+                turn_recorder=self.turn_recorder,
                 checkpoints=self.checkpoints,
+                continue_after_text=self.continue_after_text,
                 on_usage_updated=_note_usage if on_usage is not None else None,
+                on_login_fallback=self.on_login_fallback,
                 pruned_tool_output_version=offered_tool_output_version(self.build.spec),
             ),
             steering=self.steering,
@@ -275,7 +333,13 @@ class ResumeRunner:
     def events(self, paused: RunRecord, decisions: ResumeDecisions) -> AsyncIterator[RunEvent]:
         """Resume ``paused`` with ``decisions``; the stream ends with ``RunFinished`` as ``resume_agent``'s does."""
         build = self.build
-        native = restore_native_history(build.spec.model, persisted_run=paused, session=self.storage.session)
+        native = restore_native_history(
+            build.spec.model,
+            persisted_run=paused,
+            session=self.storage.session if self.storage.scope is not None else None,
+            replay_plan=self._replay_plan,
+            history_settings=build.history_settings,
+        )
         template = with_native_history(build.request_template, native)
         if self.storage.store is not None and build.spec.model.capabilities.system_updates:
             # The paused run was sent the prompt its conversation held: the resume's requests all send it, read only.
@@ -298,6 +362,8 @@ class ResumeRunner:
             request_template=template,
             model_name=self.model_name,
             compaction_requests=self._compaction_requests,
+            tool_output_reader=self._tool_output_reader,
+            prepare_wire=self.prepare_wire,
         )
         return with_resumed_turn_log_context(events)
 

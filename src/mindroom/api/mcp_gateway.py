@@ -22,8 +22,9 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
+from mindroom.api.app_state import app_state
 from mindroom.api.auth import require_connections_user, require_same_origin
-from mindroom.api.config_lifecycle import app_state, rebind_current_request_snapshot, require_api_state
+from mindroom.api.config_lifecycle import rebind_current_request_snapshot, require_api_state
 from mindroom.api.connection_agents import (
     CONNECTIONS_HEADERS,
     SHARED_CREDENTIALS_GATEWAY_MESSAGE,
@@ -62,6 +63,8 @@ if TYPE_CHECKING:
     from mindroom.mcp_gateway.external_auth import ExternalIdentity
     from mindroom.mcp_gateway.oauth import GatewayAccessToken
     from mindroom.mcp_gateway.types import GatewayErrorDetail, GatewayToolResponse, SearchResult
+
+__all__ = ["GatewayRuntime", "gateway_cors_origins", "gateway_lifespan", "install_gateway_routes"]
 
 logger = get_logger(__name__)
 _MACHINE_HEADERS = {**CONNECTIONS_HEADERS, "Access-Control-Allow-Origin": "*"}

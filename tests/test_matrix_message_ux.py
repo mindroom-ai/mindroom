@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -15,7 +15,7 @@ from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
 from mindroom.tool_system.runtime_context import register_tool_runtime_media_attachment, tool_runtime_context
-from tests.conftest import (
+from tests.support.delivery import (
     delivered_matrix_event,
     delivered_matrix_side_effect,
     make_latest_thread_event_id_mock,
@@ -68,10 +68,44 @@ async def test_send_uses_current_conversation_without_dispatching_body_mentions(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["send", "edit"])
+async def test_message_tools_expand_only_joined_aliases(
+    context: ToolRuntimeContext,
+    action: Literal["send", "edit"],
+) -> None:
+    """Quoting an off-room alias in either tool action must not reveal its Matrix ID."""
+    edit = action == "edit"
+    method = "edit_message_result" if edit else "send_message_result"
+    with (
+        tool_runtime_context(context),
+        patch(
+            f"mindroom.custom_tools.matrix_conversation_operations.{method}",
+            new=AsyncMock(
+                side_effect=delivered_matrix_side_effect("$sent"),
+            ),
+        ) as send,
+    ):
+        result = json.loads(
+            await MatrixMessageTools().matrix_message(
+                action=action,
+                message="@general sees this; @absent does not",
+                event_id="$old" if edit else None,
+            ),
+        )
+    assert result["status"] == "ok"
+    call = send.await_args
+    assert call is not None
+    content = call.args[3 if edit else 2]
+    assert content["m.mentions"]["user_ids"] == ["@actual_general:localhost"]
+    assert "@absent" in content["body"]
+    assert "@actual_absent:localhost" not in content["formatted_body"]
+
+
+@pytest.mark.asyncio
 async def test_explicit_recipient_is_only_dispatched_agent(context: ToolRuntimeContext) -> None:
     """Other names in the task body must not become extra dispatch targets."""
     with (
-        tool_runtime_context(context),
+        tool_runtime_context(replace(context, _matrix_reply_available=True)),
         patch(
             "mindroom.custom_tools.matrix_conversation_operations.send_message_result",
             new=AsyncMock(side_effect=delivered_matrix_side_effect("$sent")),
@@ -94,10 +128,15 @@ async def test_explicit_recipient_is_only_dispatched_agent(context: ToolRuntimeC
 
 
 @pytest.mark.asyncio
-async def test_new_thread_returns_usable_conversation_handle(context: ToolRuntimeContext) -> None:
-    """Starting a new conversation must not inherit the caller's active thread."""
+@pytest.mark.parametrize("recipient", [None, "general"], ids=["unaddressed", "addressed"])
+async def test_new_thread_returns_usable_conversation_handle(
+    context: ToolRuntimeContext,
+    recipient: str | None,
+) -> None:
+    """A separate thread can be started even when the current reply is on the timeline."""
+    runtime = replace(context, target=context.target.with_thread_root(None), _matrix_reply_available=True)
     with (
-        tool_runtime_context(context),
+        tool_runtime_context(runtime),
         patch(
             "mindroom.custom_tools.matrix_conversation_operations.send_message_result",
             new=AsyncMock(side_effect=delivered_matrix_side_effect("$new-root")),
@@ -106,14 +145,17 @@ async def test_new_thread_returns_usable_conversation_handle(context: ToolRuntim
         result = json.loads(
             await MatrixMessageTools().matrix_message(
                 action="send",
-                recipient="general",
                 message="Investigate",
+                recipient=recipient,
                 new_thread=True,
             ),
         )
     assert result["thread_id"] == "$new-root"
     assert result["event_id"] == "$new-root"
-    assert "m.relates_to" not in send.await_args.args[2]
+    content = send.await_args.args[2]
+    assert "m.relates_to" not in content
+    if recipient is not None:
+        assert content["m.mentions"] == {"user_ids": ["@actual_general:localhost"]}
 
 
 @pytest.mark.asyncio
@@ -161,7 +203,7 @@ async def test_recipient_attachments_keep_order_and_arrive_before_dispatch(
         observed.append((path.read_text(), thread_id))
         return delivered_matrix_event(f"$file{len(observed)}")
 
-    async def send_text(_client: nio.AsyncClient, _room_id: str, content: dict[str, Any]) -> object:
+    async def send_text(_client: nio.AsyncClient, _room_id: str, content: dict[str, Any], **_kwargs: object) -> object:
         observed.append(("dispatch", content["m.relates_to"]["event_id"]))
         return delivered_matrix_event("$task")
 

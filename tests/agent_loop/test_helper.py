@@ -10,10 +10,11 @@ import pytest
 from pydantic import BaseModel
 from structlog.testing import capture_logs
 
-from mindroom.agent_loop.helper import complete_prompt
+from mindroom.agent_loop.helper import complete_prompt, complete_prompt_with_failed_usage
 from mindroom.agent_loop.structured import output_format_prompt
-from mindroom.llm.errors import QUOTA_EXHAUSTED, ProviderError, ProviderUnavailable
-from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
+from mindroom.llm.errors import QUOTA_EXHAUSTED, ModelSafeguardRefusal, ProviderError, ProviderUnavailable
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
     STRUCTURED_OUTPUT_TOOL,
     Capabilities,
@@ -26,7 +27,7 @@ from mindroom.llm.provider import (
     UsageReported,
 )
 from mindroom.llm.usage import MessageMetrics, TokenCounts
-from mindroom.providers.assistant_turn import stamp_model
+from mindroom.providers.assistant_turn import _stamp_model
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from tests.agno_parity.golden_files import turn_message
@@ -39,6 +40,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
     from mindroom.llm.provider import StructuredOutput, TokenCounter
+    from mindroom.llm.usage import HelperUsage
 
 IDENTITY = ModelIdentity(id="claude-sonnet-5-5", provider="Anthropic")
 LUNA = ModelIdentity(id="gpt-6-luna", provider="OpenAI")
@@ -82,7 +84,7 @@ class _RecordingProvider(PlainRequestSizing):
         if self.sums_attempts:
             # The retrying stage marks a finished turn whose usage adds up failed attempts.
             message.meta = MessageMeta(aggregate_usage=True)
-        stamp_model(message, self.identity)
+        _stamp_model(message, self.identity)
         yield TurnCompleted(message=message, stop_reason="end")
 
 
@@ -239,6 +241,40 @@ async def test_a_stream_that_never_finishes_its_turn_raises() -> None:
 
     with pytest.raises(ProviderUnavailable, match="without completing the turn"):
         await complete_prompt(provider, "Thread: ...", instructions=["Summarize."])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("run_id", [None, "helper-1"])
+async def test_a_refusal_preserves_its_error_and_reports_helper_usage(run_id: str | None) -> None:
+    """Direct adapter refusals use the helper's run ID and answering route even without dispatch telemetry."""
+    raw = MessageMetrics(tokens=TokenCounts(input_tokens=12).with_totals())
+    error = ModelSafeguardRefusal(provider=LUNA.provider, usage=raw, provider_code="safety")
+    provider = ScriptedModel([[raising(error)]], identity=LUNA)
+    failed_usage: list[HelperUsage] = []
+
+    with pytest.raises(ModelSafeguardRefusal, match="blocked the response") as refused:
+        await complete_prompt_with_failed_usage(
+            provider,
+            "Edit this draft",
+            run_id=run_id,
+            on_failed_usage=failed_usage.append,
+        )
+
+    assert refused.value is error
+    assert (error.usage, error.provider_code, error.model_id, error.provider_calls) == (raw, "safety", None, ())
+    [request] = provider.requests
+    sink = request.provider_call_sink
+    [usage] = failed_usage
+    assert sink is not None
+    assert usage.run_id
+    assert usage.run_id == sink.run_id
+    if run_id is not None:
+        assert usage.run_id == run_id
+    assert (usage.model, usage.provider, usage.metrics.tokens) == (LUNA.id, LUNA.provider, raw.tokens)
+    [snapshot] = usage.requests
+    assert snapshot.metrics is raw
+    assert snapshot.model == ModelProvenance(LUNA.id, LUNA.provider)
+    assert snapshot.created_at == usage.created_at
 
 
 @pytest.mark.asyncio

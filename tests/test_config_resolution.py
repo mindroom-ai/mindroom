@@ -13,6 +13,7 @@ from mindroom.config.knowledge import KnowledgeBaseConfig
 from mindroom.config.main import Config
 from mindroom.config.memory import AgentMemorySearchConfig, MemoryConfig, MemorySearchConfig
 from mindroom.config.models import (
+    TOOL_PRESETS,
     CompactionConfig,
     CompactionOverrideConfig,
     DefaultsConfig,
@@ -24,7 +25,7 @@ from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.history.types import HistoryPolicy
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.registry import builtin_tool_registry
-from tests.conftest import test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -93,6 +94,22 @@ def _representative_config() -> Config:
         memory=MemoryConfig(backend="none", search=MemorySearchConfig(include=["notes/**/*.md"])),
         knowledge_bases={"engineering_docs": KnowledgeBaseConfig(path="./knowledge_docs")},
     )
+
+
+def test_tool_expansion_cache_tracks_names_not_mutable_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _representative_config()
+    tools = ["local_preset", "matrix_message", "local_preset"]
+    monkeypatch.setitem(TOOL_PRESETS, "local_preset", ("calculator",))
+    expanded = config.expand_tool_names(tools)
+    assert expanded == ["local_preset", "matrix_message", "calculator", "attachments", "matrix_room"]
+    expanded.clear()
+    assert config.expand_tool_names(tools)[2] == "calculator"
+    monkeypatch.setitem(TOOL_PRESETS, "local_preset", ("shell",))
+    assert config.expand_tool_names(tools)[2] == "shell"
+
+    assert config.resolve_agent("inheriting_agent").tools.tool_names == ()
+    config.defaults.tools.append(ToolConfigEntry(name="matrix_message"))
+    assert config.resolve_agent("inheriting_agent").tools.tool_names == ("matrix_message", "attachments", "matrix_room")
 
 
 def test_history_settings_resolution() -> None:
@@ -288,6 +305,29 @@ def test_max_tool_calls_per_turn_defaults_and_validation() -> None:
         DefaultsConfig(tools=[], max_tool_calls_per_turn=0)
     with pytest.raises(ValueError, match="greater than or equal to 1"):
         AgentConfig(display_name="Broken", max_tool_calls_per_turn=0)
+
+
+def test_model_call_limit_resolves_per_entity_or_from_defaults() -> None:
+    config = _representative_config()
+    assert config.resolve_scope(None).max_model_calls_per_turn is None
+    config.defaults.max_model_calls_per_turn = 8
+    config.agents["overriding_agent"].max_model_calls_per_turn = 3
+    config.teams["overriding_team"].max_model_calls_per_turn = 5
+    assert config.resolve_agent("overriding_agent").max_model_calls_per_turn == 3
+    assert config.resolve_scope("overriding_team").max_model_calls_per_turn == 5
+    for name in (None, "inheriting_agent", "inheriting_team"):
+        assert config.resolve_scope(name).max_model_calls_per_turn == 8
+
+
+@pytest.mark.parametrize("invalid", [0, -1, True, 1.5, "2"])
+def test_model_call_limit_requires_a_positive_integer(invalid: object) -> None:
+    for schema, values in (
+        (DefaultsConfig, {}),
+        (AgentConfig, {"display_name": "Agent"}),
+        (TeamConfig, {"display_name": "Team", "role": "Coordinate", "agents": ["agent"]}),
+    ):
+        with pytest.raises(ValueError, match="max_model_calls_per_turn"):
+            schema.model_validate({**values, "max_model_calls_per_turn": invalid})
 
 
 def test_file_access_defaults_to_workspace_and_agent_overrides_it() -> None:

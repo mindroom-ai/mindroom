@@ -13,6 +13,8 @@ if TYPE_CHECKING:
 
     from mindroom.llm.usage import ProviderCall
 
+__all__ = ["capture_provider_calls", "current_provider_call_sink"]
+
 current_provider_call_sink: ContextVar[ProviderCallSink | None] = ContextVar("judgment_calls", default=None)
 
 

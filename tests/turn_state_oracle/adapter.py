@@ -14,22 +14,17 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from mindroom import turn_store
-from mindroom.event_journal import (
-    DeliveryStage,
-    EventClass,
-    EventJournalStore,
-    EventKind,
-    InboundEvent,
-    ProjectedEvent,
-    journal,
-    turn_rows,
-)
+from mindroom.event_journal import journal, turn_rows
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.legacy_ledger import legacy_summary_sources
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
+from mindroom.event_journal.projection import ProjectedEvent
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.history.types import HistoryScope
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.message_target import MessageTarget
 from mindroom.model_selection import command_result_content_to_dict
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.turn_record import PreparedVoiceSource, SourceEventMetadata, TurnRecord, canonicalize_turn_record
 from mindroom.turn_store import _CLAIM_REGISTRIES, TurnStore, TurnStoreDeps
 from tests.journal_helpers import admit_room_event

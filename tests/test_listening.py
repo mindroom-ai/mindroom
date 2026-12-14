@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -17,6 +18,7 @@ from structlog.testing import capture_logs
 
 from mindroom import ai as ai_module
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.agents import create_agent as agents_create_agent
 from mindroom.ai import TurnResult
 from mindroom.background_tasks import create_background_task, wait_for_background_tasks
 from mindroom.config.main import Config
@@ -26,66 +28,87 @@ from mindroom.constants import (
     AGENT_AUTHORED_KEY,
     ORIGINAL_SENDER_KEY,
     SOURCE_KIND_KEY,
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_STREAMING,
     tracking_dir,
 )
-from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND, VOICE_SOURCE_KIND
-from mindroom.event_journal import ConversationCursor, EventKind, RefreshRequest
-from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, HookBindings, ToolBeforeCallContext, hook
+from mindroom.custom_tools import scheduler as scheduler_module
+from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND, TRUSTED_INTERNAL_RELAY_SOURCE_KIND, VOICE_SOURCE_KIND
+from mindroom.event_journal.models import ConversationCursor, EventClass, EventKind, RefreshRequest
+from mindroom.hooks.context import HookBindings, ToolBeforeCallContext
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL
 from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
 from mindroom.listening import service as service_module
 from mindroom.listening import turn as turn_module
 from mindroom.listening.markers import ListeningMarkers
 from mindroom.listening.service import ListeningService
-from mindroom.listening.turn import run_silent_turn
+from mindroom.listening.turn import HeardMessage, run_silent_turn
 from mindroom.llm.errors import QUOTA_EXHAUSTED, ProviderError, ProviderUnavailable
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.conversation_hydration import ConversationHydrator
 from mindroom.matrix.conversation_reads import ConversationReader
+from mindroom.matrix.provenance import stamped
+from mindroom.matrix.source_provenance import TurnSource
+from mindroom.matrix_content_keys import (
+    MEMBER_NOTIFICATION_CONTENT_KEY,
+    STREAM_STATUS_COMPLETED,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_STREAMING,
+)
 from mindroom.memory.functions import add_agent_memory, list_all_agent_memories
-from mindroom.response_admission import ResponseAdmissionGate, admitted_response_decision
+from mindroom.response_admission import ResponseAdmissionGate, ResponseAdmissionRefusedError, admitted_response_decision
 from mindroom.response_turn import HandledAttempt
 from mindroom.script_runs.models import ScriptToolGrant
 from mindroom.script_runs.policy import resolve_script_launch_grants
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.schema import quote_identifier
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.events import FailedReply
+from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.plugins import config_plugins
-from mindroom.tool_system.runtime_context import get_tool_runtime_context
+from mindroom.tool_system.runtime_context import ToolRuntimeSupport
+from mindroom.tool_system.tool_function import ToolOutcome
+from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    SCRIPT_CHECK_WRITE_CAPABILITY,
+    SLACK_WRITE_CAPABILITY,
+    GitHubPRScope,
+    TurnRestrictions,
+    github_allowed_repos_digest,
+)
 from tests.access_schema_support import (
     OBSERVER_USER_ID,
     joined_members_response,
     refresh_memberships,
     with_responder_access,
 )
+from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import isolated_membership_index, make_test_tool_runtime_context
-from tests.conftest import (
-    bind_runtime_paths,
-    install_model_providers,
-    make_matrix_client_mock,
-    make_relation_lookup,
-    publish_hook_plugin,
-    test_runtime_paths,
-)
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
 from tests.identity_helpers import entity_ids
 from tests.journal_helpers import record_room_history_recovery
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_matrix_client_mock,
+    make_relation_lookup,
+    test_runtime_paths,
+)
+from tests.support.plugins import publish_hook_plugin
+from tests.support.turn_mocks import install_model_providers
 from tests.test_event_journal_store import admit, edit, text
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Coroutine, Sequence
-    from contextlib import AbstractAsyncContextManager
+    from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Sequence
     from pathlib import Path
 
     from mindroom.bot import AgentBot
     from mindroom.constants import RuntimePaths
-    from mindroom.event_journal import EventJournalStore, PrincipalStore
+    from mindroom.event_journal.store import EventJournalStore, PrincipalStore
     from mindroom.matrix.identity import MatrixID
     from mindroom.message_target import MessageTarget
     from mindroom.response_turn import ResponseTurnContext, TurnResume, TurnSinks
+    from mindroom.tool_system.invocation import CallResult
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 ROOM = "!lobby:example.org"
@@ -125,14 +148,18 @@ class _Bot:
     # The runtime's real admission gate, which a runtime replacement holds closed.
     admission: ResponseAdmissionGate = field(default_factory=ResponseAdmissionGate)
 
-    def admission_fence(self) -> AbstractAsyncContextManager[None]:
-        """Admit work through the gate, waiting while it is closed."""
+    @asynccontextmanager
+    async def new_work_admission_fence(self) -> AsyncIterator[None]:
+        """Admit new work through the gate, waiting while it is closed."""
 
         async def reopened() -> bool:
             await self.admission.wait_until_open()
             return True
 
-        return admitted_response_decision(self.admission, reopened)
+        async with admitted_response_decision(self.admission, reopened):
+            if not self.accepting_work:
+                raise ResponseAdmissionRefusedError
+            yield
 
     def create_owned_task(self, coro: Coroutine[object, object, None], *, name: str) -> asyncio.Task[None]:
         """Run work in a task this bot owns, as the bot's stop finds them."""
@@ -143,14 +170,18 @@ class _Bot:
         """The bot's tool runtime builder, which this fake is."""
         return self
 
-    def build_turn_context(
+    build_turn_context = ToolRuntimeSupport.build_turn_context
+
+    def build_context(
         self,
         target: MessageTarget,
         *,
         user_id: str | None,
         turn_id: str,
         active_model_name: str | None = None,
+        **_unused: object,
     ) -> ToolRuntimeContext:
+        """Supply the fixture's base context to the real turn-context builder."""
         plugins = config_plugins(self.config, self.runtime_paths)
         return make_test_tool_runtime_context(
             agent_name=self.agent_name,
@@ -581,6 +612,32 @@ async def test_a_marked_message_from_a_managed_sender_is_still_heard(listening: 
     await listening.service._poll_once(T0 + 100)
 
     assert listening.turns.heard() == ["$marked"]
+
+
+async def test_a_member_notification_is_skipped_without_stalling_listening(listening: _Listening) -> None:
+    """An otherwise audible managed sender's notification starts no turn and is passed by the cursor."""
+    helper = entity_ids(listening.config, listening.runtime_paths)["helper"].full_id
+    with_responder_access(listening.config, "scribe", users=[ALICE, helper])
+    await listening.service._poll_once(T0)
+    await admit(
+        listening.journal,
+        "$notification",
+        room_id=ROOM,
+        sender=helper,
+        ts=_ms(10),
+        content={**text("Build finished"), MEMBER_NOTIFICATION_CONTENT_KEY: True},
+        event_class=EventClass.CONTEXT_ONLY,
+    )
+    await listening.service._poll_once(T0 + 100)
+
+    assert listening.turns.contexts == []
+    assert listening.marker_event() == "$notification"
+
+    await listening.say("$later", 110)
+    await listening.service._poll_once(T0 + 200)
+
+    assert listening.turns.heard_in(ROOM) == [["$later"]]
+    assert listening.marker_event() == "$later"
 
 
 @pytest.mark.parametrize("source_kind", [TRUSTED_INTERNAL_RELAY_SOURCE_KIND, VOICE_SOURCE_KIND])
@@ -1472,6 +1529,86 @@ async def test_a_turn_hears_only_what_fits_its_models_context_window(
     assert heard == event_ids
 
 
+async def test_listening_applies_restrictions_only_from_heard_managed_messages(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The selected batch carries authenticated denials, not GitHub exceptions or spoofed metadata."""
+    listening = _listening(tmp_path, journal_store, monkeypatch, context_window=2_000)
+    router = entity_ids(listening.config, listening.runtime_paths)["router"].full_id
+    # Exercise the scheduler's middleware without making a model request or changing Matrix state.
+    scheduler = toolkit_offers(scheduler_module.SchedulerTools(), "scheduler")
+    cancel_task = AsyncMock(return_value="Cancelled")
+    monkeypatch.setattr(scheduler_module, "cancel_scheduled_task", cancel_task)
+    calls_seen: list[tuple[TurnRestrictions, CallResult]] = []
+
+    async def try_schedule_write() -> None:
+        context = get_tool_runtime_context()
+        assert context is not None
+        result = await run_tool_call(
+            scheduler,
+            {"action": "cancel", "task_id": "a-task"},
+            ToolCallContext(run_id="run", session_id=context.session_id, user_id=context.requester_id),
+            middleware=(build_tool_hook_middleware(context.hooks, context.config, context.runtime_paths),),
+        )
+        calls_seen.append((context.turn_restrictions, result))
+
+    listening.turns.meanwhile = try_schedule_write
+    policy = TurnRestrictions(
+        frozenset({AUTOMATION_WRITE_CAPABILITY}),
+        GitHubPRScope("github", ALICE, "scribe", ROOM, "$watch", github_allowed_repos_digest(["example/repo"])),
+    )
+    from_watch = {
+        SOURCE_KIND_KEY: REACTIVE_TRIGGER_SOURCE_KIND,
+        ORIGINAL_SENDER_KEY: ALICE,
+        **stamped({}, TurnSource(policy)),
+    }
+    await listening.service._poll_once(T0)
+    # Only the oldest fits on the first poll; it is a human event even with the same wire metadata.
+    await admit(
+        listening.journal,
+        "$human",
+        room_id=ROOM,
+        sender=ALICE,
+        ts=_ms(10),
+        content={**text("word " * 1_200), **from_watch},
+    )
+    await admit(
+        listening.journal,
+        "$watch",
+        room_id=ROOM,
+        sender=router,
+        ts=_ms(11),
+        content={**text("GitHub event"), **from_watch},
+    )
+    slack_policy = TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY}))
+    await admit(
+        listening.journal,
+        "$also-restricted",
+        room_id=ROOM,
+        sender=router,
+        ts=_ms(12),
+        content={**text("Slack event"), **from_watch, **stamped({}, TurnSource(slack_policy))},
+    )
+
+    await listening.service._poll_once(T0 + 100)
+    await listening.service._poll_once(T0 + 110)
+
+    assert listening.turns.heard_in(ROOM) == [["$human"], ["$watch", "$also-restricted"]]
+    assert f'event_id="$watch" from="{ALICE}"' in listening.turns.contexts[1].prompt
+    (human_policy, allowed), (watch_policy, refused) = calls_seen
+    assert human_policy == TurnRestrictions()
+    assert (allowed.status, allowed.value) == ("ok", "Cancelled")
+    assert watch_policy == TurnRestrictions(
+        frozenset({AUTOMATION_WRITE_CAPABILITY, SCRIPT_CHECK_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}),
+    )
+    assert refused.status == "denied"
+    assert isinstance(refused.value, ToolOutcome)
+    assert refused.value.refused_by == "turn_restrictions"
+    cancel_task.assert_awaited_once()
+
+
 async def test_a_sync_gap_repaired_after_newer_messages_arrived_is_heard(listening: _Listening) -> None:
     """Messages a sync gap skipped are installed before the room is read, so the marker never passes them unheard."""
     await listening.service._poll_once(T0)
@@ -1508,13 +1645,10 @@ async def test_listening_turned_off_and_on_starts_again_at_the_newest_message(li
     assert listening.turns.heard() == ["$back-on"]
 
 
-def _heard_message(event_id: str) -> ResolvedVisibleMessage:
-    return ResolvedVisibleMessage.synthetic(
-        sender=ALICE,
-        body="Alice prefers tea over coffee.",
-        event_id=event_id,
-        timestamp=_ms(10),
-        thread_id=None,
+def _heard_message(event_id: str, body: str = "Alice prefers tea over coffee.") -> HeardMessage:
+    return HeardMessage(
+        ResolvedVisibleMessage.synthetic(sender=ALICE, body=body, event_id=event_id, timestamp=_ms(10)),
+        TurnRestrictions(),
     )
 
 
@@ -1777,7 +1911,7 @@ async def test_silent_turns_store_no_run_and_stand_alone(
             bot=cast("AgentBot", bot),
             agent_name="scribe",
             room_id=ROOM,
-            heard=[ResolvedVisibleMessage.synthetic(sender=ALICE, body=body, event_id=event_id, timestamp=_ms(10))],
+            heard=[_heard_message(event_id, body)],
             listen=listen,
             config=config,
             runtime_paths=runtime_paths,
@@ -1908,7 +2042,7 @@ async def test_a_silent_turns_shell_offers_no_agent_cli(
     bot = _bot(config, runtime_paths, journal_store.principal("agent@scribe"))
     install_model_providers(monkeypatch, {"default": ScriptedModel([answer("")])})
     builds: list[object] = []
-    create_agent = ai_module.create_agent
+    create_agent = agents_create_agent
 
     def recording_create_agent(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401 - create_agent's own signature
         builds.append(kwargs["agent_cli_in_shell"])

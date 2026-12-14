@@ -10,41 +10,41 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal
 
 import pytest
-from openai.types.chat import ChatCompletionChunk
-from openai.types.responses import Response, ResponseStreamEvent, ResponseUsage
+from openai.types.responses import Response, ResponseUsage
 from openai.types.responses.response_input_item_param import ResponseInputItemParam
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 from mindroom.agent_loop.model_loop import LoopHooks
 from mindroom.agent_loop.run import resume_agent, run_agent
 from mindroom.agent_loop.spec import AgentSpec
-from mindroom.approval.receipt import approval_receipt_hook, build_approval_receipt
+from mindroom.approval.receipt import _build_approval_receipt, approval_receipt_hook
 from mindroom.approval.receipt_readers import approval_receipt_context
 from mindroom.attachments.media import attachment_records_to_media
 from mindroom.attachments.storage import AttachmentRecord
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
-from mindroom.event_journal import ApprovalCall, ApprovalDecision, approval_arguments_digest
+from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
 from mindroom.history.request_messages import TurnMessages, build_request, build_resume_request, scope_history_messages
 from mindroom.history.types import HistoryScope
 from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Audio, File, Image
-from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, RequestOverrides, TurnCompleted
 from mindroom.llm.runs import RunRecord
 from mindroom.media_inputs import MediaInputs
 from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT
 from mindroom.providers.openai.build import accepted_extra_kwargs, build_provider
 from mindroom.providers.openai.chat import ChatAdapter
-from mindroom.providers.openai.chat_wire import ChatStream, chat_request_kwargs
+from mindroom.providers.openai.chat_wire import ChatStream, chat_request_kwargs, sdk_call_kwargs
 from mindroom.providers.openai.codex_auth import CODEX_BASE_URL
 from mindroom.providers.openai.media import chat_file_part, responses_file_part
 from mindroom.providers.openai.response_replay import RESPONSE_OUTPUT_KEY
 from mindroom.providers.openai.responses import ResponsesAdapter
 from mindroom.providers.openai.responses_wire import (
     ResponsesStream,
+    _responses_input,
+    _responses_replay,
     conversation_digest,
-    responses_input,
-    responses_replay,
     responses_request_kwargs,
 )
 from mindroom.providers.openai.schema import strict_response_schema
@@ -126,9 +126,6 @@ def _response(output: list[dict[str, Any]], *, status: str = "completed") -> Res
     )
 
 
-_STREAM_EVENT = TypeAdapter(ResponseStreamEvent)
-
-
 def _streamed(
     response: Response,
     *,
@@ -145,7 +142,7 @@ def _streamed(
         conversation_digest=conversation_digest([]),
     )
     for event in responses_events(response.model_dump(mode="json", exclude_none=True)):
-        stream.add(_STREAM_EVENT.validate_python(event))
+        stream.add(event)
     assert stream.ended
     return stream.finish()
 
@@ -171,8 +168,8 @@ def _parsed(adapter: ResponsesAdapter, output: list[dict[str, Any]], **message: 
 
 
 def _input(messages: list[Message], *, store: bool | None = False, portable: bool = False, **kwargs: Any) -> list[Any]:  # noqa: ANN401
-    return responses_input(
-        responses_replay(
+    return _responses_input(
+        _responses_replay(
             messages,
             store=store,
             portable_replay=portable,
@@ -201,7 +198,7 @@ def test_reasoning_and_hosted_search_replay_ahead_of_their_calls(tmp_path: Path)
     adapter = responses_adapter(tmp_path, store=False)
     second_reasoning = {**_REASONING, "id": "rs_second"}
     second_call = {**_CALL, "id": "fc_second", "call_id": "call_second"}
-    output = [_REASONING, _SEARCH_CALL, _CALL, second_reasoning, second_call]
+    output: list[dict[str, Any]] = [_REASONING, _SEARCH_CALL, _CALL, second_reasoning, second_call]
     assistant = _parsed(adapter, output)
     messages = [
         Message(role="user", content="Look up the status."),
@@ -334,7 +331,7 @@ def test_every_response_records_its_ordered_output(*, store: bool, portable: boo
 
     A cut-off response records it without its reasoning, which may lack the item that must follow it.
     """
-    output = [_REASONING, _SEARCH_CALL, _SEARCH_OUTPUT, _ANSWER, _CALL]
+    output: list[dict[str, Any]] = [_REASONING, _SEARCH_CALL, _SEARCH_OUTPUT, _ANSWER, _CALL]
 
     parts = _streamed(_response(output, status=status), store=store, portable_replay=portable)
 
@@ -407,7 +404,7 @@ def test_a_call_into_a_searched_namespace_replays_with_its_namespace(status: str
             },
         ],
     }
-    output = [_REASONING, _SEARCH_CALL, search_output, {**_CALL, "namespace": "crm"}]
+    output: list[dict[str, Any]] = [_REASONING, _SEARCH_CALL, search_output, {**_CALL, "namespace": "crm"}]
     parts = _streamed(_response(output, status=status), store=False)
     reply = Message(role="assistant", tool_calls=parts.tool_calls, provider_data=parts.provider_data)
 
@@ -612,7 +609,7 @@ def test_claude_blocks_are_not_replayed_to_responses() -> None:
 
 # A tool turn after a hosted tool search as v2026.10.651 stored it (``Message.to_dict``), keyed by how its response
 # ended: on a stored route, on an unstored route without and with reasoning, and cut off by the output limit.
-_V2026_10_651_SEARCH_ITEMS = [
+_V2026_10_651_SEARCH_ITEMS: list[dict[str, Any]] = [
     {
         "id": "tsc_1",
         "arguments": {"queries": ["weather"]},
@@ -744,6 +741,7 @@ def _request(adapter: ResponsesAdapter, messages: list[Message], **request: Any)
         settings=adapter.settings,
         wire=adapter.wire,
         provider=adapter.identity.provider,
+        codex_home=adapter.settings.codex_home,
     )
     return {**kwargs.pop("extra_body", {}), **kwargs}
 
@@ -1125,7 +1123,7 @@ async def test_a_turn_after_an_approved_run_finished_continues_the_chain_it_left
     assert resumed["input"] == [
         {"type": "function_call_output", "call_id": "call_lookup", "output": "Found it"},
         # The receipt names the call by the ``call_id`` its result references.
-        {"role": "user", "content": build_approval_receipt((replace(approval, tool_call_id="call_lookup"),))},
+        {"role": "user", "content": _build_approval_receipt((replace(approval, tool_call_id="call_lookup"),))},
     ]
     assert later["previous_response_id"] == "resp_2"
     assert later["input"] == [{"role": "user", "content": "And the next one?"}]
@@ -1208,7 +1206,13 @@ async def test_a_replay_after_the_prompt_changes_sends_hosted_search_items_witho
 
     The provider rejects a search item's ID sent without the reasoning item that preceded it, stored or not.
     """
-    output = [_STORED_REASONING, _SEARCH_CALL, _SEARCH_OUTPUT, {**_STORED_REASONING, "id": "rs_second"}, _CALL]
+    output: list[dict[str, Any]] = [
+        _STORED_REASONING,
+        _SEARCH_CALL,
+        _SEARCH_OUTPUT,
+        {**_STORED_REASONING, "id": "rs_second"},
+        _CALL,
+    ]
     adapter, sent = _stored_reply_route(tmp_path, output)
     question = Message(role="user", content="Look it up.")
     call = await _reply(adapter, [*_dated_prompt("Monday"), question])
@@ -1264,7 +1268,14 @@ async def test_a_reply_stored_without_a_conversation_digest_replays_once(
     assert (sent[1]["previous_response_id"], sent[1]["input"]) == ("resp_1", [{"role": "user", "content": "Thanks."}])
 
 
-@pytest.mark.parametrize("storage", [{"store": False}, {"request_params": {"store": False}}])
+@pytest.mark.parametrize(
+    "storage",
+    [
+        {"store": False},
+        {"request_params": {"store": False}},
+        {"request_params": {"store": True, "extra_body": {"store": False}}},
+    ],
+)
 def test_disabled_storage_replays_explicitly_with_encrypted_reasoning(tmp_path: Path, storage: dict[str, Any]) -> None:
     """A stateless request never continues a stored response and asks for the reasoning it must replay."""
     adapter = responses_adapter(tmp_path, model_id="reasoning-alias", reasoning_effort="high", **storage)
@@ -1302,12 +1313,62 @@ def test_portable_replay_drops_an_authored_continuation(tmp_path: Path, authored
     assert "previous_response_id" not in json.dumps(request)
 
 
+def test_clearing_the_response_id_only_invalidates_a_chained_prefix(tmp_path: Path) -> None:
+    """A null continuation leaves a full replay intact, but detaches a suffix from its provider-side prefix."""
+    adapter = responses_adapter(tmp_path, request_params={"previous_response_id": None})
+    before = [Message(role="user", content="First question.")]
+    answer = Message(role="assistant", content="First answer.", provider_data=_stored_response("resp_1", before))
+    messages = [*before, answer, Message(role="user", content="Follow up.")]
+    body = _request(adapter, messages)
+    assert body["previous_response_id"] is None
+    assert body["input"] == [{"role": "user", "content": "Follow up."}]
+    assert adapter.context_key(ModelRequest(messages=before)) is not None
+    assert adapter.context_key(ModelRequest(messages=messages)) is None
+
+
 @pytest.mark.parametrize("key", ["context_management", "store", "previous_response_id", "background"])
 def test_an_authored_replay_policy_turns_native_compaction_off(tmp_path: Path, key: str) -> None:
     """A raw SDK override must not contradict automatic compaction's replay policy."""
     adapter = responses_adapter(tmp_path, request_params={"extra_body": {key: None}})
 
     assert adapter.native_compaction_settings(threshold=1024, history_generation="", allow_authored=False) is None
+
+
+def test_responses_context_identifies_the_replay_route_not_the_trigger_threshold(tmp_path: Path) -> None:
+    """The replay route, breakpoint, and encrypted replay change the prefix; the future trigger does not."""
+    adapter = responses_adapter(tmp_path, model_id="gpt-6.2-sol")
+    native = adapter.native_compaction_settings(threshold=1024, history_generation="one", allow_authored=False)
+    assert native is not None
+    request = ModelRequest(messages=_messages("Monday"), native_compaction=native)
+    key = adapter.context_key(request)
+    assert key == adapter.context_key(replace(request, native_compaction=replace(native, threshold=2048)))
+    assert key == adapter.context_key(replace(request, portable_replay=True, compact_on_demand=True))
+    assert key != adapter.context_key(replace(request, native_compaction=replace(native, route="other")))
+    assert key != adapter.context_key(replace(request, overrides=RequestOverrides(prompt_cache=False)))
+    assert key != adapter.context_key(replace(request, strip_encrypted_replay=True))
+
+
+@pytest.mark.parametrize(
+    ("authored", "on_demand"),
+    [
+        ({"request_params": {"input": []}}, False),
+        ({"extra_body": {"input": []}}, False),
+        ({"request_params": {"extra_body": {"input": []}}}, False),
+        ({"extra_body": {"input": []}, "request_params": {"extra_body": {}}}, True),
+        ({"base_url": CODEX_BASE_URL + "/"}, False),
+    ],
+    ids=["raw-input", "extra-input", "raw-extra-input", "shadowed-input", "codex-endpoint"],
+)
+def test_responses_on_demand_requires_ownership_of_the_input_and_endpoint(
+    tmp_path: Path,
+    authored: dict[str, Any],
+    *,
+    on_demand: bool,
+) -> None:
+    """Only the effective SDK body matters; the Codex endpoint cannot run the on-demand trigger."""
+    model = responses_adapter(tmp_path, **authored)
+    assert model.capabilities.native_compaction
+    assert model.capabilities.native_compaction_on_demand is on_demand
 
 
 @pytest.mark.parametrize("portable", [False, True])
@@ -1646,7 +1707,7 @@ def _chat_usage(adapter: ChatAdapter, usage: dict[str, Any]) -> MessageMetrics |
     report = {"x_groq": {"usage": usage}} if adapter.wire.route == "groq" else {"usage": usage}
     chunk = {"id": "chatcmpl_test", "object": "chat.completion.chunk", "created": 1, "model": "m", "choices": []}
     stream = ChatStream(adapter.wire)
-    stream.add(ChatCompletionChunk.model_validate({**chunk, **report}))
+    stream.add({**chunk, **report})
     stream.finish()
     return stream.parts.usage
 
@@ -1767,6 +1828,7 @@ _CHAT_BODY_VALUES: dict[str, Any] = {
     "repetition_penalty": 1.1,
     "top_k": 5,
     "prompt_cache_retention": "24h",
+    "prompt_cache_options": {"ttl": "30m"},
 }
 # Request settings that are SDK options, a body to merge, or the request's own output format, not body fields.
 _CHAT_NON_BODY_FIELDS = frozenset({"extra_headers", "extra_query", "extra_body", "response_format"})
@@ -1936,3 +1998,9 @@ def test_native_tool_search_gating(
 ) -> None:
     """The OpenAI API and Codex qualify from GPT-5.4 on; compatible OpenAI endpoints do not opt into Responses search."""
     assert openai_native_tool_search_supported(route, model_id, base_url=base_url) is expected
+
+
+def test_invalid_extra_body_cannot_silently_drop_routing_options() -> None:
+    """Reject a list instead of sending an unpinned request to a gateway."""
+    with pytest.raises(TypeError, match="not a mapping"):
+        sdk_call_kwargs({"extra_body": [{"provider": {"only": ["upstream"]}}]}, "chat")

@@ -3,24 +3,68 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, cast
 
-from mindroom.constants import MINDROOM_HISTORY_METADATA_KEY
 from mindroom.history.tool_pruning import PRUNED_TOOL_OUTPUT_VERSION
+from mindroom.run_metadata_keys import MINDROOM_HISTORY_METADATA_KEY
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
     from datetime import datetime
 
     from mindroom.config.models import CompactionConfig
     from mindroom.llm.provider import NativeCompactionReplay
     from mindroom.session_storage.types import ConversationSession
 
+__all__ = [
+    "COMPACTION_SUMMARY_MIN_INPUT_TOKENS",
+    "COMPACTION_SUMMARY_RETRY_FLOOR_TOKENS",
+    "MID_TURN_COMPACTION_QUEUED_TEXT",
+    "NO_STORED_HISTORY",
+    "CompactionAvailabilityReason",
+    "CompactionDecision",
+    "CompactionFallbackCandidate",
+    "CompactionLifecycle",
+    "CompactionLifecycleFailure",
+    "CompactionLifecycleProgress",
+    "CompactionLifecycleStart",
+    "CompactionLifecycleStatus",
+    "CompactionMode",
+    "CompactionOutcome",
+    "CompactionReplyOutcome",
+    "HistoryPolicy",
+    "HistoryPreparationInputs",
+    "HistoryScope",
+    "HistoryScopeState",
+    "MidTurnCompactionRequest",
+    "NativeCompactionAnchor",
+    "NativeHistory",
+    "PendingIdleCompaction",
+    "PreparedHistoryState",
+    "ResolvedHistoryExecutionPlan",
+    "ResolvedHistorySettings",
+    "ResolvedReplayPlan",
+    "ScopeSummary",
+    "history_scope_state_from_metadata",
+    "owner_scope",
+    "replayed_summary_text",
+    "with_force_compaction",
+    "with_force_compaction_flag",
+    "with_pending_idle_compaction",
+    "with_pruned_tool_outputs",
+]
+
 COMPACTION_SUMMARY_RETRY_FLOOR_TOKENS = 1_000
+COMPACTION_SUMMARY_MIN_INPUT_TOKENS = 2 * COMPACTION_SUMMARY_RETRY_FLOOR_TOKENS + 1
+MID_TURN_COMPACTION_QUEUED_TEXT = "Compaction will run now before the next model request in this scope."
 
 # Fields of the owner's history state, left out of the stored value at their defaults.
 _FORCE_COMPACTION = "force_compact_before_next_run"
+_COMPACTION_FOCUS = "compaction_focus"
+_COMPACTION_INTENT_ID = "compaction_intent_id"
 _PRUNED_OUTPUTS = "pruned_tool_outputs"
+_PENDING_IDLE_COMPACTION = "pending_idle_compaction"
 
 _ScopeKind = Literal["agent", "team"]
 _HistoryMode = Literal["all", "runs", "messages"]
@@ -126,6 +170,12 @@ class ResolvedHistorySettings:
         return self.has_authored_compaction_config and self.compaction_config.enabled
 
     @property
+    def idle_compaction_enabled(self) -> bool:
+        """Return whether background idle compaction is enabled for this scope."""
+        idle = self.compaction_config.idle
+        return self.automatic_compaction and idle is not None and idle.enabled
+
+    @property
     def replays_whole_history(self) -> bool:
         """Return whether no authored run, message, or tool-call limit drops older history from replay."""
         return self.policy.mode == "all" and self.max_tool_calls_from_history is None
@@ -137,11 +187,86 @@ class ScopeSummary:
 
     text: str
     updated_at: datetime
+    row_id: int | None = None
 
 
 def replayed_summary_text(text: str | None) -> str | None:
     """Return a stored summary as replay reads it: stripped, or None when it is missing or blank."""
     return (text or "").strip() or None
+
+
+@dataclass(frozen=True)
+class PendingIdleCompaction:
+    """Completed idle compaction waiting to be shown on a reply."""
+
+    id: str
+    started_at: int
+    duration_ms: int
+    summary_model: str
+    before_tokens: int
+    after_tokens: int
+    runs_before: int
+    compacted_run_count: int
+    summary_row_id: int | None
+    history_budget_tokens: int | None = None
+    checkpoint_message_id: str | None = None
+    checkpoint_route: str | None = None
+
+    @classmethod
+    def from_metadata(cls, raw: object) -> PendingIdleCompaction | None:
+        """Read a pending entry, ignoring malformed or incomplete metadata."""
+        match raw:
+            case {
+                "id": str(entry_id),
+                "started_at": int(started_at),
+                "duration_ms": int(duration_ms),
+                "summary_model": str(model),
+                "before_tokens": int(before),
+                "after_tokens": int(after),
+                "runs_before": int(runs),
+                "compacted_run_count": int(compacted),
+                "summary_row_id": row_id,
+                **optional,
+            }:
+                counts = (started_at, duration_ms, before, after, runs, compacted)
+                if not entry_id or not model or any(type(n) is not int or n < 0 for n in counts):
+                    return None
+                budget = optional.get("history_budget_tokens")
+                if budget is not None and (type(budget) is not int or budget < 0):
+                    return None
+                if row_id is not None and (type(row_id) is not int or row_id <= 0):
+                    return None
+                # LEGACY_COMPAT: Text idle entries precede checkpoint fields.
+                # Legacy format: a positive summary_row_id without checkpoint fields.
+                # Last legacy release: untagged #4611.
+                # Handling: absent checkpoint fields still identify the stored text summary.
+                # Coverage: tests/test_history_scope_state.py::test_pending_idle_compaction_metadata_round_trip
+                checkpoint_id, route = optional.get("checkpoint_message_id"), optional.get("checkpoint_route")
+                if not (
+                    (checkpoint_id is None and route is None and row_id is not None)
+                    or (
+                        isinstance(checkpoint_id, str)
+                        and checkpoint_id.strip()
+                        and isinstance(route, str)
+                        and route.strip()
+                    )
+                ):
+                    return None
+                return cls(
+                    entry_id,
+                    started_at,
+                    duration_ms,
+                    model,
+                    before,
+                    after,
+                    runs,
+                    compacted,
+                    row_id,
+                    budget,
+                    checkpoint_id,
+                    route,
+                )
+        return None
 
 
 @dataclass(frozen=True)
@@ -153,7 +278,10 @@ class HistoryScopeState:
     """
 
     force_compact_before_next_run: bool = False
+    compaction_focus: str | None = None
+    compaction_intent_id: str | None = None
     pruned_tool_outputs: tuple[tuple[str, int], ...] = ()
+    pending_idle_compaction: PendingIdleCompaction | None = None
 
     def pruned_tool_output_map(self) -> dict[str, int]:
         """Return the replay-only tool result marks and the renderer version each chose."""
@@ -178,9 +306,15 @@ def history_scope_state_from_metadata(metadata: dict[str, Any] | None) -> Histor
         if isinstance(raw, dict)
         else ()
     )
+    forced = state.get(_FORCE_COMPACTION) is True
+    focus = state.get(_COMPACTION_FOCUS)
+    intent_id = state.get(_COMPACTION_INTENT_ID)
     return HistoryScopeState(
-        force_compact_before_next_run=state.get(_FORCE_COMPACTION) is True,
+        force_compact_before_next_run=forced,
+        compaction_focus=focus if forced and isinstance(focus, str) else None,
+        compaction_intent_id=intent_id if forced and isinstance(intent_id, str) and intent_id else None,
         pruned_tool_outputs=pruned,
+        pending_idle_compaction=PendingIdleCompaction.from_metadata(state.get(_PENDING_IDLE_COMPACTION)),
     )
 
 
@@ -201,12 +335,17 @@ def _history_state(metadata: dict[str, Any] | None) -> dict[str, Any]:
 # Coverage: tests/test_history_scope_state.py::test_seen_event_ids_match_model_history_visibility,
 # tests/test_history_scope_state.py::test_an_edit_cut_returns_the_messages_only_the_removed_run_read, and
 # tests/test_history_scope_state.py::test_the_force_flag_is_set_and_cleared_beside_the_seen_ids.
-def with_force_compaction_flag(metadata: dict[str, Any] | None, *, forced: bool) -> dict[str, Any]:
-    """Return session ``metadata`` with the owner's force flag set to ``forced``; ``metadata`` is left alone.
-
-    A false flag is left out, and an empty state removes the key.
-    """
-    return _with_history_state(metadata, _FORCE_COMPACTION, forced)
+def with_force_compaction_flag(
+    metadata: dict[str, Any] | None,
+    *,
+    forced: bool,
+    focus: str | None = None,
+    intent_id: str | None = None,
+) -> dict[str, Any]:
+    """Copy session metadata with the manual compaction flag, focus, and intent id set or cleared together."""
+    updated = _with_history_state(metadata, _FORCE_COMPACTION, forced)
+    updated = _with_history_state(updated, _COMPACTION_FOCUS, focus if forced else None)
+    return _with_history_state(updated, _COMPACTION_INTENT_ID, intent_id if forced else None)
 
 
 def with_pruned_tool_outputs(metadata: dict[str, Any] | None, pruned: Mapping[str, int]) -> dict[str, Any]:
@@ -214,8 +353,20 @@ def with_pruned_tool_outputs(metadata: dict[str, Any] | None, pruned: Mapping[st
     return _with_history_state(metadata, _PRUNED_OUTPUTS, dict(pruned))
 
 
+def with_pending_idle_compaction(
+    metadata: dict[str, Any] | None,
+    pending: PendingIdleCompaction | None,
+) -> dict[str, Any]:
+    """Copy the session metadata with the pending entry set or removed."""
+    return _with_history_state(metadata, _PENDING_IDLE_COMPACTION, None if pending is None else asdict(pending))
+
+
 def _with_history_state(metadata: dict[str, Any] | None, key: str, value: object) -> dict[str, Any]:
-    state = {name: stored for name, stored in {**_history_state(metadata), key: value}.items() if stored}
+    state = dict(_history_state(metadata))
+    if value:
+        state[key] = value
+    else:
+        state.pop(key, None)
     session_metadata = dict(metadata or {})
     if state:
         session_metadata[MINDROOM_HISTORY_METADATA_KEY] = state
@@ -227,6 +378,24 @@ def _with_history_state(metadata: dict[str, Any] | None, key: str, value: object
 def with_force_compaction(metadata: dict[str, Any] | None) -> dict[str, Any]:
     """Return session ``metadata`` asking its owner to compact before its next run; ``metadata`` itself is left alone."""
     return with_force_compaction_flag(metadata, forced=True)
+
+
+@dataclass
+class MidTurnCompactionRequest:
+    """A scope's explicit fold and the tool results that asked for it, pending until settlement."""
+
+    focus: str | None = None
+    tool_call_ids: tuple[str, ...] = ()
+    results_sent: bool = False  # A warm summary fork dispatched with the current batch.
+
+
+@dataclass(frozen=True)
+class CompactionFallbackCandidate:
+    """A configured model alias and its usable summary input budget."""
+
+    model_name: str
+    input_budget_tokens: int
+    use_bound_active_route: bool = False
 
 
 @dataclass(frozen=True)
@@ -247,11 +416,12 @@ class ResolvedHistoryExecutionPlan:
     summary_input_budget_tokens: int | None
     compaction_timeout_seconds: float
     unavailable_reason: CompactionAvailabilityReason | None = None
-    compaction_fallback_model_name: str | None = None
-    compaction_fallback_summary_input_budget_tokens: int | None = None
+    compaction_fallbacks: tuple[CompactionFallbackCandidate, ...] = ()
     compaction_context_window: int | None = None
     active_model_name: str = ""
     fit_limit_tokens: int | None = None
+    # The active model's window before any replay cap or reserve, including an explicit turn override.
+    active_context_window: int | None = None
 
 
 @dataclass(frozen=True)
@@ -271,6 +441,9 @@ class ResolvedReplayPlan:
     add_history_to_context: bool
     num_history_runs: int | None = None
     num_history_messages: int | None = None
+
+
+NO_STORED_HISTORY = ResolvedReplayPlan(mode="disabled", estimated_tokens=0, add_history_to_context=False)
 
 
 @dataclass(frozen=True)
@@ -372,7 +545,10 @@ class CompactionLifecycleFailure:
 
 
 class CompactionLifecycle(Protocol):
-    """Interface that reports a foreground compaction's lifecycle, as a notice or on the reply, in order."""
+    """Report compaction as a notice or on the reply."""
+
+    def record_idle(self, pending: PendingIdleCompaction, on_delivered: Callable[[], Awaitable[None]]) -> bool:
+        """Record onto the reply and invoke ``on_delivered`` when Matrix or the outbox accepts its write."""
 
     async def start(self, event: CompactionLifecycleStart) -> str | None:
         """Report a compaction's start and return a handle its later events carry back, or ``None`` to get none."""
@@ -388,11 +564,20 @@ class CompactionLifecycle(Protocol):
 
 
 @dataclass(frozen=True)
+class NativeCompactionAnchor:
+    """Store identity of a committed after-answer checkpoint and the summary it built on."""
+
+    message_id: str
+    route: str
+    summary_row_id: int | None
+
+
+@dataclass(frozen=True)
 class CompactionOutcome:
     """Completed compaction result used for lifecycle notices and tests.
 
-    Pre-reply compactions report history-only token counts for ``before_tokens``, ``after_tokens``, and
-    ``history_budget_tokens``; mid-turn compactions report whole-request token counts.
+    Scope text compactions report history-only token counts for ``before_tokens``, ``after_tokens``, and
+    ``history_budget_tokens``; native and mid-turn compactions report whole-request token counts.
     """
 
     mode: CompactionMode
@@ -412,6 +597,7 @@ class CompactionOutcome:
     # The handle ``CompactionLifecycle.start`` returned: a notice's event id, or a reply-compaction entry id.
     lifecycle_notice_event_id: str | None = None
     duration_ms: int | None = None
+    native_checkpoint_anchor: NativeCompactionAnchor | None = None
 
     def to_notice_metadata(self) -> dict[str, object]:
         """Return serialized notice metadata for Matrix compaction messages."""

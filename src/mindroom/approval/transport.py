@@ -9,14 +9,15 @@ from typing import TYPE_CHECKING, Any, Protocol
 import nio
 
 from mindroom.approval import manager as approval_manager
-from mindroom.approval.tool_approval import ToolApprovalTransportError
+from mindroom.approval.manager import ToolApprovalTransportError
 from mindroom.constants import ROUTER_AGENT_NAME
-from mindroom.event_journal import DeliveryStage
 from mindroom.event_journal.identity import agent_of_principal, matrix_user_of_principal
 from mindroom.event_journal.matrix_delivery import MatrixDeliveryWorker
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import (
+    DeliveredMatrixEvent,
     can_send_to_encrypted_room,
+    send_frozen_outcome,
     send_room_event_result,
 )
 from mindroom.matrix.large_messages import (
@@ -26,18 +27,22 @@ from mindroom.matrix.large_messages import (
     upload_json_sidecar,
 )
 from mindroom.matrix.message_builder import build_matrix_edit_content, build_message_content, build_thread_relation
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT, FrozenContent, TurnOutput, stamped
 from mindroom.matrix.room_history_reads import find_outbox_delivery_event_id_via_room_messages
+from mindroom.matrix_identifiers import storable_text
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
-    from mindroom.event_journal import (
-        ApprovalContinuation,
-        ApprovalDeliveryView,
-        MatrixDelivery,
-        PrincipalStore,
-    )
+    from mindroom.event_journal.approval_continuations import ApprovalContinuation
     from mindroom.event_journal.matrix_delivery import ResolveDelivered, SendDelivery
+    from mindroom.event_journal.models import MatrixDelivery
+    from mindroom.event_journal.store import PrincipalStore
+    from mindroom.event_journal.views import ApprovalDeliveryView
+
+__all__ = ["ApprovalMatrixTransport"]
+
 logger = get_logger(__name__)
 
 _UNAVAILABLE_NOTICE_APPROVAL_ID_KEY = "io.mindroom.approval_unavailable_id"
@@ -46,6 +51,7 @@ _UNREADABLE = frozenset({"M_FORBIDDEN", "M_NOT_FOUND"})
 
 def _approval_delivery_content(claimed: MatrixDelivery) -> dict[str, object]:
     """Return the exact physical payload used to send or reconcile a delivery."""
+    assert claimed.payload is not None
     content = dict(claimed.payload)
     if claimed.edits_event_id is None:
         return content
@@ -162,18 +168,21 @@ class ApprovalMatrixTransport:
         )
 
         async def send(claimed: MatrixDelivery) -> str:
-            response = await send_room_event_result(
+            payload = _approval_delivery_content(claimed)
+            if continuation.origin.restrictions.is_restricted:
+                payload = stamped(payload, TurnOutput(continuation.origin.restrictions))
+            response = await send_frozen_outcome(
                 client,
                 claimed.room_id,
-                "m.room.message",
-                dict(claimed.payload),
+                FrozenContent(payload),
+                message_type=claimed.event_type,
                 transaction_id=claimed.transaction_id,
                 operation="send_approval_notice",
             )
-            if not isinstance(response, nio.RoomSendResponse):
+            if not isinstance(response, DeliveredMatrixEvent):
                 msg = f"Matrix refused unavailable-owner notice for {continuation.approval_id!r}: {response}"
                 raise ToolApprovalTransportError(msg)
-            return str(response.event_id)
+            return response.event_id
 
         delivery_id = (
             first[1]
@@ -182,7 +191,7 @@ class ApprovalMatrixTransport:
                 approval_id=continuation.approval_id,
                 room_id=continuation.room_id,
                 thread_id=continuation.thread_id,
-                payload=content,
+                payload=stamped(content, TurnOutput(continuation.origin.restrictions)),
             )
         )
         if delivery_id is None:
@@ -288,18 +297,18 @@ class ApprovalMatrixTransport:
         if client is None:
             msg = f"Approval delivery {claimed.delivery_id!r} has no pinned sender"
             raise ToolApprovalTransportError(msg)
-        response = await send_room_event_result(
+        response = await send_frozen_outcome(
             client,
             claimed.room_id,
-            claimed.event_type,
-            _approval_delivery_content(claimed),
+            FrozenContent(_approval_delivery_content(claimed)),
+            message_type=claimed.event_type,
             transaction_id=claimed.transaction_id,
             operation="send_approval_delivery",
         )
-        if not isinstance(response, nio.RoomSendResponse):
+        if not isinstance(response, DeliveredMatrixEvent):
             msg = f"Matrix refused approval delivery {claimed.delivery_id!r}: {response}"
             raise ToolApprovalTransportError(msg)
-        return str(response.event_id)
+        return response.event_id
 
     async def _resolve_approval_delivery(
         self,
@@ -338,17 +347,18 @@ class ApprovalMatrixTransport:
                 refused, failed = (response, failed) if final else (refused, response)
                 continue
             content = source.get("content")
-            approval_id = content.get("approval_id") if isinstance(content, dict) else None
-            if cards is None or event is None or not isinstance(approval_id, str):
+            approval_id = storable_text(content.get("approval_id")) if isinstance(content, dict) else None
+            if (
+                cards is None
+                or event is None
+                or event.event_id != card_event_id
+                or source.get("room_id") not in (None, room_id)
+                or source.get("type") != "io.mindroom.tool_approval"
+                or approval_id is None
+            ):
                 return None
             card = await cards.approvals.approval_card_sender(delivery_id=approval_id)
-            if (
-                card is None
-                or event.event_id != card_event_id
-                or source.get("room_id") not in {None, room_id}
-                or source.get("type") != "io.mindroom.tool_approval"
-                or event.sender != matrix_user_of_principal(card[0] or cards.principal_id)
-            ):
+            if card is None or event.sender != matrix_user_of_principal(card[0] or cards.principal_id):
                 return None
             return approval_id
         if failed is not None:
@@ -394,6 +404,7 @@ class ApprovalMatrixTransport:
             room_id,
             "m.room.message",
             content,
+            provenance=UNRESTRICTED_OUTPUT,
             operation="send_approval_notice",
         )
         return isinstance(response, nio.RoomSendResponse)

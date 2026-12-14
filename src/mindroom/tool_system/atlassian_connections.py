@@ -7,11 +7,13 @@ connections are never changed.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from mindroom.config.legacy_fields import RETIRED_CONSOLIDATED_FUNCTIONS
+from mindroom.config.retired_tool_renames import RETIRED_CONSOLIDATED_FUNCTIONS
+from mindroom.custom_tools.atlassian_spaces import atlassian_disabled_function_rules
 from mindroom.oauth.atlassian import (
     ATLASSIAN_PRODUCTS,
     AtlassianProduct,
@@ -20,6 +22,7 @@ from mindroom.oauth.atlassian import (
     normalize_cloud_id,
     normalize_site_url,
 )
+from mindroom.oauth.atlassian_sites import AtlassianSitePin, make_atlassian_access_verifier
 from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tool_system.registry import builtin_tool_registry, plugin_load_active
 
@@ -33,6 +36,7 @@ if TYPE_CHECKING:
     from mindroom.credentials.manager import CredentialsManager
     from mindroom.custom_tools.atlassian import AtlassianToolkit
     from mindroom.oauth.providers import OAuthProvider
+    from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
 
@@ -102,6 +106,11 @@ def atlassian_connection_oauth_provider(connection: AtlassianConnectionConfig) -
         write=connection.write,
         client_config_service=connection.oauth_client_service,
         requester_scoped=connection.requester_scoped,
+        access_verifier=make_atlassian_access_verifier(
+            products=connection.products,
+            pin=AtlassianSitePin(site_url=connection.site_url, cloud_id=connection.cloud_id),
+            function_prefix=f"{connection.name}_",
+        ),
     )
 
 
@@ -110,6 +119,8 @@ def _connection_tool_factory(connection: AtlassianConnectionConfig) -> Callable[
 
     def factory() -> type[AtlassianToolkit]:
         from mindroom.custom_tools.atlassian import AtlassianToolkit  # noqa: PLC0415
+
+        prefix = f"{connection.name}_"
 
         class AtlassianConnectionTools(AtlassianToolkit):
             def __init__(
@@ -125,7 +136,7 @@ def _connection_tool_factory(connection: AtlassianConnectionConfig) -> Callable[
             ) -> None:
                 super().__init__(
                     provider=atlassian_connection_oauth_provider(connection),
-                    function_prefix=f"{connection.name}_",
+                    function_prefix=prefix,
                     products=connection.products,
                     # An agent's tool entry can only narrow the connection's write access.
                     write=connection.write and write,
@@ -138,6 +149,10 @@ def _connection_tool_factory(connection: AtlassianConnectionConfig) -> Callable[
                     jira_spaces=jira_spaces,
                     confluence_spaces=confluence_spaces,
                 )
+
+            def offered_function(self, function: ToolFunction) -> ToolFunction:
+                offered = super().offered_function(function)
+                return replace(offered, builtin_origin=("atlassian", function.name.removeprefix(prefix)))
 
         AtlassianConnectionTools.__name__ = f"{connection.name}_AtlassianConnectionTools"
         return AtlassianConnectionTools
@@ -191,4 +206,5 @@ def register_atlassian_connection_tools(connection: AtlassianConnectionConfig) -
         function_names=names,
         action_scoped_grants=names,
         retired_functions=retired_functions,
+        disabled_function_rules=atlassian_disabled_function_rules(prefix=prefix),
     )(_connection_tool_factory(connection))

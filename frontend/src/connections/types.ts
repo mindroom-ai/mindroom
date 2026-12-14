@@ -81,14 +81,55 @@ export interface ConnectionsIdentity {
   dashboard_url: string;
 }
 
+export const CONNECTION_ISSUES = [
+  "temporarily_unavailable",
+  "reauth_required",
+  "destination_mismatch",
+] as const;
+export type ConnectionIssue = (typeof CONNECTION_ISSUES)[number];
+
 export interface ConnectionStatus {
   provider: string;
   connected: boolean;
   can_connect: boolean;
   reset_required: boolean;
+  issue?: ConnectionIssue | null;
+  issue_detail?: string | null;
+  /** A grant remains stored and can be removed by this viewer even if the live check failed. */
+  has_saved_grant?: boolean;
   account_label: string | null;
   /** A shared service account serves this provider, so no personal account can be connected. */
   service_account: boolean;
+}
+
+export interface ModelAccountChallenge {
+  login_id: string;
+  verification_url: string;
+  user_code: string;
+  /** Unix timestamp in seconds. */
+  expires_at: number;
+  status: "pending" | "completed" | "failed" | "expired";
+  error: string | null;
+}
+
+export interface ModelAccount {
+  provider: "codex";
+  display_name: string;
+  models: string[];
+  connected: boolean;
+  has_credentials: boolean;
+  plan_type: string | null;
+  challenge: ModelAccountChallenge | null;
+}
+
+export interface ModelAccountsResponse<A extends ModelAccount = ModelAccount> {
+  accounts: A[];
+}
+
+export interface SharedModelAccount extends ModelAccount {
+  active_source: "dashboard" | "host" | "none";
+  host_fallback_connected: boolean;
+  host_fallback_plan_type: string | null;
 }
 
 /** The account a service can use instead of an API key. */

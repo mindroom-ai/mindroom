@@ -11,11 +11,14 @@ import pytest
 
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.conversation_resolver import ConversationResolver, ConversationResolverDeps
-from mindroom.event_journal import EventClass, EventKind
+from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.event_journal.identity import journal_principal_id
-from mindroom.hooks import EVENT_REACTION_RECEIVED, HookContextSupport, HookRegistry, HookRegistryState, hook
+from mindroom.event_journal.models import EventClass, EventKind
+from mindroom.hooks.context import HookContextSupport
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry, HookRegistryState
+from mindroom.hooks.types import EVENT_REACTION_RECEIVED
 from mindroom.logging_config import get_logger
 from mindroom.matrix.conversation_hydration import ConversationHydrator
 from mindroom.matrix.conversation_reads import ConversationReader
@@ -23,14 +26,16 @@ from mindroom.matrix.identity import MatrixID
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.matrix.relation_lookup import RelationLookup
 from mindroom.reaction_dispatch import ReactionDispatcher, ReactionDispatcherDeps
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
+from mindroom.turns.facts import IngressFacts
 from tests.bot_helpers import _hook_plugin
-from tests.conftest import bind_runtime_paths, test_runtime_paths
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.event_journal import EventJournalStore, PrincipalStore
-    from mindroom.hooks import ReactionReceivedContext
+    from mindroom.event_journal.store import EventJournalStore, PrincipalStore
+    from mindroom.hooks.context import ReactionReceivedContext
 
 _ROOM = "!room:localhost"
 _OWNER = "@mindroom_test:localhost"
@@ -64,6 +69,27 @@ async def _admit(store: PrincipalStore, event: nio.Event, *, project: bool = Tru
 
 
 _CONTENT = {"msgtype": "m.text", "body": "Reply", AI_RUN_METADATA_KEY: {"version": 1, "run_id": "initial-run"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["✅", "🛑"], ids=["approval", "stop"])
+@pytest.mark.parametrize("target", ["$target\x00suffix", "$target\ud800"], ids=["nul", "surrogate"])
+async def test_unstorable_reaction_target_is_ignored_before_dispatch(key: str, target: str) -> None:
+    """Invalid targets never reach any consumer, including approval and stop lookups."""
+    deps = MagicMock()
+    dispatcher = ReactionDispatcher(deps)
+    reaction = _event(
+        "$reaction",
+        "@user:localhost",
+        {"m.relates_to": {"rel_type": "m.annotation", "event_id": target, "key": key}},
+        type="m.reaction",
+    )
+    assert isinstance(reaction, nio.ReactionEvent)
+
+    assert (
+        await dispatcher.dispatch(nio.MatrixRoom(_ROOM, _OWNER), reaction) is TurnDispatchOutcome.INTENTIONALLY_IGNORED
+    )
+    assert deps.mock_calls == []
 
 
 @pytest.mark.asyncio
@@ -107,7 +133,16 @@ async def test_reaction_hook_resolves_run_id_without_matrix_reads(
     reader = ConversationReader(store=principal, hydrator=ConversationHydrator(principal, runtime, _OWNER))
     relations = RelationLookup(principal, runtime)
     resolver = ConversationResolver(
-        ConversationResolverDeps(runtime, logger, paths, "test", MatrixID.parse(_OWNER), reader, relations),
+        ConversationResolverDeps(
+            runtime=runtime,
+            logger=logger,
+            runtime_paths=paths,
+            agent_name="test",
+            matrix_id=MatrixID.parse(_OWNER),
+            conversation_reader=reader,
+            relations=relations,
+            claimed_command_events=journal_store.command_events_among,
+        ),
     )
     seen: list[tuple[str | None, str | None]] = []
 
@@ -145,6 +180,10 @@ async def test_reaction_hook_resolves_run_id_without_matrix_reads(
         "resolve_related_event_thread_id_dispatch_snapshot_best_effort",
         return_value=_THREAD,
     ):
-        await dispatcher._emit_reaction_hooks(_ROOM, reaction)
+        await dispatcher._emit_reaction_hooks(
+            nio.MatrixRoom(_ROOM, _OWNER),
+            reaction,
+            IngressFacts(reaction.sender, "message", reaction.sender),
+        )
     assert seen == [(_THREAD, "initial-run")]
     assert not client.mock_calls

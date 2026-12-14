@@ -6,6 +6,8 @@ from datetime import datetime
 from math import isfinite
 from zoneinfo import ZoneInfo
 
+__all__ = ["format_timestamp_ms", "normalize_timestamp_ms"]
+
 
 def normalize_timestamp_ms(value: object) -> float | None:
     """Return a finite, non-negative millisecond timestamp as a float, else None."""

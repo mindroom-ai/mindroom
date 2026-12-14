@@ -832,8 +832,7 @@ def _assistant(turn: Any) -> Message:  # noqa: ANN401 - the TurnCompleted of one
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("route", ["anthropic", "vertexai_claude"])
-async def test_a_native_checkpoint_replays_in_place_of_the_prefix_it_summarized(tmp_path: Path, route: str) -> None:
+async def test_a_native_checkpoint_replays_in_place_of_the_prefix_it_summarized(tmp_path: Path) -> None:
     """The edit asks for compaction; the next request starts at the checkpoint; without native replay all is canonical."""
     thinking = {"type": "thinking", "thinking": "Recall the port", "signature": "checkpoint-bound"}
     wire = Wire(
@@ -841,7 +840,7 @@ async def test_a_native_checkpoint_replays_in_place_of_the_prefix_it_summarized(
         _compacted([thinking, _TEXT]),
         _compacted([_TEXT]),
     )
-    provider = route_provider(route, tmp_path, wire, extra_kwargs={"max_tokens": 4096})
+    provider = route_provider("vertexai_claude", tmp_path, wire, extra_kwargs={"max_tokens": 4096})
     replay = native_settings(provider)
     assert replay is not None
     messages = [Message(role="user", content="Remember the launch port is 4321.")]

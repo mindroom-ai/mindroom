@@ -20,6 +20,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from mindroom.api import config_lifecycle
+from mindroom.api.app_state import app_state
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig
 from mindroom.mcp_gateway import accounts, external_auth
@@ -321,7 +322,7 @@ def test_issuer_ahead_token_cannot_revive_after_scim_reactivation(
     assert _list(external_client, admitted).status_code == 401
     clock[0] = start + 3
     _active(external_client, path, active=True)
-    runtime = config_lifecycle.app_state(external_app).mcp_gateway_runtime
+    runtime = app_state(external_app).mcp_gateway_runtime
     assert runtime is not None
     with sqlite3.connect(runtime.provider.store.path) as connection:
         assert connection.execute("SELECT token_valid_after FROM gateway_accounts").fetchone()[0] == start + 3
@@ -451,7 +452,7 @@ def test_external_security_change_between_admission_and_dispatch(
     """A committed account or authority change after HTTP admission stops provider execution."""
     path = _provision(external_client, "alice")
     clock[0] += 61
-    runtime = config_lifecycle.app_state(external_app).mcp_gateway_runtime
+    runtime = app_state(external_app).mcp_gateway_runtime
     assert runtime is not None
     authenticate = runtime.authenticate
     executed: list[str] = []
@@ -543,7 +544,7 @@ def test_external_setting_change_during_dispatch_lookup(
     """Authority changes during dispatch awaits cannot bind old credentials to a new snapshot."""
     _provision(external_client, "alice")
     clock[0] += 61
-    runtime = config_lifecycle.app_state(external_app).mcp_gateway_runtime
+    runtime = app_state(external_app).mcp_gateway_runtime
     assert runtime is not None
     assert runtime.external_auth is not None
     target = runtime.external_auth if phase == "verify" else runtime.accounts
@@ -582,7 +583,7 @@ def test_builtin_mode_change_during_dispatch_token_lookup(
     """Built-in grants also fail closed when authentication mode changes during token lookup."""
     client_id, code = _code(gateway_client, signed_headers("alice"))
     token = _exchange(gateway_client, client_id, code).json()["access_token"]
-    runtime = config_lifecycle.app_state(gateway_app).mcp_gateway_runtime
+    runtime = app_state(gateway_app).mcp_gateway_runtime
     assert runtime is not None
     lookup = runtime.provider.load_access_token
     calls = 0

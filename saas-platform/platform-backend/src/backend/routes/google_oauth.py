@@ -44,7 +44,7 @@ _PROVIDER_SCOPES = {
     "google_cloud": ("cloud-platform.read-only",),
     "google_docs": ("documents",),
     "google_drive": ("drive",),
-    "google_gmail": ("gmail.modify",),
+    "google_gmail": ("gmail.modify", "gmail.settings.basic"),
     "google_sheets": ("spreadsheets",),
     "google_tasks": ("tasks",),
 }
@@ -228,10 +228,14 @@ async def _require_active_instance(iid: str) -> None:
         instance = await run_in_threadpool(instances_data.get_instance, supabase, iid, "status")
     except Exception:  # A DB/transport failure cannot authorize this grant, but it must not revoke it either.
         raise _TokenError(503, "temporarily_unavailable", unavailable) from None
-    if instance is None or instance.get("status") == "deprovisioned":
-        raise _TokenError(400, "invalid_grant", "Instance no longer available")
-    if not instance.get("status"):
-        raise _TokenError(503, "temporarily_unavailable", unavailable)
+    if instance is not None:
+        status = instance.get("status")
+        if status in ("running", "restarting"):
+            return
+        # An instance can become reachable before provisioning records it as running. Don't revoke existing grants.
+        if not status or status == "provisioning":
+            raise _TokenError(503, "temporarily_unavailable", unavailable)
+    raise _TokenError(400, "invalid_grant", "Instance no longer available")
 
 
 async def _google_token(data: dict[str, str]) -> tuple[int, dict[str, Any]]:
@@ -298,6 +302,9 @@ async def _redeem_grant(request: Request) -> JSONResponse:
             status_code=status,
             headers=NO_STORE,
         )
+    access_token = payload.get("access_token")
+    if not isinstance(access_token, str) or not access_token.strip():
+        raise _TokenError(502, "temporarily_unavailable", "Invalid Google token response")
     # Google may omit scope on refresh. In that case only the checked, sealed original grant applies.
     scope = payload.get("scope", " ".join(stored_scopes))
     granted = scope.split() if isinstance(scope, str) else []

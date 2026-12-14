@@ -18,32 +18,17 @@ import nio
 import pytest
 
 from mindroom import reply_lifecycle as rl
-from mindroom import response_lifecycle
 from mindroom.approval.continuation_runner import ApprovalContinuationRunner
 from mindroom.background_tasks import wait_for_background_tasks
-from mindroom.cancellation import SYNC_RESTART_CANCEL_MSG
+from mindroom.cancellation import _SYNC_RESTART_CANCEL_MSG
 from mindroom.config.agent import AgentConfig
+from mindroom.config.judgment import LLMJudgmentConfig, TypeSafeJudgmentConfig
 from mindroom.config.main import Config
+from mindroom.config.models import ToolConfigEntry
 from mindroom.config.participation import ParticipationConfig
 from mindroom.config.room_activity import AgentRoomActivityConfig
-from mindroom.constants import (
-    ACTING_REQUESTER_KEY,
-    ATTACHMENT_IDS_KEY,
-    COMPACTION_NOTICE_CONTENT_KEY,
-    COMPACTIONS_CONTENT_KEY,
-    FORK_CONTENT_KEY,
-    SILENT_SCHEDULE_NO_REPLY_TOKEN,
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_PENDING,
-    TOOL_TRACE_CONTENT_KEY,
-    RuntimePaths,
-)
+from mindroom.constants import ACTING_REQUESTER_KEY, ATTACHMENT_IDS_KEY, FORK_CONTENT_KEY, RuntimePaths
 from mindroom.conversation_resolver import MessageContext
-from mindroom.delivery_gateway import (
-    FinalizeStreamedResponseRequest,
-    ResponseIdentity,
-)
 from mindroom.dispatch_source import (
     MESSAGE_SOURCE_KIND,
     SCHEDULED_SOURCE_KIND,
@@ -56,33 +41,46 @@ from mindroom.final_delivery import (
     Failed,
     FailureCause,
     FinalDeliveryOutcome,
-    StreamTransportOutcome,
+    Owed,
     Suppressed,
     Suppression,
     TurnProgress,
     outcome_label,
 )
-from mindroom.history.storage import with_force_compaction
-from mindroom.history.types import CompactionLifecycleStart, CompactionOutcome, HistoryScope
-from mindroom.hooks import (
-    EVENT_MESSAGE_AFTER_RESPONSE,
-    EVENT_MESSAGE_BEFORE_RESPONSE,
-    AfterResponseContext,
-    BeforeResponseContext,
-    EnrichmentItem,
-    HookRegistry,
-    MessageEnvelope,
-    hook,
-)
+from mindroom.history.storage import read_scope_state
+from mindroom.history.types import CompactionLifecycleStart, CompactionOutcome, HistoryScope, with_force_compaction
+from mindroom.hooks.context import AfterResponseContext, BeforeResponseContext, MessageEnvelope
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_MESSAGE_AFTER_RESPONSE, EVENT_MESSAGE_BEFORE_RESPONSE, EnrichmentItem
 from mindroom.inbound_turn_normalizer import DispatchPayload
 from mindroom.judgment.typesafe import _PINNED_MODEL
 from mindroom.knowledge.utils import _KnowledgeResolution
 from mindroom.llm.events import ReportedCall, ToolCompleted, ToolStarted
 from mindroom.llm.runs import RunRequirement, ToolExecution
-from mindroom.matrix.client_delivery import DeliveredMatrixEvent
+from mindroom.matrix.client_delivery import (
+    DeliveredMatrixEvent,
+    MatrixDeliveryFailure,
+    MatrixDeliveryFailureKind,
+    send_frozen_outcome,
+)
 from mindroom.matrix.conversation_reads import DeliveredResponse
+from mindroom.matrix.provenance import FrozenContent
 from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_history_result
+from mindroom.matrix_content_keys import (
+    COMPACTION_NOTICE_CONTENT_KEY,
+    COMPACTIONS_CONTENT_KEY,
+    SILENT_SCHEDULE_NO_REPLY_TOKEN,
+    STREAM_STATUS_COMPLETED,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_PENDING,
+    STREAM_STATUS_STREAMING,
+    TOOL_TRACE_CONTENT_KEY,
+)
 from mindroom.message_target import MessageTarget
+from mindroom.post_response_effects import (
+    apply_post_response_effects as post_response_effects_apply_post_response_effects,
+)
 from mindroom.reply_scope import ReplyRuntime
 from mindroom.reply_turn.enrichment import _cached_room_display_name, with_matrix_message_target
 from mindroom.reply_turn.locked_turn import LockedTurns
@@ -95,11 +93,11 @@ from mindroom.response_payload_preparation import (
 from mindroom.response_runner import ResponseRunner
 from mindroom.response_sources import Owned, ResponseSources, Unclaimed, UnclaimedReason
 from mindroom.response_turn import PausedAttempt, ResponsePausedForApproval
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.session_storage.types import ConversationSession
-from mindroom.streaming import PausePresentationError, StreamingDeliveryError
+from mindroom.streaming import PausePresentationError, StreamCompletion, StreamingDeliveryError
 from mindroom.timing import DispatchPipelineTiming
 from mindroom.tool_system import sandbox_proxy
-from mindroom.tool_system.events import FailedReply
 from mindroom.turn_policy import PreparedDispatch
 from mindroom.turn_store import SourcePreparation
 from mindroom.workers.models import WorkerHandle, WorkerReadyProgress, WorkerSpec
@@ -120,45 +118,46 @@ from tests.bot_helpers import (
     make_test_agent_bot,
     unique_room_send_responses,
 )
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    delivered_matrix_event,
-    delivered_matrix_side_effect,
-    install_model_providers,
-    install_runtime_journal_support,
-    message_origin,
-    patch_response_runner_module,
-    request_envelope,
-    runtime_paths_for,
-    seed_session,
-    unwrap_extracted_collaborator,
-)
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call
+from tests.history_helpers import seed_pending_idle_compaction
 from tests.journal_membership_helpers import admit_room_membership
 from tests.judgment_helpers import install_judgment_post
+from tests.matrix_state_helpers import make_room_get_state_mock
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import (
     attempt_in_place,
     delivered_turn,
     failed_answer,
     recorded_reply_event,
-    stream_transport,
+    stream_completion,
     streamed_answer,
 )
+from tests.runtime_fixture_helpers import runtime_paths_for
+from tests.streaming_metadata_helpers import Homeserver, ai_run, stream_status
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.delivery import delivered_matrix_event, delivered_matrix_side_effect
+from tests.support.sessions import seed_session
+from tests.support.turn_deps import install_runtime_journal_support, unwrap_extracted_collaborator
+from tests.support.turn_inputs import message_origin, request_envelope
+from tests.support.turn_mocks import install_model_providers, patch_response_runner_module
 from tests.test_event_journal_store import admit
 from tests.test_sandbox_proxy import _FakeResponse, _static_worker_manager_lease, _StreamsFromPost
 from tests.threading_helpers import seed_thread_history
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine, Sequence
+    from contextvars import Context
     from pathlib import Path
 
     from mindroom.bot import AgentBot
+    from mindroom.config.models import ToolDeferMode
+    from mindroom.history.types import PendingIdleCompaction
     from mindroom.judgment.client import JudgmentClient
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.users import AgentMatrixUser
     from mindroom.post_response_effects import ResponseOutcome
-    from mindroom.response_turn import ResponseTurnContext
+    from mindroom.response_turn import ResponseTurnContext, TurnSinks
+    from mindroom.session_storage.store import ConversationStore
     from mindroom.workers.models import ProgressSink
 
 
@@ -166,7 +165,7 @@ async def _respond(bot: AgentBot, request: ResponseRequest, *, streaming: bool =
     """Run ``request`` through the runner's locked turn, streamed or delivered whole, and return how its reply ended."""
     runner = unwrap_extracted_collaborator(bot._response_runner)
     ended: list[FinalDeliveryOutcome] = []
-    apply_post_response_effects = response_lifecycle.apply_post_response_effects
+    apply_post_response_effects = post_response_effects_apply_post_response_effects
 
     async def record_ending(delivery: FinalDeliveryOutcome, *args: object, **kwargs: object) -> None:
         ended.append(delivery)
@@ -181,16 +180,23 @@ async def _respond(bot: AgentBot, request: ResponseRequest, *, streaming: bool =
     return delivery
 
 
+def _seed_pending_idle(bot: AgentBot, session_id: str) -> tuple[ConversationStore, PendingIdleCompaction]:
+    scope = HistoryScope("agent", bot.agent_name)
+    storage = bot._conversation_state_writer.create_storage(None, scope=scope)
+    session = ConversationSession(session_id=session_id, kind="agent", owner_id=bot.agent_name)
+    return storage, seed_pending_idle_compaction(storage, session)
+
+
 def _consuming_send(
-    transport: StreamTransportOutcome,
+    transport: StreamCompletion,
     consumed: list[object] | None = None,
-) -> Callable[..., Awaitable[StreamTransportOutcome]]:
+) -> Callable[..., Awaitable[StreamCompletion]]:
     """Return a ``send_streaming_response`` that reads the whole response stream, then reports ``transport``.
 
     Given ``consumed``, it records there each chunk it read.
     """
 
-    async def send(*args: object, **_kwargs: object) -> StreamTransportOutcome:
+    async def send(*args: object, **_kwargs: object) -> StreamCompletion:
         async for chunk in cast("AsyncIterator[object]", args[4]):
             if consumed is not None:
                 consumed.append(chunk)
@@ -274,6 +280,7 @@ class TestAgentBot(AgentBotTestBase):
             envelope=envelope,
         )
         preparation = ResponsePayloadPreparation(
+            room=nio.MatrixRoom(target.room_id, bot.matrix_id.full_id),
             dispatch=dispatch,
             prompt="Check for updates",
             action_kind="individual",
@@ -287,12 +294,14 @@ class TestAgentBot(AgentBotTestBase):
             normalizer=cast(
                 "Any",
                 SimpleNamespace(
+                    deps=bot._inbound_turn_normalizer.deps,
                     build_dispatch_payload_with_attachments=AsyncMock(
                         return_value=DispatchPayload(prompt="Check for updates"),
                     ),
                 ),
             ),
             ingress_hook_runner=bot._ingress_hook_runner,
+            ingress=bot._ingress_validator,
             agent_name=bot.agent_name,
             logger=bot.logger,
         )
@@ -439,9 +448,11 @@ class TestAgentBot(AgentBotTestBase):
                 ),
             )
 
-        items = mock_ai.call_args.args[0].transient_enrichment_items
-        (note,) = [item for item in items if item.key == "room_activity"]
-        assert "- (thread $other): bob; 1 new message, last 1 min ago" in note.text.splitlines()
+        (note,) = mock_ai.call_args.args[0].runtime_context_messages
+        assert note.meta.runtime_event == "notice"
+        text = note.get_content_string()
+        assert 'key="room_activity"' in text
+        assert "- (thread $other): bob; 1 new message, last 1 min ago" in text.splitlines()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("forked", [True, False], ids=["fork", "plain-thread"])
@@ -546,30 +557,9 @@ class TestAgentBot(AgentBotTestBase):
             target_room.add_member("@outsider:localhost", "Outsider", None)
         bot.client.rooms = {source_room_id: source_room, "!test:localhost": target_room}
         bot.client.room_get_state_event = AsyncMock(
-            side_effect=lambda room_id, event_type, state_key="": (
-                nio.RoomGetStateEventResponse(
-                    {"history_visibility": bot.client.rooms[room_id].history_visibility},
-                    event_type,
-                    state_key,
-                    room_id,
-                )
-                if event_type == "m.room.history_visibility" and room_id in bot.client.rooms
-                else nio.RoomGetStateEventError("not found", status_code="M_NOT_FOUND")
-            ),
+            return_value=nio.RoomGetStateEventError("not found", status_code="M_NOT_FOUND"),
         )
-        bot.client.room_get_state = AsyncMock(
-            side_effect=lambda room_id: (
-                nio.RoomGetStateResponse(
-                    room_id=room_id,
-                    events=[
-                        {"type": "m.room.member", "state_key": user_id, "content": {"membership": "join"}}
-                        for user_id in bot.client.rooms[room_id].users
-                    ],
-                )
-                if room_id in bot.client.rooms
-                else nio.RoomGetStateError("forbidden")
-            ),
-        )
+        bot.client.room_get_state = make_room_get_state_mock(bot.client)
 
         await seed_thread_history(
             bot,
@@ -599,7 +589,7 @@ class TestAgentBot(AgentBotTestBase):
         )
         await seed_thread_history(bot, room_id="!test:localhost", thread_id="$fork", messages=[root])
 
-        from mindroom.tool_system.runtime_context import get_tool_runtime_context  # noqa: PLC0415
+        from mindroom.tool_system.context_scope import get_tool_runtime_context  # noqa: PLC0415
 
         captured_fork_parent_scopes: list[frozenset[tuple[str, str]]] = []
 
@@ -665,7 +655,7 @@ class TestAgentBot(AgentBotTestBase):
         config = self._config_for_storage(tmp_path)
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
         install_direct_response_admission(bot)
-        from tests.conftest import make_matrix_client_mock  # noqa: PLC0415
+        from tests.runtime_fixture_helpers import make_matrix_client_mock  # noqa: PLC0415
 
         bot.client = make_matrix_client_mock(user_id=mock_agent_user.user_id)
         room = nio.MatrixRoom("!test:localhost", mock_agent_user.user_id)
@@ -775,9 +765,13 @@ class TestAgentBot(AgentBotTestBase):
                 ),
             )
 
-        assert mock_ai.await_args.args[0].allow_no_report_response is allows_no_report_response
+        ctx = mock_ai.await_args.args[0]
+        assert ctx.allow_no_report_response is allows_no_report_response
         assert typing_events == ([] if allows_no_report_response else ["started"])
-        assert (mock_ai.await_args.args[0].compaction_lifecycle is None) is allows_no_report_response
+        foreground_entry = await ctx.compaction_lifecycle.start(
+            CompactionLifecycleStart("auto", ctx.session_id, "agent:calculator", "default", 30_000, 24_000, 20),
+        )
+        assert (foreground_entry is None) is allows_no_report_response
 
     @pytest.mark.asyncio
     async def test_agent_reply_includes_matrix_metadata_when_openclaw_compat_enabled(
@@ -913,41 +907,37 @@ class TestAgentBot(AgentBotTestBase):
         )
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
         bot.client = _make_matrix_client_mock()
+        unique_room_send_responses(bot.client, prefix="$response")
         room = nio.MatrixRoom("!test:localhost", mock_agent_user.matrix_id.full_id)
         room.name = "Engineering"
         bot.client.rooms = {room.room_id: room}
         _set_knowledge_for_agent(bot, MagicMock(return_value=None))
         mock_stream_agent_response = MagicMock()
 
-        with patch(
-            "mindroom.delivery_gateway.send_streaming_response",
-            new_callable=AsyncMock,
-        ) as mock_send_streaming_response:
-            mock_stream_agent_response.return_value = mock_streaming_response()
-            mock_send_streaming_response.side_effect = _consuming_send(stream_transport("$response", "chunk"))
-            with patch_response_runner_module(
-                typing_indicator=_noop_typing_indicator,
-                stream_agent_response=mock_stream_agent_response,
-            ):
-                delivery = await _respond(
-                    bot,
-                    _response_request(
+        mock_stream_agent_response.return_value = mock_streaming_response()
+        with patch_response_runner_module(
+            typing_indicator=_noop_typing_indicator,
+            stream_agent_response=mock_stream_agent_response,
+        ):
+            delivery = await _respond(
+                bot,
+                _response_request(
+                    room_id="!test:localhost",
+                    prompt="Please reply in thread",
+                    reply_to_event_id="$event456",
+                    thread_history=[],
+                    user_id="@user:localhost",
+                    response_envelope=request_envelope(
                         room_id="!test:localhost",
-                        prompt="Please reply in thread",
                         reply_to_event_id="$event456",
-                        thread_history=[],
+                        prompt="Please reply in thread",
                         user_id="@user:localhost",
-                        response_envelope=request_envelope(
-                            room_id="!test:localhost",
-                            reply_to_event_id="$event456",
-                            prompt="Please reply in thread",
-                            user_id="@user:localhost",
-                        ),
                     ),
-                    streaming=True,
-                )
+                ),
+                streaming=True,
+            )
 
-        assert delivery.event_id == "$response"
+        assert delivery.event_id == "$response1"
         assert mock_stream_agent_response.call_args.args[0].prompt == "Please reply in thread"
         model_prompt = mock_stream_agent_response.call_args.args[0].model_prompt
         assert "[Matrix metadata for tool calls]" not in model_prompt
@@ -957,19 +947,21 @@ class TestAgentBot(AgentBotTestBase):
         )
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("defer", [False, "code_mode"], ids=["eager", "code-mode"])
     async def test_agent_reply_uses_safe_thread_root_for_prompt_metadata(
         self,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
+        defer: ToolDeferMode,
     ) -> None:
-        """Prompt metadata should prefer the stable thread root over plain reply event IDs."""
+        """Even code-only matrix_message needs the room and stable thread root, not the plain reply event ID."""
         config = _runtime_bound_config(
             Config(
                 agents={
                     "calculator": AgentConfig(
                         display_name="CalculatorAgent",
                         rooms=["!test:localhost"],
-                        tools=["matrix_message"],
+                        tools=["code_mode", ToolConfigEntry(name="matrix_message", defer=defer)],
                         include_default_tools=False,
                     ),
                 },
@@ -1015,6 +1007,7 @@ class TestAgentBot(AgentBotTestBase):
             )
 
         target_text = _matrix_target_item(mock_ai).text
+        assert "!test:localhost" in target_text
         assert "$thread_root:localhost" in target_text
         assert "$reply_plain:localhost" not in target_text
 
@@ -1103,37 +1096,32 @@ class TestAgentBot(AgentBotTestBase):
         )
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
         bot.client = _make_matrix_client_mock()
-        bot.client.rooms = {}
+        unique_room_send_responses(bot.client, prefix="$response")
         _set_knowledge_for_agent(bot, MagicMock(return_value=None))
         mock_stream_agent_response = MagicMock(return_value=mock_streaming_response())
-        with patch(
-            "mindroom.delivery_gateway.send_streaming_response",
-            new_callable=AsyncMock,
-        ) as mock_send_streaming_response:
-            mock_send_streaming_response.side_effect = _consuming_send(stream_transport("$response", "chunk"))
-            with patch_response_runner_module(
-                typing_indicator=_noop_typing_indicator,
-                stream_agent_response=mock_stream_agent_response,
-            ):
-                delivery = await _respond(
-                    bot,
-                    _response_request(
+        with patch_response_runner_module(
+            typing_indicator=_noop_typing_indicator,
+            stream_agent_response=mock_stream_agent_response,
+        ):
+            delivery = await _respond(
+                bot,
+                _response_request(
+                    room_id="!test:localhost",
+                    prompt="Hello",
+                    reply_to_event_id="$event456",
+                    thread_history=[],
+                    user_id="@user:localhost",
+                    response_envelope=request_envelope(
                         room_id="!test:localhost",
-                        prompt="Hello",
                         reply_to_event_id="$event456",
-                        thread_history=[],
+                        prompt="Hello",
                         user_id="@user:localhost",
-                        response_envelope=request_envelope(
-                            room_id="!test:localhost",
-                            reply_to_event_id="$event456",
-                            prompt="Hello",
-                            user_id="@user:localhost",
-                        ),
                     ),
-                    streaming=True,
-                )
+                ),
+                streaming=True,
+            )
 
-        assert delivery.event_id == "$response"
+        assert delivery.event_id == "$response1"
         bot._knowledge_access_support.resolve_for_agent_async.assert_awaited_once()
         args, kwargs = bot._knowledge_access_support.resolve_for_agent_async.call_args
         assert args == ("calculator",)
@@ -1233,155 +1221,107 @@ class TestAgentBot(AgentBotTestBase):
 
         sent_extra_content = bot.client.room_send.await_args.kwargs["content"]
         assert sent_extra_content[ATTACHMENT_IDS_KEY] == attachment_ids
-        assert sent_extra_content["io.mindroom.ai_run"]["version"] == 1
+        assert sent_extra_content[ACTING_REQUESTER_KEY] == "@user:localhost"
+        assert sent_extra_content[AI_RUN_METADATA_KEY]["version"] == 1
 
     @pytest.mark.asyncio
-    async def test_streamed_agent_reply_includes_attachment_ids_in_response_metadata(
+    async def test_streamed_agent_reply_snapshots_live_metadata_for_each_edit(
         self,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
     ) -> None:
-        """Streaming responses should persist attachment IDs in message metadata."""
+        """A progress edit stays provisional while the final edit sees freshly settled run metadata."""
         config = self._config_for_storage(tmp_path)
+        config.defaults.streaming.update_interval = 0.0
+        config.defaults.streaming.min_update_interval = 0.0
+        config.defaults.streaming.max_idle = 0.0
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
+        install_direct_response_admission(bot)
         bot.client = _make_matrix_client_mock()
-        bot.client.rooms = {}
         _set_knowledge_for_agent(bot, MagicMock(return_value=None))
+        homeserver = Homeserver()
+        progress_visible = asyncio.Event()
 
-        captured_collector: dict[str, Any] = {}
+        async def room_send(**kwargs: Any) -> nio.RoomSendResponse:  # noqa: ANN401
+            sent = await homeserver.room_send(**kwargs)
+            if stream_status(kwargs["content"]) == STREAM_STATUS_STREAMING:
+                progress_visible.set()
+            return sent
 
-        def fake_stream_agent_response(*_args: object, **kwargs: object) -> AsyncGenerator[str]:
-            captured_collector.update({"ref": kwargs["sinks"].run_metadata_collector})
+        bot.client.room_send = AsyncMock(side_effect=room_send)
+        model = {"id": "test-model", "provider": "openai", "config": "default", "display_name": "Test"}
+        settled = {"version": 1, "model": model, "status": "completed", "run_id": "run-123"}
+        shadowed = {ACTING_REQUESTER_KEY: "@other:localhost", ATTACHMENT_IDS_KEY: ["other"]}
 
-            async def _gen() -> AsyncGenerator[str]:
-                yield "chunk"
-                # Populate metadata during iteration, matching production ordering
-                # where ai.py populates metadata after streaming completes.
-                kwargs["sinks"].run_metadata_collector["io.mindroom.ai_run"] = {"version": 1}
+        async def fake_stream_agent_response(*_args: object, sinks: TurnSinks, **_kwargs: object) -> AsyncIterator[str]:
+            collector = sinks.run_metadata_collector
+            assert collector == {}
+            collector.update(shadowed)
+            collector[AI_RUN_METADATA_KEY] = {"version": 1, "model": model}
+            yield "Checking attachments"
+            await asyncio.wait_for(progress_visible.wait(), timeout=5)
+            collector[AI_RUN_METADATA_KEY].update(settled)
+            assert {key: collector[key] for key in shadowed} == shadowed
+            yield " — done."
 
-            return _gen()
-
+        room_id, source_id, prompt, user_id = "!test:localhost", "$event456", "Inspect attachments", "@user:localhost"
         attachment_ids = ["att_image", "att_zip"]
-        with (
-            patch(
-                "mindroom.delivery_gateway.send_streaming_response",
-                new_callable=AsyncMock,
-                side_effect=_consuming_send(stream_transport("$response", "chunk")),
-            ) as mock_send_streaming_response,
-            patch_response_runner_module(
-                typing_indicator=_noop_typing_indicator,
-                stream_agent_response=fake_stream_agent_response,
-            ),
+        with patch_response_runner_module(
+            typing_indicator=_noop_typing_indicator,
+            stream_agent_response=fake_stream_agent_response,
         ):
-            await _respond(
+            outcome = await _respond(
                 bot,
                 _response_request(
-                    room_id="!test:localhost",
-                    prompt="Please inspect attachments",
-                    reply_to_event_id="$event456",
+                    room_id=room_id,
+                    prompt=prompt,
+                    reply_to_event_id=source_id,
                     thread_history=[],
-                    user_id="@user:localhost",
+                    user_id=user_id,
                     attachment_ids=attachment_ids,
                     response_envelope=request_envelope(
-                        room_id="!test:localhost",
-                        reply_to_event_id="$event456",
-                        prompt="Please inspect attachments",
-                        user_id="@user:localhost",
+                        room_id=room_id,
+                        reply_to_event_id=source_id,
+                        prompt=prompt,
+                        user_id=user_id,
                         attachment_ids=tuple(attachment_ids),
                     ),
                 ),
                 streaming=True,
             )
 
-        sent_extra_content = mock_send_streaming_response.await_args.kwargs["extra_content"]
-        assert sent_extra_content[ATTACHMENT_IDS_KEY] == attachment_ids
-        # Metadata was populated during generator iteration (not synchronously),
-        # proving the mutable reference is preserved through merge_response_extra_content.
-        assert sent_extra_content["io.mindroom.ai_run"]["version"] == 1
-        # The stream sees the collector's live contents plus the human the reply was written for.
-        assert dict(sent_extra_content) == {**captured_collector["ref"], ACTING_REQUESTER_KEY: "@user:localhost"}
+        assert outcome.ending == Completed()
+        progress = next(write for write in homeserver.writes if stream_status(write) == STREAM_STATUS_STREAMING)
+        final = homeserver.writes[-1]
+        assert stream_status(final) == STREAM_STATUS_COMPLETED
+        provisional = ai_run(progress)
+        assert provisional is not None
+        assert "run_id" not in provisional
+        assert "status" not in provisional
+        assert ai_run(final) == settled
+        for write in (progress, final):
+            assert write["m.new_content"][ATTACHMENT_IDS_KEY] == attachment_ids
+            assert write["m.new_content"][ACTING_REQUESTER_KEY] == user_id
 
-    def test_merge_response_extra_content_preserves_mutable_reference(self) -> None:
-        """merge_response_extra_content must return the SAME dict object when extra_content is provided."""
-        collector: dict[str, Any] = {}
-        result = merge_response_extra_content(collector, None)
-        assert result is collector
-
-    def test_merge_response_extra_content_returns_none_when_both_absent(self) -> None:
-        """merge_response_extra_content returns None when no extra_content and no attachment_ids."""
+    def test_merge_response_extra_content_preserves_empty_metadata_value(self) -> None:
+        """Absent metadata stays absent; explicitly empty metadata returns an independent value."""
+        metadata: dict[str, Any] = {}
+        result = merge_response_extra_content(metadata, None)
+        assert result == {}
+        assert result is not None
+        result[ATTACHMENT_IDS_KEY] = ["att_1"]
+        assert metadata == {}
         assert merge_response_extra_content(None, None) is None
         assert merge_response_extra_content(None, []) is None
 
-    def test_merge_response_extra_content_merges_attachment_ids(self) -> None:
-        """merge_response_extra_content merges attachment_ids into extra_content."""
-        collector: dict[str, Any] = {}
-        result = merge_response_extra_content(collector, ["att_1"])
-        assert result is collector
-        assert result[ATTACHMENT_IDS_KEY] == ["att_1"]
-
-    def test_merge_response_extra_content_creates_dict_for_attachment_ids_only(self) -> None:
-        """merge_response_extra_content creates a dict when only attachment_ids are provided."""
-        result = merge_response_extra_content(None, ["att_1"])
-        assert result is not None
-        assert result[ATTACHMENT_IDS_KEY] == ["att_1"]
-
-    @pytest.mark.asyncio
-    async def test_streaming_metadata_propagation_through_mutable_reference(
-        self,
-        mock_agent_user: AgentMatrixUser,
-        tmp_path: Path,
-    ) -> None:
-        """Metadata populated during generator iteration must appear in extra_content via mutable reference."""
-        config = self._config_for_storage(tmp_path)
-        bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
-        bot.client = _make_matrix_client_mock()
-        bot.client.rooms = {}
-        _set_knowledge_for_agent(bot, MagicMock(return_value=None))
-
-        async def fake_stream_agent_response(*_args: object, **kwargs: object) -> AsyncGenerator[str]:
-            yield "hello"
-            # Populate after first yield, mimicking production ai.py ordering
-            kwargs["sinks"].run_metadata_collector["io.mindroom.ai_run"] = {
-                "version": 1,
-                "model": "test-model",
-                "tokens": {"input": 10, "output": 5},
-            }
-
-        with (
-            patch(
-                "mindroom.delivery_gateway.send_streaming_response",
-                new_callable=AsyncMock,
-                side_effect=_consuming_send(stream_transport("$response", "hello")),
-            ) as mock_send_streaming_response,
-            patch_response_runner_module(
-                typing_indicator=_noop_typing_indicator,
-                stream_agent_response=fake_stream_agent_response,
-            ),
-        ):
-            await _respond(
-                bot,
-                _response_request(
-                    room_id="!test:localhost",
-                    prompt="Hello",
-                    reply_to_event_id="$event789",
-                    thread_history=[],
-                    user_id="@user:localhost",
-                    response_envelope=request_envelope(
-                        room_id="!test:localhost",
-                        reply_to_event_id="$event789",
-                        prompt="Hello",
-                        user_id="@user:localhost",
-                    ),
-                ),
-                streaming=True,
-            )
-
-        sent_extra_content = mock_send_streaming_response.await_args.kwargs["extra_content"]
-        assert sent_extra_content is not None
-        ai_run = sent_extra_content["io.mindroom.ai_run"]
-        assert ai_run["version"] == 1
-        assert ai_run["model"] == "test-model"
-        assert ai_run["tokens"] == {"input": 10, "output": 5}
+    def test_merge_response_extra_content_does_not_mutate_completed_approval_metadata(self) -> None:
+        """Delivery overlays the continuation's attachment IDs without mutating its metadata."""
+        original = {AI_RUN_METADATA_KEY: {"version": 1, "run_id": "run-123"}, ATTACHMENT_IDS_KEY: ["old"]}
+        metadata = dict(original)
+        result = merge_response_extra_content(metadata, ("att_1",))
+        assert result == {**original, ATTACHMENT_IDS_KEY: ["att_1"]}
+        assert metadata == original
+        assert merge_response_extra_content(None, ["att_1"]) == {ATTACHMENT_IDS_KEY: ["att_1"]}
 
     @pytest.mark.asyncio
     async def test_streaming_cancelled_response_preserves_metadata(
@@ -1403,7 +1343,7 @@ class TestAgentBot(AgentBotTestBase):
 
         captured_extra_content_ref: list[dict[str, Any] | None] = [None]
 
-        async def _consuming_send_streaming(*args: object, **kwargs: object) -> StreamTransportOutcome:
+        async def _consuming_send_streaming(*args: object, **kwargs: object) -> StreamCompletion:
             captured_extra_content_ref[0] = kwargs.get("extra_content")
             stream = args[4]
             try:
@@ -1705,7 +1645,7 @@ class TestAgentBot(AgentBotTestBase):
         config.defaults.show_stop_button = False
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
         bot.client = _make_matrix_client_mock()
-        bot.client.rooms = {}
+        unique_room_send_responses(bot.client, prefix="$response")
         _set_knowledge_for_agent(bot, MagicMock(return_value=None))
         bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins(
             [_hook_plugin("hooked", [before_hook, after_hook])],
@@ -1713,37 +1653,32 @@ class TestAgentBot(AgentBotTestBase):
         mock_stream_agent_response = MagicMock(return_value=mock_streaming_response())
         with (
             patch(
-                "mindroom.delivery_gateway.send_streaming_response",
-                new_callable=AsyncMock,
-            ) as mock_send_streaming_response,
-            patch(
                 "mindroom.delivery_gateway.edit_message_outcome",
                 new=AsyncMock(side_effect=delivered_matrix_side_effect("$edit")),
             ) as mock_edit_message,
-        ):
-            mock_send_streaming_response.side_effect = _consuming_send(stream_transport("$response", "chunk"))
-            with patch_response_runner_module(
+            patch_response_runner_module(
                 typing_indicator=_noop_typing_indicator,
                 stream_agent_response=mock_stream_agent_response,
-            ):
-                delivery = await _respond(
-                    bot,
-                    _response_request(
-                        room_id="!test:localhost",
-                        prompt="Please reply in thread",
-                        reply_to_event_id="$event456",
-                        thread_history=[],
-                        user_id="@user:localhost",
-                        response_envelope=_hook_envelope(body="Please reply in thread", source_event_id="$event456"),
-                        correlation_id="corr-stream",
-                    ),
-                    streaming=True,
-                )
+            ),
+        ):
+            delivery = await _respond(
+                bot,
+                _response_request(
+                    room_id="!test:localhost",
+                    prompt="Please reply in thread",
+                    reply_to_event_id="$event456",
+                    thread_history=[],
+                    user_id="@user:localhost",
+                    response_envelope=_hook_envelope(body="Please reply in thread", source_event_id="$event456"),
+                    correlation_id="corr-stream",
+                ),
+                streaming=True,
+            )
 
-        assert delivery.event_id == "$response"
+        assert delivery.event_id == "$response1"
         assert before_calls == 0
         mock_edit_message.assert_not_awaited()
-        assert after_results == [("$response", "chunk", "sent", "ai")]
+        assert after_results == [("$response1", "chunk", "edited", "ai")]
 
     @pytest.mark.asyncio
     async def test_streamed_agent_reply_passes_active_response_event_ids(
@@ -1770,7 +1705,7 @@ class TestAgentBot(AgentBotTestBase):
                 "mindroom.delivery_gateway.send_streaming_response",
                 new_callable=AsyncMock,
             ) as mock_send_streaming_response:
-                mock_send_streaming_response.side_effect = _consuming_send(stream_transport("$response", "chunk"))
+                mock_send_streaming_response.side_effect = _consuming_send(stream_completion("$response", "chunk"))
                 with patch_response_runner_module(
                     typing_indicator=_noop_typing_indicator,
                     stream_agent_response=mock_stream,
@@ -1795,66 +1730,6 @@ class TestAgentBot(AgentBotTestBase):
 
             assert mock_stream.call_args.args[0].active_event_ids == frozenset({"$active"})
         live_event_ids.assert_awaited_with("!test:localhost")
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(("hook_action"), ["rewrite", "suppress"])
-    async def test_streamed_before_response_no_longer_mutates_post_visible_success(
-        self,
-        mock_agent_user: AgentMatrixUser,
-        tmp_path: Path,
-        hook_action: str,
-    ) -> None:
-        """message:before_response must not mutate or suppress once streamed text is already visible."""
-
-        @hook(EVENT_MESSAGE_BEFORE_RESPONSE)
-        async def before_hook(ctx: BeforeResponseContext) -> None:
-            if hook_action == "rewrite":
-                ctx.draft.response_text = "updated text"
-            else:
-                ctx.draft.suppress = True
-
-        config = self._config_for_storage(tmp_path)
-        bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
-        bot.client = MagicMock()
-        bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins(
-            [_hook_plugin("hooked", [before_hook])],
-        )
-        response_envelope = _hook_envelope(body="hello", source_event_id="$event123")
-        bot.client.room_redact = AsyncMock()
-        gateway = unwrap_extracted_collaborator(bot._delivery_gateway)
-        mock_deliver_final = AsyncMock(
-            return_value=FinalDeliveryOutcome(
-                ending=Completed(),
-                event_id="$streaming",
-                is_visible_response=True,
-                final_visible_body="updated text",
-                delivery_kind="edited",
-            ),
-        )
-        object.__setattr__(gateway, "deliver_final", mock_deliver_final)
-
-        outcome = await gateway.finalize_streamed_response(
-            FinalizeStreamedResponseRequest(
-                target=MessageTarget.resolve("!test:localhost", "$thread123", "$event123"),
-                stream_transport_outcome=stream_transport("$streaming", "chunk"),
-                initial_delivery_kind="sent",
-                identity=ResponseIdentity(
-                    response_kind="ai",
-                    response_envelope=response_envelope,
-                    correlation_id="corr-finalize-stream-visible-failure",
-                    turn_id="turn-1",
-                    sources=ResponseSources((response_envelope.source_event_id,), (response_envelope.source_event_id,)),
-                ),
-                tool_trace=None,
-                extra_content=None,
-            ),
-        )
-
-        assert outcome.ending == Completed()
-        assert outcome.final_visible_event_id == "$streaming"
-        assert outcome.final_visible_body == "chunk"
-        mock_deliver_final.assert_not_awaited()
-        bot.client.room_redact.assert_not_awaited()
 
     def test_response_outcome_prefers_ending_over_delivery_kind(self) -> None:
         """Pipeline outcome summaries must not report cancelled or error states as plain send/edit success."""
@@ -2041,7 +1916,6 @@ class TestAgentBot(AgentBotTestBase):
             coro: Coroutine[Any, Any, None],
             *,
             name: str,
-            error_handler: object | None = None,  # noqa: ARG001
             owner: object | None = None,  # noqa: ARG001
         ) -> asyncio.Task[None]:
             task: asyncio.Task[None] = asyncio.create_task(coro, name=name)
@@ -2136,7 +2010,6 @@ class TestAgentBot(AgentBotTestBase):
             coro: Coroutine[Any, Any, None],
             *,
             name: str,
-            error_handler: object | None = None,  # noqa: ARG001
             owner: object | None = None,  # noqa: ARG001
         ) -> asyncio.Task[None]:
             task: asyncio.Task[None] = asyncio.create_task(coro, name=name)
@@ -2225,7 +2098,10 @@ class TestAgentBot(AgentBotTestBase):
         assert turn.thread_history[2].body == "Existing agent reply"
 
         assert len(stored_calls) == 1
-        store_args, _ = stored_calls[0]
+        store_args, store_kwargs = stored_calls[0]
+        assert store_kwargs["team_name"] is None
+        assert store_kwargs["source"].room_state_events_querier is not None
+        assert store_args[3] is config
         assert store_args[0] == "What time is it?"
         assert store_args[5] == thread_history
         assert store_args[6] == "@alice:localhost"
@@ -2345,12 +2221,12 @@ class TestAgentBot(AgentBotTestBase):
             ),
             patch.object(LockedTurns, "memory_persistence", return_value=None),
             patch(
-                "mindroom.delivery_gateway.DeliveryGateway.send_text",
-                new=AsyncMock(return_value="$response"),
+                "mindroom.delivery_gateway.DeliveryGateway._send_content",
+                new=AsyncMock(return_value=DeliveredMatrixEvent("$response", {})),
             ) as send_text,
             patch(
-                "mindroom.delivery_gateway.DeliveryGateway.edit_text",
-                new=AsyncMock(return_value="$response"),
+                "mindroom.delivery_gateway.DeliveryGateway._edit_content",
+                new=AsyncMock(return_value=DeliveredMatrixEvent("$response", {})),
             ) as edit_text,
             patch(
                 "mindroom.delivery_gateway.DeliveryGateway.add_reply_stop_button",
@@ -2384,11 +2260,10 @@ class TestAgentBot(AgentBotTestBase):
         assert reply is not None
         assert reply.terminal
         assert mock_ai_response.await_args.args[0].allow_no_report_response is True
-        assert mock_ai_response.await_args.args[0].compaction_lifecycle is None
         assert typing_events == []
         assert send_text.await_count == int(expected_event_id is not None)
         if expected_event_id is not None:
-            assert send_text.await_args.args[-1].response_text == "Finding"
+            assert send_text.await_args.args[2]["body"] == "Finding"
         edit_text.assert_not_awaited()
         bot.client.room_redact.assert_not_awaited()
         add_stop_button.assert_not_awaited()
@@ -2617,6 +2492,7 @@ class TestAgentBot(AgentBotTestBase):
             "!test:localhost",
             "$thread",
             requester_id="@alice:localhost",
+            include_cross_room_forks=True,
         )
         turn = answer.call_args.args[0]
         assert list(turn.thread_history) == fresh_history
@@ -2689,7 +2565,6 @@ class TestAgentBot(AgentBotTestBase):
             coro: Coroutine[Any, Any, None],
             *,
             name: str,
-            error_handler: object | None = None,  # noqa: ARG001
             owner: object | None = None,  # noqa: ARG001
         ) -> asyncio.Task[None]:
             task: asyncio.Task[None] = asyncio.create_task(coro, name=name)
@@ -2748,7 +2623,7 @@ class TestAgentBot(AgentBotTestBase):
                 new_callable=AsyncMock,
                 return_value=None,
             ),
-            patch("mindroom.delivery_gateway.send_message_outcome", new=AsyncMock(side_effect=record_send)),
+            patch("mindroom.delivery_gateway.send_frozen_outcome", new=AsyncMock(side_effect=record_send)),
         ):
             await bot._response_runner.generate_response(
                 ResponseRequest(
@@ -2787,10 +2662,10 @@ class TestAgentBot(AgentBotTestBase):
             coro: Coroutine[Any, Any, None],
             *,
             name: str,
-            error_handler: object | None = None,  # noqa: ARG001
             owner: object | None = None,  # noqa: ARG001
+            context: Context | None = None,
         ) -> asyncio.Task[None]:
-            task: asyncio.Task[None] = asyncio.create_task(coro, name=name)
+            task: asyncio.Task[None] = asyncio.create_task(coro, name=name, context=context)
             scheduled_tasks.append(task)
             scheduled_names.append(name)
             return task
@@ -2821,7 +2696,7 @@ class TestAgentBot(AgentBotTestBase):
                 new=streamed_answer(AsyncMock(return_value="ok")),
             ),
             patch(
-                "mindroom.delivery_gateway.send_message_outcome",
+                "mindroom.delivery_gateway.send_frozen_outcome",
                 new=AsyncMock(side_effect=delivered_matrix_side_effect("$response")),
             ),
             patch(
@@ -2886,6 +2761,7 @@ class TestAgentBot(AgentBotTestBase):
             entity_name=bot.agent_name,
             membership_index=bot._runtime_view.agent_reply_memberships,
             retitle=False,
+            use_global_ai_policy=None,
         )
         assert "thread_summary_!test:localhost_$thread" in scheduled_names
 
@@ -2919,10 +2795,10 @@ class TestAgentBot(AgentBotTestBase):
             coro: Coroutine[Any, Any, None],
             *,
             name: str,
-            error_handler: object | None = None,  # noqa: ARG001
             owner: object | None = None,  # noqa: ARG001
+            context: Context | None = None,
         ) -> asyncio.Task[None]:
-            task: asyncio.Task[None] = asyncio.create_task(coro, name=name)
+            task: asyncio.Task[None] = asyncio.create_task(coro, name=name, context=context)
             scheduled_tasks.append(task)
             scheduled_names.append(name)
             return task
@@ -2956,7 +2832,7 @@ class TestAgentBot(AgentBotTestBase):
                 new=streamed_answer(AsyncMock(side_effect=fake_ai_response)),
             ),
             patch(
-                "mindroom.delivery_gateway.send_message_outcome",
+                "mindroom.delivery_gateway.send_frozen_outcome",
                 new=AsyncMock(side_effect=delivered_matrix_side_effect("$response")),
             ),
             patch(
@@ -3006,12 +2882,79 @@ class TestAgentBot(AgentBotTestBase):
             entity_name=bot.agent_name,
             membership_index=bot._runtime_view.agent_reply_memberships,
             retitle=False,
+            use_global_ai_policy=None,
         )
         mock_send_compaction_lifecycle_start.assert_awaited_once()
         compaction_notice_kwargs = mock_send_compaction_lifecycle_start.await_args.kwargs
         assert compaction_notice_kwargs["target"].resolved_thread_id == root_event_id
         assert compaction_notice_kwargs["reply_to_event_id"] == root_event_id
         assert "thread_summary_!test:localhost_$root_event" in scheduled_names
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("delivery", ["collected", "streamed", "recovered"])
+    async def test_pending_idle_compaction_waits_for_matrix_delivery(
+        self,
+        mock_agent_user: AgentMatrixUser,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        delivery: str,
+    ) -> None:
+        """A suppressed answer leaves the entry for a reply that Matrix or the durable outbox accepts."""
+
+        @hook(EVENT_MESSAGE_BEFORE_RESPONSE)
+        async def suppress_hidden(ctx: BeforeResponseContext) -> None:
+            if ctx.draft.envelope.source_event_id == "$hidden":
+                ctx.draft.suppress = True
+
+        config = self._config_for_storage(tmp_path)
+        bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
+        install_direct_response_admission(bot)
+        bot.client = _make_matrix_client_mock()
+        unique_room_send_responses(bot.client, prefix="$response")
+        _set_knowledge_for_agent(bot, MagicMock(return_value=None))
+        bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins(
+            [_hook_plugin("idle", [suppress_hidden])],
+        )
+        model = ScriptedModel([answer("Hidden answer"), answer("Visible answer"), answer("Later answer")])
+        install_model_providers(monkeypatch, {"default": model})
+
+        session_id = MessageTarget.resolve("!test:localhost", "$thread", "$hidden").session_id
+        storage, pending = _seed_pending_idle(bot, session_id)
+
+        async def reply(source: str, *, streaming: bool = False) -> FinalDeliveryOutcome:
+            envelope = request_envelope(reply_to_event_id=source, thread_id="$thread", agent_name=bot.agent_name)
+            request = _response_request(reply_to_event_id=source, thread_id="$thread", response_envelope=envelope)
+            return await _respond(bot, request, streaming=streaming)
+
+        assert (await reply("$hidden")).ending == Suppressed(Suppression.HOOK)
+        assert read_scope_state(storage.load_session(session_id)).pending_idle_compaction == pending
+        bot.client.room_send.reset_mock()
+        if delivery == "recovered":
+
+            async def defer(client: nio.AsyncClient, room_id: str, content: dict[str, Any], **kwargs: object) -> object:
+                if COMPACTIONS_CONTENT_KEY in content:
+                    return MatrixDeliveryFailure(MatrixDeliveryFailureKind.SEND_EXCEPTION, "homeserver hiccup")
+                return await send_frozen_outcome(client, room_id, FrozenContent(content), **kwargs)
+
+            with patch("mindroom.delivery_gateway.send_frozen_outcome", new=defer):
+                assert (await reply("$visible")).ending == Owed()
+            assert read_scope_state(storage.load_session(session_id)).pending_idle_compaction is None
+            recovered = await bot._delivery_gateway.recover_deliveries()
+            assert recovered.complete
+            assert recovered.recovered == 1
+        else:
+            assert (await reply("$visible", streaming=delivery == "streamed")).ending == Completed()
+        assert any(
+            entry["id"] == pending.id
+            for send in bot.client.room_send.await_args_list
+            for entry in send.kwargs["content"].get(COMPACTIONS_CONTENT_KEY, ())
+        )
+        assert read_scope_state(storage.load_session(session_id)).pending_idle_compaction is None
+        bot.client.room_send.reset_mock()
+        assert (await reply("$later")).ending == Completed()
+        assert all(
+            COMPACTIONS_CONTENT_KEY not in send.kwargs["content"] for send in bot.client.room_send.await_args_list
+        )
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("streamed", [False, True], ids=["collected", "streamed"])
@@ -3090,7 +3033,7 @@ class TestAgentBot(AgentBotTestBase):
                 "mindroom.response_runner.stream_agent_response",
                 new=streamed_answer(AsyncMock(side_effect=fake_ai_response)),
             ),
-            patch("mindroom.delivery_gateway.send_message_outcome", new=AsyncMock(side_effect=record_send)),
+            patch("mindroom.delivery_gateway.send_frozen_outcome", new=AsyncMock(side_effect=record_send)),
             patch(
                 "mindroom.delivery_gateway.edit_message_outcome",
                 new=AsyncMock(side_effect=delivered_matrix_side_effect("$edit")),
@@ -3276,7 +3219,6 @@ class TestAgentBot(AgentBotTestBase):
     ) -> None:
         """A delivered streaming Matrix error reply should not be a successful run outcome."""
         captured_outcomes: list[ResponseOutcome] = []
-        consumed: list[object] = []
 
         async def fake_apply_post_response_effects(
             _delivery: FinalDeliveryOutcome,
@@ -3288,13 +3230,10 @@ class TestAgentBot(AgentBotTestBase):
         config = self._config_for_storage(tmp_path)
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
         bot.client = _make_matrix_client_mock()
+        unique_room_send_responses(bot.client, prefix="$response")
         _set_knowledge_for_agent(bot, MagicMock(return_value=None))
 
         with (
-            patch(
-                "mindroom.delivery_gateway.send_streaming_response",
-                new=AsyncMock(side_effect=_consuming_send(stream_transport("$response", "friendly-error"), consumed)),
-            ),
             patch_response_runner_module(
                 typing_indicator=_noop_typing_indicator,
                 should_use_streaming=AsyncMock(return_value=True),
@@ -3321,7 +3260,9 @@ class TestAgentBot(AgentBotTestBase):
                 ),
             )
 
-        assert [chunk.text for chunk in consumed if isinstance(chunk, FailedReply)] == ["friendly-error"]
+        visible = bot.client.room_send.await_args.kwargs["content"]["m.new_content"]
+        assert visible["body"] == "friendly-error"
+        assert visible[AI_RUN_METADATA_KEY]["status"] == "error"
         assert [outcome.run_succeeded for outcome in captured_outcomes] == [False]
 
     @pytest.mark.asyncio
@@ -3454,7 +3395,6 @@ class TestAgentBot(AgentBotTestBase):
             assert isinstance(claimed, ResponseRequest)
             await runner.locked.run_and_settle_locked_response(
                 claimed,
-                target=claimed.response_envelope.target,
                 lifecycle=lifecycle,
                 progress=progress,
                 response_function=generate,
@@ -3582,7 +3522,7 @@ class TestAgentBot(AgentBotTestBase):
                 new=AsyncMock(side_effect=RuntimeError("card store unavailable")),
             ),
             patch("mindroom.response_runner.should_use_streaming", new=AsyncMock(return_value=False)),
-            patch("mindroom.delivery_gateway.send_message_outcome", new=AsyncMock(side_effect=send)),
+            patch("mindroom.delivery_gateway.send_frozen_outcome", new=AsyncMock(side_effect=send)),
         ):
             assert await bot._response_runner.generate_response(request) == Owned()
 
@@ -3716,6 +3656,8 @@ class TestAdaptiveResponse(AgentBotTestBase):
         backend: str,
     ) -> ResponseRequest:
         """Return one reply request whose participation the model or a judgment backend decides."""
+        participation = ParticipationConfig(decline_reaction=reaction, judgment=backend if backend != "model" else None)
+        bot.config.agents[bot.agent_name].participation = participation
         return ResponseRequest(
             prompt="Any thoughts?",
             sources=ResponseSources(
@@ -3732,16 +3674,7 @@ class TestAdaptiveResponse(AgentBotTestBase):
                 user_id="@alice:localhost",
                 agent_name=bot.agent_name,
             ),
-            participation=ParticipationConfig.model_validate(
-                {
-                    "decline_reaction": reaction,
-                    "judgment": (
-                        {"provider": "typesafe"} if backend == "typesafe" else {"provider": "llm", "model": "judge"}
-                    )
-                    if backend != "model"
-                    else None,
-                },
-            ),
+            participation=participation,
         )
 
     @staticmethod
@@ -3756,6 +3689,8 @@ class TestAdaptiveResponse(AgentBotTestBase):
         config.memory.backend = "none"
         # The llm judgment backend decides on its own model.
         config.models["judge"] = config.models["default"]
+        config.judgments["llm"] = LLMJudgmentConfig(provider="llm", model="judge")
+        config.judgments["typesafe"] = TypeSafeJudgmentConfig(provider="typesafe")
         paths = replace(runtime_paths_for(config), process_env=process_env or {})
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=paths)
         install_direct_response_admission(bot)
@@ -3789,7 +3724,7 @@ class TestAdaptiveResponse(AgentBotTestBase):
 
         async def fail() -> None:
             if action == "sync_restart":
-                raise asyncio.CancelledError(SYNC_RESTART_CANCEL_MSG)
+                raise asyncio.CancelledError(_SYNC_RESTART_CANCEL_MSG)
             msg = "Decision provider unavailable"
             raise RuntimeError(msg)
 
@@ -3914,6 +3849,37 @@ class TestAdaptiveResponse(AgentBotTestBase):
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("action", ["respond", "stay_silent"])
+    async def test_idle_compaction_waits_for_visible_participation(
+        self,
+        mock_agent_user: AgentMatrixUser,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        action: str,
+    ) -> None:
+        """Participation can carry the idle entry without a declined turn consuming it."""
+        bot = self._participation_bot(mock_agent_user, tmp_path)
+        request = self._participation_request(bot, reaction=None, backend="model")
+        session_id = request.response_envelope.target.session_id
+        storage, pending = _seed_pending_idle(bot, session_id)
+        turns = [answer(json.dumps({"action": action, "reason": "Conversation context."}))]
+        if action == "respond":
+            turns.append(answer("Useful answer"))
+        install_model_providers(monkeypatch, {"default": ScriptedModel(turns)})
+
+        await _respond(bot, request)
+
+        entries = [
+            entry["id"]
+            for send in bot.client.room_send.await_args_list
+            for entry in send.kwargs["content"].get(COMPACTIONS_CONTENT_KEY, ())
+        ]
+        assert entries == ([pending.id] if action == "respond" else [])
+        assert read_scope_state(storage.load_session(session_id)).pending_idle_compaction == (
+            None if action == "respond" else pending
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("action", ["respond", "stay_silent"])
     async def test_only_an_approved_reply_runs_its_post_response_effects(
         self,
         mock_agent_user: AgentMatrixUser,
@@ -3978,6 +3944,7 @@ class TestAdaptiveResponse(AgentBotTestBase):
             agent_name=bot.agent_name,
         )
         preparation = ResponsePayloadPreparation(
+            room=nio.MatrixRoom(envelope.room_id, bot.matrix_id.full_id),
             dispatch=PreparedDispatch(
                 requester_user_id="@alice:localhost",
                 context=MessageContext(

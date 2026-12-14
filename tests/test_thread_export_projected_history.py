@@ -22,9 +22,9 @@ from nio.crypto.attachments import encrypt_attachment
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.config.main import Config
-from mindroom.constants import STREAM_STATUS_COMPLETED, STREAM_STATUS_KEY, STREAM_STATUS_PENDING
-from mindroom.event_journal import DepartureSource, EventClass, EventKind, HydrationPolicy, journal, views
+from mindroom.event_journal import journal, views
 from mindroom.event_journal.identity import journal_principal_id
+from mindroom.event_journal.models import DepartureSource, EventClass, EventKind, HydrationPolicy
 from mindroom.event_journal.principal_rows import PrincipalRows
 from mindroom.event_journal.views import ExportProjectionView
 from mindroom.matrix.conversation_hydration import (
@@ -35,23 +35,25 @@ from mindroom.matrix.conversation_hydration import (
 )
 from mindroom.matrix.conversation_reads import ConversationReader
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
-from mindroom.thread_export import ThreadExportSource, ThreadExportTarget, export_threads_to_sources, projected_history
-from mindroom.thread_export.models import ThreadExportRoom
+from mindroom.matrix_content_keys import STREAM_STATUS_COMPLETED, STREAM_STATUS_KEY, STREAM_STATUS_PENDING
+from mindroom.thread_export import projected_history
+from mindroom.thread_export.models import ThreadExportRoom, ThreadExportSource, ThreadExportTarget
 from mindroom.thread_export.projected_history import (
     ProjectedThreadReader,
-    ThreadExportIncompleteError,
+    _ThreadExportIncompleteError,
     export_conversation_reader,
     fetch_projected_thread_history,
 )
+from mindroom.thread_export.service import export_threads_to_sources
 from mindroom.tool_system.events import ToolTraceEntry, build_tool_trace_content, tool_markers_out_of_text
-from tests.conftest import (
+from tests.journal_membership_helpers import admit_room_membership
+from tests.runtime_fixture_helpers import (
     TEST_ACCESS_TOKEN,
     FakeMediaResponse,
     make_matrix_client_mock,
     runtime_paths_for,
     serve_media_download,
 )
-from tests.journal_membership_helpers import admit_room_membership
 from tests.thread_export_helpers import thread_export_config
 from tests.tool_position_helpers import _SHELL, _marked
 
@@ -61,7 +63,7 @@ if TYPE_CHECKING:
 
     from nio.api import RelationshipType
 
-    from mindroom.event_journal import EventJournalStore, PrincipalStore
+    from mindroom.event_journal.store import EventJournalStore, PrincipalStore
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.thread_export.execution import ExportedThreads
 
@@ -802,7 +804,7 @@ async def test_a_thread_fails_as_too_large_once_it_holds_twice_the_read_cap(
     monkeypatch.setattr(projected_history, "MAX_READ_BYTES", held * 2 // 3)
     assert len(await export(reader, page_messages=3)) == 12
     monkeypatch.setattr(projected_history, "MAX_READ_BYTES", held // 3)
-    with pytest.raises(ThreadExportIncompleteError, match="too large to export"):
+    with pytest.raises(_ThreadExportIncompleteError, match="too large to export"):
         await export(reader, page_messages=3)
 
 
@@ -1069,7 +1071,7 @@ async def test_a_thread_hydration_could_not_finish_fails_rather_than_exporting_a
     # The bound the prompt path carries, set low enough that this thread trips it.
     projection.reader.hydrator.prompt_window_messages = 2
 
-    with pytest.raises(ThreadExportIncompleteError, match="rather than to its start"):
+    with pytest.raises(_ThreadExportIncompleteError, match="rather than to its start"):
         await export(projection)
 
 

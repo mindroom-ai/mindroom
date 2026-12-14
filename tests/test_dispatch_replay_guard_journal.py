@@ -32,9 +32,9 @@ from mindroom.constants import SOURCE_KIND_KEY, VISIBLE_ROUTER_VOICE_ECHO_KEY
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_replay_guard import has_newer_unresponded_in_thread, has_newer_unresponded_journal_thread_event
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, source_kind_from_content
-from mindroom.event_journal import EventKind, JournalEvent
+from mindroom.event_journal.models import EventKind, JournalEvent
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
-from tests.conftest import make_ingress_facts
+from tests.support.turn_inputs import make_ingress_facts
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping
@@ -70,7 +70,7 @@ def _classify(
     )
 
 
-async def _for_bob(_event_id: str, source: Mapping[str, object]) -> bool:
+async def _for_bob(_event_id: str, source: Mapping[str, object], _facts: IngressFacts) -> bool:
     """Stand in for the agent's mention check: a message that opens with ``@bob`` is for Bob alone."""
     content = source.get("content")
     return isinstance(content, dict) and str(content.get("body", "")).startswith("@bob")
@@ -169,6 +169,7 @@ async def _guard(
         classify=lambda sender, source: _classify(sender, source, requester_for=requester_for),
         is_handled=AsyncMock(side_effect=lambda event_ids: frozenset(event_ids) & frozenset(handled_event_ids)),
         for_another_participant=_for_bob,
+        has_command_claim=AsyncMock(return_value=False),
         logger=structlog.get_logger("test"),
         # ``Any`` only to satisfy the structlog stub's bound-logger type.
     )  # type: ignore[no-any-return]
@@ -218,6 +219,7 @@ async def test_history_and_journal_share_requester_turn_eligibility(
         classify=_classify,
         is_handled=AsyncMock(side_effect=lambda event_ids: frozenset(event_ids) if handled else frozenset()),
         for_another_participant=_for_bob,
+        has_command_claim=AsyncMock(return_value=False),
         logger=structlog.get_logger("test"),
     )
     from_journal = await _guard(

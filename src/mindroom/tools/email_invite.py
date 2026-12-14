@@ -10,6 +10,8 @@ from mindroom.tool_system.registration import register_tool_with_metadata
 if TYPE_CHECKING:
     from mindroom.custom_tools.email_invite import EmailInviteTools
 
+__all__ = ["email_invite_tools"]
+
 
 @register_tool_with_metadata(
     name="email_invite",

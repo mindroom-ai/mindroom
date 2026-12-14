@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from mindroom.desktop.accessibility import InputDestination
 from mindroom.desktop.gui_actions import execute_fallback_control, execute_semantic_control
 from mindroom.desktop.protocol import DesktopProtocolError
 from tests.desktop_helpers import APP_ID, FakeProvider, _command
@@ -14,6 +15,7 @@ from tests.desktop_helpers import APP_ID, FakeProvider, _command
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
+_DESTINATION = InputDestination(APP_ID, "state-1")
 _TARGET = {"app": APP_ID, "state_id": "state-1"}
 
 
@@ -43,7 +45,7 @@ async def test_semantic_actions_reach_the_provider_with_their_exact_target(
     """Each semantic action becomes one provider call on the observed app state and element."""
     provider = FakeProvider()
     command = _command(action, parameters={**_TARGET, **parameters})
-    await execute_semantic_control(provider, command, app_id=APP_ID, state_id="state-1")
+    await execute_semantic_control(provider, command, destination=_DESTINATION)
     assert provider.calls == [call]
 
 
@@ -56,17 +58,20 @@ async def test_semantic_actions_reach_the_provider_with_their_exact_target(
         (
             "double_click",
             {"x": 10, "y": 20},
-            ("double_click", {"app_id": APP_ID, "state_id": "state-1", "x": 10, "y": 20, "button": "left"}),
+            ("double_click", {"destination": _DESTINATION, "x": 10, "y": 20, "button": "left"}),
         ),
-        ("hover", {"x": 10, "y": 20}, ("hover", {"app_id": APP_ID, "state_id": "state-1", "x": 10, "y": 20})),
+        (
+            "hover",
+            {"x": 10, "y": 20},
+            ("hover", {"destination": _DESTINATION, "x": 10, "y": 20}),
+        ),
         (
             "drag",
             {"start_x": 1, "start_y": 2, "end_x": 3, "end_y": 4},
             (
                 "drag",
                 {
-                    "app_id": APP_ID,
-                    "state_id": "state-1",
+                    "destination": _DESTINATION,
                     "start_x": 1,
                     "start_y": 2,
                     "end_x": 3,
@@ -90,7 +95,7 @@ async def test_fallback_inputs_reach_the_provider_with_their_defaults(
     """Each pointer, text, scroll, or key-chord input becomes one provider call, with its documented defaults."""
     provider = FakeProvider()
     command = _command(action, parameters={**_TARGET, **parameters})
-    await execute_fallback_control(provider, command, app_id=APP_ID, state_id="state-1")
+    await execute_fallback_control(provider, command, destination=_DESTINATION)
     assert provider.calls == [call]
 
 
@@ -99,12 +104,12 @@ async def test_empty_semantic_value_is_allowed_but_shortcut_chords_are_rejected(
     """Clearing a field is supported, while a global keyboard shortcut is rejected before the provider sees it."""
     provider = FakeProvider()
     set_value = _command("set_value", parameters={**_TARGET, "element_index": 0, "value": ""})
-    await execute_semantic_control(provider, set_value, app_id=APP_ID, state_id="state-1")
+    await execute_semantic_control(provider, set_value, destination=_DESTINATION)
     assert ("set_value", (APP_ID, "state-1", 0, "")) in provider.calls
 
     keypress = _command("keypress", parameters={**_TARGET, "keys": ["command", "tab"]})
     with pytest.raises(DesktopProtocolError, match="not allowed"):
-        await execute_fallback_control(provider, keypress, app_id=APP_ID, state_id="state-1")
+        await execute_fallback_control(provider, keypress, destination=_DESTINATION)
     assert all(call[0] != "keypress" for call in provider.calls)
 
 
@@ -121,7 +126,7 @@ async def test_keypress_requires_a_list_of_key_names(keys: object, error: str) -
     provider = FakeProvider()
     command = _command("keypress", parameters={**_TARGET, "keys": keys})
     with pytest.raises(DesktopProtocolError, match=f"^{re.escape(error)}$"):
-        await execute_fallback_control(provider, command, app_id=APP_ID, state_id="state-1")
+        await execute_fallback_control(provider, command, destination=_DESTINATION)
     assert provider.calls == []
 
 
@@ -168,5 +173,65 @@ async def test_app_inputs_reject_unrelated_malformed_or_misrouted_commands(
     provider = FakeProvider()
     command = _command(action, parameters={**_TARGET, **parameters})
     with pytest.raises(DesktopProtocolError, match=f"^{re.escape(error)}$"):
-        await run(provider, command, app_id=APP_ID, state_id="state-1")
+        await run(provider, command, destination=_DESTINATION)
     assert provider.calls == []
+
+
+@pytest.mark.asyncio
+async def test_helper_boundary_normalizes_defaults_and_rejects_unresolved_element_ref() -> None:
+    """Helper boundary applies shared defaults, strips default click options, and rejects unresolved element_ref."""
+    provider = FakeProvider()
+    await execute_semantic_control(
+        provider,
+        _command(
+            "click_element",
+            parameters={**_TARGET, "element_index": 0, "click_count": 1, "modifiers": []},
+        ),
+        destination=_DESTINATION,
+    )
+    await execute_semantic_control(
+        provider,
+        _command("scroll_element", parameters={**_TARGET, "element_index": 2, "direction": "down"}),
+        destination=_DESTINATION,
+    )
+    await execute_fallback_control(
+        provider,
+        _command("click", parameters={**_TARGET, "x": 10, "y": 20, "click_count": 1, "modifiers": []}),
+        destination=_DESTINATION,
+    )
+    await execute_fallback_control(
+        provider,
+        _command("scroll", parameters={**_TARGET, "element_index": 2}),
+        destination=_DESTINATION,
+    )
+    await execute_fallback_control(
+        provider,
+        _command("scroll", parameters={**_TARGET, "element_index": 2, "direction": "up"}),
+        destination=_DESTINATION,
+    )
+    await execute_fallback_control(
+        provider,
+        _command("scroll", parameters={**_TARGET, "direction": "down"}),
+        destination=_DESTINATION,
+    )
+    assert provider.calls == [
+        ("click_element", (APP_ID, "state-1", 0)),
+        ("scroll_element", (APP_ID, "state-1", 2, "down", 1)),
+        ("click", (APP_ID, "state-1", 10, 20, "left")),
+        ("scroll", (APP_ID, "state-1", None, 1, 2)),
+        ("scroll", (APP_ID, "state-1", "up", 1, 2)),
+        ("scroll", (APP_ID, "state-1", "down", 1, None, None)),
+    ]
+
+    with pytest.raises(DesktopProtocolError, match=r"^Unexpected desktop parameters: element_ref\.$"):
+        await execute_semantic_control(
+            provider,
+            _command("click_element", parameters={**_TARGET, "element_ref": "ref-0"}),
+            destination=_DESTINATION,
+        )
+    with pytest.raises(DesktopProtocolError, match=r"^Unexpected desktop parameters: element_ref\.$"):
+        await execute_fallback_control(
+            provider,
+            _command("scroll", parameters={**_TARGET, "element_ref": "ref-0"}),
+            destination=_DESTINATION,
+        )

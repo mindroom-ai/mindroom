@@ -11,18 +11,54 @@ from mindroom.tool_system.worker_routing import parse_tool_execution_identity_pa
 from mindroom.workers.models import WorkerSandboxConfig
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Mapping, Sequence
+    from collections.abc import Collection, Mapping
 
     from mindroom.agent_modes import AgentMode
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.llm.runs import RunRecord, RunRequirement
-    from mindroom.llm.usage import RunMetrics
     from mindroom.tool_jobs.runtime import JobSpec, ToolJobRuntime
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.workers.models import ScriptResourceProfileName
+
+__all__ = [
+    "APPROVAL_TOOLKITS_KEY",
+    "CONTINUE_SUBAGENT",
+    "DELEGATE_TOOLKIT_FUNCTIONS",
+    "DELEGATION_FUNCTIONS",
+    "DELEGATION_STATE_KEY",
+    "RESTART_INTERRUPTION_REASON",
+    "RUN_SUBAGENT",
+    "SPENT_RUNS_KEY",
+    "STEER_SUBAGENT",
+    "TERMINAL_CHILD_STATUSES",
+    "ChildResponseRunner",
+    "DelegationChild",
+    "DelegationExecutor",
+    "DelegationHookState",
+    "DelegationPendingTool",
+    "DelegationState",
+    "DelegationTerminalStatus",
+    "DirectChildResponseRunner",
+    "PersonaSourceKind",
+    "SubagentPersona",
+    "caller_tool_call_id",
+    "child_call_id",
+    "child_card_id",
+    "child_execution_identity",
+    "child_scope",
+    "delegation_card_id",
+    "display_title",
+    "interrupted_by_restart",
+    "is_delegate_toolkit_function",
+    "is_delegation_function",
+    "member_call_id",
+    "member_delegation_card",
+    "member_slot_id",
+    "pending_call_slot",
+]
 
 DELEGATION_STATE_KEY = "mindroom_delegation"
 
@@ -194,6 +230,12 @@ class DelegationChild:
     # What the settled turn cost: its own priced usage plus that of the subagent turns it received, None while unsettled
     # or when none of it used a priced model. The turn that receives the child's result adds it to its reply's.
     cost_usd: float | None = None
+    # LEGACY_COMPAT: Child snapshots written before own spend carried a completeness flag.
+    # Legacy format: DelegationChild snapshots without own_cost_unknown, through the release preceding Plugin API 1.46.
+    # Last legacy release: v2026.12.2; the next release writes the field.
+    # Handling: Keep their original priced amount and any known incompleteness from subagents_cost_unknown.
+    # Coverage: tests/test_subagent_reply_cost.py::test_a_child_snapshot_keeps_its_cost_and_one_saved_without_it_reads_as_unknown.
+    own_cost_unknown: bool = False
     # What the subagent turns whose results the turn received cost so far, across its pauses, None for none of known cost.
     subagents_cost_usd: float | None = None
     # LEGACY_COMPAT: Delegation child snapshots stored before a child kept that a subagent's cost was unknown.
@@ -239,12 +281,63 @@ class DelegationChild:
     workflow_run_id: str | None = None
     workflow_node_key: str | None = None
     workflow_generation: int | None = None
+    # Defaults also read snapshots written before per-turn cost limits existed.
+    max_cost_usd: float | None = None
+    node_timeout_seconds: float | None = None
+    budget_stopped: bool = False
+    budget_status: dict[str, float | bool | str | None] | None = None
+    runtime_facts: dict[str, int | float | str] = field(default_factory=dict)
+
+    @property
+    def runtime_summary(self) -> dict[str, object]:
+        """Facts for the tool result, independent of what the child wrote."""
+        return {
+            "status": self.status,
+            **self.runtime_facts,
+            **({"cost_usd": self.cost_usd} if self.cost_usd is not None else {}),
+            **({"cost_unknown": True} if self.cost_unknown else {}),
+            **({"budget_stopped": True} if self.budget_stopped else {}),
+        }
+
+    @property
+    def workflow_branch(self) -> tuple[str, str, int] | None:
+        """Identify a workflow node generation, shared by its schema correction attempts."""
+        if (
+            self.workflow_run_id is not None
+            and self.workflow_node_key is not None
+            and self.workflow_generation is not None
+        ):
+            return self.workflow_run_id, self.workflow_node_key, self.workflow_generation
+        return None
+
+    def adopt_retained_attempt(self, retained: DelegationChild) -> None:
+        """Reconcile attempt identity within one delegation turn, never across follow-ups sharing its subagent_id."""
+        if retained.delegation_id != self.delegation_id:
+            msg = "Cannot adopt a retained attempt from a different delegation turn"
+            raise ValueError(msg)
+        self.run_id = retained.run_id
+        self.model_name = retained.model_name
+        self.requested_model_name = retained.requested_model_name
+        self.budget_stopped |= retained.budget_stopped
+        if retained.budget_status is not None:
+            self.budget_status = retained.budget_status
+
+    def retained_own_cost(self, recovered: float | None = None) -> float | None:
+        """Floor incomplete own spend at the retained inclusive cost minus its separate receipts."""
+        if self.cost_usd is None and recovered is None:
+            return None
+        return max(recovered or 0.0, (self.cost_usd or 0.0) - (self.subagents_cost_usd or 0.0), 0.0)
+
+    @property
+    def cost_unknown(self) -> bool:
+        """Whether this turn or one of its received children has incomplete spend."""
+        return self.own_cost_unknown or self.subagents_cost_unknown
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> DelegationChild:
         """Read a snapshot written by ``dataclasses.asdict``; ``legacy_snapshots`` rewrites older ones at startup.
 
-        The worker fields are defaulted on the model instead (see their ``LEGACY_COMPAT`` marker).
+        The worker fields (see ``LEGACY_COMPAT``) and the cost-limit fields default on the model when absent.
         """
         fields: dict[str, Any] = dict(data)
         persona = fields.pop("persona")
@@ -447,11 +540,11 @@ class ChildResponseRunner(Protocol):
         config: Config,
         runtime_paths: RuntimePaths,
         refresh_scheduler: KnowledgeRefreshScheduler | None,
-        prior_usage: Mapping[str, RunMetrics] | None = None,
+        predecessor: RunRecord | None = None,
     ) -> str:
         """Execute a child response in its retained scope, reporting exact run IDs.
 
-        ``prior_usage`` is the usage of the child's turn before this response, by run id, which its runs' records carry.
+        ``predecessor`` is the resumed run whose model switch starts a replacement response.
         """
         ...
 
@@ -469,7 +562,6 @@ class DirectChildResponseRunner(Protocol):
         refresh_scheduler: KnowledgeRefreshScheduler | None,
         supports_native_tool_approval: bool = True,
         approval_config: Config | None = None,
-        prior_usage: Mapping[str, RunMetrics] | None = None,
     ) -> str:
         """Execute the child response in its retained scope with the supplied approval policy."""
         ...
@@ -492,9 +584,6 @@ class _DelegationJobBuilder(Protocol):
         config: Config,
         runtime_paths: RuntimePaths,
         refresh_scheduler: KnowledgeRefreshScheduler | None,
-        prompt: str | None = None,
-        paused: tuple[RunRecord, Sequence[Sequence[str]]] | None = None,
-        receipts: Mapping[str, float] | None = None,
     ) -> JobSpec | str:
         """Return the job or explain why the prepared call cannot run."""
         ...

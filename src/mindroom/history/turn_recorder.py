@@ -19,6 +19,8 @@ if TYPE_CHECKING:
     from mindroom.run_telemetry import TurnTelemetry
     from mindroom.tool_system.events import ToolTraceEntry
 
+__all__ = ["TurnRecorder"]
+
 type _TurnOutcome = Literal["pending", "completed", "skipped", "suspended", "interrupted"]
 
 
@@ -38,12 +40,14 @@ class TurnRecorder:
     completed_tools: list[ToolTraceEntry] = field(default_factory=list)
     interrupted_tools: list[ToolTraceEntry] = field(default_factory=list)
     outcome: _TurnOutcome = "pending"
+    model_call_limit_reached: bool = False
     original_status: RunStatus | None = None
     # Tool calls a mid-turn compaction folded into its summary; an interrupted record leaves these calls out. The stored
     # folds name the attempt that made them, so only this set knows the folds of the turn's earlier attempts.
     folded_tool_call_ids: set[str] = field(default_factory=set)
     # The input around the prompt that an interrupted turn's run stores, which its record keeps.
     turn_input: TurnInput = NO_TURN_INPUT
+    prompt_folded: bool = False
 
     telemetry: TurnTelemetry | None = field(default=None, repr=False)
 
@@ -53,9 +57,10 @@ class TurnRecorder:
         self.user_message_is_structured = user_message_is_structured
         self.run_metadata = dict(run_metadata)
 
-    def record_folded_tool_calls(self, tool_call_ids: Iterable[str]) -> None:
-        """Remember tool calls a mid-turn compaction folded, so an interrupted record keeps only the work after it."""
+    def record_folded_tool_calls(self, tool_call_ids: Iterable[str], *, prompt_folded: bool = False) -> None:
+        """Remember which calls and whether the wake prompt were already summarized."""
         self.folded_tool_call_ids.update(tool_call_ids)
+        self.prompt_folded |= prompt_folded
 
     def record_completed(
         self,
@@ -64,10 +69,12 @@ class TurnRecorder:
         run_metadata: Mapping[str, Any] | None,
         assistant_text: str,
         completed_tools: Sequence[ToolTraceEntry],
+        model_call_limit_reached: bool = False,
     ) -> None:
-        """Record a turn that completed."""
+        """Record a turn that completed, including when its request budget ends it early."""
         self._record(run_id, run_metadata, assistant_text, completed_tools, ())
         self.outcome = "completed"
+        self.model_call_limit_reached = model_call_limit_reached
 
     def record_interrupted(
         self,
@@ -125,4 +132,5 @@ class TurnRecorder:
             original_status=self.original_status or RunStatus.cancelled,
             folded_tool_call_ids=self.folded_tool_call_ids,
             turn_input=self.turn_input,
+            prompt_folded=self.prompt_folded,
         )

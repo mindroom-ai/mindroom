@@ -33,12 +33,12 @@ from mindroom.embeddings.openai_embedder import OpenAIEmbedder
 from mindroom.knowledge.index_metadata import load_publication
 from mindroom.knowledge.refresh_worker import _refresh_knowledge_binding
 from mindroom.knowledge.registry import published_index_storage_path, resolve_published_index_key
-from mindroom.knowledge.utils import resolve_agent_knowledge_access
+from mindroom.knowledge.utils import _resolve_agent_knowledge_access
 from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
 from tests.agno_parity.golden_files import sorted_keys
 from tests.agno_parity.knowledge_vectors import parity_vector
-from tests.conftest import bind_runtime_paths, test_runtime_paths
 from tests.providers.golden_support import hide_provider_environment
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -312,7 +312,7 @@ async def regenerated_search(root: Path, embedder: ParityEmbedder) -> dict[str, 
     searches: list[dict[str, Any]] = []
     for search in golden["searches"]:
         embedder.failing = search.get("embedding_fails", False)
-        handle = resolve_agent_knowledge_access(search["agent"], config, runtime_paths).knowledge
+        handle = _resolve_agent_knowledge_access(search["agent"], config, runtime_paths).knowledge
         assert handle is not None
         output = await _search_tool_output(handle, search["query"])
         found = (

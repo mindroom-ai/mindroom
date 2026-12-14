@@ -5,13 +5,14 @@ from __future__ import annotations
 from collections.abc import Generator  # noqa: TC003
 from dataclasses import replace
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 
-from mindroom.ai import _memory_conversation, ai_response
+from mindroom.ai import _memory_conversation, _prepare_agent_and_prompt, ai_response
 from mindroom.config.agent import AgentConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
@@ -19,15 +20,19 @@ from mindroom.delegation.personas import _inline_persona
 from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.types import HistoryScope, ScopeSummary
-from mindroom.hooks import render_transient_context
+from mindroom.hooks.enrichment import render_transient_context
 from mindroom.llm.prompt_cache import PromptCachePolicy
-from mindroom.memory import ConversationRef, MemoryPromptParts, entrypoint_snapshot_path
+from mindroom.memory.contracts import MemoryPolicyError
+from mindroom.memory.entrypoint_snapshots import ConversationRef, entrypoint_snapshot_path
+from mindroom.memory.functions import MemoryPromptParts, search_agent_memories
 from mindroom.providers.identity import model_identity
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
-from tests.conftest import install_model_providers, make_turn_context
+from mindroom.tool_system.worker_routing import agent_workspace_root_path
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.identity_helpers import persist_entity_accounts
+from tests.memory_plugin_support import memory_provider, memory_turn
+from tests.support.turn_mocks import install_model_providers, make_turn_context
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -126,6 +131,45 @@ class TestMemoryIntegration:
         assert transient.is_turn_context is True
 
         # Note: Memory storage now happens at the bot level, not in ai_response
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("backend", ["mem0", "file"])
+    async def test_turn_replies_when_embedding_policy_blocks_memory_recall(
+        self,
+        backend: Literal["mem0", "file"],
+        model: ScriptedModel,
+        tmp_path: Path,
+        config: Config,
+    ) -> None:
+        """A policy denial reaches the turn as context, not as a failed reply."""
+        config.memory.backend = backend
+        config.memory.search.mode = "semantic"
+        config.ai_policy = AIPolicyConfig(default="any", purposes={"embedding": []})
+        runtime_paths = self._runtime_paths(tmp_path)
+        persist_entity_accounts(config, runtime_paths)
+        query = "Atlas ships Friday"
+        if backend == "file":
+            daily = agent_workspace_root_path(tmp_path, "general") / "memory" / "daily.md"
+            daily.parent.mkdir(parents=True)
+            daily.write_text(f"{query}\n", encoding="utf-8")
+
+        outcome = await search_agent_memories(query, "general", config, runtime_paths)
+        assert outcome.degraded_reason == "memory.embedder is blocked for embedding (accepted tags: none)."
+        assert [hit["memory"] for hit in outcome.results] == ([query] if backend == "file" else [])
+
+        response = await ai_response(
+            replace(make_turn_context("general", session_id="session"), prompt=query),
+            runtime_paths,
+            config,
+        )
+
+        assert response.text == "Test response"
+        [request] = model.requests
+        [notice] = [message.content for message in request.messages if message.is_turn_context]
+        assert isinstance(notice, str)
+        assert f"Semantic memory search is unavailable this turn ({outcome.degraded_reason})" in notice
+        if backend == "file":
+            assert query in notice
 
     @pytest.mark.asyncio
     @pytest.mark.usefixtures("model")
@@ -273,33 +317,39 @@ def test_memory_conversation_skips_turns_without_a_cached_system_prompt_to_keep(
     )
 
     provider = ScriptedModel([])
-    snapshot = _memory_conversation(ctx, config, scope_context, provider=provider)
+    paths = TestMemoryIntegration._runtime_paths(tmp_path)
+    snapshot = _memory_conversation(ctx, config, paths, scope_context, provider=provider)
     assert snapshot is not None
     assert snapshot.compaction == ("Earlier work.", None)
     assert snapshot.snapshot == entrypoint_snapshot_path(database, "thread")
     assert snapshot.cache_policy == provider.capabilities.prompt_cache
     routed = replace(provider, model_params={"prompt_cache_key": "new routing key"})
-    switched = _memory_conversation(ctx, config, scope_context, provider=routed)
+    switched = _memory_conversation(ctx, config, paths, scope_context, provider=routed)
     assert switched is not None
+    assert snapshot.route_key == provider.cache_route_key
+    assert switched.route_key == routed.cache_route_key
     assert switched.route_key != snapshot.route_key
     disabled = replace(
         provider,
         identity=model_identity(config.models["default"]),
         capabilities=replace(provider.capabilities, prompt_cache=None),
     )
-    assert _memory_conversation(ctx, config, scope_context, provider=disabled) is None
+    assert _memory_conversation(ctx, config, paths, scope_context, provider=disabled) is None
     # Claude Code cannot fork a prompt cache, but its live process can reuse a stable system prompt.
     cli = replace(disabled, identity=model_identity(ModelConfig(provider="claude_code", id="claude-sonnet-5-5")))
-    cli_snapshot = _memory_conversation(ctx, config, scope_context, provider=cli)
+    cli_snapshot = _memory_conversation(ctx, config, paths, scope_context, provider=cli)
     assert cli_snapshot is not None
     assert cli_snapshot.cache_policy == PromptCachePolicy(warm_ttl_seconds=240.0, cold_ttl_seconds=1800.0)
-    assert _memory_conversation(ctx, mem0, scope_context, provider=provider) is None
-    assert _memory_conversation(replace(ctx, agent_mode="minimal"), config, scope_context, provider=provider) is None
-    assert _memory_conversation(ctx, limited, scope_context, provider=provider) is None
+    assert _memory_conversation(ctx, mem0, paths, scope_context, provider=provider) is None
+    assert (
+        _memory_conversation(replace(ctx, agent_mode="minimal"), config, paths, scope_context, provider=provider)
+        is None
+    )
+    assert _memory_conversation(ctx, limited, paths, scope_context, provider=provider) is None
     scheduled = replace(ctx, scheduled_history_budget=ScheduledHistoryBudget(limit=0, source_event_id="$schedule"))
-    assert _memory_conversation(scheduled, config, scope_context, provider=provider) is None
+    assert _memory_conversation(scheduled, config, paths, scope_context, provider=provider) is None
     persona = replace(ctx, persona=_inline_persona("You are a reviewer.", None, None, None))
-    assert _memory_conversation(persona, config, scope_context, provider=provider) is None
+    assert _memory_conversation(persona, config, paths, scope_context, provider=provider) is None
     # Compaction nobody configured never runs on its own, so a long conversation drops its oldest runs instead.
     unauthored = Config(
         agents={"general": AgentConfig(display_name="General")},
@@ -307,4 +357,26 @@ def test_memory_conversation_skips_turns_without_a_cached_system_prompt_to_keep(
         models={"default": ModelConfig(provider="openai", id="test-model")},
         memory={"backend": "file"},
     )
-    assert _memory_conversation(ctx, unauthored, scope_context, provider=provider) is None
+    assert _memory_conversation(ctx, unauthored, paths, scope_context, provider=provider) is None
+
+
+@pytest.mark.asyncio
+async def test_denied_recall_never_calls_model_or_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A refused plugin recall aborts preparation, not just the memory branch."""
+    model = ScriptedModel([answer("unexpected")])
+    install_model_providers(monkeypatch, {"default": model})
+    async with memory_turn(tmp_path) as turn:
+        memory_provider(turn.plugins).failure = MemoryPolicyError()
+        with (
+            patch("mindroom.memory._backend.create_memory_instance") as fallback,
+            pytest.raises(MemoryPolicyError),
+        ):
+            await _prepare_agent_and_prompt(
+                replace(make_turn_context("general"), prompt="hello"),
+                config=turn.config,
+                runtime_paths=turn.runtime_paths,
+                scope_context=None,
+                current_event_id=None,
+            )
+        fallback.assert_not_called()
+        assert not model.requests

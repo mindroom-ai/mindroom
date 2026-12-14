@@ -12,7 +12,7 @@ import pytest
 
 import mindroom.ai as ai_module
 import mindroom.knowledge.utils as knowledge_utils
-import mindroom.memory._file_backend as file_backend_module
+import mindroom.memory.file_backend as file_backend_module
 from mindroom.agent_loop.build import AgentBuild, AgentSurface
 from mindroom.agent_loop.prompt import PromptSpec
 from mindroom.agent_loop.spec import AgentSpec
@@ -22,22 +22,21 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.execution_preparation import _PreparedExecutionContext
 from mindroom.history.request_messages import TurnMessages
 from mindroom.history.types import PreparedHistoryState
-from mindroom.hooks import render_transient_context
+from mindroom.hooks.enrichment import render_transient_context
+from mindroom.knowledge.availability import KnowledgeAvailability
 from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
+from mindroom.knowledge.registry import PublishedIndexResolution, get_published_index
 from mindroom.llm.messages import Message, system_text
 from mindroom.llm.provider import ModelRequest
-from mindroom.memory import MemoryPromptParts
-from mindroom.memory._file_backend import FileMemoryBackend
+from mindroom.memory.file_backend import FileMemoryBackend
+from mindroom.memory.functions import MemoryPromptParts
 from mindroom.timing import DispatchPipelineTiming
-from tests.conftest import (
-    bind_runtime_paths,
-    install_model_providers,
-    make_turn_context,
-    prepare_agent_and_prompt_for_test,
-    test_runtime_paths,
-)
 from tests.fakes.scripted_model import ScriptedModel
 from tests.history_helpers import replay_settings
+from tests.memory_test_support import memory_context
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
+from tests.support.turn_mocks import install_model_providers, make_turn_context
+from tests.support.turn_preparation import prepare_agent_and_prompt_for_test
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -64,19 +63,19 @@ async def test_agent_knowledge_lookup_runs_off_event_loop(
     loop_thread_id = threading.get_ident()
     schedule_thread_ids: list[int] = []
 
-    def gated_lookup(*_args: object, **_kwargs: object) -> knowledge_utils.PublishedIndexResolution:
+    def gated_lookup(*_args: object, **_kwargs: object) -> PublishedIndexResolution:
         lookup_started.set()
         assert threading.get_ident() != loop_thread_id
         if not gate.wait(5.0):
             msg = "timed out waiting to release published-index lookup"
             raise TimeoutError(msg)
-        return knowledge_utils.get_published_index("docs", config=config, runtime_paths=test_runtime_paths(tmp_path))
+        return get_published_index("docs", config=config, runtime_paths=test_runtime_paths(tmp_path))
 
     def record_refresh_schedule(
         *_args: object,
-        availability: knowledge_utils.KnowledgeAvailability,
+        availability: KnowledgeAvailability,
         **_kwargs: object,
-    ) -> knowledge_utils.KnowledgeAvailability:
+    ) -> KnowledgeAvailability:
         schedule_thread_ids.append(threading.get_ident())
         return availability
 
@@ -110,7 +109,7 @@ async def test_agent_knowledge_lookup_runs_off_event_loop(
 
     resolution = await resolve_task
     assert resolution.knowledge is None
-    assert resolution.unavailable["docs"].availability is knowledge_utils.KnowledgeAvailability.INITIALIZING
+    assert resolution.unavailable["docs"].availability is KnowledgeAvailability.INITIALIZING
     assert resolution.unavailable["docs"].search_available is False
     assert schedule_thread_ids == [loop_thread_id]
 
@@ -171,13 +170,13 @@ async def test_knowledge_base_lookup_runs_off_event_loop(
     lookup_started = threading.Event()
     loop_thread_id = threading.get_ident()
 
-    def gated_lookup(*_args: object, **_kwargs: object) -> knowledge_utils.PublishedIndexResolution:
+    def gated_lookup(*_args: object, **_kwargs: object) -> PublishedIndexResolution:
         lookup_started.set()
         assert threading.get_ident() != loop_thread_id
         if not gate.wait(5.0):
             msg = "timed out waiting to release direct published-index lookup"
             raise TimeoutError(msg)
-        return knowledge_utils.get_published_index("docs", config=config, runtime_paths=test_runtime_paths(tmp_path))
+        return get_published_index("docs", config=config, runtime_paths=test_runtime_paths(tmp_path))
 
     monkeypatch.setattr(knowledge_utils, "_lookup_knowledge_for_base", gated_lookup)
     config = Config.model_validate(
@@ -201,7 +200,7 @@ async def test_knowledge_base_lookup_runs_off_event_loop(
 
     resolution = await resolve_task
     assert resolution.knowledge is None
-    assert resolution.availability is knowledge_utils.KnowledgeAvailability.INITIALIZING
+    assert resolution.availability is KnowledgeAvailability.INITIALIZING
 
 
 def _prompt_preparation_config(memory_backend: str = "mem0") -> Config:
@@ -627,6 +626,37 @@ async def test_parallel_file_prompt_matches_sequential_output_and_bookkeeping(
 
 
 @pytest.mark.asyncio
+async def test_file_memory_entrypoint_cancellation_drains_the_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even a direct adapter call drains its scoped file read off the event loop."""
+    config = bind_runtime_paths(_prompt_preparation_config("file"), test_runtime_paths(tmp_path))
+    started, release = threading.Event(), threading.Event()
+    loop_thread = threading.get_ident()
+
+    def blocked_read(_scope: object) -> None:
+        assert threading.get_ident() != loop_thread
+        started.set()
+        assert release.wait(timeout=5)
+
+    monkeypatch.setattr(file_backend_module, "_load_scope_entrypoint_context", blocked_read)
+    task = asyncio.create_task(
+        FileMemoryBackend().load_entrypoint_context(memory_context(config, "general", "load_entrypoint_context")),
+    )
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        task.cancel()
+        await _assert_loop_heartbeats_while_pending(task)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_file_memory_keyword_search_runs_off_event_loop(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -652,9 +682,9 @@ async def test_file_memory_keyword_search_runs_off_event_loop(
         return []
 
     monkeypatch.setattr(file_backend_module, "_agent_keyword_results", gated_scan)
-    backend = FileMemoryBackend(runtime_paths)
+    backend = FileMemoryBackend()
     search_task = asyncio.get_running_loop().create_task(
-        backend.search("query", "general", config, limit=5),
+        backend.search(memory_context(config, "general", "search"), "query", limit=5),
     )
     await asyncio.to_thread(scan_started.wait, 5.0)
 

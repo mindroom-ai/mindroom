@@ -13,24 +13,32 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.automations.steps import is_automation_hook_source
-from mindroom.constants import HOOK_SOURCE_RUN_METADATA_KEY, TURN_INTENT_RUN_METADATA_KEY
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
-from mindroom.history.run_checkpoint import STOPPED_BY_USER_NOTE, is_recovered_run
+from mindroom.history.run_checkpoint import FAILED_TURN_NOTE, STOPPED_BY_USER_NOTE, is_recovered_run
 from mindroom.history.run_visibility import is_model_history_visible_run
 from mindroom.history.summary_message import is_compaction_summary
 from mindroom.hooks.enrichment import strip_enrichment_blocks
-from mindroom.llm.messages import (
-    Message,
-    MessageMeta,
-    is_media_follow_up,
-    is_parent_steering_message,
-    is_queued_notice_message,
-)
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import Message, is_consumable_runtime_event, is_media_follow_up, is_queued_notice_message
 from mindroom.prompt_message_tags import parse_msg_tags
+from mindroom.run_metadata_keys import HOOK_SOURCE_RUN_METADATA_KEY, TURN_INTENT_RUN_METADATA_KEY
 from mindroom.turn_origin import TurnIntent
+from mindroom.turn_restrictions import extract_derived_turn_restrictions
 
 if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord
+
+__all__ = [
+    "Utterance",
+    "is_draft_run",
+    "is_own_thread_message",
+    "one_line",
+    "own_thread_message",
+    "run_requester",
+    "spoken_message",
+    "thread_context_note",
+    "utterances",
+]
 
 
 @dataclass(frozen=True)
@@ -93,6 +101,11 @@ def one_line(text: str) -> str:
     return " ".join(text.split())
 
 
+def is_draft_run(run: AnyRunRecord) -> bool:
+    """Return whether a stored turn ran under tool-free restrictions."""
+    return extract_derived_turn_restrictions(run.metadata or {}).no_tools
+
+
 def run_requester(run: AnyRunRecord) -> str | None:
     """Return the person a stored turn answered."""
     requester = (run.metadata or {}).get("requester_id") or run.user_id
@@ -120,9 +133,9 @@ def utterances(run: AnyRunRecord, *, agent_work: bool = False) -> list[Utterance
     left out entirely, a background job follow-up keeps only its reply, and a run's own compaction summary and the notes
     a turn's preparation added to its thread context are left out.
     A stopped turn's answer, its last message, is a rendered summary that can quote tool calls with their inputs and
-    outputs, so it is left out too; earlier replies its thread context holds stay. A stopped turn stored as its own
-    messages keeps the text its last response showed, without the note of the stop MindRoom ended it with
-    (``STOPPED_BY_USER_NOTE``). ``agent_work`` keeps all of these,
+    outputs, so it is left out too; earlier replies its thread context holds stay. A stopped or failed turn stored
+    as its own messages keeps the text its last response showed, without MindRoom's ending note.
+    ``agent_work`` keeps all of these,
     plus tool calls and results, for a reviewer of how the agent worked. The turn context a run stores
     (``is_turn_context=True``), such as memory results and the approval receipt, is never kept: it is neither
     what was said nor work the agent did.
@@ -135,20 +148,21 @@ def utterances(run: AnyRunRecord, *, agent_work: bool = False) -> list[Utterance
         return []
     runtime_prompt = automation or metadata.get(TURN_INTENT_RUN_METADATA_KEY) == TurnIntent.JOB_FOLLOW_UP
     rendered_answer = run.messages[-1] if run.messages and not agent_work and is_interrupted_replay_run(run) else None
-    stop_ending = run.messages[-1] if run.messages and not agent_work and is_recovered_run(run) else None
+    recovered_ending = run.messages[-1] if run.messages and not agent_work and is_recovered_run(run) else None
     requester = run_requester(run) or "unknown"
     said: list[Utterance] = []
     # The agent's own thread message, which its input carried as a tagged message, is a reply of the agent.
     for message in map(spoken_message, run.messages):
-        if message.is_turn_context:
+        if message.ephemeral or message.is_turn_context:
             continue
         content = message.content if isinstance(message.content, str) else ""
-        if message is stop_ending:
-            content = content.removesuffix(STOPPED_BY_USER_NOTE).rstrip()
+        if message is recovered_ending:
+            note = FAILED_TURN_NOTE if content.endswith(FAILED_TURN_NOTE) else STOPPED_BY_USER_NOTE
+            content = content.removesuffix(note).rstrip()
         mindroom_wrote = (
             runtime_prompt
+            or is_consumable_runtime_event(message)
             or is_queued_notice_message(message)
-            or is_parent_steering_message(message)
             or is_compaction_summary(message)
             or is_media_follow_up(message)
             or _is_thread_context_note(message)

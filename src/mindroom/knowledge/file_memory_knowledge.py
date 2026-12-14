@@ -19,6 +19,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = ["resolve_agent_file_memory_knowledge", "resolve_file_memory_knowledge"]
+
 # The most characters of one memory entry chunk; a longer entry is split into pieces.
 _CHUNK_SIZE = 1200
 _CHUNK_OVERLAP = 0

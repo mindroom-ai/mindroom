@@ -9,16 +9,12 @@ the cached prompt prefix.
 
 from __future__ import annotations
 
-import re
 from typing import Any, Literal
 
-from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT, OPENAI_TOOL_SEARCH_MIN_GPT_VERSION
+from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT
+from mindroom.providers.model_families import parse_openai_gpt_version
 
 __all__ = ["openai_native_tool_search_supported", "request_params_with_deferred_tool_search"]
-
-# A missing minor version counts as .0, so a major-only future release gates native while ``gpt-5`` stays on
-# portable tool search.
-_GPT_VERSION_PATTERN = re.compile(r"gpt-(\d+)(?:\.(\d+))?")
 
 
 def openai_native_tool_search_supported(route: Literal["openai", "codex"], model_id: str, *, base_url: str) -> bool:
@@ -30,11 +26,8 @@ def openai_native_tool_search_supported(route: Literal["openai", "codex"], model
     """
     if route == "openai" and base_url.rstrip("/") != OPENAI_BASE_URL_DEFAULT:
         return False
-    version_match = _GPT_VERSION_PATTERN.search(model_id)
-    if version_match is None:
-        return False
-    version = (int(version_match.group(1)), int(version_match.group(2) or 0))
-    return version >= OPENAI_TOOL_SEARCH_MIN_GPT_VERSION
+    version = parse_openai_gpt_version(model_id)
+    return version is not None and version >= (5, 4)
 
 
 def request_params_with_deferred_tool_search(

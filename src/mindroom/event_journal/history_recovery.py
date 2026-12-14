@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import StrEnum
 
+__all__ = ["HistoryRecoveryOutcome", "HistoryRecoveryState", "RoomHistoryRecovery"]
+
 
 class HistoryRecoveryState(StrEnum):
     """Whether a room's unknown missing interval still needs a proof walk."""

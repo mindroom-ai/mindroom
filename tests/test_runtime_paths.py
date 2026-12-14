@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import copy
+import pickle
+from dataclasses import replace
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 import pytest
@@ -10,8 +14,99 @@ from mindroom import constants
 from mindroom.runtime_env_policy import CONTROL_STATE_PATH_ENV
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Mapping, Sequence
     from pathlib import Path
+
+
+@pytest.mark.parametrize("proxy_input", [False, True], ids=["dict", "mapping-proxy"])
+def test_runtime_paths_snapshots_environment_layers(tmp_path: Path, proxy_input: bool) -> None:
+    """Construction and replace both take ownership of the values behind an env mapping."""
+    process = {"PROCESS_KEY": "original"}
+    dotenv = {"DOTENV_KEY": "file-value"}
+    paths = constants.RuntimePaths(
+        config_path=tmp_path / "config.yaml",
+        config_dir=tmp_path,
+        env_path=tmp_path / ".env",
+        storage_root=tmp_path / "storage",
+        process_env=MappingProxyType(process) if proxy_input else process,
+        env_file_values=MappingProxyType(dotenv) if proxy_input else dotenv,
+    )
+    replacement = {"PROCESS_KEY": "replacement"}
+    updated = replace(paths, process_env=MappingProxyType(replacement) if proxy_input else replacement)
+    original_digest, updated_digest = paths.env_digest, updated.env_digest
+    assert original_digest != updated_digest
+
+    process["PROCESS_KEY"] = dotenv["DOTENV_KEY"] = replacement["PROCESS_KEY"] = "mutated"
+    assert paths.env_value("PROCESS_KEY") == "original"
+    assert updated.env_value("PROCESS_KEY") == "replacement"
+    for snapshot, expected_digest in ((paths, original_digest), (updated, updated_digest)):
+        assert snapshot.env_value("DOTENV_KEY") == "file-value"
+        assert snapshot.env_digest == expected_digest
+        # A new snapshot recomputes the digest from the frozen values, not a cached value.
+        assert replace(snapshot).env_digest == expected_digest
+        with pytest.raises(TypeError):
+            snapshot.process_env["PROCESS_KEY"] = "mutated"
+        with pytest.raises(TypeError):
+            snapshot.env_file_values["DOTENV_KEY"] = "mutated"
+
+
+def test_runtime_paths_pickle_and_copy(tmp_path: Path) -> None:
+    """Pickling and copying preserve frozen environment layers without carrying over cached properties."""
+    paths = constants.RuntimePaths(
+        config_path=tmp_path / "config.yaml",
+        config_dir=tmp_path,
+        env_path=tmp_path / ".env",
+        storage_root=tmp_path / "storage",
+        control_state_root=tmp_path / "control",
+        process_env={"PROCESS_KEY": "original"},
+        env_file_values={"DOTENV_KEY": "file-value"},
+    )
+    digest = paths.env_digest
+    assert paths.env_value("PROCESS_KEY") == "original"
+    state_path = constants.matrix_state_file(paths)
+
+    pickled: list[constants.RuntimePaths] = [
+        pickle.loads(pickle.dumps(paths, protocol))  # noqa: S301
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1)
+    ]
+    for snapshot in (*pickled, copy.deepcopy(paths), copy.copy(paths)):
+        assert snapshot is not paths
+        assert not {"env_digest", "matrix_state_path", "_env_value_cache"}.intersection(vars(snapshot))
+        assert snapshot == paths
+        assert repr(snapshot) == repr(paths)
+        assert snapshot.matrix_state_path == state_path
+        assert snapshot.control_state_root == tmp_path / "control"
+        assert snapshot.process_env == {"PROCESS_KEY": "original"}
+        assert snapshot.env_file_values == {"DOTENV_KEY": "file-value"}
+        assert snapshot.env_digest == digest
+        with pytest.raises(TypeError):
+            snapshot.process_env["PROCESS_KEY"] = "mutated"
+        with pytest.raises(TypeError):
+            snapshot.env_file_values["DOTENV_KEY"] = "mutated"
+
+
+def test_runtime_paths_cache_single_key_resolution_not_the_callers_default(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only single-key reads are memoized, including misses and fallback past a blank process value."""
+    original = constants.resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={})
+    paths = replace(original, process_env={"VALUE": " "}, env_file_values={"VALUE": "dotenv"})
+    resolve = constants.RuntimePaths.plain_env_value
+    lookups: list[Sequence[str]] = []
+
+    def counted(snapshot: constants.RuntimePaths, names: Sequence[str]) -> tuple[str, str] | None:
+        lookups.append(names)
+        return resolve(snapshot, names)
+
+    monkeypatch.setattr(constants.RuntimePaths, "plain_env_value", counted)
+    for _ in range(3):
+        assert paths.env_value("VALUE", default="unused") == "dotenv"
+        assert paths.env_value("MISSING", default="first") == "first"
+        assert paths.env_value("MISSING", default="second") == "second"
+    assert lookups == [("VALUE",), ("MISSING",)]
+    assert paths.plain_env_value_with_source(("VALUE",)) == ("dotenv", "VALUE", "env_file")
+    assert original.env_value("VALUE") is None
 
 
 def test_control_state_defaults_under_storage_root(tmp_path: Path) -> None:

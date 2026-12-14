@@ -17,7 +17,7 @@ Turn handling applies the general [architecture principles](../dev/2026-04-15-mi
 - `AgentBot` owns Matrix lifecycle only.
 - `TurnIngress` owns one inbound event from its Matrix callback to coalescing-gate admission; `VoiceIngress` admits voice messages and `InteractiveSelections` admits answers to interactive questions for it.
 - `TurnDispatcher` owns one turn from the gate's exit to its recorded outcome.
-- `TurnPolicy` owns pure decision logic only: it sends nothing, runs no AI, and writes no persistence state.
+- `TurnPolicy` sends nothing and runs no AI; it reads and claims journal ownership, checks DM status, and refreshes room settings.
 - `ResponseRunner` owns response execution and lifecycle only.
 - `TurnStore` owns durable turn truth.
 - `DeliveryGateway` owns Matrix transport only.

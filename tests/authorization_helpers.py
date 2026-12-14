@@ -80,8 +80,11 @@ def make_test_command_handler_context(*args: Any, **kwargs: Any) -> CommandHandl
     from mindroom.commands.handler import CommandHandlerContext  # noqa: PLC0415
     from mindroom.scheduling.runtime import ScheduledTaskRuntime  # noqa: PLC0415
     from mindroom.steward_duties import put_room_state_as_steward, room_state_response_as_steward  # noqa: PLC0415
+    from mindroom.tool_system.plugins import config_plugins  # noqa: PLC0415
 
     _add_default_responder_candidate_resolver(kwargs)
+    if "plugins" not in kwargs:
+        kwargs["plugins"] = config_plugins(kwargs["config"], kwargs["runtime_paths"])
     kwargs.setdefault(
         "reload_plugins",
         AsyncMock(side_effect=AssertionError("the test did not expect a plugin reload")),

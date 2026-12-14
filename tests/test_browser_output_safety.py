@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from mindroom.browser.page_snapshot import BrowserTabState
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.custom_tools.browser import BrowserTools
 
@@ -67,7 +68,7 @@ async def test_browser_outputs_reject_directory_swap(
         return staged
 
     page = SimpleNamespace(screenshot=capture, pdf=capture)
-    tab = SimpleNamespace(page=page)
+    tab = BrowserTabState(target_id="tab", page=cast("Any", page))
     if action == "screenshot":
         monkeypatch.setattr(tool, "_running_profile", AsyncMock(return_value=object()))
         monkeypatch.setattr(tool, "_resolve_read_tab", MagicMock(return_value=("tab", tab)))

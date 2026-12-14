@@ -37,10 +37,13 @@ from mindroom.model_selection import command_result_content_to_dict, freeze_comm
 from mindroom.turn_record import (
     PreparedVoiceSource,
     RevisionReplay,
+    SourceDisposition,
     SourceEventMetadata,
     SourceEventRevision,
     TurnRecord,
 )
+
+from . import reply_messages, reply_spans
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
@@ -53,12 +56,12 @@ _CHUNK = 500
 
 _TURN_COLUMNS = (
     "turn_key, anchor_event_id, room_id, completed, updated_at, response_event_id, final_delivery_id, "
-    "response_owner, requester_id, history_scope_json, conversation_target_json, "
+    "response_owner, requester_id, history_scope_json, conversation_target_json, has_media, "
     "command_execution_started, command_result_text, command_result_extra_content_json"
 )
 _SOURCE_COLUMNS = (
     "turn_key, event_id, prompt, selected_rev_ts, selected_rev_id, sender, timestamp_ms, speaker, "
-    "discovery_event_id, prepared_voice_json, visible_echo_event_id"
+    "discovery_event_id, prepared_voice_json, visible_echo_event_id, disposition"
 )
 
 # A revision a turn learns about: (revision event id, the event it edits, its timestamp in ms).
@@ -114,6 +117,7 @@ class _Turn:
     requester_id: str | None = None
     history_scope_json: str | None = None
     conversation_target_json: str | None = None
+    has_media: bool | None = None
     command_execution_started: bool = False
     command_result_text: str | None = None
     command_result_extra_content_json: str | None = None
@@ -136,6 +140,7 @@ class _Source:
     discovery_event_id: str | None = None
     prepared_voice_json: str | None = None
     visible_echo_event_id: str | None = None
+    disposition: SourceDisposition | None = None
 
     @property
     def selected(self) -> SourceEventRevision | None:
@@ -185,6 +190,7 @@ def _turn_from_row(row: Row) -> _Turn:
         requester_id=row["requester_id"],
         history_scope_json=row["history_scope_json"],
         conversation_target_json=row["conversation_target_json"],
+        has_media=None if row["has_media"] is None else bool(row["has_media"]),
         command_execution_started=bool(row["command_execution_started"]),
         command_result_text=row["command_result_text"],
         command_result_extra_content_json=row["command_result_extra_content_json"],
@@ -203,6 +209,7 @@ def _source_from_row(row: Row) -> _Source:
         discovery_event_id=row["discovery_event_id"],
         prepared_voice_json=row["prepared_voice_json"],
         visible_echo_event_id=row["visible_echo_event_id"],
+        disposition=SourceDisposition.from_value(row["disposition"]),
     )
 
 
@@ -340,8 +347,12 @@ def _assemble(rows: _Rows) -> TurnRecord:
         discovery_event_ids=sorted(rows.aliases),
         anchor_event_id=turn.anchor_event_id,
         response_event_id=turn.response_event_id,
+        has_media=turn.has_media,
         completed=turn.completed,
         source_event_prompts={source.event_id: source.prompt for source in sources if source.prompt is not None},
+        source_dispositions={
+            source.event_id: source.disposition for source in sources if source.disposition is not None
+        },
         source_event_revisions={
             source.event_id: selected for source in sources if (selected := source.selected) is not None
         },
@@ -578,7 +589,13 @@ def handled_among(
     )
 
 
-def turn_for_response_event(transaction: Transaction, agent_name: str, event_id: str) -> TurnRecord | None:
+def turn_for_response_event(
+    transaction: Transaction,
+    agent_name: str,
+    event_id: str,
+    *,
+    principal_id: str | None = None,
+) -> TurnRecord | None:
     """Return the sole turn whose visible response, or one of whose source echoes, is this event."""
     keys = {
         str(row["turn_key"])
@@ -597,7 +614,22 @@ def turn_for_response_event(transaction: Transaction, agent_name: str, event_id:
     if len(keys) > 1:
         msg = f"Multiple turns own visible response {event_id!r}"
         raise RuntimeError(msg)
-    return None if not keys else _record(transaction, agent_name, keys.pop())
+    if keys:
+        return _record(transaction, agent_name, keys.pop())
+    if principal_id is None or (reply := reply_messages.for_event(transaction, principal_id, event_id)) is None:
+        return None
+    # Current AI replies bind the visible event on the reply row, not on the turn row.
+    span = reply_spans.load(transaction, principal_id, reply.last_span_id)
+    if span is None or reply.entity_name != agent_name:
+        return None
+    sources = span.sources.logical_source_event_ids
+    owners = _physical_owners(transaction, agent_name, sources)
+    if len(owners) != len(sources) or len(set(owners.values())) != 1:
+        return None
+    record = _record(transaction, agent_name, next(iter(owners.values())))
+    if record is None or record.source_event_ids != sources:
+        return None
+    return replace(record, response_event_id=event_id)
 
 
 def _source_row(transaction: Transaction, agent_name: str, event_id: str) -> _Source | None:
@@ -628,7 +660,7 @@ def visible_echo(transaction: Transaction, agent_name: str, source_event_id: str
 def _insert_rows(transaction: Transaction, agent_name: str, rows: _Rows) -> None:
     turn = rows.turn
     transaction.execute(
-        f"INSERT INTO turns (agent_name, {_TURN_COLUMNS}) VALUES (?, {_placeholders(range(14))})",  # noqa: S608
+        f"INSERT INTO turns (agent_name, {_TURN_COLUMNS}) VALUES (?, {_placeholders(range(15))})",  # noqa: S608
         (
             agent_name,
             turn.turn_key,
@@ -642,6 +674,7 @@ def _insert_rows(transaction: Transaction, agent_name: str, rows: _Rows) -> None
             turn.requester_id,
             turn.history_scope_json,
             turn.conversation_target_json,
+            turn.has_media,
             turn.command_execution_started,
             turn.command_result_text,
             turn.command_result_extra_content_json,
@@ -650,7 +683,7 @@ def _insert_rows(transaction: Transaction, agent_name: str, rows: _Rows) -> None
     for ordinal, source in enumerate(rows.sources):
         transaction.execute(
             f"INSERT INTO turn_sources (agent_name, ordinal, {_SOURCE_COLUMNS}) "  # noqa: S608
-            f"VALUES (?, ?, {_placeholders(range(11))})",
+            f"VALUES (?, ?, {_placeholders(range(12))})",
             (
                 agent_name,
                 ordinal,
@@ -665,6 +698,7 @@ def _insert_rows(transaction: Transaction, agent_name: str, rows: _Rows) -> None
                 source.discovery_event_id,
                 source.prepared_voice_json,
                 source.visible_echo_event_id,
+                source.disposition,
             ),
         )
     for alias in rows.aliases:
@@ -709,7 +743,7 @@ def _write_source(transaction: Transaction, agent_name: str, turn_key: str, sour
         """
         UPDATE turn_sources SET
             prompt = ?, selected_rev_ts = ?, selected_rev_id = ?, sender = ?, timestamp_ms = ?, speaker = ?,
-            discovery_event_id = ?, prepared_voice_json = ?, visible_echo_event_id = ?
+            discovery_event_id = ?, prepared_voice_json = ?, visible_echo_event_id = ?, disposition = ?
         WHERE agent_name = ? AND turn_key = ? AND event_id = ?
         """,
         (
@@ -722,6 +756,7 @@ def _write_source(transaction: Transaction, agent_name: str, turn_key: str, sour
             source.discovery_event_id,
             source.prepared_voice_json,
             source.visible_echo_event_id,
+            source.disposition,
             agent_name,
             turn_key,
             source.event_id,
@@ -846,10 +881,11 @@ def record_edit(
     edited_event_id: str,
     prompt: str,
     revision: SourceEventRevision,
+    disposition: SourceDisposition | None = None,
 ) -> None:
-    """Commit one edit's text to its source as its regeneration claims the reply.
+    """Commit an edit's text and disposition as its regeneration claims the reply.
 
-    The revision is always recorded. Its text is selected only when the source
+    The revision is always recorded. Its payload is selected only when the source
     is not deleted, the revision is not redacted, and nothing newer is selected.
     Whether the turn was answered stays as it was.
     """
@@ -873,9 +909,9 @@ def record_edit(
     ):
         return
     transaction.execute(
-        "UPDATE turn_sources SET prompt = ?, selected_rev_ts = ?, selected_rev_id = ? "
+        "UPDATE turn_sources SET prompt = ?, selected_rev_ts = ?, selected_rev_id = ?, disposition = ? "
         "WHERE agent_name = ? AND turn_key = ? AND event_id = ?",
-        (prompt, timestamp_ms, revision_id, agent_name, turn_key, source_id),
+        (prompt, timestamp_ms, revision_id, disposition, agent_name, turn_key, source_id),
     )
 
 
@@ -1070,6 +1106,7 @@ def _backfilled_turn(anchor_event_id: str, room_id: str, backfill: _Turn | None)
         turn.requester_id = backfill.requester_id
         turn.history_scope_json = backfill.history_scope_json
         turn.conversation_target_json = backfill.conversation_target_json
+        turn.has_media = backfill.has_media
         turn.command_execution_started = backfill.command_execution_started
         turn.command_result_text = backfill.command_result_text
         turn.command_result_extra_content_json = backfill.command_result_extra_content_json
@@ -1183,6 +1220,7 @@ def _apply_context(transaction: Transaction, agent_name: str, turn: _Turn, candi
             requester_id = COALESCE(?, requester_id),
             history_scope_json = COALESCE(?, history_scope_json),
             conversation_target_json = COALESCE(?, conversation_target_json),
+            has_media = CASE WHEN has_media THEN has_media ELSE COALESCE(?, has_media) END,
             command_execution_started = (command_execution_started OR ?),
             command_result_extra_content_json = CASE WHEN command_result_text IS NULL
                 THEN ? ELSE command_result_extra_content_json END,
@@ -1197,6 +1235,7 @@ def _apply_context(transaction: Transaction, agent_name: str, turn: _Turn, candi
             candidate.requester_id,
             context.history_scope_json,
             context.conversation_target_json,
+            candidate.has_media,
             candidate.command_execution_started,
             context.command_result_extra_content_json,
             candidate.command_result_text,
@@ -1265,6 +1304,7 @@ def _apply_payload(
             source.visible_echo_event_id = echo
         if source.event_id in deleted:
             source.prompt = None
+            source.disposition = None
             source.prepared_voice_json = None
             continue
         prompt = (candidate.source_event_prompts or {}).get(source.event_id)
@@ -1276,6 +1316,7 @@ def _apply_payload(
             and (selection is None or selection[1] not in redacted_revisions)
         ):
             source.prompt = prompt
+            source.disposition = (candidate.source_dispositions or {}).get(source.event_id)
             source.selected_rev_ts, source.selected_rev_id = selection or (None, None)
         voice = (candidate.prepared_voice_sources or {}).get(source.event_id)
         if voice is not None and source.prepared_voice_json is None and not turn.completed:
@@ -1315,6 +1356,7 @@ def insert_turn(
         requester_id=record.requester_id,
         history_scope_json=context.history_scope_json,
         conversation_target_json=context.conversation_target_json,
+        has_media=record.has_media,
         command_execution_started=record.command_execution_started,
         command_result_text=record.command_result_text,
         command_result_extra_content_json=context.command_result_extra_content_json,
@@ -1512,10 +1554,15 @@ def record_redaction(transaction: Transaction, agent_name: str, *, room_id: str,
         "ON CONFLICT (agent_name, room_id, event_id) DO NOTHING",
         (agent_name, room_id, event_id),
     )
+    transaction.execute(
+        """DELETE FROM conversation_goals WHERE owner_entity=? AND room_id=?
+           AND goal_id IN (SELECT goal_id FROM conversation_goal_sources WHERE event_id=?)""",
+        (agent_name, room_id, event_id),
+    )
     room_turns = "SELECT turn_key FROM turns WHERE agent_name = ? AND room_id = ?"
     transaction.execute(
         f"""
-        UPDATE turn_sources SET prompt = NULL, prepared_voice_json = NULL
+        UPDATE turn_sources SET prompt = NULL, disposition = NULL, prepared_voice_json = NULL
         WHERE agent_name = ? AND turn_key IN ({room_turns})
           AND (
               event_id = ?
@@ -1535,7 +1582,7 @@ def record_redaction(transaction: Transaction, agent_name: str, *, room_id: str,
     transaction.execute(
         f"""
         UPDATE turn_sources
-        SET prompt = NULL, prepared_voice_json = NULL, selected_rev_ts = NULL, selected_rev_id = NULL
+        SET prompt = NULL, disposition = NULL, prepared_voice_json = NULL, selected_rev_ts = NULL, selected_rev_id = NULL
         WHERE agent_name = ? AND turn_key IN ({room_turns}) AND selected_rev_id = ?
         """,  # noqa: S608 - a fixed subquery
         (agent_name, agent_name, room_id, event_id),
@@ -1585,12 +1632,11 @@ class TurnRecordStore:
     ) -> RetentionResult:
         """Drop turns past the age limit or beyond the count cap that own no unfinished work, then old plaintext.
 
-        Choosing reads every turn the agent has, so it runs on a reader: on the
-        single writer, that scan would hold every other journal write, and with
-        it all ingestion, for as long as a large journal takes to read from a
-        cold cache. Each write then applies one bounded batch, re-checked against
-        the rows it touches, so a turn written since the snapshot waits for the
-        next pass instead of being dropped on what the snapshot saw.
+        Choosing scans the agent's turn metadata and loads candidate rows on a
+        reader so it doesn't block ingestion on the single writer. Each write
+        then applies one bounded batch, re-checked against the rows it touches,
+        so a turn written since the snapshot waits for the next pass instead of
+        being dropped on what the snapshot saw.
         """
         unsettled = frozenset(unsettled_event_ids)
         plan = await self.read(
@@ -1701,6 +1747,48 @@ def _clearable(rows: _Rows, unsettled: frozenset[str]) -> bool:
     )
 
 
+_CLEARABLE_VOICE_CANDIDATES = """
+    SELECT DISTINCT s.turn_key FROM turn_sources AS s
+    JOIN turns AS t ON t.agent_name = s.agent_name AND t.turn_key = s.turn_key
+    WHERE s.agent_name = ? AND s.prepared_voice_json IS NOT NULL AND NOT t.completed
+      AND (t.response_owner IS NULL OR t.conversation_target_json IS NULL)
+"""
+
+
+def _completed_with_unsettled(
+    transaction: Transaction,
+    agent_name: str,
+    candidates: set[str],
+    unsettled: frozenset[str],
+) -> set[str]:
+    """Find candidate completed turns still referenced by unsettled work, without loading payloads."""
+    if not unsettled or not candidates:
+        return set()
+    matched = set(_physical_owners(transaction, agent_name, unsettled).values())
+    matched.update(
+        str(row["turn_key"])
+        for row in fetch_in(
+            transaction,
+            "SELECT turn_key FROM turn_aliases WHERE agent_name = ? AND event_id IN ({in})",
+            (agent_name,),
+            unsettled,
+        )
+    )
+    # Revisions are indexed by turn, not event id. Read just the ids of the
+    # remaining candidates through that key rather than walking the agent's revisions.
+    matched.update(
+        str(row["turn_key"])
+        for row in fetch_in(
+            transaction,
+            "SELECT turn_key, revision_id FROM turn_revisions WHERE agent_name = ? AND turn_key IN ({in})",
+            (agent_name,),
+            candidates - matched,
+        )
+        if str(row["revision_id"]) in unsettled
+    )
+    return matched & candidates
+
+
 @dataclass(frozen=True, slots=True)
 class _RetentionPlan:
     """What one snapshot decided: each turn to drop and each turn to clear, with the ``updated_at`` it had then."""
@@ -1718,28 +1806,44 @@ def _plan_retention(
     max_turns: int,
     unsettled: frozenset[str],
 ) -> _RetentionPlan:
-    """Choose the turns past the age limit or beyond the count cap that own no unfinished work, and old plaintext.
+    """Choose expired or excess turns that own no unfinished work, and voice checkpoints to clear on kept turns."""
+    metadata = {
+        str(row["turn_key"]): (float(row["updated_at"]), bool(row["completed"]))
+        for row in transaction.fetchall(
+            "SELECT turn_key, updated_at, completed FROM turns WHERE agent_name = ?",
+            (agent_name,),
+        )
+    }
+    fresh = {key for key, (updated_at, _) in metadata.items() if now - updated_at < max_age_seconds}
+    expired = metadata.keys() - fresh
+    # When all age-fresh turns fit, none can be dropped for count, regardless of what else is needed.
+    over_cap = len(fresh) > max_turns
+    candidates = metadata.keys() if over_cap else expired
+    unfinished = {key for key in candidates if not metadata[key][1]}
+    loaded = _load_rows(transaction, agent_name, unfinished)
+    needed = _required(transaction, agent_name, loaded.values(), unsettled) | _completed_with_unsettled(
+        transaction,
+        agent_name,
+        candidates - unfinished,
+        unsettled,
+    )
 
-    Every candidate goes with its rows. Separately, a kept unfinished turn none
-    of whose sources is unsettled and that no response intends to answer loses
-    its voice checkpoints, keeping its echo ids for publication readers.
-    """
-    keys = [
-        str(row["turn_key"])
-        for row in transaction.fetchall("SELECT turn_key FROM turns WHERE agent_name = ?", (agent_name,))
-    ]
-    loaded = _load_rows(transaction, agent_name, keys)
-    needed = _required(transaction, agent_name, loaded.values(), unsettled)
-    ordered = sorted(loaded.values(), key=lambda rows: (rows.turn.updated_at, rows.turn.turn_key))
-    fresh = [rows for rows in ordered if rows.turn.turn_key in needed or now - rows.turn.updated_at < max_age_seconds]
-    if len(fresh) > max_turns:
-        ordinary = [rows for rows in fresh if rows.turn.turn_key not in needed]
-        kept_ordinary = ordinary[-max_turns:] if max_turns else []
-        fresh = [rows for rows in fresh if rows.turn.turn_key in needed] + kept_ordinary
-    kept = {rows.turn.turn_key for rows in fresh}
+    dropped = expired - needed
+    if over_cap:
+        # Needed turns never consume the ordinary quota, even at the newest end.
+        ordinary = sorted(fresh - needed, key=lambda key: (metadata[key][0], key))
+        dropped.update(ordinary[:-max_turns] if max_turns else ordinary)
+    drop_plan = {key: metadata[key][0] for key in dropped}
+    if len(dropped) == len(metadata):
+        return _RetentionPlan(dropped=drop_plan, cleared={})
+
+    clearable = {
+        str(row["turn_key"]) for row in transaction.fetchall(_CLEARABLE_VOICE_CANDIDATES, (agent_name,))
+    } - dropped
+    loaded.update(_load_rows(transaction, agent_name, clearable - loaded.keys()))
     return _RetentionPlan(
-        dropped={key: loaded[key].turn.updated_at for key in keys if key not in kept},
-        cleared={rows.turn.turn_key: rows.turn.updated_at for rows in fresh if _clearable(rows, unsettled)},
+        dropped=drop_plan,
+        cleared={key: metadata[key][0] for key in clearable if _clearable(loaded[key], unsettled)},
     )
 
 

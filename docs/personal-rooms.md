@@ -4,7 +4,8 @@ icon: lucide/door-open
 
 # Personal Rooms
 
-The optional `personal_rooms` section gives each eligible human a private, unlisted room with one selected agent, created when they join an onboarding room such as a lobby or send a configured command there.
+The optional `personal_rooms` section gives each eligible human a private room with one selected agent, created when they join an onboarding room such as a lobby or send a configured command there.
+The room is not listed in the homeserver's room directory, but its ID can be visible to [root Matrix Space](rooms.md#root-space) members if personal room linking is enabled.
 
 ## Setup
 

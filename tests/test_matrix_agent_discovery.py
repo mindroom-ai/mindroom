@@ -10,21 +10,21 @@ from typing import TYPE_CHECKING, cast
 import nio
 import pytest
 
-from mindroom.authorization import ensure_room_membership_synced
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.custom_tools.matrix_room import MatrixRoomTools
+from mindroom.matrix.room_membership import ensure_room_membership_synced
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
+from tests.identity_helpers import actual_entity_usernames, entity_ids
+from tests.runtime_fixture_helpers import (
     make_conversation_reader_mock,
     make_matrix_client_mock,
     make_relation_lookup,
     test_runtime_paths,
 )
-from tests.identity_helpers import actual_entity_usernames, entity_ids
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -106,6 +106,7 @@ async def test_agent_discovery_reports_only_available_authorized_targets(
         expected = ["general"]
     elif scenario == "configured_room":
         context.config.agents["general"].rooms = [context.room_id]
+        context.config.agents["absent"].rooms = [context.room_id]
         expected = ["general"]
     elif scenario == "cached_room":
         context = replace(context, room=None)

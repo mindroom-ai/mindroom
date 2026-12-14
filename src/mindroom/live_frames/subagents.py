@@ -32,7 +32,6 @@ from mindroom.tool_system.events import (
     append_stream_text,
     complete_pending_tool_block,
     format_tool_started_event,
-    serialize_tool_trace_entry,
 )
 
 if TYPE_CHECKING:
@@ -41,6 +40,8 @@ if TYPE_CHECKING:
     import nio
 
     from mindroom.delegation.activity import SubagentSnapshot
+
+__all__ = ["RunFrameStream", "publish", "publish_stream", "stop_stream"]
 
 logger = get_logger(__name__)
 
@@ -106,15 +107,17 @@ def _run_docs(snapshot: SubagentSnapshot, *, previews: bool, progress: bool = Tr
         if item.state != "running":
             marker = complete_pending_tool_block(marker, item.tool.tool_name, tool_index)
         md = append_stream_text(md, marker, marker=True)
-        entry: dict[str, object] = (
-            serialize_tool_trace_entry(item.tool)
-            if previews
-            else {
-                "type": item.tool.type,
-                "tool_name": item.tool.tool_name,
-                **({"is_error": True} if item.tool.is_error and item.tool.type == "tool_call_completed" else {}),
+        # Activity already projected and capped these public fields before dropping the full call.
+        entry: dict[str, object] = {"type": item.tool.type, "tool_name": item.tool.tool_name}
+        if previews:
+            fields = {
+                "args_preview": item.tool.args_preview,
+                "result_preview": item.tool.result_preview,
+                "truncated": item.tool.truncated or None,
             }
-        )
+            entry.update({key: value for key, value in fields.items() if value is not None})
+        if item.tool.is_error and item.tool.type == "tool_call_completed":
+            entry["is_error"] = True
         entry["started_at"] = item.started_at
         if item.ended_at is not None:
             entry["ended_at"] = item.ended_at

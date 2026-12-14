@@ -12,29 +12,61 @@ import math
 import os
 import re
 import time
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from mindroom.ai_policy import (
+    AIPolicyError,
+    agent_ai_policy_scope,
+    is_mem0_extraction_allowed,
+    require_embedder_allowed,
+    require_mem0_llm_allowed,
+    retained_destination,
+)
 from mindroom.config.resolution import memory_backend as agent_memory_backend
 from mindroom.logging_config import get_logger
 from mindroom.matrix_rtc.spoken_turns import spoken_continuation
-from mindroom.memory import add_agent_memory, redact_memory_text
+from mindroom.memory.functions import MemorySource, add_agent_memory
+from mindroom.memory.prompting import redact_memory_text
 from mindroom.path_confinement import open_directory_within_root, open_regular_file_at, read_regular_file_within_root
 from mindroom.runtime_resolution import resolve_agent_runtime
+from mindroom.tool_system.plugins import config_plugins
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
     from typing import TextIO
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.hooks.types import HookRoomStateEventsQuerier, HookRoomStateSnapshotQuerier
+    from mindroom.tool_system.plugins import ConfigPlugins
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+
+__all__ = ["CallTranscript"]
 
 logger = get_logger(__name__)
 
 _TRANSCRIPT_DIRNAME = "calls"
+
+
+def _report_mem0_extraction_denial(config: Config, effective_config: Config) -> None:
+    """Report the first refused destination as Mem0 would, using live trust for the call's pinned endpoints."""
+    if effective_config is not config:
+        llm = config.memory.llm
+        memory = config.memory.model_copy(
+            update={
+                "embedder": retained_destination(config.memory.embedder, effective_config.memory.embedder),
+                "llm": retained_destination(llm, effective_config.memory.llm) if llm is not None else None,
+            },
+        )
+        effective_config = effective_config.model_copy(update={"memory": memory})
+    with suppress(AIPolicyError):
+        require_embedder_allowed(effective_config)
+        require_mem0_llm_allowed(effective_config)
 
 
 def _new_call_transcript_path(base: Path, *, room_id: str, started_at: datetime) -> Path:
@@ -247,8 +279,17 @@ class CallTranscript:
         del self._pending[: len(lines)]
         self._header_written = True
 
-    async def finalize(self, *, config: Config, runtime_paths: RuntimePaths) -> None:
-        """Flush remaining turns and store a memory reference for the call."""
+    async def finalize(
+        self,
+        *,
+        config: Config,
+        runtime_paths: RuntimePaths,
+        policy_config_provider: Callable[[], Config] | None = None,
+        plugins: ConfigPlugins | None = None,
+        room_state_events_querier: HookRoomStateEventsQuerier | None = None,
+        room_state_snapshot_querier: HookRoomStateSnapshotQuerier | None = None,
+    ) -> None:
+        """Flush remaining turns and store a memory reference, unless disabled or Mem0 extraction is refused."""
         duration_minutes = max(1, round(self.elapsed_seconds() / 60))
         self._end_open_line()
         try:
@@ -282,13 +323,33 @@ class CallTranscript:
                     truncate=True,
                 )
                 memory_content = f"{summary}\n\n{redact_memory_text(transcript.decode('utf-8', errors='replace'))}"
-            await add_agent_memory(
-                memory_content,
-                self.agent_name,
-                config,
-                runtime_paths,
-                metadata={"source": "matrix_rtc_call", "transcript_path": transcript_path},
-                execution_identity=self.execution_identity,
+            effective_config = policy_config_provider() if policy_config_provider is not None else config
+            with agent_ai_policy_scope(effective_config, self.agent_name):
+                if memory_backend == "mem0" and not is_mem0_extraction_allowed(config, effective_config):
+                    _report_mem0_extraction_denial(config, effective_config)
+                    return
+                if memory_backend == "file" and effective_config is not config:
+                    # Keep the active call's workspace and embedder route, but check live permissions.
+                    embedder = retained_destination(config.memory.embedder, effective_config.memory.embedder)
+                    memory = config.memory.model_copy(update={"embedder": embedder})
+                    config = config.model_copy(update={"ai_policy": effective_config.ai_policy, "memory": memory})
+                await add_agent_memory(
+                    memory_content,
+                    self.agent_name,
+                    config,
+                    runtime_paths,
+                    metadata={"source": "matrix_rtc_call", "transcript_path": transcript_path},
+                    execution_identity=self.execution_identity,
+                    source=MemorySource(
+                        plugins or config_plugins(config, runtime_paths),
+                        room_state_events_querier,
+                        room_state_snapshot_querier,
+                    ),
+                )
+        except Exception as exc:
+            logger.warning(
+                "call_memory_reference_failed",
+                selector=memory_backend,
+                operation="add",
+                error_type=type(exc).__name__,
             )
-        except Exception as error:
-            logger.warning("call_memory_reference_failed", agent=self.agent_name, error=str(error))

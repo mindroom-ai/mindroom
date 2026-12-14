@@ -16,13 +16,7 @@ from mindroom.llm.errors import (
     ProviderUnavailable,
     RateLimited,
 )
-from mindroom.llm.events import (
-    ReasoningDelta,
-    ReportedCall,
-    RunFinished,
-    ToolCompleted,
-    ToolStarted,
-)
+from mindroom.llm.events import ReportedCall, RunFinished, ToolCompleted, ToolStarted
 from mindroom.llm.media import Audio, File, Image, Video, canonical_mime_type
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
@@ -30,6 +24,7 @@ from mindroom.llm.provider import (
     ModelIdentity,
     ModelRequest,
     ModelTurn,
+    ReasoningDelta,
     RequestOverrides,
     StreamProgress,
     TextDelta,
@@ -178,6 +173,16 @@ def test_run_requirement_rejects_decisions_it_does_not_need() -> None:
     confirmation.confirm()
     with pytest.raises(ValueError, match="does not require confirmation"):
         confirmation.reject("twice")
+
+
+def test_human_approval_is_not_read_from_or_written_to_tool_records() -> None:
+    execution = ToolExecution(tool_call_id="call-t", tool_name="t", requires_confirmation=True)
+    RunRequirement(execution).confirm(human_approved=True)
+
+    assert execution.human_approved
+    stored = execution.to_dict()
+    assert "human_approved" not in stored
+    assert not ToolExecution.from_dict({**stored, "human_approved": True}).human_approved
 
 
 def test_two_requirements_of_one_call_are_the_same_requirement() -> None:

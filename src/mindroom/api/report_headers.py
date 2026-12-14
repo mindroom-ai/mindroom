@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from fastapi.responses import FileResponse
 
+__all__ = ["set_report_headers"]
+
 _REPORT_CSP = (
     "default-src 'none'; "
     "img-src 'self' data: https:; "

@@ -3,86 +3,158 @@
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING
+from functools import partial
+from typing import TYPE_CHECKING, Protocol
 
 from mindroom.logging_config import get_logger
-from mindroom.script_runs.reasons import (
-    AGENT_ISOLATION_CHANGED,
-    MAX_RUNTIME_EXCEEDED,
-    PLUGIN_TOOLS_CHANGED,
-    RUNTIME_RESTARTED,
-    RUNTIME_SHUTDOWN,
-    SUPERVISOR_UNAVAILABLE,
-    WORKER_CONFIGURATION_CHANGED,
-)
-from mindroom.workflow_runs.models import WorkflowRunState
+from mindroom.workflow_runs.models import LIVE_RUN_STATES, SERVED_RUN_STATES, WorkflowRunState, nested_owner_parent
+from mindroom.workflow_runs.replay import RUN_ENDED
 from mindroom.workflow_runs.store import WorkflowRunNotFoundError
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
 
     from mindroom.workflow_runs.engine import WorkflowEngine
+    from mindroom.workflow_runs.models import WorkflowRun
+
+__all__ = ["NO_ACCESS", "recover_runs"]
 
 logger = get_logger(__name__)
-
-# The reasons an attempt ends for that say nothing about its run: the run gets its next attempt on its own.
-AUTO_RESUME_REASONS = frozenset(
-    {
-        RUNTIME_RESTARTED,
-        RUNTIME_SHUTDOWN,
-        PLUGIN_TOOLS_CHANGED,
-        WORKER_CONFIGURATION_CHANGED,
-        AGENT_ISOLATION_CHANGED,
-        SUPERVISOR_UNAVAILABLE,
-        MAX_RUNTIME_EXCEEDED,
-    },
-)
-
 
 NO_ACCESS = "The requester no longer has access."
 _JOB_STOPPED = "The run's job was stopped before its next attempt started."
 
 
-async def recover_runs(
+class _Offload(Protocol):
+    def __call__[T](self, op: str, operation: Callable[[], T], /) -> Awaitable[T]: ...
+
+
+async def _to_thread[T](_op: str, operation: Callable[[], T], /) -> T:
+    return await asyncio.to_thread(operation)
+
+
+def _owners_first(runs: list[WorkflowRun]) -> list[WorkflowRun]:
+    """Visit each run's owners before it, without following cycles indefinitely."""
+    pending = {run.run_id: run for run in runs}
+    ordered = []
+    for run in runs:
+        chain = []
+        current = pending.pop(run.run_id, None)
+        while current is not None:
+            chain.append(current)
+            parent = current.owner and nested_owner_parent(current.owner, current.parent_run_id)
+            current = pending.pop(parent, None) if parent else None
+        ordered.extend(reversed(chain))
+    return ordered
+
+
+async def _owner_chain(engine: WorkflowEngine, run: WorkflowRun, offload: _Offload) -> list[WorkflowRun] | None:
+    """Find nested owners from parent to root, ignoring ancestry left by independent resumes."""
+    owners = await offload("owner_chain", partial(engine.store.owner_chain, run)) if run.owner else []
+    if owners is None:
+        return None
+    root = owners[-1] if owners else run
+    # Only the headless supervisor with a local owner lock can reclaim detached work.
+    if engine.store.is_postgres and (root.owner or "").startswith("inline:") and root.room_id.startswith("headless:"):
+        return None
+    return owners
+
+
+async def recover_runs(  # noqa: C901, PLR0912
     engine: WorkflowEngine,
     job_standing: Callable[[str], str],
     admission: Callable[[str], asyncio.Lock],
+    *,
+    reply_open: Callable[[str, str, str], Awaitable[bool]] | None = None,
+    offload: _Offload = _to_thread,
 ) -> list[str]:
-    """Settle the runs whose attempts ended and return the runs that got their next attempt here.
+    """Settle ended attempts; return the runs this pass launched under their saved owner.
 
-    Called after the script runtime recorded which attempts ended. An ended attempt is settled whatever else holds:
-    its run ends as the attempt left it, or waits for its next attempt when an interruption stopped it. Who starts
-    that attempt follows from the run's owner: what the job runtime knows of its job at this moment
-    (`workflow_job_standing`), or whether the call that waits for a run with no job is still here.
-
-    - While the job is unfinished, only its operation does (`engine.wait`), which a Stop of the job cancels. The
-      same holds while the job runtime cannot be asked, and for a call of this primary that waits for its run.
-    - A job that was stopped ends its run. A reservation whose job the runtime does not hold was never admitted and
-      is deleted, as that owner's and under the lock *admission* gives for the job. A delivery of the job's call
-      holds that lock while the job is admitted, and then the reservation stays.
-    - Any other run gets it here, under its saved owner as `engine.admit` allows, and only while it is still the
-      owner's at the epoch this pass judged.
-
-    One run's error stops no other.
+    An unfinished job or open reply owns its next attempt. Delete an unadmitted job's intent
+    under its admission lock, and fence cancellations and launches by the judged owner and epoch.
     """
     resumed, ending = [], []
-    for listed in await asyncio.to_thread(engine.store.list_runs, include_finished=False):
+    stopping_owners: set[str] = set()
+    for listed in _owners_first(await offload("list_runs", partial(engine.store.list_runs, include_finished=False))):
         try:
-            run = engine.store.get_run(listed.run_id)
+            run = await offload("get_run", partial(engine.store.get_run, listed.run_id))
+            if run.state not in LIVE_RUN_STATES or (owners := await _owner_chain(engine, run, offload)) is None:
+                continue
+            # The closest blocker decides whether an owner's recursive stop can reach this run.
+            blocker = next(
+                (
+                    owner
+                    for owner in owners
+                    if owner.state not in LIVE_RUN_STATES
+                    or owner.run_id in stopping_owners
+                    or engine.is_stopping(owner.run_id)
+                ),
+                None,
+            )
+            if blocker is not None:
+                if blocker.state not in LIVE_RUN_STATES:
+                    ending.append(engine.cancel_as_task(run.run_id, owner=run.owner, epoch=run.epoch, reason=RUN_ENDED))
+                    stopping_owners.add(run.run_id)
+                continue
+            owner_run = owners[-1] if owners else run
+            reply_owner = owner_run.owner if (owner_run.owner or "").startswith("turn:") else None
+            if reply_owner is not None and not engine.attended(reply_owner):
+                reply_id, _, delivery_id = reply_owner.removeprefix("turn:").partition(":")
+                args = owner_run.agent_name, reply_id, delivery_id
+                reclaimable = await reply_open(*args) if reply_open and reply_id and delivery_id else False
+                if owners and (
+                    not reclaimable
+                    or any(owner.run_id in stopping_owners or engine.is_stopping(owner.run_id) for owner in owners)
+                ):
+                    # Leave cleanup to the owner of a closed reply or an owner that started stopping during the check.
+                    continue
+                # For an open delivery, only its reply replay starts the next attempt.
+                settled = await engine.settle(run, replay=reclaimable)
+                if not reclaimable and settled.state in LIVE_RUN_STATES and not engine.attended(reply_owner):
+                    ending.append(
+                        engine.cancel_as_task(
+                            run.run_id,
+                            owner=run.owner,
+                            epoch=settled.epoch,
+                            state=WorkflowRunState.INTERRUPTED,
+                            reason="The reply that owned this workflow was interrupted.",
+                        ),
+                    )
+                    stopping_owners.add(run.run_id)
+                continue
+            if owners and owner_run.job_id is not None and job_standing(owner_run.job_id) == "stopped":
+                # Its owner will stop it; do not start an attempt before that stop lands.
+                continue
             standing = "ended" if run.job_id is None else job_standing(run.job_id)
             if standing == "stopped":
-                # Only while the run is still that job's: a resume may have given it to another one. The end waits
-                # for the run's agents, so it is the engine's own task and holds up no other run of this pass.
+                # End in an engine task so waiting for its agents holds up no other run.
                 ending.append(engine.cancel_as_task(run.run_id, owner=run.owner, **engine.job_stop(run, _JOB_STOPPED)))
+                stopping_owners.add(run.run_id)
             elif standing == "absent" and run.attempt == 0:
-                # Taken with no wait since the job was asked about, so no delivery of its call is in between.
+                # The lock check must not yield after reading the job's standing.
                 if not (lock := admission(str(run.job_id))).locked():
                     async with lock:
-                        await asyncio.to_thread(engine.store.delete_intent, run.run_id, run.owner, run.epoch)
-            elif (settled := await engine.settle(run, replay=True)).state is WorkflowRunState.STARTING:
+                        await offload(
+                            "delete_intent",
+                            partial(engine.store.delete_intent, run.run_id, run.owner, run.epoch),
+                        )
+            else:
+                settled = await engine.settle(run, replay=True)
+                if not await engine.ensure_run_budget(settled, defer_pending=True):
+                    continue
                 # What was asked about is the owner the run had: a run that another one took since is left to it.
-                mine = standing in ("ended", "absent") and settled.owner == run.owner and not engine.attended(run.owner)
-                launched = mine and await engine.launch(run.run_id, owner=run.owner, epoch=settled.epoch)
+                mine = (
+                    settled.state is WorkflowRunState.STARTING
+                    and standing in ("ended", "absent")
+                    and settled.owner == run.owner
+                    and not engine.attended(run.owner)
+                )
+                launched = (
+                    mine
+                    and (reply_owner is None or engine.attended(reply_owner))
+                    and all(owner.state in SERVED_RUN_STATES for owner in owners)
+                    and await engine.launch(run.run_id, owner=run.owner, epoch=settled.epoch, recovering=True)
+                )
                 if launched and launched.attempt > settled.attempt:
                     resumed.append(run.run_id)
         except WorkflowRunNotFoundError:

@@ -146,6 +146,7 @@ class Fixture:
                 **docker_environment(),
                 "MATRIX_HOMESERVER": self.matrix["homeserver"] if self.matrix else origin,
                 "MATRIX_SERVER_NAME": self.server_name,
+                "MINDROOM_PUBLIC_URL": origin,
                 "MINDROOM_WORKER_COMPUTER_ENABLED": "1",
                 "MINDROOM_DOCKER_WORKER_SECURITY_POLICY": "computer",
                 "MINDROOM_COMPUTER_ALLOWED_ORIGINS": json.dumps(
@@ -536,11 +537,15 @@ res.writeHead(200,{'Content-Type':'text/html'});res.end(HTML);
         if self.args.novnc:
             app.mount("/novnc", StaticFiles(directory=self.args.novnc))
 
+        @app.get("/_matrix/client/versions")
+        async def versions() -> dict[str, dict[str, bool]]:
+            return {"unstable_features": {"io.mindroom.openid_audience": True}}
+
         @app.get("/_matrix/federation/v1/openid/userinfo")
         async def openid(request: Request) -> JSONResponse:
             token = request.query_params.get("access_token", "")
             subjects = {"fixture-alice": self.viewer, "fixture-bob": self.other}
-            if self.matrix or token not in subjects:
+            if self.matrix or token not in subjects or request.query_params.get("io.mindroom.audience") != self.origin:
                 return JSONResponse({"error": "Rejected fixture token"}, status_code=401)
             return JSONResponse({"sub": subjects[token]})
 
@@ -888,7 +893,7 @@ async def main() -> None:  # noqa: C901, PLR0915 - CLI setup and owned service l
     parser.add_argument("--chromium", default=shutil.which("chromium") or shutil.which("chromium-browser"))
     parser.add_argument("--serve", action="store_true", help="Serve the Chat fixture until Ctrl+C.")
     parser.add_argument("--chat-origin", type=loopback_origin)
-    parser.add_argument("--matrix-fixture", type=Path, help="Disposable loopback Matrix fixture JSON (see docs).")
+    parser.add_argument("--matrix-fixture", type=Path, help="Disposable loopback Matrix fixture JSON with binding on.")
     parser.add_argument(
         "--matrix-image",
         default="ghcr.io/mindroom-ai/mindroom-tuwunel:latest",

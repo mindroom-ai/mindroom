@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from hashlib import shake_256
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
@@ -17,11 +18,11 @@ from nio.durable import RecordKind, SyncBatch, SyncRecord
 from nio.durable.codec import restore_event
 from nio.durable.model import CryptoEvidence, OwnMembership
 
-from mindroom.constants import AGENT_AUTHORED_KEY, ROUTE_REVISION_KEY, STREAM_STATUS_KEY
-from mindroom.event_journal import (
+from mindroom.constants import AGENT_AUTHORED_KEY
+from mindroom.event_journal import journal
+from mindroom.event_journal.models import (
     AdmissionFacts,
     DeliveryProjectionPendingError,
-    EventJournalStore,
     EventKind,
     InboundEvent,
     IngestionBatchAdmission,
@@ -31,14 +32,14 @@ from mindroom.event_journal import (
     IngestionConsumerBindingError,
     IngestionRecordAdmission,
     IngestionRecordDisposition,
-    PrincipalStore,
     RoomMembershipPosition,
-    journal,
 )
+from mindroom.event_journal.store import EventJournalStore, PrincipalStore
 from mindroom.matrix import durable_ingestion
-from mindroom.matrix.durable_ingestion import consume_one_ingestion_batch, validate_ingestion_batch
+from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch, _validate_ingestion_batch
 from mindroom.matrix.journal_ingress import parse_journal_event
 from mindroom.matrix.olm_to_device import authenticated_sender_is_current
+from mindroom.matrix_content_keys import ROUTE_REVISION_KEY, STREAM_STATUS_KEY
 from mindroom.pending_event_worker import PendingEventWorker
 from tests import test_event_journal_store as event_journal_store_tests
 from tests.journal_helpers import membership_position
@@ -49,8 +50,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from mindroom.event_journal import JournalEvent
     from mindroom.event_journal.backend import Transaction
+    from mindroom.event_journal.models import JournalEvent
 
 ACCOUNT = "@bot:example.org"
 ROOM = "!room:example.org"
@@ -366,20 +367,26 @@ async def test_batch_projection_failure_rolls_back_all_records_and_receipt(
     principal = await principal_for(store, batch.stream_id)
     original = journal._snapshot_interactive_source
 
-    def block_second(transaction: Transaction, principal_id: str, event: InboundEvent) -> None:
+    def block_second(
+        transaction: Transaction,
+        principal_id: str,
+        event: InboundEvent,
+        *,
+        allow_unresolved_prompt_delivery: bool,
+    ) -> None:
         if event.event_id == "$second":
             message = "projection pending"
             raise DeliveryProjectionPendingError(message)
-        original(transaction, principal_id, event)
+        original(transaction, principal_id, event, allow_unresolved_prompt_delivery=allow_unresolved_prompt_delivery)
 
     monkeypatch.setattr(journal, "_snapshot_interactive_source", block_second)
     session = Session(batch)
     with pytest.raises(DeliveryProjectionPendingError):
-        await consume_one_ingestion_batch(session, principal, account_id=ACCOUNT)
+        await _consume_one_ingestion_batch(session, principal, account_id=ACCOUNT)
     assert not await principal.pending()
     assert session.acked == []
     monkeypatch.setattr(journal, "_snapshot_interactive_source", original)
-    facts = await consume_one_ingestion_batch(session, principal, account_id=ACCOUNT)
+    facts = await _consume_one_ingestion_batch(session, principal, account_id=ACCOUNT)
     assert facts.receipt_new
     assert [event.event_id for event in await principal.pending()] == ["$first", "$second"]
     assert session.acked == [batch]
@@ -395,13 +402,19 @@ async def test_a_batch_freezes_each_admitted_source_once(tmp_path: Path, monkeyp
     original = journal._snapshot_interactive_source
     snapshotted: list[str] = []
 
-    def counting(transaction: Transaction, principal_id: str, event: InboundEvent) -> None:
+    def counting(
+        transaction: Transaction,
+        principal_id: str,
+        event: InboundEvent,
+        *,
+        allow_unresolved_prompt_delivery: bool,
+    ) -> None:
         snapshotted.append(event.event_id)
-        original(transaction, principal_id, event)
+        original(transaction, principal_id, event, allow_unresolved_prompt_delivery=allow_unresolved_prompt_delivery)
 
     monkeypatch.setattr(journal, "_snapshot_interactive_source", counting)
 
-    await consume_one_ingestion_batch(Session(batch), principal, account_id=ACCOUNT)
+    await _consume_one_ingestion_batch(Session(batch), principal, account_id=ACCOUNT)
 
     assert snapshotted == ["$first", "$second"]
     await store.close()
@@ -429,10 +442,10 @@ async def test_redelivery_after_post_hook_failure_retries_hook_without_semantics
             raise RuntimeError(message)
 
     with pytest.raises(RuntimeError, match="post hook"):
-        await consume_one_ingestion_batch(session, principal, account_id=ACCOUNT, after_admission=after)
+        await _consume_one_ingestion_batch(session, principal, account_id=ACCOUNT, after_admission=after)
     assert session.acked == []
     fail = False
-    facts = await consume_one_ingestion_batch(session, principal, account_id=ACCOUNT, after_admission=after)
+    facts = await _consume_one_ingestion_batch(session, principal, account_id=ACCOUNT, after_admission=after)
     assert not facts.receipt_new
     assert not facts.semantic_event_new
     assert seen == [("$first", True), ("$first", False), ("$second", False)]
@@ -463,8 +476,8 @@ async def test_msgtype_that_is_not_text_settles_and_later_input_is_delivered(
     principal = await principal_for(journal_database(), batch.stream_id)
     session = Session(batch)
 
-    converted = validate_ingestion_batch(batch, account_id=ACCOUNT)
-    facts = await consume_one_ingestion_batch(session, principal, account_id=ACCOUNT)
+    converted = _validate_ingestion_batch(batch, account_id=ACCOUNT)
+    facts = await _consume_one_ingestion_batch(session, principal, account_id=ACCOUNT)
 
     assert [record.disposition for record in converted.records] == [
         IngestionRecordDisposition.COMPATIBILITY_ONLY,
@@ -479,10 +492,90 @@ async def test_msgtype_that_is_not_text_settles_and_later_input_is_delivered(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "target",
+    ["$target\x00suffix", "$target\ud800", "$" + shake_256(b"relation target").hexdigest(2_500)],
+    ids=["nul", "surrogate", "overlong"],
+)
+async def test_unstorable_relation_targets_do_not_block_a_batch(journal_store: EventJournalStore, target: str) -> None:
+    """Malformed relations stay out of storage keys while valid events in another room still commit and ACK."""
+    thread_reply = message("$thread-reply")
+    thread_reply.source["content"]["m.relates_to"] = {"rel_type": "m.thread", "event_id": target}
+
+    edit = message("$edit")
+    edit.source["content"].update(
+        {
+            "m.relates_to": {"rel_type": "m.replace", "event_id": target},
+            "m.new_content": {"msgtype": "m.text", "body": "edited"},
+        },
+    )
+
+    reaction = message("$reaction")
+    reaction.source.update(
+        type="m.reaction",
+        content={"m.relates_to": {"rel_type": "m.annotation", "event_id": target, "key": "👍"}},
+    )
+
+    other_room = "!other:example.org"
+    valid = replace(message("$valid"), room_id=other_room)
+    valid.source["content"]["m.relates_to"] = {"rel_type": "m.thread", "event_id": "thread-root"}
+    batch = SyncBatch(uuid4(), 1, (thread_reply, edit, reaction, valid))
+    principal = await principal_for(journal_store, batch.stream_id)
+    session = Session(batch)
+
+    facts = await _consume_one_ingestion_batch(session, principal, account_id=ACCOUNT)
+
+    assert facts is not None
+    assert facts.receipt_new
+    assert session.acked == [batch]
+    assert [record.semantic_event_new for record in facts.record_facts] == [True] * len(batch.records)
+    assert await principal.admitted_thread_id(room_id=other_room, event_id="$valid") == (True, "thread-root")
+    assert await principal.admitted_thread_id(room_id=ROOM, event_id="$thread-reply") == (True, None)
+    page = await principal.read_conversation(room_id=ROOM, thread_id=None, limit=10)
+    assert {visible.logical_event_id for visible in page.messages} == {"$thread-reply", "$edit"}
+    assert await principal.claim_interactive_reaction(source_event_id="$reaction") is None
+
+
+@pytest.mark.asyncio
+async def test_redelivery_matches_a_legacy_sqlite_thread_id(tmp_path: Path) -> None:
+    """Read and deduplicate an old SQLite row whose Matrix thread target contained a NUL."""
+    store = EventJournalStore.open_sqlite(tmp_path / "journal.db")
+    target = "$old\x00thread"
+    record = message("$legacy")
+    record.source["content"]["m.relates_to"] = {"rel_type": "m.thread", "event_id": target}
+    batch = SyncBatch(uuid4(), 1, (record,))
+    try:
+        principal = await principal_for(store, batch.stream_id)
+        await _consume_one_ingestion_batch(Session(batch), principal, account_id=ACCOUNT)
+        await store.backend.write(
+            lambda txn: txn.execute(
+                "UPDATE journal_events SET thread_id = ? WHERE principal_id = ? AND event_id = ?",
+                (target, ACCOUNT, "$legacy"),
+            ),
+        )
+        stored = await principal.load_event("$legacy")
+        assert stored is not None
+        assert stored.thread_id is None
+
+        redelivery = replace(batch, sequence=2)
+        session = Session(redelivery)
+        facts = await _consume_one_ingestion_batch(session, principal, account_id=ACCOUNT)
+
+        assert facts is not None
+        assert facts.receipt_new
+        assert not facts.semantic_event_new
+        assert session.acked == [redelivery]
+    finally:
+        await store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["", "$target\x00suffix", "$target\ud800"], ids=["empty", "nul", "surrogate"])
 async def test_redaction_naming_no_event_settles_and_later_input_is_delivered(
     journal_database: Callable[[], EventJournalStore],
+    target: str,
 ) -> None:
-    """A room member's redaction with an empty target must not stall the whole sync."""
+    """A redaction without a storable target must not stall the whole sync."""
     redaction = replace(
         message("$redaction"),
         source={
@@ -490,7 +583,7 @@ async def test_redaction_naming_no_event_settles_and_later_input_is_delivered(
             "sender": "@alice:example.org",
             "event_id": "$redaction",
             "origin_server_ts": 10,
-            "redacts": "",
+            "redacts": target,
             "content": {},
         },
     )
@@ -498,7 +591,7 @@ async def test_redaction_naming_no_event_settles_and_later_input_is_delivered(
     principal = await principal_for(journal_database(), batch.stream_id)
     session = Session(batch)
 
-    facts = await consume_one_ingestion_batch(session, principal, account_id=ACCOUNT)
+    facts = await _consume_one_ingestion_batch(session, principal, account_id=ACCOUNT)
 
     assert facts is not None
     assert facts.receipt_new
@@ -524,7 +617,7 @@ async def test_a_marked_message_is_kept_as_history_and_never_dispatched(
         handled.append(event.event_id)
         return True
 
-    await consume_one_ingestion_batch(
+    await _consume_one_ingestion_batch(
         session,
         principal,
         account_id=ACCOUNT,
@@ -558,9 +651,9 @@ async def test_empty_completion_retries_until_after_sync_succeeds(tmp_path: Path
             raise RuntimeError(message)
 
     with pytest.raises(RuntimeError, match="completion"):
-        await consume_one_ingestion_batch(session, principal, account_id=ACCOUNT, after_sync=complete)
+        await _consume_one_ingestion_batch(session, principal, account_id=ACCOUNT, after_sync=complete)
     assert session.acked == []
-    await consume_one_ingestion_batch(session, principal, account_id=ACCOUNT, after_sync=complete)
+    await _consume_one_ingestion_batch(session, principal, account_id=ACCOUNT, after_sync=complete)
     assert len(attempts) == 2
     assert session.acked == [batch]
     await store.close()
@@ -595,7 +688,7 @@ def test_progress_filter_runs_before_classification(
         content = {"m.relates_to": {"rel_type": "m.replace", "event_id": "$original"}, "m.new_content": content}
     source.update(sender=sender, type=kind, content=content)
     batch = SyncBatch(uuid4(), 1, (replace(message("$progress"), source=source),))
-    validate_ingestion_batch(batch, account_id=ACCOUNT)
+    _validate_ingestion_batch(batch, account_id=ACCOUNT)
     assert bool(calls) is not skipped
 
 
@@ -605,16 +698,16 @@ async def test_batch_binding_order_and_semantic_duplicates(journal_database: Cal
     batch = SyncBatch(uuid4(), 1, (message("$first"),))
     principal = await principal_for(store, batch.stream_id)
     with pytest.raises(IngestionConsumerBindingError):
-        await consume_one_ingestion_batch(Session(replace(batch, stream_id=uuid4())), principal, account_id=ACCOUNT)
+        await _consume_one_ingestion_batch(Session(replace(batch, stream_id=uuid4())), principal, account_id=ACCOUNT)
     with pytest.raises(IngestionBatchSequenceError):
-        await consume_one_ingestion_batch(Session(replace(batch, sequence=2)), principal, account_id=ACCOUNT)
-    await consume_one_ingestion_batch(Session(batch), principal, account_id=ACCOUNT)
-    result = await consume_one_ingestion_batch(Session(replace(batch, sequence=2)), principal, account_id=ACCOUNT)
+        await _consume_one_ingestion_batch(Session(replace(batch, sequence=2)), principal, account_id=ACCOUNT)
+    await _consume_one_ingestion_batch(Session(batch), principal, account_id=ACCOUNT)
+    result = await _consume_one_ingestion_batch(Session(replace(batch, sequence=2)), principal, account_id=ACCOUNT)
     assert result.receipt_new
     assert not result.semantic_event_new
     assert len(await principal.pending()) == 1
     with pytest.raises(IngestionBatchSequenceError):
-        await consume_one_ingestion_batch(Session(batch), principal, account_id=ACCOUNT)
+        await _consume_one_ingestion_batch(Session(batch), principal, account_id=ACCOUNT)
 
 
 @pytest.mark.asyncio
@@ -630,18 +723,18 @@ async def test_redelivery_of_a_pending_long_text_edited_to_a_short_one_is_a_dupl
     original.source["content"] = {"msgtype": "m.file", "body": "long.txt", "url": "mxc://example.org/long"}
     batch = SyncBatch(uuid4(), 1, (original,))
     principal = await principal_for(store, batch.stream_id)
-    await consume_one_ingestion_batch(Session(batch), principal, account_id=ACCOUNT)
+    await _consume_one_ingestion_batch(Session(batch), principal, account_id=ACCOUNT)
     short = {"msgtype": "m.text", "body": "short", ROUTE_REVISION_KEY: [11, "$edit"]}
     await principal.revise_pending("$long", short)
 
-    result = await consume_one_ingestion_batch(Session(replace(batch, sequence=2)), principal, account_id=ACCOUNT)
+    result = await _consume_one_ingestion_batch(Session(replace(batch, sequence=2)), principal, account_id=ACCOUNT)
 
     assert result.receipt_new
     assert not result.semantic_event_new
     [pending] = await principal.pending()
     assert (pending.kind, pending.source["content"]) == (EventKind.MESSAGE, short)
     await principal.settle("$long")
-    result = await consume_one_ingestion_batch(Session(replace(batch, sequence=3)), principal, account_id=ACCOUNT)
+    result = await _consume_one_ingestion_batch(Session(replace(batch, sequence=3)), principal, account_id=ACCOUNT)
     assert not result.semantic_event_new
     await store.close()
 
@@ -654,13 +747,13 @@ async def test_redelivery_of_an_unedited_text_as_an_image_is_refused(
     store = journal_database()
     batch = SyncBatch(uuid4(), 1, (message("$text"),))
     principal = await principal_for(store, batch.stream_id)
-    await consume_one_ingestion_batch(Session(batch), principal, account_id=ACCOUNT)
+    await _consume_one_ingestion_batch(Session(batch), principal, account_id=ACCOUNT)
     image = message("$text")
     image.source["content"] = {"msgtype": "m.image", "body": "cat.png", "url": "mxc://example.org/cat"}
 
     contradiction = Session(SyncBatch(batch.stream_id, 2, (image,)))
     with pytest.raises(IngestionBatchIntegrityError):
-        await consume_one_ingestion_batch(contradiction, principal, account_id=ACCOUNT)
+        await _consume_one_ingestion_batch(contradiction, principal, account_id=ACCOUNT)
 
     [pending] = await principal.pending()
     assert (pending.kind, pending.source["content"]["body"]) == (EventKind.MESSAGE, "hello")
@@ -679,7 +772,7 @@ async def test_duplicate_cannot_answer_a_question_published_after_source(
     principal = store.principal("agent@@bot:example.org")
     consumer = await principal.load_or_create_ingestion_consumer(new_generation=uuid4())
     await principal.bind_ingestion_stream(generation=consumer.generation, stream_id=stream)
-    turn = validate_ingestion_batch(SyncBatch(stream, 1, (message("$turn"),)), account_id=ACCOUNT)
+    turn = _validate_ingestion_batch(SyncBatch(stream, 1, (message("$turn"),)), account_id=ACCOUNT)
     await principal.admit_ingestion_batch(turn)
     answer = message("$answer")
     answer.source["content"] = {
@@ -687,7 +780,7 @@ async def test_duplicate_cannot_answer_a_question_published_after_source(
         "body": "1",
         "m.relates_to": {"rel_type": "m.thread", "event_id": "$thread"},
     }
-    source = validate_ingestion_batch(SyncBatch(stream, 2, (answer,)), account_id=ACCOUNT)
+    source = _validate_ingestion_batch(SyncBatch(stream, 2, (answer,)), account_id=ACCOUNT)
     await principal.admit_ingestion_batch(source)
     assert await principal.claim_interactive_text(source_event_id="$answer") is None
     question = message("$question")
@@ -707,7 +800,7 @@ async def test_duplicate_cannot_answer_a_question_published_after_source(
         },
     )
     await principal.admit_ingestion_batch(
-        validate_ingestion_batch(SyncBatch(stream, 3, (question,)), account_id=ACCOUNT),
+        _validate_ingestion_batch(SyncBatch(stream, 3, (question,)), account_id=ACCOUNT),
     )
     await principal.settle("$question")
     if duplicate:
@@ -756,7 +849,7 @@ async def test_a_persons_numeric_answer_selects_whatever_tool_trace_it_carries(
             "io.mindroom.tool_trace": {"version": 3, "events": [call]},
         }
     for sequence, record in enumerate((message("$turn"), question, answer), start=1):
-        batch = validate_ingestion_batch(
+        batch = _validate_ingestion_batch(
             SyncBatch(stream, sequence, (record,)),
             account_id=ACCOUNT,
             sender_is_managed=lambda sender: sender == ACCOUNT,
@@ -788,7 +881,7 @@ async def test_batch_acceptance_survives_reopen_and_is_scoped_to_consumer(
 
     for sequence in range(1, 4):
         batch = SyncBatch(stream, sequence, (), completes_sync=True)
-        result = await consume_one_ingestion_batch(Session(batch), principal, account_id=ACCOUNT)
+        result = await _consume_one_ingestion_batch(Session(batch), principal, account_id=ACCOUNT)
         assert result is not None
         assert result.receipt_new
 
@@ -809,7 +902,7 @@ async def test_concurrent_batch_replay_has_one_admission(
     stream = uuid4()
     principal = await principal_for(store, stream)
     other_connection = journal_database().principal(ACCOUNT)
-    batch = validate_ingestion_batch(SyncBatch(stream, 1, (message("$first"),)), account_id=ACCOUNT)
+    batch = _validate_ingestion_batch(SyncBatch(stream, 1, (message("$first"),)), account_id=ACCOUNT)
     facts = await asyncio.gather(*(owner.admit_ingestion_batch(batch) for owner in (principal, other_connection)))
     assert sorted(fact.receipt_new for fact in facts) == [False, True]
     assert sorted(fact.semantic_event_new for fact in facts) == [False, True]
@@ -824,8 +917,8 @@ async def test_batch_acceptance_rolls_back_with_admission(
     store = journal_database()
     stream = uuid4()
     principal = await principal_for(store, stream)
-    first = validate_ingestion_batch(SyncBatch(stream, 1, (message("$first"),)), account_id=ACCOUNT)
-    second = validate_ingestion_batch(SyncBatch(stream, 2, (message("$second"),)), account_id=ACCOUNT)
+    first = _validate_ingestion_batch(SyncBatch(stream, 1, (message("$first"),)), account_id=ACCOUNT)
+    second = _validate_ingestion_batch(SyncBatch(stream, 2, (message("$second"),)), account_id=ACCOUNT)
     await principal.admit_ingestion_batch(first)
 
     def fail_after_admission(transaction: Transaction) -> None:
@@ -852,7 +945,7 @@ async def test_malformed_batch_has_no_pre_admission_or_journal_effects(
     stream = uuid4()
     principal = await principal_for(store, stream)
     valid = SyncBatch(stream, 1, (message("$first"),))
-    converted = validate_ingestion_batch(valid, account_id=ACCOUNT)
+    converted = _validate_ingestion_batch(valid, account_id=ACCOUNT)
     before_effects = []
     session = Session(replace(valid, records=(*valid.records, SyncRecord(RecordKind.LOSS, None, {}))))
     if direct_admission:
@@ -863,7 +956,7 @@ async def test_malformed_batch_has_no_pre_admission_or_journal_effects(
             ),
         )
     else:
-        operation = consume_one_ingestion_batch(
+        operation = _consume_one_ingestion_batch(
             session,
             principal,
             account_id=ACCOUNT,
@@ -899,7 +992,7 @@ async def test_membership_tenure_fences_departed_work_and_retains_rejoin_epoch(
     for sequence, batch_records in enumerate(batches, 1):
         facts.extend(
             (
-                await consume_one_ingestion_batch(
+                await _consume_one_ingestion_batch(
                     Session(SyncBatch(stream, sequence, batch_records)),
                     principal,
                     account_id=ACCOUNT,
@@ -961,7 +1054,7 @@ async def test_live_grant_message_departure_hooks_keep_batch_order(
             observed.append(allowed)
 
     for sequence, record in enumerate((grant, message("$message"), departure), 1):
-        await consume_one_ingestion_batch(
+        await _consume_one_ingestion_batch(
             Session(SyncBatch(stream, sequence, (record,))),
             principal,
             account_id=ACCOUNT,
@@ -986,7 +1079,7 @@ async def test_encrypted_semantic_source_keeps_crypto_evidence(
     )
     batch = SyncBatch(uuid4(), 1, (record,))
     principal = await principal_for(store, batch.stream_id)
-    await consume_one_ingestion_batch(Session(batch), principal, account_id=ACCOUNT)
+    await _consume_one_ingestion_batch(Session(batch), principal, account_id=ACCOUNT)
     stored = await principal.load_event("$encrypted")
     assert stored is not None
     event = parse_journal_event(stored)
@@ -1030,12 +1123,12 @@ async def test_auxiliary_replay_preserves_evidence_but_current_authority_can_be_
     principal = await principal_for(store, batch.stream_id)
     session = Session(batch)
     client = SimpleNamespace(olm=SimpleNamespace(device_store=devices))
-    await consume_one_ingestion_batch(session, principal, account_id=ACCOUNT)
+    await _consume_one_ingestion_batch(session, principal, account_id=ACCOUNT)
     assert isinstance(session.dispatched_events[0], AuthenticatedToDeviceEvent)
     assert authenticated_sender_is_current(client, session.dispatched_events[0])
     device.deleted = True
     replay = Session(batch)
-    facts = await consume_one_ingestion_batch(
+    facts = await _consume_one_ingestion_batch(
         replay,
         principal,
         account_id=ACCOUNT,
@@ -1058,11 +1151,11 @@ async def test_initial_nonjoined_producer_position_stays_fenced(
     stream = uuid4()
     principal = await principal_for(store, stream)
     record = SyncRecord(RecordKind.ROOM_LIFECYCLE, ROOM, {}, membership=OwnMembership(None, membership, 0, 0))
-    await consume_one_ingestion_batch(Session(SyncBatch(stream, 1, (record,))), principal, account_id=ACCOUNT)
+    await _consume_one_ingestion_batch(Session(SyncBatch(stream, 1, (record,))), principal, account_id=ACCOUNT)
     position = await membership_position(principal, ROOM)
     assert (position.membership, position.membership_epoch) == ("leave", 0)
     record = SyncRecord(RecordKind.ROOM_LIFECYCLE, ROOM, {}, membership=OwnMembership(membership, "join", 0, 0))
-    await consume_one_ingestion_batch(Session(SyncBatch(stream, 2, (record,))), principal, account_id=ACCOUNT)
+    await _consume_one_ingestion_batch(Session(SyncBatch(stream, 2, (record,))), principal, account_id=ACCOUNT)
     position = await membership_position(principal, ROOM)
     assert (position.membership, position.membership_epoch) == ("join", 0)
 
@@ -1080,17 +1173,24 @@ async def test_producer_membership_position_rolls_back_with_failed_admission(
     batch = SyncBatch(stream, 1, (record, message("$blocked")))
     snapshot = journal._snapshot_interactive_source
 
-    def blocked(_transaction: Transaction, _principal_id: str, _event: InboundEvent) -> None:
+    def blocked(
+        _transaction: Transaction,
+        _principal_id: str,
+        _event: InboundEvent,
+        *,
+        allow_unresolved_prompt_delivery: bool,
+    ) -> None:
+        assert not allow_unresolved_prompt_delivery
         message = "pending projection"
         raise DeliveryProjectionPendingError(message)
 
     monkeypatch.setattr(journal, "_snapshot_interactive_source", blocked)
     with pytest.raises(DeliveryProjectionPendingError):
-        await consume_one_ingestion_batch(Session(batch), principal, account_id=ACCOUNT)
+        await _consume_one_ingestion_batch(Session(batch), principal, account_id=ACCOUNT)
     assert await membership_position(principal, ROOM) == RoomMembershipPosition("leave", 0)
     assert await principal.ingestion_membership_position(ROOM) is None
     monkeypatch.setattr(journal, "_snapshot_interactive_source", snapshot)
-    await consume_one_ingestion_batch(Session(batch), principal, account_id=ACCOUNT)
+    await _consume_one_ingestion_batch(Session(batch), principal, account_id=ACCOUNT)
     assert await membership_position(principal, ROOM) == RoomMembershipPosition("join", 0)
     assert await principal.ingestion_membership_position(ROOM) == RoomMembershipPosition("join", 0)
     assert [event.event_id for event in await principal.pending()] == ["$blocked"]
@@ -1105,9 +1205,9 @@ async def test_membership_rejects_a_skipped_producer_epoch(
     stream = uuid4()
     principal = await principal_for(store, stream)
     record = SyncRecord(RecordKind.ROOM_LIFECYCLE, ROOM, {}, membership=OwnMembership(None, "join", 0, 0))
-    await consume_one_ingestion_batch(Session(SyncBatch(stream, 1, (record,))), principal, account_id=ACCOUNT)
+    await _consume_one_ingestion_batch(Session(SyncBatch(stream, 1, (record,))), principal, account_id=ACCOUNT)
     invalid = SyncRecord(RecordKind.ROOM_LIFECYCLE, ROOM, {}, membership=OwnMembership("join", "leave", 1, 2))
     with pytest.raises(IngestionBatchIntegrityError):
-        await consume_one_ingestion_batch(Session(SyncBatch(stream, 2, (invalid,))), principal, account_id=ACCOUNT)
+        await _consume_one_ingestion_batch(Session(SyncBatch(stream, 2, (invalid,))), principal, account_id=ACCOUNT)
     assert await membership_position(principal, ROOM) == RoomMembershipPosition("join", 0)
     assert await principal.ingestion_membership_position(ROOM) == RoomMembershipPosition("join", 0)

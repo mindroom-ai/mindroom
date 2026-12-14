@@ -251,7 +251,9 @@ def test_google_scope_is_checked_before_releasing_tokens(relay, google, scope):
     client, _ = relay
     upstream, _ = google
     code = _code(client)
-    upstream.return_value = httpx.Response(200, json={"scope": _CALENDAR, "refresh_token": "google-refresh"})
+    upstream.return_value = httpx.Response(
+        200, json={"access_token": "access", "scope": _CALENDAR, "refresh_token": "google-refresh"}
+    )
     handle = _token(client, code).json()["refresh_token"]
     upstream.return_value = httpx.Response(
         200, json={"access_token": "secret", "refresh_token": "secret", "scope": scope}
@@ -263,15 +265,41 @@ def test_google_scope_is_checked_before_releasing_tokens(relay, google, scope):
     assert "secret" not in exchange.text and "secret" not in refreshed.text
 
 
-@pytest.mark.parametrize("status", ["deprovisioned", None])
-def test_token_permanently_rejects_deprovisioned_or_missing_instance(relay, google, monkeypatch, status):
+@pytest.mark.parametrize("fields", [{}, {"access_token": ""}, {"access_token": " \t"}, {"access_token": 123}])
+def test_google_success_without_a_usable_access_token_is_not_forwarded(relay, google, fields):
+    client, _ = relay
+    upstream, _ = google
+    upstream.return_value = httpx.Response(200, json={"scope": _CALENDAR, **fields})
+    response = _token(client, _code(client))
+    _assert_oauth_error(response, 502, "temporarily_unavailable")
+    assert response.json()["error_description"] == "Invalid Google token response"
+
+
+@pytest.mark.parametrize("status", ["stopped", "deprovisioned", "failed", "error", None])
+def test_token_permanently_rejects_inactive_or_missing_instance(relay, google, monkeypatch, status):
     client, route = relay
     upstream, _ = google
     code = _code(client)
     rows = [{"instance_id": 12, "status": status}] if status else []
     monkeypatch.setattr(route, "supabase", FakeSupabase({"instances": rows}))
-    _assert_oauth_error(_token(client, code), 400, "invalid_grant")
+    response = _token(client, code)
+    _assert_oauth_error(response, 400, "invalid_grant")
+    assert response.json()["error_description"] == "Instance no longer available"
     assert not upstream.called
+
+
+@pytest.mark.parametrize("status", [None, "", "provisioning", "restarting"])
+def test_token_checks_nonterminal_instance_status_before_using_google(relay, google, monkeypatch, status):
+    client, route = relay
+    upstream, _ = google
+    monkeypatch.setattr(route, "supabase", FakeSupabase({"instances": [{"instance_id": 12, "status": status}]}))
+    response = _token(client, _code(client))
+    if status == "restarting":
+        assert response.status_code == 200
+        upstream.assert_awaited_once()
+    else:
+        _assert_oauth_error(response, 503, "temporarily_unavailable")
+        assert not upstream.called
 
 
 @pytest.mark.parametrize("unconfigured", [False, True])

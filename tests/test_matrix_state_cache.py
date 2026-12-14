@@ -4,12 +4,36 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
-from mindroom import constants
+from mindroom import constants, yaml_io
 from mindroom.matrix import state as matrix_state
 from mindroom.matrix.state import MatrixState, _load_matrix_state_file_cached, matrix_state_for_runtime
-from tests.conftest import test_runtime_paths
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import test_runtime_paths
+
+if TYPE_CHECKING:
+    import pytest
+
+
+def test_cached_path_and_explicit_domain_still_use_the_shared_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The cache still keys by domain and receives every call, even after warming the env lookup."""
+    paths = test_runtime_paths(tmp_path)
+    assert constants.runtime_matrix_homeserver(paths) == "http://localhost:8008"
+    assert constants.matrix_state_file(paths) is constants.matrix_state_file(paths)
+    homeserver = Mock(return_value="https://elsewhere.example")
+    monkeypatch.setattr(constants, "runtime_matrix_homeserver", homeserver)
+    _load_matrix_state_file_cached.cache_clear()
+    first = matrix_state_for_runtime(paths)
+    assert matrix_state_for_runtime(paths, current_domain="elsewhere.example") is first
+    assert matrix_state_for_runtime(paths, current_domain="localhost") is not first
+    homeserver.assert_called_once_with(paths)
+    info = _load_matrix_state_file_cached.cache_info()
+    assert (info.hits, info.misses) == (1, 2)
 
 
 def _seed_state(runtime_paths: constants.RuntimePaths, room_key: str, room_id: str) -> Path:
@@ -120,14 +144,14 @@ def test_resolve_room_aliases_does_not_reparse_yaml(
     _load_matrix_state_file_cached.cache_clear()
 
     safe_load_calls = 0
-    real_safe_load = matrix_state.yaml_io.safe_load
+    real_safe_load = yaml_io.safe_load
 
     def _counting_safe_load(stream: object) -> object:
         nonlocal safe_load_calls
         safe_load_calls += 1
         return real_safe_load(stream)
 
-    monkeypatch.setattr(matrix_state.yaml_io, "safe_load", _counting_safe_load)
+    monkeypatch.setattr(yaml_io, "safe_load", _counting_safe_load)
 
     matrix_state.resolve_room_aliases(["dev", "#external:localhost"], runtime_paths)
     matrix_state.resolve_room_aliases(["dev", "#external:localhost"], runtime_paths)
@@ -152,7 +176,7 @@ def test_matrix_state_cached_reads_do_not_stat_the_file(tmp_path: Path, monkeypa
             stat_calls += 1
         return original_stat(self, *args, **kwargs)
 
-    monkeypatch.setattr(matrix_state.Path, "stat", counting_stat)
+    monkeypatch.setattr(Path, "stat", counting_stat)
 
     second = matrix_state_for_runtime(runtime_paths)
     third = matrix_state_for_runtime(runtime_paths)
@@ -258,7 +282,7 @@ def test_matrix_state_cache_observes_external_write_after_stat_ttl(tmp_path: Pat
     external = first.model_copy(deep=True)
     external.add_room("research", room_id="!research:localhost", alias="#research:localhost", name="research")
     state_file.write_text(
-        matrix_state.yaml_io.safe_dump(
+        yaml_io.safe_dump(
             external.model_dump(mode="json"),
             default_flow_style=False,
             sort_keys=False,

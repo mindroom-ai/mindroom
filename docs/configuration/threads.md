@@ -61,7 +61,7 @@ rooms:
     reply_mode: mentions
 ```
 
-A message that mentions an agent or team is answered the same way in both modes, and mentions count as described in [Multi-Human Thread Protection](#multi-human-thread-protection).
+A message that mentions a joined agent or team is answered the same way in both modes, and mentions count as described in [Multi-Human Thread Protection](#multi-human-thread-protection).
 Editing a message that got no answer to add a mention does not get one; send a new message that mentions the agent or team. A message still waiting behind a reply in progress is read with its latest edit, so an edit there that adds a mention does count.
 Scheduled tasks, hooks, and external triggers are not affected, and a direct-message room follows its reply mode like any other room.
 With `thread_mode: room`, every message is room-level, so each one needs a mention in a `mentions` room.
@@ -130,7 +130,9 @@ Moving a fork to another room copies only the fork's own messages.
 
 ## Multi-Human Thread Protection
 
-When two or more people have posted in a thread, agents answer only when explicitly mentioned, so they do not interrupt a human conversation.
+When two or more people have contributed to a thread's conversation, agents answer only when explicitly mentioned, so they do not interrupt a human conversation.
+MindRoom commands and bare `/goal` or `!goal` usage do not count as conversation.
+A goal with a task does count.
 Nothing is routed in such threads, and they never automatically form ad hoc teams.
 Agents that already replied there can opt into [Adaptive Participation](#adaptive-participation) to judge untagged messages.
 
@@ -144,8 +146,9 @@ The rules are:
 
 MindRoom reads a message's mentions from `m.mentions.user_ids`, or when that is empty from HTML mention pills in `formatted_body`, or otherwise from plain `@name` text in the body, so bridged messages without mention metadata still count.
 A hook or tool send with [`mentions`](../hooks.md#sending-messages) mentions only the users listed there, and one with `wake_mentioned=False` mentions none of the agents it names.
-Mentions of users who are not in the room or only invited do not suppress normal responses.
-Mentioning a configured agent that has not joined the room still counts as an explicit mention for the other agents.
+Mentioning someone who has not joined the room, even if invited, does not suppress normal replies or start a conversation in `mentions` mode.
+An agent you can address outside the room may still count toward an explicit [ad hoc team request](teams.md#ad-hoc-teams); a command explicitly addressed to an absent agent is not run by another agent.
+If another agent answers, it receives a note when the message mentions an absent agent or team you can use.
 
 A thread MindRoom cannot read in full, because it holds more than 2,000 messages or 16 MiB of stored content or because reading it failed, is not continued from an untagged message when the room has more than one possible responder, unless an agent is still answering there; mention the agent or team to continue it.
 In a `mentions` room such a thread needs a mention even when the room has one possible responder.
@@ -158,16 +161,20 @@ List such accounts in the top-level [`bot_accounts`](../authorization.md#bot-acc
 
 ## Adaptive Participation
 
-Set `agents.<name>.participation` to let an agent that already replied in a multi-human thread decide whether to answer an untagged message or stay silent.
-`participation: {}` enables it with the defaults below; omitting it or setting it to `null` keeps the mention requirement.
+Set `defaults.participation` or `agents.<name>.participation` to let agents that already replied in a multi-human thread decide whether to answer an untagged message or stay silent.
+Use `participation: {}` to enable it or `participation: {enabled: false}` on an agent to opt out and keep the mention requirement.
+Per-agent fields override the corresponding default fields; omitting the per-agent block or setting it to `null` inherits `defaults.participation`.
 The setting applies in every room where the agent may reply, including ad hoc rooms, and has no per-room override.
+<a id="judgment-backends"></a>See [Judgments & Decisions](judgments.md#judgment-backends) for backend setup, `judgments.default`, `"disabled"`, and shared limits.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
+| `enabled` | bool | `true` | Whether to use adaptive participation when the block is configured |
 | `debounce_seconds` | number | `3.0` | Quiet window before deciding, from `0` to `30` seconds; a burst of messages from one sender is judged as one turn |
 | `instructions` | string | `""` | Additional guidance for deciding whether the agent should participate |
 | `decline_reaction` | string or null | `null` | Reaction to a deliberate decline, such as `"👀"`; nonblank and at most 64 characters; `null` keeps declines invisible |
-| `judgment` | object or null | `null` | Separate [judgment backend](#judgment-backends); `null` lets the agent's reply model decide |
+| `judgment` | string or null | `null` | Alias in [`judgments`](judgments.md#judgment-backends); `null` uses `judgments.default` if configured, and `"disabled"` skips the separate judge |
+| `threshold` | number | `0.5` | Minimum probability from `0` to `1` to participate; ignored by LLM backends |
 
 ```yaml
 agents:
@@ -181,7 +188,7 @@ agents:
 
 An agent judges a message only when all of these hold:
 
-- The message is text in a thread with at least two human participants, including the sender.
+- The message is text in a thread with at least two human participants, including the sender, under the [multi-human rules above](#multi-human-thread-protection).
 - The message mentions neither an agent nor another human; mentioned messages follow the normal rules.
 - This agent has already replied in the thread and may still reply to the sender.
 
@@ -195,104 +202,64 @@ An agent that declines sends no reply; with `decline_reaction` set, it reacts on
 Choose the emoji with care, because 👍 can read as agreement with the message.
 A failed check never reacts and the agent stays quiet.
 
-Without `judgment`, the agent's own reply model decides with tools disabled.
+Without a separate judge, the agent's own reply model decides with tools disabled.
 Gemini explicit context caches, OpenAI Chat search-only requests, OpenRouter automatic web search, and Groq Compound systems cannot decide this way, so agents using them stay quiet unless a separate judgment backend approves.
 After a judgment backend approves, the agent replies normally with its own model, including those provider modes.
 
-### Judgment Backends
+### Participation Context and Fallback
 
-`participation.judgment` and `mid_turn.judgment` select a separate decision model, while the agent's configured model still writes the reply.
-
-| Field | Backend | Default | Description |
-|-------|---------|---------|-------------|
-| `provider` | all | Required | `llm` for a configured model alias, `typesafe` for System One, or `openai_decisions` for the OpenAI Decisions API |
-| `model` | `llm` | Required | Existing alias under `models`, which can be cheaper than the reply model |
-| `threshold` | `typesafe`, `openai_decisions` | `0.8` | Minimum probability from `0` to `1`; rejected for `llm` |
-| `credentials_service` | `openai_decisions` | `null` | Credential service holding the OpenAI API key, instead of the OpenAI model credential |
-| `timeout_seconds` | all | `5` for `llm`, otherwise `1.5` | Positive deadline of at most `30` seconds; for participation it starts after `debounce_seconds` |
-
-Unknown fields are rejected.
-
-```yaml
-agents:
-  assistant:
-    display_name: Assistant
-    participation:
-      instructions: "Reply when you can help; leave human conversation uninterrupted."
-      judgment:
-        provider: llm
-        model: fast
-        timeout_seconds: 5
-```
-
-To use System One instead, set `TYPESAFE_API_KEY` in the process environment or config-adjacent `.env` and change the judgment:
-
-```yaml
-      judgment:
-        provider: typesafe
-        threshold: 0.8
-        timeout_seconds: 1.5
-```
-
-To use the OpenAI Decisions API with `gpt-6-luna`, set `provider: openai_decisions` instead.
-It uses the same OpenAI API key as OpenAI models, from `OPENAI_API_KEY` or the dashboard, and always calls `api.openai.com`, regardless of any model `base_url`.
-When OpenAI models go through a proxy, that credential holds the proxy's key, which `api.openai.com` rejects; set `credentials_service` to a service holding a real OpenAI key instead.
-A named service that has no key skips the backend; it never falls back to the OpenAI model credential.
-No environment variable fills a custom service name, so add its `api_key` in the dashboard or through [credential seeds](../oauth-framework.md#credential-seeds).
-
-The LLM backend uses the alias's normal provider credentials and receives no tools, agent system prompt, or agent memory.
-A model alias whose provider adds native tools that cannot be disabled is refused.
-For participation, a TypeSafe or OpenAI Decisions probability at or above `threshold` approves; the default `0.8` has not been calibrated on representative conversations.
-All backends get the same question and context, but their judgments can differ.
-
-At most eight judgments run at once across the process, including [router judgments](router.md#responder-selection-judgments) but not [reranking](../knowledge.md#judgment-rerankers), and one per agent; a judgment that finds the limit full is not queued and is treated as failed.
-Judgment outcome logs record backend, model, decision, latency, token usage, input size, and failure category, plus probability and threshold for TypeSafe and OpenAI Decisions, without request text or credentials.
-
-#### Participation Context and Fallback
-
-A participation judgment sends the agent's display name, its guidance, and up to eight recent messages, where one reply's consecutive agent messages count as one, with Matrix identities replaced by aliases that tell people (`speaker_1`) from agents (`agent_1`).
+An external participation judgment sends the agent's display name, its guidance, and up to eight recent messages, where one reply's consecutive agent messages count as one, with Matrix identities replaced by aliases that tell people (`speaker_1`) from agents (`agent_1`).
 The newest message is sent whole, while long earlier messages are shortened to their start and end and the oldest drop out first, so the request fits 16 KB.
 The agent's own tool calls appear as `[used tools: shell, web_search]` and a file or image as `[sent a file]` or `[sent an image]`, with its caption when it has one, so threads where agents use tools and people share files are judged too.
 MindRoom does not send tool inputs or results, file names or contents, media, conversation summaries, system prompts, memory, or tool definitions.
 Message text is sent as it appears in the thread, so it can still contain private information: a file name someone typed, tool output an agent quoted in its reply, or the closing line of a reply that ended because a tool kept failing, which names the tool and its last error, redacted (see `max_tool_calls_per_turn` in [Agent Configuration](agents.md#configuration-options)).
 When anything the judge would see looks like a credential, including a tool name or sender, or the newest message alone exceeds 16 KB, the backend is skipped and the reply model decides instead.
-Missing credentials, a full limit, a timeout, a provider error, malformed output, or an abstention also fall back to the reply model's decision, and the agent stays quiet if that fails too.
-Each decision logs `Participation judged` with `judge=decisions` when the judgment backend decided, whichever `provider` it uses, or `judge=reply_model` with a `fallback` reason such as `essential_input_redacted`, `timeout`, or `abstained`.
+Missing credentials, a full limit, a timeout, a provider error, malformed output, or an abstention also fall back to the reply model's decision.
+If compaction hid the assistant's earlier replies and no assistant reply follows the summary, the reply model judges first.
+If that check fails, the configured backend may still judge readable messages after the summary, without seeing the summary itself.
+The agent stays quiet if neither check can decide.
+MindRoom logs `Participation judged` with `judge=decisions` or `judge=reply_model`.
+A `fallback` reason such as `essential_input_redacted`, `timeout`, `abstained`, or `compacted_history` explains why a different judge was tried.
 
 ## Mid-Turn Coalescing
 
 When another human message arrives while an agent is responding, MindRoom normally sends the agent a wrap-up notice after its current tool batch, asking it to stop making new tool calls and summarize its progress.
 A "thanks" or "is this still running?" can therefore cut a long task short.
-These messages send the agent no wrap-up notice and get no ⏳ reaction from it: one that mentions only other agents or people who have joined the room (unless it asks for a team the agent answers for), and one outside any thread that a `mentions` room leaves unanswered, because it mentions no agent or team (see [Reply Mode](#reply-mode)).
+These messages send the agent no wrap-up notice and get no ⏳ reaction from it: one that mentions only other agents or people who have joined the room (unless it asks for a team the agent answers for), and one outside any thread that a `mentions` room leaves unanswered, because it mentions no joined agent or team (see [Reply Mode](#reply-mode)).
 A person's edit of a text message still waiting in the coalescing queue decides it again, though a ⏳ already on it stays; an edited media caption, or a message not yet queued, is not decided again.
 A running agent hears of a voice message only once it is transcribed, so a voice message for someone else sends no notice and gets no ⏳.
-Set `agents.<name>.mid_turn` to let a judge decide whether the queued messages can wait until the task finishes.
+Set `defaults.mid_turn` or `agents.<name>.mid_turn` to let a judge decide whether the queued messages can wait until the task finishes.
+An omitted or `null` per-agent block inherits `defaults.mid_turn`, and per-agent fields override the corresponding default fields.
+Set `mid_turn: {enabled: false}` on an agent to opt out.
 The setting applies in every room where the agent may reply and has no per-room override; teams do not inherit it from their members.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `judgment` | object | Required | LLM model alias, TypeSafe, or OpenAI Decisions backend; see [Judgment Backends](#judgment-backends) |
+| `enabled` | bool | `true` | Whether to judge queued messages when the block is configured |
+| `judgment` | string or null | `null` | Alias in [`judgments`](judgments.md#judgment-backends); `null` requires `judgments.default` when enabled, and `"disabled"` is not accepted |
+| `threshold` | number | `0.8` | Minimum probability from `0` to `1` to let the current task continue; ignored by LLM backends |
 | `instructions` | string | `""` | Extra guidance for the continue-or-wrap-up decision |
 | `defer_reaction` | string or null | `null` | Reaction such as `"👀"` on a queued message that can wait, except another person's message that mentions nobody, which the agent may decline to answer after the task |
 
 ```yaml
+defaults:
+  mid_turn: {}  # Uses judgments.default
 agents:
-  helper:
-    display_name: Helper
+  assistant:
+    display_name: Assistant
     mid_turn:
       instructions: Continue for acknowledgements; wrap up for corrections or changed requirements.
       defer_reaction: "👀"
-      judgment:
-        provider: llm
-        model: fast  # An existing alias under models
-        timeout_seconds: 5
+  helper:
+    display_name: Helper
+    mid_turn:
+      enabled: false
 ```
 
 The judge lets the task continue for acknowledgements, thanks, "continue", "do not interrupt", and unrelated requests, which wait for a later turn.
 It also lets the task continue for a message from another person than the one the agent is answering that is not about the task, such as a remark to someone else in the thread.
 It decides a message cannot wait when it stops, pauses, or corrects the task, changes a relevant requirement, or asks to switch tasks now, even alongside praise, whoever sends it.
 When the judge is unsure, times out, or fails, the agent gets the wrap-up notice, except for the queued messages described below.
-With TypeSafe or OpenAI Decisions, the task continues only when the probability that no interruption is needed is at least `threshold` (default `0.8`).
 
 The judge sees the active request, recent earlier messages in the thread, up to eight queued messages, whether each was sent by the person the agent is answering or by another person, the reply text the agent had published when each message arrived, and your `instructions`.
 Long earlier messages are shortened and the oldest drop out first, so the request fits the judge's 16 KB limit.
@@ -337,11 +304,11 @@ There is no config setting for this; the mode travels on each message.
 ```
 
 **Steer** redirects the running reply, but only from the person that reply answers; a Steer from anyone else is handled as Auto.
-The reply ends after its current tool batch, with no wrap-up notice and no summary, and its message stays in the thread as completed with its text and tool calls so far.
+If the current model request has not yet emitted text, reasoning, a ready tool call, or committed provider work, it is interrupted immediately; otherwise the reply ends after its current tool batch, with no wrap-up notice and no summary, and its message stays in the thread as completed with its text and tool calls so far.
 The steering message then gets its own new reply below it, which is answered without a participation check and told to carry on with the task, taking the message into account.
 The earlier tool calls and results reach it through normal [history](history.md), so your configured history limits apply to what it sees.
 That follow-up extends the cut-off reply's last model request, so provider prompt caching still applies.
-A Steer that arrives while the agent is writing its final text simply becomes the next turn, still carrying on the task, and a Steer while the agent is idle is an ordinary message.
+A Steer that arrives after the agent has already started emitting text, reasoning, or tool calls for its final response simply becomes the next turn, still carrying on the task, and a Steer while the agent is idle is an ordinary message.
 A Steer also releases a tool call waiting to move to the background at once; see [When a call becomes a job](../tools/agent-orchestration.md#when-a-call-becomes-a-job).
 A steered reply that showed nothing, because it wrote no text and its tool calls are hidden, has its placeholder removed with no failure note.
 The exception is a steered reply resuming after a [tool approval](../tool-approval.md), which ends with the usual "Tool approval continuation completed" text.
@@ -367,7 +334,8 @@ Read one with matrix_message(action="read", thread_id="...") if it bears on this
 
 Each line has the thread's title (its current summary title, else the first line of its first message), who wrote there by display name, how many new messages and when the last one came, and whether the agent itself replied there.
 The note never quotes messages beyond the title, never lists the current thread or another room's threads, and lists only messages the agent's own Matrix account received in that room.
-The agent decides from the note whether to read a thread with `matrix_message`, so the note appears only for agents that have the `matrix_message` tool.
+The agent decides from the note whether to read a thread with `matrix_message`.
+The note appears only when the turn offers `matrix_message` directly or through tool search, not when it is configured with `defer: "code_mode"`.
 
 ```yaml
 defaults:

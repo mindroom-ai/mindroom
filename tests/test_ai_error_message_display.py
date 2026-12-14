@@ -13,10 +13,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from structlog.testing import capture_logs
 
-from mindroom.cancellation import SYNC_RESTART_CANCEL_MSG, USER_STOP_CANCEL_MSG
+from mindroom.cancellation import _SYNC_RESTART_CANCEL_MSG, USER_STOP_CANCEL_MSG
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.constants import STREAM_STATUS_ERROR, STREAM_STATUS_KEY
 from mindroom.error_handling import log_reply_error
 from mindroom.final_delivery import Cancelled
 from mindroom.history.types import HistoryScope
@@ -25,30 +24,33 @@ from mindroom.llm.errors import RateLimited
 from mindroom.llm.provider import TextDelta
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.matrix_content_keys import STREAM_STATUS_ERROR, STREAM_STATUS_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.participation import ParticipationGate
+from mindroom.reply_presentation import _RESTART_INTERRUPTED_RESPONSE_NOTE
+from mindroom.reply_presentation import INTERRUPTED_RESPONSE_NOTE as _INTERRUPTED_RESPONSE_NOTE
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import ResponseSources
-from mindroom.streaming import _INTERRUPTED_RESPONSE_NOTE, build_restart_interrupted_body
 from tests.bot_helpers import make_test_agent_bot, unique_room_send_responses
-from tests.conftest import (
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    install_model_providers,
-    install_runtime_journal_support,
-    make_matrix_client_mock,
-    patch_response_runner_module,
-    replace_delivery_gateway_deps,
-    replace_response_runner_deps,
-    request_envelope,
-    runtime_paths_for,
-    test_runtime_paths,
-    unwrap_extracted_collaborator,
-)
 from tests.fakes.scripted_model import ScriptedModel
 from tests.response_attempt_helpers import install_direct_response_admission
-from tests.response_runner_helpers import _noop_typing, stream_transport, streamed_answer
+from tests.response_runner_helpers import _noop_typing, stream_completion, streamed_answer
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_matrix_client_mock,
+    runtime_paths_for,
+    test_runtime_paths,
+)
 from tests.scripted_agent_helpers import stop_turn
+from tests.support.common import TEST_PASSWORD
+from tests.support.turn_deps import (
+    install_runtime_journal_support,
+    replace_delivery_gateway_deps,
+    replace_response_runner_deps,
+    unwrap_extracted_collaborator,
+)
+from tests.support.turn_inputs import request_envelope
+from tests.support.turn_mocks import install_model_providers, patch_response_runner_module
 
 if TYPE_CHECKING:
     from mindroom.bot import AgentBot
@@ -200,7 +202,7 @@ class TestAIErrorDisplay:
                 "mindroom.response_runner.stream_agent_response",
                 new=streamed_answer(AsyncMock(return_value=error_msg)),
             ),
-            patch("mindroom.delivery_gateway.send_message_outcome", new=_record_reply_edits(edited_messages)),
+            patch("mindroom.delivery_gateway.send_frozen_outcome", new=_record_reply_edits(edited_messages)),
         ):
             _build_response_runner(bot)
             await _respond(bot, _response_request())
@@ -223,10 +225,10 @@ class TestAIErrorDisplay:
                 "mindroom.response_runner.stream_agent_response",
                 new=streamed_answer(AsyncMock(return_value=error_text)),
             ),
-            patch("mindroom.delivery_gateway.send_message_outcome", new=_record_reply_edits(edited_messages)),
+            patch("mindroom.delivery_gateway.send_frozen_outcome", new=_record_reply_edits(edited_messages)),
             patch(
                 "mindroom.delivery_gateway.DeliveryGateway.deliver_stream",
-                new=AsyncMock(return_value=stream_transport("$thinking_1", error_text)),
+                new=AsyncMock(return_value=stream_completion("$thinking_1", error_text)),
             ) as mock_deliver_stream,
         ):
             _build_response_runner(bot)
@@ -248,7 +250,7 @@ class TestAIErrorDisplay:
                 "mindroom.response_runner.stream_agent_response",
                 new=streamed_answer(AsyncMock(side_effect=asyncio.CancelledError())),
             ),
-            patch("mindroom.delivery_gateway.send_message_outcome", new=_record_reply_edits(edited_messages)),
+            patch("mindroom.delivery_gateway.send_frozen_outcome", new=_record_reply_edits(edited_messages)),
         ):
             _build_response_runner(bot)
             await _respond(bot, _response_request())
@@ -337,7 +339,7 @@ class TestAIErrorDisplay:
                     "mindroom.response_runner.stream_agent_response",
                     new=streamed_answer(AsyncMock(return_value=error_msg)),
                 ),
-                patch("mindroom.delivery_gateway.send_message_outcome", new=send_message_outcome),
+                patch("mindroom.delivery_gateway.send_frozen_outcome", new=send_message_outcome),
             ):
                 _build_response_runner(bot)
                 # Each iteration is a separate turn, so it needs a separate
@@ -363,9 +365,9 @@ class TestAIErrorDisplay:
         with (
             patch(
                 "mindroom.response_runner.stream_agent_response",
-                new=streamed_answer(AsyncMock(side_effect=asyncio.CancelledError(SYNC_RESTART_CANCEL_MSG))),
+                new=streamed_answer(AsyncMock(side_effect=asyncio.CancelledError(_SYNC_RESTART_CANCEL_MSG))),
             ),
-            patch("mindroom.delivery_gateway.send_message_outcome", new=_record_reply_edits(edited_messages)),
+            patch("mindroom.delivery_gateway.send_frozen_outcome", new=_record_reply_edits(edited_messages)),
         ):
             _build_response_runner(bot)
             await _respond(bot, _response_request())
@@ -373,7 +375,7 @@ class TestAIErrorDisplay:
         assert len(edited_messages) == 1
         event_id, content = edited_messages[0]
         assert event_id == "$thinking_1"
-        assert content["body"] == build_restart_interrupted_body("")
+        assert content["body"] == _RESTART_INTERRUPTED_RESPONSE_NOTE
         assert content[STREAM_STATUS_KEY] == STREAM_STATUS_ERROR
 
     @pytest.mark.asyncio
@@ -385,7 +387,7 @@ class TestAIErrorDisplay:
         with (
             patch("mindroom.response_runner.stream_agent_response", new=streamed_answer(mock_ai)),
             patch(
-                "mindroom.delivery_gateway.send_message_outcome",
+                "mindroom.delivery_gateway.send_frozen_outcome",
                 new=AsyncMock(
                     return_value=DeliveredMatrixEvent(
                         event_id="$response_id",

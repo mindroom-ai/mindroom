@@ -9,7 +9,7 @@ from unittest.mock import Mock
 
 import httpx
 import pytest
-from google.genai import types
+from google.genai import Client, types
 
 import mindroom.tools  # noqa: F401
 from mindroom.constants import resolve_primary_runtime_paths
@@ -78,7 +78,7 @@ def test_generate_image_keeps_the_gemini_api_on_v1beta(monkeypatch) -> None:  # 
         part = {"inlineData": {"data": base64.b64encode(b"image-bytes").decode(), "mimeType": "image/png"}}
         return httpx.Response(200, json={"candidates": [{"content": {"role": "model", "parts": [part]}}]})
 
-    real_client = gemini_media.Client
+    real_client = Client
     http_client = httpx.Client(transport=httpx.MockTransport(respond))
     monkeypatch.setattr(
         gemini_media,
@@ -178,7 +178,7 @@ def test_gemini_explicit_vertexai_false_routes_to_gemini_api_despite_process_env
     monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")
     monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "demo-project")
     monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", "us-central1")
-    real_client = gemini_media.Client
+    real_client = Client
     with httpx.Client(transport=httpx.MockTransport(respond)) as http_client:
         monkeypatch.setattr(
             gemini_media,

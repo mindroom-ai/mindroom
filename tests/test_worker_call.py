@@ -89,7 +89,7 @@ def executed(monkeypatch: pytest.MonkeyPatch) -> list[httpx.Request]:
 
     client = httpx.Client
     monkeypatch.setattr(
-        sandbox_proxy.httpx,
+        httpx,
         "Client",
         lambda **kwargs: client(transport=httpx.MockTransport(answer), **kwargs),
     )

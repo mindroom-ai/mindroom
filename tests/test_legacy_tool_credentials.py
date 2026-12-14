@@ -185,7 +185,7 @@ async def test_startup_cleans_up_before_credentials_are_used(
     """Startup runs the cleanup before any credential work."""
     runtime_paths = _runtime(tmp_path)
 
-    async def cleanup(paths: RuntimePaths) -> None:
+    async def cleanup(paths: RuntimePaths, **_kwargs: object) -> None:
         assert paths == runtime_paths
         raise _CleanupRanError
 

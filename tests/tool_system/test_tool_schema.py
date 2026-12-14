@@ -26,10 +26,11 @@ from pydantic import BaseModel
 from mindroom.custom_tools.matrix_api import MatrixApiTools
 from mindroom.custom_tools.thread_tags import ThreadTagsTools
 from mindroom.tool_jobs.background_after import BACKGROUND_AFTER, background_after_schema
-from mindroom.tool_jobs.execution import project_definitions
+from mindroom.tool_jobs.execution import _project_definitions
 from mindroom.tool_system.authoring import Toolkit
-from mindroom.tool_system.output_files import OUTPUT_PATH_ARGUMENT, ToolOutputFilePolicy, with_output_files
+from mindroom.tool_system.output_files import ToolOutputFilePolicy, with_output_files
 from mindroom.tool_system.tool_access import validate_tool_arguments
+from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT
 from mindroom.tool_system.tool_schema import tool_description, tool_parameters, validated_entrypoint
 from mindroom.tool_system.toolkits import adapt_callable, adapt_toolkit
 from mindroom.tools.custom_api import custom_api_tools
@@ -753,7 +754,7 @@ def test_injected_background_after_and_mindroom_output_path_keep_nullable_any_of
         adapt_callable(fetch),
         ToolOutputFilePolicy(workspace_root=tmp_path),
     )
-    projected = project_definitions([wrapped.definition()], {"fetch": 30.0})[0]
+    projected = _project_definitions([wrapped.definition()], {"fetch": 30.0})[0]
 
     assert projected.parameters["properties"]["tag"] == {"type": "string"}
     assert projected.parameters["properties"][OUTPUT_PATH_ARGUMENT] == {

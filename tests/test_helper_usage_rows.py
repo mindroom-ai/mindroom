@@ -40,32 +40,36 @@ from mindroom.helper_usage import HelperUsageOwner
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.runtime import _compact_stored_scope
 from mindroom.history.session_context import ScopeSessionContext
-from mindroom.history.storage import read_scope_state, with_force_compaction
-from mindroom.history.types import HistoryScope
+from mindroom.history.storage import read_scope_state
+from mindroom.history.types import HistoryScope, with_force_compaction
 from mindroom.knowledge.chunk_context import chunk_contexts
-from mindroom.knowledge_graph.clients import MindRoomLLMClient
+from mindroom.knowledge_graph.store import _import_graphiti
 from mindroom.knowledge_graph.usage import UsageTarget, usage_target
-from mindroom.llm.messages import Message, MessageMeta
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelIdentity, TurnCompleted
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import TokenCounts
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix_rtc.call_tools import record_call_token_usage, record_call_voice_usage
 from mindroom.matrix_rtc.voice_agent import LiveVoiceUsage, RealtimeCallUsage, _RealtimeResponseUsage
-from mindroom.memory._mem0_backend import Mem0MemoryBackend
+from mindroom.memory._mem0_backend import _record_extraction_usage
 from mindroom.memory._mem0_usage import counted_mem0_usage, install_mem0_usage_capture
 from mindroom.memory.auto_flush import _extract_memory_summary
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.skill_learning.reviewer import review_conversation
 from mindroom.skill_learning.tools import ReviewProgress
+from mindroom.skill_learning.transcript import build_session_digest
 from mindroom.teams.formation import select_ad_hoc_team_mode
 from mindroom.thread_summary.generation import generate_summary
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.voice import handler as voice_handler
-from tests.conftest import bind_runtime_paths, install_model_providers, seed_session, test_runtime_paths
 from tests.fakes.scripted_model import ScriptedModel, answer, usage
 from tests.history_helpers import _forced_compaction_context, _make_config, _session
 from tests.identity_helpers import persist_actual_entity_accounts
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
+from tests.support.sessions import seed_session
+from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -204,7 +208,7 @@ def _transcription_reply(monkeypatch: pytest.MonkeyPatch) -> None:
         },
     }
     monkeypatch.setattr(
-        voice_handler.httpx,
+        httpx,
         "AsyncClient",
         lambda *, timeout: client_type(
             transport=httpx.MockTransport(lambda _request: httpx.Response(200, json=reply)),
@@ -273,6 +277,10 @@ async def _memory_auto_flush(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
 
 
 async def _knowledge_graph(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    # Graphiti reads a developer .env at import unless it is imported through the runtime's guard.
+    _import_graphiti()
+    from mindroom.knowledge_graph.clients import MindRoomLLMClient  # noqa: PLC0415 - after the guarded import
+
     config, paths, _owner, _context = _conversation(tmp_path)
     config.knowledge_graph.model = "default"
     _scripted(monkeypatch, json.dumps({"names": ["Alice"]}))
@@ -294,8 +302,7 @@ async def _memory_extraction(tmp_path: Path, *, owned: bool) -> Path:
     with counted_mem0_usage() as calls:
         llm.client.chat.completions.create()
         llm.client.chat.completions.create()
-    backend = Mem0MemoryBackend(runtime_paths=paths, create_memory=MagicMock())
-    await backend._record_extraction_usage(calls, owner if owned else None, "@user:localhost")
+    await _record_extraction_usage(paths, calls, owner if owned else None, "@user:localhost")
     return paths.storage_root
 
 
@@ -323,6 +330,15 @@ async def _claude_agent(tmp_path: Path, _monkeypatch: pytest.MonkeyPatch) -> Pat
 
 async def _skill_learning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     config, paths, _owner, _context = _conversation(tmp_path)
+    storage = create_session_storage("test_agent", config, paths, execution_identity=None)
+    run = RunRecord(
+        run_id="run-1",
+        agent_id="test_agent",
+        session_id="session",
+        status=RunStatus.completed,
+        messages=[Message(role="user", content="Always run the smoke checks first.")],
+    )
+    seed_session(storage, _session("session", runs=[run]))
     _scripted(monkeypatch, "Nothing worth keeping as a skill.")
     await review_conversation(
         config=config,
@@ -331,8 +347,8 @@ async def _skill_learning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Pa
         session_id="session",
         identity=None,
         skills_root=tmp_path / "skills",
-        captured=None,
         progress=ReviewProgress(),
+        transcript=build_session_digest([run]),
     )
     return paths.storage_root
 

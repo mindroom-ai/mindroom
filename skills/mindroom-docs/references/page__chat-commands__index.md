@@ -3,7 +3,7 @@
 Chat commands are messages starting with `/` that you type in any Matrix room where MindRoom agents or teams are present.
 Every command also works with `!` instead of `/` (`!help`, `!list_schedules`, etc.), everywhere, including clients such as Element that intercept unknown `/` commands before they are sent.
 Use them to get help, manage schedules, switch models or modes, manage room encryption, and, when enabled, change configuration from chat.
-This page lists every command and fully covers `/help`, `/hi`, and `/config`; the other commands are documented on the linked pages.
+This page lists every command and covers `/help`, `/hi`, `/config`, and conversation goals; the other commands are documented on the linked pages.
 
 ## Command List
 
@@ -16,7 +16,7 @@ This page lists every command and fully covers `/help`, `/hi`, and `/config`; th
 | `/jobs` | List the background jobs running in this thread, or in the whole room when sent outside any thread | [Background jobs](https://docs.mindroom.chat/tools/agent-orchestration/#background-jobs) |
 | `/cancel_job <id\|all>` | Cancel a background job by the short ID `/jobs` shows, or all of them in this thread, or in the whole room when sent outside any thread | [Background jobs](https://docs.mindroom.chat/tools/agent-orchestration/#background-jobs) |
 | `/answer [id] <answer>` | Answer a question a workflow run asked you in this thread, with an option's number or text; the ID is needed only when several questions are open | [Questions](https://docs.mindroom.chat/tools/workflows/#questions) |
-| `/desktop [setup\|status\|confirm\|rotate\|disconnect]` | Manage your Desktop target for one agent | [Desktop](https://docs.mindroom.chat/tools/desktop/#desktop) |
+| `/desktop [setup\|status\|list\|confirm\|rotate\|rename\|disconnect]` | Manage your paired computers for one agent | [Desktop](https://docs.mindroom.chat/tools/desktop/#desktop) |
 | `/mode <agent> minimal\|standard\|show\|reset` | Switch one agent between standard tools and a Bash-only interface | [Minimal Agent Mode](https://docs.mindroom.chat/tools/agent-cli/#mode) |
 | `/compact [agent_or_team]` | Compact context now, after any in-progress reply (bare `/compact` applies to every agent or configured team you may address that has a conversation here) | [History](https://docs.mindroom.chat/configuration/history/#manual-compaction) |
 | `/model [name\|name@level\|list\|reset]` | Show or switch the model used in the current thread | [Models](https://docs.mindroom.chat/configuration/models/#model) |
@@ -29,8 +29,10 @@ This page lists every command and fully covers `/help`, `/hi`, and `/config`; th
 | `/config <operation>` | View and modify configuration (disabled by default, platform administrators only) | [`/config`](#config) |
 | `/reload-plugins` | Force-reload all configured plugins (platform administrators only) | [Plugins](https://docs.mindroom.chat/plugins/#reload-plugins) |
 
+In MindRoom Chat for macOS, bare `/desktop` opens the access sheet instead of reporting status, just like the **Give Mac Access** button (shown as **Mac Access** once connected). Subcommands such as `/desktop status` still go to the agent.
+
 Command names are case-insensitive.
-Any other message starting with `!` gets ``❌ Unknown command. Try `/help` (or `!help`) for available commands.``
+Other messages starting with `!` (apart from `!goal`) get ``❌ Unknown command. Try `/help` (or `!help`) for available commands.``
 A message starting with `/` that is not a command, such as a file path like `/home/me/notes.txt`, is an ordinary message.
 
 ## Command Handling
@@ -63,9 +65,37 @@ Any other command sent by an agent for you is refused with `❌ Agents cannot ru
 /help config
 ```
 
-**Topics:** `schedule`, `list_schedules`, `inspect_schedules`, `cancel`, `cancel_schedule`, `config`, `mode`, `model`, `room_model`, `room-model`, `roommodel`, `thread_mode`, `thread-mode`, `threadmode`, `reply_mode`, `reply-mode`, `replymode`, `auto_approve`, `auto-approve`, `autoapprove`, `reload-plugins`, `reload_plugins`, `encrypt`, `e2ee`, `encryption`
+**Topics:** `goal`, `schedule`, `list_schedules`, `inspect_schedules`, `cancel`, `cancel_schedule`, `config`, `mode`, `model`, `room_model`, `room-model`, `roommodel`, `thread_mode`, `thread-mode`, `threadmode`, `reply_mode`, `reply-mode`, `replymode`, `auto_approve`, `auto-approve`, `autoapprove`, `reload-plugins`, `reload_plugins`, `encrypt`, `e2ee`, `encryption`
 
 Any other topic shows the general command list.
+
+## `/goal`
+
+Start a goal with `/goal <task>` or `!goal <task>`:
+
+```text
+/goal Review the release notes and draft a summary of changes that affect administrators.
+```
+
+The first message follows normal mentions and routing and starts one goal for this thread (or room in room mode).
+Choose one agent or a configured team; an ad hoc group of agents cannot own a persistent goal.
+An agent can also propose `start_goal` for your explicit approval.
+Normal tool approvals still apply.
+Your follow-ups to the same agent or team continue the goal without changing the objective.
+The owner can call `complete_goal` with an outcome, `wait_goal` to wait without spending tokens, or `pause_goal` to require an explicit resume.
+A waiting goal wakes on your reply or, in a thread, an eligible scheduled check, trigger, or background job for you and that owner.
+`defaults.max_automatic_wakes` limits automated wakes per start or resume (default 10); exceeding it pauses the goal.
+
+- `/goal` shows the objective, owner, requester, status and wake count.
+- `/goal pause` stops the current reply and pauses the goal, as does 🛑 Stop on that reply.
+- `/goal resume` continues a paused or waiting goal immediately and resets the wake count.
+- `/goal clear` stops any open goal's reply and removes the goal.
+  To change the objective, clear it and start a new goal.
+
+Only the requester can resume; room and platform administrators can also pause or clear.
+Use the controls above to stop work reliably; ordinary messages are conversation, not commands.
+The words `pause`, `resume`, `clear`, `edit` and `done` are reserved at the start of a task.
+Only starting or resuming calls a model.
 
 ## `/hi`
 
@@ -83,7 +113,7 @@ Otherwise it replies `❌ Config command disabled.` or `❌ Admin only.`
 /config get agents
 /config get agents.analyst.display_name
 /config set agents.analyst.display_name "Research Expert"
-/config set models.default.id gpt-6.2-astra
+/config set models.default.id gpt-6.3-astra
 /config set defaults.markdown false
 /config set agents.analyst.tools [shell, filesystem]
 ```

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from enum import Enum
 
+__all__ = ["KnowledgeAvailability"]
+
 
 class KnowledgeAvailability(Enum):
     """Availability state for one knowledge base on the request path."""

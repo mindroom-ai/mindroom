@@ -22,7 +22,7 @@ from jwt.api_jws import PyJWS
 from starlette.requests import Request
 
 from mindroom.mcp_gateway.external_auth import ExternalAuth, ExternalAuthSettings
-from tests.conftest import test_runtime_paths as make_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths as make_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path

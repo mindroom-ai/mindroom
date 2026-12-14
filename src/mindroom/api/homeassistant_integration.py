@@ -24,6 +24,18 @@ from mindroom.homeassistant_requests import send_homeassistant_request
 from mindroom.homeassistant_url_validation import homeassistant_url_error_detail, validate_homeassistant_instance_url
 from mindroom.server_fetch_url import ServerFetchAsyncHTTPTransport, ServerFetchUrlError
 
+__all__ = [
+    "HomeAssistantAuthUrl",
+    "HomeAssistantConfig",
+    "HomeAssistantStatus",
+    "callback",
+    "connect_oauth",
+    "connect_token",
+    "disconnect",
+    "get_status",
+    "router",
+]
+
 router = APIRouter(prefix="/api/homeassistant", tags=["homeassistant-integration"])
 
 

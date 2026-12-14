@@ -19,52 +19,40 @@ import pytest
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.bot import AgentBot
 from mindroom.coalescing.batch import CoalescingKey, RequesterCoalescingOwner
-from mindroom.coalescing.gate import CoalescingGate, ReadyPendingEvent
+from mindroom.coalescing.cleanup import ReadyPendingEvent
+from mindroom.coalescing.gate import CoalescingGate
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, RouterConfig
-from mindroom.constants import ORIGINAL_SENDER_KEY, ROUTE_EVENT_TYPE, ROUTE_PROMPT_STRUCTURED_KEY, SOURCE_KIND_KEY
+from mindroom.constants import ORIGINAL_SENDER_KEY, SOURCE_KIND_KEY
 from mindroom.conversation_resolver import MessageContext
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
-from mindroom.event_journal import EventClass, EventKind
+from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import MessageEnvelope
+from mindroom.hooks.context import MessageEnvelope
 from mindroom.journal_dispatch import _route_as_message
 from mindroom.knowledge.utils import _KnowledgeResolution
 from mindroom.matrix.identity import MatrixID, managed_account_key
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE, ROUTE_PROMPT_STRUCTURED_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.orchestration.entity_fleet import EntityStartResults
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.router.relay import execute_router_relay
-from mindroom.routing import ResponderSelection, suggest_responder_for_message
+from mindroom.routing import suggest_responder_for_message
+from mindroom.routing_judgment import ResponderSelection
 from mindroom.teams.formation import TeamOutcome, TeamResolution
 from mindroom.thread_utils import AgentResponseDecision
 from mindroom.turn_policy import PreparedDispatch, ResponseAction, TurnPolicy, _ResponderAvailability
 from mindroom.turn_record import TurnRecord
+from mindroom.turn_restrictions import TurnRestrictions
 from tests.access_schema_support import with_current_room_member_access
 from tests.authorization_helpers import (
     make_test_turn_policy_deps,
 )
-from tests.bot_helpers import _room_send_response, make_test_agent_bot
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    drain_coalescing,
-    install_model_providers,
-    install_runtime_journal_support,
-    make_matrix_client_mock,
-    make_pending_event,
-    make_visible_message,
-    message_origin,
-    parsed_route,
-    runtime_paths_for,
-    swap_fleet_bot,
-    test_runtime_paths,
-)
+from tests.bot_helpers import _room_send_response, make_test_agent_bot, resolve_response_action_for_test
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.identity_helpers import actual_entity_usernames, entity_ids, entity_name_for_id, persist_entity_accounts
 from tests.journal_helpers import admit_dispatch_event
@@ -72,6 +60,18 @@ from tests.matrix_state_helpers import save_matrix_state
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import streamed_answer
 from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_matrix_client_mock,
+    runtime_paths_for,
+    test_runtime_paths,
+)
+from tests.support.common import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD
+from tests.support.config_reload import swap_fleet_bot
+from tests.support.delivery import parsed_route
+from tests.support.turn_deps import install_runtime_journal_support
+from tests.support.turn_inputs import drain_coalescing, make_pending_event, message_origin
+from tests.support.turn_mocks import install_model_providers, make_visible_message
 from tests.threading_helpers import seed_thread_history
 
 if TYPE_CHECKING:
@@ -349,6 +349,7 @@ def _router_relay(router_bot: AgentBot, room: nio.MatrixRoom, event_id: str) -> 
         _router_readiness_event(event_id),
         [],
         requester_user_id="@user:localhost",
+        restrictions=TurnRestrictions(),
     )
 
 
@@ -931,6 +932,7 @@ class TestRoutingRegression:
             _router_readiness_event("$second"),
             [],
             requester_user_id="@user:localhost",
+            restrictions=TurnRestrictions(),
             handled_turn=batch,
         )
 
@@ -1190,6 +1192,7 @@ class TestRoutingRegression:
             ROUTE_EVENT_TYPE: {
                 "entity": mock_research_agent.user_id,
                 "event_ids": ["$user_msg_456"],
+                "has_media": False,
                 "thread_id": "$user_msg_456",
             },
             SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
@@ -1285,6 +1288,7 @@ class TestRoutingRegression:
             [],
             None,
             requester_user_id="@bob:localhost",
+            restrictions=TurnRestrictions(),
             extra_content={ORIGINAL_SENDER_KEY: "@stale:localhost"},
         )
 
@@ -1335,6 +1339,7 @@ class TestRoutingRegression:
             [],
             None,
             requester_user_id=ids["alpha"].full_id,
+            restrictions=TurnRestrictions(),
             extra_content=extra_content,
         )
 
@@ -1390,6 +1395,7 @@ class TestRoutingRegression:
             [],
             None,
             requester_user_id="@user:localhost",
+            restrictions=TurnRestrictions(),
         )
 
         if relayed_to is None:
@@ -1513,6 +1519,7 @@ class TestRoutingRegression:
             [],
             None,
             requester_user_id="@user:localhost",
+            restrictions=TurnRestrictions(),
         )
 
         mock_suggest_responder.assert_not_awaited()
@@ -1588,7 +1595,8 @@ class TestRoutingRegression:
                 return_value=AgentResponseDecision(True),
             ) as mock_decide_agent_response,
         ):
-            action = await alpha_bot._turn_policy._resolve_response_action(
+            action = await resolve_response_action_for_test(
+                alpha_bot._turn_policy,
                 _policy_dispatch(
                     agent_name=alpha_bot.agent_name,
                     room_id=room.room_id,
@@ -1659,7 +1667,8 @@ class TestRoutingRegression:
             has_non_agent_mentions=False,
         )
 
-        action = await bot._turn_policy._resolve_response_action(
+        action = await resolve_response_action_for_test(
+            bot._turn_policy,
             _policy_dispatch(
                 agent_name=bot.agent_name,
                 room_id=room.room_id,
@@ -1984,7 +1993,7 @@ class TestRoutingRegression:
         ]
 
     @pytest.mark.asyncio
-    @patch("mindroom.teams.members.resolve_agent_knowledge_access")
+    @patch("mindroom.teams.members.resolve_agent_knowledge_access_async")
     @patch("mindroom.response_runner.stream_agent_response")
     async def test_multiple_mentions_each_responds_once(
         self,
@@ -2123,8 +2132,10 @@ class TestRoutingRegression:
         research_bot.client.room_send.return_value = mock_send_response
 
         # Create room
-        mock_room = MagicMock()
-        mock_room.room_id = test_room_id
+        mock_room = nio.MatrixRoom(test_room_id, research_bot.matrix_id.full_id)
+        mock_room.add_member(research_bot.matrix_id.full_id, None, None)
+        mock_room.add_member(router_bot.matrix_id.full_id, None, None)
+        mock_room.members_synced = True
 
         # Simulate router message from router agent mentioning research
         # The router sends its messages

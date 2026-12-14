@@ -20,6 +20,8 @@ from mindroom.tool_system.tool_function import ToolValue
 if TYPE_CHECKING:
     from mindroom.tool_jobs.runtime import BackgroundJob, EncodedResultPayload, ToolJobRuntime
 
+__all__ = ["ToolResultPayload", "encode_result_payload", "encode_tool_result", "read_result_payload"]
+
 _MEDIA = {kind.__name__: kind for kind in (Image, Audio, Video, File)}
 # The media of a tool value under the field names saved payloads use.
 _TOOL_VALUE_MEDIA = ("images", "audios", "videos", "files")
@@ -35,6 +37,7 @@ class ToolResultPayload:
     state_delta: dict[str, Any] = field(default_factory=dict)
     error: str | None = None
     counts_as_tool_failure: bool = True
+    project_workflow_budget_stop: bool = True
 
 
 def _size_error() -> ValueError:
@@ -98,9 +101,10 @@ def _encode(value: Any, allowance: _FileAllowance, ancestors: frozenset[int]) ->
         # A container inside itself would never finish encoding.
         raise _self_reference_error()
     if isinstance(value, ToolValue):
-        media = (value.images, value.audios, value.videos, value.files)
         fields: dict[str, Any] = {"content": value.content}
-        fields.update({name: list(items) for name, items in zip(_TOOL_VALUE_MEDIA, media, strict=True)})
+        if value.structured_content is not None:
+            fields["structured_content"] = value.structured_content
+        fields.update({name: list(getattr(value, name)) for name in _TOOL_VALUE_MEDIA})
         return {"type": "ToolValue", "value": _encode(fields, allowance, ancestors)}
     if isinstance(value, (Image, Audio, Video, File)):
         # asdict() copies the metadata deeply and would never finish copying one inside itself.
@@ -150,7 +154,7 @@ def _decode(value: Any) -> Any:  # noqa: ANN401, PLR0911 - One explicit branch p
         fields = _decode(data)
         # A legacy value saves null in place of an empty media list; see legacy_results.
         media = {name: tuple(fields[name] or ()) for name in _TOOL_VALUE_MEDIA}
-        return ToolValue(content=fields["content"], **media)
+        return ToolValue(content=fields["content"], structured_content=fields.get("structured_content"), **media)
     if kind in _MEDIA:
         return _media(_MEDIA[kind], _decode(data))
     msg = f"Unsupported durable tool result tag: {kind}"
@@ -175,7 +179,10 @@ def encode_tool_result(value: Any) -> dict[str, Any]:  # noqa: ANN401 - Public S
 
 def encode_result_payload(payload: ToolResultPayload) -> EncodedResultPayload:
     """Encode a whole job result in one envelope, so one limit covers every field."""
-    return encode_tool_result(vars(payload))
+    fields = vars(payload).copy()
+    if payload.project_workflow_budget_stop:
+        del fields["project_workflow_budget_stop"]  # Preserve the default wire format.
+    return encode_tool_result(fields)
 
 
 def _decode_result_payload(envelope: EncodedResultPayload) -> ToolResultPayload:

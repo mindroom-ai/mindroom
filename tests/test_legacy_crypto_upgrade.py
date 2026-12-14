@@ -14,7 +14,7 @@ from nio.durable import DurableSyncConfig, SlidingSyncConfig
 from nio.store import DefaultStore
 from nio.store._sqlite_lease import FileLease
 
-from mindroom.event_journal import EventJournalStore
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.matrix._owned_session import MatrixCredentials, open_owned_matrix_session
 from mindroom.matrix.client_session import olm_store_dir
 from mindroom.matrix.legacy_crypto_upgrade import retire_legacy_crypto_recovery

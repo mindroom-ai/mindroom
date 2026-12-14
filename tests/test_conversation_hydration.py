@@ -16,18 +16,10 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom.attachments.storage import register_thread_history_media_attachments
-from mindroom.constants import (
-    STREAM_STATUS_APPROVAL_PENDING,
-    STREAM_STATUS_CANCELLED,
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_ERROR,
-    STREAM_STATUS_INTERRUPTED,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_PENDING,
-    STREAM_STATUS_STREAMING,
-    UNREADABLE_EDIT_NOTICE,
-)
-from mindroom.event_journal import EventClass, EventKind, HistoryRecoveryState, HydrationPolicy, ProjectedEvent, reads
+from mindroom.constants import ACTING_REQUESTER_KEY, TURN_RESTRICTIONS_KEY
+from mindroom.event_journal import reads
+from mindroom.event_journal.history_recovery import HistoryRecoveryState
+from mindroom.event_journal.models import EventClass, EventKind, HydrationPolicy
 from mindroom.execution_preparation import _get_unseen_messages_for_sender
 from mindroom.matrix.agent_message_snapshot import AgentMessageSnapshot
 from mindroom.matrix.client_delivery import build_edit_event_content
@@ -49,8 +41,19 @@ from mindroom.matrix.conversation_reads import (
 )
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.matrix.sidecar_content import holds_unresolved_sidecar
-from tests.conftest import TEST_ACCESS_TOKEN, FakeMediaResponse, serve_media_download
+from mindroom.matrix_content_keys import (
+    STREAM_STATUS_APPROVAL_PENDING,
+    STREAM_STATUS_CANCELLED,
+    STREAM_STATUS_COMPLETED,
+    STREAM_STATUS_ERROR,
+    STREAM_STATUS_INTERRUPTED,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_PENDING,
+    STREAM_STATUS_STREAMING,
+    UNREADABLE_EDIT_NOTICE,
+)
 from tests.journal_helpers import record_room_history_recovery
+from tests.runtime_fixture_helpers import TEST_ACCESS_TOKEN, FakeMediaResponse, serve_media_download
 from tests.tool_position_helpers import _SENT_CASES, _sent, _wire, reply_with_calls
 
 if TYPE_CHECKING:
@@ -59,7 +62,9 @@ if TYPE_CHECKING:
 
     from nio.api import RelationshipType
 
-    from mindroom.event_journal import EventJournalStore, PrincipalStore, RefreshRequest
+    from mindroom.event_journal.models import RefreshRequest
+    from mindroom.event_journal.projection import ProjectedEvent
+    from mindroom.event_journal.store import EventJournalStore, PrincipalStore
 
 pytestmark = pytest.mark.asyncio
 
@@ -2046,6 +2051,9 @@ class FailingRecursiveRelations(FakeClient):
 
     answered: int = 1
     recursive_requests: int = 0
+    relation_error: nio.responses.RoomEventRelationsError = field(
+        default_factory=lambda: nio.responses.RoomEventRelationsError("the homeserver could not answer", "M_UNKNOWN"),
+    )
 
     async def room_get_event_relations(
         self,
@@ -2061,8 +2069,7 @@ class FailingRecursiveRelations(FakeClient):
         if recurse:
             self.recursive_requests += 1
             if self.recursive_requests > self.answered:
-                msg = "M_UNKNOWN: the homeserver could not answer"
-                raise nio.RemoteProtocolError(msg)
+                raise nio.RemoteProtocolError(str(self.relation_error))
         async for event in super().room_get_event_relations(
             room_id=room_id,
             event_id=event_id,
@@ -2271,15 +2278,15 @@ class TestMarkersFromAnOlderWalk:
         assert await bodies(alice, "$root") == ["the question", "the whole answer", "a newer question"]
         assert await alice.conversation_is_complete(room_id=ROOM, thread_id="$root")
 
-    async def test_the_previous_walk_versions_markers_walk_threads_again_and_keep_rooms(
+    async def test_stale_thread_marker_rewalks_only_that_conversation(
         self,
         alice: PrincipalStore,
         journal_store: EventJournalStore,
     ) -> None:
         """A thread the previous walk marked gets back an ordinary edit, and the room it marked is not walked again.
 
-        Only the thread walk changed. The previous one trusted a recursive walk
-        to deliver ordinary edits, which older Tuwunel paging dropped.
+        The stale thread walk trusted a recursive walk to deliver ordinary
+        edits, which older Tuwunel paging dropped. The room marker is current.
         """
         epoch = await alice.membership_epoch(ROOM)
         reply = raw("$reply", "first wording", sender=BOB, ts=2_000, thread_id="$root")
@@ -2300,9 +2307,8 @@ class TestMarkersFromAnOlderWalk:
             attempted_policy_rank=HydrationPolicy.PROMPT,
             expected_membership_epoch=epoch,
         )
-        await journal_store.backend.write(
-            lambda transaction: transaction.execute("UPDATE conversation_hydration SET walk_version = 1"),
-        )
+        downgrade_thread = "UPDATE conversation_hydration SET walk_version = 1 WHERE thread_id = '$root'"
+        await journal_store.backend.write(lambda transaction: transaction.execute(downgrade_thread))
         client = FakeClient(
             events={"$root": raw("$root", "the question")},
             relations={"$root": [reply, edit], "$reply": [edit]},
@@ -2511,6 +2517,27 @@ class TestSidecarResolution:
             (await refreshes(alice))[0],
         )
         assert await bodies(alice) == ["whole"]
+
+    async def test_refetch_keeps_outer_only_sidecar_edit_provenance(self, alice: PrincipalStore) -> None:
+        """The winning wire edit's provenance survives selecting and downloading its replacement."""
+        original = raw("$m", "first answer", ts=1_000)
+        edit = raw("$e1", "preview", ts=2_000, replaces="$m")
+        preview = self._sidecar_source("$e1", "preview", "mxc://s/edit", ts=2_000)
+        wire = {TURN_RESTRICTIONS_KEY: {"denied": ["slack:write"]}, ACTING_REQUESTER_KEY: BOB}
+        edit["content"].update({**wire, "m.new_content": preview["content"]})
+        await admit_all(alice, [original, edit])
+        client = FakeClient(
+            events={"$m": original},
+            relations={"$m": [edit]},
+            sidecars={"mxc://s/edit": self._payload("The edit, whole")},
+        )
+
+        assert await hydrator(alice, client).refresh((await refreshes(alice))[0])
+        page = await alice.read_conversation(room_id=ROOM, thread_id=None, limit=10)
+        assert [dict(message.content) for message in page.messages] == [
+            {"msgtype": "m.text", "body": "The edit, whole", **wire},
+        ]
+        assert page.refresh_pending == ()
 
     async def test_a_streamed_answer_downloads_only_the_revision_that_won(
         self,
@@ -3383,6 +3410,88 @@ class TestEncryptedRelations:
         assert await bodies(alice, "$root") == ["a reply"]
         assert not await alice.conversation_is_complete(room_id=ROOM, thread_id="$root")
 
+    @pytest.mark.parametrize("errcode", ["M_NOT_FOUND", "M_FORBIDDEN"])
+    async def test_hidden_thread_relations_keep_live_replies(self, alice: PrincipalStore, errcode: str) -> None:
+        """A refusal of both the root and its relations still lets a live reply through."""
+        await admit_all(alice, [raw("$reply", "a live reply", ts=2_000, thread_id="$root")])
+        client = FailingRecursiveRelations(
+            hidden_events={"$root": errcode},
+            answered=0,
+            relation_error=nio.responses.RoomEventRelationsError("Thread root is not visible", errcode),
+        )
+        hydration = hydrator(alice, client)
+        reader = ConversationReader(store=alice, hydrator=hydration)
+
+        await hydration.ensure_hydrated(room_id=ROOM, thread_id="$root")
+        assert client.recursive_requests == 1
+        assert not await hydration.rewalk(room_id=ROOM, thread_id="$root", unreadable_is_missing=False)
+        page = await reader.read_strict(room_id=ROOM, thread_id="$root", limit=10)
+
+        assert [message.content["body"] for message in page.messages] == ["a live reply"]
+        assert await alice.conversation_is_hydrated(room_id=ROOM, thread_id="$root")
+        assert not await alice.conversation_is_complete(room_id=ROOM, thread_id="$root")
+        assert client.recursive_requests == 2
+
+    async def test_hidden_thread_relations_probe_falls_back_to_reply_edits(self, alice: PrincipalStore) -> None:
+        """When the depth probe is refused, the visible reply can still be updated directly."""
+        reply = raw("$reply", "first wording", ts=2_000, thread_id="$root")
+        edit = raw("$edit", "second wording", ts=3_000, replaces="$reply")
+        client = FailingRecursiveRelations(
+            hidden_events={"$root": "M_NOT_FOUND"},
+            relations={"$root": [reply], "$reply": [edit]},
+            relation_error=nio.responses.RoomEventRelationsError("Thread root is not visible", "M_NOT_FOUND"),
+        )
+
+        await hydrator(alice, client).ensure_hydrated(room_id=ROOM, thread_id="$root")
+
+        assert await bodies(alice, "$root") == ["second wording"]
+        assert not await alice.conversation_is_complete(room_id=ROOM, thread_id="$root")
+        assert client.recursive_requests == 2
+
+    @pytest.mark.parametrize(
+        ("errcode", "message"),
+        [("M_LIMIT_EXCEEDED", "Slow down"), ("M_UNKNOWN", "M_NOT_FOUND: upstream lookup failed")],
+    )
+    async def test_hidden_thread_root_does_not_mask_other_relation_errors(
+        self,
+        alice: PrincipalStore,
+        errcode: str,
+        message: str,
+    ) -> None:
+        """The relations errcode, not its human-readable message, decides whether to retry."""
+        client = FailingRecursiveRelations(
+            hidden_events={"$root": "M_NOT_FOUND"},
+            answered=0,
+            relation_error=nio.responses.RoomEventRelationsError(message, errcode),
+        )
+
+        with pytest.raises(ConversationReadError, match=rf"RoomEventRelationsError: {errcode}"):
+            await hydrator(alice, client).ensure_hydrated(room_id=ROOM, thread_id="$root")
+
+        assert not await alice.conversation_is_hydrated(room_id=ROOM, thread_id="$root")
+
+    @pytest.mark.parametrize(
+        "root",
+        [pytest.param(raw("$root", "root"), id="readable"), pytest.param(encrypted("$root"), id="undecryptable")],
+    )
+    async def test_fetched_thread_root_does_not_mask_hidden_relation_errors(
+        self,
+        alice: PrincipalStore,
+        root: dict[str, Any],
+    ) -> None:
+        """An undecryptable root is not a refusal to serve its event."""
+        client = FailingRecursiveRelations(
+            events={"$root": root},
+            olm=object(),
+            answered=0,
+            relation_error=nio.responses.RoomEventRelationsError("Relations not found", "M_NOT_FOUND"),
+        )
+
+        with pytest.raises(ConversationReadError, match="RoomEventRelationsError: M_NOT_FOUND"):
+            await hydrator(alice, client).ensure_hydrated(room_id=ROOM, thread_id="$root")
+
+        assert not await alice.conversation_is_hydrated(room_id=ROOM, thread_id="$root")
+
     async def test_a_root_the_server_failed_to_return_still_fails_the_walk(
         self,
         alice: PrincipalStore,
@@ -3448,11 +3557,17 @@ class TestRepliesWithToolCalls:
             {**read_as, "body": f"{read_as['body']}\n\n{UNREADABLE_EDIT_NOTICE}"},
         ]
 
-    async def test_a_hydrated_thread_holds_each_reply_of_an_agent_as_it_was_built(self, alice: PrincipalStore) -> None:
+    @pytest.mark.parametrize("sender", [AGENT, "@helper:example.org"], ids=["prefixed", "custom"])
+    async def test_a_hydrated_thread_holds_each_reply_of_an_agent_as_it_was_built(
+        self,
+        alice: PrincipalStore,
+        sender: str,
+    ) -> None:
         """History, summaries, exports, judges and the read tool read these rows with main's code, unchanged."""
         thread = {"m.relates_to": {"rel_type": "m.thread", "event_id": "$root"}}
+        on_wire = _wire if sender == AGENT else _sent
         replies = [
-            {**raw(f"$reply{ts}", "", sender=AGENT, ts=ts), "content": {**_wire(case), **thread}}
+            {**raw(f"$reply{ts}", "", sender=sender, ts=ts), "content": {**on_wire(case), **thread}}
             for ts, case in enumerate(_SENT_CASES, start=2)
         ]
         client = FakeClient(events={"$root": raw("$root", "root")}, relations={"$root": replies})

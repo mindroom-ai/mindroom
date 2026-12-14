@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
+    from mindroom.mcp.config import MCPTransport
 
 
 def _runtime_paths(tmp_path: Path) -> RuntimePaths:
@@ -28,6 +29,26 @@ def test_mcp_server_config_validates_stdio_shape() -> None:
     assert config.command == "npx"
 
 
+def test_mcp_server_call_timeout_defaults_to_five_minutes_and_can_be_overridden() -> None:
+    """A slow server can override the default with a YAML integer."""
+    assert MCPServerConfig(transport="stdio", command="npx").call_timeout_seconds == 300.0
+    config = MCPServerConfig.model_validate({"transport": "stdio", "command": "npx", "call_timeout_seconds": 600})
+    assert config.call_timeout_seconds == 600.0
+
+
+def test_mcp_server_close_timeout_defaults_to_five_seconds_and_can_be_overridden() -> None:
+    """A server can set its own teardown budget."""
+    assert MCPServerConfig(transport="stdio", command="npx").close_timeout_seconds == 5.0
+    assert MCPServerConfig(transport="stdio", command="npx", close_timeout_seconds=0.25).close_timeout_seconds == 0.25
+
+
+@pytest.mark.parametrize("value", [0, -1, float("nan"), float("inf"), -float("inf"), True, False])
+def test_mcp_server_close_timeout_requires_a_finite_positive_number(value: float) -> None:
+    """Infinite or nonnumeric budgets cannot be used to bound teardown."""
+    with pytest.raises(ValueError, match="close_timeout_seconds"):
+        MCPServerConfig(transport="stdio", command="npx", close_timeout_seconds=value)
+
+
 def test_mcp_server_config_rejects_invalid_transport_mix() -> None:
     """Reject fields that do not belong to the selected transport."""
     with pytest.raises(ValueError, match="stdio MCP servers do not allow url"):
@@ -39,6 +60,9 @@ def test_mcp_server_config_rejects_invalid_transport_mix() -> None:
     with pytest.raises(ValueError, match="stdio MCP servers do not allow allow_private_network"):
         MCPServerConfig(transport="stdio", command="npx", allow_private_network=True)
 
+    with pytest.raises(ValueError, match="stdio MCP servers do not allow allow_loopback"):
+        MCPServerConfig(transport="stdio", command="npx", allow_loopback=True)
+
 
 def test_mcp_server_config_keeps_private_networks_closed_by_default() -> None:
     """Remote servers reach private networks only when they opt in."""
@@ -48,6 +72,14 @@ def test_mcp_server_config_keeps_private_networks_closed_by_default() -> None:
         url="http://internal:8000/sse",
         allow_private_network=True,
     ).allow_private_network
+
+
+@pytest.mark.parametrize("transport", ["sse", "streamable-http"])
+def test_mcp_server_config_keeps_loopback_closed_by_default(transport: MCPTransport) -> None:
+    """Remote servers reach loopback only when they opt in."""
+    url = "http://localhost:8000"
+    assert MCPServerConfig(transport=transport, url=url).allow_loopback is False
+    assert MCPServerConfig(transport=transport, url=url, allow_loopback=True).allow_loopback is True
 
 
 def test_mcp_server_config_rejects_overlapping_filters() -> None:

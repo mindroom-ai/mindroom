@@ -11,6 +11,7 @@ from mindroom.cancellation import request_task_cancel
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import send_room_event_result
 from mindroom.matrix.message_builder import build_reaction_content
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 
 if TYPE_CHECKING:
     import asyncio
@@ -18,6 +19,8 @@ if TYPE_CHECKING:
     from nio import AsyncClient
 
     from mindroom.cancellation import TaskCancelSource
+
+__all__ = ["SpanRegistry", "send_stop_button"]
 
 logger = get_logger(__name__)
 
@@ -30,6 +33,7 @@ async def send_stop_button(client: AsyncClient, room_id: str, message_id: str) -
             room_id,
             "m.reaction",
             build_reaction_content(message_id, "🛑"),
+            provenance=UNRESTRICTED_OUTPUT,
             operation="add_stop_button",
         )
     except Exception as e:

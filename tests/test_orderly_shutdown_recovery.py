@@ -15,7 +15,7 @@ from mindroom.cancellation import current_task_is_process_shutdown
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_source import EDIT_SOURCE_KIND
-from mindroom.event_journal import EventClass, EventKind, InboundEvent
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.opening import OpenEventJournal
 from mindroom.history.types import HistoryScope
 from mindroom.journal_dispatch import JournalCallbacks, JournalDispatcher
@@ -33,10 +33,11 @@ from mindroom.runtime_shutdown import (
 )
 from mindroom.session_storage.agent_storage import create_state_storage
 from tests.access_schema_support import OBSERVER_USER_ID, refresh_memberships
-from tests.conftest import make_ingress_facts, unwrap_extracted_collaborator
 from tests.journal_helpers import admit_dispatch_event
 from tests.matrix_state_helpers import save_matrix_state
 from tests.response_runner_helpers import _bot, _plain_request, _target
+from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_inputs import make_ingress_facts
 from tests.test_edit_regenerator import (
     AGENT_NAME,
     EDIT_EVENT_ID,
@@ -54,7 +55,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from pathlib import Path
 
-    from mindroom.event_journal import EventJournalStore, PrincipalStore
+    from mindroom.event_journal.store import EventJournalStore, PrincipalStore
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.response_sources import SourceFate
     from tests.runtime_fakes import ReadyRuntime

@@ -14,19 +14,25 @@ from functools import partial
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
+from mindroom.ai_policy import agent_ai_policy_scope, with_ai_policy_scope
+from mindroom.config.judgment_resolution import contacts_judgment
 from mindroom.contacts.parties import party_name, party_reference
-from mindroom.hooks import EVENT_CONTACT_BEFORE_SEND, ContactBeforeSendContext, emit_policy
+from mindroom.hooks.context import ContactBeforeSendContext
+from mindroom.hooks.execution import emit_policy
+from mindroom.hooks.types import EVENT_CONTACT_BEFORE_SEND
 from mindroom.judgment.evaluator import create_judgment_evaluator
 from mindroom.judgment.state import JudgmentMessage, JudgmentQuestion, build_judgment_request
 from mindroom.matrix.conversation_reads import consecutive_agent_messages
 from mindroom.matrix.guarded_rooms import guarded_room
-from mindroom.tool_system.runtime_context import get_tool_runtime_context
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 
 if TYPE_CHECKING:
     from mindroom.config.judgment import JudgmentConfig
     from mindroom.config.main import Config
     from mindroom.contacts.store import ContactRecord, ContactSide, SideName
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
+
+__all__ = ["NO_CONTACT_RULES", "ContactVerdict", "check_contact_message", "effective_rules"]
 
 _CONTACT_RULES_QUESTION_ID = "contact_rules"
 
@@ -82,6 +88,9 @@ def _contact_rules_question(config: Config, record: ContactRecord, side: SideNam
     )
 
 
+@with_ai_policy_scope(
+    lambda *, context, record, side, **_: agent_ai_policy_scope(context.current_config, record.party(side).id),
+)
 async def check_contact_message(
     context: ToolRuntimeContext,
     record: ContactRecord,
@@ -123,12 +132,14 @@ async def check_contact_message(
         if not final_text.strip():
             return ContactVerdict("deny", text, _HOOK_LEFT_IT_EMPTY)
     contacts = config.agents[sender.id].contacts
-    if contacts is not None and contacts.judgment is not None:
+    judge = contacts_judgment(config, sender.id)
+    if contacts is not None and judge is not None:
         refusal = await _judge_refusal(
             context,
             record,
             side,
-            contacts.judgment,
+            judge,
+            threshold=contacts.threshold,
             room_id=room_id,
             thread_id=thread_id,
             rules=rules or NO_CONTACT_RULES,
@@ -214,6 +225,7 @@ async def _judge_refusal(
     side: SideName,
     judge: JudgmentConfig,
     *,
+    threshold: float,
     room_id: str,
     thread_id: str | None,
     rules: str,
@@ -232,6 +244,7 @@ async def _judge_refusal(
         runtime_paths,
         owner=f"{runtime_paths.storage_root}:{sender.id}",
         question_id=question.id,
+        threshold=threshold,
     )
     if evaluate is None:
         return "deny", _UNCHECKED

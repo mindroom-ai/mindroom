@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from mindroom.custom_tools.attachment_helpers import room_access_allowed
+from mindroom.custom_tools.room_read_history import read_room_history_window
 from mindroom.dispatch_source import hook_source_from_content
 from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.logging_config import get_logger
@@ -28,6 +29,19 @@ if TYPE_CHECKING:
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.thread_history_result import ThreadHistoryResult
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
+
+__all__ = [
+    "AGENT_CALL_STATE_EVENT_TYPE",
+    "CALL_BRIEF_TOKEN_BUDGET",
+    "CallOrigin",
+    "CallOriginContext",
+    "build_call_brief",
+    "build_call_handoff_note",
+    "member_label",
+    "parse_call_origin",
+    "resolve_call_origin_context",
+    "resolve_direct_call_origin_context",
+]
 
 logger = get_logger(__name__)
 
@@ -128,7 +142,7 @@ async def _read_origin_history(origin: CallOrigin, context: ToolRuntimeContext) 
     return projected_thread_history(page, complete=False)
 
 
-async def resolve_call_origin_context(  # noqa: PLR0911
+async def resolve_call_origin_context(
     origin: CallOrigin,
     *,
     context: ToolRuntimeContext,
@@ -152,22 +166,43 @@ async def resolve_call_origin_context(  # noqa: PLR0911
     if not access_allowed:
         _reject(origin, "caller_cannot_access_origin")
         return None
+    return await _snapshot_origin_context(origin, context)
+
+
+async def resolve_direct_call_origin_context(
+    origin: CallOrigin,
+    *,
+    context: ToolRuntimeContext,
+) -> CallOriginContext | None:
+    """Snapshot a direct call's own room or a real thread in it, after the caller has been admitted."""
+    if origin.room_id != context.room_id:
+        _reject(origin, "origin_is_not_direct_call_room")
+        return None
+    return await _snapshot_origin_context(origin, context)
+
+
+async def _snapshot_origin_context(origin: CallOrigin, context: ToolRuntimeContext) -> CallOriginContext | None:
     room = context.client.rooms.get(origin.room_id)
     if room is None:
         _reject(origin, "agent_not_in_origin")
         return None
+    window = await read_room_history_window(context, origin.room_id, for_requester=True)
+    if not window.policy_loaded:
+        _reject(origin, "origin_history_policy_unavailable")
+        return None
     try:
         history = await _read_origin_history(origin, context)
     except Exception as error:
-        _reject(origin, "origin_read_failed", error=str(error))
+        _reject(origin, "origin_read_failed", error_type=type(error).__name__)
         return None
     if history is None:
         _reject(origin, "not_a_thread_root")
         return None
 
     trusted_sender_ids = current_internal_sender_ids(context.config, context.runtime_paths)
+    visible_history = await window.filter_messages(history)
     messages: list[_CallBriefMessage] = []
-    for message in history:
+    for message in visible_history:
         if trusted_summary_metadata(message, trusted_sender_ids=trusted_sender_ids) is not None:
             continue
         body = body_without_tool_markers(message.body, message.content).strip()
@@ -175,11 +210,19 @@ async def resolve_call_origin_context(  # noqa: PLR0911
             continue
         label = _brief_label(message, room, own_user_id=context.client.user_id, trusted_sender_ids=trusted_sender_ids)
         messages.append(_CallBriefMessage(label=label, body=body))
+    title = None
+    if (
+        origin.thread_id is not None
+        and history.is_full_history
+        and any(message.event_id == origin.thread_id for message in visible_history)
+        and await window.allows_thread(origin.thread_id, history)
+    ):
+        title = _thread_title(origin, visible_history, context=context, trusted_sender_ids=trusted_sender_ids)
     return CallOriginContext(
         origin=origin,
         caller_id=context.requester_id,
         room_name=" ".join(room.display_name.split()),
-        thread_title=_thread_title(origin, history, context=context, trusted_sender_ids=trusted_sender_ids),
+        thread_title=title,
         messages=tuple(messages),
     )
 
@@ -289,8 +332,8 @@ def build_call_brief(origin_context: CallOriginContext, *, token_budget: int, co
     return render(low)
 
 
-def build_call_handoff_note(origin: CallOrigin | None, *, agent_name: str) -> str:
-    """Tell a call agent with matrix_message where to start longer work: the origin, never the call room."""
+def build_call_handoff_note(origin: CallOrigin | None, *, agent_name: str, direct: bool = False) -> str:
+    """Direct longer work to the conversation origin, not a separate RTC room."""
     if origin is None:
         target = "the room the caller chooses; ask which one, then pass its name or ID as room_id"
     elif origin.thread_id is None:
@@ -302,5 +345,5 @@ def build_call_handoff_note(origin: CallOrigin | None, *, agent_name: str) -> st
         f"For work that needs more than a quick spoken answer, send a self-contained task with matrix_message to {target}. "
         f'Set recipient="{agent_name}" to do it yourself there, or another agent\'s name to hand it over; '
         "without a recipient nobody acts on it. It runs in the background, so tell the caller once it is sent. "
-        "Never post in this call room."
+        + ("" if direct else "Never post in this call room.")
     )

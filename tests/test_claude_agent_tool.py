@@ -41,18 +41,15 @@ from mindroom.helper_usage import helper_usage_context
 from mindroom.history.session_context import load_scope_session
 from mindroom.message_target import MessageTarget
 from mindroom.runtime_shutdown import run_process_shutdown_closers
+from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.tool_system.runtime_context import (
-    DetachedRequesterContext,
-    detached_requester_context,
-    tool_runtime_context,
-)
+from mindroom.tool_system.runtime_context import DetachedRequesterContext, tool_runtime_context
 from mindroom.tool_system.tool_function import ToolFunction
 from mindroom.usage.stats import collect_admin_usage
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import make_conversation_reader_mock, make_matrix_client_mock, make_relation_lookup
 from tests.history_helpers import _forced_compaction_context, _session
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_matrix_client_mock, make_relation_lookup
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Coroutine, Iterator
@@ -622,6 +619,27 @@ async def test_claude_send_reuses_session(fake_manager: claude_agent_module._Cla
 
 
 @pytest.mark.asyncio
+async def test_claude_send_replaces_session_when_gateway_changes(
+    fake_manager: claude_agent_module._ClaudeSessionManager,  # noqa: ARG001
+) -> None:
+    """A rebuilt toolkit must not send its prompt to the previous gateway's process."""
+    cloud = claude_agent_module.ClaudeAgentTools(anthropic_base_url="https://claude.example.com")
+    local = claude_agent_module.ClaudeAgentTools(anthropic_base_url="http://localhost:8080")
+    run_context = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None)
+
+    await _in_call(run_context, cloud.claude_agent_write(action="send", prompt="cloud"))
+    reply = await _in_call(run_context, local.claude_agent_write(action="send", prompt="local"))
+
+    first, second = _FakeClaudeSDKClient.instances
+    assert first.connected is False
+    assert first.options.env["ANTHROPIC_BASE_URL"] == "https://claude.example.com"
+    assert first.queries == ["cloud"]
+    assert second.options.env["ANTHROPIC_BASE_URL"] == "http://localhost:8080"
+    assert second.queries == ["local"]
+    assert "Echo: local" in reply
+
+
+@pytest.mark.asyncio
 async def test_claude_send_sets_gateway_env_vars(fake_manager: claude_agent_module._ClaudeSessionManager) -> None:  # noqa: ARG001
     """Gateway configuration should be propagated to Claude SDK env vars."""
     tools = claude_agent_module.ClaudeAgentTools(
@@ -701,6 +719,23 @@ async def test_claude_send_switches_a_reused_session_to_each_reply_model(
     assert client.options.model == "claude-opus-5-5"
     assert client.set_models == ["claude-haiku-5-5", "claude-opus-5-5"]
     assert client.query_models == ["claude-opus-5-5", "claude-haiku-5-5", "claude-haiku-5-5", "claude-opus-5-5"]
+
+
+@pytest.mark.asyncio
+async def test_claude_send_reuses_the_session_after_a_configured_model_edit_without_policy(
+    fake_manager: claude_agent_module._ClaudeSessionManager,  # noqa: ARG001
+) -> None:
+    """A configured-model edit does not retire the SDK process unless policy binds it to the model."""
+    run_context = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None)
+    with _as_agent("general"):
+        for model in ("claude-opus-5-5", "claude-haiku-5-5"):
+            tools = claude_agent_module.ClaudeAgentTools(api_key="sk-test", model=model)
+            await _in_call(run_context, tools.claude_agent_write(action="send", prompt="hello"))
+
+    [client] = _FakeClaudeSDKClient.instances
+    assert client.options.model == "claude-opus-5-5"
+    assert client.set_models == ["claude-haiku-5-5"]
+    assert client.query_models == ["claude-opus-5-5", "claude-haiku-5-5"]
 
 
 @pytest.mark.asyncio
@@ -1850,7 +1885,7 @@ async def _expire(manager: claude_agent_module._ClaudeSessionManager, session_ke
 async def _evict(manager: claude_agent_module._ClaudeSessionManager, session_key: str) -> None:
     namespace = manager._sessions[session_key].namespace
     manager.configure_namespace(namespace=namespace, ttl_minutes=60, max_sessions=1)
-    await manager.get_or_create("other-conversation", namespace, ClaudeAgentOptions())
+    await manager.get_or_create("other-conversation", namespace, ClaudeAgentOptions(), fingerprint="")
 
 
 @pytest.mark.asyncio

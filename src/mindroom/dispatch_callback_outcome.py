@@ -2,6 +2,8 @@
 
 from enum import StrEnum
 
+__all__ = ["TurnDispatchOutcome"]
+
 
 class TurnDispatchOutcome(StrEnum):
     """Ownership disposition returned by one message, media, or reaction callback."""

@@ -10,7 +10,7 @@ import pytest
 
 from mindroom import response_attempt as response_attempt_module
 from mindroom.cancellation import (
-    SYNC_RESTART_CANCEL_MSG,
+    _SYNC_RESTART_CANCEL_MSG,
     USER_STOP_CANCEL_MSG,
     current_task_is_process_shutdown,
     request_task_cancel,
@@ -278,10 +278,10 @@ async def test_outer_cancellation_is_forwarded_to_attempt_task(existing_event_id
         ),
     )
     await inner_started.wait()
-    outer.cancel(msg=SYNC_RESTART_CANCEL_MSG)
+    outer.cancel(msg=_SYNC_RESTART_CANCEL_MSG)
 
     assert await outer == Cancelled("sync_restart")
-    assert inner_cancel_args == [(SYNC_RESTART_CANCEL_MSG,)]
+    assert inner_cancel_args == [(_SYNC_RESTART_CANCEL_MSG,)]
     assert span.waiting == 0
 
 
@@ -470,7 +470,7 @@ async def test_attempt_task_error_during_forwarded_cancellation_is_logged() -> N
     await inner_started.wait()
     await _forward_cancel_to_attempt_task(
         task,
-        asyncio.CancelledError(SYNC_RESTART_CANCEL_MSG),
+        asyncio.CancelledError(_SYNC_RESTART_CANCEL_MSG),
         logger=runner.deps.logger,
     )
 
@@ -508,7 +508,7 @@ async def test_a_straggling_attempt_is_waited_out_after_a_forwarded_cancel(
     forward = asyncio.create_task(
         _forward_cancel_to_attempt_task(
             task,
-            asyncio.CancelledError(SYNC_RESTART_CANCEL_MSG),
+            asyncio.CancelledError(_SYNC_RESTART_CANCEL_MSG),
             logger=runner.deps.logger,
         ),
     )
@@ -550,7 +550,7 @@ async def test_a_repeated_cancel_while_the_attempt_unwinds_propagates_once_it_ex
     forward = asyncio.create_task(
         _forward_cancel_to_attempt_task(
             task,
-            asyncio.CancelledError(SYNC_RESTART_CANCEL_MSG),
+            asyncio.CancelledError(_SYNC_RESTART_CANCEL_MSG),
             logger=runner.deps.logger,
         ),
     )
@@ -569,7 +569,7 @@ async def test_a_repeated_cancel_while_the_attempt_unwinds_propagates_once_it_ex
     ("cancel_args", "expected_source", "log_method", "log_message"),
     [
         ((USER_STOP_CANCEL_MSG,), "user_stop", "info", "Response cancelled by user"),
-        ((SYNC_RESTART_CANCEL_MSG,), "sync_restart", "info", "Response interrupted by sync restart"),
+        ((_SYNC_RESTART_CANCEL_MSG,), "sync_restart", "info", "Response interrupted by sync restart"),
         ((), "interrupted", "warning", "Response interrupted — traceback for diagnosis"),
     ],
 )
@@ -638,18 +638,18 @@ async def test_run_cancellable_span_work_forwards_preexisting_outer_cancel_and_r
     async def outer() -> str | Cancelled:
         current = asyncio.current_task()
         assert current is not None
-        current.cancel(SYNC_RESTART_CANCEL_MSG)
+        current.cancel(_SYNC_RESTART_CANCEL_MSG)
         return await run_cancellable_span_work(
             register=registered.append,
             coroutine=work(),
             logger=MagicMock(),
         )
 
-    with pytest.raises(asyncio.CancelledError, match=SYNC_RESTART_CANCEL_MSG):
+    with pytest.raises(asyncio.CancelledError, match=_SYNC_RESTART_CANCEL_MSG):
         await asyncio.create_task(outer())
     assert len(registered) == 1
     assert registered[0].cancelled()
-    with pytest.raises(asyncio.CancelledError, match=SYNC_RESTART_CANCEL_MSG):
+    with pytest.raises(asyncio.CancelledError, match=_SYNC_RESTART_CANCEL_MSG):
         registered[0].result()
 
 

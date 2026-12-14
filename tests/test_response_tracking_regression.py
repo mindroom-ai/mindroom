@@ -22,18 +22,18 @@ from mindroom.message_target import MessageTarget
 from mindroom.router.relay import execute_router_relay
 from mindroom.routing_judgment import ResponderSelection
 from mindroom.turn_record import TurnRecord
+from mindroom.turn_restrictions import TurnRestrictions
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import (
-    TEST_PASSWORD,
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
-    drain_coalescing,
-    install_runtime_journal_support,
-    install_send_response_mock,
     make_matrix_client_mock,
     runtime_paths_for,
     test_runtime_paths,
-    wrap_extracted_collaborators,
 )
+from tests.support.common import TEST_PASSWORD
+from tests.support.turn_deps import install_runtime_journal_support, wrap_extracted_collaborators
+from tests.support.turn_inputs import drain_coalescing
+from tests.support.turn_mocks import install_send_response_mock
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -304,6 +304,7 @@ class TestResponseTrackingRegression:
             message_event,
             [],
             requester_user_id="@user:localhost",
+            restrictions=TurnRestrictions(),
             handled_turn=TurnRecord.create(
                 source_event_ids,
                 source_event_prompts=source_event_prompts,
@@ -334,6 +335,7 @@ class TestResponseTrackingRegression:
             message_event,
             [],
             requester_user_id="@user:localhost",
+            restrictions=TurnRestrictions(),
             handled_turn=TurnRecord.create(
                 source_event_ids,
                 source_event_prompts=source_event_prompts,

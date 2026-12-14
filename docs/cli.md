@@ -46,6 +46,7 @@ Every command also prints its options with `--help`.
 │ config                   Create, edit, and validate config.yaml.                       │
 │ plugins                  Check, install, and update MindRoom plugins.                  │
 │ avatars                  Generate and sync agent, room, and space avatars.             │
+│ skills                   Inspect and maintain workspace skills.                        │
 ╰────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Keep running ─────────────────────────────────────────────────────────────────────────╮
 │ service                  Run MindRoom in the background, starting at login.            │
@@ -64,6 +65,8 @@ Every command also prints its options with `--help`.
 ╭─ Automation ───────────────────────────────────────────────────────────────────────────╮
 │ check-active-responses   Check whether MindRoom has live work.                         │
 │ trigger                  Send signed external triggers.                                │
+│ headless                 Run and manage agents or teams without Matrix or interactive  │
+│                          input.                                                        │
 ╰────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Development ──────────────────────────────────────────────────────────────────────────╮
 │ local-stack-setup        Start local Synapse + MindRoom Chat using Docker only.        │
@@ -134,13 +137,16 @@ On a hosted install, the dashboard becomes available after pairing is approved.
 │                               sessions, tracking)                                      │
 ╰────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Dashboard ────────────────────────────────────────────────────────────────────────────╮
-│ --api         --no-api             Start the bundled dashboard/API server alongside    │
-│                                    the bot                                             │
-│                                    [default: api]                                      │
-│ --api-port                INTEGER  Port for the bundled dashboard/API server           │
-│                                    [default: 8765]                                     │
-│ --api-host                TEXT     Host for the bundled dashboard/API server           │
-│                                    [default: 0.0.0.0]                                  │
+│ --api                  --no-api             Start the bundled dashboard/API server     │
+│                                             alongside the bot                          │
+│                                             [default: api]                             │
+│ --api-port                         INTEGER  Port for the bundled dashboard/API server  │
+│                                             [default: 8765]                            │
+│ --api-host                         TEXT     Host for the bundled dashboard/API server  │
+│                                             [default: 0.0.0.0]                         │
+│ --api-socket-holder                PATH     Borrow the API TCP listeners from a socket │
+│                                             holder at this Unix control socket.        │
+│                                             [env var: MINDROOM_API_SOCKET_HOLDER]      │
 ╰────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Deployment ───────────────────────────────────────────────────────────────────────────╮
 │ --bootstrap-config-bundle                 PATH  Initialize the selected config         │
@@ -162,6 +168,10 @@ On a hosted install, the dashboard becomes available after pairing is approved.
 ```
 
 <!-- OUTPUT:END -->
+
+By default, `mindroom run` listens on all interfaces (`0.0.0.0`).
+When it generates a [dashboard API key](configuration/index.md#dashboard-and-api), it prints the path to the `.env` beside `config.yaml` where you can find the key.
+If MindRoom cannot write a required key there, make `.env` writable, supply a key yourself, bind to `--api-host 127.0.0.1`, or explicitly opt out with `MINDROOM_API_KEY=` in `.env`.
 
 ### Debug logging
 
@@ -212,6 +222,7 @@ Create, view, edit, and validate `config.yaml`.
 ╭─ Inspect ──────────────────────────────────────────────────────────────────────────────╮
 │ show              Display the current config file with syntax highlighting.            │
 │ validate          Validate config.yaml and check for common issues.                    │
+│ ai-policy         Audit configured AI destinations offline.                            │
 │ resolve           Print the fully merged config YAML with all !include tags resolved.  │
 │ path              Show the resolved config file path and search locations.             │
 ╰────────────────────────────────────────────────────────────────────────────────────────╯
@@ -237,7 +248,7 @@ Create a starter `config.yaml` and `.env` with the personal Mind agent, starter 
 | --- | --- |
 | `--path`, `-p` | Where to write `config.yaml`; `.env` goes in the same directory. Defaults to the auto-detected location, usually `~/.mindroom/config.yaml`. |
 | `--matrix-server` | Where MindRoom creates Matrix users and rooms: `mindroom.chat` (hosted, default) or `self-hosted` (your own homeserver). Omitting it in an interactive terminal (without `--provider`, `--no-input`, or `--print`) prompts you to choose between `mindroom.chat` and a custom Matrix server; passing `--matrix-server self-hosted` interactively prompts for your homeserver URL, server name, and registration or pairing settings. |
-| `--provider` | Default model provider: `anthropic`, `azure`, `bedrock_claude`, `claude_code`, `codex`, `kimi`, `llama.cpp`, `ollama`, `openai`, `openrouter`, or `vertexai_claude`. Omitting it in an interactive terminal (without `--no-input` or `--print`) runs the provider auto-detection wizard for both `mindroom.chat` and `self-hosted`; piped `self-hosted` still prompts for the preset, while non-interactive `mindroom.chat` defaults to `openai`. |
+| `--provider` | Default model provider: `anthropic`, `azure`, `bedrock_claude`, `claude_code`, `codex`, `github_copilot`, `kimi`, `llama.cpp`, `ollama`, `openai`, `openrouter`, or `vertexai_claude`. Omitting it in an interactive terminal (without `--no-input` or `--print`) runs the provider auto-detection wizard for both `mindroom.chat` and `self-hosted`; piped `self-hosted` still prompts for the preset, while non-interactive `mindroom.chat` defaults to `openai`. |
 | `--print` | Print the generated `config.yaml` with syntax highlighting without writing `config.yaml`, `.env`, or starter workspace files. |
 | `--no-input` | Never prompt: keep an existing `config.yaml` unchanged, create anything missing, and use `openai` unless `--provider` is given. |
 | `--force` | Overwrite without asking: replaces `config.yaml`, `.env` (including API keys and pairing credentials), the Mind starter workspace files such as `MEMORY.md` and `USER.md`, and the `AGENTS.md` beside the config; back up anything you want to keep first. |
@@ -261,11 +272,13 @@ mindroom config init --provider ollama --print
 mindroom config init --force
 ```
 
-Some presets need a local login or server before MindRoom can answer:
+Some presets need a sign-in or a local server before MindRoom can answer:
 
-- `codex`: run `codex login` first; see [Codex Models](configuration/models.md#codex-models-with-chatgpt-login) for the generated models.
+- [`codex`](configuration/models.md#codex-models-with-chatgpt-login): start MindRoom, then open **Admin Dashboard → Credentials → Shared Model Connections** and choose **Connect Codex**.
+  For an optional host fallback, run `codex login` as the server user and set `CODEX_HOME` if the login is outside `~/.codex`.
 - `kimi`: run `kimi` and `/login` first; see [Kimi Models](configuration/models.md#kimi-models-with-kimi-code-login).
 - `claude_code`: run `claude auth login` first; see [Claude Models with a Claude Subscription](configuration/models.md#claude-models-with-a-claude-subscription).
+- `github_copilot` (alias `copilot`): run `copilot login` or [configure a token](configuration/models.md#models-with-github-copilot).
 - `ollama`: in an interactive terminal with Ollama running and chat models already pulled, lets you pick from your pulled models; otherwise generates `gemma4` as `default` and `qwen3.8:27b` as `qwen3_8_27b`, each loaded with a 32,768-token context (see [Ollama Context Size](configuration/models.md#ollama-context-size) to change it), with `OLLAMA_HOST=http://localhost:11434` (pull both models first with `ollama pull gemma4` and `ollama pull qwen3.8:27b`).
 - `llama.cpp`: generates Unsloth GGUF models for a llama.cpp server at `http://localhost:8080/v1`; start it with one of the configured model refs:
 
@@ -292,6 +305,46 @@ Open `config.yaml` in your editor, chosen from `$EDITOR`, then `$VISUAL`, then `
 
 Check `config.yaml` against the schema, report errors readably, and warn about missing provider API keys.
 It also loads the configured plugins and fails on [automation](scheduling.md#automations) names no loaded plugin provides or that two register.
+
+### config ai-policy
+
+Audit configured AI destinations without contacting providers or reading credentials.
+Use `--strict` to exit with status 1 if the [offline audit](ai-policy.md#auditing-offline-mindroom-config-ai-policy) reports a `BLOCK` row, or `--blocked-only` to show only blocked primaries and excluded fallbacks.
+If `.env` sets your storage or control-state path, pass `--control-state-path` with the control-state directory so the audit can include persisted reactive trigger judgments.
+
+<!-- CODE:START -->
+<!-- from mindroom.cli.main import app -->
+<!-- from typer.testing import CliRunner -->
+<!-- runner = CliRunner() -->
+<!-- result = runner.invoke(app, ["config", "ai-policy", "--help"]) -->
+<!-- print("```") -->
+<!-- print(result.output) -->
+<!-- print("```") -->
+<!-- CODE:END -->
+<!-- OUTPUT:START -->
+<!-- ⚠️ This content is auto-generated by `markdown-code-runner`. -->
+```
+
+ Usage: root config ai-policy [OPTIONS]
+
+ Audit configured AI destinations offline.
+
+╭─ Options ──────────────────────────────────────────────────────────────────────────────╮
+│ --path                -p      PATH  Override auto-detection and use this config file   │
+│                                     path.                                              │
+│ --control-state-path          PATH  Control-state directory to read for reactive       │
+│                                     triggers, relative to the config.                  │
+│ --json                              Print the audit as JSON.                           │
+│ --strict                            Exit 1 if any active primary destination is        │
+│                                     blocked.                                           │
+│ --blocked-only                      Show blocked primaries and excluded fallbacks.     │
+│ --help                -h            Show this message and exit.                        │
+╰────────────────────────────────────────────────────────────────────────────────────────╯
+
+
+```
+
+<!-- OUTPUT:END -->
 
 ### config path
 
@@ -324,7 +377,7 @@ It checks, in one pass:
   Doctor also warns about each environment variable a model needs but nothing sets, such as a missing key, Bedrock region, or Azure endpoint, as `config validate` does.
   Doctor checks the key the runtime uses, whether it comes from the environment or was saved in the dashboard, and names its source (see [Credentials from the Environment](oauth-framework.md#credentials-from-the-environment)).
   Doctor skips the key check and reports it as not checked for a model that uses a custom endpoint, meaning its config sets an endpoint or headers (such as `base_url` or `default_headers`) or its provider's endpoint variable (such as `OPENAI_BASE_URL`) is set.
-  For `claude_code` models, doctor starts Claude Code without sending it a prompt; see [Claude Models with a Claude Subscription](configuration/models.md#claude-models-with-a-claude-subscription) for what the check reports.
+  For `claude_code` and `github_copilot` models, doctor starts the provider runtime without sending it a prompt. For details, see [Claude Code](configuration/models.md#claude-models-with-a-claude-subscription) and [GitHub Copilot](configuration/models.md#models-with-github-copilot).
 - **Memory config**: the memory LLM and embedder are reachable (Ollama, OpenAI embeddings, sentence-transformers).
 - **Matrix homeserver**: the homeserver answers `/_matrix/client/versions`.
 - **Pairing**: on hosted installs, whether this machine is paired with MindRoom Chat; before the first run it passes with `Not paired yet`, because `mindroom run` pairs automatically.
@@ -382,13 +435,14 @@ Installing also installs that version as a uv tool, which puts a `mindroom` exec
 From a source checkout with commits past a release, this replaces an installed `mindroom` uv tool, including an editable one, with that release.
 On a headless Linux machine, run `loginctl enable-linger` so the service keeps running after you log out.
 
-The service does not see your shell's environment, so `mindroom service install` and `mindroom run --service` first save `MINDROOM_API_KEY` and any provider API keys exported in your shell (such as `OPENAI_API_KEY` or `OPENAI_API_KEY_FILE`) to `.env`.
+The service does not see your shell's environment, so `mindroom service install` and `mindroom run --service` save non-empty `MINDROOM_API_KEY` and provider API keys exported in your shell (such as `OPENAI_API_KEY` or `OPENAI_API_KEY_FILE`) to `.env`.
+A blank shell export does not opt out of dashboard authentication; put `MINDROOM_API_KEY=` in `.env` to opt out.
 Installation stops with `Refusing to write <KEY> to the env file` when an exported value cannot be stored in `.env` unchanged, for example because it contains `${`.
 When the installed service would serve the dashboard without a credential, installing prints the open-dashboard warning in the terminal.
 After editing `.env`, run `mindroom service restart`.
 
 On first run in a terminal, a plain `mindroom run` offers to install the service after pairing; answering yes starts the service instead of running MindRoom in that terminal, and a failed installation falls back to the terminal.
-The offer is skipped when a MindRoom service is already installed, when systemd is not running (for example in containers), with `--no-service`, and when `run` was given `--config`, `--storage-path`, `--no-api`, `--api-host`, or `--api-port`, because the service runs a plain `mindroom run`.
+The offer is skipped when a MindRoom service is already installed, when systemd is not running (for example in containers), with `--no-service`, and when `run` was given `--config`, `--storage-path`, `--no-api`, `--api-host`, `--api-port`, or `--api-socket-holder`, because the service runs a plain `mindroom run`.
 To install later, run `mindroom service install` or `mindroom run --service`.
 `mindroom run --service` installs without asking, replaces an installed service, refuses those options, and exits with an error when the service cannot be installed.
 
@@ -727,14 +781,20 @@ See the [Matrix Desktop Bridge](tools/desktop.md) guide for setup, security, and
 │ --help  -h        Show this message and exit.                                          │
 ╰────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Set up and run ───────────────────────────────────────────────────────────────────────╮
-│ setup    Pair and save the connection shared with the macOS app.                       │
-│ access   Save the read-only folders and shell access shared with the macOS app.        │
-│ run      Run the bridge with the saved app, folder, and shell setup.                   │
+│ setup                       Pair and save the desktop connection for CLI use.          │
+│ access                      Show or save read-only folders and shell access for the    │
+│                             CLI bridge.                                                │
+│ run                         Run the bridge with the saved app, folder, and shell       │
+│                             setup.                                                     │
+│ install-browser-extension   Install the MindRoom browser extension and native host.    │
 ╰────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Advanced ─────────────────────────────────────────────────────────────────────────────╮
-│ app      Serve the macOS app's private helper over standard input and output.          │
-│ login    Log in once, create an Olm device, and save its access token privately.       │
-│ pair     Claim one requester-agent pairing through authenticated Matrix E2EE.          │
+│ app                         Serve the macOS app's private helper over standard input   │
+│                             and output.                                                │
+│ login                       Log in once, create an Olm device, and save its access     │
+│                             token privately.                                           │
+│ pair                        Claim one requester-agent pairing through authenticated    │
+│                             Matrix E2EE.                                               │
 ╰────────────────────────────────────────────────────────────────────────────────────────╯
 
 
@@ -744,8 +804,10 @@ See the [Matrix Desktop Bridge](tools/desktop.md) guide for setup, security, and
 
 ### desktop setup
 
-Log in when needed, claim the pairing from `!desktop setup`, and save the connection shared with the macOS app.
-Use `--allow-app` to save app choices at the same time.
+Log in when needed and claim the pairing from `!desktop setup`. Use **Computer access** in **MindRoom Chat** for GUI setup.
+For CLI-only setup, use `--allow-app` to save an app when pairing, or run `mindroom desktop run --allow-app APPLICATION_ID`
+to allow an app for one run. To save access before `mindroom desktop run`, use
+`mindroom desktop access --allow-folder PATH` for a read-only folder or `mindroom desktop access --shell` for shell requests.
 
 <!-- CODE:START -->
 <!-- from mindroom.cli.main import app -->
@@ -762,9 +824,10 @@ Use `--allow-app` to save app choices at the same time.
 
  Usage: root desktop setup [OPTIONS]
 
- Pair and save the connection shared with the macOS app.
+ Pair and save the desktop connection for CLI use.
 
 ╭─ Options ──────────────────────────────────────────────────────────────────────────────╮
+│ --label                 TEXT  Display name for this computer in the agent chat.        │
 │ --config        -c      PATH  MindRoom config path used for runtime env.               │
 │ --storage-path  -s      PATH  Desktop bridge state directory.                          │
 │ --help          -h            Show this message and exit.                              │
@@ -781,8 +844,8 @@ Use `--allow-app` to save app choices at the same time.
 │                                logged-in account. Repeat as needed.                    │
 │ --allow-agent            TEXT  Agent name from the setup message; prompts if omitted.  │
 │                                Repeat as needed.                                       │
-│ --allow-app              TEXT  Save allowed app IDs, or choose apps later in the macOS │
-│                                app.                                                    │
+│ --allow-app              TEXT  Save allowed app IDs for CLI runs. Use Computer access  │
+│                                in MindRoom Chat for GUI setup.                         │
 ╰────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Matrix connection ────────────────────────────────────────────────────────────────────╮
 │ --user-id                         TEXT  Expected Matrix user ID; required for password │
@@ -805,7 +868,7 @@ Use `--allow-app` to save app choices at the same time.
 
 ### desktop access
 
-Save read-only folders and shell command requests in the setup shared with the macOS app; omitted options keep the saved values.
+View or save the CLI bridge’s read-only folders and shell access. Omitted options keep their saved values.
 Shell commands run with your full account access; see [Shell Commands](tools/desktop.md#shell-commands) before enabling them.
 
 <!-- CODE:START -->
@@ -823,7 +886,7 @@ Shell commands run with your full account access; see [Shell Commands](tools/des
 
  Usage: root desktop access [OPTIONS]
 
- Save the read-only folders and shell access shared with the macOS app.
+ Show or save read-only folders and shell access for the CLI bridge.
 
  Options you leave out keep their saved values.
 
@@ -910,7 +973,7 @@ Create and privately save the dedicated local desktop Matrix device.
 
 ### desktop run
 
-Run the local bridge with the setup saved by the terminal or macOS app; flags override settings for this run only.
+Run the local bridge with the CLI’s saved setup. Flags override settings for this run only.
 Applications stay observe-only unless `--allow-control` grants a short lease, and with shell requests enabled, each command waits for an answer at this terminal unless `--shell-auto-approve-minutes` is set.
 
 <!-- CODE:START -->
@@ -975,19 +1038,15 @@ Applications stay observe-only unless `--allow-control` grants a short lease, an
 │                                                             setup (80 unless changed).       │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Browser ────────────────────────────────────────────────────────────────────────────────────╮
-│ --browser-extension    --no-browser-extension      Expose Playwright MCP control of an       │
-│                                                    existing browser profile when its         │
-│                                                    extension is installed.                   │
+│ --browser-extension    --no-browser-extension      Expose stable browser automation via the  │
+│                                                    first-party MindRoom Browser Control      │
+│                                                    extension.                                │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Browser extension ──────────────────────────────────────────────────────────────────────────╮
-│ --browser-executable             PATH                       Chrome-family executable to open │
-│                                                             the Playwright extension         │
-│                                                             connection page, including       │
-│                                                             Brave.                           │
-│ --browser-user-data-dir          PATH                       Existing browser user-data root  │
-│                                                             containing the profile where the │
-│                                                             extension is installed.          │
-│ --browser-timeout-seconds        INTEGER RANGE [1<=x<=120]  Local Playwright MCP call        │
+│ --browser-executable             PATH                       Optional Chrome-family           │
+│                                                             executable path (primarily for   │
+│                                                             profile mode).                   │
+│ --browser-timeout-seconds        INTEGER RANGE [1<=x<=120]  Local desktop browser call       │
 │                                                             timeout.                         │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Controller ─────────────────────────────────────────────────────────────────────────────────╮
@@ -1002,6 +1061,46 @@ Applications stay observe-only unless `--allow-control` grants a short lease, an
 │ --matrix-http-headers-file        PATH  Owner-only JSON file of HTTP headers added to every  │
 │                                         Matrix request.                                      │
 │                                         [env var: MINDROOM_DESKTOP_MATRIX_HTTP_HEADERS_FILE] │
+╰──────────────────────────────────────────────────────────────────────────────────────────────╯
+
+
+```
+
+<!-- OUTPUT:END -->
+
+### desktop install-browser-extension
+
+Sync the first-party MindRoom Browser Control MV3 extension to a local directory and register Chromium Native Messaging host manifests for detected browsers.
+
+<!-- CODE:START -->
+<!-- from mindroom.cli.main import app -->
+<!-- from typer import rich_utils -->
+<!-- from typer.testing import CliRunner -->
+<!-- runner = CliRunner() -->
+<!-- previous_max_width = rich_utils.MAX_WIDTH -->
+<!-- rich_utils.MAX_WIDTH = 96 -->
+<!-- result = runner.invoke(app, ["desktop", "install-browser-extension", "--help"]) -->
+<!-- rich_utils.MAX_WIDTH = previous_max_width -->
+<!-- print("```") -->
+<!-- print(result.output) -->
+<!-- print("```") -->
+<!-- CODE:END -->
+<!-- OUTPUT:START -->
+<!-- ⚠️ This content is auto-generated by `markdown-code-runner`. -->
+```
+
+ Usage: root desktop install-browser-extension [OPTIONS]
+
+ Install the MindRoom browser extension and native host.
+
+╭─ Options ────────────────────────────────────────────────────────────────────────────────────╮
+│ --extension-dir            PATH  Destination directory for the synced unpacked browser       │
+│                                  extension.                                                  │
+│ --host-executable          PATH  Explicit Native Messaging host executable path (defaults to │
+│                                  MindRoom helper/launcher).                                  │
+│ --all-browsers                   Write Native Messaging manifests for all supported Chromium │
+│                                  browsers even if not detected.                              │
+│ --help             -h            Show this message and exit.                                 │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
 
 
@@ -1102,6 +1201,54 @@ Existing Matrix avatars are kept unless you pass `--force`.
 ╭─ Options ──────────────────────────────────────────────────────────────────────────────╮
 │ --force            Replace existing Matrix room and root-space avatars.                │
 │ --help   -h        Show this message and exit.                                         │
+╰────────────────────────────────────────────────────────────────────────────────────────╯
+
+
+```
+
+<!-- OUTPUT:END -->
+
+## skills compact
+
+Preview or apply a rewrite of one agent's oversized learner-owned workspace skills.
+With `--apply`, compaction backs up replaced and removed text files to `.backups/<stamp>/<skill>/` under the workspace's `skills/` directory.
+Replacement files are written atomically in place, one file at a time, preserving existing file modes and leaving hidden entries and opaque assets untouched.
+Run `--apply` as the MindRoom service user so replacement files have the expected ownership.
+The selected model's `context_window` setting controls the compaction evidence budget.
+If any compaction evidence was truncated, choose a larger-context `--model` or pass `--force` to apply the rewrite anyway.
+See [Compacting learned skills](skills.md#compacting-learned-skills) for a canary run and recovery instructions.
+
+<!-- CODE:START -->
+<!-- from mindroom.cli.main import app -->
+<!-- from typer.testing import CliRunner -->
+<!-- result = CliRunner().invoke(app, ["skills", "compact", "--help"]) -->
+<!-- print("```") -->
+<!-- print(result.output) -->
+<!-- print("```") -->
+<!-- CODE:END -->
+<!-- OUTPUT:START -->
+<!-- ⚠️ This content is auto-generated by `markdown-code-runner`. -->
+```
+
+ Usage: root skills compact [OPTIONS]
+
+ Condense learner-owned workspace skills that exceed their size caps.
+
+╭─ Options ──────────────────────────────────────────────────────────────────────────────╮
+│ *  --agent                       TEXT  Configured agent whose workspace to compact.    │
+│                                        [required]                                      │
+│    --skill      -s               TEXT  Repeat to select skills by name.                │
+│    --model                       TEXT  Override the compaction model alias.            │
+│    --apply          --dry-run          Back up and write changes instead of            │
+│                                        previewing.                                     │
+│                                        [default: dry-run]                              │
+│    --force                             Include skills within their caps and allow      │
+│                                        applying with truncated evidence.               │
+│    --diff                              Show the unified SKILL.md diff.                 │
+│    --requester                   TEXT  Workspace owner's Matrix ID for a private       │
+│                                        agent.                                          │
+│    --config     -c               PATH  Select the MindRoom config file.                │
+│    --help       -h                     Show this message and exit.                     │
 ╰────────────────────────────────────────────────────────────────────────────────────────╯
 
 
@@ -1343,6 +1490,77 @@ The command never writes the config and reads only its `event_journal` and `debu
 mindroom debug-report bug-report.json --output backend-report.json
 mindroom debug-report --room '!room:example.com' --thread '$thread_root' --config ~/.mindroom/config.yaml
 ```
+
+## headless
+
+Run a MindRoom agent or team from a script or terminal without Matrix or a running daemon.
+`mindroom headless` requires POSIX (Linux or macOS).
+The commands never prompt interactively, and stdout defaults to JSON even on a terminal.
+
+```bash
+mindroom headless run --model ollama:llama3:8b 'Explain what a checksum is.'
+cat changes.diff | mindroom headless run -a reviewer --stdin 'Review this diff.'
+mindroom headless run --resume latest 'Summarize the earlier findings.'
+mindroom headless run -a reviewer --schema review.schema.json 'List the biggest risks.'
+mindroom headless run -a reviewer --local-tools -C ./project 'Summarize the project files.'
+```
+
+Use `-a NAME` for a configured agent or `-t NAME` for a configured team.
+Without a target, `-m` takes a config model alias, `name@level`, or `provider:id`; omit `-m` to use a discovered `models.default`.
+For an ad-hoc agent, `-T` accepts repeated or comma-separated tool names, and `--instructions` sets its instructions.
+`-c PATH` or a nonempty `MINDROOM_CONFIG_PATH` selects a file and fails if it is missing; `-c` takes precedence.
+Otherwise the CLI checks `./config.yaml` and then `~/.mindroom/config.yaml`.
+A standalone `-m provider:id` run skips this implicit discovery and reads provider API keys from the process environment.
+`--resume` keeps the original target, workdir, and other session settings, and warns when the saved config or an included file has changed.
+`--schema` accepts a JSON Schema object inline or a file path and returns the validated value in `parsed`.
+
+Each turn normally blocks until done; `--detach` returns the session ID after the worker passes startup checks.
+
+```bash
+session_id=$(mindroom headless run -a reviewer --detach 'Review the release notes.' | jq -r .session_id)
+mindroom headless list --limit 5 --format text
+mindroom headless status "$session_id"
+mindroom headless wait "$session_id" --timeout 30
+mindroom headless cancel "$session_id"  # Only if you want to stop the turn.
+```
+
+`run --timeout SEC` stops a turn; `wait --timeout SEC` only stops waiting and leaves the turn running.
+`--resume`, `status`, `wait`, and `cancel` accept a full session ID, a unique prefix of at least 8 lowercase hex digits (with or without `headless:`), or `latest` for the session whose turn started most recently.
+`list` shows up to 20 persistent sessions by default, newest turn first; use `--limit` (`-n`) to change the count.
+`list` returns a JSON object with a `sessions` array of snapshots, or one line per session with `--format text`.
+For other commands, `--format text` puts the answer on stdout and the session ID and diagnostics on stderr.
+`run --format ndjson` streams `run_started`, text and tool events, and a final `result`; it cannot be combined with `--detach`.
+Persistent runs keep a separate `events-turn-N.ndjson` for each turn, linked by `events_path`.
+`--ephemeral` discards state at exit, returns a null `session_id`, and cannot be detached or resumed.
+
+JSON snapshots use `schema: "mindroom.headless/v1"`; the NDJSON `result` adds `type: "result"` to the same fields.
+
+| Fields | Active (`starting` or `running`) | Terminal (`finished`, `rejected`, or `lost`) |
+| --- | --- | --- |
+| `session_id`, `events_path`, `turn`, `target`, `pid` | Session and event file, turn number, target `{kind, name}`, and owner PID once known. | Same fields; session and event file are `null` for ephemeral runs or errors without a session, and target and PID are `null` if not known. |
+| `ok`, `stop_reason`, `error`, `started_at`, `duration_seconds` | Start timestamp only; the other fields are `null`. | `ok` is a boolean and `stop_reason` explains the outcome; `error` is `null` or an object with `type` and `message`, and duration is `null` if not recorded. |
+| `text`, `parsed`, `model`, `model_calls`, `tool_calls` | Empty text, `null` parsed output and model, and zero counters; use events for live output. | Final or partial text, parsed JSON if validated, model name if recorded, and recorded counters. |
+| `usage`, `cost_usd`, `cost_unknown` | `null`, `null`, and `false`. | Usage is `null` if no metrics were recorded. Cost includes recorded delegated subagent and workflow spend, or is `null` when no cost was recorded. `cost_unknown: true` means some or all cost could not be determined, including when a model was called but no cost was recorded. |
+| `warnings` | Array of warnings, possibly empty. | Same field. |
+
+Use `-s DIR` or `MINDROOM_HEADLESS_STORAGE_PATH` on all five commands to override `~/.mindroom/headless/`.
+Headless sessions use private SQLite storage, never the live runtime's storage or configured PostgreSQL databases.
+`--local-tools` opts configured agents and teams into running their tools directly on this machine, without a sandbox worker; `-C DIR` selects their working directory.
+For an ad-hoc agent, `-T shell` opts into running shell commands locally.
+Only use local tools with code and inputs you trust.
+See [Headless Runs](headless.md#terminal-and-ci) for feature limits.
+
+| Exit | Meaning |
+| --- | --- |
+| `0` | Turn completed, detached launch accepted, `list` succeeded, or `status` found the session (even if failed or lost). |
+| `1` | Turn failed, reached a limit, or the worker was lost. |
+| `2` | Usage or preflight rejection, unsupported platform, session not found, or ambiguous session prefix. |
+| `3` | Session busy on resume, `wait --timeout` expired, or the turn is still active after `cancel`'s bounded wait. |
+| `130` | Turn interrupted by a signal, cancellation, or `run --timeout`. |
+
+`wait` and `cancel` return the settled turn's exit code once it stops, including `0` if it completed before cancellation took effect.
+If cancellation is still pending, exit `3` includes the current snapshot; use `wait` to get the final result.
+A turn timeout reports `stop_reason: "timeout"`; a signal or cancellation reports `"interrupted"`.
 
 ## trigger
 

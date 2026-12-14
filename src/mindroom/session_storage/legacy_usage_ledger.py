@@ -15,6 +15,8 @@ if TYPE_CHECKING:
 
     from mindroom.session_storage.legacy_agno3_schema import AgnoTableNames
 
+__all__ = ["seed_usage_ledger"]
+
 
 # LEGACY_COMPAT: Usage derived from disposable conversation rows and session blobs.
 # Legacy format: Agno 3 run_data rows and retained Agno 2 single/double-encoded runs blobs.

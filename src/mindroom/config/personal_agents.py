@@ -14,15 +14,34 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validat
 from mindroom.config.access import validate_concrete_matrix_user_ids
 from mindroom.config.agent import AgentConfig
 from mindroom.config.schema_hints import dashboard_hint
-from mindroom.config.validation import validate_matrix_localpart
-from mindroom.constants import AGENT_NAME_PATTERN, config_relative_path, tracking_dir
+from mindroom.config.validation import validate_assigned_call_profiles, validate_matrix_localpart
+from mindroom.constants import AGENT_NAME_PATTERN, RESERVED_ENTITY_NAMES, config_relative_path, tracking_dir
 from mindroom.workspaces import MIND_TEMPLATE_CONTEXT_FILES, MIND_WORKSPACE_TEMPLATE, validate_workspace_template_dir
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Collection, Mapping, Sequence
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
+
+__all__ = [
+    "CreatedAgentEntry",
+    "GeneratedAgentEdits",
+    "PersonalAgentInstance",
+    "PersonalAgentRoster",
+    "PersonalAgentRosterEntry",
+    "PersonalAgentTemplateConfig",
+    "expand_personal_agents",
+    "is_possible_unexpanded_personal_agent_name",
+    "live_generated_agent_owners",
+    "personal_agent_data",
+    "personal_agent_display_name",
+    "personal_agent_roster_lock_path",
+    "personal_agent_roster_path",
+    "personal_agent_username",
+    "read_personal_agent_roster",
+    "read_personal_agent_roster_file",
+]
 
 _USERNAME_PLACEHOLDER = "{username}"
 _PLACEHOLDER_PATTERN = re.compile(r"\{(user|username|user_display_name|user_first_name)\}")
@@ -135,6 +154,12 @@ class PersonalAgentTemplateConfig(BaseModel):
     def _validate_users(cls, value: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
         validate_concrete_matrix_user_ids(list(value), field_name="users")
         for user_id, overrides in value.items():
+            if "desktop_pairing_users" in overrides:
+                msg = "desktop_pairing_users is not supported for personal agents"
+                raise ValueError(msg)
+            if "allow_ai_tags" in overrides:
+                msg = f"users[{user_id!r}]: allow_ai_tags must be set on the personal agent template"
+                raise ValueError(msg)
             if unknown := sorted(set(overrides) - set(AgentConfig.model_fields)):
                 msg = f"users[{user_id!r}] has unknown agent fields: {', '.join(unknown)}"
                 raise ValueError(msg)
@@ -148,6 +173,9 @@ class PersonalAgentTemplateConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_agent(self) -> Self:
+        if self.agent.desktop_pairing_users:
+            msg = "desktop_pairing_users is not supported for personal agents"
+            raise ValueError(msg)
         _reject_unsupported_fields(
             private=self.agent.private,
             allow_self_config=self.agent.allow_self_config,
@@ -243,7 +271,7 @@ class _PersonalAgentExpansion:
     data: object
     instances: dict[str, PersonalAgentInstance]
     probe_data: object | None
-    # Call profile by template key for templates named in calls.agents; data lists their generated agents instead.
+    # Authored template assignments (and possible instance assignments in offline audits).
     call_templates: dict[str, str]
     # The calls.agents entries expansion added for generated agents, which saving drops again.
     call_agents: dict[str, str]
@@ -377,20 +405,53 @@ def _probe_agents(
     return agents
 
 
-def _call_templates(config: Mapping[str, Any], templates: Mapping[str, dict[str, Any]]) -> dict[str, str]:
-    """Return the call profile of each template that calls.agents names."""
+def is_possible_unexpanded_personal_agent_name(
+    name: str,
+    *,
+    teams: Collection[str],
+    personal_agents: Collection[str],
+) -> bool:
+    """Check a possible roster name without assuming it matches the current template pattern.
+
+    A roster entry keeps its onboarded agent name even if its template's name pattern later changes.
+    """
+    return (
+        AGENT_NAME_PATTERN.fullmatch(name) is not None
+        and name not in teams
+        and name not in personal_agents
+        and name not in RESERVED_ENTITY_NAMES
+    )
+
+
+def _call_templates(config: Mapping[str, Any], templates: Mapping[str, object], *, offline: bool) -> dict[str, str]:
+    """Return the authored call assignments set aside during expansion."""
     calls = config.get("calls")
     if not isinstance(calls, dict) or not isinstance(calls.get("agents"), dict):
         return {}
-    # A key without a string profile stays in calls.agents, where CallsConfig reports it like any other.
+    concrete = config.get("agents", {})
+    teams = config.get("teams")
+    raw_templates = config.get("personal_agents")
     assigned = {
-        key: profile for key, profile in calls["agents"].items() if key in templates and isinstance(profile, str)
+        key: profile
+        for key, profile in calls["agents"].items()
+        if isinstance(key, str)
+        and isinstance(profile, str)
+        and (
+            key in templates
+            or (
+                offline
+                and key not in concrete
+                and is_possible_unexpanded_personal_agent_name(
+                    key,
+                    teams=teams if isinstance(teams, dict) else (),
+                    personal_agents=raw_templates if isinstance(raw_templates, dict) else (),
+                )
+            )
+        )
     }
-    # Expansion removes the template keys, so CallsConfig would see a template's profile only once a user is onboarded.
+    # Expansion removes these keys, so check their profiles before CallsConfig sees the remaining assignments.
     profiles = calls.get("profiles")
-    if unknown := sorted({p for p in assigned.values() if not isinstance(profiles, dict) or p not in profiles}):
-        msg = f"calls.agents references unknown profile(s): {', '.join(unknown)}"
-        raise ValueError(msg)
+    validate_assigned_call_profiles(assigned.values(), profiles if isinstance(profiles, dict) else ())
     return assigned
 
 
@@ -413,8 +474,8 @@ def _with_call_agents(
     return {**config, "calls": {**calls, "agents": call_agents | added}}, added
 
 
-def expand_personal_agents(data: object, roster: Sequence[PersonalAgentRosterEntry]) -> _PersonalAgentExpansion:
-    """Add one generated agent per roster entry to raw config data without mutating the input."""
+def expand_personal_agents(data: object, roster: Sequence[PersonalAgentRosterEntry] | None) -> _PersonalAgentExpansion:
+    """Expand roster entries, or retain possible call assignments when an offline audit has no roster."""
     unexpanded = _PersonalAgentExpansion(data, {}, None, {}, {})
     if not isinstance(data, dict):
         return unexpanded
@@ -434,7 +495,7 @@ def expand_personal_agents(data: object, roster: Sequence[PersonalAgentRosterEnt
     agents: dict[str, Any] = dict(authored_agents)
     instances: dict[str, PersonalAgentInstance] = {}
     owners: dict[str, set[str]] = {}
-    for entry in roster:
+    for entry in roster or ():
         template = templates.get(entry.template)
         if template is None:
             continue
@@ -454,7 +515,7 @@ def expand_personal_agents(data: object, roster: Sequence[PersonalAgentRosterEnt
     probes = _probe_agents(templates, owners)
     expanded: dict[str, Any] = {**config, "agents": agents} if instances else config
     probe_data: dict[str, Any] | None = {**config, "agents": {**agents, **probes}} if probes else None
-    call_templates = _call_templates(config, templates)
+    call_templates = _call_templates(config, templates, offline=roster is None and bool(templates))
     call_agents: dict[str, str] = {}
     if call_templates:
         expanded, call_agents = _with_call_agents(expanded, call_templates, instances)
@@ -485,6 +546,19 @@ def read_personal_agent_roster_file(runtime_paths: RuntimePaths) -> PersonalAgen
     except ValueError as exc:  # JSON and pydantic errors are both ValueErrors.
         msg = f"Personal agent roster {path} is invalid: {exc}"
         raise ValueError(msg) from exc
+
+
+def live_generated_agent_owners(runtime_paths: RuntimePaths) -> dict[str, list[str]]:
+    """Index live owners, granting no access when the roster cannot be loaded."""
+    try:
+        roster = read_personal_agent_roster_file(runtime_paths)
+    except (OSError, ValueError):
+        return {}
+    owners: dict[str, list[str]] = {}
+    for entry in (*roster.entries, *roster.created):
+        # Match Desktop pairing's first-entry lookup, including pending entries.
+        owners.setdefault(entry.agent_name, [] if entry.pending else entry.owners)
+    return owners
 
 
 def read_personal_agent_roster(runtime_paths: RuntimePaths) -> list[PersonalAgentRosterEntry]:

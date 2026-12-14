@@ -34,11 +34,15 @@ final class LocalDashboardTests: XCTestCase {
     func testAcceptsOnlyExpectedHttpOnlyHostCookie() throws {
         let config = try LocalDashboardConfiguration(url: "http://127.0.0.1:8765", apiKey: "test-secret")
         let endpoint = URL(string: "http://127.0.0.1:8765/api/auth/session")!
-        let accepted = HTTPURLResponse(
-            url: endpoint, statusCode: 200, httpVersion: nil,
-            headerFields: ["Set-Cookie": "mindroom_api_key=test-secret; HttpOnly; Path=/; SameSite=lax"]
-        )!
-        XCTAssertEqual(try config.sessionCookie(from: accepted).name, "mindroom_api_key")
+        for value in ["test-secret", "1893456000.0c2a3546709e"] {
+            let accepted = HTTPURLResponse(
+                url: endpoint, statusCode: 200, httpVersion: nil,
+                headerFields: ["Set-Cookie": "mindroom_api_key=\(value); HttpOnly; Path=/; SameSite=lax"]
+            )!
+            let cookie = try config.sessionCookie(from: accepted)
+            XCTAssertEqual(cookie.name, "mindroom_api_key")
+            XCTAssertEqual(cookie.value, value)
+        }
 
         for (status, header) in [
             (302, "mindroom_api_key=test-secret; HttpOnly; Path=/"),
@@ -46,7 +50,7 @@ final class LocalDashboardTests: XCTestCase {
             (200, "other=test-secret; HttpOnly; Path=/"),
             (200, "mindroom_api_key=test-secret; HttpOnly; Path=/; Domain=127.0.0.1"),
             (200, "mindroom_api_key=test-secret; HttpOnly; Path=/; DOMAIN = 127.0.0.1"),
-            (200, "mindroom_api_key=wrong; HttpOnly; Path=/"),
+            (200, "mindroom_api_key=; HttpOnly; Path=/"),
             (200, "mindroom_api_key=test-secret; HttpOnly; Path=/other"),
         ] {
             let response = HTTPURLResponse(

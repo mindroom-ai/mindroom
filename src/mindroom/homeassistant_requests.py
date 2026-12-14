@@ -10,6 +10,8 @@ if TYPE_CHECKING:
 
     import httpx
 
+__all__ = ["send_homeassistant_request"]
+
 
 async def send_homeassistant_request(
     client: httpx.AsyncClient,

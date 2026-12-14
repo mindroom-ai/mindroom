@@ -52,6 +52,11 @@ const ROOT: JsonSchema = {
           description: "Model to use for routing decisions",
           "x-mindroom": { reference: "model" },
         },
+        judgment: {
+          anyOf: [{ type: "string" }, { type: "null" }],
+          default: null,
+          "x-mindroom": { reference: "judgment_or_disabled" },
+        },
       },
     },
     PersonalRoomsConfig: {
@@ -78,6 +83,7 @@ describe("Settings", () => {
       config: {
         models: { default: {}, fast: {} },
         defaults: { markdown: true },
+        judgments: { fast: { provider: "llm", model: "fast" } },
         router: { model: "default" },
       },
       agents: [{ id: "helper" }],
@@ -103,6 +109,19 @@ describe("Settings", () => {
       target: { value: "fast" },
     });
     expect(updateConfigValue).toHaveBeenCalledWith(["router", "model"], "fast");
+  });
+
+  it("writes router judgments as alias strings, including disabled", () => {
+    render(<Settings />);
+    fireEvent.click(screen.getByRole("button", { name: "Router" }));
+    const judgment = screen.getByRole("combobox", { name: "Judgment" });
+    for (const value of ["fast", "disabled"]) {
+      fireEvent.change(judgment, { target: { value } });
+      expect(updateConfigValue).toHaveBeenLastCalledWith(
+        ["router", "judgment"],
+        value,
+      );
+    }
   });
 
   it("enables optional roots with their required fields", () => {

@@ -9,12 +9,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from mindroom.constants import HOOK_SOURCE_RUN_METADATA_KEY, TURN_INTENT_RUN_METADATA_KEY
 from mindroom.message_target import MessageTarget
+from mindroom.run_metadata_keys import HOOK_SOURCE_RUN_METADATA_KEY, TURN_INTENT_RUN_METADATA_KEY
 from mindroom.turn_origin import TurnIntent
 from tests.bot_helpers import unique_room_send_responses
-from tests.conftest import patch_response_runner_module, unwrap_extracted_collaborator
 from tests.response_runner_helpers import _bot, _noop_typing, _plain_request
+from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_mocks import patch_response_runner_module
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -58,9 +59,11 @@ async def test_agent_turn_records_its_origin_in_run_metadata(
     intent: TurnIntent,
 ) -> None:
     """A stored run says which automation asked, if any, and whether MindRoom wrote its prompt, as a job follow-up."""
-    metadata = (await _turn(tmp_path, hook_source, intent)).matrix_run_metadata or {}
+    ctx = await _turn(tmp_path, hook_source, intent)
+    metadata = ctx.matrix_run_metadata or {}
     assert metadata.get(HOOK_SOURCE_RUN_METADATA_KEY) == hook_source
     assert metadata[TURN_INTENT_RUN_METADATA_KEY] == intent
+    assert ctx.prompt_meta.runtime_event == ("wake" if intent is TurnIntent.JOB_FOLLOW_UP else None)
 
 
 @pytest.mark.asyncio
@@ -103,6 +106,7 @@ async def test_team_turn_records_its_origin_in_run_metadata(
     metadata = ctx.matrix_run_metadata or {}
     assert metadata.get(HOOK_SOURCE_RUN_METADATA_KEY) == hook_source
     assert metadata[TURN_INTENT_RUN_METADATA_KEY] == intent
+    assert ctx.prompt_meta.runtime_event == ("wake" if intent is TurnIntent.JOB_FOLLOW_UP else None)
 
 
 @pytest.mark.asyncio

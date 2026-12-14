@@ -1,7 +1,7 @@
 """Built-in tool registrations.
 
 Importing this package registers every built-in tool: it imports each tool's decorated factory,
-or the module itself for a tool registered as metadata only, and registers three tools below.
+or the module itself for a tool registered directly, and registers three tools below.
 Factories are imported by name, not through their modules, because privata counts only imports
 from other modules as uses and would otherwise report those factories as private.
 """
@@ -22,6 +22,7 @@ from mindroom.tool_system.declarations import (
 from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tools import (
     agent_manager,
+    code_mode,
     compact_context,
     contacts,
     delegate,
@@ -43,6 +44,7 @@ from mindroom.tools.aws_lambda import aws_lambda_tools
 from mindroom.tools.aws_ses import aws_ses_tools
 from mindroom.tools.baidusearch import baidusearch_tools
 from mindroom.tools.bitbucket import bitbucket_tools
+from mindroom.tools.boxd import boxd_tools
 from mindroom.tools.brandfetch import brandfetch_tools
 from mindroom.tools.brightdata import brightdata_tools
 from mindroom.tools.browser import browser_tools
@@ -116,12 +118,12 @@ from mindroom.tools.newspaper4k import newspaper4k_tools
 from mindroom.tools.notion import notion_tools
 from mindroom.tools.oauth_connections import oauth_connections_tools
 from mindroom.tools.openai import openai_tools
-from mindroom.tools.openbb import openbb_tools
 from mindroom.tools.openweather import openweather_tools
 from mindroom.tools.outlook_calendar import outlook_calendar_tools
 from mindroom.tools.outlook_mail import outlook_mail_tools
 from mindroom.tools.oxylabs import oxylabs_tools
 from mindroom.tools.pandas import pandas_tools
+from mindroom.tools.polls import polls_tools
 from mindroom.tools.postgres import postgres_tools
 from mindroom.tools.pubmed import pubmed_tools
 from mindroom.tools.python_sandbox import python_sandbox_tools
@@ -129,6 +131,7 @@ from mindroom.tools.react import react_tools
 from mindroom.tools.reasoning import reasoning_tools
 from mindroom.tools.reddit import reddit_tools
 from mindroom.tools.redshift import redshift_tools
+from mindroom.tools.reminders import reminders_tools
 from mindroom.tools.replicate import replicate_tools
 from mindroom.tools.resend import resend_tools
 from mindroom.tools.scheduler import scheduler_tools
@@ -179,6 +182,8 @@ from mindroom.tools.zoom import zoom_tools
 
 if TYPE_CHECKING:
     from mindroom.tool_system.authoring import Toolkit
+
+__all__ = []
 
 
 # These three register here rather than in their own modules: a saved background job records its factory's
@@ -275,7 +280,7 @@ def _homeassistant_tools() -> type[Toolkit]:
         ToolManagedInitArg.WORKER_TARGET,
     ),
     config_fields=[],
-    function_names=("list_egress_credentials", "request_secret"),
+    function_names=("list_egress_credentials", "request_secret", "edit_egress_service"),
 )
 def _egress_credentials_tools() -> type[Toolkit]:
     """Return the egress broker credential status tool."""

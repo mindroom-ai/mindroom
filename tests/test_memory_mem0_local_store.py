@@ -23,7 +23,7 @@ from mindroom.config.memory import MemoryConfig, _MemoryEmbedderConfig, _MemoryL
 from mindroom.config.models import EmbedderConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.memory import MemoryTools
-from mindroom.memory import (
+from mindroom.memory.functions import (
     add_agent_memory,
     delete_agent_memory,
     list_all_agent_memories,
@@ -33,7 +33,7 @@ from mindroom.memory import (
 )
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-from tests.conftest import bind_runtime_paths, runtime_paths_for
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
@@ -194,7 +194,9 @@ async def _remember(
 ) -> None:
     claude_reply[0] = _claude_reply(facts=facts, thinking_first=thinking_first)
     runtime_paths = runtime_paths_for(config)
-    await add_agent_memory("Remember my notes.", "general", config, runtime_paths)
+    added = await add_agent_memory("Remember my notes.", "general", config, runtime_paths)
+    assert added is not None
+    assert added.status == "created"
 
 
 async def _search(config: Config, *, limit: int = 5) -> list[tuple[str, float]]:

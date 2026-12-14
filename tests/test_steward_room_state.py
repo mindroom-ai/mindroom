@@ -21,7 +21,7 @@ from mindroom.commands.thread_mode_commands import handle_thread_mode_command
 from mindroom.config.agent import AgentConfig, RoomConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.constants import ROUTER_AGENT_NAME
-from mindroom.event_journal import AdmissionFacts, RoomMembershipPosition
+from mindroom.event_journal.models import AdmissionFacts, RoomMembershipPosition
 from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.room_accounts import reconcile_room_accounts, reconcile_room_router_binding
 from mindroom.matrix.room_reconciliation import read_room_state
@@ -45,15 +45,11 @@ from mindroom.steward_duties import (
 )
 from tests.access_schema_support import member_event
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import (
-    TEST_PASSWORD,
-    install_bots,
-    install_runtime_journal_support,
-    make_config_reload_lifecycle,
-    published_config_load,
-    test_runtime_paths,
-)
 from tests.identity_helpers import entity_ids
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.common import TEST_PASSWORD
+from tests.support.config_reload import install_bots, make_config_reload_lifecycle, published_config_load
+from tests.support.turn_deps import install_runtime_journal_support
 from tests.test_bot_ready_hook import _validated_reported_membership_admission
 
 if TYPE_CHECKING:
@@ -545,7 +541,7 @@ async def test_roster_follows_the_binding_after_steward_handover(room_state: Roo
     else:
         expected_client = bound_client if binding == "writable" else steward_client
         expected_id = expected_client.user_id
-        expected_roster = {"accounts": sorted([*initial_roster, joining_id])}
+        expected_roster = {"accounts": sorted([*initial_roster, joining_id]), "owner_user_id": bound_id}
         assert events[ACCOUNTS_EVENT_TYPE, expected_id] == expected_roster
         write = call(ROOM_ID, ACCOUNTS_EVENT_TYPE, expected_roster, state_key=expected_id)
         assert _writes(expected_client, ACCOUNTS_EVENT_TYPE) == [write]
@@ -638,7 +634,10 @@ async def test_bound_writer_draining_during_equal_roster_get_retries(room_state:
     bound_id = ids["agent1"].full_id
     expected_roster = sorted(identity.full_id for identity in ids.values())
     events[ROUTER_EVENT_TYPE, ""] = {"user_id": bound_id}
-    events[ACCOUNTS_EVENT_TYPE, bound_id] = {"accounts": expected_roster}
+    events[ACCOUNTS_EVENT_TYPE, bound_id] = {
+        "accounts": expected_roster,
+        "owner_user_id": ids[ROUTER_AGENT_NAME].full_id,
+    }
     bound = AsyncMock(spec=nio.AsyncClient, user_id=bound_id)
     bound.joined_members.side_effect = steward.joined_members.side_effect
     eligible = True
@@ -1835,6 +1834,28 @@ async def test_router_lists_joined_mindroom_accounts_by_any_user_name(room_state
     assert _accounts(room_state) == sorted(
         ["@alice.mind:localhost", *(ids[name].full_id for name in (ROUTER_AGENT_NAME, "agent1", "team1"))],
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner_username", [None, "custom.owner"], ids=["default", "custom"])
+async def test_roster_names_owner_only_while_joined(room_state: RoomState, owner_username: str | None) -> None:
+    """The owner field follows the joined router's persisted ID, not the roster writer or username prefix."""
+    config, paths, ids, events, writer = room_state
+    owner_id = ids[ROUTER_AGENT_NAME].full_id
+    if owner_username is not None:
+        del events["m.room.member", owner_id]
+        owner_id = entity_ids(config, paths, usernames={ROUTER_AGENT_NAME: owner_username})[ROUTER_AGENT_NAME].full_id
+        events["m.room.member", owner_id] = {"membership": "join"}
+    writer.user_id = ids["agent1"].full_id
+    roster_key = ACCOUNTS_EVENT_TYPE, writer.user_id
+    agents = sorted([writer.user_id, ids["agent2"].full_id])
+
+    assert await reconcile_room_accounts(writer, config, paths, ROOM_ID)
+    assert events[roster_key] == {"accounts": sorted([*agents, owner_id]), "owner_user_id": owner_id}
+
+    events["m.room.member", owner_id] = {"membership": "leave"}
+    assert await reconcile_room_accounts(writer, config, paths, ROOM_ID)
+    assert events[roster_key] == {"accounts": agents}
 
 
 @pytest.mark.asyncio

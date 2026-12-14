@@ -9,10 +9,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import pytest
-from pydantic import BaseModel
+from jsonschema import Draft202012Validator
+from pydantic import BaseModel, ValidationError
 
 from mindroom.config.main import Config, dashboard_config_schema
+from mindroom.config.models import TOOL_PRESETS
 from mindroom.config.schema_hints import dashboard_hint
+from mindroom.config.worker_projection import worker_config_data
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -21,8 +24,16 @@ if TYPE_CHECKING:
 
 # The dashboard's configSchema.ts understands exactly this hint vocabulary.
 HINT_KEY = "x-mindroom"
-_HINT_FIELDS = {"reference", "key_reference", "key_placeholder", "secret", "multiline"}
-_REFERENCE_KINDS = {"model", "agent", "personal_room_agent", "room", "tool"}
+_HINT_FIELDS = {
+    "reference",
+    "key_reference",
+    "key_placeholder",
+    "secret",
+    "multiline",
+    "explicit_null",
+    "explicit_empty",
+}
+_REFERENCE_KINDS = {"model", "agent", "personal_room_agent", "room", "tool", "judgment", "judgment_or_disabled"}
 
 
 def _nested_models(annotation: object) -> list[type[BaseModel]]:
@@ -92,6 +103,76 @@ def test_every_config_field_has_description() -> None:
     assert missing == []
 
 
+@pytest.mark.parametrize("personal", [False, True])
+def test_default_subagent_model_references_a_model_without_requiring_delegation(personal: bool) -> None:
+    """Both authored agents and personal templates validate this primary-only model alias."""
+    agent = {
+        "display_name": "Writer",
+        "default_subagent_model": "small@high",
+        "allowed_subagent_models": ["small"],
+        "tools": ["workflow"],
+    }
+    models = {
+        "default": {"provider": "openai", "id": "lead"},
+        "small": {"provider": "openai", "id": "worker", "reasoning": {"levels": ["high"], "default": "high"}},
+    }
+    group = {"personal_agents": {"writer": {"agent": agent}}} if personal else {"agents": {"writer": agent}}
+    config = Config.model_validate({"models": models, **group})
+    authored = config.personal_agents["writer"].agent if personal else config.agents["writer"]
+    assert authored.default_subagent_model == "small@high"
+    assert authored.allowed_subagent_models == ["small"]
+    assert not authored.delegate_to
+    if not personal:
+        assert worker_config_data(group)["agents"] == {"writer": {"display_name": "Writer", "tools": ["workflow"]}}
+    with pytest.raises(ValidationError, match=r"default_subagent_model: 'small@high'"):
+        Config.model_validate({"models": {"default": models["default"]}, **group})
+    agent["allowed_subagent_models"] = ["default"]
+    with pytest.raises(
+        ValidationError,
+        match=r"default_subagent_model .*small@high.* is not in .*allowed_subagent_models",
+    ):
+        Config.model_validate({"models": models, **group})
+
+
+@pytest.mark.parametrize(
+    ("allowed", "error"),
+    [
+        ([], "must not be empty; omit or set to null"),
+        (["default", "default"], "Duplicate allowed_subagent_models"),
+        (["default@high"], "must be a configured model alias without"),
+        (["missing"], "Unknown agents.writer.allowed_subagent_models: 'missing'"),
+    ],
+)
+def test_allowed_subagent_models_validate_configured_aliases(allowed: list[str], error: str) -> None:
+    """Reject invalid entries, including a reasoning reference instead of its base alias."""
+    with pytest.raises(ValidationError, match=error):
+        Config.model_validate({"agents": {"writer": {"display_name": "Writer", "allowed_subagent_models": allowed}}})
+
+
+@pytest.mark.parametrize("grant", ["self", "workflow", "default-preset", None])
+def test_allowed_subagent_models_require_a_usable_self_copy_default(
+    grant: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The lead model may be excluded unless the agent would inherit it for a self-copy."""
+    monkeypatch.setitem(TOOL_PRESETS, "workflow_preset", ("workflow",))
+    agent = {"display_name": "Writer", "allowed_subagent_models": ["small"], "include_default_tools": grant is not None}
+    if grant == "self":
+        agent["delegate_to"] = ["writer"]
+    if grant == "workflow":
+        agent["tools"] = ["workflow"]
+    data = {
+        "agents": {"writer": agent},
+        "models": {name: {"provider": "openai", "id": name} for name in ("default", "small")},
+        "defaults": {"tools": ["workflow_preset"] if grant in (None, "default-preset") else []},
+    }
+    if grant is None:
+        assert Config.model_validate(data).agents["writer"].model == "default"
+    else:
+        with pytest.raises(ValidationError, match=r"set agents\.writer\.default_subagent_model to an allowed model"):
+            Config.model_validate(data)
+
+
 def test_schema_hints_use_known_vocabulary() -> None:
     """Every hint in the schema must be one the dashboard understands."""
     hints = list(_collect_hints(Config.model_json_schema()))
@@ -112,6 +193,7 @@ def test_dashboard_hint_omits_unset_fields() -> None:
     }
     assert dashboard_hint(secret=True) == {HINT_KEY: {"secret": True}}
     assert dashboard_hint(multiline=True) == {HINT_KEY: {"multiline": True}}
+    assert dashboard_hint(explicit_empty=True) == {HINT_KEY: {"explicit_empty": True}}
     assert dashboard_hint(key_placeholder="mind") == {HINT_KEY: {"key_placeholder": "mind"}}
 
 
@@ -219,6 +301,16 @@ def test_every_authored_config_section_rejects_unknown_keys() -> None:
     assert open_sections == []
 
 
+def test_dashboard_memory_selectors_publish_the_plugin_alternative() -> None:
+    """The global selector and agent override use the same plugin syntax."""
+    defs = dashboard_config_schema()["$defs"]
+    for model, field in (("MemoryConfig", "backend"), ("AgentConfig", "memory_backend")):
+        selector = Draft202012Validator(defs[model]["properties"][field])
+        assert selector.is_valid("plugin:demo")
+        assert not selector.is_valid("plugin:__headless__")
+        assert not selector.is_valid("plugin:demo!")
+
+
 def test_dashboard_schema_snapshot_is_current() -> None:
     """Frontend tests render the checked-in snapshot, so it must match the models."""
     snapshot_path = (
@@ -259,3 +351,44 @@ def test_needs_owner_account(sections: dict[str, object], needed: bool) -> None:
     """The owner account is needed for a configured room or the emoji room; an enabled Space with no room needs none."""
     base = {"models": {"default": {"provider": "openai", "id": "test-model"}}, "matrix_space": {"enabled": False}}
     assert Config.model_validate({**base, **sections}).needs_owner_account() is needed
+
+
+def test_judgment_aliases_use_judgment_pickers() -> None:
+    """Every judgment site offers aliases, and only optional backends offer the disabled sentinel."""
+    assert {model.__name__: _field_reference(field) for model, name, field in _walk_fields() if name == "judgment"} == {
+        "RouterConfig": "judgment_or_disabled",
+        "ParticipationConfig": "judgment_or_disabled",
+        "MidTurnConfig": "judgment",
+        "ColdCacheConfig": "judgment_or_disabled",
+        "ContactsConfig": "judgment_or_disabled",
+    }
+    assert Config.model_json_schema()["properties"]["judgments"][HINT_KEY] == {"key_placeholder": "default"}
+
+
+def test_inheritable_nullable_overrides_allow_explicit_null() -> None:
+    """Only fields where omission can inherit a different value advertise explicit null."""
+    assert {
+        (model.__name__, name)
+        for model, name, field in _walk_fields()
+        if cast("dict[str, dict[str, object]]", field.json_schema_extra or {}).get(HINT_KEY, {}).get("explicit_null")
+        is True
+    } == {
+        ("ParticipationConfig", "decline_reaction"),
+        ("ParticipationConfig", "judgment"),
+        ("MidTurnConfig", "defer_reaction"),
+        ("MidTurnConfig", "judgment"),
+        ("ColdCacheConfig", "idle_seconds"),
+        ("ColdCacheConfig", "judgment"),
+    }
+
+
+def test_dashboard_schema_publishes_agent_not_default_ai_zone() -> None:
+    """The authored field accepts tags, inheritance by null or any, and an empty deny-all array."""
+    defs = dashboard_config_schema()["$defs"]
+    assert "allow_ai_tags" not in defs["DefaultsConfig"]["properties"]
+    schema = defs["AgentConfig"]["properties"]["allow_ai_tags"]
+    assert schema["default"] is None
+    assert schema[HINT_KEY] == {"explicit_empty": True}
+    assert {option["type"] for option in schema["anyOf"]} == {"array", "null", "string"}
+    [inherit] = [option for option in schema["anyOf"] if option["type"] == "string"]
+    assert inherit["const"] == "any"

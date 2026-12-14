@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import threading
 import time
 from contextvars import copy_context
@@ -28,12 +27,13 @@ from mindroom.message_target import MessageTarget
 from mindroom.response_turn import AttemptResolved, CompletedAttempt
 from mindroom.tool_jobs.resources import ExecutionResourceReference, current_execution_resources, execution_resources
 from mindroom.tool_system import sandbox_proxy as sandbox_proxy_module
-from mindroom.tool_system.catalog import builtin_tool_registry
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tool_system.toolkits import adapt_toolkit, toolkit_function
+from mindroom.tool_system.worker_proxy_client import execute_worker_proxy_request
 from mindroom.tool_system.worker_routing import (
     ToolExecutionIdentity,
     pinned_worker_kind,
@@ -54,8 +54,9 @@ from mindroom.workers.named import (
 )
 from mindroom.workers.runtime import idle_worker_cleanup_owner
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, make_conversation_reader_mock, make_relation_lookup
 from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_kubernetes_worker_backend import _FakeAppsApi, _named_backend
 from tests.test_response_turn import _collect_turn, _ctx
 from tests.test_sandbox_proxy import (
@@ -1066,6 +1067,24 @@ async def test_a_shell_call_runs_in_the_worker_it_names(
     assert await _retired(backend) == [named_spec.worker_key]
 
 
+@pytest.mark.asyncio
+async def test_named_explicit_redirect_reports_worker_start_without_a_preview(
+    runtime_paths: RuntimePaths,
+    backend: _FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An explicit receipt still reports that the named worker started on the first call."""
+    saved: dict[str, object] = {"status": "saved_to_file", "path": "out.txt", "bytes": 3, "format": "text"}
+    _route_through(monkeypatch, backend, responder=lambda *_: {"ok": True, "result": {"mindroom_tool_output": saved}})
+    shell, _ = _shell(runtime_paths)
+    with tool_runtime_context(_tool_context(runtime_paths)):
+        async with execution_resources(response=True):
+            first = await shell("echo hi", worker="build", mindroom_output_path="out.txt")
+            again = await shell("echo hi", worker="build", mindroom_output_path="out.txt")
+    assert first == {"mindroom_tool_output": {**saved, "worker": "[worker: build, started]"}}
+    assert again == {"mindroom_tool_output": {**saved, "worker": "[worker: build]"}}
+
+
 _MISSING = "/missing-program-xyz"
 _LONG_MISSING = "/" + "/".join(["d" * 200] * 15)
 _NEVER_SAVED = 1_000_000
@@ -1086,7 +1105,7 @@ _NEVER_SAVED = 1_000_000
         (["/etc/passwd"], 126, 32, "Stderr:\n/etc/passwd: Permission denied\n"),
     ],
 )
-async def test_a_cli_call_reads_saved_output_from_its_named_worker(
+async def test_a_cli_call_reads_saved_output_from_its_named_worker(  # noqa: PLR0915 - Capture through worker and CLI.
     runtime_paths: RuntimePaths,
     backend: _FakeBackend,
     tmp_path: Path,
@@ -1103,8 +1122,8 @@ async def test_a_cli_call_reads_saved_output_from_its_named_worker(
     from mindroom.agent_cli.session import CliTurnOwner  # noqa: PLC0415
     from mindroom.agent_cli.shell_contract import AgentCliShellEnv  # noqa: PLC0415
     from mindroom.tool_system.output_files import ToolOutputFilePolicy  # noqa: PLC0415
-    from tests.conftest import live_turn_tools_for_test  # noqa: PLC0415
     from tests.minimal_agent_fixtures import settled_receipt  # noqa: PLC0415
+    from tests.support.turn_inputs import live_turn_tools_for_test  # noqa: PLC0415
     from tests.test_agent_tool_calls import _catalog, _toolkit  # noqa: PLC0415
 
     worker_paths = resolve_primary_runtime_paths(
@@ -1158,9 +1177,9 @@ async def test_a_cli_call_reads_saved_output_from_its_named_worker(
         output_file_policy=ToolOutputFilePolicy(workspace_root=tmp_path, auto_save_threshold_bytes=threshold),
     )
     owner.shell_env = AgentCliShellEnv("http://127.0.0.1:9", "test-grant")
-    async with execution_resources(response=True), owner._window("driver"):
+    async with execution_resources(response=True), owner._window("driver") as window:
         queued = await owner.operation(
-            window="driver",
+            window=window,
             operation=ToolCallOperation(
                 operation="tools.call",
                 call_id=uuid4(),
@@ -1178,11 +1197,20 @@ async def test_a_cli_call_reads_saved_output_from_its_named_worker(
     if saved_path is not None:
         saved_to = outcome["mindroom_tool_output"]
         assert saved_to["path"] == saved_path
+        assert saved_to.get("exit_code") == (exit_code or None)
+        assert saved_to["preview_position"] == "tail"
         outcome = saved_to["preview"]
     header, _, body = outcome.partition("\n")
     assert header == "[worker: shard, started]"
-    assert body.startswith(f"Exit code {exit_code}\n") is bool(exit_code)
-    assert printed.strip() in body
+    exit_header = f"Exit code {exit_code}\n"
+    if saved_path is None:
+        assert body.startswith(exit_header) is bool(exit_code)
+        assert printed.strip() in body
+    else:
+        assert len(body.encode()) <= threshold
+        if exit_code and len(exit_header) <= threshold:
+            assert body.startswith(exit_header)
+        assert printed.rstrip().endswith(body.rsplit("\n", 1)[-1].lstrip())
 
 
 @pytest.mark.asyncio
@@ -1207,8 +1235,8 @@ async def test_cli_catalog_explains_why_named_workers_are_not_offered(
     from mindroom.agent_cli.shell_contract import AgentCliShellEnv  # noqa: PLC0415
     from mindroom.tool_system.output_files import ToolOutputFilePolicy  # noqa: PLC0415
     from mindroom.tool_system.tool_access import ToolKey  # noqa: PLC0415
-    from tests.conftest import live_turn_tools_for_test  # noqa: PLC0415
     from tests.minimal_agent_fixtures import settled_receipt  # noqa: PLC0415
+    from tests.support.turn_inputs import live_turn_tools_for_test  # noqa: PLC0415
     from tests.test_agent_tool_calls import _catalog  # noqa: PLC0415
 
     config = Config(agents={"code": AgentConfig(display_name="Code", named_workers=named_workers, worker_scope=scope)})
@@ -1239,15 +1267,15 @@ async def test_cli_catalog_explains_why_named_workers_are_not_offered(
     )
     owner.shell_env = AgentCliShellEnv("http://127.0.0.1:9", "test-grant")
     try:
-        async with execution_resources(response=True), owner._window("driver"):
+        async with execution_resources(response=True), owner._window("driver") as window:
             queued = await owner.operation(
-                window="driver",
+                window=window,
                 operation=ToolCallOperation(
                     operation="tools.call",
                     call_id=uuid4(),
                     toolkit="shell",
                     function="run_shell_command",
-                    arguments={"args": ["true"], "timeout": 3600, "tail": 100} | hidden,
+                    arguments={"args": ["true"], "kill_after": 3600, "tail": 100} | hidden,
                 ),
             )
             receipt = await settled_receipt(owner, queued["call_id"])
@@ -1394,14 +1422,12 @@ def test_the_shell_offers_named_workers_only_to_an_agent_that_may_run_them(
 
     offered = set(function.parameters["properties"])
     assert ({"worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only"} <= offered) is enabled
-    assert {"args", "tail", "timeout", "workdir"} <= offered
+    assert {"args", "tail", "kill_after", "workdir"} <= offered
     description = function.description or ""
     assert ("mindroom-agent workers run" in description) is enabled
-    cold_start_note = (
-        "Cold pod startup counts toward the foreground `background_after` wait "
-        "(`timeout` applies inside the worker after boot)."
-    )
-    assert (cold_start_note in description) is enabled
+    assert ("`kill_after` applies inside the worker after boot" in description) is enabled
+    assert ("Cold pod startup counts toward `background_after`" in (function.managed_description or "")) is enabled
+    assert "background_after" not in description
 
 
 @pytest.mark.parametrize("named_workers", [0, 2])
@@ -1584,12 +1610,14 @@ async def test_a_named_launch_failure_saves_to_an_output_path_as_a_failed_comman
     launch_outcome = await call([_MISSING], worker="build", mindroom_output_path="launch.txt")
     assert isinstance(launch_outcome, ToolOutcome)
     assert launch_outcome.is_error
-    launch = json.loads(launch_outcome.content)
+    launch = launch_outcome.saved_output
+    assert launch is not None
     command = ["bash", "-c", f"echo '{said}' >&2; exit 127"]
     failed_outcome = await call(command, worker="build", mindroom_output_path="failed.txt")
     assert isinstance(failed_outcome, ToolOutcome)
     assert failed_outcome.is_error
-    failed = json.loads(failed_outcome.content)
+    failed = failed_outcome.saved_output
+    assert failed is not None
 
     assert launch["mindroom_tool_output"] == {**failed["mindroom_tool_output"], "path": "launch.txt"}
     assert launch["mindroom_tool_output"]["exit_code"] == 127
@@ -1856,7 +1884,7 @@ async def test_sandboxed_shell_proxy_strips_all_trust_surfaces_including_followu
 
     posts = _route_through(monkeypatch, backend)
     captured_lease_args: list[tuple[object, object]] = []
-    real_execute = sandbox_proxy_module.execute_worker_proxy_request
+    real_execute = execute_worker_proxy_request
 
     def _spy_execute(**kwargs: Any) -> object:  # noqa: ANN401
         captured_lease_args.append((kwargs["credentials_manager"], kwargs["worker_grantable_credentials"]))
@@ -2145,6 +2173,7 @@ async def test_sandboxed_writable_mount_dir_rewrites_saved_output_receipt_paths(
             "path": "scratch/job1/mindroom_tool_outputs/2026-11-23/followup.txt",
             "bytes": 128,
             "format": "text",
+            "worker": "[worker: sbx-rw]",
         },
     }
     assert nested_saved == {
@@ -2153,6 +2182,7 @@ async def test_sandboxed_writable_mount_dir_rewrites_saved_output_receipt_paths(
             "path": "mindroom_tool_outputs/mindroom_tool_outputs/2026-11-23/nested.txt",
             "bytes": 64,
             "format": "text",
+            "worker": "[worker: sbx-nested, started]",
         },
     }
     assert (agent_workspace / auto_saved["mindroom_tool_output"]["path"]).read_text(

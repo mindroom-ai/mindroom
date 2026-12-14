@@ -36,12 +36,19 @@ from mindroom.llm.events import ReportedCall
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.response_turn import ResponseTurnContext
 from mindroom.runtime_state import clear_api_server_address, set_api_server_address
+from mindroom.tool_jobs.results import read_result_payload
 from mindroom.tool_jobs.runtime import JobSpec
 from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.toolkits import toolkit_function
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
-from tests.delegation_helpers import ScriptedAgents, _delegate_runtime_context, default_delegation_executor
+from mindroom.workers.runtime import idle_worker_cleanup_owner
+from tests.delegation_helpers import (
+    ScriptedAgents,
+    _delegate_runtime_context,
+    default_delegation_executor,
+    direct_failure_text,
+)
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
 from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a pytest fixture
@@ -103,6 +110,7 @@ def _live_context(config: Config, paths: RuntimePaths) -> ToolRuntimeContext:
         # The parent's reply target stays on the child's runtime for its Matrix tools.
         target=replace(context.target, reply_to_event_id="$parent-reply"),
         orchestrator=SimpleNamespace(
+            config=config,
             agent_cli_registry=TurnToolRegistry(),
             budgets=BudgetMonitor(runtime_paths=paths, config_provider=lambda: config),
         ),
@@ -140,7 +148,8 @@ async def _delegate(
     The native call's result is what the leader's next request answers the call with.
     """
     if leader is None:
-        return await toolkit.functions[tool_name](**arguments)
+        result = await toolkit.functions[tool_name](**arguments)
+        return result if isinstance(result, str) else direct_failure_text(result)
     call_id = f"{tool_name}-call-{len(leader.requests)}"
     leader.turns.extend([calls(tool_call(tool_name, call_id, **arguments)), answer("Parent done")])
     result = await ai.ai_response(
@@ -175,13 +184,13 @@ def test_authoring_guidance_mentions_minimal_only_when_offered(tmp_path: Path) -
 
     def guidance() -> str:
         toolkit = DelegateTools("helper", _paths(tmp_path, {}), config, _workspace(tmp_path, "helper"))
-        return _run_subagent(toolkit).description or ""
+        return _run_subagent(toolkit).parameters["properties"]["profile"]["description"]
 
     # A local shell calls back through the running API, which this test starts only below.
-    assert "minimal=true" not in guidance()
+    assert "Explicit model overrides." in guidance()
     set_api_server_address("0.0.0.0", 8765)  # noqa: S104 - the default bind address
     try:
-        assert "minimal=true" in guidance()
+        assert "Explicit model or minimal=true overrides." in guidance()
     finally:
         clear_api_server_address()
 
@@ -192,9 +201,8 @@ def test_minimal_option_is_advertised_only_for_capable_subagents(tmp_path: Path)
 
     def offered(toolkit: DelegateTools) -> bool:
         function = _run_subagent(toolkit)
-        has_option = "minimal" in function.parameters["properties"]
-        assert has_option == ("minimal mode" in (function.description or ""))
-        return has_option
+        assert "short prompt" not in (function.description or "")
+        return "minimal" in function.parameters["properties"]
 
     # A local shell calls back through the running API, which this test starts only below.
     unready = DelegateTools("leader", _paths(tmp_path, {}), config, _workspace(tmp_path, "leader"))
@@ -207,9 +215,9 @@ def test_minimal_option_is_advertised_only_for_capable_subagents(tmp_path: Path)
             config,
             _workspace(tmp_path, "leader"),
         )
-        description = _run_subagent(ready).description or ""
-        assert "Subagents that support minimal mode: helper." in description
-        assert "not important in its system prompt" in description
+        description = _run_subagent(ready).parameters["properties"]["minimal"]["description"]
+        assert description.startswith("Supported targets: helper: short prompt + one Bash tool")
+        assert description.endswith("Use standard mode for approvals or full role/docs.")
         # Hiding the option must not change the schema other callers receive.
         assert offered(ready)
         # A local shell needs only the running API.
@@ -242,6 +250,27 @@ def test_minimal_option_is_advertised_only_for_capable_subagents(tmp_path: Path)
         assert not offered(gated_tools)
     finally:
         clear_api_server_address()
+
+
+def test_sandbox_only_minimal_guidance_does_not_override_profile(tmp_path: Path) -> None:
+    """A Matrix sandbox offers Bash-only minimal mode even when standard children cannot run it."""
+    config = _config(helper_tools=[])
+    leader = config.agents["leader"]
+    leader.delegate_to.append("leader")
+    leader.dedicated_subagent_workers = True
+    paths = _paths(
+        tmp_path,
+        {
+            **_CLI_DEPLOYMENT_ENV,
+            "MINDROOM_WORKER_BACKEND": "kubernetes",
+            "MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS": "30",
+        },
+    )
+    with idle_worker_cleanup_owner():
+        toolkit = DelegateTools("leader", paths, config, _workspace(tmp_path, "leader"), execution_identity=_identity())
+        properties = _run_subagent(toolkit).parameters["properties"]
+    assert properties["minimal"]["description"] == "With sandbox=true: Bash-only sandbox."
+    assert properties["profile"]["description"].endswith("Explicit model overrides.")
 
 
 @pytest.mark.asyncio
@@ -312,15 +341,15 @@ async def test_minimal_subagent_requests_only_bash_and_follow_ups_keep_its_mode(
     entity_ids(config, paths)
     identity = _identity()
     live = _live_context(config, paths)
-    listings: list[str] = []
+    listings: list[set[str]] = []
 
-    async def run_shell_command(args: str, timeout: int = 120, tail: int = 100) -> str:  # noqa: ARG001, ASYNC109
+    async def run_shell_command(args: str, kill_after: int = 120, tail: int = 100) -> str:  # noqa: ARG001
         assert args == "mindroom-agent tools list"
         listing = await shell_cli_owner(live.orchestrator.agent_cli_registry).operation(
             window=cli_window(),
             operation=ToolListOperation(operation="tools.list"),
         )
-        listings.append(str(listing))
+        listings.append({item["function"] for item in listing["items"]})
         return str(listing)
 
     child = ScriptedModel(
@@ -380,7 +409,7 @@ async def test_minimal_subagent_requests_only_bash_and_follow_ups_keep_its_mode(
         assert "mindroom-agent" in system
     assert len(listings) == 2
     # Native callers support approval, but a minimal child must never pause for it.
-    assert all("calculate" in listing and "sleep" not in listing for listing in listings), listings
+    assert all("calculate" in names and "sleep" not in names for names in listings), listings
 
 
 @pytest.mark.asyncio
@@ -401,7 +430,8 @@ async def test_a_minimal_subagent_started_after_a_reload_runs_its_bash(
     its base is: an overlay built before a reload leaves a child whose tools that reload revokes.
     """
     config = _config(helper_tools=["shell"])
-    snapshot = config.model_copy(update={"timezone": "Europe/Amsterdam"})
+    snapshot = config.model_copy(deep=True)
+    _add_reranker(snapshot)
     paths = _paths(tmp_path, _CLI_DEPLOYMENT_ENV)
     entity_ids(config, paths)
     identity = _identity()
@@ -409,7 +439,7 @@ async def test_a_minimal_subagent_started_after_a_reload_runs_its_bash(
     live = replace(_live_context(snapshot, paths), config_provider=lambda: config)
     listings: list[str] = []
 
-    async def run_shell_command(args: str, timeout: int = 120, tail: int = 100) -> str:  # noqa: ARG001, ASYNC109
+    async def run_shell_command(args: str, kill_after: int = 120, tail: int = 100) -> str:  # noqa: ARG001
         assert args == "mindroom-agent tools list"
         listing = await shell_cli_owner(live.orchestrator.agent_cli_registry).operation(
             window=cli_window(),
@@ -565,7 +595,7 @@ async def _run_minimal_turn_through_a_reload(
 
     monkeypatch.setattr(PreparedAgentToolCatalog, "bind", bind_through_a_reload)
 
-    async def run_shell_command(args: str, timeout: int = 120, tail: int = 100) -> str:  # noqa: ARG001, ASYNC109
+    async def run_shell_command(args: str, kill_after: int = 120, tail: int = 100) -> str:  # noqa: ARG001
         owner = shell_cli_owner(live.orchestrator.agent_cli_registry)
         ran_under.append(owner.catalog.runtime_context.config)
         reload_once("before_cli_call")
@@ -642,7 +672,7 @@ async def _run_minimal_turn_through_a_reload(
 
 
 async def _run_subagent_job(tmp_path: Path, config: Config, paths: RuntimePaths, owner: ToolExecutionIdentity) -> str:
-    """Run a minimal `helper` child of ``owner`` as the subagent job a managed call starts, and return its outcome."""
+    """Run a minimal `helper` child as a managed job and return its full parent-facing result."""
     child_turn = prepare_child_turn(
         "leader",
         "helper",
@@ -676,10 +706,12 @@ async def _run_subagent_job(tmp_path: Path, config: Config, paths: RuntimePaths,
         _job, claim = await admit_delegation_spec(runtime, child_turn, spec, owner=owner)
         await runtime.release_wait(child_turn.delegation_id, claim)
         waited = await asyncio.wait_for(runtime.wait(child_turn.delegation_id, owner=owner, depth=0), JOB_TEST_TIMEOUT)
+        payload = await read_result_payload(runtime, waited.job)
         await runtime.release_wait(child_turn.delegation_id, waited.claim)
     finally:
         await runtime.shutdown()
-    return f"{waited.job.status}: {waited.job.result}"
+    assert isinstance(payload.value, str)
+    return payload.value
 
 
 @pytest.mark.asyncio
@@ -697,12 +729,16 @@ async def test_a_reload_stops_a_minimal_subagent_at_its_refused_call_and_a_follo
 
     # The refused call never ran, and the model was asked nothing after the batch that held it.
     assert run.ran_under[0] is not run.reloaded[0]
-    assert "Child answer" not in run.result, run.result
-    assert _RELOAD_STOPPED in run.result, run.result
+    outcome = json.loads(run.result)
+    assert outcome["runtime"]["status"] == "failed"
+    assert outcome["runtime"]["stop_reason"] == "config_reload"
+    assert "Child answer" not in outcome["result"], outcome
+    assert _RELOAD_STOPPED in outcome["result"], outcome
     receipt = run.receipt()
     subagent_id = receipt["subagent_id"]
     assert (
-        f'Resume this subagent with continue_subagent(subagent_id="{subagent_id}", message="continue").' in run.result
+        f'Resume this subagent with continue_subagent(subagent_id="{subagent_id}", message="continue").'
+        in outcome["result"]
     )
     # The follow-up is a new turn under the reloaded config: its Bash runs, after the stopped turn's history.
     assert run.resumed is not None
@@ -734,8 +770,9 @@ async def test_a_minimal_subagent_a_reload_stopped_settles_failed_with_how_to_re
     assert receipt["status"] == "failed", receipt
     assert _RELOAD_STOPPED in str(receipt["result"]), receipt
     assert f'continue_subagent(subagent_id="{receipt["subagent_id"]}"' in str(receipt["result"]), receipt
-    if via == "job":
-        assert run.result.startswith("failed: "), run.result
+    outcome = json.loads(run.result)
+    assert outcome["runtime"]["status"] == "failed"
+    assert str(receipt["result"]) in outcome["result"]
 
 
 @pytest.mark.asyncio
@@ -920,7 +957,7 @@ async def test_minimal_delegation_through_cli_records_parents_and_stops_at_depth
     live = _live_context(config, paths)
     receipts = {}
 
-    async def run_shell_command(args: str, timeout: int = 120, tail: int = 100) -> str:  # noqa: ARG001, ASYNC109
+    async def run_shell_command(args: str, kill_after: int = 120, tail: int = 100) -> str:  # noqa: ARG001
         owner = shell_cli_owner(live.orchestrator.agent_cli_registry)
         name = owner.owner.execution_identity.agent_name
         call_id = uuid4()
@@ -988,14 +1025,18 @@ async def test_child_snapshot_without_mode_continues_in_standard_mode(
     )
 
     with tool_runtime_context(_live_context(config, paths)):
-        assert "Answer 0" in await toolkit.run_subagent(task="Report", agent_name="helper")
+        first = await toolkit.run_subagent(task="Report", agent_name="helper")
+        assert isinstance(first, str)
+        assert "Answer 0" in first
         handle = next((paths.storage_root / "subagent_sessions").glob("*.json"))
         payload = json.loads(handle.read_text())
         del payload["child"]["agent_mode"]
         handle.write_text(json.dumps(payload))
         await migrate_subagent_sessions(paths)
         assert json.loads(handle.read_text())["child"]["agent_mode"] == "standard"
-        assert "Answer 1" in await toolkit.continue_subagent(payload["child"]["subagent_id"], "More")
+        follow_up = await toolkit.continue_subagent(payload["child"]["subagent_id"], "More")
+        assert isinstance(follow_up, str)
+        assert "Answer 1" in follow_up
 
     assert "bash" not in offered_tools(child.requests[1])
     assert "run_shell_command" in offered_tools(child.requests[1])
@@ -1049,6 +1090,7 @@ async def test_minimal_child_auto_backgrounds_untimed_bash_and_cleans_up_on_fini
     with tool_runtime_context(_live_context(config, paths)):
         result = await toolkit.run_subagent(task="Run slow work", agent_name="helper", minimal=True)
 
+    assert isinstance(result, str)
     assert "Child done" in result
     pid, rel_log = _extract_background_pid_and_log(child.requests[1].messages)
     assert live_pid == [pid]

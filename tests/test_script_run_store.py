@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -28,6 +29,7 @@ from mindroom.script_runs.store import (
     ScriptRunStore,
     ScriptRunStoreError,
 )
+from mindroom.turn_restrictions import _MALFORMED_TURN_RESTRICTIONS, AUTOMATION_WRITE_CAPABILITY, TurnRestrictions
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -95,6 +97,32 @@ def test_run_store_claims_one_logical_call_once(runtime_paths: RuntimePaths) -> 
     assert duplicate.created is False
     assert duplicate.call.call_id == first.call.call_id
     assert len(store.pending_calls(run.run_id)) == 1
+
+
+@pytest.mark.parametrize("legacy_hook", [None, "event_source:github:gh"], ids=["before-watch", "github-watch"])
+def test_run_store_migrates_turn_restrictions(runtime_paths: RuntimePaths, legacy_hook: str | None) -> None:
+    """Legacy watch rows recover without a scope, and new policies round-trip through the upgraded database."""
+    legacy = ScriptRunStore(runtime_paths)
+    legacy.create_run(_new_run())
+    with closing(sqlite3.connect(legacy.database_path)) as connection, connection:
+        connection.execute("ALTER TABLE script_runs DROP COLUMN turn_restrictions_json")
+        if legacy_hook is not None:
+            connection.execute("ALTER TABLE script_runs ADD COLUMN hook_source TEXT")
+            connection.execute("UPDATE script_runs SET hook_source = ?", (legacy_hook,))
+
+    migrated = ScriptRunStore(runtime_paths)
+    watch_denials = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}))
+    assert migrated.get_run("run-1").turn_restrictions == (watch_denials if legacy_hook else TurnRestrictions())
+    watch = replace(_new_run(), run_id="watch", turn_restrictions=watch_denials)
+    migrated.create_run(watch)
+    assert ScriptRunStore(runtime_paths).get_run(watch.run_id).turn_restrictions == watch_denials
+
+    with closing(sqlite3.connect(legacy.database_path)) as connection, connection:
+        assert connection.execute(
+            "SELECT turn_restrictions_json FROM script_runs WHERE run_id = 'run-1'",
+        ).fetchone() == (None,)
+        connection.execute("UPDATE script_runs SET turn_restrictions_json = 'null' WHERE run_id = 'run-1'")
+    assert migrated.get_run("run-1").turn_restrictions == _MALFORMED_TURN_RESTRICTIONS
 
 
 def test_run_store_migrates_existing_table_for_resource_snapshots(runtime_paths: RuntimePaths) -> None:
@@ -334,13 +362,14 @@ def test_run_store_migrates_existing_table_without_workflow_run_id(runtime_paths
     assert (reopened.workflow_run_id, reopened.entry) == ("wf-" + "a" * 32, "workflow")
 
 
-def test_run_store_migrates_existing_call_table_without_effect_columns(runtime_paths: RuntimePaths) -> None:
-    """A database from before workflows gains both call columns; an old claim reads as never proven to have run."""
+def test_run_store_migrates_existing_run_and_call_columns_on_open(runtime_paths: RuntimePaths) -> None:
+    """The primary opens both legacy tables together; an old claim reads as never proven to have run."""
     store = ScriptRunStore(runtime_paths)
     store.create_run(_new_run())
     _claim(store)
-    connection = sqlite3.connect(runtime_paths.control_state_root / "script_runs" / "script_runs.sqlite3")
+    connection = sqlite3.connect(store.database_path)
     try:
+        connection.execute("ALTER TABLE script_runs DROP COLUMN workflow_run_id")
         connection.execute("ALTER TABLE script_calls DROP COLUMN effect_started_at")
         connection.execute("ALTER TABLE script_calls DROP COLUMN metadata_json")
         connection.commit()
@@ -348,6 +377,7 @@ def test_run_store_migrates_existing_call_table_without_effect_columns(runtime_p
         connection.close()
 
     store = ScriptRunStore(runtime_paths)
+    assert store.get_run("run-1").workflow_run_id is None
     old = store.get_call("run-1", "call-1")
     store.mark_call_effect_started("run-1", "call-1")
     store.publish_call_result(

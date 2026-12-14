@@ -4,17 +4,18 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager, nullcontext, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from mindroom.authorization import is_sender_allowed_for_entity_replies_in_room
 from mindroom.constants import ATTACHMENT_IDS_KEY
-from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.matrix.typing import typing_indicator
 from mindroom.mid_turn import MidTurnMode
+from mindroom.owner_run_options import OwnerRun, owner_run_invocation
 from mindroom.response_sources import ResponseSources
+from mindroom.turn_record import SourceDisposition
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
@@ -22,35 +23,44 @@ if TYPE_CHECKING:
     import nio
 
     from mindroom.active_runs import ActiveRunPublisher
+    from mindroom.agent_modes import AgentMode
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
     from mindroom.config.main import Config
     from mindroom.config.participation import ParticipationConfig
     from mindroom.constants import RuntimePaths
     from mindroom.contacts.store import ContactRecord, SideName
     from mindroom.dispatch_source import ScheduledHistoryBudget
-    from mindroom.hooks import EnrichmentItem, MessageEnvelope
+    from mindroom.hooks.context import MessageEnvelope
+    from mindroom.hooks.types import EnrichmentItem
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.media_inputs import MediaInputs
     from mindroom.participation import ParticipationGate
     from mindroom.response_lifecycle import QueuedHumanNoticeReservation
     from mindroom.response_payload_preparation import ResponsePayloadPreparation
-    from mindroom.skill_learning.capture import SkillReviewCapture
     from mindroom.timing import DispatchPipelineTiming
-    from mindroom.tool_jobs.conversation import ConversationKey
+    from mindroom.tool_jobs.conversation_key import ConversationKey
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.turn_store import SourcePreparation
 
+__all__ = [
+    "PreparedResponseRuntime",
+    "ResponseRequest",
+    "correlation_id_for_request",
+    "merge_response_extra_content",
+    "reply_authorization_entity_names",
+    "requester_remains_authorized",
+    "response_typing_indicator",
+]
+
 
 def merge_response_extra_content(
-    extra_content: dict[str, Any] | None,
+    extra_content: Mapping[str, Any] | None,
     attachment_ids: Sequence[str] | None,
 ) -> dict[str, Any] | None:
-    """Merge optional attachment IDs into response metadata."""
+    """Return completed response metadata with optional attachment IDs, without modifying the input."""
     if not attachment_ids:
-        return extra_content
-    merged = extra_content if extra_content is not None else {}
-    merged[ATTACHMENT_IDS_KEY] = list(attachment_ids)
-    return merged
+        return dict(extra_content) if extra_content is not None else None
+    return {**(extra_content or {}), ATTACHMENT_IDS_KEY: list(attachment_ids)}
 
 
 def reply_authorization_entity_names(
@@ -95,6 +105,10 @@ class ResponseRequest:
     response_envelope: MessageEnvelope
     sources: ResponseSources
     participation: ParticipationConfig | None = None
+    disposition: SourceDisposition | None = None
+    mention_names: tuple[str, ...] = ()
+    goal_open: bool = False
+    recovered_owner_run: OwnerRun | None = None
     # Runs once ``participation`` approves this reply, before it shows anything.
     on_participation_approved: Callable[[], Awaitable[None]] | None = None
     member_display_names: Mapping[str, str] = field(default_factory=dict)
@@ -109,6 +123,7 @@ class ResponseRequest:
     interactive_span_id: str | None = None
     # Set for a follow-up: the conversation whose ended background jobs it reports in a new reply.
     follow_up_key: ConversationKey | None = None
+    follow_up_prompt_folded: bool = False
     user_id: str | None = None
     media: MediaInputs | None = None
     attachment_ids: tuple[str, ...] | None = None
@@ -116,6 +131,7 @@ class ResponseRequest:
     # The turn's own ID, which its hooks and tool calls carry; unlike the correlation ID, no other turn shares it.
     turn_id: str = field(default_factory=lambda: uuid4().hex)
     matrix_run_metadata: Mapping[str, Any] | None = None
+    recovered_model_calls: int = 0
     participating_agent_names: tuple[str, ...] = ()
     transient_enrichment_items: tuple[EnrichmentItem, ...] = ()
     system_enrichment_items: tuple[EnrichmentItem, ...] = ()
@@ -125,11 +141,19 @@ class ResponseRequest:
     # The person's messages a route names, which the prompt holds: the thread's copy of each is no history beside it.
     prompt_source_event_ids: tuple[str, ...] = ()
     scheduled_model: str | None = None
+    # Audit attribution for a silent wake or an eligible visible automation's no-report answer.
+    silent_schedule: dict[str, str] | None = None
     payload_preparation: ResponsePayloadPreparation | None = None
+    # A threaded question supplies history even if the selection's reply is delivered at room level.
+    selection_thread_id: str | None = None
     current_timestamp_ms: float | None = None
     current_prompt_is_structured: bool = False
     mid_turn_mode: MidTurnMode = MidTurnMode.AUTO
-    # Runs once the response holds its conversation's lock, so its dispatcher knows the turn left the lane.
+    # Override which events show that this response waits, without changing which sources it owns.
+    visible_event_ids: tuple[str, ...] | None = None
+    # Room-scope dispatch can leave the batching lane once the runner acquires or queues on the thread lock.
+    on_lifecycle_reserved: Callable[[], None] | None = None
+    # A lane that plans turns in one conversation waits until the response holds the lock and passes authorization.
     on_lifecycle_lock_acquired: Callable[[], None] | None = None
     # This turn's own queued-human notices, held across pre-lock dispatch until the conversation lock is acquired
     # (or released on early failure/cancellation before lock acquisition).
@@ -149,6 +173,8 @@ class ResponseRequest:
     # When the turn was requested, before its run started; budgets date the reply's cost by it.
     requested_at: datetime = field(default_factory=lambda: datetime.now(UTC), compare=False)
 
+    rerun_of_event_id: str | None = None
+
     def __post_init__(self) -> None:
         """Require the envelope to name the source driving this response."""
         if not isinstance(self.sources, ResponseSources):
@@ -157,6 +183,36 @@ class ResponseRequest:
         if self.sources.pending_event_ids[0] != self.response_envelope.source_event_id:
             message = "ResponseRequest first pending event must equal the envelope source event"
             raise ValueError(message)
+
+    @property
+    def requires_model_loop(self) -> bool:
+        """Whether this reply must use the model loop rather than a saved workflow."""
+        return (
+            self.owner_run is not None
+            or self.disposition in {SourceDisposition.GOAL, SourceDisposition.GOAL_RESUME}
+            or self.response_envelope.origin.restrictions.no_tools
+        )
+
+    @property
+    def can_refresh_route(self) -> bool:
+        """A routed payload still needs to select its authorized revision under the lock."""
+        return self.payload_preparation is not None and bool(self.prompt_source_event_ids)
+
+    @property
+    def owner_run_invocation(self) -> str:
+        """Name the exact turn that may start or recover an owner run."""
+        sources = self.sources
+        if self.edit_regeneration and self.disposition is SourceDisposition.GOAL:
+            # An edit has its own pending event, but revises the original delivery's objective.
+            sources = replace(sources, pending_event_ids=sources.logical_source_event_ids)
+        return owner_run_invocation(sources.delivery_id, self.matrix_run_metadata)
+
+    @property
+    def owner_run(self) -> OwnerRun | None:
+        """Return the authorized projection only when it matches this invocation."""
+        if self.recovered_owner_run is not None and self.recovered_owner_run.invocation == self.owner_run_invocation:
+            return self.recovered_owner_run
+        return None
 
     @property
     def room_id(self) -> str:
@@ -174,9 +230,23 @@ class ResponseRequest:
         return self.response_envelope.target.resolved_thread_id
 
     @property
+    def has_media(self) -> bool:
+        """Count prepared media as well as any deferred attachment registration."""
+        return bool(
+            self.attachment_ids
+            or (self.media is not None and self.media.has_any())
+            or (self.payload_preparation is not None and self.payload_preparation.payload_inputs.has_media),
+        )
+
+    @property
     def quiet(self) -> bool:
-        """Return whether the turn shows no placeholder, stream, or typing: a silent schedule's or a contact turn's."""
-        return self.response_envelope.source_kind == SILENT_SCHEDULE_SOURCE_KIND or self.contact is not None
+        """Return whether the turn shows no placeholder, stream, or typing: a silent wake or a contact turn."""
+        return self.response_envelope.origin.silent or self.contact is not None
+
+    @property
+    def collect_reply(self) -> bool:
+        """Hold reply publication until the final answer, without changing typing or tool policy."""
+        return self.quiet or self.silent_schedule is not None
 
 
 def correlation_id_for_request(request: ResponseRequest) -> str:
@@ -215,10 +285,9 @@ async def response_typing_indicator(
     """Expose typing only for a response whose progress may be visible, which a quiet one's never is.
 
     A contact turn, quiet as it is, sends ``contact_receipt`` instead, once its participation lets it become visible,
-    unless it runs a silent schedule, whose hidden trigger nobody waits on.
+    unless it runs from a silent wake, whose hidden trigger nobody waits on.
     """
-    silent_schedule = request.response_envelope.source_kind == SILENT_SCHEDULE_SOURCE_KIND
-    if silent_schedule or (request.quiet and contact_receipt is None):
+    if request.response_envelope.origin.silent or (request.quiet and contact_receipt is None):
         yield
         return
 
@@ -277,4 +346,5 @@ class PreparedResponseRuntime:
     tool_context: ToolRuntimeContext
     participation: ParticipationGate | None = None
     budget_fallback_from: str | None = None
-    skill_review_capture: SkillReviewCapture | None = None
+    planned_agent_mode: AgentMode | None = None
+    routing_metadata: dict[str, Any] | None = None

@@ -16,8 +16,6 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
 __all__ = [
-    "ACCOUNT_LOOKUP_TIMEOUT_SECONDS",
-    "GRAPH_ME_URL",
     "microsoft_oauth_provider",
     "microsoft_oauth_providers",
     "microsoft_token_url",
@@ -25,8 +23,8 @@ __all__ = [
 
 _CLIENT_CONFIG_SERVICE = "microsoft_oauth_client"
 _TENANT_ENV = "MICROSOFT_TENANT_ID"
-GRAPH_ME_URL = "https://graph.microsoft.com/v1.0/me"
-ACCOUNT_LOOKUP_TIMEOUT_SECONDS = 5.0
+_GRAPH_ME_URL = "https://graph.microsoft.com/v1.0/me"
+_ACCOUNT_LOOKUP_TIMEOUT_SECONDS = 5.0
 _DEFAULT_TENANT = "organizations"
 # Every provider labels the account through /me and keeps a refresh token.
 _IDENTITY_SCOPES = ("User.Read", "offline_access")
@@ -149,7 +147,7 @@ async def _microsoft_runtime_endpoints(provider: OAuthProvider, runtime_paths: R
 
 def _account_lookup_client() -> httpx.Client:
     """Build the client for the account lookup; it never follows a redirect, so the token goes to one URL only."""
-    return httpx.Client(timeout=ACCOUNT_LOOKUP_TIMEOUT_SECONDS, follow_redirects=False)
+    return httpx.Client(timeout=_ACCOUNT_LOOKUP_TIMEOUT_SECONDS, follow_redirects=False)
 
 
 def _microsoft_account_claims(token_data: Mapping[str, Any]) -> dict[str, Any]:
@@ -164,7 +162,7 @@ def _microsoft_account_claims(token_data: Mapping[str, Any]) -> dict[str, Any]:
         return {}
     with _account_lookup_client() as client:
         response = client.get(
-            GRAPH_ME_URL,
+            _GRAPH_ME_URL,
             params={"$select": "mail,userPrincipalName"},
             headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
         )

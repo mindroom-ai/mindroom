@@ -7,9 +7,10 @@ MindRoom itself never imports this module.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from functools import partial
 from itertools import count
@@ -35,7 +36,29 @@ from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.constants import resolve_runtime_paths
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
 from mindroom.entity_resolution import persist_offline_entity_accounts, prepared_entity_names_by_user_id
-from mindroom.hooks import (
+from mindroom.hooks.context import (
+    AfterResponseContext,
+    BeforeResponseContext,
+    CancelledResponseContext,
+    CancelledResponseInfo,
+    FinalResponseDraft,
+    FinalResponseTransformContext,
+    HookBindings,
+    MessageEnrichContext,
+    MessageEnvelope,
+    MessageReceivedContext,
+    ResponseDraft,
+    ResponseResult,
+    SystemEnrichContext,
+)
+from mindroom.hooks.execution import emit, emit_collect, emit_final_response_transform, emit_transform
+from mindroom.hooks.registry import HookRegistryState
+from mindroom.hooks.state import (
+    build_hook_room_state_events_querier,
+    build_hook_room_state_querier,
+    build_hook_room_state_snapshot_querier,
+)
+from mindroom.hooks.types import (
     BUILTIN_EVENT_NAMES,
     EVENT_MESSAGE_AFTER_RESPONSE,
     EVENT_MESSAGE_BEFORE_RESPONSE,
@@ -44,31 +67,13 @@ from mindroom.hooks import (
     EVENT_MESSAGE_FINAL_RESPONSE_TRANSFORM,
     EVENT_MESSAGE_RECEIVED,
     EVENT_SYSTEM_ENRICH,
-    AfterResponseContext,
-    BeforeResponseContext,
-    CancelledResponseContext,
-    CancelledResponseInfo,
-    FinalResponseDraft,
-    FinalResponseTransformContext,
-    HookBindings,
-    HookRegistryState,
-    MessageEnrichContext,
-    MessageEnvelope,
-    MessageReceivedContext,
-    ResponseDraft,
-    ResponseResult,
-    SystemEnrichContext,
-    build_hook_room_state_querier,
-    emit,
-    emit_collect,
-    emit_final_response_transform,
-    emit_transform,
     validate_event_name,
 )
 from mindroom.matrix.rooms import is_dm_room
 from mindroom.matrix.state import update_matrix_state
 from mindroom.mcp_gateway.toolkits import run_toolkit_operation
 from mindroom.mcp_gateway.tools import may_need_approval
+from mindroom.memory.runtime import bind_memory, retire_memory
 from mindroom.message_target import MessageTarget
 from mindroom.orchestration.plugin_http_runtime import bind_room_members
 from mindroom.requester_identity import is_human_requester_id, resolve_human_requester_alias
@@ -76,14 +81,26 @@ from mindroom.room_steward import membership_observers
 from mindroom.runtime_env_policy import COMPUTER_ALLOWED_ORIGINS_ENV
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.invocation import CallResult, ToolCallContext, run_tool_call
-from mindroom.tool_system.plugins import config_plugins, dispose_plugins, prepare_plugins, publish_plugins
-from mindroom.tool_system.runtime_context import ToolRuntimeContext, emit_custom_event, tool_runtime_context
+from mindroom.tool_system.plugins import (
+    ConfigPlugins,
+    config_plugins,
+    dispose_plugins,
+    prepare_plugins,
+    publish_plugins,
+)
+from mindroom.tool_system.runtime_context import (
+    ToolRuntimeContext,
+    custom_event_scope,
+    emit_custom_event,
+    tool_runtime_context,
+)
+from mindroom.tool_system.tool_calls import aclose_tool_call_logs
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.toolkits import toolkit_function
 from mindroom.turn_origin import classify_turn_origin
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 
     from anyio.from_thread import BlockingPortal
     from starlette.testclient import WebSocketTestSession
@@ -92,7 +109,7 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.hooks import HookContext
+    from mindroom.hooks.context import HookContext
     from mindroom.matrix.conversation_reads import ConversationReader
     from mindroom.matrix.relation_lookup import RelationLookup
     from mindroom.tool_system.authoring import Toolkit
@@ -101,6 +118,7 @@ __all__ = ["LoadedPlugin", "Room", "SentMessage", "TurnRefused", "load_plugin"]
 
 # The origin a plugin's websocket clients connect from; `load_plugin` allows it.
 _CLIENT_ORIGIN = "http://localhost"
+_STATE_SENDER = "@plugin-testing-state:localhost"
 
 # Each message event a turn emits: its context, and for a response event the context field and type that hold the envelope.
 _TURN_EVENTS: dict[str, tuple[Callable[..., HookContext], tuple[str, Callable[..., object]] | None]] = {
@@ -148,19 +166,40 @@ class Room:
     sent: list[SentMessage] = field(default_factory=list)
 
 
-def _state_events(room: Room) -> list[dict[str, Any]]:
+def _state_events(room: Room, reader_id: str | None = None) -> list[dict[str, Any]]:
     """Return the room's state as a homeserver lists it, each member joined since the epoch."""
     events: list[tuple[str, str, Mapping[str, Any]]] = [
         ("m.room.history_visibility", "", {"history_visibility": room.history_visibility}),
     ]
     if room.power_levels is not None:
         events.append(("m.room.power_levels", "", room.power_levels))
+    members = room.members
+    if reader_id is not None and reader_id not in members:
+        # The kit's transport-only reader is joined for its state reads, not part of the fixture roster.
+        members = {**members, reader_id: None}
     events.extend(
         ("m.room.member", user, {"membership": "join", "displayname": name, "is_direct": room.direct})
-        for user, name in room.members.items()
+        for user, name in members.items()
     )
     return [
-        {"type": kind, "state_key": key, "content": content, "origin_server_ts": 0} for kind, key, content in events
+        {
+            "type": "m.room.create",
+            "state_key": "",
+            "sender": _STATE_SENDER,
+            "event_id": "$plugin-testing-create",
+            "content": {"creator": _STATE_SENDER, "room_version": "10"},
+            "origin_server_ts": 0,
+        },
+        *(
+            {
+                "type": kind,
+                "state_key": key,
+                "sender": key if kind == "m.room.member" else _STATE_SENDER,
+                "content": content,
+                "origin_server_ts": 0,
+            }
+            for kind, key, content in events
+        ),
     ]
 
 
@@ -216,10 +255,18 @@ class LoadedPlugin:
         self._memberships = AgentReplyMembershipIndex()
         # Agents keep whether a room is direct for minutes, by their user ID and the room's.
         self._direct_user = f"@plugin-testing-{uuid4().hex}:localhost"
-        # The running bots: a reader of the kit's own, in every room and a member of none, and each agent, team or
-        # owner account a room lists among its members, in the rooms that list it.
+        # The running bots: a transport-only reader in every room, and each agent, team or owner account in the rooms
+        # that list it. Hooks query the fixture state without the transport account.
         self._bots: dict[str, AgentBot] = {}
         self._client = self._bot_client("", f"@plugin-testing-reader-{uuid4().hex}:localhost")
+        self._hook_client = cast(
+            "nio.AsyncClient",
+            _StandIn(
+                "Matrix client",
+                room_get_state=self._room_get_state,
+                room_get_state_event=self._room_get_state_event,
+            ),
+        )
         self._app = FastAPI()
         state = ensure_app_state(self._app)
         state.api_state = ApiState(threading.Lock(), ApiSnapshot(1, runtime_paths, runtime_config=config))
@@ -280,7 +327,7 @@ class LoadedPlugin:
         async def room_get_state(room_id: str) -> nio.RoomGetStateResponse | nio.RoomGetStateError:
             if room_id not in rooms:
                 return nio.RoomGetStateError("Not in this room", "M_FORBIDDEN")
-            return await self._room_get_state(room_id)
+            return await self._room_get_state(room_id, reader_id=user_id)
 
         async def room_get_state_event(
             room_id: str,
@@ -321,7 +368,7 @@ class LoadedPlugin:
                 config=self.config,
                 runtime_paths=self.runtime_paths,
                 hook_context=_StandIn("bot hooks", send_message=self._send),
-                admission_fence=nullcontext,
+                new_work_admission_fence=nullcontext,
             )
             self._bots[name] = cast("AgentBot", bot)
         return cast("nio.AsyncClient", self._bots[name].client)
@@ -351,6 +398,22 @@ class LoadedPlugin:
             if store.lookup(token) is not None:
                 self._portal.call(store.revoke, token)
 
+    async def _run_on_portal[T](self, fn: Callable[[], Awaitable[T]]) -> T:
+        # A BaseException such as pytest.skip would stop AnyIO's portal before provider teardown.
+        async def run() -> tuple[T, None] | tuple[None, BaseException]:
+            try:
+                result = await fn()
+            except asyncio.CancelledError:
+                raise
+            except BaseException as exc:
+                return None, exc
+            return result, None
+
+        result, error = await asyncio.wrap_future(self._portal.start_task_soon(run))
+        if error is not None:
+            raise error
+        return cast("T", result)
+
     async def call_tool(
         self,
         tool: str,
@@ -368,7 +431,21 @@ class LoadedPlugin:
         the plugins' ``tool:*`` hooks and inside the conversation ``current_plugin_context`` reads.
         """
         tool = canonical_tool_name(tool)
-        context = await self._turn_context(agent, sender, room, f"$message{next(self._event_ids)}")
+
+        async def run() -> CallResult:
+            context = await self._turn_context(agent, sender, room, f"$message{next(self._event_ids)}")
+            return await self._call_tool(context, tool, function, arguments)
+
+        return await self._run_on_portal(run)
+
+    async def _call_tool(
+        self,
+        context: ToolRuntimeContext,
+        tool: str,
+        function: str,
+        arguments: Mapping[str, Any],
+    ) -> CallResult:
+        agent = context.agent_name
         agent_tools = resolve_agent_tools(self.config, agent, context.plugins.tools)
         entry = next((entry for entry in agent_tools.candidates() if entry.name == tool), None)
         if entry is None:
@@ -420,12 +497,27 @@ class LoadedPlugin:
         if event in BUILTIN_EVENT_NAMES and event not in _TURN_EVENTS:
             msg = f"mindroom.plugin_testing fires message, system:enrich and custom events, not {event}"
             raise ValueError(msg)
-        event_id = f"$message{next(self._event_ids)}"
-        context = await self._turn_context(agent, sender, room, event_id)
-        if event not in _TURN_EVENTS:
-            # A custom event comes from a tool call, so it runs as that call emits it, in the call's conversation.
-            with tool_runtime_context(context):
-                return await emit_custom_event(fields["source_plugin"], event, fields["payload"])
+
+        async def run() -> object:
+            event_id = f"$message{next(self._event_ids)}"
+            context = await self._turn_context(agent, sender, room, event_id)
+            if event not in _TURN_EVENTS:
+                # A custom event runs in the conversation of the tool call that emits it.
+                with tool_runtime_context(context), custom_event_scope():
+                    return await emit_custom_event(fields["source_plugin"], event, fields["payload"])
+            return await self._fire_turn(context, event, event_id, sender, body, fields)
+
+        return await self._run_on_portal(run)
+
+    async def _fire_turn(
+        self,
+        context: ToolRuntimeContext,
+        event: str,
+        event_id: str,
+        sender: str,
+        body: str,
+        fields: dict[str, Any],
+    ) -> object:
         base = context.hooks.context_kwargs(
             event,
             config=self.config,
@@ -447,7 +539,7 @@ class LoadedPlugin:
             body,
             (),
             (),
-            agent,
+            context.agent_name,
             origin=origin,
         )
         context_type, holder = _TURN_EVENTS[event]
@@ -510,7 +602,9 @@ class LoadedPlugin:
                 registry=plugins.hooks,
                 registry_state=HookRegistryState(plugins.hooks),
                 message_sender=self._send,
-                room_state_querier=build_hook_room_state_querier(self._client),
+                room_state_querier=build_hook_room_state_querier(self._hook_client),
+                room_state_events_querier=build_hook_room_state_events_querier(self._hook_client),
+                room_state_snapshot_querier=build_hook_room_state_snapshot_querier(self._hook_client),
             ),
         )
 
@@ -546,11 +640,16 @@ class LoadedPlugin:
             room_id,
         )
 
-    async def _room_get_state(self, room_id: str) -> nio.RoomGetStateResponse | nio.RoomGetStateError:
+    async def _room_get_state(
+        self,
+        room_id: str,
+        *,
+        reader_id: str | None = None,
+    ) -> nio.RoomGetStateResponse | nio.RoomGetStateError:
         room = self._rooms.get(room_id)
         if room is None:
             return nio.RoomGetStateError("Not in this room", "M_FORBIDDEN")
-        return nio.RoomGetStateResponse(_state_events(room), room_id)
+        return nio.RoomGetStateResponse(_state_events(room, reader_id), room_id)
 
     async def _room_get_state_event(
         self,
@@ -620,9 +719,21 @@ def load_plugin(
     if errors := [*(plugin.error for plugin in generation.skipped), *filter(None, partly)]:
         dispose_plugins(generation)
         raise errors[0]
-    publish_plugins(generation)
-    try:
-        with start_blocking_portal() as portal:
-            yield LoadedPlugin(validated, runtime_paths, portal)
-    finally:
-        publish_plugins(published)
+    with ExitStack() as stack:
+        try:
+            portal = stack.enter_context(start_blocking_portal())
+            # LIFO: retire memory and restore the prior publication before draining, while the portal is alive.
+            stack.callback(portal.call, aclose_tool_call_logs, runtime_paths.storage_root)
+            plugins = ConfigPlugins.of(generation, validated, runtime_paths)
+            serving = portal.call(bind_memory, validated, plugins)
+            try:
+                publish_plugins(serving.generation)
+            except BaseException:
+                portal.call(retire_memory, serving.generation)
+                raise
+        except BaseException:
+            dispose_plugins(generation)
+            raise
+        stack.callback(publish_plugins, published)
+        stack.callback(portal.call, retire_memory, serving.generation)
+        yield LoadedPlugin(validated, runtime_paths, portal)

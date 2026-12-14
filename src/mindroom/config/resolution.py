@@ -2,18 +2,28 @@
 
 Each per-entity fact has one function here, in dependency order, so the config validators can call the ones they need;
 ``resolve_scope`` and ``resolve_agent`` gather them into one frozen record. Hot-reload replaces the
-``Config``, so a record never outlives the operation that resolved it, and nothing caches one.
+``Config``, and callers can also edit a config in place, so only pure expansion of tool names is cached here.
 """
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from functools import lru_cache
+from typing import TYPE_CHECKING, Any
+
+from pydantic import TypeAdapter, ValidationError
 
 from mindroom.agent_policy import PolicyInputs, ResolvedAgentPolicy, resolve_agent_policy
 from mindroom.config.authored_overrides import apply_authored_overrides
 from mindroom.config.automations import Automation, ExplorationAutomation
-from mindroom.config.models import CompactionConfig, CompactionOverrideConfig, EffectiveToolConfig
+from mindroom.config.memory import MemoryBackend
+from mindroom.config.models import (
+    TOOL_PRESETS,
+    CompactionConfig,
+    CompactionOverrideConfig,
+    EffectiveToolConfig,
+)
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.history.types import HistoryPolicy, ResolvedHistorySettings
 from mindroom.tool_system.worker_routing import unsupported_shared_only_integration_names
@@ -23,55 +33,56 @@ if TYPE_CHECKING:
 
     from mindroom.config.agent import AgentConfig, TeamConfig
     from mindroom.config.main import Config
-    from mindroom.config.memory import MemoryBackend, MemorySearchConfig
-    from mindroom.config.models import FileAccess
+    from mindroom.config.memory import MemorySearchConfig
+    from mindroom.config.models import FileAccess, IdleCompactionConfig, ToolDeferMode
     from mindroom.config.room_activity import RoomActivityConfig
+
+__all__ = [
+    "AgentToolFacts",
+    "ResolvedAgent",
+    "ResolvedScope",
+    "agent_automations",
+    "agent_knowledge_base_ids",
+    "agent_policy",
+    "agent_tool_facts",
+    "authored_tool_entries",
+    "automation_block_reason",
+    "cheap_model",
+    "configured_entity",
+    "edits_knowledge_graph",
+    "entity_model_name",
+    "entity_timezone",
+    "expand_tool_names",
+    "expanded_tool_names",
+    "file_access",
+    "memory_backend",
+    "memory_plugin_selectors",
+    "memory_search",
+    "resolve_agent",
+    "resolve_scope",
+    "room_activity",
+    "show_reasoning",
+    "show_tool_calls",
+    "team_memory_backend",
+    "team_uses_mem0",
+    "uses_knowledge_graph",
+]
 
 # A deployment's approved-egress switch gives every agent that takes the default tools this tool.
 _APPROVED_EGRESS_TOOL_NAME = "approved_egress"
-
-
-@dataclass(frozen=True)
-class _AuthoredOptionalModel:
-    """Static authored semantics for an optional model override field."""
-
-    kind: Literal["unset", "clear", "value"]
-    value: str | None = None
-
-
-def _authored_optional_model(model_name: str | None, *, field_is_set: bool) -> _AuthoredOptionalModel:
-    if not field_is_set:
-        return _AuthoredOptionalModel(kind="unset")
-    if model_name is None:
-        return _AuthoredOptionalModel(kind="clear")
-    return _AuthoredOptionalModel(kind="value", value=model_name)
-
-
-def authored_compaction_model_fields(
-    compaction: CompactionConfig | CompactionOverrideConfig,
-) -> dict[str, _AuthoredOptionalModel]:
-    """Return authored tri-state semantics for every optional compaction model field."""
-    return {
-        "model": _authored_optional_model(compaction.model, field_is_set="model" in compaction.model_fields_set),
-        "fallback_model": _authored_optional_model(
-            compaction.fallback_model,
-            field_is_set="fallback_model" in compaction.model_fields_set,
-        ),
-    }
+_MEMORY_BACKEND = TypeAdapter(MemoryBackend)
 
 
 def _compaction_enabled(override: CompactionOverrideConfig, *, defaults_enabled: bool) -> bool:
     """Return whether an authored override block turns text compaction on.
 
-    An authored ``enabled`` decides; an override that sets nothing or only clears model fields keeps the defaults'
-    choice, and any other override turns compaction on.
+    An authored ``enabled`` decides. Clearing the model or setting ``idle`` alone keeps the defaults' choice;
+    setting any other field turns compaction on.
     """
     if "enabled" in override.model_fields_set:
         return override.enabled is True
-    cleared = {
-        name for name, authored in authored_compaction_model_fields(override).items() if authored.kind == "clear"
-    }
-    return defaults_enabled if override.model_fields_set <= cleared else True
+    non_enabling = {"idle", "model"} if override.model is None else {"idle"}
+    return defaults_enabled if override.model_fields_set <= non_enabling else True
 
 
 def _history_policy(num_history_runs: int | None, num_history_messages: int | None) -> HistoryPolicy:
@@ -92,23 +103,50 @@ def configured_entity(config: Config, name: str) -> AgentConfig | TeamConfig:
     raise ValueError(msg)
 
 
+def _clear_inherited_compaction_threshold(merged: dict[str, Any], authored: dict[str, Any]) -> None:
+    if authored.get("threshold_tokens") is not None:
+        merged.pop("threshold_percent", None)
+    if authored.get("threshold_percent") is not None:
+        merged.pop("threshold_tokens", None)
+
+
+def _merge_idle_compaction(
+    defaults_idle: IdleCompactionConfig | None,
+    override: CompactionOverrideConfig | None,
+) -> dict[str, Any] | None:
+    if override is None or "idle" not in override.model_fields_set:
+        return defaults_idle.model_dump() if defaults_idle is not None else None
+    if (idle := override.idle) is None:
+        return None
+
+    merged = defaults_idle.model_dump() if defaults_idle is not None else {}
+    authored = idle.model_dump(exclude_unset=True)
+    merged.update(authored)
+    _clear_inherited_compaction_threshold(merged, authored)
+    if "enabled" in idle.model_fields_set:
+        merged["enabled"] = idle.enabled is True
+    else:
+        merged["enabled"] = any(value is not None for value in authored.values()) or (
+            defaults_idle is not None and defaults_idle.enabled
+        )
+    return merged
+
+
 def _compaction_config(
     defaults: CompactionConfig | None,
     override: CompactionOverrideConfig | None,
 ) -> CompactionConfig:
     """Return the effective text compaction config: the defaults with an agent's or team's authored override applied."""
-    merged = defaults.model_dump() if defaults is not None else {}
+    merged = defaults.model_dump(exclude={"idle"}) if defaults is not None else {}
+    merged["idle"] = _merge_idle_compaction((defaults or CompactionConfig()).idle, override)
     if override is not None:
-        authored = override.model_dump(exclude_unset=True)
+        authored = override.model_dump(exclude={"idle"}, exclude_unset=True)
         for field_name, value in authored.items():
             if value is None:
                 merged.pop(field_name, None)
             else:
                 merged[field_name] = value
-        if authored.get("threshold_tokens") is not None:
-            merged.pop("threshold_percent", None)
-        if authored.get("threshold_percent") is not None:
-            merged.pop("threshold_tokens", None)
+        _clear_inherited_compaction_threshold(merged, authored)
         merged["enabled"] = _compaction_enabled(override, defaults_enabled=defaults is not None and defaults.enabled)
     return CompactionConfig.model_validate(merged)
 
@@ -134,6 +172,48 @@ def memory_backend(config: Config, name: str | None) -> MemoryBackend:
     if agent is not None and agent.memory_backend is not None:
         return agent.memory_backend
     return config.memory.backend
+
+
+def memory_plugin_selectors(config: Config) -> dict[str, str]:
+    """Validate raw user overrides and map explicit plugin selections to their manifest names."""
+    selectors = {"memory.backend": config.memory.backend}
+    for name, agent in config.agents.items():
+        if agent.memory_backend is not None:
+            selectors[f"agents.{name}.memory_backend"] = agent.memory_backend
+    for name, template in config.personal_agents.items():
+        if template.agent.memory_backend is not None:
+            selectors[f"personal_agents.{name}.agent.memory_backend"] = template.agent.memory_backend
+        for user, overrides in template.users.items():
+            if (backend := overrides.get("memory_backend")) is not None:
+                path = f"personal_agents.{name}.users[{user}].memory_backend"
+                try:
+                    selectors[path] = _MEMORY_BACKEND.validate_python(backend, strict=True)
+                except ValidationError as exc:
+                    msg = f"Invalid {path}: {backend!r}"
+                    raise ValueError(msg) from exc
+    return {path: value.removeprefix("plugin:") for path, value in selectors.items() if value.startswith("plugin:")}
+
+
+def team_memory_backend(config: Config, members: Iterable[str], *, team_name: str | None = None) -> MemoryBackend:
+    """Use the shared selector or, for a mixture of built-ins only, Mem0."""
+    assignments = {name: memory_backend(config, name) for name in members}
+    backends = set(assignments.values())
+    if len(backends) > 1 and (plugin := next((b for b in assignments.values() if b.startswith("plugin:")), None)):
+        team = f"Team '{team_name}'" if team_name is not None else "Unnamed team"
+        details = ", ".join(f"{name}={backend}" for name, backend in assignments.items())
+        msg = f"{team} mixes memory backends: {details}. All members must use {plugin} or use only built-ins."
+        raise ValueError(msg)
+    return backends.pop() if len(backends) == 1 else "mem0"
+
+
+def team_uses_mem0(config: Config, name: str) -> bool:
+    """Defer incomplete plugin teams in offline audits without changing built-in destination accounting."""
+    team = config.teams[name]
+    if config.team_has_unexpanded_members(team) and any(
+        memory_backend(config, member).startswith("plugin:") for member in team.agents
+    ):
+        return False
+    return team_memory_backend(config, team.agents, team_name=name) == "mem0"
 
 
 def entity_timezone(config: Config, name: str | None) -> str:
@@ -261,7 +341,7 @@ def authored_tool_entries(config: Config, agent_name: str) -> tuple[EffectiveToo
     agent = config.get_agent(agent_name)
     defaults = {entry.name: entry for entry in config.defaults.tools} if agent.include_default_tools else {}
     named = {entry.name for entry in agent.tools}
-    entries: list[tuple[str, dict[str, object], bool, bool]] = [
+    entries: list[tuple[str, dict[str, object], ToolDeferMode, bool]] = [
         (
             entry.name,
             apply_authored_overrides(
@@ -320,9 +400,37 @@ class AgentToolFacts:
     worker_tools: tuple[str, ...] | None
 
 
+def expand_tool_names(
+    tool_names: Iterable[str],
+    implied_tools: Mapping[str, tuple[str, ...]],
+    disabled: frozenset[str] = frozenset(),
+) -> tuple[str, ...]:
+    """Return an immutable expansion keyed by names, not by the mutable config that supplied them."""
+    return _expand_tool_names(tuple(tool_names), tuple(TOOL_PRESETS.items()), tuple(implied_tools.items()), disabled)
+
+
+@lru_cache(maxsize=1024)
+def _expand_tool_names(
+    tool_names: tuple[str, ...],
+    presets: tuple[tuple[str, tuple[str, ...]], ...],
+    implied_tools: tuple[tuple[str, tuple[str, ...]], ...],
+    disabled: frozenset[str],
+) -> tuple[str, ...]:
+    preset_by_name, implied_by_name = dict(presets), dict(implied_tools)
+    seen: dict[str, None] = {}
+    queue = deque(tool_names)
+    while queue:
+        name = queue.popleft()
+        if name not in seen:
+            seen[name] = None
+            queue.extend(preset_by_name.get(name, ()))
+            queue.extend(implied_by_name.get(name, ()))
+    return tuple(name for name in seen if name not in disabled)
+
+
 def expanded_tool_names(config: Config, tool_names: list[str], disabled: frozenset[str]) -> tuple[str, ...]:
     """Return ``tool_names`` with presets and implied toolkits expanded, less disabled toolkits."""
-    return tuple(name for name in config.expand_tool_names(tool_names) if name not in disabled)
+    return expand_tool_names(tool_names, config.IMPLIED_TOOLS, disabled)
 
 
 def agent_tool_facts(config: Config, agent_name: str, *, policy: ResolvedAgentPolicy) -> AgentToolFacts:
@@ -338,8 +446,7 @@ def agent_tool_facts(config: Config, agent_name: str, *, policy: ResolvedAgentPo
             ("delegate", bool(agent.delegate_to)),
             ("self_config", allow_self_config),
             ("agent_manager", config.generated_agent(agent_name) is not None or agent.created_agents_per_owner > 0),
-            # Like Hermes, an agent that learns skills can also save them in chat, and its skill review can only call
-            # tools the agent's own request offered.
+            # Like Hermes, an agent that learns skills can also save them in chat.
             ("skill_manage", agent.skill_learning.enabled),
             # A contact answers only through matrix_message, so an agent with contacts always has it.
             ("contacts", agent.contacts is not None),
@@ -381,7 +488,7 @@ def agent_tool_facts(config: Config, agent_name: str, *, policy: ResolvedAgentPo
                 )
             )
         },
-        worker_tools=None if worker_tools is None else tuple(config.expand_tool_names(worker_tools)),
+        worker_tools=None if worker_tools is None else expand_tool_names(worker_tools, config.IMPLIED_TOOLS),
     )
 
 
@@ -391,6 +498,7 @@ class ResolvedScope:
 
     history_settings: ResolvedHistorySettings
     max_tool_calls_per_turn: int
+    max_model_calls_per_turn: int | None
     file_access: FileAccess
     memory_backend: MemoryBackend
     timezone: str
@@ -413,9 +521,13 @@ def resolve_scope(config: Config, name: str | None) -> ResolvedScope:
     """Return what one agent, team, or the router gets in common with every scope; None is the defaults scope."""
     entity = configured_entity(config, name) if name is not None and name != ROUTER_AGENT_NAME else None
     own_calls = entity.max_tool_calls_per_turn if entity is not None else None
+    own_model_calls = entity.max_model_calls_per_turn if entity is not None else None
     return ResolvedScope(
         history_settings=_history_settings(config, entity),
         max_tool_calls_per_turn=own_calls if own_calls is not None else config.defaults.max_tool_calls_per_turn,
+        max_model_calls_per_turn=(
+            own_model_calls if own_model_calls is not None else config.defaults.max_model_calls_per_turn
+        ),
         file_access=file_access(config, name),
         memory_backend=memory_backend(config, name),
         timezone=entity_timezone(config, name),

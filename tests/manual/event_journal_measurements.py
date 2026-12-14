@@ -26,19 +26,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from mindroom.event_journal import (
-    EventClass,
-    EventJournalStore,
-    EventKind,
-    InboundEvent,
-    ProjectedEvent,
-)
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
+from mindroom.event_journal.projection import ProjectedEvent
 from mindroom.event_journal.sqlite_backend import _BUSY_TIMEOUT_MILLISECONDS
+from mindroom.event_journal.store import EventJournalStore
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from mindroom.event_journal import PrincipalStore
+    from mindroom.event_journal.store import PrincipalStore
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ROOM = "!measure:example.org"

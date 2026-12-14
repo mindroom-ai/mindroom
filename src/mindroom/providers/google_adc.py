@@ -14,6 +14,12 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "load_ambient_google_credentials",
+    "load_google_application_credentials",
+    "with_runtime_application_credentials",
+]
+
 _GOOGLE_CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
 
 

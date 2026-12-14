@@ -22,7 +22,7 @@ from mindroom.automations.steps import Ask, AutomationContext, Done, workspace_c
 from mindroom.config.automations import MAX_FILE_SHRINK, PromptCurationAutomation
 from mindroom.config.resolution import entity_model_name
 from mindroom.logging_config import get_logger
-from mindroom.memory import read_scope_memory_files
+from mindroom.memory.file_backend import read_scope_memory_files
 from mindroom.path_confinement import read_regular_file_within_root
 from mindroom.preload_cap import cap_preload_text
 from mindroom.providers.registry import model_token_counter
@@ -35,6 +35,8 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.llm.provider import TokenCounter
+
+__all__ = ["check_curation"]
 
 logger = get_logger(__name__)
 
@@ -261,14 +263,7 @@ def check_curation(ctx: AutomationContext) -> Ask | None:
         msg = f"prompt_curation cannot run the {ctx.entry.name} entry"
         raise ValueError(msg)  # noqa: TRY004 - the runner turns ValueError into a visible notice
     config, agent_name = ctx.config, ctx.agent_name
-    counter = _stable_counter(
-        model_token_counter(
-            config,
-            ctx.runtime_paths,
-            entity_model_name(config, agent_name),
-            execution_identity=ctx.execution_identity,
-        ),
-    )
+    counter = _stable_counter(model_token_counter(config, ctx.runtime_paths, entity_model_name(config, agent_name)))
     # The workspace of an agent with file memory, which this automation requires, is its file-memory root.
     plan = _plan_curation(config, ctx.workspace, agent_name, ctx.entry, counter)
     if plan is None:

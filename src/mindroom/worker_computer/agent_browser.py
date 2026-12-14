@@ -29,6 +29,8 @@ if TYPE_CHECKING:
 
     from mindroom.worker_computer.runtime import WorkerComputerRuntime
 
+__all__ = ["AgentBrowserBridge"]
+
 # How often the bridge looks at which page the agent's browser shows.
 _POLL_SECONDS = 1.0
 # A page whose script hangs answers neither input nor a detach, so the bridge stops waiting on those after this.

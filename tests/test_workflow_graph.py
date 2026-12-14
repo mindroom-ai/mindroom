@@ -7,6 +7,8 @@ from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
+import pytest
+
 from mindroom.live_frames.transport import frame_fits
 from mindroom.workflow_runs.graph import (
     MESSAGE_LINES,
@@ -94,6 +96,7 @@ def _nodes(*, label: str = "call", **states: int) -> list[WorkflowNode]:
 
 
 def _group(seq: int, key: str, op: str = "foreach", **fields: Any) -> WorkflowNode:  # noqa: ANN401
+    fields.setdefault("label", op)
     return _node(seq, key, kind="group", request={"op": op}, state=WorkflowNodeState.COMPLETED, **fields)
 
 
@@ -129,7 +132,7 @@ def test_label_is_name_or_first_prompt_line_redacted_and_cut() -> None:
     assert node_label("agent", {"prompt": "Research tides.\nCite sources."}, None) == "Research tides."
     assert node_label("agent", {"prompt": "Research tides."}, "tides") == "tides"
     assert node_label("ask", {"question": "Deploy?\nPlease answer."}, None) == "Deploy?"
-    assert node_label("tool", {"toolkit": "shell", "function": "run_shell_command"}, None) == "shell.run_shell_command"
+    assert node_label("tool", {"toolkit": "files", "function": "read"}, None) == "files.read"
     assert node_label("group", {"op": "foreach"}, None) == "foreach"
     assert node_label("error", {"type": "KeyError", "message": "'x'"}, None) == "KeyError"
     assert len(node_label("agent", {"prompt": "x" * 500}, None)) == 80
@@ -137,12 +140,69 @@ def test_label_is_name_or_first_prompt_line_redacted_and_cut() -> None:
     assert "sk-invented" not in secret
 
 
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        (["/usr/bin/python3", "-c", "placeholder literal"], "Shell · python3"),
+        (
+            "# Invented fixture\nset -eu\nexport MODE=fixture\npath=$(mktemp -d)\n"
+            "cd /tmp && mkdir -p samples\n"
+            "echo 'cGxhY2Vob2xkZXI=' | base64 -d > input.txt\ncat input.txt\n"
+            "timeout 3s env MODE=sample /usr/bin/python3 score.py # output",
+            "Shell · python3",
+        ),
+        ("echo ';' placeholder-literal && /usr/bin/python3 sample.py", "Shell · python3"),
+        ("echo 'not; a; command' && cat /tmp/sample", "Shell"),
+        ("cd 'unterminated\nplaceholder", "Shell"),
+        ("cat <<'END'\nplaceholder\nEND\npython3 run.py", "Shell"),
+        ("echo $(placeholder-command)", "Shell"),
+        ("echo ok >| sample-literal.txt", "Shell"),
+        ("2>/dev/null python3 score.py", "Shell"),
+        (r"echo $'Don\'t share; sample-literal #1'", "Shell"),
+        ("NOTE=${NOTE:-review sample-literal tomorrow}\ntrue", "Shell"),
+        (["env", "-C/tmp/sample-literal", "python3"], "Shell"),
+        ('tmp=$(mktemp -d); cd "$tmp" && timeout 3s python3 score.py', "Shell · python3"),
+        ('tmp="$(mktemp -d)" && timeout 3s python3 score.py', "Shell · python3"),
+        ('"placeholder-literal"', "Shell"),
+        (["bash", "-lc", "echo placeholder"], "Shell · bash"),
+        (["MODE=sample", "placeholder-literal"], "Shell"),
+        ("timeout 3s MODE=sample placeholder-literal", "Shell"),
+        ("echo sample ||| placeholder-literal", "Shell"),
+        (["/bin/" + "x" * 120, "placeholder"], "Shell · " + "x" * 57 + "... [truncated]"),
+        (["python3", 123], "Shell"),
+        (None, "Shell"),
+    ],
+)
+def test_shell_label_shows_only_a_safe_executable(command: object, expected: str) -> None:
+    """Real SDK shell args show the command only, never its preparation, inputs, or output paths."""
+    args = {"toolkit": "shell", "function": "run_shell_command", "arguments": {"args": command}}
+    assert node_label("tool", args) == expected
+    assert node_label("tool", args, "Score samples") == "Score samples"
+
+
+@pytest.mark.parametrize(
+    ("kind", "args", "expected"),
+    [
+        ("agent", {"prompt": "Research tides.\nCite sources."}, "Research tides."),
+        (
+            "tool",
+            {"toolkit": "shell", "function": "run_shell_command", "arguments": {"args": ["python3", "sample.py"]}},
+            "Shell · python3",
+        ),
+    ],
+    ids=["agent", "shell"],
+)
+def test_whitespace_name_uses_fallback_label(kind: str, args: dict[str, object], expected: str) -> None:
+    """A blank name must not hide the prompt or safe shell summary."""
+    assert node_label(kind, args, " \t\n") == expected
+
+
 def test_row_shows_a_name_as_it_shows_a_label() -> None:
     """A row's name is what a person reads, as its label is: without a credential and in 80 characters at most."""
     named = [_node(1, name="reader api_key=sk-inventedinventedinvented1234"), _node(2, name="x" * 500), _node(3)]
     secret, long, plain = graph_rows(named, {}, [], []).nodes
 
-    assert ("sk-invented" in secret["name"], len(long["name"]), plain["name"]) == (False, 80, None)
+    assert ("sk-invented" in secret["name"], len(long["name"]), "name" in plain) == (False, 80, False)
 
 
 def test_meta_has_exactly_the_pinned_fields_and_true_counts() -> None:
@@ -181,7 +241,7 @@ def test_meta_has_exactly_the_pinned_fields_and_true_counts() -> None:
 
 def test_rows_have_exactly_the_pinned_fields() -> None:
     """A call's row and a group's row carry the fields the frame contract names, and nothing else."""
-    group = _group(1, "@0", phase="Audit")
+    group = _group(1, "@0", phase="Audit", members=("/0:a",))
     call = _node(
         2,
         "/0:a@0",
@@ -197,7 +257,7 @@ def test_rows_have_exactly_the_pinned_fields() -> None:
 
     assert graph.phases == ["Audit"]
     assert graph.groups == [
-        {"id": "n1", "kind": "foreach", "phase": 0, "parent": None, "total": 1, "done": 0, "failed": 1},
+        {"id": "n1", "kind": "foreach", "phase": 0, "order": [0, 0], "total": 1, "done": 0, "failed": 1, "branches": 1},
     ]
     row = graph.nodes[0]
     assert len(row["error"]) == 200
@@ -211,23 +271,186 @@ def test_rows_have_exactly_the_pinned_fields() -> None:
             "phase": 0,
             "group": "n1",
             "status": "failed",
-            "waiting_on": None,
+            "order": [0, 0],
             "agent": "watcher",
             "model": "default",
             "run": "del",
-            "subagent": "sub",
             "job": "job",
-            "session": None,
             "turns": 1,
             "started_at": 1795341602,
             "ended_at": 1795341609,
-            "cached": False,
             "error": row["error"],
             "usage": {"input_tokens": 7, "output_tokens": 3, "tool_calls": 1, "cost_usd": 0.12},
         },
     ]
     assert graph.edges == [{"from": "n2", "to": "n2", "kind": "message", "count": 3}]
     assert graph.log == ["a line"]
+
+
+@pytest.mark.parametrize(
+    ("op", "label", "expected"),
+    [
+        ("parallel", "", "Model A"),
+        ("parallel", " group ", "Model A"),
+        ("parallel", "parallel", "Model A"),
+        ("parallel", "Independent candidates", "Independent candidates"),
+        ("workflow", "workflow", None),
+    ],
+)
+def test_group_label_uses_only_current_direct_call_names(op: str, label: str, expected: str | None) -> None:
+    """Only unnamed fan-outs may derive a label, without consulting stale or nested calls or groups."""
+    nodes = [
+        _group(1, "@0", op, label=label),
+        _node(2, "/0:p0@0", name="Model A code"),
+        _node(3, "/0:p1@0", name="Model A logic"),
+        _node(4, "/0:p2@0", name="Model A poem"),
+        _group(5, "/0:p0@1"),
+        _node(6, "/0:p0/1:a@0"),
+        _node(7, "/0:p2@1", stale=True),
+    ]
+    assert graph_rows(nodes, {}, [], []).groups[0].get("label") == expected
+
+
+@pytest.mark.parametrize("names", [("Model A code",), (None, None), ("Model A code", "Model A logic", " ")])
+def test_group_label_requires_multiple_explicit_child_names(names: tuple[str | None, ...]) -> None:
+    """Neither call labels nor prompts can stand in for a missing name."""
+    nodes = [_group(1, "@0", "parallel")]
+    nodes.extend(
+        _node(i + 2, f"/0:p{i}@0", name=name, label=f"Task {i}", request={"prompt": f"Prompt {i}"})
+        for i, name in enumerate(names)
+    )
+    assert "label" not in graph_rows(nodes, {}, [], []).groups[0]
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "expected"),
+    [
+        ("Model A\u2014code", "Model A \u2013 logic", "Model A"),
+        ("Model A-code", "Model A: logic", "Model A"),
+        ("Model A/code", "Model A · logic", "Model A"),
+        ("Model A | code", "  Model A logic  ", "Model A"),
+        ("Model: A/B (v2.1) / code", "Model: A/B (v2.1) | logic", "Model: A/B (v2.1)"),
+        ("Model Alpha code", "Model Alpine logic", "Model"),
+        ("Alpha code", "Alpine logic", None),
+        ("Unit:East", "Unit:West", None),
+        ("Model A", "Model A code", "Model"),
+        ("Model A code", "Model A code", "Model A"),
+        ("ModelA", "ModelA", None),
+    ],
+)
+def test_group_label_is_longest_prefix_at_a_proper_boundary(first: str, second: str, expected: str | None) -> None:
+    """The prefix ends at a delimiter in both names and leaves each with a suffix."""
+    nodes = [_group(1, "@0"), _node(2, "/0:a@0", name=first), _node(3, "/0:b@0", name=second)]
+    assert graph_rows(nodes, {}, [], []).groups[0].get("label") == expected
+
+
+def test_inferred_group_label_is_redacted_and_capped() -> None:
+    """An inferred label has the same text limits as an explicitly labelled group."""
+    prefix = 'api_key="sk-inventedinventedinvented1234" ' + "x" * 100
+    nodes = [_group(1, "@0"), _node(2, "/0:a@0", name=f"{prefix} code"), _node(3, "/0:b@0", name=f"{prefix} logic")]
+    label = graph_rows(nodes, {}, [], []).groups[0].get("label", "")
+    assert "sk-invented" not in label
+    assert len(label) == 80
+
+
+def test_inferred_group_label_redacts_full_names_before_splitting() -> None:
+    """Splitting a URL at a hyphen can lose the @ that identifies its password to the redactor."""
+    nodes = [
+        _group(1, "@0"),
+        _node(2, "/0:a@0", name="https://sample:fictionalPass123-east@fixture.test code"),
+        _node(3, "/0:b@0", name="https://sample:fictionalPass123-west@fixture.test logic"),
+    ]
+    assert graph_rows(nodes, {}, [], []).groups[0].get("label") == "https://***@fixture.test"
+
+
+def test_sibling_order_survives_an_append_to_another_branch() -> None:
+    """Order comes from the declared lanes, not from the number or submission order of sibling rows."""
+    group = _group(1, "@0", "parallel", label="parallel", members=("/0:p1", "/0:p0"))
+    other = _node(2, "/0:p0@4", started_at=None)
+    first = _group(3, "/0:p1@2", label="api_key=sk-inventedinventedinvented1234 " + "x" * 100, members=("/0:p1/2:p9",))
+    body = _node(4, "/0:p1/2:p9@1")
+    fallback = _node(5, "/0:p2@0")
+    removed = _node(6, "/0:p1/2:former@1")
+    came = _node(7, "/0:p1@1")
+    _, before = _fitted([group, other, first, body, fallback, removed])
+    _, after = _fitted([group, other, first, body, fallback, removed, came])
+
+    assert [row["order"] for row in before["groups"]] == [[0, 0], [0, 2]]
+    outer, inner = before["groups"]
+    assert "label" not in outer
+    assert "sk-invented" not in inner["label"]
+    assert len(inner["label"]) <= 80
+    assert [row.get("order") for row in before["nodes"]] == [[1, 4], [0, 1], [2, 0], None]
+    assert graph_delta(before, after) == {"groups": [after["groups"][0]], "nodes": [after["nodes"][-1]]}
+    assert after["nodes"][-1]["order"] == [0, 1]
+
+
+@pytest.mark.parametrize(("op", "unknown_lane"), [("foreach", "/0:item"), ("parallel", "/0:pbad")])
+def test_sibling_order_without_stored_members(op: str, unknown_lane: str) -> None:
+    """Without declared members, a child has order only if its lane encodes a numeric branch."""
+    graph = graph_rows(
+        [
+            _group(1, "@0", op),
+            _group(2, f"{unknown_lane}@0"),
+            _node(3, f"{unknown_lane}@1"),
+            _group(4, "/0:p2@3"),
+            _node(5, "/0:p0@4"),
+        ],
+        {},
+        [],
+        [],
+    )
+
+    root, unknown_group, numbered_group = graph.groups
+    unknown_node, numbered_node = graph.nodes
+    assert root["order"] == [0, 0]
+    assert "order" not in unknown_group
+    assert "order" not in unknown_node
+    assert numbered_group["order"] == [2, 3]
+    assert numbered_node["order"] == [0, 4]
+
+
+@pytest.mark.parametrize(
+    ("members", "expected"),
+    [(("/0:p1", "/0:p0"), [0, 0]), (None, [1, 0])],
+    ids=["declared", "fallback"],
+)
+def test_nested_workflow_group_uses_caller_lane_for_order(members: tuple[str, ...] | None, expected: list[int]) -> None:
+    """A nested run orders by its caller's branch but displays under the exact caller node."""
+    caller = _node(2, "/0:p1@2")
+    nodes = [
+        _group(1, "@0", "parallel", members=members),
+        caller,
+        _group(3, f"{caller.key}/wf-{'b' * 32}", "workflow", lane=caller.key),
+    ]
+    nested = graph_rows(nodes, {}, [], []).groups[1]
+    assert nested["parent"] == "n2"
+    assert nested.get("order") == expected
+
+
+def test_compact_rows_keep_only_meaningful_metadata() -> None:
+    """Compact rows keep explicit session turn counts, usage, cache and sandbox waits."""
+    shell, short, invalid, session, agent = graph_rows(
+        [
+            _node(1, kind="tool", cached=True, links={"sandbox": "true", "worker_wait_ms": "1000"}),
+            _node(2, kind="tool", links={"sandbox": "false", "worker_wait_ms": "999"}),
+            _node(3, kind="tool", links={"worker_wait_ms": "1.5"}),
+            _node(4, kind="session", started_at=None),
+            _node(5, links={"turn": "-1"}),
+        ],
+        {"@3": {"tool_calls": 1}},
+        [],
+        [],
+    ).nodes
+
+    assert (shell["cached"], shell["sandbox"], shell["worker_wait_ms"]) == (True, True, 1000)
+    assert not {"usage", "turns", "cached", "sandbox", "worker_wait_ms", "phase", "group"} & short.keys()
+    assert "worker_wait_ms" not in invalid
+    assert invalid["usage"]["tool_calls"] == 1
+    assert session["turns"] == 0
+    assert "started_at" not in session
+    assert not any(session["usage"].values())
+    assert "turns" not in agent
 
 
 def test_1000_unfinished_nodes_with_long_unicode_labels_fit_and_counts_stay_true() -> None:
@@ -455,7 +678,7 @@ def test_run_inside_a_run_is_a_group_under_the_call_that_started_it() -> None:
     graph = graph_rows([call, nested], {}, [], [], inside={nested.key: Counter(completed=2, failed=1, queued=4)})
 
     assert graph.groups == [
-        {"id": "n2", "kind": "workflow", "phase": None, "parent": "n1", "total": 7, "done": 2, "failed": 1},
+        {"id": "n2", "kind": "workflow", "order": [0, 0], "parent": "n1", "total": 7, "done": 2, "failed": 1},
     ]
 
 

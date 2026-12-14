@@ -9,11 +9,12 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, cast
 
-from mindroom.mcp.config import resolved_mcp_tool_prefix
+from mindroom.mcp.config import normalize_mcp_tool_name_filter, resolved_mcp_tool_prefix
 from mindroom.mcp.errors import MCPToolCallError, MCPToolUnavailableError
 from mindroom.oauth.providers import OAuthConnectionRequired, oauth_connection_required_payload
 from mindroom.tool_system.authoring import Toolkit, passthrough_tool
 from mindroom.tool_system.filters import tool_name_allowed
+from mindroom.tool_system.tool_function import ToolOutcome
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator, Mapping
@@ -25,6 +26,8 @@ if TYPE_CHECKING:
     from mindroom.mcp.types import MCPDiscoveredTool, MCPServerCatalog
     from mindroom.tool_system.tool_function import ToolValue
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
+
+__all__ = ["MindRoomMCPToolkit", "bind_mcp_server_manager", "mcp_server_manager_scope", "require_mcp_server_manager"]
 
 _ACTIVE_MCP_SERVER_MANAGER: MCPServerManager | None = None
 _UNSET = object()
@@ -64,15 +67,6 @@ def require_mcp_server_manager() -> MCPServerManager | None:
     return _ACTIVE_MCP_SERVER_MANAGER if manager is _UNSET else cast("MCPServerManager | None", manager)
 
 
-def _normalize_tool_name_filter(value: list[str] | str | None) -> list[str] | None:
-    """Normalize filter values passed from tool config and runtime overrides."""
-    if value is None:
-        return None
-    parts = value.replace("\n", ",").split(",") if isinstance(value, str) else value
-    normalized = [part.strip() for part in parts if part.strip()]
-    return normalized or None
-
-
 class MindRoomMCPToolkit(Toolkit):
     """Toolkit that exposes cached MCP tools as async functions that take the model's arguments as sent."""
 
@@ -100,8 +94,8 @@ class MindRoomMCPToolkit(Toolkit):
         self.credentials_manager = credentials_manager
         self.worker_target = worker_target
         self.call_timeout_seconds = float(call_timeout_seconds) if call_timeout_seconds is not None else None
-        self.include_tools = _normalize_tool_name_filter(include_tools)
-        self.exclude_tools = _normalize_tool_name_filter(exclude_tools)
+        self.include_tools = normalize_mcp_tool_name_filter(include_tools)
+        self.exclude_tools = normalize_mcp_tool_name_filter(exclude_tools)
         if self._is_oauth_backed():
             self._register_oauth_bridge_tools()
             if self.manager is not None:
@@ -217,6 +211,10 @@ class MindRoomMCPToolkit(Toolkit):
                     "input_schema": tool.input_schema,
                     "output_schema": tool.output_schema,
                     "title": tool.title,
+                    "read_only_hint": tool.read_only_hint,
+                    "destructive_hint": tool.destructive_hint,
+                    "idempotent_hint": tool.idempotent_hint,
+                    "open_world_hint": tool.open_world_hint,
                 }
                 for tool in self._filtered_catalog_tools(catalog)
             ],
@@ -264,10 +262,7 @@ class MindRoomMCPToolkit(Toolkit):
         tool_name: str,
         arguments: dict[str, object],
     ) -> ToolValue | str:
-        """Call one manager-owned tool and preserve structured reconnect/catalog errors.
-
-        A failed call's error ends with ``_argument_hint`` when it has one.
-        """
+        """Return MCP application errors with argument hints; let transport and protocol failures raise."""
         if self.manager is None:
             msg = f"MCP server '{self.server_id}' is not connected"
             raise RuntimeError(msg)
@@ -292,18 +287,20 @@ class MindRoomMCPToolkit(Toolkit):
                 },
             )
         except MCPToolCallError as exc:
-            if (hint := self._argument_hint(exc, tool_name, arguments)) is None:
-                raise
-            msg = f"{exc}\n\n{hint}"
-            raise MCPToolCallError(self.server_id, msg) from exc
+            hint = self._argument_hint(exc, tool_name, arguments)
+            msg = f"{exc}\n\n{hint}" if hint is not None else str(exc)
+            return ToolOutcome(content=msg, is_error=True, counts_as_tool_failure=False, keep_output_inline=True)
 
     def _build_function(self, tool: MCPDiscoveredTool) -> Callable[..., Awaitable[ToolValue | str]]:
         async def _call_tool(**kwargs: object) -> ToolValue | str:
             return await self._call_tool_with_error_payload(tool.remote_name, dict(kwargs))
 
-        return passthrough_tool(name=tool.function_name, description=tool.description, parameters=tool.input_schema)(
-            _call_tool,
-        )
+        return passthrough_tool(
+            name=tool.function_name,
+            description=tool.description,
+            parameters=tool.input_schema,
+            output_schema=tool.output_schema,
+        )(_call_tool)
 
 
 def _forwarding[T](method: Callable[..., Awaitable[T]]) -> Callable[..., Awaitable[T]]:

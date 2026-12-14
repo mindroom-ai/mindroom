@@ -8,7 +8,8 @@ from typing import TYPE_CHECKING
 
 from mindroom.agent_loop.model_loop import SendRequest
 from mindroom.approval.receipt_readers import take_unsent_receipt
-from mindroom.event_journal import ApprovalCall, ApprovalDecision
+from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision
+from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
 
 if TYPE_CHECKING:
@@ -36,7 +37,7 @@ def _receipt_call_label(call: ApprovalCall) -> str:
     return f"{name} ({call_id})"
 
 
-def build_approval_receipt(calls: tuple[ApprovalCall, ...]) -> str:
+def _build_approval_receipt(calls: tuple[ApprovalCall, ...]) -> str:
     """Render trusted model context for decided ``calls``, as one reader sees what ``approval_receipt_context`` binds."""
     lines = [_APPROVAL_RECEIPT_HEADER]
     for call in calls:
@@ -82,17 +83,22 @@ async def approval_receipt_hook(state: LoopState) -> RequestDecision:
     The hook goes on every run; ``approval_receipt_context`` decides which runs read the receipt, and under which
     ids it names their calls, each as the request sends it. The receipt follows what the run's messages end with:
     a resumed run's answers to its decided calls, or a fresh run's input. It stays there for the run's later
-    requests, so the system prompt and every message before it are what earlier requests sent. Like the turn's
-    memory results, it is turn context: the run stores it there unless it stopped after a call, so its resume and,
-    outside a message limit, later turns send it unchanged.
+    requests until a compaction folds it after an assistant exchange. As turn context, it does not count toward the
+    history message limit; if it remains in the stored run, it replays in place.
     """
     calls = take_unsent_receipt(state.run.run_id, partial(_sent_call_id, state.messages))
     if calls is not None:
-        state.messages.append(Message(role="user", content=build_approval_receipt(calls), is_turn_context=True))
+        state.messages.append(
+            Message(
+                role="user",
+                content=_build_approval_receipt(calls),
+                is_turn_context=True,
+                meta=MessageMeta(runtime_event="notice"),
+            ),
+        )
     return SendRequest()
 
 
 __all__ = [
     "approval_receipt_hook",
-    "build_approval_receipt",
 ]

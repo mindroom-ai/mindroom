@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
@@ -24,13 +25,16 @@ from mindroom.prompts import (
     SKILLS_TOOL_USAGE_PROMPT,
     WORKSPACE_SKILL_AUTHORING_PROMPT,
 )
-from mindroom.tool_system.output_files import OUTPUT_PATH_ARGUMENT, tool_workdir
+from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
+from mindroom.tool_system.output_files import tool_workdir
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
+from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, ToolGate
 from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
-from tests.conftest import bind_runtime_paths, install_model_providers
 from tests.fakes.scripted_model import ScriptedModel
+from tests.runtime_fixture_helpers import bind_runtime_paths
+from tests.support.turn_mocks import install_model_providers
 from tests.tool_system import agno_parity_support as support
 from tests.turn_model_helpers import turn_model
 
@@ -41,6 +45,7 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.agent_modes import AgentMode
     from mindroom.tool_system.tool_function import ToolFunction
+    from mindroom.tool_system.worker_routing import ExecutionChannel
 
 _LISTEN = {"tools": ["memory"], "listen": {"rooms": ["!lobby:localhost"], "tools": ["memory"]}}
 
@@ -70,23 +75,22 @@ def _build(
     monkeypatch: pytest.MonkeyPatch,
     *,
     agent_cfg: dict[str, Any] | None = None,
+    defaults: dict[str, Any] | None = None,
     prompts: dict[str, str] | None = None,
     approval_matches: tuple[str, ...] = (),
     process_env: dict[str, str] | None = None,
     native_tool_search: bool = False,
     execution_identity: ToolExecutionIdentity | None = None,
     knowledge: AgentKnowledge | None = None,
-    outside_matrix: bool = False,
     supports_native_tool_approval: bool = True,
     tool_function_filter: Callable[[ToolFunction], bool] | None = None,
     agent_mode: AgentMode = "standard",
     persona: SubagentPersona | None = None,
-    disable_runtime_capabilities: bool = False,
 ) -> tuple[AgentBuild, RuntimePaths]:
     rp = _runtime_paths(tmp_path, process_env=process_env)
     payload: dict[str, Any] = {
         "agents": {"assistant": {"display_name": "Assistant", "role": "A helpful assistant.", **(agent_cfg or {})}},
-        "defaults": {"tools": []},
+        "defaults": {"tools": [], **(defaults or {})},
         "models": {"default": {"provider": "anthropic", "id": "claude-sonnet-4-6"}},
         "timezone": "UTC",
     }
@@ -106,12 +110,10 @@ def _build(
         knowledge=knowledge,
         model=turn_model(config, rp, "assistant"),
         plugins=config_plugins(config, rp),
-        outside_matrix=outside_matrix,
         supports_native_tool_approval=supports_native_tool_approval,
         tool_function_filter=tool_function_filter,
         agent_mode=agent_mode,
         persona=persona,
-        disable_runtime_capabilities=disable_runtime_capabilities,
     )
     return build, rp
 
@@ -122,6 +124,23 @@ def _write_skill(rp: RuntimePaths, name: str, description: str = "Test skill.") 
     content = f"---\nname: {name}\ndescription: {description}\n---\n\nFollow {name}.\n"
     (skill_dir / "SKILL.md").write_text(content, encoding="utf-8")
     return skill_dir
+
+
+@pytest.mark.parametrize("opt_out", [False, True])
+def test_matrix_participation_fact_follows_resolved_defaults(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    opt_out: bool,
+) -> None:
+    """The Matrix prompt reflects inherited participation unless the agent explicitly disables it."""
+    build, _ = _build(
+        tmp_path,
+        monkeypatch,
+        agent_cfg={"participation": {"enabled": False}} if opt_out else {},
+        defaults={"participation": {}},
+    )
+    assert ("judges unmentioned messages" in (build.prompt.role or "")) is not opt_out
 
 
 @pytest.mark.parametrize(
@@ -194,7 +213,7 @@ def test_matrix_automation_facts_suppressed_by_explicit_identity_override(
 def test_matrix_automation_facts_absent_outside_matrix_and_for_personas(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    channel: str | None,
+    channel: ExecutionChannel | None,
     prompts: dict[str, str] | None,
     persona: SubagentPersona | None,
 ) -> None:
@@ -207,7 +226,6 @@ def test_matrix_automation_facts_absent_outside_matrix_and_for_personas(
         monkeypatch,
         agent_cfg={"participation": {}, **_LISTEN},
         prompts=prompts,
-        outside_matrix=channel is not None,
         execution_identity=identity,
         persona=persona,
     )
@@ -249,6 +267,72 @@ def test_workspace_skill_authoring_gating(
     """WORKSPACE_SKILL_AUTHORING_PROMPT follows registry workspace writers across eager, deferred, and minimal modes."""
     build, _ = _build(tmp_path, monkeypatch, agent_cfg=agent_cfg, native_tool_search=native_search, agent_mode=mode)
     assert (WORKSPACE_SKILL_AUTHORING_PROMPT in build.prompt.instructions) is expected
+
+
+@pytest.mark.parametrize("case", ["writable", "deferred-code-mode", "excluded", "approval-gated", "skill-manage"])
+def test_monty_workspace_skill_authoring_without_output_redirect(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    """Only callable writers enable skill authoring; a nested skill manager makes the fallback unnecessary."""
+    pytest.importorskip("pydantic_monty")
+    writers = ("write_file", "edit_file")
+    filesystem: dict[str, Any] = {"defer": "code_mode"}
+    code_mode = {"code_mode": {"defer": True}} if case == "deferred-code-mode" else "code_mode"
+    tools = [code_mode, {"filesystem": filesystem}]
+    if case == "excluded":
+        filesystem["exclude_tools"] = list(writers)
+    if case == "skill-manage":
+        tools.append({"skill_manage": {"defer": "code_mode"}})
+    build, _ = _build(
+        tmp_path,
+        monkeypatch,
+        agent_cfg={"tools": tools},
+        approval_matches=writers if case == "approval-gated" else (),
+        native_tool_search=False,
+    )
+    if case == "deferred-code-mode":
+        assert {"tool_search", "call_tool"} <= build.spec.model_functions.keys()
+        assert build.request_template.deferred_tools.portable
+        assert "code_mode" in build.request_template.deferred_tools.names
+    expected = case in {"writable", "deferred-code-mode"}
+    assert (WORKSPACE_SKILL_AUTHORING_PROMPT in build.prompt.instructions) is expected
+    assert OUTPUT_REDIRECT_PROMPT not in build.prompt.instructions
+
+
+@pytest.mark.parametrize(
+    ("tools", "mode"),
+    [
+        pytest.param(["code_mode", {"filesystem": {"defer": "code_mode"}}], "standard", id="monty"),
+        pytest.param(["filesystem"], "standard", id="eager"),
+        pytest.param([{"filesystem": {"defer": True}}], "minimal", id="cli-deferred"),
+    ],
+)
+@pytest.mark.parametrize("mounts_storage", [False, True], ids=["scratch-only", "workspace-mounted"])
+def test_workspace_skill_authoring_requires_worker_workspace_mount(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tools: list[Any],
+    mode: AgentMode,
+    mounts_storage: bool,
+) -> None:
+    """Workspace skills won't load from a worker that only writes into scratch storage."""
+    if "code_mode" in tools:
+        pytest.importorskip("pydantic_monty")
+    process_env = {"MINDROOM_WORKER_BACKEND": "static_runner", "MINDROOM_SANDBOX_PROXY_URL": "http://runner.invalid"}
+    if mounts_storage:
+        process_env["MINDROOM_STATIC_RUNNER_AGENT_STORAGE"] = "true"
+    build, _ = _build(
+        tmp_path,
+        monkeypatch,
+        agent_cfg={"tools": tools, "worker_tools": ["filesystem"]},
+        process_env=process_env,
+        agent_mode=mode,
+    )
+    if mode == "minimal":
+        assert any(entry.name == "filesystem" for entry in build.surface.deferred)
+    assert (WORKSPACE_SKILL_AUTHORING_PROMPT in build.prompt.instructions) is mounts_storage
 
 
 @pytest.mark.parametrize(
@@ -362,7 +446,6 @@ def _secret_tool_hints(build: AgentBuild) -> list[str]:
         (("shell", *_SECRET_TOOLKITS), "eager", "run_shell_command", None),
         (("shell", "egress_credentials"), "eager", "broker-off", None),
         (("shell", *_SECRET_TOOLKITS), "eager", "broker-off", "TEMPORARY_SECRETS_PROMPT"),
-        (("shell", *_SECRET_TOOLKITS), "eager", "runtime-off", None),
         (("shell", *_SECRET_TOOLKITS), "eager", "workdir", "SECRET_TOOLS_PROMPT"),
     ],
 )
@@ -383,30 +466,28 @@ def test_secret_tool_prompt_gating(
             agent_cfg={"tools": list(toolkits) if discovery == "eager" else [{n: {"defer": True}} for n in toolkits]},
             native_tool_search=discovery == "native",
             process_env={"MINDROOM_EGRESS_BROKER_PORT": "off"} if constraint == "broker-off" else None,
-            disable_runtime_capabilities=constraint == "runtime-off",
             tool_function_filter=lambda fn: fn.name != constraint,
         )
     assert _secret_tool_hints(build) == ([PROMPT_DEFAULTS[prompt_name]] if prompt_name else [])
 
 
 @pytest.mark.parametrize(
-    ("outside_matrix", "room_id", "expected"),
-    [(True, "!lobby:localhost", False), (False, None, False), (False, "!lobby:localhost", True)],
+    ("channel", "room_id", "expected"),
+    [("openai_compat", "!lobby:localhost", False), ("matrix", None, False), ("matrix", "!lobby:localhost", True)],
 )
 def test_secret_tool_prompt_requires_matrix_room(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    outside_matrix: bool,
+    channel: ExecutionChannel,
     room_id: str | None,
     expected: bool,
 ) -> None:
     """Do not advertise masked cards when the turn cannot post one to its Matrix room."""
-    identity = ToolExecutionIdentity("matrix", "assistant", "@alice:localhost", room_id, None, None, "sess-1")
+    identity = ToolExecutionIdentity(channel, "assistant", "@alice:localhost", room_id, None, None, "sess-1")
     build, _ = _build(
         tmp_path,
         monkeypatch,
         agent_cfg={"tools": ["shell", *_SECRET_TOOLKITS]},
-        outside_matrix=outside_matrix,
         execution_identity=identity,
     )
     assert _secret_tool_hints(build) == ([PROMPT_DEFAULTS["SECRET_TOOLS_PROMPT"]] if expected else [])
@@ -593,6 +674,121 @@ def test_minimal_mode_deferred_worker_routed_shell_placement(
     assert "- File access for path tools:" not in local_role
     assert "by file_access" not in local_role
     assert "- Not confined to the agent workspace (only a worker isolates them): `shell`." in local_role
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("worker_tool", "defer_shell", "hide_shell", "expected_in_worker"),
+    [
+        pytest.param("filesystem", False, True, True, id="hidden-local-shell"),
+        pytest.param("shell", True, True, False, id="hidden-deferred-worker-shell"),
+        pytest.param("filesystem", True, False, False, id="discoverable-local-shell"),
+    ],
+)
+async def test_skill_paths_follow_the_shell_only_if_it_is_offered(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    worker_tool: str,
+    *,
+    defer_shell: bool,
+    hide_shell: bool,
+    expected_in_worker: bool,
+) -> None:
+    """Skill paths suit the available tools, including a shell discovered through tool search."""
+    skill_dir = _write_skill(_runtime_paths(tmp_path), "release-check")
+    build, _ = _build(
+        tmp_path,
+        monkeypatch,
+        agent_cfg={"tools": [{"shell": {"defer": defer_shell}}, "filesystem"], "worker_tools": [worker_tool]},
+        defaults={"allow_shell_without_worker": True},
+        process_env={"MINDROOM_WORKER_BACKEND": "kubernetes", "MINDROOM_SANDBOX_PROXY_TOKEN": "test-token"},
+        approval_matches=("run_shell_command",) if hide_shell else (),
+        supports_native_tool_approval=False,
+    )
+
+    assert ("run_shell_command" in build.spec.functions) is not hide_shell
+    assert ("run_shell_command" in build.request_template.deferred_tools.names) is (defer_shell and not hide_shell)
+    result = await execute_tool_call(
+        build.spec.functions["skill"],
+        {"name": "release-check"},
+        ToolCallContext(run_id="run", session_id="session", user_id="@alice:localhost", call_id="call-1"),
+        middleware=build.tool_policy,
+    )
+    assert not result.is_error
+    assert json.loads(str(result.content))["directory"] == (
+        "skills/release-check" if expected_in_worker else skill_dir.as_posix()
+    )
+
+
+@pytest.mark.asyncio
+async def test_skill_paths_follow_an_approval_gated_host_shell_without_the_sandboxed_command(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The offered host shell needs host skill paths even when filesystem tools are worker-routed."""
+    skill_dir = _write_skill(_runtime_paths(tmp_path), "release-check")
+    host_shell = "run_unsandboxed_shell_command"
+    build, _ = _build(
+        tmp_path,
+        monkeypatch,
+        agent_cfg={
+            "tools": [{"shell": {"local_sandbox": "read_only", "include_tools": [host_shell]}}, "filesystem"],
+            "worker_tools": ["filesystem"],
+        },
+        defaults={"allow_shell_without_worker": True},
+        process_env={"MINDROOM_WORKER_BACKEND": "kubernetes", "MINDROOM_SANDBOX_PROXY_TOKEN": "test-token"},
+    )
+
+    assert "read_file" in build.spec.model_functions
+    assert "run_shell_command" not in build.spec.functions
+    assert build.spec.model_functions[host_shell].gate is ToolGate.CONFIRM
+    result = await execute_tool_call(
+        build.spec.functions["skill"],
+        {"name": "release-check"},
+        ToolCallContext(run_id="run", session_id="session", user_id="@alice:localhost", call_id="call-1"),
+        middleware=build.tool_policy,
+    )
+    assert not result.is_error
+    assert json.loads(str(result.content))["directory"] == skill_dir.as_posix()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("writable", [True, False], ids=["writable", "read-only"])
+async def test_skill_paths_follow_a_worker_terminal_only_if_it_can_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    writable: bool,
+) -> None:
+    """A worker terminal can run commands without exposing its shell tool, but reading output does not run commands."""
+    identity = ToolExecutionIdentity("matrix", "assistant", "@alice:localhost", "!room:localhost", None, None, "sess-1")
+    terminal = "terminal" if writable else {"terminal": {"include_tools": ["terminal_read"]}}
+    build, _ = _build(
+        tmp_path,
+        monkeypatch,
+        agent_cfg={
+            "tools": [terminal, {"shell": {"defer": "code_mode"}}],
+            "worker_tools": ["shell"],
+            "skills": ["mindroom-docs"],
+        },
+        process_env={"MINDROOM_WORKER_BACKEND": "kubernetes", "MINDROOM_SANDBOX_PROXY_TOKEN": "test-token"},
+        execution_identity=identity,
+    )
+
+    assert "run_shell_command" in build.spec.functions
+    assert "run_shell_command" not in build.spec.model_functions
+    assert "terminal_read" in build.spec.model_functions
+    assert ("terminal_write" in build.spec.model_functions) is writable
+    result = await execute_tool_call(
+        build.spec.functions["skill"],
+        {"name": "mindroom-docs"},
+        ToolCallContext(run_id="run", session_id="sess-1", user_id="@alice:localhost", call_id="call-1"),
+        middleware=build.tool_policy,
+    )
+    assert not result.is_error
+    payload = json.loads(str(result.content))
+    assert payload["skill_name"] == "mindroom-docs"
+    assert ("directory" in payload) is not writable
 
 
 def test_skills_deduplication_diagnostics_overrides_and_cache_stability(

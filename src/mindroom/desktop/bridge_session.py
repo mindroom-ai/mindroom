@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -14,8 +14,8 @@ from mindroom.desktop.bridge import DesktopBridge, DesktopBridgePolicy, DesktopC
 from mindroom.desktop.command_journal import controller_journal_key, desktop_journal_path
 from mindroom.desktop.filesystem import DesktopFilesystem
 from mindroom.desktop.native_config import require_supported_local_access
-from mindroom.desktop.playwright_mcp import PlaywrightMCPBrowserProvider
-from mindroom.desktop.provider import PyAutoGuiDesktopProvider
+from mindroom.desktop.os_safety import is_protected_system_app
+from mindroom.desktop.provider import LocalDesktopProvider
 from mindroom.desktop.session import open_desktop_client, prepare_desktop_client
 from mindroom.desktop.shell import DesktopShell
 from mindroom.desktop.transport import DesktopTransport
@@ -28,8 +28,12 @@ if TYPE_CHECKING:
     import nio
 
     from mindroom.constants import RuntimePaths
+    from mindroom.desktop.browser_contract import NativeBrowserProvider
+    from mindroom.desktop.browser_extension_hub import BrowserExtensionHub
+    from mindroom.desktop.local_browser_runtime import CDPTargetClassifications
     from mindroom.desktop.native_config import NativeDesktopConfig
     from mindroom.desktop.session import DesktopMatrixSession, DesktopOwnedSession
+    from mindroom.desktop.shell import DesktopApprovalInterlock
     from mindroom.matrix.device_identity import PinnedMatrixDevice
 
 logger = get_logger(__name__)
@@ -53,13 +57,14 @@ async def _verify_controller_then_publish_keys(client: nio.AsyncClient, controll
     await prepare_desktop_client(client)
 
 
-def controller_policies_from_config(config: NativeDesktopConfig) -> tuple[DesktopControllerPolicy, ...]:
+def _controller_policies_from_config(config: NativeDesktopConfig) -> tuple[DesktopControllerPolicy, ...]:
     """Build per-controller bridge policies from a saved native configuration."""
     return tuple(
         DesktopControllerPolicy(
             controller=entry.controller,
             allowed_requester_ids=frozenset(entry.allowed_requester_ids),
             allowed_agent_names=frozenset(entry.allowed_agent_names),
+            pairing_id=entry.pairing_id,
         )
         for entry in config.controllers
     )
@@ -84,7 +89,7 @@ class DesktopBridgeSession:
     """One started Desktop run; its caller supervises `workers`, and `close` stops and releases the run."""
 
     bridge: DesktopBridge
-    browser: PlaywrightMCPBrowserProvider | None
+    browser: NativeBrowserProvider | None
     workers: tuple[asyncio.Task[None], ...]
     _resources: AsyncExitStack = field(repr=False)
     _deps: DesktopBridgeSessionDeps = field(default_factory=DesktopBridgeSessionDeps, repr=False)
@@ -97,7 +102,7 @@ class DesktopBridgeSession:
 
     def update_controllers(self, config: NativeDesktopConfig) -> dict[str, object]:
         """Hot-reload the live bridge's controller policies from saved config."""
-        return self.bridge.update_controllers(controller_policies_from_config(config))
+        return self.bridge.update_controllers(_controller_policies_from_config(config))
 
     @property
     def live(self) -> bool:
@@ -136,6 +141,11 @@ async def start_desktop_bridge_session(
     http_headers: Mapping[str, str] | None,
     control_lease_seconds: int | None = None,
     shell_auto_approve_seconds: int | None = None,
+    preserved_controller_keys: frozenset[str] = frozenset(),
+    defer_legacy_import: bool = False,
+    extension_hub: BrowserExtensionHub | None = None,
+    cdp_instances: dict[str, CDPTargetClassifications] | None = None,
+    approval_interlock: DesktopApprovalInterlock | None = None,
     deps: DesktopBridgeSessionDeps | None = None,
 ) -> DesktopBridgeSession:
     """Open Matrix, build exactly the saved capabilities, admit commands, verify the controller, then start the workers.
@@ -161,6 +171,11 @@ async def start_desktop_bridge_session(
             runtime_paths=runtime_paths,
             resources=resources,
             control_lease_expires_at_ms=lease_expires_at_ms,
+            preserved_controller_keys=preserved_controller_keys,
+            defer_legacy_import=defer_legacy_import,
+            extension_hub=extension_hub,
+            cdp_instances=cdp_instances,
+            approval_interlock=approval_interlock,
         )
         if shell_auto_approve_seconds is not None:
             for entry in config.controllers:
@@ -188,6 +203,21 @@ async def start_desktop_bridge_session(
     return DesktopBridgeSession(bridge, browser, workers, resources, deps)
 
 
+async def _stage_installed_browser_extension() -> None:
+    from mindroom.desktop.browser_extension_install import sync_installed_browser_extension  # noqa: PLC0415
+
+    worker = asyncio.create_task(asyncio.to_thread(sync_installed_browser_extension))
+    try:
+        await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        # The slot and its lock must outlive any write from this cancelled startup.
+        drained = asyncio.gather(worker, return_exceptions=True)
+        while not drained.done():
+            with suppress(asyncio.CancelledError):
+                await asyncio.shield(drained)
+        raise
+
+
 async def _build_bridge(
     config: NativeDesktopConfig,
     *,
@@ -195,7 +225,12 @@ async def _build_bridge(
     runtime_paths: RuntimePaths,
     resources: AsyncExitStack,
     control_lease_expires_at_ms: int | None,
-) -> tuple[DesktopBridge, PlaywrightMCPBrowserProvider | None]:
+    preserved_controller_keys: frozenset[str] = frozenset(),
+    defer_legacy_import: bool = False,
+    extension_hub: BrowserExtensionHub | None = None,
+    cdp_instances: dict[str, CDPTargetClassifications] | None = None,
+    approval_interlock: DesktopApprovalInterlock | None = None,
+) -> tuple[DesktopBridge, NativeBrowserProvider | None]:
     """Build the saved capabilities and their bridge, registering each provider's release on `resources`.
 
     Only selected apps construct the GUI provider, so folder and shell runs need no GUI runtime; browser control needs it.
@@ -203,36 +238,67 @@ async def _build_bridge(
     Stopping the bridge closes its shell and closing it closes its folders; their own releases cover a build that failed first.
     """
     require_supported_local_access(config)
-    browser = None
-    if config.browser.enabled:
-        browser = PlaywrightMCPBrowserProvider(
-            output_dir=runtime_paths.storage_root / "desktop-browser",
-            executable_path=config.browser.executable_path,
-            user_data_dir=config.browser.user_data_dir,
-            call_timeout_seconds=config.browser.timeout_seconds,
-            extension_token=runtime_paths.env_value("PLAYWRIGHT_MCP_EXTENSION_TOKEN"),
-        )
-        resources.push_async_callback(browser.close)
-    provider = (
-        PyAutoGuiDesktopProvider(
-            allowed_app_ids=frozenset(config.allowed_app_ids),
-            max_screenshot_width=config.capture.max_screenshot_width,
-            jpeg_quality=config.capture.jpeg_quality,
-        )
-        if config.allowed_app_ids
-        else None
-    )
     filesystem = None
     if config.files.roots:
         filesystem = DesktopFilesystem(config.files.roots)
         resources.callback(filesystem.close)
+    browser: NativeBrowserProvider | None = None
+    if config.browser.enabled:
+        from mindroom.desktop.local_browser import build_desktop_browser_provider  # noqa: PLC0415
+
+        extension_mode = config.browser.mode == "extension"
+        if extension_mode:
+            # Starting the relay for status or inspection must not modify the unpacked extension.
+            await _stage_installed_browser_extension()
+
+        resolved_hub = extension_hub
+        if extension_mode and resolved_hub is None:
+            from pathlib import Path  # noqa: PLC0415
+
+            from mindroom.desktop.browser_extension_hub import BrowserExtensionHub  # noqa: PLC0415
+
+            raw_socket = runtime_paths.env_value("MINDROOM_BROWSER_RELAY_SOCKET")
+            resolved_hub = BrowserExtensionHub(
+                socket_path=Path(raw_socket).expanduser() if raw_socket else None,
+            )
+            try:
+                await resolved_hub.start()
+            except (OSError, RuntimeError) as exc:
+                logger.warning(
+                    "desktop_browser_extension_hub_start_failed",
+                    socket_path=str(resolved_hub.socket_path),
+                    error=str(exc),
+                )
+            resources.push_async_callback(resolved_hub.stop)
+        browser = build_desktop_browser_provider(
+            config.browser,
+            output_dir=runtime_paths.storage_root / "desktop-browser",
+            extension_hub=resolved_hub,
+            scoped_extension_cleanup=extension_hub is not None,
+            filesystem=filesystem,
+            cdp_instances=cdp_instances,
+        )
+        resources.push_async_callback(browser.close)
+    allowed_app_ids = frozenset(app_id for app_id in config.allowed_app_ids if not is_protected_system_app(app_id))
+    if blocked_apps := sorted(set(config.allowed_app_ids) - allowed_app_ids):
+        logger.warning("desktop_protected_security_apps_filtered", app_ids=blocked_apps)
+    provider = (
+        LocalDesktopProvider(
+            allowed_app_ids=allowed_app_ids,
+            max_screenshot_width=config.capture.max_screenshot_width,
+            jpeg_quality=config.capture.jpeg_quality,
+        )
+        if allowed_app_ids
+        else None
+    )
     shell = None
     if config.shell.enabled:
         # Login-shell capture needs pwd, so only runs that passed the POSIX check import it.
         from mindroom.desktop.login_environment import capture_login_environment  # noqa: PLC0415
 
-        shell = DesktopShell(environment=await capture_login_environment())
+        shell = DesktopShell(environment=await capture_login_environment(), approval_interlock=approval_interlock)
         resources.push_async_callback(shell.close)
+    journal_path = desktop_journal_path(runtime_paths.storage_root)
     bridge = DesktopBridge(
         client=client,
         provider=provider,
@@ -240,19 +306,21 @@ async def _build_bridge(
             controller=config.controller,
             allowed_requester_ids=frozenset(config.allowed_requester_ids),
             allowed_agent_names=frozenset(config.allowed_agent_names),
-            allowed_app_ids=frozenset(config.allowed_app_ids),
+            allowed_app_ids=allowed_app_ids,
             allow_control=control_lease_expires_at_ms is not None,
             control_lease_expires_at_ms=control_lease_expires_at_ms,
             browser_enabled=config.browser.enabled,
             allowed_file_roots=config.files.roots,
             shell_enabled=config.shell.enabled,
-            controllers=controller_policies_from_config(config),
+            controllers=_controller_policies_from_config(config),
         ),
         browser_provider=browser,
         filesystem=filesystem,
         shell=shell,
-        journal_path=desktop_journal_path(runtime_paths.storage_root),
-        legacy_journal_path=runtime_paths.storage_root / "desktop_bridge" / "command_journal.json",
+        approval_interlock=approval_interlock,
+        preserved_controller_keys=preserved_controller_keys,
+        journal_path=journal_path,
+        legacy_journal_path=None if defer_legacy_import else journal_path.with_name("command_journal.json"),
     )
     resources.callback(bridge.close)
     return bridge, browser
@@ -274,7 +342,6 @@ __all__ = [
     "DesktopBridgeSession",
     "DesktopBridgeSessionDeps",
     "DesktopWorkerStoppedError",
-    "controller_policies_from_config",
     "first_worker_exit",
     "start_desktop_bridge_session",
 ]

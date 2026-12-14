@@ -19,38 +19,33 @@ from unittest.mock import MagicMock
 
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
-from mindroom.event_journal import ApprovalCall, approval_arguments_digest
+from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
 from mindroom.history.session_context import create_scope_session_storage, resolve_bound_team_scope
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import HistoryScope
 from mindroom.llm.runs import RunRecord, TeamRunRecord
 from mindroom.message_target import MessageTarget
 from mindroom.response_turn import TurnSinks, collect_streamed_response_content
-from mindroom.streaming import ReplacementStreamingResponse
 from mindroom.teams.envelope import TeamTurnSpec, team_response_stream
 from mindroom.teams.resume import continue_paused_team_run
 from mindroom.teams.spec import TeamMode
 from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.context_scope import current_tool_call, get_tool_runtime_context
 from mindroom.tool_system.events import CollectedStreamPresentation, FailedReply, StructuredStreamChunk
-from mindroom.tool_system.invocation import current_tool_call
-from mindroom.tool_system.runtime_context import (
-    get_tool_runtime_context,
-    tool_runtime_context,
-)
+from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.access_schema_support import with_current_room_member_access, with_responder_access
 from tests.ai_user_id_helpers import team_orchestrator
 from tests.approval_continuation_helpers import decided_calls
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
+from tests.fakes.scripted_model import ScriptedModel, ScriptStep, calls, tool_call, usage
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
-    install_model_providers,
     make_conversation_reader_mock,
     make_relation_lookup,
-    make_turn_context,
     test_runtime_paths,
 )
-from tests.fakes.scripted_model import ScriptedModel, ScriptStep, calls, tool_call, usage
 from tests.scripted_agent_helpers import registered_toolkit
+from tests.support.turn_mocks import install_model_providers, make_turn_context
 from tests.turn_model_helpers import team_member_models
 
 if TYPE_CHECKING:
@@ -201,7 +196,7 @@ async def collect_team_reply(
         presentation=CollectedStreamPresentation(
             show_tool_calls=ctx.show_tool_calls,
             track_hidden_tools=True,
-            replaces_text=ReplacementStreamingResponse.replaces_text,
+            replaces_text=True,
         ),
     )
     if tool_trace is not None:

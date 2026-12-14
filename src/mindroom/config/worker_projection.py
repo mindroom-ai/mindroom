@@ -3,6 +3,7 @@
 Worker code runs in the process that holds this data, so it is built by allowlist:
 a runner resolves the requesting agent, its execution scope and workspace, its
 file access, knowledge paths, and plugin tools from these fields and nothing else.
+Requests also carry active AI destination policy, never part of a worker's launch configuration.
 Models, MCP servers, plugin settings, tool overrides, memory provider settings,
 Git sources, prompts, rooms, teams, access policy, and every other section stay
 in the primary runtime.
@@ -17,6 +18,8 @@ from pydantic import ValidationError
 
 from mindroom.config.models import ToolConfigEntry
 
+__all__ = ["worker_config_data"]
+
 _DEFAULTS_FIELDS = (
     "file_access",
     "worker_scope",
@@ -30,6 +33,7 @@ _AGENT_FIELDS = (
     "knowledge_bases",
     "worker_scope",
     "file_access",
+    # Tool availability needs targets; model aliases stay primary.
     "delegate_to",
 )
 _PRIVATE_FIELDS = ("per", "root", "template_dir")
@@ -84,9 +88,11 @@ def _plugin(entry: object) -> object | None:
     return _fields(mapping, _PLUGIN_FIELDS) if mapping is not None else None
 
 
-def worker_config_data(config_data: Mapping[str, object]) -> dict[str, object]:
+def worker_config_data(config_data: Mapping[str, object], *, include_ai_policy: bool = False) -> dict[str, object]:
     """Return the allowlisted part of authored config data that runners and workers resolve."""
     projected: dict[str, object] = {}
+    if include_ai_policy and (policy := config_data.get("ai_policy")) is not None:
+        projected["ai_policy"] = policy
     defaults = _mapping(config_data.get("defaults"))
     if defaults is not None:
         projected["defaults"] = _with_tool_names(_fields(defaults, _DEFAULTS_FIELDS), defaults)

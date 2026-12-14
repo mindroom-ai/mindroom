@@ -5,18 +5,19 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from contextlib import asynccontextmanager
+from contextvars import Context
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from mindroom.config.load_attempt import ConfigLoad, load_config_attempt
-from mindroom.config.main import failed_config_source_fingerprint
 from mindroom.config.reload_status import ConfigReloadStatus
 from mindroom.config.yaml_includes import source_files_fingerprint
+from mindroom.database_runtime import pending_database_restart
 from mindroom.event_journal.opening import describe_event_journal, pending_event_journal_restart
 from mindroom.logging_config import get_logger
 from mindroom.orchestration.config_updates import build_config_update_plan, plugin_change_paths
 from mindroom.orchestration.runtime import cancel_logged_task, create_logged_task
-from mindroom.tool_jobs.settings import pending_background_tool_jobs_restart
+from mindroom.startup_pinned_settings import has_pending_restart
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
@@ -28,6 +29,8 @@ if TYPE_CHECKING:
     from mindroom.orchestration.config_updates import ConfigUpdatePlan
     from mindroom.response_admission import ResponseAdmissionGate
 
+__all__ = ["ConfigReloadLifecycle", "load_published_config", "load_startup_config"]
+
 logger = get_logger(__name__)
 
 _CONFIG_RELOAD_DEBOUNCE_SECONDS = 2.0
@@ -38,11 +41,6 @@ _REPLACEMENT_DRAIN_WARNING_INTERVAL_SECONDS = 30.0
 # so a busy install may never observe a fully idle moment. Bound the wait rather
 # than letting a replacement be deferred forever.
 _REPLACEMENT_DRAIN_FORCE_AFTER_SECONDS = 600.0
-
-
-def _effective_config_state(config: Config) -> tuple[dict[str, object], object]:
-    """Compare runtime config alongside approval rules so ``True`` vs ``1`` reloads without key-order churn."""
-    return config.runtime_model_dump(), config.tool_approval
 
 
 @dataclass
@@ -173,14 +171,24 @@ class ConfigReloadLifecycle:
         """Acknowledge source bytes only after their complete runtime publication."""
         self._fully_applied_config = config
         self.status = ConfigReloadStatus(
-            status="restart_required"
-            if (
-                pending_event_journal_restart(config, self.runtime_paths)
-                or pending_background_tool_jobs_restart(config, self.runtime_paths)
-            )
-            else "applied",
+            status="restart_required" if has_pending_restart(config, self.runtime_paths) else "applied",
             fingerprint=config.source_fingerprint,
         )
+
+    def _warn_pending_store_restarts(self, config: Config) -> None:
+        # Saved store edits are adopted for display, but cannot move the running stores.
+        if pending_event_journal_restart(config, self.runtime_paths):
+            logger.warning(
+                "config_reload_event_journal_pending_restart",
+                reason="the event journal in force was opened at startup and cannot change until restart",
+                requested=describe_event_journal(config.event_journal, self.runtime_paths),
+            )
+
+        if pending_database_restart(config, self.runtime_paths):
+            logger.warning(
+                "config_reload_database_pending_restart",
+                reason="session storage and workflow run database settings are pinned until restart",
+            )
 
     def request_reload(self) -> None:
         """Queue a debounced config reload; startup applies a request made before the runtime runs once it publishes."""
@@ -199,6 +207,7 @@ class ConfigReloadLifecycle:
             self._run_reload_loop(),
             name="config_reload",
             failure_message="Queued config reload failed",
+            context=Context(),
         )
 
     def record_load_sources(self, source_files: frozenset[Path] | None, *, loaded: bool) -> None:
@@ -254,6 +263,8 @@ class ConfigReloadLifecycle:
             # that applies it; this stale read is never adopted.
             return None
         self.record_load_sources(published.source_files, loaded=published.config is not None)
+        if published.error is not None:
+            self.status = ConfigReloadStatus(status="failed", fingerprint=published.failure_receipt_fingerprint)
         new_config = published.loaded_config()
         self.status = ConfigReloadStatus(status="pending", fingerprint=new_config.source_fingerprint)
         async with self._response_admission_apply_lock:
@@ -262,20 +273,11 @@ class ConfigReloadLifecycle:
                 self._fully_applied_config = runtime_config
             current_config = self._fully_applied_config
 
-            if pending_event_journal_restart(new_config, self.runtime_paths):
-                # Adopted, not refused: the store was opened once at startup and
-                # every bot borrows that one, so no reload can move it and the
-                # planner has no journal case to act on. The reload is inert in
-                # exactly this one field, and the operator hears so here.
-                logger.warning(
-                    "config_reload_event_journal_pending_restart",
-                    reason="the event journal in force was opened at startup and cannot change until restart",
-                    requested=describe_event_journal(new_config.event_journal, self.runtime_paths),
-                )
+            self._warn_pending_store_restarts(new_config)
 
-            current_effective_config = _effective_config_state(current_config)
-            new_effective_config = _effective_config_state(new_config)
-            runtime_effective_config = _effective_config_state(runtime_config)
+            current_effective_config = current_config.effective_reload_state()
+            new_effective_config = new_config.effective_reload_state()
+            runtime_effective_config = runtime_config.effective_reload_state()
             if (
                 self._incomplete_config is None
                 and current_effective_config == new_effective_config == runtime_effective_config
@@ -336,7 +338,7 @@ class ConfigReloadLifecycle:
                     self._incomplete_config = repair_config
                     updated = await self._apply_config_transition(repair_config, fully_applied_config)
                     self._incomplete_config = None
-                if _effective_config_state(fully_applied_config) != _effective_config_state(requested_config):
+                if fully_applied_config.effective_reload_state() != requested_config.effective_reload_state():
                     self._incomplete_config = requested_config
                     requested_updated = await self._apply_config_transition(
                         fully_applied_config,
@@ -553,11 +555,9 @@ class ConfigReloadLifecycle:
         logger.info("Configuration file changed, checking for updates...")
         try:
             updated = await self._update_config()
-        except Exception as exc:
-            self.status = ConfigReloadStatus(
-                status="failed",
-                fingerprint=failed_config_source_fingerprint(exc) or self.status.fingerprint,
-            )
+        except Exception:
+            if self.status.status != "failed":
+                self.status = ConfigReloadStatus(status="failed", fingerprint=self.status.fingerprint)
             logger.exception("Configuration update failed; will retry if a new change is queued")
             return
         if updated is None:

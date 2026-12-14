@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import sys
+from contextlib import redirect_stdout
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -19,7 +21,8 @@ from mindroom.custom_tools.chat_ui import ChatUITools
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
+from tests.identity_helpers import entity_ids
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
     make_matrix_client_mock,
@@ -27,7 +30,6 @@ from tests.conftest import (
     runtime_paths_for,
     test_runtime_paths,
 )
-from tests.identity_helpers import entity_ids
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -259,7 +261,8 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def main(argv: Sequence[str] | None = None) -> None:
     """Export the deterministic fixture without requiring a Matrix server."""
     args = _parse_args(argv)
-    with TemporaryDirectory(prefix="mindroom-chat-ui-contract-") as tmp_root:
+    # Keep incidental runtime logs out of the JSON stdout stream.
+    with TemporaryDirectory(prefix="mindroom-chat-ui-contract-") as tmp_root, redirect_stdout(sys.stderr):
         serialized = serialize_chat_ui_contract(asyncio.run(build_chat_ui_contract(Path(tmp_root))))
     if args.output == "-":
         print(serialized, end="")

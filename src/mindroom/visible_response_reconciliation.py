@@ -5,17 +5,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from mindroom.constants import (
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_PENDING,
-    VISIBLE_ROUTER_VOICE_ECHO_KEY,
-)
+from mindroom.constants import VISIBLE_ROUTER_VOICE_ECHO_KEY
 from mindroom.delivery_gateway import SendTextRequest
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT, TurnOutput
 from mindroom.matrix.room_history_reads import find_response_event_ids_via_room_messages
+from mindroom.matrix_content_keys import STREAM_STATUS_COMPLETED, STREAM_STATUS_KEY, STREAM_STATUS_PENDING
 from mindroom.model_selection import command_result_content_to_dict
 from mindroom.response_sources import Unclaimed, UnclaimedReason
 from mindroom.turn_record import canonicalize_turn_record
+from mindroom.turn_restrictions import UNRESTRICTED
 from mindroom.turn_store import SourcePreparation
 
 if TYPE_CHECKING:
@@ -31,7 +29,10 @@ if TYPE_CHECKING:
     from mindroom.response_sources import SourceFate
     from mindroom.runtime_protocols import SupportsClientConfig
     from mindroom.turn_record import TurnRecord
+    from mindroom.turn_restrictions import TurnRestrictions
     from mindroom.turn_store import TurnStore
+
+__all__ = ["VisibleResponseReconciler", "VisibleResponseReconcilerDeps"]
 
 
 @dataclass(frozen=True)
@@ -60,7 +61,7 @@ class VisibleResponseReconciler:
             raise RuntimeError(msg)
         return client
 
-    async def recovered_response_event_id(
+    async def _recovered_response_event_id(
         self,
         handled_turn: TurnRecord,
         *,
@@ -215,6 +216,7 @@ class VisibleResponseReconciler:
             return recovered_response_event_id
         response_event_id = await self.deps.delivery_gateway.send_text(
             SendTextRequest(
+                provenance=UNRESTRICTED_OUTPUT,
                 target=target,
                 response_text=response_text,
                 extra_content=command_result_content_to_dict(handled_turn.command_result_extra_content),
@@ -237,6 +239,7 @@ class VisibleResponseReconciler:
         response_text: str,
         delivery_turn_id: str,
         ai_run_content: Mapping[str, Any],
+        turn_restrictions: TurnRestrictions = UNRESTRICTED,
     ) -> tuple[str | None, str | None]:
         """Send an interactive selection's acknowledgement, which creates the reply its answer then edits.
 
@@ -248,6 +251,7 @@ class VisibleResponseReconciler:
         replies = self.deps.replies
         event_id = await self.deps.delivery_gateway.send_text(
             SendTextRequest(
+                provenance=TurnOutput(turn_restrictions),
                 target=target,
                 response_text=response_text,
                 # The answer edits this message, so clients show it working, and on which model, as they do a
@@ -262,6 +266,7 @@ class VisibleResponseReconciler:
                     room_id=target.room_id,
                     thread_id=target.resolved_thread_id,
                     text=response_text,
+                    turn_restrictions=turn_restrictions,
                 ),
             ),
         )
@@ -294,7 +299,7 @@ class VisibleResponseReconciler:
         if pending_turn is None or await self.settle_deleted_sources(pending_turn, room_id=target.room_id):
             return None, None
         recovered_response_event_id = (
-            await self.recovered_response_event_id(pending_turn.record, room_id=target.room_id)
+            await self._recovered_response_event_id(pending_turn.record, room_id=target.room_id)
             if pending_turn.resumes_response
             else None
         )

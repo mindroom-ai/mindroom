@@ -19,6 +19,8 @@ from mindroom.json_utils import has_only_finite_numbers
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
 
+__all__ = ["SCHEMA_TURNS", "SchemaError", "check_schema", "extract_json", "schema_prompt", "validation_error"]
+
 # How many turns an agent gets to answer with a value that matches: its first, and four corrections.
 SCHEMA_TURNS = 5
 _INSTRUCTION = "End your answer with one fenced json block that matches this JSON Schema:"

@@ -5,6 +5,8 @@ from __future__ import annotations
 import io
 import wave
 
+__all__ = ["WavError", "wav_seconds"]
+
 _SAMPLE_WIDTH_BYTES = 2
 
 

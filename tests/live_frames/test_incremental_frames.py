@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import random
+import time
 from bisect import bisect_left
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal
 
+import nio
 import pytest
 from nio.api import Api
 
@@ -17,28 +19,37 @@ import mindroom.live_frames.publisher as publisher_module
 import mindroom.live_frames.transport as transport_module
 import mindroom.streaming as streaming_module
 import mindroom.tool_system.events as events_module
+from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.history.reply_compactions import ReplyCompactions
 from mindroom.history.types import CompactionLifecycleStart
 from mindroom.live_frames.frames import LIVE_EVENT_TYPE, LiveDocs, live_delta, live_frame
 from mindroom.live_frames.publisher import LivePublisher
 from mindroom.live_frames.transport import LiveSendOutcome
-from mindroom.llm.events import ReportedCall
+from mindroom.llm.events import ReportedCall, ToolProgress
+from mindroom.matrix import room_membership
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.mentions import visible_markdown
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
+from mindroom.matrix.state import MatrixState
 from mindroom.message_target import MessageTarget
-from mindroom.streaming import ReplacementStreamingResponse, StreamingResponse
-from mindroom.tool_system.events import StreamingToolTracker, ToolTraceEntry
+from mindroom.reply_presentation import PROGRESS_PLACEHOLDER, Segment
+from mindroom.streaming import _StreamingResponse
+from mindroom.tool_system.events import StreamingToolTracker, ToolTraceEntry, tool_trace_identity
 from mindroom.tool_system.runtime_context import WorkerProgressEvent
 from mindroom.workers.models import WorkerReadyProgress
-from tests.conftest import bind_runtime_paths, make_matrix_client_mock, runtime_paths_for, test_runtime_paths
+from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_matrix_client_mock,
+    runtime_paths_for,
+    test_runtime_paths,
+)
 from tests.streaming_helpers import FakeReplyRecords
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
-
-    import nio
 
 _ROOM = "!room:localhost"
 _ENTRY_KINDS = ("completed", "started", "minimal_job", "long_job", "no_preview")
@@ -55,8 +66,8 @@ def _streaming(
     tmp_path: Path,
     *,
     encrypted: bool = False,
-    cls: type[StreamingResponse] = StreamingResponse,
-) -> StreamingResponse:
+    replaces_text: bool = False,
+) -> _StreamingResponse:
     async def _noop(*_args: object, **_kwargs: object) -> DeliveredMatrixEvent:
         return DeliveredMatrixEvent(event_id="$reply", content_sent={})
 
@@ -64,8 +75,17 @@ def _streaming(
     target = MessageTarget.resolve(_ROOM, None, "$q")
     runtime_paths = runtime_paths_for(config)
     compactions = ReplyCompactions()
-    hooks = FakeReplyRecords(send=_noop, edit=_noop).hooks()
-    streaming = cls(target, config, runtime_paths, event_id="$reply", compactions=compactions, **hooks)
+    hooks = FakeReplyRecords(send=_noop).hooks()
+    streaming = _StreamingResponse(
+        target,
+        config,
+        runtime_paths,
+        replaces_text=replaces_text,
+        provenance=UNRESTRICTED_OUTPUT,
+        event_id="$reply",
+        compactions=compactions,
+        **hooks,
+    )
     streaming._shows_stream = True
     streaming.live = LivePublisher(client=_client(encrypted=encrypted), room_id=_ROOM)
     compactions.bind(streaming)
@@ -97,14 +117,14 @@ def _entry(index: int, kind: str = "completed") -> ToolTraceEntry:
     )
 
 
-def _commit(streaming: StreamingResponse) -> None:
-    snapshot = streaming._delivery_snapshot(is_final=False, allow_empty_progress=True)
+def _commit(streaming: _StreamingResponse) -> None:
+    snapshot = streaming._delivery_snapshot(allow_empty_progress=True)
     assert snapshot is not None
-    streaming._mark_delivery_committed(streaming_module._prepare_delivery_from_snapshot(snapshot).committed_state)
+    streaming._mark_delivery_committed(streaming_module._prepare_delivery_from_snapshot(snapshot))
 
 
 def _start(
-    streaming: StreamingResponse,
+    streaming: _StreamingResponse,
     tracker: StreamingToolTracker,
     tool_call_id: str,
     cmd: str = "x",
@@ -116,13 +136,13 @@ def _start(
         tool_index=len(streaming.tool_trace) + 1,
     )
     assert entry is not None
-    streaming.append_tool_trace(entry)
+    streaming._presentation.append_tool_trace(entry)
     if marker:
-        streaming._append_tool_marker(text_chunk)
+        streaming._presentation.append_text(text_chunk, marker=True)
 
 
 def _complete(
-    streaming: StreamingResponse,
+    streaming: _StreamingResponse,
     tracker: StreamingToolTracker,
     tool_call_id: str,
     result: str = "ok",
@@ -141,7 +161,7 @@ def _complete(
             pending.visible_tool_index,
         )
     assert tracker.update_visible_trace_entry(streaming.tool_trace, pending, done)
-    streaming.note_tool_trace_changed()
+    streaming._presentation.tool_trace_version += 1
 
 
 def _count(monkeypatch: pytest.MonkeyPatch, target: object, attr: str) -> list[int]:
@@ -161,7 +181,7 @@ class _Harness:
         self.now = start
         self.sent: list[dict[str, object]] = []
         self.outcome = LiveSendOutcome.SENT
-        monkeypatch.setattr(publisher_module.time, "monotonic", lambda: self.now)
+        monkeypatch.setattr(time, "monotonic", lambda: self.now)
 
         async def _send(
             _client: object,
@@ -176,28 +196,27 @@ class _Harness:
 
         monkeypatch.setattr(publisher_module, "send_live_frame", _send)
 
-    async def tick(self, streaming: StreamingResponse, dt: float = 0.1) -> LiveSendOutcome | None:
+    async def tick(self, streaming: _StreamingResponse, dt: float = 0.1) -> LiveSendOutcome | None:
         self.now += dt
         assert streaming.live is not None
         state = streaming.live_state()
         assert state is not None
         return await streaming.live._send_next(*state)
 
-    async def check(self, streaming: StreamingResponse, *, expect: bool) -> dict[str, object] | None:
+    async def check(self, streaming: _StreamingResponse, *, expect: bool) -> dict[str, object] | None:
         before = len(self.sent)
         await self.tick(streaming)
         assert len(self.sent) == before + int(expect)
         return self.sent[-1] if expect else None
 
 
-def _oracle_docs(streaming: StreamingResponse) -> tuple[str, LiveDocs]:
+def _oracle_docs(streaming: _StreamingResponse) -> tuple[str, LiveDocs]:
     assert streaming.event_id is not None
-    display, _ = streaming_module._visible_text(streaming.accumulated_text, in_progress=True)
-    md = (
-        ""
-        if display == streaming_module._PROGRESS_PLACEHOLDER
-        else visible_markdown(streaming.config, streaming.runtime_paths, display)
+    display = streaming_module._visible_text(
+        streaming.accumulated_text,
+        check_cutoff_mention=True,
     )
+    md = "" if display == PROGRESS_PLACEHOLDER else visible_markdown(streaming.config, streaming.runtime_paths, display)
     tools = events_module.serialize_tool_trace(streaming.tool_trace) if streaming.show_tool_calls else ()
     if tools:
         progress = streaming.tool_progress
@@ -222,7 +241,7 @@ def _oracle_docs(streaming: StreamingResponse) -> tuple[str, LiveDocs]:
     )
     segments = tuple({"start": seg["start"], "after_tool": seg["after_tool"]} for seg in streaming._reasoning_segments)
     compactions = tuple(streaming.compactions.content() or ()) if streaming.compactions is not None else ()
-    status = streaming._resolve_stream_status(is_final=False)
+    status = streaming._resolve_stream_status()
     return streaming.event_id, LiveDocs(md, streaming.reasoning_text, tools, status, activity, segments, compactions)
 
 
@@ -251,7 +270,7 @@ class _Oracle:
         self.last_sent: LiveDocs | None = None
         self.sent: list[dict[str, object]] = []
 
-    def step(self, now: float, streaming: StreamingResponse, outcome: LiveSendOutcome) -> None:
+    def step(self, now: float, streaming: _StreamingResponse, outcome: LiveSendOutcome) -> None:
         reply_event_id, docs = _oracle_docs(streaming)
 
         def fits(frame: dict[str, object]) -> bool:
@@ -322,6 +341,60 @@ async def test_idle_ticks_do_zero_work(tmp_path: Path, monkeypatch: pytest.Monke
     assert (serialize_calls[0], fit_calls[0], match_calls[0]) == (0, 0, 0)
 
 
+def test_live_ticks_only_lookup_members_when_mentions_are_possible(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Plain text, reasoning, and tool progress skip the roster; potential mentions use the latest roster."""
+    streaming = _streaming(tmp_path)
+    assert streaming.live is not None
+    streaming.config.agents["helper"] = AgentConfig(display_name="Helper")
+    state = MatrixState()
+    state.add_account("agent_helper", "mindroom_helper", "pw", domain="localhost")
+    save_matrix_state(state, streaming.runtime_paths)
+    room = nio.MatrixRoom(_ROOM, streaming.live.client.user_id)
+    streaming.live.client.rooms[_ROOM] = room
+    names = _count(monkeypatch, _StreamingResponse, "_joined_mention_names")
+    members = _count(monkeypatch, room_membership, "cached_joined_member_ids")
+
+    def markdown() -> str:
+        state = streaming.live_state()
+        assert state is not None
+        return state[1].md
+
+    streaming.accumulated_text = "Working"
+    assert markdown() == "Working"
+    streaming.add_reasoning("Considering @helper")
+    assert markdown() == "Working"
+    _start(streaming, StreamingToolTracker(), "call-0")
+    streaming.apply_chunk(ToolProgress("call-0", "@helper 50%"))
+    assert markdown() == "Working"
+    assert names == members == [0]
+
+    streaming.accumulated_text = "Hello @helper! "
+    assert "matrix.to" not in markdown()
+    assert names == members == [1]
+    mention = "https://matrix.to/#/@mindroom_helper:localhost"
+    room.add_member("@mindroom_helper:localhost", None, None)
+    assert mention in markdown()
+    room.remove_member("@mindroom_helper:localhost")
+    assert "matrix.to" not in markdown()
+    room.add_member("@mindroom_helper:localhost", None, None)
+    streaming.accumulated_text = (
+        '```interactive\n{"question":"Ask \\u0040helper for help?",'
+        '"options":[{"emoji":"✅","label":"Yes","value":"yes"}]}\n```'
+    )
+    assert mention in markdown()
+    assert names == members == [4]
+    streaming.accumulated_text = "More"
+    streaming.base_presentation = replace(
+        streaming.base_presentation,
+        segments=(Segment("answer", "Prior @helper!", span_id="prior"),),
+    )
+    assert mention in markdown()
+    assert names == members == [5]
+
+
 @pytest.mark.asyncio
 async def test_single_entry_changes_touch_one_entry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Progress reuses serialization and refits one entry; append and completion also serialize that entry."""
@@ -332,9 +405,9 @@ async def test_single_entry_changes_touch_one_entry(tmp_path: Path, monkeypatch:
     serialize_calls = _count(monkeypatch, streaming_module, "serialize_tool_trace_entry")
     fit_calls = _count(monkeypatch, frames_module, "_fitted_entry")
     cases: list[tuple[Callable[[], Any], LiveSendOutcome | None, tuple[int, int]]] = [
-        (lambda: streaming.set_tool_progress("call-49", "50%"), LiveSendOutcome.SENT, (0, 1)),
-        (lambda: streaming.set_tool_progress("call-49", "50%"), None, (0, 0)),
-        (lambda: streaming.clear_tool_progress("call-49"), LiveSendOutcome.SENT, (0, 1)),
+        (lambda: streaming.apply_chunk(ToolProgress("call-49", "50%")), LiveSendOutcome.SENT, (0, 1)),
+        (lambda: streaming.apply_chunk(ToolProgress("call-49", "50%")), None, (0, 0)),
+        (lambda: streaming._presentation.clear_tool_progress("call-49"), LiveSendOutcome.SENT, (0, 1)),
         (lambda: _start(streaming, tracker, "call-50"), LiveSendOutcome.SENT, (1, 1)),
         (lambda: _complete(streaming, tracker, "call-49"), LiveSendOutcome.SENT, (1, 1)),
     ]
@@ -411,9 +484,30 @@ async def test_class_level_fits_monkeypatch_uses_bisect_fallback(monkeypatch: py
     assert len(harness.sent) == 1
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bare", [0, 1], ids=["tool-free", "already-bare"])
+async def test_mandatory_snapshot_sizes_only_if_there_are_previews_to_strip(
+    bare: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rejected delta still requires the exact snapshot fit, even if it cannot be made smaller."""
+    harness = _Harness(monkeypatch)
+    publisher = LivePublisher(client=_client(), room_id=_ROOM, bare=bare)
+    docs = LiveDocs("Working", "", events_module.serialize_tool_trace([_entry(0)] if bare else []), "streaming", "")
+    fits = _count(monkeypatch, publisher_module, "frame_plaintext_size")
+    assert await publisher._send_next("$reply", docs) is LiveSendOutcome.SENT
+    assert "snapshot" in harness.sent[-1]
+    assert fits == [0]
+
+    monkeypatch.setattr(transport_module, "_MAX_FRAME_BYTES", 1)
+    assert await publisher._send_next("$reply", replace(docs, md="Updated")) is LiveSendOutcome.SENT
+    assert "delta" in harness.sent[-1]
+    assert fits == [1]
+
+
 def _rand_tool(
     rng: random.Random,
-    streaming: StreamingResponse,
+    streaming: _StreamingResponse,
     tracker: StreamingToolTracker,
     seq: list[int],
     step: int,
@@ -425,10 +519,10 @@ def _rand_tool(
         if kind == "started":
             _start(streaming, tracker, f"c-{seq[0]}", "a" * 240, marker=True)
         else:
-            streaming.append_tool_trace(_entry(seq[0], kind))
+            streaming._presentation.append_tool_trace(_entry(seq[0], kind))
     elif op == 1 and tracker.pending_tools:
         tool_call_id = tracker.pending_tools[0].tool_call_id or ""
-        streaming.clear_tool_progress(tool_call_id)
+        streaming._presentation.clear_tool_progress(tool_call_id)
         _complete(
             streaming,
             tracker,
@@ -438,11 +532,11 @@ def _rand_tool(
             update_text=True,
         )
     elif op == 2 and streaming.tool_trace and (chosen := rng.choice(streaming.tool_trace).tool_call_id) is not None:
-        streaming.set_tool_progress(chosen, f"p={rng.randint(0, 100)}")
+        streaming.apply_chunk(ToolProgress(chosen, f"p={rng.randint(0, 100)}"))
     elif op == 3 and streaming.tool_progress:
-        streaming.clear_tool_progress(rng.choice(list(streaming.tool_progress)))
+        streaming._presentation.clear_tool_progress(rng.choice(list(streaming.tool_progress)))
     elif op == 4 and streaming.tool_trace:
-        streaming.replace_tool_progress(
+        streaming._presentation.replace_tool_progress(
             {
                 entry.tool_call_id: f"b-{step}"
                 for entry in streaming.tool_trace[-3:]
@@ -451,15 +545,16 @@ def _rand_tool(
         )
     elif op == 5:
         seq[0] += 1
-        streaming.apply_tool_trace_snapshot([*streaming.tool_trace, _entry(seq[0], rng.choice(_ENTRY_KINDS))])
+        entry = _entry(seq[0], rng.choice(_ENTRY_KINDS))
+        streaming._presentation.apply_tool_trace_snapshot([*streaming.tool_trace, entry])
     elif op == 6:
         tracker.pending_tools.clear()
         count = rng.randint(0, min(len(streaming.tool_trace) + 2, 25))
-        streaming.replace_tool_trace([_entry(seq[0] + j, rng.choice(_ENTRY_KINDS)) for j in range(count)])
+        streaming._presentation.replace_tool_trace([_entry(seq[0] + j, rng.choice(_ENTRY_KINDS)) for j in range(count)])
         seq[0] += count
 
 
-def _rand_sideband(rng: random.Random, streaming: StreamingResponse, compaction_ids: list[str], step: int) -> None:
+def _rand_sideband(rng: random.Random, streaming: _StreamingResponse, compaction_ids: list[str], step: int) -> None:
     assert streaming.compactions is not None
     if rng.random() < 0.5:
         choice = rng.randrange(5)
@@ -486,7 +581,7 @@ def _rand_sideband(rng: random.Random, streaming: StreamingResponse, compaction_
 
 def _rand_meta(
     rng: random.Random,
-    streaming: StreamingResponse,
+    streaming: _StreamingResponse,
     tracker: StreamingToolTracker,
     compaction_ids: list[str],
     step: int,
@@ -496,7 +591,7 @@ def _rand_meta(
         streaming._append_incremental_text(rng.choice(["hello ", "world\n", "🚀 ", "@code "]))
     elif op == 1:
         streaming.accumulated_text = f"rep-{step} " + "x" * rng.randint(0, 60)
-        streaming._mark_nonadditive_text_mutation()
+        streaming._count_text_mutation(1)
     elif op == 2:
         streaming.add_reasoning(f"think-{step} ")
         if rng.random() < 0.5:
@@ -544,11 +639,15 @@ async def test_randomized_stream_matches_oracle_byte_for_byte(
         if harness.sent:
             assert Api.to_json(harness.sent[-1]) == Api.to_json(oracle.sent[-1])
         normalize = streaming_module._normalize_stream_accumulated_text
-        identity = streaming_module._tool_trace_identity
+        identity = tool_trace_identity
+        ack = streaming._acknowledged_progress
+        delivered_text, delivered_trace, delivered_state = (
+            (ack.span.text, ack.span.tool_trace, ack.span.team_state) if ack is not None else ("", [], None)
+        )
         expected_uncommitted = (
-            normalize(streaming.accumulated_text) != normalize(streaming._last_delivered_text)
-            or tuple(map(identity, streaming.tool_trace)) != tuple(map(identity, streaming._last_delivered_tool_trace))
-            or streaming.presentation_state != streaming._last_delivered_presentation_state
+            normalize(streaming.accumulated_text) != normalize(delivered_text)
+            or tuple(map(identity, streaming.tool_trace)) != tuple(map(identity, delivered_trace))
+            or streaming.presentation_state != delivered_state
         )
         assert streaming.has_uncommitted_presentation() is expected_uncommitted
     assert len(harness.sent) > 40
@@ -559,9 +658,9 @@ async def test_every_mutation_path_updates_live_frame(tmp_path: Path, monkeypatc
     """Every streaming mutation path invalidates caches and emits an updated live frame."""
     harness = _Harness(monkeypatch)
     monkeypatch.setattr(publisher_module, "_SNAPSHOT_INTERVAL_SECONDS", 9999.0)
-    replacement = _streaming(tmp_path, cls=ReplacementStreamingResponse)
+    replacement = _streaming(tmp_path, replaces_text=True)
     await harness.check(replacement, expect=True)
-    replacement._update("replaced body")
+    replacement.apply_chunk("replaced body")
     await harness.check(replacement, expect=True)
     await harness.check(replacement, expect=False)
 
@@ -579,11 +678,11 @@ async def test_every_mutation_path_updates_live_frame(tmp_path: Path, monkeypatc
             "run_shell",
             tool_index=1,
         )
-        streaming._mark_nonadditive_text_mutation()
+        streaming._count_text_mutation(1)
 
     def _commit_replace() -> None:
         _commit(streaming)
-        streaming.replace_tool_trace([_entry(3)])
+        streaming._presentation.replace_tool_trace([_entry(3)])
 
     def _warmup_event(worker_key: str, phase: Literal["cold_start", "failed", "ready"]) -> WorkerProgressEvent:
         return WorkerProgressEvent("shell", "run", WorkerReadyProgress(phase, worker_key, "docker", 1.5))
@@ -592,12 +691,12 @@ async def test_every_mutation_path_updates_live_frame(tmp_path: Path, monkeypatc
         lambda: streaming._append_incremental_text("hello"),
         lambda: streaming.add_reasoning("thinking"),
         lambda: _start(streaming, tracker, "c1", "ls", marker=True),
-        lambda: streaming.set_tool_progress("c1", "running 1"),
-        lambda: streaming.replace_tool_progress({"c1": "running 2"}),
-        lambda: streaming.clear_tool_progress("c1"),
+        lambda: streaming.apply_chunk(ToolProgress("c1", "running 1")),
+        lambda: streaming._presentation.replace_tool_progress({"c1": "running 2"}),
+        lambda: streaming._presentation.clear_tool_progress("c1"),
         _nonadditive,
         lambda: _complete(streaming, tracker, "c1"),
-        lambda: streaming.apply_tool_trace_snapshot([*streaming.tool_trace, _entry(2)]),
+        lambda: streaming._presentation.apply_tool_trace_snapshot([*streaming.tool_trace, _entry(2)]),
         _commit_replace,
         streaming.restore_last_delivered_state,
         lambda: streaming._warmup_state.apply_event(_warmup_event("w1", "failed")),
@@ -614,6 +713,15 @@ async def test_every_mutation_path_updates_live_frame(tmp_path: Path, monkeypatc
     for mutate in mutations:
         mutate()
         await harness.check(streaming, expect=True)
+        await harness.check(streaming, expect=False)
+
+    pending: tuple[dict[str, str], ...] = ()
+    streaming.pending_mid_turn_callback = lambda: pending
+    await harness.check(streaming, expect=False)
+    for pending in (({"event_id": "$next", "state": "queued"},), ({"event_id": "$next", "state": "steering"},), ()):
+        frame = await harness.check(streaming, expect=True)
+        assert frame is not None
+        assert frame["delta"] == {"pending_mid_turn": list(pending)}
         await harness.check(streaming, expect=False)
 
     streaming.event_id = "$reply-2"
@@ -634,7 +742,7 @@ async def test_tool_trace_snapshot_owns_entries_and_guards_equal_reapply(
     """In-place caller mutations do not leak into tool_trace, and equal snapshots preserve O(1) idle checks."""
     streaming, harness = _streaming(tmp_path), _Harness(monkeypatch)
     entry = _entry(0, "started")
-    streaming.apply_tool_trace_snapshot([entry])
+    streaming._presentation.apply_tool_trace_snapshot([entry])
     _commit(streaming)
     assert await harness.tick(streaming, dt=0.0) is LiveSendOutcome.SENT
 
@@ -648,7 +756,7 @@ async def test_tool_trace_snapshot_owns_entries_and_guards_equal_reapply(
     assert state[1].tools[0]["type"] == "tool_call_started"
     assert await harness.tick(streaming) is None
 
-    streaming.apply_tool_trace_snapshot([entry])
+    streaming._presentation.apply_tool_trace_snapshot([entry])
     assert streaming.has_uncommitted_presentation()
     state = streaming.live_state()
     assert state is not None
@@ -657,24 +765,24 @@ async def test_tool_trace_snapshot_owns_entries_and_guards_equal_reapply(
     assert await harness.tick(streaming) is LiveSendOutcome.SENT
 
     _commit(streaming)
-    streaming.apply_tool_trace_snapshot([entry])
+    streaming._presentation.apply_tool_trace_snapshot([entry])
     match_calls = _count(monkeypatch, streaming_module, "_tool_traces_match")
     assert not streaming.has_uncommitted_presentation()
     assert match_calls[0] == 0
 
     replaced = _entry(1, "started")
-    streaming.replace_tool_trace([replaced])
+    streaming._presentation.replace_tool_trace([replaced])
     _commit(streaming)
     replaced.type = "tool_call_completed"
     replaced.result_preview = "mutated-after-replace"
     assert streaming.tool_trace[0] is not replaced
     assert streaming.tool_trace[0].type == "tool_call_started"
     assert not streaming.has_uncommitted_presentation()
-    streaming.replace_tool_trace([replaced])
+    streaming._presentation.replace_tool_trace([replaced])
     assert streaming.has_uncommitted_presentation()
     assert streaming.tool_trace[0].type == "tool_call_completed"
     _commit(streaming)
-    streaming.replace_tool_trace([replaced])
+    streaming._presentation.replace_tool_trace([replaced])
     match_calls[0] = 0
     assert not streaming.has_uncommitted_presentation()
     assert match_calls[0] == 0
@@ -696,34 +804,36 @@ def test_uncommitted_presentation_fast_path_and_mutations(tmp_path: Path, monkey
     mutations: list[Callable[[], Any]] = [
         lambda: setattr(streaming, "accumulated_text", "hello"),
         lambda: setattr(streaming, "presentation_state", {"mode": "updated"}),
-        lambda: streaming.append_tool_trace(_entry(99)),
+        lambda: streaming._presentation.append_tool_trace(_entry(99)),
         lambda: _complete(streaming, tracker, "c-0"),
-        lambda: streaming.apply_tool_trace_snapshot([*streaming.tool_trace, _entry(100)]),
-        lambda: streaming.replace_tool_trace([_entry(101)]),
+        lambda: streaming._presentation.apply_tool_trace_snapshot([*streaming.tool_trace, _entry(100)]),
+        lambda: streaming._presentation.replace_tool_trace([_entry(101)]),
         lambda: streaming.tool_trace.append(_entry(102)),
     ]
     for mutate in mutations:
         mutate()
         assert streaming.has_uncommitted_presentation()
         streaming.restore_last_delivered_state()
+        match_calls[0] = 0
         assert not streaming.has_uncommitted_presentation()
+        assert match_calls[0] == 0
 
 
 def test_tool_trace_snapshot_copies_only_changed_entries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Equal 200-entry snapshots do zero replace() copies, and 1-entry updates copy only that entry."""
     streaming = _streaming(tmp_path)
     caller_entries = [_entry(i, "started") for i in range(200)]
-    streaming.apply_tool_trace_snapshot(caller_entries)
+    streaming._presentation.apply_tool_trace_snapshot(caller_entries)
     owned_before = list(streaming.tool_trace)
-    replace_calls = _count(monkeypatch, streaming_module, "replace")
+    replace_calls = _count(monkeypatch, events_module, "replace")
 
-    streaming.apply_tool_trace_snapshot(caller_entries)
+    streaming._presentation.apply_tool_trace_snapshot(caller_entries)
     assert replace_calls[0] == 0
     assert all(current is previous for current, previous in zip(streaming.tool_trace, owned_before, strict=True))
 
     caller_entries[123].type = "tool_call_completed"
     caller_entries[123].result_preview = "updated"
-    streaming.apply_tool_trace_snapshot(caller_entries)
+    streaming._presentation.apply_tool_trace_snapshot(caller_entries)
     assert replace_calls[0] == 1
     assert streaming.tool_trace[123] is not owned_before[123]
     assert streaming.tool_trace[123] is not caller_entries[123]
@@ -732,14 +842,14 @@ def test_tool_trace_snapshot_copies_only_changed_entries(tmp_path: Path, monkeyp
 
     owned_after_snapshot = list(streaming.tool_trace)
     replace_calls[0] = 0
-    streaming.replace_tool_trace(caller_entries)
+    streaming._presentation.replace_tool_trace(caller_entries)
     assert replace_calls[0] == 0
     assert all(
         current is previous for current, previous in zip(streaming.tool_trace, owned_after_snapshot, strict=True)
     )
 
     caller_entries[7].result_preview = "replaced-7"
-    streaming.replace_tool_trace(caller_entries)
+    streaming._presentation.replace_tool_trace(caller_entries)
     assert replace_calls[0] == 1
     assert streaming.tool_trace[7] is not caller_entries[7]
     assert streaming.tool_trace[7].result_preview == "replaced-7"

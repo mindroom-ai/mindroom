@@ -43,9 +43,9 @@ export const NONE_OPTION = "__none__";
 const SELECT_CLASS =
   "glass-control h-10 w-full px-3 text-sm focus:outline-none focus:ring-2 focus:ring-ring disabled:opacity-50";
 
-// Nullable fields whose default is null only need "set or not"; nullable
-// fields with another default, or none reported, also need an explicit null,
-// as do authored nulls.
+// Nullable fields whose default is null only need "set or not" unless the
+// schema distinguishes explicit null from omission (for example, inheritable
+// overrides). Other defaults and already authored nulls also need three states.
 export function presenceMode(
   node: SchemaNode,
   required: boolean,
@@ -58,6 +58,7 @@ export function presenceMode(
     !required &&
     node.hasDefault &&
     node.defaultValue === null &&
+    !node.hint.explicit_null &&
     value !== null
   ) {
     return "toggle";
@@ -112,17 +113,32 @@ function defaultPlaceholder(node: SchemaNode): string | undefined {
   return summary == null ? undefined : `Default: ${summary}`;
 }
 
-export function helperText(node: SchemaNode): string | undefined {
-  const summary = defaultSummary(node);
+export function inheritanceLabel(
+  source: string,
+  value: unknown,
+  nullLabel = "None",
+): string | undefined {
+  if (value === undefined || (value !== null && typeof value === "object")) {
+    return undefined;
+  }
+  const summary =
+    value === null ? nullLabel : value === "" ? '""' : displayScalar(value);
+  return `Inherit ${source} (${summary})`;
+}
+
+export function helperText(
+  node: SchemaNode,
+  unsetLabel = defaultPlaceholder(node),
+): string | undefined {
   const description = node.description?.trim();
-  if (summary == null) {
+  if (unsetLabel == null) {
     return description || undefined;
   }
   if (!description) {
-    return `Default: ${summary}`;
+    return unsetLabel;
   }
   const separator = /[.!?]$/.test(description) ? " " : ". ";
-  return `${description}${separator}Default: ${summary}`;
+  return `${description}${separator}${unsetLabel}`;
 }
 
 export function ResetButton({
@@ -300,6 +316,8 @@ export function ScalarInput({
   required,
   presence,
   references,
+  unsetLabel,
+  noneLabel = "None",
   onChange,
 }: {
   id: string;
@@ -309,6 +327,8 @@ export function ScalarInput({
   required: boolean;
   presence: Presence;
   references: ReferenceOptions;
+  unsetLabel?: string;
+  noneLabel?: string;
   onChange: (next: unknown) => void;
 }) {
   const reference = node.hint.reference;
@@ -318,7 +338,9 @@ export function ScalarInput({
       : node.kind === "string" &&
           (reference === "model" ||
             reference === "agent" ||
-            reference === "personal_room_agent")
+            reference === "personal_room_agent" ||
+            reference === "judgment" ||
+            reference === "judgment_or_disabled")
         ? references[reference]
         : null;
 
@@ -340,9 +362,9 @@ export function ScalarInput({
       ...unsetOptions(
         required,
         value,
-        summary ? `Default (${summary})` : "Not set",
+        unsetLabel ?? (summary ? `Default (${summary})` : "Not set"),
       ),
-      ...(presence === "tri" ? [{ value: NONE_OPTION, label: "None" }] : []),
+      ...(presence === "tri" ? [{ value: NONE_OPTION, label: noneLabel }] : []),
       ...values.map((option) => ({ value: option, label: option })),
     ];
     return (
@@ -366,13 +388,17 @@ export function ScalarInput({
     );
   }
 
-  // Clearing only restores the default when the default is empty as well;
-  // otherwise an empty string is a real value (for example "no welcome").
+  // An empty string can override an inherited value or a nonempty default.
   const clearedRemovesKey =
+    !node.hint.explicit_empty &&
     !required &&
     (!node.hasDefault || node.defaultValue == null || node.defaultValue === "");
   const isNull = value === null;
-  const placeholder = isNull ? "None" : defaultPlaceholder(node);
+  const placeholder = isNull
+    ? "None"
+    : unsetLabel !== undefined && value === ""
+      ? undefined
+      : (unsetLabel ?? defaultPlaceholder(node));
   const control =
     node.kind === "number" ? (
       <NumberInput

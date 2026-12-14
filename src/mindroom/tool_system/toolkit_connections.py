@@ -30,6 +30,14 @@ if TYPE_CHECKING:
     from mindroom.tool_system.authoring import Toolkit
     from mindroom.tool_system.tool_function import ToolkitClose, ToolkitConnect
 
+__all__ = [
+    "RetainedToolkitCleanups",
+    "close_connected_toolkit",
+    "run_connection",
+    "run_toolkit_lifecycle",
+    "toolkit_call_lifetime",
+]
+
 logger = get_logger(__name__)
 
 
@@ -130,16 +138,18 @@ class RetainedToolkitCleanups:
 
     failure_event: str
     adopt: Callable[[asyncio.Task[Any]], object] | None = None
-    tasks: set[asyncio.Task[None]] = field(default_factory=set, init=False)
+    tasks: set[asyncio.Task[Any]] = field(default_factory=set, init=False)
 
-    def retain(self, task: asyncio.Task[None]) -> None:
+    def retain(self, task: asyncio.Task[Any]) -> None:
         """Hold ``task`` until it finishes."""
-        if self.adopt is not None:
-            self.adopt(task)
+        if task in self.tasks:
+            return
         self.tasks.add(task)
         task.add_done_callback(self._finished)
+        if self.adopt is not None:
+            self.adopt(task)
 
-    def _finished(self, task: asyncio.Task[None]) -> None:
+    def _finished(self, task: asyncio.Task[Any]) -> None:
         self.tasks.discard(task)
         if not task.cancelled() and (error := task.exception()) is not None:
             logger.warning(self.failure_event, error_type=type(error).__name__)

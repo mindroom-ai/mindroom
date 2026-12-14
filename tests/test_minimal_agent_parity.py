@@ -33,46 +33,41 @@ from mindroom.agent_cli.shell_contract import current_agent_cli_shell_env
 from mindroom.budgets.monitor import BudgetMonitor
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
+from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
+from mindroom.config.models import CompactionConfig
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.credentials.manager import get_runtime_credentials_manager, save_scoped_credentials
 from mindroom.custom_tools import temporary_secrets
 from mindroom.history.storage import has_queued_force_compaction
 from mindroom.history.summary_message import is_compaction_summary
+from mindroom.history.types import HistoryScope
 from mindroom.interactive import parse_and_format_interactive
 from mindroom.knowledge.read_protocol import SearchHit
 from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
+from mindroom.llm.messages import Message
 from mindroom.mcp.config import MCPServerConfig
 from mindroom.mcp.manager import MCPServerManager
 from mindroom.mcp.toolkit import bind_mcp_server_manager
-from mindroom.memory import search_agent_memories
+from mindroom.memory.functions import search_agent_memories
 from mindroom.reply_scope import SpanHandle, SpanSlot, _current_slot
-from mindroom.response_turn import (
-    CollectedStreamPresentation,
-    apply_exact_approval_decisions,
-    collect_streamed_response_content,
-)
+from mindroom.response_turn import apply_exact_approval_decisions, collect_streamed_response_content
 from mindroom.secret_requests import SECRET_REQUEST_CONTENT_KEY, secret_request_registry
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system import toolkit_builder
-from mindroom.tool_system.authoring import Toolkit, current_call
+from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.context_scope import current_call, get_tool_runtime_context
+from mindroom.tool_system.events import CollectedStreamPresentation
+from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import config_plugins
-from mindroom.tool_system.runtime_context import (
-    current_execution_identity,
-    get_tool_runtime_context,
-    tool_runtime_context,
-)
+from mindroom.tool_system.runtime_context import current_execution_identity, tool_runtime_context
 from mindroom.tool_system.tool_function import ToolFunction, ToolGate
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
 from tests.access_schema_support import with_responder_access
 from tests.approval_continuation_helpers import answered_calls
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    install_model_providers,
-    make_matrix_client_mock,
-    publish_test_plugins,
-)
 from tests.delegation_helpers import ScriptedAgents
 from tests.fakes.scripted_model import SYNTHETIC, ScriptedModel, answer
+from tests.fakes.summary_model import summary_model
+from tests.history_helpers import seed_folded_tool_output
 from tests.identity_helpers import persist_entity_accounts
 from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a pytest fixture
     PLUGIN,
@@ -84,6 +79,10 @@ from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a py
     settled_receipt,
     shell_cli_owner,
 )
+from tests.runtime_fixture_helpers import make_matrix_client_mock
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.plugins import publish_test_plugins
+from tests.support.turn_mocks import install_model_providers
 from tests.test_agent_cli_authority import _runtime_context, _turn_context
 
 if TYPE_CHECKING:
@@ -110,7 +109,7 @@ class ProtocolShell:
         if token not in self.tokens:
             self.tokens.append(token)
 
-    async def run_shell_command(self, args: str, timeout: int = 120, tail: int = 100) -> str:  # noqa: ASYNC109
+    async def run_shell_command(self, args: str, kill_after: int = 120, tail: int = 100) -> str:
         """Dispatch through the actual owner protocol inside the Bash window."""
         self.bind()
         toolkit, function, values = json.loads(args)
@@ -143,14 +142,13 @@ class ProtocolShell:
 @pytest.mark.parametrize("function", ["sync", "asynchronous", "generator", "async_generator"])
 async def test_response_direct_cli_parity(tmp_path, monkeypatch, function) -> None:
     """Removing canonical context, hooks, generators, or hidden dispatch breaks parity."""
-    runtime = _runtime_context(tmp_path)
+    runtime = _runtime_context(tmp_path, cli_registry=TurnToolRegistry())
     runtime.config.administrators = [runtime.requester_id]
     runtime.config.agents["helper"] = AgentConfig(
         display_name="Helper",
         tools=["shell", "calculator"],
         memory_backend="file",
     )
-    runtime = replace(runtime, orchestrator=SimpleNamespace(agent_cli_registry=TurnToolRegistry()))
     persist_entity_accounts(runtime.config, runtime.runtime_paths)
     effects = []
     hooks = []
@@ -186,18 +184,17 @@ async def test_response_direct_cli_parity(tmp_path, monkeypatch, function) -> No
         hooks.append((call.function.name, "after"))
         return result
 
-    original = toolkit_builder.get_tool_by_name
+    original = get_tool_by_name
 
     def build(name, *args, **kwargs):
         if name != "calculator":
             return original(name, *args, **kwargs)
         return Toolkit(name="calculator", tools=[sync, asynchronous, generator, async_generator])
 
-    monkeypatch.setattr(toolkit_builder, "get_tool_by_name", build)
     # The build's tool policy, which runs around every call the reply makes, natively or through Bash.
     monkeypatch.setattr(agents, "build_tool_hook_middleware", lambda *_args, **_kwargs: hook)
     shell = ProtocolShell(runtime.orchestrator.agent_cli_registry)
-    install_scripted_shell(monkeypatch, shell.run_shell_command)
+    install_scripted_shell(monkeypatch, shell.run_shell_command, build_tool=build)
     provider = ScriptedProvider()
     provider.install(monkeypatch)
     identity = runtime.execution_identity
@@ -262,6 +259,7 @@ async def test_same_child_responder_direct_and_cli_provenance(tmp_path, monkeypa
         runtime = replace(
             runtime,
             orchestrator=SimpleNamespace(
+                config=runtime.config,
                 agent_cli_registry=TurnToolRegistry(),
                 budgets=BudgetMonitor(
                     runtime_paths=runtime.runtime_paths,
@@ -343,16 +341,17 @@ def response_harness(tmp_path, monkeypatch) -> SimpleNamespace:
     runtime = replace(
         runtime,
         orchestrator=SimpleNamespace(
+            config=runtime.config,
             agent_cli_registry=TurnToolRegistry(),
             budgets=BudgetMonitor(runtime_paths=runtime.runtime_paths, config_provider=lambda: runtime.config),
         ),
     )
     shell = ProtocolShell(runtime.orchestrator.agent_cli_registry)
-    install_scripted_shell(monkeypatch, shell.run_shell_command)
+    build_tool = install_scripted_shell(monkeypatch, shell.run_shell_command)
     provider = ScriptedProvider()
     provider.install(monkeypatch)
 
-    h = SimpleNamespace(runtime=runtime, shell=shell, provider=provider)
+    h = SimpleNamespace(runtime=runtime, shell=shell, provider=provider, build_tool=build_tool)
 
     async def respond(steps, *, mode="minimal", prompt="release parity", knowledge=None):
         runtime = h.runtime
@@ -530,7 +529,7 @@ async def test_generated_tools_actual_minimal_response(response_harness, generat
         ),
     )
     function, arguments, expected = {
-        "skills": ("skill", {"action": "instructions", "name": "release-guide"}, "same canonical session"),
+        "skills": ("skill", {"name": "release-guide"}, "same canonical session"),
         "knowledge": ("search_knowledge_base", {"query": "release"}, "knowledge:release"),
     }[generated]
     result = await h.respond(
@@ -647,7 +646,7 @@ async def test_interactive_context_actual_response_and_selection(response_harnes
     h = response_harness
     guidance = []
 
-    async def run_shell_command(args: str, timeout: int = 120, tail: int = 100) -> str:  # noqa: ASYNC109
+    async def run_shell_command(args: str, kill_after: int = 120, tail: int = 100) -> str:
         h.shell.bind()
         document = await h.shell.owner.operation(
             window=cli_window(),
@@ -681,7 +680,7 @@ async def test_authored_confirmation_actual_owner_rechecks_effect_boundary(
     h = response_harness
     effects = []
     decisions = []
-    original = toolkit_builder.get_tool_by_name
+    original = h.build_tool
     h.runtime.config.agents["helper"].tools = ["shell", "calculator"]
     current_config = h.runtime.config
     function_allowed = True
@@ -738,6 +737,69 @@ async def test_authored_confirmation_actual_owner_rechecks_effect_boundary(
 
 
 @pytest.mark.asyncio
+async def test_in_place_cli_approval_fences_disk_folds_through_a_model_switch(response_harness, monkeypatch) -> None:
+    """The live Bash catalog keeps its run-local fold, but neither attempt may reopen disk recall after the wait."""
+    h = response_harness
+    runtime = h.runtime
+    config = runtime.config
+    config.agents["helper"].tools = ["shell", "calculator", "compact_context", "matrix_message", "thread_model"]
+    config.tool_approval = ToolApprovalConfig(rules=[ApprovalRuleConfig(match="attachment", action="require_approval")])
+    config.defaults.compaction = CompactionConfig(enabled=False, model="summary", reserve_tokens=500)
+    config.models["default"].context_window = 48_000
+    for name in ("summary", "other"):
+        config.models[name] = config.models["default"].model_copy(update={"id": name})
+    summary = summary_model("Recent work summarized.")
+    install_model_providers(monkeypatch, {"default": h.provider, "other": h.provider, "summary": summary})
+    store = create_session_storage("helper", config, runtime.runtime_paths, runtime.execution_identity)
+    marker = "folded copper marker"
+    seed_folded_tool_output(
+        store,
+        runtime.session_id,
+        HistoryScope(kind="agent", scope_id="helper"),
+        Message(role="tool", tool_name="read_file", tool_call_id="disk", content=marker),
+    )
+    approvals = []
+
+    async def approve(paused):
+        approvals.append(paused.run_id)
+        return tuple(
+            apply_exact_approval_decisions(
+                paused.requirements,
+                answered_calls([tool.tool_call_id for tool in paused.tools], approved=True),
+            ),
+        )
+
+    h.runtime = replace(runtime, cli_approval_handler=approve)
+    disk_search = _bash_call("read_tool_output", "read_tool_output", {"query": marker})
+    result = await h.respond(
+        [
+            _bash_call("calculator", "calculate", {"action": "add", "a": 12_000, "b": 345}),
+            _bash_call("compact_context", "compact_context", {}),
+            disk_search,
+            _bash_call("attachments", "attachment", {"action": "list"}),
+            disk_search,
+            _bash_call("read_tool_output", "read_tool_output", {"query": "12345"}),
+            _bash_call(
+                "thread_model",
+                "thread_model",
+                {"action": "switch", "model_name": "other", "when": "after-toolcall"},
+            ),
+            disk_search,
+            "Done.",
+        ],
+    )
+
+    assert result.endswith("Done.")
+    assert len(approvals) == len(summary.requests) == 1
+    _, _, disk_before, _, disk_after, local_after, _, replacement = [receipt["outcome"] for receipt in h.shell.receipts]
+    assert marker in disk_before
+    assert disk_after == replacement == "No matches in retained tool output."
+    assert "tool_call_id=provider-1-0" in local_after
+    assert "12345" in local_after
+    assert h.shell.owner.catalog.run.model_name == "other"
+
+
+@pytest.mark.asyncio
 async def test_self_config_cli_preserves_native_next_build_change(response_harness) -> None:
 
     h = response_harness
@@ -769,7 +831,8 @@ async def test_self_config_cli_preserves_native_next_build_change(response_harne
 @pytest.mark.parametrize("scope", ["shared", "user", "user_agent"])
 async def test_concurrent_factory_owners_scoped_credentials_and_grants(tmp_path, monkeypatch, scope) -> None:  # noqa: C901
 
-    base = _runtime_context(tmp_path)
+    registry = TurnToolRegistry()
+    base = _runtime_context(tmp_path, cli_registry=registry)
 
     config = base.config
     plugin = tmp_path / "plugin"
@@ -789,7 +852,6 @@ async def test_concurrent_factory_owners_scoped_credentials_and_grants(tmp_path,
         )
     requesters = ["@alice:example.test", "@bob:example.test"]
     config.administrators = requesters
-    registry = TurnToolRegistry()
     all_entered = asyncio.Event()
     all_completed = asyncio.Event()
     shells = {}
@@ -798,7 +860,7 @@ async def test_concurrent_factory_owners_scoped_credentials_and_grants(tmp_path,
     secrets = {}
     completed = []
 
-    async def run_shell_command(args: str, timeout: int = 120, tail: int = 100) -> str:  # noqa: ASYNC109
+    async def run_shell_command(args: str, kill_after: int = 120, tail: int = 100) -> str:
         shell = ProtocolShell(registry)
         shell.bind()
         shells[shell.owner.owner.execution_identity.session_id] = shell
@@ -834,7 +896,6 @@ async def test_concurrent_factory_owners_scoped_credentials_and_grants(tmp_path,
                 agent_name=agent,
                 requester_id=requester,
                 target=replace(base.target, session_id=session),
-                orchestrator=SimpleNamespace(agent_cli_registry=registry),
                 plugins=config_plugins(config, base.runtime_paths),
             )
             runtimes[session] = runtime

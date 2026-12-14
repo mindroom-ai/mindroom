@@ -14,6 +14,7 @@ import json
 import math
 import re
 import weakref
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, override
 from urllib.parse import unquote
 
@@ -26,9 +27,10 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from mindroom import github_client as ghc
 from mindroom.api import config_lifecycle
-from mindroom.api.client_sessions import presented_session
+from mindroom.api.client_sessions import authenticated_client_user_id, presented_session
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.credentials.manager import CredentialsUnreadableError, credential_layers
+from mindroom.http_pool import LoopHttpPool, stateless_http_client
 from mindroom.logging_config import get_logger
 from mindroom.oauth.credential_lifecycle import (
     load_oauth_credentials_status,
@@ -38,12 +40,24 @@ from mindroom.oauth.credential_lifecycle import (
 from mindroom.oauth.providers import OAuthProviderError
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Coroutine
+    from collections.abc import AsyncIterator, Callable, Coroutine
+    from contextlib import AbstractAsyncContextManager
 
-    from fastapi import Response
+    from fastapi import FastAPI, Response
 
     from mindroom.credentials.manager import CredentialsManager
     from mindroom.oauth.credential_lifecycle import OAuthCredentialContext
+
+__all__ = [
+    "GitHubRequest",
+    "GitHubToken",
+    "client_router",
+    "delete_github_token",
+    "github_request",
+    "github_status",
+    "router",
+    "save_github_token",
+]
 
 logger = get_logger(__name__)
 
@@ -67,7 +81,17 @@ class _UnechoedValidationRoute(APIRoute):
         return route
 
 
-router = APIRouter(prefix="/api/github", route_class=_UnechoedValidationRoute)
+@asynccontextmanager
+async def _github_lifespan(_app: FastAPI) -> AsyncIterator[dict[str, LoopHttpPool]]:
+    pool = LoopHttpPool()
+    async with pool.connections():
+        yield {"github_http_pool": pool}
+
+
+_PREFIX = "/api/github"
+router = APIRouter(prefix=_PREFIX, route_class=_UnechoedValidationRoute, lifespan=_github_lifespan)
+client_router = APIRouter(prefix=_PREFIX, route_class=_UnechoedValidationRoute)
+_proxy_router = APIRouter(route_class=_UnechoedValidationRoute)
 
 _TIMEOUT_SECONDS = 30.0
 _MAX_RESPONSE_BYTES = 10 * 1024 * 1024
@@ -141,17 +165,22 @@ def _path_kind(path: str) -> str | None:
 
 
 def _github_client() -> httpx.AsyncClient:
-    """Build the client for one request; it follows no redirect itself, since only `ghc.github_redirect_next` may."""
-    return httpx.AsyncClient(timeout=_TIMEOUT_SECONDS, follow_redirects=False)
+    """Build the client; only `ghc.github_redirect_next` may follow redirects."""
+    return stateless_http_client(timeout=_TIMEOUT_SECONDS)
+
+
+def _request_client(request: Request) -> AbstractAsyncContextManager[httpx.AsyncClient]:
+    pool = request.scope.get("state", {}).get("github_http_pool")
+    # Without ASGI lifespan there is no owner for a pool, so borrow a client for this request only.
+    return pool.client(_github_client) if isinstance(pool, LoopHttpPool) else _github_client()
 
 
 def _error(status_code: int, error: str) -> JSONResponse:
     return JSONResponse({"error": error}, status_code=status_code)
 
 
-def _credential_context(request: Request) -> OAuthCredentialContext | None:
-    """Return the session user's own GitHub connection, the one the `github` tool uses for them with any agent."""
-    user_id = presented_session(request).user_id
+def _credential_context(request: Request, user_id: str) -> OAuthCredentialContext | None:
+    """Return the authenticated user's own GitHub connection, the one the `github` tool uses for them with any agent."""
     snapshot = config_lifecycle.bind_current_request_snapshot(request)
     return ghc.build_user_github_oauth_context(user_id, snapshot.runtime_config, snapshot.runtime_paths)
 
@@ -222,7 +251,7 @@ async def _status(context: OAuthCredentialContext | None) -> dict[str, object] |
     return {"connected": True, "via": "app"} | ({} if login is None else {"login": login})
 
 
-async def _token_login(token: str) -> str | JSONResponse:
+async def _token_login(request: Request, token: str) -> str | JSONResponse:
     """Return the login GitHub names for ``token``, or the error to answer when it refuses or fails to name one."""
     headers = {
         "Authorization": f"Bearer {token}",
@@ -233,7 +262,7 @@ async def _token_login(token: str) -> str | JSONResponse:
     try:
         async with (
             asyncio.timeout(_TOKEN_CHECK_TIMEOUT_SECONDS),
-            _github_client() as client,
+            _request_client(request) as client,
             client.stream("GET", f"{ghc.GITHUB_API_BASE}/user", headers=headers) as response,
         ):
             # GitHub's status alone decides a failed check, so its body is never downloaded.
@@ -256,20 +285,21 @@ async def _token_login(token: str) -> str | JSONResponse:
     return login
 
 
-@router.get("/status", response_model=None)
+@_proxy_router.get("/status", response_model=None)
 async def github_status(request: Request) -> dict[str, object] | JSONResponse:
     """Say which GitHub account the session's user has and its login, from stored state only."""
-    return await _status(_credential_context(request))
+    return await _status(_credential_context(request, authenticated_client_user_id(request)))
 
 
 @router.put("/token", response_model=None)
 async def save_github_token(payload: GitHubToken, request: Request) -> dict[str, object] | JSONResponse:
     """Check the session user's personal access token with GitHub, then save it with its login as their own."""
-    context = _credential_context(request)
+    user_id = presented_session(request).user_id
+    context = _credential_context(request, user_id)
     if context is None:
         return _error(409, "github_not_connected")
-    async with _token_lock(presented_session(request).user_id):
-        login = await _token_login(payload.token)
+    async with _token_lock(user_id):
+        login = await _token_login(request, payload.token)
         if isinstance(login, JSONResponse):
             return login
         try:
@@ -286,10 +316,11 @@ async def save_github_token(payload: GitHubToken, request: Request) -> dict[str,
 @router.delete("/token", response_model=None)
 async def delete_github_token(request: Request) -> dict[str, object] | JSONResponse:
     """Remove the session user's saved token, if any, and answer the status left, maybe the GitHub App connection."""
-    context = _credential_context(request)
+    user_id = presented_session(request).user_id
+    context = _credential_context(request, user_id)
     if context is not None:
         # Waits for a save under way, which would otherwise publish its token after this removal.
-        async with _token_lock(presented_session(request).user_id):
+        async with _token_lock(user_id):
             try:
                 await run_blocking_until_complete(
                     lambda: _token_store(context).delete_credentials(ghc.GITHUB_USER_TOKEN_SERVICE),
@@ -301,14 +332,14 @@ async def delete_github_token(request: Request) -> dict[str, object] | JSONRespo
     return await _status(context)
 
 
-@router.post("/request", response_model=None)
+@_proxy_router.post("/request", response_model=None)
 async def github_request(payload: GitHubRequest, request: Request) -> dict[str, object] | JSONResponse:
     """Send ``payload`` to GitHub as the session's user and answer with GitHub's status, body, and rate headers.
 
     Any GitHub answer is a 200 here; 409 means the user has no usable GitHub connection, so the client can fall back.
     A saved token goes out before the GitHub App connection, and GitHub refusing it is relayed, not acted on.
     """
-    context = _credential_context(request)
+    context = _credential_context(request, authenticated_client_user_id(request))
     kind = _path_kind(payload.path)
     if kind is None:
         return _error(400, "github_path_not_allowed")
@@ -331,7 +362,7 @@ async def github_request(payload: GitHubRequest, request: Request) -> dict[str, 
     response: httpx.Response | None = None
     redirects = 0
     try:
-        async with asyncio.timeout(_TIMEOUT_SECONDS), _github_client() as client:
+        async with asyncio.timeout(_TIMEOUT_SECONDS), _request_client(request) as client:
             for redirects in range(_MAX_REDIRECTS + 1):
                 typed = {"Content-Type": "application/json"} if content is not None else {}
                 async with client.stream(method, url, headers=headers | typed, content=content) as response:
@@ -400,3 +431,8 @@ def _not_finite(number: str) -> NoReturn:
 def _finite_float(number: str) -> float:
     value = float(number)
     return value if math.isfinite(value) else _not_finite(number)
+
+
+# The direct API includes the proxy once, along with bearer-only token management.
+router.include_router(_proxy_router)
+client_router.include_router(_proxy_router)

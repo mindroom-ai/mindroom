@@ -10,30 +10,48 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from contextvars import ContextVar, copy_context
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import reduce
+from itertools import islice
 from typing import TYPE_CHECKING, Any, cast
+from urllib.parse import urlsplit
 from uuid import uuid4
 
+from mindroom.agent_activity.classify import native_tool_reported_error
+from mindroom.agent_activity.models import now_ms
+from mindroom.agent_activity.recorder import (
+    ActivityContext,
+    activity_enabled,
+    current_tool_activity_key,
+    record_activity,
+    tool_activity_scope,
+)
+from mindroom.ai_policy import (
+    agent_ai_policy_scope,
+    refresh_active_ai_policy_scope,
+    require_tags_allowed,
+    restricted_ai_policy_scope,
+)
 from mindroom.background_tasks import wait_for_future_until_complete
+from mindroom.config.resolution import authored_tool_entries
 from mindroom.egress_broker.env import egress_broker_enabled
-from mindroom.hooks import (
-    EVENT_TOOL_AFTER_CALL,
-    EVENT_TOOL_BEFORE_CALL,
-    EVENT_TOOL_ENVIRONMENT,
-    EVENT_TOOL_RESULT_TRANSFORM,
+from mindroom.hooks.context import (
     HookBindings,
     ToolAfterCallContext,
     ToolBeforeCallContext,
     ToolEnvironmentContext,
     ToolResultTransformContext,
-    emit,
-    emit_collect_environment,
-    emit_gate,
-    emit_tool_result_transform,
+)
+from mindroom.hooks.execution import emit, emit_collect_environment, emit_gate, emit_tool_result_transform
+from mindroom.hooks.types import (
+    EVENT_TOOL_AFTER_CALL,
+    EVENT_TOOL_BEFORE_BATCH,
+    EVENT_TOOL_BEFORE_CALL,
+    EVENT_TOOL_ENVIRONMENT,
+    EVENT_TOOL_RESULT_TRANSFORM,
 )
 from mindroom.llm.request_context import current_llm_request_log_context
 from mindroom.llm.runs import denial_note_for
@@ -43,33 +61,69 @@ from mindroom.oauth.providers import (
     is_oauth_connection_required_result,
     oauth_connection_required_payload,
 )
-from mindroom.redaction import REDACTED
+from mindroom.redaction import REDACTED, redact_issued_tokens
 from mindroom.secret_requests import secret_holder, temporary_secrets
 from mindroom.timing import elapsed_ms_since, emit_timing_event
 from mindroom.tool_jobs.control import job_checkpoint
 from mindroom.tool_jobs.execution_authority import check_current_execution_authority
-from mindroom.tool_system.call_record import tool_call_recorder
+from mindroom.tool_system.call_record import record_call, tool_call_summary, tool_call_summary_only
+from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
+from mindroom.tool_system.declarations import is_ai_service_tool
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.progress import tool_progress_through
-from mindroom.tool_system.runtime_context import current_execution_identity, get_tool_runtime_context
+from mindroom.tool_system.registry import builtin_tool_registry
+from mindroom.tool_system.runtime_context import (
+    current_execution_identity,
+    current_plugins,
+    custom_event_scope,
+    live_runtime_config,
+)
 from mindroom.tool_system.tool_calls import ToolCallTiming, record_tool_failure, record_tool_success
 from mindroom.tool_system.tool_environment import (
     ToolEnvironment,
     collected_primary_shell_broker_environment,
     collected_tool_environment,
 )
-from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
+from mindroom.tool_system.tool_function import (
+    NATIVE_TOOL_FAILURE,
+    ToolOutcome,
+    ToolValue,
+    check_turn_restrictions,
+    is_output_error_receipt,
+    observe_raw_tool_result,
+    turn_restrictions_refusal,
+)
+from mindroom.tool_system.worker_proxy_client import to_json_compatible
+from mindroom.turn_restrictions import TurnRestrictions
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
     from concurrent.futures import Executor
+    from contextlib import AbstractContextManager
 
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin, ToolApprovalDecision
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.hooks.registry import HookRegistry
     from mindroom.tool_system.invocation import ToolCall, ToolMiddleware, ToolNext
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+
+__all__ = [
+    "SyncToolCompletionTracker",
+    "build_tool_hook_middleware",
+    "check_external_tool_result",
+    "dispatch_external_tool_hooks",
+    "given_secret_masker",
+    "implicit_tool_read_allowed",
+    "mask_given_secret_text",
+    "owned_sync_tool_completion",
+    "resolve_tool_batch_hooks",
+    "run_async_entrypoint_blocking_call",
+    "run_sync_tool_entrypoint",
+    "track_sync_tool_completion",
+]
 
 _DECLINED_RESULT_TEMPLATE = (
     "[TOOL CALL DECLINED]\n"
@@ -204,11 +258,25 @@ class _ResolvedToolContext:
     runtime_paths: RuntimePaths
     correlation_id: str
     origin: BackgroundScriptToolOrigin | None
+    turn_restrictions: TurnRestrictions
     message_received_depth: int = 0
     # Whether the reply the call runs in shows it; a call without a Matrix conversation runs in none.
     shown: bool = False
     turn_id: str | None = None
     parent_turn_id: str | None = None
+
+    @property
+    def current_config(self) -> Config:
+        """Read the live runtime config, or fall back to the resolved snapshot when detached."""
+        return live_runtime_config() or self.config
+
+    def restriction_denial(self, function: ToolFunction, arguments: Mapping[str, Any]) -> str | None:
+        return check_turn_restrictions(
+            self.turn_restrictions,
+            function=function,
+            arguments=arguments,
+            runtime_context=get_tool_runtime_context(),
+        )
 
     @property
     def agent_name(self) -> str | None:
@@ -235,7 +303,7 @@ class _ResolvedToolContext:
     def channel(self) -> str | None:
         return None if self.execution_identity is None else self.execution_identity.channel
 
-    def hook_context_kwargs(self, event_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    def hook_context_kwargs(self, event_name: str) -> dict[str, Any]:
         """Return the fields every tool hook context of this call shares."""
         return {
             **self.hooks.context_kwargs(
@@ -246,21 +314,33 @@ class _ResolvedToolContext:
             ),
             "turn_id": self.turn_id,
             "parent_turn_id": self.parent_turn_id,
-            "arguments": arguments,
             "agent_name": self.agent_name or "",
             "room_id": self.room_id,
             "requester_id": self.requester_id,
             "message_received_depth": self.message_received_depth,
         }
 
-    def call_hook_context_kwargs(self, event_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        """Return the fields the before-call and after-call hook contexts of this call share."""
+    def turn_hook_context_kwargs(self, event_name: str) -> dict[str, Any]:
+        """Return the identity and bindings for hooks on tool calls and batches."""
         return {
-            **self.hook_context_kwargs(event_name, arguments),
+            **self.hook_context_kwargs(event_name),
             "thread_id": self.thread_id,
             "session_id": self.session_id,
             "shown": self.shown,
         }
+
+    def call_hook_context_kwargs(self, event_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Return the fields the before-call and after-call hook contexts of this call share."""
+        return {**self.turn_hook_context_kwargs(event_name), "arguments": arguments}
+
+    def custom_event_context_kwargs(self, event_name: str) -> dict[str, Any]:
+        """Return a detached custom event's fields using the tool hooks' snapshot and attribution."""
+        return self.hooks.context_kwargs(
+            event_name,
+            config=self.config,
+            runtime_paths=self.runtime_paths,
+            correlation_id=self.correlation_id,
+        ) | {"room_id": self.room_id, "thread_id": self.thread_id, "sender_id": self.requester_id}
 
     def record_kwargs(self) -> dict[str, Any]:
         return {
@@ -303,7 +383,7 @@ def _resolve_tool_context(
     """Return what the hooks of a call for ``identity`` receive.
 
     A call in a Matrix conversation uses its context's hook bindings, config, and runtime paths together; a call
-    without one uses ``detached_hooks()``, ``config``, and ``runtime_paths``, which its runner passed.
+    without one uses any detached requester bindings or falls back to ``detached_hooks()`` from its runner.
     """
     context = get_tool_runtime_context()
     if context is not None:
@@ -316,20 +396,74 @@ def _resolve_tool_context(
             correlation_id=_correlation_id_for_runtime_context(context, origin),
             origin=origin,
             message_received_depth=context.message_received_depth,
+            turn_restrictions=context.turn_restrictions,
             shown=context.tool_calls_shown,
             turn_id=context.turn_id,
             parent_turn_id=context.parent_turn_id,
         )
     reply_to_event_id = current_llm_request_log_context().get("reply_to_event_id")
+    detached = get_detached_requester_context()
+    bindings = detached.hooks if detached is not None else None
     return _ResolvedToolContext(
         execution_identity=identity,
         reply_to_event_id=reply_to_event_id if isinstance(reply_to_event_id, str) else None,
-        hooks=detached_hooks(),
+        hooks=bindings or detached_hooks(),
         config=config,
         runtime_paths=runtime_paths,
         correlation_id=_correlation_id_for_runtime_context(None, origin),
         origin=origin,
+        turn_restrictions=detached.turn_restrictions if detached else TurnRestrictions(),
     )
+
+
+def resolve_tool_batch_hooks(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    *,
+    identity: ToolExecutionIdentity | None,
+    detached_registry: HookRegistry | None,
+) -> _ResolvedToolContext | None:
+    """Resolve batch hooks from the conversation or the registry already captured at tool assembly."""
+    context = get_tool_runtime_context()
+    registry = context.hooks.registry if context is not None else detached_registry
+    if registry is None or not registry.has_hooks(EVENT_TOOL_BEFORE_BATCH):
+        return None
+    return _resolve_tool_context(
+        current_execution_identity() or identity,
+        detached_hooks=lambda: HookBindings(registry=registry),
+        config=config,
+        runtime_paths=runtime_paths,
+        origin=None,
+    )
+
+
+def implicit_tool_read_allowed(
+    function: ToolFunction,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    *,
+    detached_registry: HookRegistry | None,
+    live: Config | None,
+    provider_facing: bool = False,
+) -> bool:
+    """Allow a read without a tool call only when no call policy could gate or transform its default result."""
+    fallback = HookBindings() if detached_registry is None else HookBindings(registry=detached_registry)
+    resolved = _resolve_tool_context(
+        None,
+        detached_hooks=lambda: fallback,
+        config=config,
+        runtime_paths=runtime_paths,
+        origin=None,
+    )
+    events = (EVENT_TOOL_BEFORE_CALL, EVENT_TOOL_ENVIRONMENT, EVENT_TOOL_RESULT_TRANSFORM)
+    if provider_facing:
+        events = (*events, EVENT_TOOL_BEFORE_BATCH)
+    if resolved.restriction_denial(function, {}) is not None or any(map(resolved.hooks.registry.has_hooks, events)):
+        return False
+    # Without pinned context hooks, also honor policies added since the tools were assembled.
+    if resolved.hooks is fallback:
+        return not any(map(config_plugins(live or config, runtime_paths).hooks.has_hooks, events))
+    return True
 
 
 async def run_sync_tool_entrypoint(call: Callable[[], _ToolHookResult]) -> _ToolHookResult:
@@ -404,18 +538,15 @@ async def _call_recorded_tool(
     agent_name: str | None,
 ) -> _ToolHookResult:
     """Run the tool, first recording the call where the work that makes it keeps its durable state."""
-    recorder = tool_call_recorder()
-    call_id = None if recorder is None else await recorder.started(tool_name, args)
+    finish_record = await record_call(tool_name, args)
     emit_timing_event("Tool hook dispatch timing", phase="tool_entry", tool_name=tool_name, agent_name=agent_name)
-    if recorder is None or call_id is None:
-        return await func(**args)
     try:
         result = await func(**args)
     except Exception as exc:
         # It ran and failed. A cancelled call stays started, since it may have taken effect.
-        await recorder.finished(call_id, tool_name, args, exc)
+        await finish_record(exc)
         raise
-    await recorder.finished(call_id, tool_name, args, result)
+    await finish_record(result)
     return result
 
 
@@ -446,32 +577,60 @@ def _checked_results(
     arguments: dict[str, Any],
     tool_name: str,
 ) -> Callable[..., Awaitable[_ToolHookResult]]:
-    """Return ``func`` with each returned result (including failed tool outcomes) checked by result-transform hooks.
+    """Wrap a call so its record only receives the checked result."""
 
-    The call's record then gets only the checked result. A value with media keeps its media and flags; any other
-    value stays itself unless a hook replaced its text (clearing any stale ``saved_output`` on ``ToolOutcome``).
+    async def checked(**kwargs: Any) -> _ToolHookResult:  # noqa: ANN401 - the tool's own arguments
+        return await _transform_result(await func(**kwargs), resolved_context, arguments, tool_name)
+
+    return checked
+
+
+async def _transform_result(
+    result: _ToolHookResult,
+    resolved: _ResolvedToolContext,
+    arguments: dict[str, Any],
+    tool_name: str,
+) -> _ToolHookResult:
+    checked, _ = await _transform_result_with_status(result, resolved, arguments, tool_name)
+    return checked
+
+
+async def _transform_result_with_status(
+    result: _ToolHookResult,
+    resolved: _ResolvedToolContext,
+    arguments: dict[str, Any],
+    tool_name: str,
+) -> tuple[_ToolHookResult, bool]:
+    """Apply the result-transform hooks to any return value, including a failed tool outcome.
+
+    The status indicates a hook ran or the result was withheld.
+    A ``ToolValue`` keeps its media and flags, but any hook that checks its text invalidates the separate, unchecked
+    JSON. A rewrite also drops stale saved output.
     A control result, an OAuth connection prompt or an outcome that stops the run, is read after the call, so a hook
     can keep or withhold it but not rewrite it.
     """
-
-    async def checked(**kwargs: Any) -> _ToolHookResult:  # noqa: ANN401 - the tool's own arguments
-        result = await func(**kwargs)
-        text = result.content if isinstance(result, ToolValue) else str(result)
-        stops = isinstance(result, ToolOutcome) and result.stop_after_call
-        control = stops or is_oauth_connection_required_result(text if isinstance(result, ToolValue) else result)
-        context_kwargs = resolved_context.call_hook_context_kwargs(EVENT_TOOL_RESULT_TRANSFORM, arguments)
-        context = ToolResultTransformContext(**context_kwargs, tool_name=tool_name, result=text)
-        transformed = await emit_tool_result_transform(resolved_context.hooks.registry, context, rewritable=not control)
-        if transformed is None:
-            withheld = _WITHHELD_RESULT_TEMPLATE.format(tool_name=tool_name)
-            return ToolOutcome(content=withheld, is_error=True, stop_after_call=stops)
-        if transformed == text:
-            return result
-        if isinstance(result, ToolOutcome):
-            return replace(result, content=transformed, saved_output=None)
-        return replace(result, content=transformed) if isinstance(result, ToolValue) else transformed
-
-    return checked
+    if isinstance(result, ToolOutcome) and result.refused_by == "turn_restrictions":
+        return result, False
+    text = result.content if isinstance(result, ToolValue) else str(result)
+    stops = isinstance(result, ToolOutcome) and result.stop_after_call
+    control = stops or is_oauth_connection_required_result(text if isinstance(result, ToolValue) else result)
+    context = ToolResultTransformContext(
+        **resolved.call_hook_context_kwargs(EVENT_TOOL_RESULT_TRANSFORM, arguments),
+        tool_name=tool_name,
+        result=text,
+    )
+    transformed, hooks_ran = await emit_tool_result_transform(resolved.hooks.registry, context, rewritable=not control)
+    if transformed is None:
+        withheld = _WITHHELD_RESULT_TEMPLATE.format(tool_name=tool_name)
+        return ToolOutcome(content=withheld, is_error=True, stop_after_call=stops), True
+    if hooks_ran and isinstance(result, ToolValue) and result.structured_content is not None:
+        result = replace(result, structured_content=None)
+    if transformed == text:
+        return result, hooks_ran
+    if isinstance(result, ToolOutcome):
+        return replace(result, content=transformed, saved_output=None), hooks_ran
+    checked = replace(result, content=transformed) if isinstance(result, ToolValue) else transformed
+    return checked, hooks_ran
 
 
 async def _run_before_hooks(
@@ -520,7 +679,8 @@ async def _collect_environment(
     """
     started_at = time.perf_counter()
     context = ToolEnvironmentContext(
-        **resolved_context.hook_context_kwargs(EVENT_TOOL_ENVIRONMENT, arguments),
+        **resolved_context.hook_context_kwargs(EVENT_TOOL_ENVIRONMENT),
+        arguments=arguments,
         function_name=tool_name,
         registered_toolkit=registered_toolkit,
     )
@@ -563,6 +723,76 @@ class _ToolBridgeTiming:
         )
 
 
+def _answered_activity_diagnostic(result: object) -> str | None:
+    observed = result.content if isinstance(result, ToolValue) else result
+    with suppress(RecursionError):
+        if is_oauth_connection_required_result(observed):
+            return "OAuth connection required"
+    if result is NATIVE_TOOL_FAILURE or _answered_failure(result):
+        return "Tool reported an error"
+    if is_output_error_receipt(observed):
+        return "Tool output file error"
+    return None
+
+
+def _native_activity_failure(function: ToolFunction, result: object) -> bool:
+    tool = function.builtin_origin or (function.registered_toolkit, function.name)
+    return native_tool_reported_error(
+        tool,
+        result.content if isinstance(result, ToolValue) else result,
+        is_builtin=tool[0] is not None and tool[0] in builtin_tool_registry().entries,
+        registered_toolkit=function.registered_toolkit,
+        failure_type=function.audit_failure_type,
+    )
+
+
+def _record_activity_answer(
+    resolved: _ResolvedToolContext,
+    function: ToolFunction,
+    args: dict[str, Any],
+    timing: ToolCallTiming,
+    timestamp_ms: int,
+    *,
+    result: _ToolHookResult = None,
+    error: BaseException | None = None,
+    native_diagnostic: str | None = None,
+) -> None:
+    identity, key = resolved.execution_identity, current_tool_activity_key()
+    if identity is None or key is None:
+        return
+    tool = function.builtin_origin or (function.registered_toolkit, function.name)
+    is_builtin = tool[0] is not None and tool[0] in builtin_tool_registry().entries
+    diagnostic = (
+        type(error).__name__ if error is not None else native_diagnostic or _answered_activity_diagnostic(result)
+    )
+    # A call's room and event identify the invocation, not what the tool accessed. None of its arguments or
+    # returned text can be assumed visible to that room's members, even after redaction.
+    action = args.get("method" if tool[1] == "custom_api_request" else "action")
+    record_activity(
+        resolved.config,
+        resolved.runtime_paths,
+        ActivityContext(
+            identity.agent_name,
+            identity.requester_id,
+            identity.room_id,
+            resolved.thread_id,
+            resolved.reply_to_event_id,
+            (identity.recipient,),
+        ),
+        "tool",
+        key,
+        "failed" if diagnostic is not None else "completed",
+        "Tool call failed" if diagnostic is not None else "Tool call completed",
+        tool_name=function.name,
+        canonical_tool_name=tool[1] if is_builtin else None,
+        tool_action=action if isinstance(action, str) else None,
+        error=diagnostic,
+        duration_ms=round(timing.result_ready_ms),
+        timestamp_ms=timestamp_ms,
+        raw_status="interrupted" if isinstance(error, asyncio.CancelledError) else None,
+    )
+
+
 def _record_answer(
     tool_name: str,
     args: dict[str, Any],
@@ -571,23 +801,23 @@ def _record_answer(
     resolved_context: _ResolvedToolContext,
 ) -> None:
     """Record a call that answered: a failed outcome always, as a failure; a success when LLM requests are logged."""
+    summary_only = tool_call_summary_only()
+    arguments = {} if summary_only else args
     if _answered_failure(result):
         record_tool_failure(
             tool_name=tool_name,
-            arguments=args,
-            error=result.content,
+            arguments=arguments,
+            error=tool_call_summary(failed=True) if summary_only else result.content,
             timing=timing,
             **resolved_context.record_kwargs(),
         )
         return
-    runtime_context = get_tool_runtime_context()
-    log_config = runtime_context.current_config if runtime_context is not None else resolved_context.config
-    if not log_config.debug.log_llm_requests:
+    if not resolved_context.current_config.debug.log_llm_requests:
         return
     record_tool_success(
         tool_name=tool_name,
-        arguments=args,
-        result=result,
+        arguments=arguments,
+        result=tool_call_summary(failed=False) if summary_only else result,
         timing=timing,
         **resolved_context.record_kwargs(),
     )
@@ -599,14 +829,18 @@ def _record_failure(
     error: BaseException,
     timing: ToolCallTiming,
     resolved_context: _ResolvedToolContext,
+    *,
+    text_mask: Callable[[str], str],
 ) -> None:
     """Record and log a failed call; a record that cannot be written never masks the tool's own error."""
+    summary_only = tool_call_summary_only()
     try:
         failure_record = record_tool_failure(
             tool_name=tool_name,
-            arguments=args,
-            error=error,
+            arguments={} if summary_only else args,
+            error=tool_call_summary(failed=True) if summary_only else error,
             timing=timing,
+            text_mask=text_mask,
             **resolved_context.record_kwargs(),
         )
     except Exception:
@@ -620,7 +854,7 @@ def _record_failure(
         "tool_call_failed",
         tool_name=tool_name,
         agent_name=resolved_context.agent_name,
-        error_type=failure_record.error_type,
+        error_type=type(error).__name__ if summary_only else failure_record.error_type,
         error_message=failure_record.error_message,
         duration_ms=failure_record.duration_ms,
         correlation_id=resolved_context.correlation_id,
@@ -628,27 +862,92 @@ def _record_failure(
     )
 
 
+def _authored_tool_overrides(config: Config, agent_name: str | None, toolkit: str) -> dict[str, object] | None:
+    """Return the effective overrides of an offered toolkit, or None if it is no longer configured."""
+    if agent_name is not None and agent_name not in config.agents:
+        return None
+    entries = (
+        ((entry.name, entry.overrides) for entry in config.defaults.tools)
+        if agent_name is None
+        else ((entry.name, entry.tool_config_overrides) for entry in authored_tool_entries(config, agent_name))
+    )
+    expanded: dict[str, object] | None = None
+    for name, overrides in entries:
+        if name == toolkit:
+            return overrides
+        if toolkit in config.expand_tool_names([name]):
+            expanded = {}  # An implied or preset toolkit does not inherit its owner's overrides.
+    return expanded
+
+
+def _require_live_ai_tool_policy(
+    resolved_context: _ResolvedToolContext,
+    registered_toolkit: str | None,
+    construction_config: Config,
+    live: Config,
+) -> None:
+    """Check live policy against the registered toolkit and its retained endpoint's tags."""
+    policy = live.ai_policy
+    if registered_toolkit is None or (policy is None and restricted_ai_policy_scope() is None):
+        return
+    tools = current_plugins(resolved_context.config, resolved_context.runtime_paths).tools
+    if not is_ai_service_tool(registered_toolkit, tools.get(registered_toolkit)):
+        return
+    tags = policy.tool_tags.get(registered_toolkit, ()) if policy is not None else ()
+    if live is not construction_config:
+        old_policy = construction_config.ai_policy
+        old_tags = old_policy.tool_tags.get(registered_toolkit, ()) if old_policy is not None else ()
+        settings = _authored_tool_overrides(live, resolved_context.agent_name, registered_toolkit)
+        unchanged = settings is not None and settings == _authored_tool_overrides(
+            construction_config,
+            resolved_context.agent_name,
+            registered_toolkit,
+        )
+        tags = tuple(tag for tag in tags if tag in old_tags) if unchanged else ()
+    require_tags_allowed(
+        policy,
+        purpose="ai_tool",
+        destination=f"tools.{registered_toolkit}",
+        tags=tags,
+        site="ai_tool",
+    )
+
+
+@contextmanager
+def _tool_ai_policy_scope(config: Config, agent_name: str | None) -> Iterator[None]:
+    with (
+        refresh_active_ai_policy_scope(config),
+        agent_ai_policy_scope(config, agent_name) if agent_name else nullcontext(),
+    ):
+        yield
+
+
+def _live_tool_ai_policy_scope(config: Config) -> AbstractContextManager[object]:
+    identity = current_execution_identity()
+    active = live_runtime_config() or (context.config if (context := get_tool_runtime_context()) else config)
+    return _tool_ai_policy_scope(active, identity.agent_name if identity else None)
+
+
 async def _execute_bridge(  # noqa: C901, PLR0915
-    tool_name: str,
+    function: ToolFunction,
     func: Callable[..., Awaitable[_ToolHookResult]],
     args: dict[str, Any],
-    *,
-    registered_toolkit: str | None,
-    detached_hooks: HookBindings,
+    resolved_context: _ResolvedToolContext,
     config: Config,
-    runtime_paths: RuntimePaths,
-    origin: BackgroundScriptToolOrigin | None,
     approval_gate: _ToolApprovalGate | None,
+    timing: _ToolBridgeTiming,
 ) -> _ToolHookResult:
-    timing = _ToolBridgeTiming(started_at=time.perf_counter())
-    job_checkpoint()
-    resolved_context = _resolve_tool_context(
-        current_execution_identity(),
-        detached_hooks=lambda: detached_hooks,
-        config=config,
-        runtime_paths=runtime_paths,
-        origin=origin,
-    )
+    tool_name, registered_toolkit = function.name, function.registered_toolkit
+    origin = resolved_context.origin
+    admitted_config = resolved_context.current_config
+    _require_live_ai_tool_policy(resolved_context, registered_toolkit, config, admitted_config)
+
+    def restriction_refusal(arguments: Mapping[str, Any]) -> ToolOutcome | None:
+        denial = resolved_context.restriction_denial(function, arguments)
+        return turn_restrictions_refusal(function, denial) if denial is not None else None
+
+    if (refusal := restriction_refusal(args)) is not None:
+        return refusal
     hook_registry = resolved_context.hooks.registry
     has_before_hooks = hook_registry.has_hooks(EVENT_TOOL_BEFORE_CALL)
     has_after_hooks = hook_registry.has_hooks(EVENT_TOOL_AFTER_CALL)
@@ -690,8 +989,20 @@ async def _execute_bridge(  # noqa: C901, PLR0915
             timing.after_hooks_ms = elapsed_ms_since(after_hooks_started_at, clock=time.perf_counter, ndigits=2)
         timing.emit_finish(ready, tool_name=tool_name, agent_name=resolved_context.agent_name, outcome=outcome)
 
+    started_ms = now_ms()
+    native_diagnostic: str | None = None
+
     async def answer(result: _ToolHookResult, outcome: str) -> _ToolHookResult:
         ready = timing.result_ready()
+        _record_activity_answer(
+            resolved_context,
+            function,
+            args,
+            ready,
+            started_ms,
+            result=result,
+            native_diagnostic=native_diagnostic,
+        )
         _record_answer(tool_name, args, result, ready, resolved_context)
         await finish(outcome, ready, result=_observed(result))
         return result
@@ -738,7 +1049,7 @@ async def _execute_bridge(  # noqa: C901, PLR0915
     # What the requester gave this conversation goes over the hooks' variables: it is the person's own answer.
     # Only a shell command gets it. A terminal started with it would keep it past its lifetime, for everyone who
     # types there.
-    given = await _given_secrets(resolved_context)
+    given = await _given_secrets(resolved_context.execution_identity, resolved_context.runtime_paths)
     if given and (registered_toolkit, tool_name) in _SHELL_COMMANDS:
         environment = environment.then(ToolEnvironment(values=given))
     # The egress broker's env goes over everything else, as the sandbox proxy puts it over a worker call's own.
@@ -753,14 +1064,41 @@ async def _execute_bridge(  # noqa: C901, PLR0915
         job_checkpoint()
         check_current_execution_authority(arguments=args)
     except BaseException as stopped:
-        await finish("blocked_before_body", timing.result_ready(), error=stopped, blocked=True)
+        ready = timing.result_ready()
+        _record_activity_answer(resolved_context, function, args, ready, started_ms, error=stopped)
+        await finish("blocked_before_body", ready, error=stopped, blocked=True)
         raise
 
-    masked = _without_given_secrets(func, given)
+    # The broker puts its token in the proxy URL's username; its other environment values are not credentials.
+    broker_token = urlsplit(broker_env.values.get("HTTPS_PROXY") or "").username
+    masked_text = _given_secret_masker(given, broker_token=broker_token)
+
+    track_activity = current_tool_activity_key() is not None
+    raw_observed = False
+
+    def observe_native_failure(result: object) -> None:
+        nonlocal native_diagnostic, raw_observed
+        if track_activity and native_diagnostic is None:
+            native_diagnostic = _answered_activity_diagnostic(result)
+            if native_diagnostic is None and not raw_observed and _native_activity_failure(function, result):
+                native_diagnostic = "Tool reported an error"
+        raw_observed = True
+
+    masked = _without_given_secrets(func, masked_text, mask_structured=bool(given), observe=observe_native_failure)
 
     async def tool(**kwargs: Any) -> _ToolHookResult:  # noqa: ANN401 - the tool's own arguments
-        with collected_tool_environment(environment), collected_primary_shell_broker_environment(broker_env):
-            return await masked(**kwargs)
+        live, agent_name = resolved_context.current_config, resolved_context.agent_name
+        with (
+            _tool_ai_policy_scope(live, agent_name),
+            collected_tool_environment(environment),
+            collected_primary_shell_broker_environment(broker_env),
+        ):
+            if live is not admitted_config:
+                _require_live_ai_tool_policy(resolved_context, registered_toolkit, config, live)
+            if (refusal := restriction_refusal(kwargs)) is not None:
+                return refusal
+            with observe_raw_tool_result(observe_native_failure if track_activity else None):
+                return await masked(**kwargs)
 
     # The result-transform hooks check the masked result outside the call's environment, and the record gets what
     # they leave.
@@ -779,7 +1117,15 @@ async def _execute_bridge(  # noqa: C901, PLR0915
     except BaseException as error:
         timing.tool_body_ms = elapsed_ms_since(tool_body_started_at, clock=time.perf_counter, ndigits=2)
         ready = timing.result_ready()
-        _record_failure(tool_name, args, error, ready, resolved_context)
+        _record_activity_answer(
+            resolved_context,
+            function,
+            args,
+            ready,
+            started_ms,
+            error=error,
+        )
+        _record_failure(tool_name, args, error, ready, resolved_context, text_mask=masked_text)
         await finish("error", ready, error=error)
         raise
     timing.tool_body_ms = elapsed_ms_since(tool_body_started_at, clock=time.perf_counter, ndigits=2)
@@ -807,64 +1153,210 @@ async def _primary_shell_broker_environment(resolved_context: _ResolvedToolConte
     )
 
 
-async def _given_secrets(resolved_context: _ResolvedToolContext) -> dict[str, str]:
+async def _given_secrets(identity: ToolExecutionIdentity | None, runtime_paths: RuntimePaths) -> dict[str, str]:
     """Return the temporary secrets the call's requester gave its conversation, by variable name.
 
     Every call reads the store, so the read here touches no file; the store's first read after a start and the
     deletion of an expired value's file run in a thread.
     """
-    holder = secret_holder(resolved_context.execution_identity)
+    holder = secret_holder(identity)
     if holder is None:
         return {}
     store = temporary_secrets()
-    storage_root = resolved_context.runtime_paths.storage_root
+    storage_root = runtime_paths.storage_root
     given = store.values_in_memory(holder, storage_root=storage_root)
     if given is None:
         given = await asyncio.to_thread(store.values, holder, storage_root=storage_root)
     return given
 
 
-def _without_given_secrets(
-    func: Callable[..., Awaitable[_ToolHookResult]],
-    given: Mapping[str, str],
-) -> Callable[..., Awaitable[_ToolHookResult]]:
-    """Return the tool with the exact copies of the conversation's given secrets removed from what it shows.
-
-    Every call in the conversation is covered, since a later call may read what a command wrote. The reply's record
-    of the call, its tool trace, its hooks and the model all read the result this returns, masked in its text, in the
-    text of a value that carries media, and in the texts of a mapping or a list, such as the receipt of output saved
-    to a file; live reply frames read the progress it reports. Best effort, like all redaction: a command that encodes the value passes, and so does
-    what a command, or MindRoom on its behalf, writes to a file in the workspace.
-    """
-    if not given:
-        return func
-    # The longest first, so a value that holds another leaves no tail beside the shorter one's mask.
-    values = sorted(given.values(), key=lambda value: -len(value))
+def _given_secret_masker(given: Mapping[str, str], *, broker_token: str | None = None) -> Callable[[str], str]:
+    # Longest first, so a value that holds another leaves no tail beside the shorter one's mask.
+    values = sorted((value for value in (*given.values(), broker_token) if value), key=len, reverse=True)
+    if not values:
+        return redact_issued_tokens
 
     def masked_text(text: str) -> str:
-        return reduce(lambda current, value: current.replace(value, REDACTED), values, text)
+        # Recognize issued capabilities before an exact value can break up a token's spelling.
+        return reduce(lambda current, value: current.replace(value, REDACTED), values, redact_issued_tokens(text))
 
-    def masked(result: object) -> object:
-        if isinstance(result, str):
-            return masked_text(result)
-        if isinstance(result, ToolOutcome) and result.saved_output is not None:
-            masked_saved = cast("dict[str, object]", masked(result.saved_output))
-            return replace(result, content=masked_text(str(masked_saved)), saved_output=masked_saved)
-        if isinstance(result, ToolValue):
-            # A result with media beside its text, as a shell command that used the agent CLI returns.
-            return replace(result, content=masked_text(result.content))
-        if isinstance(result, dict):
-            return {key: masked(item) for key, item in result.items()}
-        if isinstance(result, list):
-            return list(map(masked, result))
-        return result
+    return masked_text
+
+
+async def given_secret_masker(
+    identity: ToolExecutionIdentity | None,
+    runtime_paths: RuntimePaths,
+) -> Callable[[str], str]:
+    """Mask issued CLI and broker tokens and exact copies of active conversation secrets."""
+    return _given_secret_masker(await _given_secrets(identity, runtime_paths))
+
+
+async def mask_given_secret_text(text: str, identity: ToolExecutionIdentity, runtime_paths: RuntimePaths) -> str:
+    """Mask one string using the conversation's current secrets."""
+    return (await given_secret_masker(identity, runtime_paths))(text)
+
+
+def _mask_tool_value(value: ToolValue, mask: Callable[[str], str], *, mask_structured: bool) -> ToolValue:
+    content = mask(value.content)
+    structured = _mask_tool_result(value.structured_content, mask, structured=True, mask_structured=mask_structured)
+    if (
+        isinstance(value, ToolOutcome)
+        and (saved := _mask_tool_result(value.saved_output, mask, mask_structured=mask_structured))
+        is not value.saved_output
+    ):
+        return replace(
+            value,
+            content=mask(str(saved)),
+            saved_output=cast("dict[str, object]", saved),
+            structured_content=structured,
+        )
+    if content is not value.content or structured is not value.structured_content:
+        return replace(value, content=content, structured_content=structured)
+    return value
+
+
+def _mask_tool_mapping(
+    result: dict[object, object],
+    mask: Callable[[str], str],
+    *,
+    structured: bool,
+    mask_structured: bool,
+) -> dict[object, object]:
+    # Copy only after the first change; clean JSON results keep their original containers.
+    masked_key = mask if structured else redact_issued_tokens
+    updated = None
+    for index, (key, item) in enumerate(result.items()):
+        safe_key = masked_key(key) if isinstance(key, str) else masked_key(str(key)) if structured else key
+        safe_item = _mask_tool_result(item, mask, structured=structured, mask_structured=mask_structured)
+        if updated is None and (safe_key is not key or safe_item is not item):
+            updated = dict(islice(result.items(), index))
+        if updated is not None:
+            updated[safe_key] = safe_item
+    return result if updated is None else updated
+
+
+def _mask_tool_sequence(
+    result: list[object] | tuple[object, ...],
+    mask: Callable[[str], str],
+    *,
+    structured: bool,
+    mask_structured: bool,
+) -> list[object] | tuple[object, ...]:
+    items = None
+    for index, item in enumerate(result):
+        safe_item = _mask_tool_result(item, mask, structured=structured, mask_structured=mask_structured)
+        if safe_item is not item:
+            if items is None:
+                items = list(result)
+            items[index] = safe_item
+    if items is not None:
+        return tuple(items) if isinstance(result, tuple) and not structured else items
+    if structured and mask_structured and isinstance(result, tuple):
+        return list(result)
+    return result
+
+
+def _mask_tool_result(
+    result: object,
+    mask: Callable[[str], str],
+    *,
+    mask_structured: bool,
+    structured: bool = False,
+) -> object:
+    """Mask result text and, with given secrets, also treat explicit JSON numbers as potential credentials."""
+    if isinstance(result, str):
+        return mask(result)
+    if isinstance(result, ToolValue):
+        return _mask_tool_value(result, mask, mask_structured=mask_structured)
+    if isinstance(result, dict):
+        return _mask_tool_mapping(result, mask, structured=structured, mask_structured=mask_structured)
+    if isinstance(result, list | tuple):
+        return _mask_tool_sequence(result, mask, structured=structured, mask_structured=mask_structured)
+    if structured:
+        if type(result) in (int, float) and mask_structured:
+            text = str(result)
+            redacted = mask(text)
+            if redacted != text:
+                result = redacted
+        elif result is not None and not isinstance(result, (bool, int, float)):
+            result = _mask_tool_result(
+                to_json_compatible(result),
+                mask,
+                structured=True,
+                mask_structured=mask_structured,
+            )
+    return result
+
+
+def _without_given_secrets(
+    func: Callable[..., Awaitable[_ToolHookResult]],
+    masked_text: Callable[[str], str],
+    *,
+    mask_structured: bool,
+    observe: Callable[[object], None],
+) -> Callable[..., Awaitable[_ToolHookResult]]:
+    """Mask the conversation's secrets and issued tokens in what the tool shows, even across replies.
+
+    Every call in the conversation is covered, since a later call may read what a command wrote. The call record,
+    tool trace, hooks, and callers see masked text and results. Explicit structured results also mask keys and
+    numbers; live reply frames see masked progress. Encoded secrets and files written in the workspace are not masked.
+    """
 
     async def without_given_secrets(**arguments: Any) -> _ToolHookResult:  # noqa: ANN401 - the tool's own arguments
-        with tool_progress_through(masked_text):
-            result = await func(**arguments)
-        return masked(result)
+        try:
+            with tool_progress_through(masked_text):
+                result = await func(**arguments)
+        except OAuthConnectionRequired:
+            raise
+        except Exception as error:
+            text = str(error)
+            redacted = masked_text(text)
+            if redacted != text:
+                raise RuntimeError(redacted) from None
+            raise
+        observe(result)
+        return _mask_tool_result(result, masked_text, mask_structured=mask_structured)
 
     return without_given_secrets
+
+
+def _resolve_external_tool_context(
+    execution_identity: ToolExecutionIdentity,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    *,
+    correlation_id: str | None = None,
+) -> _ResolvedToolContext:
+    resolved = _resolve_tool_context(
+        execution_identity,
+        detached_hooks=lambda: HookBindings(registry=current_plugins(config, runtime_paths).hooks),
+        config=config,
+        runtime_paths=runtime_paths,
+        origin=None,
+    )
+    return replace(resolved, correlation_id=correlation_id) if correlation_id else resolved
+
+
+async def check_external_tool_result(
+    *,
+    execution_identity: ToolExecutionIdentity,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    tool_name: str,
+    arguments: dict[str, Any],
+    result: str,
+    correlation_id: str | None = None,
+) -> tuple[str | ToolOutcome, bool]:
+    """Check a durable tool result before journaling it and report whether hooks ran or withheld it."""
+    resolved = _resolve_external_tool_context(execution_identity, config, runtime_paths, correlation_id=correlation_id)
+    masker = await given_secret_masker(execution_identity, runtime_paths)
+    masked = masker(result)
+    if not resolved.hooks.registry.has_hooks(EVENT_TOOL_RESULT_TRANSFORM):
+        return masked, False
+    with custom_event_scope(resolved.hooks, resolved.custom_event_context_kwargs):
+        checked, hooks_ran = await _transform_result_with_status(masked, resolved, deepcopy(arguments), tool_name)
+    assert isinstance(checked, (str, ToolOutcome))
+    return checked, hooks_ran
 
 
 async def dispatch_external_tool_hooks(
@@ -884,44 +1376,40 @@ async def dispatch_external_tool_hooks(
     """Dispatch one phase of a durable external tool, called by ``execution_identity``, through the ordinary hook policy.
 
     The phase selects its hooks as a call does; a phase without a Matrix conversation, such as one a restart recovers,
-    runs the published plugins' hooks for ``config``. A before phase that names its ``registered_toolkit`` also asks
-    the environment hooks, which may decline a call as the before-call hooks may; what they set is not used.
+    uses the detached turn's plugins if pinned, otherwise the published plugins for ``config``. A before phase that
+    names its ``registered_toolkit`` also asks the environment hooks, which may decline the call as before-call hooks
+    may; what they set is not used.
     """
-    resolved = _resolve_tool_context(
-        execution_identity,
-        detached_hooks=lambda: HookBindings(registry=config_plugins(config, runtime_paths).hooks),
-        config=config,
-        runtime_paths=runtime_paths,
-        origin=None,
-    )
+    resolved = _resolve_external_tool_context(execution_identity, config, runtime_paths)
     hook_registry = resolved.hooks.registry
-    if before:
-        declined = None
-        if hook_registry.has_hooks(EVENT_TOOL_BEFORE_CALL):
-            declined = await _run_before_hooks(
+    with custom_event_scope(resolved.hooks, resolved.custom_event_context_kwargs):
+        if before:
+            declined = None
+            if hook_registry.has_hooks(EVENT_TOOL_BEFORE_CALL):
+                declined = await _run_before_hooks(
+                    resolved_context=resolved,
+                    arguments=deepcopy(arguments),
+                    tool_name=tool_name,
+                )
+            if declined is None and registered_toolkit is not None and hook_registry.has_hooks(EVENT_TOOL_ENVIRONMENT):
+                _, declined = await _collect_environment(
+                    resolved_context=resolved,
+                    arguments=deepcopy(arguments),
+                    tool_name=tool_name,
+                    registered_toolkit=registered_toolkit,
+                    timing=_ToolBridgeTiming(started_at=time.perf_counter()),
+                )
+            return declined
+        if hook_registry.has_hooks(EVENT_TOOL_AFTER_CALL):
+            await _emit_after_call(
                 resolved_context=resolved,
                 arguments=deepcopy(arguments),
                 tool_name=tool_name,
+                result=result,
+                error=error,
+                blocked=blocked,
+                duration_ms=duration_ms,
             )
-        if declined is None and registered_toolkit is not None and hook_registry.has_hooks(EVENT_TOOL_ENVIRONMENT):
-            _, declined = await _collect_environment(
-                resolved_context=resolved,
-                arguments=deepcopy(arguments),
-                tool_name=tool_name,
-                registered_toolkit=registered_toolkit,
-                timing=_ToolBridgeTiming(started_at=time.perf_counter()),
-            )
-        return declined
-    if hook_registry.has_hooks(EVENT_TOOL_AFTER_CALL):
-        await _emit_after_call(
-            resolved_context=resolved,
-            arguments=deepcopy(arguments),
-            tool_name=tool_name,
-            result=result,
-            error=error,
-            blocked=blocked,
-            duration_ms=duration_ms,
-        )
     return None
 
 
@@ -931,6 +1419,8 @@ def build_tool_hook_middleware(
     runtime_paths: RuntimePaths,
     origin: BackgroundScriptToolOrigin | None = None,
     approval_gate: _ToolApprovalGate | None = None,
+    *,
+    record_activity: bool = True,
 ) -> ToolMiddleware:
     """Return the tool-call policy as the middleware around every tool call, in the loop and outside it.
 
@@ -942,23 +1432,34 @@ def build_tool_hook_middleware(
     ``refused_by="plugin_hook"``. A background script's call passes its ``origin`` and the ``approval_gate`` that asks
     its requester; a call its requester denied returns a failed ``ToolOutcome`` with the denial's reason,
     ``refused_by="approval"``, without running. A call that may run collects its environment hooks once, and the shell
-    commands it runs, locally or in a worker, get what they set.
+    commands it runs, locally or in a worker, get what they set. Gate-only callers can opt out of activity recording.
     """
 
     async def middleware(call: ToolCall, call_next: ToolNext) -> object:
+        function, args = call.function, call.arguments
+
         async def run(**arguments: Any) -> object:  # noqa: ANN401 - the hook chain passes arguments as kwargs
             return await call_next(arguments)
 
-        return await _execute_bridge(
-            call.function.name,
-            run,
-            call.arguments,
-            registered_toolkit=call.function.registered_toolkit,
-            detached_hooks=detached_hooks,
-            config=config,
-            runtime_paths=runtime_paths,
-            origin=origin,
-            approval_gate=approval_gate,
-        )
+        with _live_tool_ai_policy_scope(config):
+            timing = _ToolBridgeTiming(started_at=time.perf_counter())
+            job_checkpoint()
+            resolved = _resolve_tool_context(
+                current_execution_identity(),
+                detached_hooks=lambda: detached_hooks,
+                config=config,
+                runtime_paths=runtime_paths,
+                origin=origin,
+            )
+            key = None
+            if record_activity and resolved.room_id and activity_enabled(resolved.runtime_paths):
+                key = (
+                    resolved.agent_name or "",
+                    resolved.room_id,
+                    call.context.run_id,
+                    (origin.call_id if origin is not None else call.context.call_id) or uuid4().hex,
+                )
+            with tool_activity_scope(key), custom_event_scope(resolved.hooks, resolved.custom_event_context_kwargs):
+                return await _execute_bridge(function, run, args, resolved, config, approval_gate, timing)
 
     return middleware

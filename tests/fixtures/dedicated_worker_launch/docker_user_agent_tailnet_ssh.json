@@ -62,7 +62,14 @@
     "extra_hosts": {
       "host.docker.internal": "host-gateway"
     },
-    "runtime": null
+    "runtime": null,
+    "network": "<WORKER_NETWORK>",
+    "cap_drop": [
+      "ALL"
+    ],
+    "security_opt": [
+      "no-new-privileges:true"
+    ]
   },
   "manifest": {
     "runtime_paths": {

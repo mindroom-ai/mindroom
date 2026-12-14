@@ -15,7 +15,7 @@ from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.model_selection_scope import ModelPickerScope, validate_model_picker_scope
-from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.test_conversation_hydration import encrypted
 
 pytestmark = pytest.mark.usefixtures("enforce_turn_authorization")

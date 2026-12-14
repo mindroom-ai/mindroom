@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal
@@ -15,7 +16,7 @@ from mindroom.bot_runtime_view import BotRuntimeState
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
-from mindroom.event_journal import EventJournalStore
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.matrix.conversation_hydration import ConversationHydrator
 from mindroom.matrix.conversation_reads import ConversationReader
 from mindroom.matrix.relation_lookup import RelationLookup
@@ -30,8 +31,8 @@ from mindroom.scheduling.executor import ScheduledWorkflowOutcome
 from mindroom.scheduling.recurring_schedule import RecurringOccurrence, _RecurringCheckpoint
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import ToolRuntimeContext
-from tests.conftest import install_bots, make_conversation_reader_mock, make_matrix_client_mock
 from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_matrix_client_mock
 from tests.scheduling_helpers import (
     run_cron_task,
     run_once_task,
@@ -43,6 +44,7 @@ from tests.scheduling_helpers import (
     serve_full_room_state,
     serve_task_state_events,
 )
+from tests.support.config_reload import install_bots
 from tests.tool_approval_helpers import scheduled_call_approvals
 
 if TYPE_CHECKING:
@@ -658,7 +660,7 @@ async def _run_alias_schedule(
 
     monkeypatch.setattr(scheduling_executor, "execute_scheduled_workflow", deliver)
     monkeypatch.setattr(scheduling_runtime, "plan_recurring_occurrence", plan)
-    monkeypatch.setattr(scheduling.asyncio, "sleep", on_retry or unexpected_retry)
+    monkeypatch.setattr(asyncio, "sleep", on_retry or unexpected_retry)
     run_task = run_once_task if workflow.schedule_type == "once" else run_cron_task
     await run_task(client, _TASK_ID, workflow, config, runtime_paths, make_conversation_reader_mock())
     return delivered_owners
@@ -800,7 +802,7 @@ async def test_running_schedule_stops_after_live_human_alias_revocation(  # noqa
         raise asyncio.CancelledError
 
     monkeypatch.setattr(scheduling_executor, "execute_scheduled_workflow", deliver)
-    monkeypatch.setattr(scheduling.uuid, "uuid4", lambda: _TASK_ID)
+    monkeypatch.setattr(uuid, "uuid4", lambda: _TASK_ID)
     journal = EventJournalStore.open_sqlite(tmp_path / "schedule-journal.sqlite3")
     principal = journal.principal("@router:server")
     reader = ConversationReader(

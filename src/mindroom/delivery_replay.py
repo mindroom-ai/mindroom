@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import secrets
+import stat
 from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -19,9 +20,24 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator
     from pathlib import Path
 
+__all__ = [
+    "DeliveryEventClaim",
+    "DeliveryReplayScopeFullError",
+    "DeliveryReplayStore",
+    "DeliveryReplayStoreError",
+    "DeliveryThreadKeyClaim",
+]
+
 # Every claim rewrites its scope's replay file, so one scope must not grow it without bound;
 # the limit applies separately to its nonces, event ids, and thread keys.
 _MAX_LIVE_CLAIMS_PER_SCOPE = 10_000
+
+
+def _lstat_mode(path: Path) -> int:
+    try:
+        return path.lstat().st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return 0
 
 
 class DeliveryEventClaim(StrEnum):
@@ -52,8 +68,11 @@ class _SerializedNonce(TypedDict):
     expires_at: int
 
 
+type _EventState = Literal["in_progress", "delivered"]
+
+
 class _SerializedEvent(TypedDict):
-    state: Literal["in_progress", "delivered"]
+    state: _EventState
     expires_at: int
 
 
@@ -277,6 +296,24 @@ class DeliveryReplayStore:
             if path.name.partition(".")[0] not in live_file_stems:
                 path.unlink(missing_ok=True)
 
+    def migrate_legacy_shared_file(self) -> bool:
+        """Split the old shared file before deliveries start; leave absent or linked stores alone."""
+        path = self.legacy_shared_file
+        try:
+            if (
+                path is None
+                or stat.S_ISLNK(_lstat_mode(path.parent))
+                or not stat.S_ISREG(_lstat_mode(path))
+                or stat.S_ISLNK(_lstat_mode(path.with_name(f"{path.name}.lock")))
+                or stat.S_ISLNK(_lstat_mode(self.root))
+            ):
+                return False
+            self._split_legacy_store()
+        except OSError as exc:
+            msg = "delivery replay store is unavailable"
+            raise DeliveryReplayStoreError(msg) from exc
+        return True
+
     @contextmanager
     def _scope_lock(self, replay_scope: str) -> Iterator[Path]:
         """Hold one scope's lock and yield its file, so no call reads another scope's records."""
@@ -295,7 +332,11 @@ class DeliveryReplayStore:
 
     def _split_legacy_store(self) -> None:
         legacy_path = self.legacy_shared_file
-        if legacy_path is None or not legacy_path.exists():
+        if legacy_path is None:
+            return
+        try:
+            legacy_path.stat()
+        except (FileNotFoundError, NotADirectoryError):
             return
         legacy_lock_path = legacy_path.with_name(f"{legacy_path.name}.lock")
         with advisory_file_lock(legacy_lock_path):
@@ -337,6 +378,9 @@ def _read_json(path: Path) -> object:
         raw_text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         raise
+    except UnicodeDecodeError as exc:
+        msg = "invalid delivery replay store encoding"
+        raise DeliveryReplayStoreError(msg) from exc
     except OSError as exc:
         msg = "delivery replay store is unavailable"
         raise DeliveryReplayStoreError(msg) from exc
@@ -385,6 +429,10 @@ def _is_json_int(value: object) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _is_event_state(value: object) -> TypeGuard[_EventState]:
+    return isinstance(value, str) and value in {"in_progress", "delivered"}
+
+
 def _normalize_nonces(raw_nonces: Mapping[object, object]) -> dict[str, _SerializedNonce]:
     nonces: dict[str, _SerializedNonce] = {}
     for nonce, record in raw_nonces.items():
@@ -405,12 +453,9 @@ def _normalize_events(raw_events: Mapping[object, object]) -> dict[str, _Seriali
         record_mapping = cast("Mapping[object, object]", record)
         state = record_mapping.get("state")
         expires_at = record_mapping.get("expires_at")
-        if state not in {"in_progress", "delivered"} or not _is_json_int(expires_at):
+        if not _is_event_state(state) or not _is_json_int(expires_at):
             raise _invalid_store_structure()
-        events[event_id] = {
-            "state": cast("Literal['in_progress', 'delivered']", state),
-            "expires_at": expires_at,
-        }
+        events[event_id] = {"state": state, "expires_at": expires_at}
     return events
 
 

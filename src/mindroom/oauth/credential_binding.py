@@ -11,6 +11,14 @@ if TYPE_CHECKING:
     from mindroom.oauth.providers import OAuthProvider
     from mindroom.tool_system.worker_routing import ResolvedWorkerKeyScope, ResolvedWorkerTarget
 
+__all__ = [
+    "OAuthCredentialBinding",
+    "OAuthCredentialBindingParseError",
+    "oauth_credential_binding",
+    "oauth_credential_binding_payload",
+    "parse_oauth_credential_binding_payload",
+]
+
 
 @dataclass(frozen=True, slots=True)
 class OAuthCredentialBinding:

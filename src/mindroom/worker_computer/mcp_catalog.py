@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+__all__ = ["browser_mcp_catalog", "verify_browser_mcp_catalog"]
+
 _EXCLUDED_TOOLS = frozenset({"browser_run_code_unsafe", "browser_install", "browser_route", "browser_unroute"})
 
 

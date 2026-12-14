@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import re
 import secrets
 import time
-from urllib.parse import quote, unquote
+from typing import TYPE_CHECKING
+from urllib.parse import parse_qsl, quote, unquote
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
@@ -16,7 +16,13 @@ from mindroom.api.auth import require_connections_user
 from mindroom.api.config_lifecycle import api_runtime_paths
 from mindroom.api.report_headers import set_report_headers
 from mindroom.origins import connections_sign_in_page, deployment_origin, published_reports_require_sign_in
+from mindroom.redaction import REPORT_VIEW_LINK_SEGMENT
 from mindroom.report_publishing.store import PUBLIC_REPORT_SLUG_RE, ReportPublishingError, ReportPublishingStore
+
+if TYPE_CHECKING:
+    from re import Match
+
+__all__ = ["public_report", "public_report_asset", "public_report_index", "public_router", "sign_in_landing"]
 
 public_router = APIRouter(tags=["report-publishing"])
 
@@ -32,7 +38,6 @@ _SIGN_IN_REQUIRED_PAGE = (
 _VIEW_LINK_SECONDS = 4 * 3600
 # A new key per process, as for portal sessions, so a restart ends every view link.
 _VIEW_LINK_KEY = secrets.token_bytes(32)
-_VIEW_LINK_SEGMENT = re.compile(r"~(\d{1,12})\.([0-9a-f]{64})")
 # Remembers, across Chat's sign-in, the report page and query that sent the browser there.
 _RETURN_COOKIE = "mindroom_report_return"
 _RETURN_SECONDS = 600
@@ -63,6 +68,14 @@ async def _published_report_response(
     *,
     redirect_static_site_to_slash: bool = False,
 ) -> Response:
+    # `request.url` is rebuilt from the decoded path, so a `#` or `?` in a file name would swallow its query.
+    query_string = request.scope["query_string"].decode("latin-1")
+    if _has_credential_query(query_string):
+        raise HTTPException(
+            status_code=400,
+            detail="Credential query parameters are not allowed in published report URLs.",
+            headers=_NO_STORE_HEADERS,
+        )
     if not published_reports_require_sign_in(api_runtime_paths(request)):
         return _public_report_asset_response(
             request,
@@ -73,7 +86,7 @@ async def _published_report_response(
     # Nothing below reads the store before the view link or the session checks out, so a signed-out request cannot
     # tell a live slug from a revoked or unknown one.
     segment, slash, rest = (asset_path or "").partition("/")
-    view_link = _VIEW_LINK_SEGMENT.fullmatch(segment)
+    view_link = REPORT_VIEW_LINK_SEGMENT.fullmatch(segment)
     if view_link is not None and slash and _view_link_valid(slug, view_link):
         response = _public_report_asset_response(request, slug, rest or None)
         # Module scripts and CSS fonts are CORS requests from the site's opaque origin; the view link is the credential.
@@ -81,8 +94,6 @@ async def _published_report_response(
         return response
     # A stale view link is replaced, keeping the asset it led to.
     asset = rest if view_link is not None else asset_path
-    # `request.url` is rebuilt from the decoded path, so a `#` or `?` in a file name would swallow its query.
-    query_string = request.scope["query_string"].decode("latin-1")
     query = f"?{query_string}" if query_string else ""
     try:
         await require_connections_user(request)
@@ -97,6 +108,14 @@ async def _published_report_response(
         f"/reports/public/{quote(slug, safe='')}/{_view_link(slug)}/{quote(asset or '')}{query}",
         status_code=303,
         headers=_NO_STORE_HEADERS,
+    )
+
+
+def _has_credential_query(query: str) -> bool:
+    """Detect credential parameter names after form decoding, with ASCII case-insensitive matching."""
+    return any(
+        name.isascii() and name.lower() in {"logintoken", "access_token"}
+        for name, _value in parse_qsl(query, keep_blank_values=True)
     )
 
 
@@ -137,7 +156,7 @@ def _view_link(slug: str) -> str:
     return f"~{expires_at}.{_view_link_signature(slug, expires_at)}"
 
 
-def _view_link_valid(slug: str, view_link: re.Match[str]) -> bool:
+def _view_link_valid(slug: str, view_link: Match[str]) -> bool:
     expires_at, signature = view_link.groups()
     return time.time() < int(expires_at) and hmac.compare_digest(signature, _view_link_signature(slug, expires_at))
 
@@ -184,11 +203,11 @@ def sign_in_landing(request: Request) -> RedirectResponse:
 
 
 def _way_back(cookie: str) -> str:
-    """Return the report page a return cookie names, or the portal unless it names a slug and a path inside it."""
+    """Return a safe report URL from the return cookie, or fall back to the portal."""
     way_back, separator, query = unquote(cookie).partition("?")
     slug, slash, quoted_asset = way_back.partition("/")
     asset = unquote(quoted_asset)
-    if not PUBLIC_REPORT_SLUG_RE.fullmatch(slug) or _leaves_report(asset):
+    if not PUBLIC_REPORT_SLUG_RE.fullmatch(slug) or _leaves_report(asset) or _has_credential_query(query):
         return "/connections/"
     return f"/reports/public/{slug}{slash}{quote(asset)}{separator}{query}"
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+import string
 import threading
 import unicodedata
 from collections import OrderedDict
@@ -29,9 +30,12 @@ __all__ = [
     "MAX_CANONICAL_JSON_INTEGER",
     "REDACTED",
     "REDACTION_FAILED",
+    "REPORT_VIEW_LINK_SEGMENT",
     "URL_PATTERN",
     "nests_beyond_redaction_depth",
     "redact_config_text",
+    "redact_document_text",
+    "redact_issued_tokens",
     "redact_log_event",
     "redact_private_keys",
     "redact_sensitive_data",
@@ -42,6 +46,7 @@ __all__ = [
 _TRUNCATED = "... [truncated]"
 _MAX_LOG_COLLECTION_ITEMS = 100
 _MAX_DEPTH = 32
+REPORT_VIEW_LINK_SEGMENT = re.compile(r"~(\d{1,12})\.([0-9a-f]{64})")
 # Any scheme, not just the web ones. Userinfo credentials are a property of the
 # URI grammar rather than of HTTP, and the schemes that carry the most damaging
 # ones here are database URLs: `postgresql://user:password@host/db` reaches logs
@@ -65,15 +70,36 @@ _API_KEY_MESSAGE_PATTERN = re.compile(
 )
 _ASSIGNMENT_PREFIX_PATTERN = re.compile(
     r"(?<![A-Za-z0-9_.-])"
-    r"(?P<open>[\"']?)(?P<key>[A-Za-z0-9_.-]++)(?P<close>[\"']?)[^\S\r\n]*+(?::|=(?!=))[^\S\r\n]*+",
+    r"(?P<open>[\"']?)(?P<key>[A-Za-z0-9_.-]++)(?P<close>[\"']?)[^\S\r\n]*+(?P<sep>:|=(?!=))[^\S\r\n]*+",
     re.IGNORECASE,
 )
+_KEY_CHARS = frozenset(string.ascii_letters + string.digits + "_.-" + "\u0130\u0131\u017f\u212a")
 _NEXT_ASSIGNMENT_PATTERN = re.compile(
     r"(?<!\s)[^\S\r\n]++(?:and[^\S\r\n]++)?"
     r"[\"']?[A-Za-z0-9_.-]++[\"']?[^\S\r\n]*+(?::|=(?!=))",
     re.IGNORECASE,
 )
 _ASSIGNMENT_VALUE_TERMINATOR_PATTERN = re.compile(r"[\r\n,&)\]}\"']")
+_YAML_LINE_BREAKS = "\r\n\x85\u2028\u2029"
+# YAML's literal/folded indicators can include indentation, chomping, and a trailing comment.
+_YAML_BLOCK_SCALAR_INDICATOR = re.compile(
+    rf"[|>](?:[1-9][+-]?|[+-][1-9]?)?[ \t]*+(?=#|[{_YAML_LINE_BREAKS}]|\Z)",
+)
+# These patterns are matched at the known value position, never searched for within a value.
+_YAML_QUOTED_SCALAR = re.compile(
+    rf"(?:'[^'{_YAML_LINE_BREAKS}]*+'|\"(?:[^\"\\{_YAML_LINE_BREAKS}]|\\[^{_YAML_LINE_BREAKS}])*+\")"
+    r"(?=[ \t]*+(?:[\r\n,\]}]|\Z|(?<=[ \t])#))",
+)
+_YAML_ANCHOR = re.compile(r"&[A-Za-z0-9_.-]++")
+# In particular, '&' in a shorthand tag is part of the token, not a shell/query separator.
+_YAML_TAG = re.compile(r"!(?:[A-Za-z0-9_.-]*+!)?(?:[A-Za-z0-9_./:+?=$@~&;()*-]|%[0-9A-Fa-f]{2})++")
+_YAML_PROPERTY_GAP = re.compile(r"[ \t]*+")
+# Backticks cannot start a YAML scalar; tildes can. Trust only YAML 1.2 line breaks for boundaries.
+_YAML_BLOCK_BOUNDARY = re.compile(
+    r"(?P<fence>`{3,}+)[ \t]*+(?=[\r\n]|\Z)"
+    rf"|(?P<indent> *+)(?:[A-Za-z0-9_.-]++|'[^'{_YAML_LINE_BREAKS}]*+'|\"[^\"\\{_YAML_LINE_BREAKS}]*+\")"
+    r":(?=[ \t\r\n]|\Z)",
+)
 # A quoted value runs to its closing quote on its line; a backslash escapes the next character, a line break included.
 _QUOTED_VALUE_PATTERNS = {
     quote: re.compile(rf"{quote}(?P<body>(?:[^{quote}\\\r\n]|\\(?:\r\n|[\s\S]))*+)(?P<close>{quote})?")
@@ -106,12 +132,14 @@ _COMMAND_PREFIX_WORDS = frozenset(
 # A PEM private key from its BEGIN line through the matching END line, or to the end of the text without one, so a key
 # cut off by a length bound or a mismatched END line never leaves its body behind. Certificates are public and stay.
 _PRIVATE_KEY_PATTERN = re.compile(
-    r"-----BEGIN (?P<label>[A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?)-----.*?(?:-----END (?P=label)-----|\Z)",
+    r"-----BEGIN (?P<label>[A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?)-----.*?(?:(?P<end>-----END (?P=label)-----)|\Z)",
     re.DOTALL | re.IGNORECASE,
 )
 # An egress broker token: `mrb1.`, a base64url claims payload (the smallest the broker mints is over 200 characters),
 # and a 43-character HMAC-SHA256, so dotted names such as `mrb1.example.com` stay visible.
 _BROKER_TOKEN_PATTERN = r"mrb1\.[A-Za-z0-9_-]{100,}+\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])"  # noqa: S105
+_CLI_TOKEN_PATTERN = r"(?:mrcli_[A-Za-z0-9_-]{32,}+|mrwin_[A-Za-z0-9_-]{24,}+)"  # noqa: S105
+_ISSUED_TOKEN_RE = re.compile(rf"{_CLI_TOKEN_PATTERN}|{_BROKER_TOKEN_PATTERN}")
 _TOKEN_LIKE_PATTERN = re.compile(
     r"(?<![A-Za-z0-9])(?P<token>("
     r"(?:sk|pk)-[A-Za-z0-9._-]+"
@@ -120,7 +148,6 @@ _TOKEN_LIKE_PATTERN = re.compile(
     r"|gh(?:p|o|u|s|r)_[A-Za-z0-9_]+"
     r"|github_pat_[A-Za-z0-9_]+"
     r"|AIza[0-9A-Za-z_-]+"
-    rf"|{_BROKER_TOKEN_PATTERN}"
     r"))(?![A-Za-z0-9])",
 )
 _TOKEN_LIKE_MARKERS = (
@@ -144,14 +171,13 @@ _TOKEN_LIKE_MARKERS = (
     "ghr_",
     "github_pat_",
     "AIza",
-    "mrb1.",
 )
 # Reviewer-facing copies hide only credentials in known token formats with realistic lengths, so hosts,
 # paths, and short names such as `sk-deploy.sh` stay visible; a token may end a sentence but not a file
 # name or host. Every hidden span is letters, digits, and `._-`; possessive quantifiers and the lookbehind
 # keep matching linear on long runs of token characters.
 _REVIEW_TOKEN_PATTERN = re.compile(
-    r"(?<![A-Za-z0-9_-])(?P<token>"
+    r"(?P<token>(?<![A-Za-z0-9_-])(?:"
     r"(?:sk|pk)-[A-Za-z0-9_-]{16,}+"
     r"|(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{16,}+"
     r"|xox[baprs]-[A-Za-z0-9-]{10,}+"
@@ -160,7 +186,7 @@ _REVIEW_TOKEN_PATTERN = re.compile(
     r"|AIza[0-9A-Za-z_-]{30,}+"
     r"|eyJ[A-Za-z0-9_-]{8,}+\.eyJ[A-Za-z0-9_-]{8,}+\.[A-Za-z0-9_-]*+"
     rf"|{_BROKER_TOKEN_PATTERN}"
-    r")(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])",
+    rf")(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])|{_CLI_TOKEN_PATTERN})",
 )
 # Only the `sk-` and `pk-` prefixes also start ordinary kebab-case names such as pod, image, or branch
 # names; a generated key has a long run mixing character classes, so those names stay visible.
@@ -196,6 +222,8 @@ _SECRET_KEYS: frozenset[str] = frozenset(
         "client_secret",
         "cookie",
         "id_token",
+        "mindroom_agent_cli_token",
+        "mindroom_agent_cli_window",
         "password",
         "refresh_token",
         "secret",
@@ -229,6 +257,24 @@ _SECRET_KEYS_SORTED = tuple(sorted(_SECRET_KEYS, key=len, reverse=True))
 _SECRET_KEY_VARIANTS: tuple[tuple[str, str, tuple[str, ...]], ...] = tuple(
     (key, key.replace("_", ""), tuple(key.split("_"))) for key in _SECRET_KEYS_SORTED
 )
+_SECRET_KEY_COMPACTS = frozenset(compact for _, compact, _ in _SECRET_KEY_VARIANTS)
+_MINIMAL_SECRET_KEY_COMPACTS = sorted(
+    word for word in _SECRET_KEY_COMPACTS if not any(other != word and other in word for other in _SECRET_KEY_COMPACTS)
+)
+
+
+def _secret_key_core_pattern() -> re.Pattern[str]:
+    # A separator cannot start a core: starting inside a run would rescan its suffix at every character.
+    separators = "_.-\u0131\u017f"
+    initials = re.compile(f"[{''.join(sorted({word[0] for word in _MINIMAL_SECRET_KEY_COMPACTS}))}]", re.IGNORECASE)
+    first = "".join(sorted(ch for ch in _KEY_CHARS.difference(separators) if initials.fullmatch(ch)))
+    # Dotless i and long s normalize to separators. Match separators case-sensitively so they cannot consume letters.
+    separator = rf"(?-i:[{re.escape(separators)}]*+)"
+    tails = "|".join(f"(?<={word[0]})" + separator.join(("", *word[1:])) for word in _MINIMAL_SECRET_KEY_COMPACTS)
+    return re.compile(f"[{first}](?i:{tails})")
+
+
+_SECRET_KEY_CORE_RE = _secret_key_core_pattern()
 _SECRET_CONTAINER_KEYS: frozenset[str] = frozenset(
     {
         "access_tokens",
@@ -360,7 +406,7 @@ _classify_key_text_cached = lru_cache(maxsize=_KEY_CLASSIFICATION_CACHE_SIZE)(_c
 
 
 def _classify_key(value: object) -> _KeyClassification:
-    key = _safe_str(value)
+    key = value if type(value) is str else _safe_str(value)
     if len(key) > _MAX_CACHED_KEY_LENGTH:
         return _classify_key_text(key)
     return _classify_key_text_cached(key)
@@ -431,13 +477,83 @@ def _forward_match_start(pattern: re.Pattern[str], value: str) -> Callable[[int]
     return lookup
 
 
-def _rest_of_text_span(value: str, start: int) -> tuple[int, int, int] | None:
+def _block_key_indent(value: str, key_start: int) -> int | None:
+    """Return the indentation of a key preceded only by spaces on its line, or None."""
+    start = key_start
+    while start and value[start - 1] == " ":
+        start -= 1
+    if start and value[start - 1] not in "\r\n":
+        return None
+    return key_start - start
+
+
+def _ends_yaml_tag_on_next_line(value: str, scalar: int, key_start: int) -> bool:
+    """Accept a bare tag only before an immediate, unambiguous boundary."""
+    if scalar == len(value) or value[scalar] not in "\r\n":
+        return False
+    next_line = scalar + (2 if value.startswith("\r\n", scalar) else 1)
+    if next_line == len(value):
+        return True
+    if (match := _YAML_BLOCK_BOUNDARY.match(value, next_line)) is None:
+        return False
+    if match["fence"]:
+        return True
+    key_indent = _block_key_indent(value, key_start)
+    return key_indent is not None and len(match["indent"]) <= key_indent
+
+
+def _yaml_decorated_span(
+    value: str,
+    start: int,
+    key_start: int,
+    *,
+    quoted_key: bool,
+) -> tuple[int, int | None, int]:
+    """Mask a decorated scalar with a known end, or withhold it through EOF rather than guessing."""
+    unknown = (start, None, len(value))
+    marker = value[start]
+    if marker not in "&!":
+        return unknown
+    property_pattern, other_pattern = (_YAML_TAG, _YAML_ANCHOR) if marker == "!" else (_YAML_ANCHOR, _YAML_TAG)
+    prop = property_pattern.match(value, start)
+    if prop is None:
+        return unknown
+    end = prop.end()
+    scalar = cast("re.Match[str]", _YAML_PROPERTY_GAP.match(value, end)).end()
+    other = other_pattern.match(value, scalar) if scalar > end else None
+    if scalar > end:
+        if other is not None:
+            scalar = cast("re.Match[str]", _YAML_PROPERTY_GAP.match(value, other.end())).end()
+            if scalar == other.end():
+                return unknown
+        if quoted := _YAML_QUOTED_SCALAR.match(value, scalar):
+            end = quoted.end()
+            return start, end, end
+    if (
+        marker == "!"
+        and other is None
+        and (
+            end == len(value)
+            or (
+                quoted_key
+                and scalar < len(value)
+                and value[scalar] in "]}"
+                and (scalar + 1 == len(value) or value[scalar + 1] in " \t,]}\r\n")
+            )
+            or _ends_yaml_tag_on_next_line(value, scalar, key_start)
+        )
+    ):
+        return start, end, end
+    return unknown
+
+
+def _rest_of_text_span(value: str, start: int) -> tuple[int, None, int] | None:
     """Return the text from ``start`` on, without its leading whitespace, as a value whose end cannot be known."""
     start = cast("re.Match[str]", _LEADING_WHITESPACE_PATTERN.match(value, start)).end()
-    return (start, len(value), len(value)) if start < len(value) else None
+    return (start, None, len(value)) if start < len(value) else None
 
 
-def _quoted_value_span(value: str, quote_start: int) -> tuple[int, int, int] | None:
+def _quoted_value_span(value: str, quote_start: int) -> tuple[int, int | None, int] | None:
     quoted = cast("re.Match[str]", _QUOTED_VALUE_PATTERNS[value[quote_start]].match(value, quote_start))
     body_start, body_end = quoted.span("body")
     if quoted.group("close"):
@@ -451,8 +567,10 @@ def _assignment_value_span(
     *,
     key_quote: str,
     unquoted_value_end: Callable[[int], int],
-) -> tuple[int, int, int] | None:
+) -> tuple[int, int | None, int] | None:
     """Return the start and end of one assigned value and where the scan resumes, or None when nothing is assigned.
+
+    An unknown end is represented by None and requires hiding the rest of the text.
 
     ``key_quote`` is the quote that opened a string holding the key, as in ``grep "password=" .``, so the same quote
     right after the key closes that string. What follows may still be the value, so it is hidden up to a shell
@@ -491,45 +609,90 @@ def _replace_spans_with_redaction(value: str, spans: list[tuple[int, int]]) -> s
     return "".join(parts)
 
 
-def _redact_secret_assignments(value: str) -> str:
-    """Redact shallow key assignments with one forward-only scan."""
+def _assignment_prefix_at_core(value: str, core: re.Match[str], search_start: int) -> tuple[re.Match[str] | None, int]:
+    """Match a possible assignment at its full key's start and return the end of the key run."""
+    key_start, key_end = core.span()
+    while key_start > 0 and value[key_start - 1] in _KEY_CHARS:
+        key_start -= 1
+    while key_end < len(value) and value[key_end] in _KEY_CHARS:
+        key_end += 1
+    if key_start < search_start:
+        return None, key_end
+    # The old search prefers an opening quote if it can start a match there.
+    if (
+        key_start > search_start
+        and value[key_start - 1] in "\"'"
+        and (key_start == 1 or value[key_start - 2] not in _KEY_CHARS)
+    ):
+        key_start -= 1
+    return _ASSIGNMENT_PREFIX_PATTERN.match(value, key_start), key_end
+
+
+def _redact_secret_assignments(value: str, *, document: bool) -> tuple[str, bool]:
+    """Redact shallow key assignments and report an ambiguous mask through EOF."""
+    if ":" not in value and "=" not in value:
+        return value, False
+    first_core = _SECRET_KEY_CORE_RE.search(value)
+    if first_core is None:
+        return value, False
     spans: list[tuple[int, int]] = []
+    incomplete = False
     literal_terminator = _forward_match_start(_ASSIGNMENT_VALUE_TERMINATOR_PATTERN, value)
     next_assignment = _forward_match_start(_NEXT_ASSIGNMENT_PATTERN, value)
 
     def unquoted_value_end(value_start: int) -> int:
         return min(literal_terminator(value_start), next_assignment(value_start))
 
-    search_start = 0
-    while prefix_match := _ASSIGNMENT_PREFIX_PATTERN.search(value, search_start):
+    scan_pos = search_start = 0
+    while core := first_core if scan_pos == 0 else _SECRET_KEY_CORE_RE.search(value, max(scan_pos, search_start)):
+        prefix_match, scan_pos = _assignment_prefix_at_core(value, core, search_start)
+        if prefix_match is None:
+            continue
         search_start = prefix_match.end()
         classification = _classify_key(prefix_match.group("key"))
         if not classification.is_secret:
             continue
-
-        value_span = _assignment_value_span(
-            value,
-            search_start,
-            key_quote="" if prefix_match.group("close") else prefix_match.group("open"),
-            unquoted_value_end=unquoted_value_end,
-        )
-        if value_span is None:
-            continue
-        value_start, value_end, search_start = value_span
+        key_quote, key_close = prefix_match.group("open", "close")
         if (
-            classification.normalized == "authorization"
-            and value_end - value_start <= len(f"bearer {REDACTED}")
-            and value[value_start:value_end].lower() in {"basic", "bearer", f"bearer {REDACTED}"}
-        ) or (
-            classification.normalized == "id_token"
-            and _ID_TOKEN_PERMISSION_PATTERN.match(value, value_start, value_end)
+            document
+            and prefix_match.group("sep") == ":"
+            and search_start < len(value)
+            and (value[search_start - 1] in " \t" or key_close)
+            and (value[search_start] in "&!#" or _YAML_BLOCK_SCALAR_INDICATOR.match(value, search_start))
         ):
-            # A value that is not a credential may still hold later assignments, as the rest of a text does.
-            search_start = value_start
-            continue
+            value_start, end, search_start = _yaml_decorated_span(
+                value,
+                search_start,
+                prefix_match.start(),
+                quoted_key=bool(key_quote) and key_quote == key_close,
+            )
+            value_end = len(value) if end is None else end
+        else:
+            value_span = _assignment_value_span(
+                value,
+                search_start,
+                key_quote="" if key_close else key_quote,
+                unquoted_value_end=unquoted_value_end,
+            )
+            if value_span is None:
+                continue
+            value_start, end, search_start = value_span
+            value_end = len(value) if end is None else end
+            if (
+                classification.normalized == "authorization"
+                and value_end - value_start <= len(f"bearer {REDACTED}")
+                and value[value_start:value_end].lower() in {"basic", "bearer", f"bearer {REDACTED}"}
+            ) or (
+                classification.normalized == "id_token"
+                and _ID_TOKEN_PERMISSION_PATTERN.match(value, value_start, value_end)
+            ):
+                # A value that is not a credential may still hold later assignments, as the rest of a text does.
+                search_start = value_start
+                continue
         spans.append((value_start, value_end))
+        incomplete |= end is None
 
-    return _replace_spans_with_redaction(value, spans)
+    return _replace_spans_with_redaction(value, spans), incomplete
 
 
 def _redacted_capability_path(host: str, path: str) -> str | None:
@@ -740,19 +903,24 @@ def _redact_curl_password(match: re.Match[str]) -> str:
     return prefix + user + colon + REDACTED + closing
 
 
-def _redact_sensitive_text(value: str, *, max_length: int | None, prose: bool = False) -> str:
-    bounded_value = _bounded_redaction_input(value, max_length=max_length)
-    cut = len(bounded_value) < len(value)
-    has_assignment = "=" in bounded_value or ":" in bounded_value
-    has_url = "://" in bounded_value
-    lowered_value = bounded_value.lower()
+def _redact_text(value: str, *, prose: bool, document: bool = False) -> tuple[str, bool]:
+    incomplete = False
+    has_url = "://" in value
+    lowered_value = value.lower()
     has_bearer = "bearer" in lowered_value
     has_api_key_message = "api key" in lowered_value
-    has_token = any(marker in bounded_value for marker in _TOKEN_LIKE_MARKERS)
-    has_private_key = "private key" in lowered_value
-    has_password_option = any(program in bounded_value for program in ("curl", "mysql", "mariadb"))
+    has_token = any(marker in value for marker in _TOKEN_LIKE_MARKERS)
+    has_password_option = any(program in value for program in ("curl", "mysql", "mariadb"))
     # Keys go first, so the patterns below never see a key's body.
-    redacted = redact_private_keys(bounded_value) if has_private_key else bounded_value
+    redacted = value
+    if "private key" in lowered_value:
+
+        def mask_key(match: re.Match[str]) -> str:
+            nonlocal incomplete
+            incomplete |= match.group("end") is None
+            return REDACTED
+
+        redacted = _PRIVATE_KEY_PATTERN.sub(mask_key, redacted)
     redacted = URL_PATTERN.sub(_redact_url_match, redacted) if has_url else redacted
     redact_token = _redact_prose_token if prose else _redact_matched_token
     redact_phrase_token = _redact_prose_token if prose else _redact_phrase_token
@@ -760,13 +928,20 @@ def _redact_sensitive_text(value: str, *, max_length: int | None, prose: bool = 
         redacted = _BEARER_TOKEN_PATTERN.sub(redact_phrase_token, redacted)
     if has_api_key_message:
         redacted = _API_KEY_MESSAGE_PATTERN.sub(redact_phrase_token, redacted)
+    redacted = redact_issued_tokens(redacted)
     if has_token:
         redacted = _TOKEN_LIKE_PATTERN.sub(redact_token, redacted)
-    if has_assignment:
-        redacted = _redact_secret_assignments(redacted)
+    redacted, assignments_incomplete = _redact_secret_assignments(redacted, document=document)
+    incomplete |= assignments_incomplete
     if has_password_option:
         redacted = _COMMAND_PATTERN.sub(_redact_password_options, redacted)
-    return _truncate_text(redacted, max_length, cut=cut)
+    return redacted, incomplete
+
+
+def _redact_sensitive_text(value: str, *, max_length: int | None, prose: bool = False) -> str:
+    bounded_value = _bounded_redaction_input(value, max_length=max_length)
+    redacted, _ = _redact_text(bounded_value, prose=prose)
+    return _truncate_text(redacted, max_length, cut=len(bounded_value) < len(value))
 
 
 # Each model call in a turn resends the whole conversation, and the LLM request log redacts every request, so the same
@@ -810,12 +985,29 @@ def _redact_sensitive_text_fail_closed(value: str, *, max_length: int | None, pr
         return _truncate_text(REDACTION_FAILED, max_length)
 
 
+def redact_issued_tokens(text: str) -> str:
+    """Mask CLI and broker capabilities even when the call that received them is no longer in scope."""
+    if "mrcli_" not in text and "mrwin_" not in text and "mrb1." not in text:
+        return text
+    return _ISSUED_TOKEN_RE.sub(REDACTED, text)
+
+
 def redact_sensitive_text(value: str, *, max_length: int | None = None) -> str:
     """Redact common credential patterns without letting redaction break its caller."""
     read_length = len(value) if max_length is None else min(len(value), max_length + REDACTION_LOOKAHEAD_CHARS)
     if read_length > REDACTION_MAX_TEXT_INPUT_CHARS:
         return _truncate_text(REDACTION_FAILED, max_length)
     return _redact_sensitive_text_fail_closed(value, max_length=max_length)
+
+
+def redact_document_text(value: str, *, max_input_chars: int = 1_000_000) -> tuple[str, bool]:
+    """Redact bounded document text, flagging refusal, error, or an ambiguous mask through EOF."""
+    if max_input_chars < 0 or len(value) > max_input_chars:
+        return REDACTION_FAILED, True
+    try:
+        return _redact_text(value, prose=False, document=True)
+    except Exception:
+        return REDACTION_FAILED, True
 
 
 def redact_config_text(value: str) -> str:

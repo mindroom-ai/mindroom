@@ -19,6 +19,7 @@ from mindroom.authorization import (
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.commit import ConfigCommit
 from mindroom.config.main import (
+    ConfigFileChangedError,
     ConfigRuntimeValidationError,
     format_invalid_config_message,
 )
@@ -28,16 +29,16 @@ from mindroom.config.schema_hints import redaction_marker_location
 from mindroom.config.tool_aliases import canonical_tool_name, canonical_tool_names
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.logging_config import get_logger
-from mindroom.oauth import oauth_connect_url_requires_host_browser
 from mindroom.oauth.credential_lifecycle import oauth_credentials_worker_target
+from mindroom.oauth.providers import oauth_connect_url_requires_host_browser
 from mindroom.oauth.service import oauth_connect_url
 from mindroom.redaction import REDACTED, redact_sensitive_text
 from mindroom.requester_identity import is_platform_administrator
 from mindroom.runtime_resolution import resolve_agent_execution
 from mindroom.tool_system.authoring import Toolkit
-from mindroom.tool_system.catalog import ToolCategory, ToolStatus
+from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.declarations import ToolCategory, ToolStatus
 from mindroom.tool_system.plugins import config_plugins
-from mindroom.tool_system.runtime_context import get_tool_runtime_context
 from mindroom.yaml_io import safe_dump
 
 if TYPE_CHECKING:
@@ -45,7 +46,16 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.tool_system.catalog import ToolMetadata
+    from mindroom.tool_system.declarations import ToolMetadata
+
+__all__ = [
+    "ConfigManagerTools",
+    "commit_authored_config",
+    "platform_administrator_error",
+    "preserve_tool_overrides",
+    "redaction_marker_error",
+    "validate_knowledge_bases",
+]
 
 logger = get_logger(__name__)
 _CONFIG_CHANGE_REJECTED_MESSAGE = "Changes were NOT applied."
@@ -80,6 +90,22 @@ class _ConfigPatchChange(BaseModel):
             msg = f"op {self.op!r} requires a value"
             raise ValueError(msg)
         return self
+
+
+def _require_matching_config_sha256(expected: str | None, current: str | None) -> None:
+    """Refuse a patch not based on the loaded authored config snapshot."""
+    if expected is None:
+        return
+    normalized = expected.strip().lower()
+    if re.fullmatch(r"[0-9a-f]{64}", normalized) is None:
+        msg = "expected_config_sha256 must be a 64-character hexadecimal SHA-256 digest."
+        raise _ConfigPatchError(msg)
+    if normalized != current:
+        msg = (
+            f"The configuration file changed since inspection (expected SHA-256: `{normalized}`; "
+            f"current SHA-256: `{current}`). Inspect again before retrying."
+        )
+        raise _ConfigPatchError(msg)
 
 
 def _reject_redaction_markers(changes: list[_ConfigPatchChange]) -> None:
@@ -458,7 +484,7 @@ def _personal_agent_template(config: Config, tokens: list[str]) -> tuple[str, st
         f"/personal_agents/{instance.template}{field}",
         f"Agent '{tokens[1]}' has no `agents` entry: it is generated from the template "
         f"`personal_agents.{instance.template}` for {instance.user_id}. Its configuration is that template, "
-        'plus the template\'s `users` overrides for its owner and any edits its owner made with agent_manager_write(action="update", ...).',
+        'plus the template\'s `users` overrides for its owner and any edits its owner made with agent_manager_write(action="update", ...), using `add_tools` or `remove_tools` in `changes` for tool deltas.',
     )
 
 
@@ -545,6 +571,7 @@ class ConfigManagerTools(Toolkit):
         path: str = "",
         changes: list[_ConfigPatchChange] | None = None,
         dry_run: bool = False,
+        expected_config_sha256: str | None = None,
     ) -> str:
         """Inspect or patch any authored MindRoom configuration field.
 
@@ -564,14 +591,30 @@ class ConfigManagerTools(Toolkit):
             changes: Atomic patch entries with ``op``, ``path``, and ``value``
                 (except ``remove``, which has no value).
             dry_run: Validate a patch and return its receipt without writing.
+            expected_config_sha256: For ``operation="patch"`` only. Use the whole-config SHA-256
+                from inspection (or the base SHA-256 from a dry run) to refuse a dry run or write
+                if the configuration changed, including while waiting for approval.
 
         Returns:
             Redacted authored YAML for inspection, or a validation/persistence receipt.
 
         """
         if operation == "inspect":
-            return self._inspect_authored_config(path=path, changes=changes, dry_run=dry_run)
-        return self._patch_authored_config(path=path, changes=changes, dry_run=dry_run)
+            return self._inspect_authored_config(
+                path=path,
+                changes=changes,
+                dry_run=dry_run,
+                expected_config_sha256=expected_config_sha256,
+            )
+        if path:
+            return "Error: path is only valid with operation='inspect'; use changes[].path for patches."
+        if changes is None:
+            return f"Error: operation='patch' requires changes.\n\n{_CONFIG_CHANGE_REJECTED_MESSAGE}"
+        return self._patch_authored_config(
+            changes=changes,
+            dry_run=dry_run,
+            expected_config_sha256=expected_config_sha256,
+        )
 
     def _inspect_authored_config(  # noqa: PLR0911
         self,
@@ -579,8 +622,11 @@ class ConfigManagerTools(Toolkit):
         path: str,
         changes: list[_ConfigPatchChange] | None,
         dry_run: bool,
+        expected_config_sha256: str | None,
     ) -> str:
         """Return one redacted authored config subtree."""
+        if expected_config_sha256 is not None:
+            return "Error: expected_config_sha256 is only valid with operation='patch'."
         if changes is not None:
             return "Error: changes is only valid with operation='patch'."
         if dry_run:
@@ -617,6 +663,7 @@ class ConfigManagerTools(Toolkit):
                 f"Error: Authored configuration at {path or '<root>'!r} is too large to return "
                 f"safely ({len(rendered)} characters). Inspect a narrower JSON Pointer path."
             )
+        fingerprint_line = "" if config.uses_includes else f"- Config SHA-256: `{config.source_fingerprint}`\n"
         include_note = (
             "\n\n⚠️ This configuration is composed from multiple files via `!include`. "
             "Inspection shows the composed authored document, but structured patching is unavailable."
@@ -627,6 +674,7 @@ class ConfigManagerTools(Toolkit):
             "## Authored MindRoom configuration\n\n"
             f"- Config path: `{self.config_path}`\n"
             f"- JSON Pointer: `{path}`\n"
+            f"{fingerprint_line}"
             "- View: authored values only; unset defaults and runtime overlays are excluded\n\n"
             f"```yaml\n{rendered}\n```"
             f"{template_note}"
@@ -636,16 +684,11 @@ class ConfigManagerTools(Toolkit):
     def _patch_authored_config(  # noqa: PLR0911
         self,
         *,
-        path: str,
-        changes: list[_ConfigPatchChange] | None,
+        changes: list[_ConfigPatchChange],
         dry_run: bool,
+        expected_config_sha256: str | None,
     ) -> str:
         """Validate and optionally persist one authored config patch."""
-        if path:
-            return "Error: path is only valid with operation='inspect'; use changes[].path for patches."
-        if changes is None:
-            return f"Error: operation='patch' requires changes.\n\n{_CONFIG_CHANGE_REJECTED_MESSAGE}"
-
         config, load_error = self._load_config_or_error(
             footer=_CONFIG_CHANGE_REJECTED_MESSAGE,
         )
@@ -662,6 +705,7 @@ class ConfigManagerTools(Toolkit):
             )
 
         try:
+            _require_matching_config_sha256(expected_config_sha256, config.source_fingerprint)
             authored = config.authored_model_dump()
             _reject_redaction_markers(changes)
             _reject_personal_agent_paths(config, authored, changes)
@@ -672,17 +716,24 @@ class ConfigManagerTools(Toolkit):
                 commit_config(self.runtime_paths, commit, loaded=config)
         except _ConfigPatchError as exc:
             return f"Error: {exc}\n\n{_CONFIG_CHANGE_REJECTED_MESSAGE}"
+        except ConfigFileChangedError:
+            return (
+                "Error: The configuration file changed while preparing the patch. Inspect again before retrying."
+                f"\n\n{_CONFIG_CHANGE_REJECTED_MESSAGE}"
+            )
         except (ValidationError, ConfigRuntimeValidationError) as exc:
             return format_invalid_config_message(exc, footer=_CONFIG_CHANGE_REJECTED_MESSAGE)
         except Exception as exc:
             logger.exception("config_patch_failed")
             return f"Error patching configuration: {exc}\n\n{_CONFIG_CHANGE_REJECTED_MESSAGE}"
 
-        return self._config_patch_receipt(changed_paths, dry_run=dry_run)
+        fingerprint = config.source_fingerprint if dry_run else commit.config.source_fingerprint
+        return self._config_patch_receipt(changed_paths, dry_run=dry_run, source_fingerprint=fingerprint)
 
-    def _config_patch_receipt(self, changed_paths: list[str], *, dry_run: bool) -> str:
-        """Return a path-only receipt without leaking changed values."""
+    def _config_patch_receipt(self, changed_paths: list[str], *, dry_run: bool, source_fingerprint: str | None) -> str:
+        """Return changed paths and a source fingerprint without showing changed values."""
         status = "validated" if dry_run else "updated"
+        fingerprint_label = "Base Config SHA-256" if dry_run else "Config SHA-256"
         paths = "\n".join(f"  - `{changed_path}`" for changed_path in changed_paths)
         runtime_note = (
             "No runtime state changed because this was a dry run."
@@ -696,6 +747,7 @@ class ConfigManagerTools(Toolkit):
         return (
             f"✅ Authored configuration patch {status}.\n\n"
             f"- Config path: `{self.config_path}`\n"
+            f"- {fingerprint_label}: `{source_fingerprint}`\n"
             "- Validated: yes\n"
             f"- Persisted: {'no (dry run)' if dry_run else 'yes'}\n"
             "- Changed paths:\n"

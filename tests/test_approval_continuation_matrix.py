@@ -20,14 +20,14 @@ import pytest
 from mindroom import reply_lifecycle as rl
 from mindroom.approval.recovery import ApprovalRecovery
 from mindroom.cancellation import request_task_cancel
+from mindroom.config.agent import AgentConfig
+from mindroom.contacts.store import _contacts_path, update_contacts
 from mindroom.delivery_gateway import DeliveryGateway
-from mindroom.event_journal import (
-    ApprovalCall,
-    ApprovalDecision,
-    ApprovalFailure,
-    DeliveryStage,
-    replies,
-)
+from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
+from mindroom.entity_resolution import current_entity_id
+from mindroom.event_journal import replies
+from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision
+from mindroom.event_journal.approval_continuations import ApprovalFailure
 from mindroom.event_journal.replies import PreparedReplyRow, ReplyRowRequest
 from mindroom.final_delivery import (
     AwaitingApproval,
@@ -41,6 +41,7 @@ from mindroom.final_delivery import (
     TurnProgress,
 )
 from mindroom.reply_lifecycle import ApprovalFailureKind, NoteKind, ReplyState
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import Presentation, Segment, encode_presentation
 from tests.approval_continuation_helpers import (
     admit_approval_source,
@@ -51,18 +52,23 @@ from tests.approval_continuation_helpers import (
     resumed_approval,
 )
 from tests.bot_helpers import unique_room_send_responses
-from tests.conftest import unwrap_extracted_collaborator
+from tests.contacts.test_store import _record as _contact_record
+from tests.identity_helpers import persist_entity_accounts
 from tests.reply_span_helpers import paused_for_approval
 from tests.response_runner_helpers import _bot, _target
+from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_inputs import message_origin
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator, Mapping
     from pathlib import Path
 
     from mindroom.bot import AgentBot
-    from mindroom.event_journal import ApprovalContinuation, PrincipalStore
+    from mindroom.event_journal.approval_continuations import ApprovalContinuation
+    from mindroom.event_journal.store import PrincipalStore
     from mindroom.message_target import MessageTarget
     from mindroom.response_runner import ResponseRunner
+    from mindroom.turn_restrictions import TurnRestrictions
 
 pytestmark = pytest.mark.asyncio
 
@@ -131,6 +137,8 @@ def _observed(bot: AgentBot) -> Iterator[_Observer]:
         target: MessageTarget,
         model_name: str | None = None,
         error_info: Mapping[str, Any] | None = None,
+        turn_restrictions: TurnRestrictions | None = None,
+        silent_schedule: Mapping[str, str] | None = None,
     ) -> bool:
         observer.notes.append((note, text if note is NoteKind.ERROR else None))
         return await write_note(
@@ -142,6 +150,8 @@ def _observed(bot: AgentBot) -> Iterator[_Observer]:
             target=target,
             model_name=model_name,
             error_info=error_info,
+            turn_restrictions=turn_restrictions,
+            silent_schedule=silent_schedule,
         )
 
     with (
@@ -533,6 +543,54 @@ async def test_dispatch_settles_a_ready_reply_its_requester_may_no_longer_drive(
         ),
     ):
         await _dispatch(bot, owned)
+    assert await _outcome(bot, observer) == _settled(NoteKind.ERROR, _UNAUTHORIZED, ReplyState.FAILED)
+
+
+async def test_dispatch_settles_a_non_partys_ready_reply_in_a_contact_room(tmp_path: Path) -> None:
+    """Ordinary responder access cannot resume a persisted approval for a non-party in a contact room."""
+    bot = _new_bot(tmp_path)
+    runner = _runner(bot)
+    owned = await _paused(bot)
+    record = _contact_record(status="active", room_id=owned.room_id)
+    update_contacts(runner.deps.runtime_paths, lambda book: book.contacts.append(record))
+    await bot._take_over_replies()
+    with (
+        _observed(bot) as observer,
+        patch.object(runner.approvals, "_execute_claimed_approval", side_effect=_completed_resume(bot)) as resume,
+    ):
+        await _dispatch(bot, owned)
+
+    resume.assert_not_awaited()
+    assert await _outcome(bot, observer) == _settled(NoteKind.ERROR, _UNAUTHORIZED, ReplyState.FAILED)
+
+
+async def test_dispatch_settles_a_saved_managed_relay_when_contacts_are_unreadable(tmp_path: Path) -> None:
+    """A resumed approval still knows its transport sender even though it runs as a human requester."""
+    bot = _new_bot(tmp_path)
+    runner = _runner(bot)
+    config, paths = runner.deps.runtime.config, runner.deps.runtime_paths
+    config.agents["relay"] = AgentConfig(display_name="Relay")
+    persist_entity_accounts(config, paths)
+    origin = message_origin(
+        sender_id=current_entity_id("relay", paths).full_id,
+        requester_id="@user:localhost",
+        sender_entity_name="relay",
+        source_kind=TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+        original_sender="@user:localhost",
+        trusted_user_relay=True,
+    )
+    owned = await _paused(bot, origin=origin)
+    path = _contacts_path(paths)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("not json", encoding="utf-8")
+    await bot._take_over_replies()
+    with (
+        _observed(bot) as observer,
+        patch.object(runner.approvals, "_execute_claimed_approval", side_effect=_completed_resume(bot)) as resume,
+    ):
+        await _dispatch(bot, owned)
+
+    resume.assert_not_awaited()
     assert await _outcome(bot, observer) == _settled(NoteKind.ERROR, _UNAUTHORIZED, ReplyState.FAILED)
 
 

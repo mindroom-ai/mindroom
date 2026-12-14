@@ -7,10 +7,14 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from mindroom.constants import CALL_TRANSCRIPT_CONTENT_KEY, SKIP_MENTIONS_KEY
+from mindroom.constants import SKIP_MENTIONS_KEY
+from mindroom.matrix.provenance import TurnOutput
+from mindroom.matrix_content_keys import CALL_TRANSCRIPT_CONTENT_KEY
 from mindroom.matrix_rtc import call_writeback
 from mindroom.matrix_rtc.call_origin import CallOrigin
 from mindroom.matrix_rtc.call_writeback import _CallWriteback, format_call_writeback, post_call_writeback
+from mindroom.turn_restrictions import SLACK_WRITE_CAPABILITY, UNRESTRICTED, TurnRestrictions
+from tests.support.delivery import delivered_matrix_event
 
 TURNS = (("user", "Book the train", 2), ("assistant", "Booked for 9am", 65))
 CALLER = "@alice:example.org"
@@ -129,13 +133,14 @@ def test_format_call_writeback_skips_brief_or_silent_calls() -> None:
 @pytest.mark.asyncio
 async def test_post_call_writeback_replies_in_origin_thread(monkeypatch: pytest.MonkeyPatch) -> None:
     """The transcript lands in the origin thread with an MSC3440 fallback, and its quoted speech wakes no agent."""
-    send = AsyncMock(return_value=SimpleNamespace(event_id="$posted"))
+    send = AsyncMock(return_value=delivered_matrix_event("$posted"))
     monkeypatch.setattr(call_writeback, "send_message_result", send)
     reader = AsyncMock()
     reader.latest_thread_event_id.return_value = "$latest"
-    context = SimpleNamespace(client=object(), conversation_reader=reader)
+    restrictions = TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY}))
+    context = SimpleNamespace(client=object(), conversation_reader=reader, turn_restrictions=restrictions)
 
-    await post_call_writeback(
+    event_id = await post_call_writeback(
         context=context,  # type: ignore[arg-type]
         origin=CallOrigin(room_id="!origin:example.org", thread_id="$root"),
         writeback=_CallWriteback(
@@ -145,8 +150,11 @@ async def test_post_call_writeback_replies_in_origin_thread(monkeypatch: pytest.
         ),
     )
 
+    assert event_id == "$posted"
+    assert send.await_args is not None
     _client, room_id, content = send.await_args.args
     assert room_id == "!origin:example.org"
+    assert send.await_args.kwargs["provenance"] == TurnOutput(restrictions)
     relation = content["m.relates_to"]
     assert relation["rel_type"] == "m.thread"
     assert relation["event_id"] == "$root"
@@ -158,13 +166,14 @@ async def test_post_call_writeback_replies_in_origin_thread(monkeypatch: pytest.
 
 
 @pytest.mark.asyncio
-async def test_post_call_writeback_posts_room_level_origin_without_relation(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A room-level origin gets a plain message with no thread relation."""
-    send = AsyncMock(return_value=SimpleNamespace(event_id="$posted"))
+@pytest.mark.parametrize("outcome", ["sent", "send-failed", "access-revoked"])
+async def test_post_call_writeback_room_level_delivery(monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
+    """Only a delivered room-level transcript returns a root event ID, and it has no thread relation."""
+    send = AsyncMock(return_value=None if outcome == "send-failed" else delivered_matrix_event("$posted"))
     monkeypatch.setattr(call_writeback, "send_message_result", send)
-    context = SimpleNamespace(client=object(), conversation_reader=AsyncMock())
+    context = SimpleNamespace(client=object(), conversation_reader=AsyncMock(), turn_restrictions=UNRESTRICTED)
 
-    await post_call_writeback(
+    event_id = await post_call_writeback(
         context=context,  # type: ignore[arg-type]
         origin=CallOrigin(room_id="!origin:example.org", thread_id=None),
         writeback=_CallWriteback(
@@ -172,7 +181,13 @@ async def test_post_call_writeback_posts_room_level_origin_without_relation(monk
             formatted_body="<p>📞 Voice call · 1 min</p>",
             transcript={"duration_seconds": 60, "turns": []},
         ),
+        recheck=AsyncMock(return_value=outcome != "access-revoked"),
     )
 
-    content = send.await_args.args[2]
-    assert "m.relates_to" not in content
+    assert event_id == ("$posted" if outcome == "sent" else None)
+    if outcome == "access-revoked":
+        send.assert_not_awaited()
+    else:
+        send.assert_awaited_once()
+        assert send.await_args is not None
+        assert "m.relates_to" not in send.await_args.args[2]

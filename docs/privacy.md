@@ -5,7 +5,7 @@ icon: lucide/eye-off
 
 # Privacy Policy
 
-Last updated: 2026-10-11
+Last updated: 2026-12-02
 
 This Privacy Policy explains how MindRoom and related MindRoom clients/services handle information.
 
@@ -15,7 +15,7 @@ This policy applies to:
 
 - MindRoom software running in local, self-hosted, or hosted installations
 - MindRoom services and documentation operated by MindRoom
-- MindRoom client applications (including the iOS app)
+- MindRoom client applications (including the iOS and Android apps, the macOS app, and the MindRoom Browser Control browser extension)
 
 ## Who Can Access Your Information
 
@@ -61,6 +61,21 @@ MindRoom is built on Matrix.
 - If you use a third-party or self-hosted homeserver, that server's privacy policy also applies.
 - This is protocol-level message delivery/storage behavior, not hidden background monitoring.
 
+## Push Notifications
+
+Mobile clients use MindRoom's open-source push gateway at `https://push.mindroom.chat/_matrix/push/v1/notify` unless push is disabled or configured to use a self-hosted gateway.
+
+- **Data in transit**: The gateway is a stateless relay with no database; it forwards delivery payloads and device push tokens to Apple Push Notification service (APNs) or Google Firebase Cloud Messaging (FCM), which process notifications under Apple's and Google's respective privacy policies.
+  To render notifications with the default `full` format, the gateway can receive unencrypted event content and details such as room and event IDs, unread counts, and sender or room information; it does not receive plaintext for encrypted messages.
+  The `event_id_only` format, used when iOS registers push after discovering a homeserver's Cloudflare Access advert, omits message content, sender display names, and room names.
+- **Logging and retention**: Starting with the 2026-12-01 logging cutover, HTTP access and per-push delivery logging are disabled, and push payloads are not stored.
+  Unexpected service or upstream dispatch errors may still be logged at `ERROR` level, with best-effort scrubbing of recognized tokens, Matrix identifiers, and IP addresses.
+  Pre-cutover logs age out under existing log and backup retention schedules, but manually retained backups persist until removed.
+- **Aggregate metrics**: Error tracking and request tracing are disabled, and the gateway provides non-public health and usage metrics such as push totals, status codes, and process metrics without exposing device tokens or user identifiers.
+  The metrics include rolling 24-hour and 7-day estimates of distinct device registrations targeted, computed in memory with an ephemeral key discarded on restart.
+
+The [public gateway page](https://push.mindroom.chat/) and [`mindroom-sygnal` source](https://github.com/mindroom-ai/mindroom-sygnal) are available for independent review.
+
 ## Open Source Transparency
 
 MindRoom is open source.
@@ -79,6 +94,47 @@ The iOS app may request access to:
 - **Local Network**: to connect to a local/self-hosted Matrix homeserver on your network
 
 These permissions are only used to provide the corresponding app features.
+
+## Browser Extension
+
+**MindRoom Browser Control** lets a paired MindRoom agent work in your signed-in browser profile.
+The extension sends data only to the MindRoom Desktop bridge on your computer, through the local Native Messaging host (`chat.mindroom.browser`).
+The extension itself does not open remote network connections, load remote code, or send telemetry or analytics.
+
+When it connects, the extension automatically sends the local host the browser name, user agent, extension version, and per-session instance ID, along with the pause state and attached tab IDs.
+While connected, it sends metadata for newly opened tabs (including their URL, title, and active state) and the IDs of closed tabs, even while paused.
+The extension does not send separate tab-update notifications; the local bridge can request current tab metadata without attaching a debugger.
+The toolbar popup reads tab metadata locally to show the active and attached tabs.
+For page-level access, the extension attaches `chrome.debugger` as needed for an agent request on an eligible tab or when you choose **Attach Active Tab**.
+It can also attach to tabs an agent creates and eligible pop-ups opened by attached pages.
+While a tab is attached, the extension forwards Chrome debugger events (`chrome.debugger.onEvent`) and their payloads to the local host as they occur. These can include console messages and page errors.
+Internal pages using `chrome://`, `brave://`, `edge://`, `vivaldi://`, `devtools://`, `chrome-extension://`, or `view-source:` and Chrome Web Store pages are blocked from attachment.
+
+The extension uses these browser permissions:
+
+- `debugger`: Inspect the DOM and accessibility structure, capture screenshots, and run requested actions on attached tabs.
+- `tabs`: Read tab metadata and open, switch to, or close tabs for browser control.
+- `tabGroups`: Place agent-created tabs in a blue **MindRoom** tab group where supported.
+- `nativeMessaging`: Exchange requests and results with the local MindRoom Desktop host.
+- `alarms`: Check once a minute and reconnect to the local host if needed, including after the Manifest V3 service worker restarts.
+- `storage`: Keep the per-session instance ID and tab-ownership metadata in `chrome.storage.session`, and save your **Pause** setting in `chrome.storage.local`.
+  If reading the saved setting fails, automation starts paused. Reloading from the popup temporarily carries the instance ID and tab-ownership metadata in local storage.
+
+When an agent runs a browser action, the local bridge sends the requested results, such as tab metadata, page content, or screenshots, through your configured Matrix homeserver to your paired MindRoom installation.
+Those results are end-to-end encrypted: the homeserver sees encrypted payloads and routing metadata, not the contents.
+Your paired installation may be local, self-hosted, or MindRoom-hosted. It may send relevant results to your configured AI model provider to complete the request.
+Separately, websites receive form data and files directly from your browser when you or an authorized agent submit a form or upload a file.
+Results may remain in local storage or agent session history as described in [Data Retention](#data-retention).
+
+MindRoom project maintainers do not collect browser data directly through the extension.
+If you use a MindRoom-hosted installation, see [Who Can Access Your Information](#who-can-access-your-information) for what MindRoom can process in its separate role as the service operator.
+MindRoom does not sell browser data or use it for advertising or model training.
+MindRoom uses and transfers information received through the Chrome Web Store version of the extension in accordance with the Chrome Web Store User Data Policy, including the [Limited Use requirements](https://developer.chrome.com/docs/webstore/program-policies/limited-use).
+
+In the toolbar popup you can pause automation, detach individual tabs or all tabs, and close agent-created tabs.
+**Pause** detaches currently attached tabs and blocks new debugger attachments, preventing page inspection through the debugger until you resume.
+It does not disconnect the local relay: tab metadata can still be relayed locally, and an already connected bridge may still close a known unattached tab.
+You can uninstall the extension at any time from your browser's extension settings.
 
 ## How We Use Information
 
@@ -144,6 +200,7 @@ The MindRoom software's use and transfer of information received from Google API
 Retention depends on the system component:
 
 - data stored on Matrix homeservers is retained according to the homeserver operator's policies
+- starting with the 2026-12-01 cutover, the MindRoom push gateway (push.mindroom.chat) keeps no HTTP access logs, no per-push delivery logs, and no stored push payloads; scrubbed error logs and ephemeral in-memory aggregate metrics are used for operations, while pre-cutover logs follow existing archive and backup retention
 - local app data remains on your device until you remove it or delete the app
 - runtime sessions, credentials, workspaces, files, and persistent volumes are retained until the installation operator removes them or applies its own retention policy, except where component-specific cleanup applies
 - attachment metadata and eligible managed `incoming_media/` files older than 30 days are pruned opportunistically during new attachment registration

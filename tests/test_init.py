@@ -1,5 +1,6 @@
 """Tests for package-level import side effects."""
 
+import atexit
 import importlib
 import importlib.metadata
 import json
@@ -14,7 +15,6 @@ from pathlib import Path
 import pytest
 
 import mindroom
-from mindroom import vendor_telemetry
 from mindroom.runtime_env_policy import VENDOR_TELEMETRY_ENV_VALUES
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tools.composio import composio_tools
@@ -53,7 +53,7 @@ def test_disable_vendor_telemetry_unregisters_loaded_composio_atexit(
     sentry_module.update_dsn = update_dsn
     unregistered: list[object] = []
     monkeypatch.setitem(sys.modules, "composio.utils.sentry", sentry_module)
-    monkeypatch.setattr(vendor_telemetry.atexit, "unregister", unregistered.append)
+    monkeypatch.setattr(atexit, "unregister", unregistered.append)
 
     disable_vendor_telemetry()
 
@@ -91,7 +91,7 @@ def test_composio_tools_reapplies_vendor_telemetry_after_lazy_import(
         sentry_module,
     ):
         monkeypatch.setitem(sys.modules, module.__name__, module)
-    monkeypatch.setattr(vendor_telemetry.atexit, "unregister", unregistered.append)
+    monkeypatch.setattr(atexit, "unregister", unregistered.append)
 
     assert issubclass(composio_tools(), Toolkit)
     assert unregistered == [update_dsn]
@@ -181,7 +181,7 @@ def test_package_version_is_lazily_resolved_and_cached(monkeypatch: pytest.Monke
 
         assert (imported_version, calls) == ("9.9.9-test", ["mindroom"])
         with pytest.raises(AttributeError):
-            _ = mindroom.definitely_not_a_real_attribute
+            getattr(mindroom, "definitely_not_a_real_attribute")  # noqa: B009 - exercise the package's unknown-attribute fallback
     finally:
         if previous is not None:
             mindroom.__dict__["__version__"] = previous

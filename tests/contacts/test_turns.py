@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
+from contextvars import Context
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, patch
@@ -13,8 +15,16 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom import ai
+from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.bot_runtime_view import BotRuntimeState
+from mindroom.coalescing.batch import active_follow_up_coalescing_key, pending_event_addressing
+from mindroom.coalescing.cleanup import ReadyPendingEvent
+from mindroom.coalescing.gate import CoalescingGate
+from mindroom.config.access import ResponderAccessConfig
+from mindroom.config.agent import AgentConfig
+from mindroom.config.ai_policy import AIPolicyConfig
+from mindroom.contacts.flow import ContactActor, announce_acceptance
 from mindroom.contacts.parties import remote_party
 from mindroom.contacts.store import (
     ContactParty,
@@ -36,30 +46,39 @@ from mindroom.contacts.turns import (
 from mindroom.conversation_resolver import MessageContext
 from mindroom.custom_tools import chat_ui, computer_announcement
 from mindroom.delivery_gateway import ResponseIdentity
-from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
+from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
+from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.entity_resolution import current_entity_id
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.final_delivery import Failed, FailureCause, Suppressed, Suppression
-from mindroom.hooks import (
-    EVENT_MESSAGE_RECEIVED,
-    EVENT_REACTION_RECEIVED,
-    EVENT_TOOL_BEFORE_CALL,
-    HookRegistry,
+from mindroom.hooks.context import (
+    BeforeResponseContext,
     MessageEnvelope,
     MessageReceivedContext,
     ReactionReceivedContext,
+    ResponseDraft,
     ToolBeforeCallContext,
-    hook,
-    render_system_enrichment_block,
 )
-from mindroom.hooks.context import ResponseDraft
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.enrichment import render_system_enrichment_block
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import (
+    EVENT_MESSAGE_BEFORE_RESPONSE,
+    EVENT_MESSAGE_RECEIVED,
+    EVENT_REACTION_RECEIVED,
+    EVENT_TOOL_BEFORE_CALL,
+)
+from mindroom.llm.media import Audio
 from mindroom.logging_config import get_logger
 from mindroom.matrix.guarded_rooms import guarded_room, send_refused
 from mindroom.matrix.personal_room_store import PersonalRoomRecord, personal_room_record_path, write_personal_room
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn_judgment import create_mid_turn_gate
 from mindroom.participation import ParticipationDecision, ParticipationGate
+from mindroom.reply_turn.enrichment import absent_mentioned_entities_items
 from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.reply_turn.request import ResponseRequest, response_typing_indicator
 from mindroom.response_lifecycle import answer_suppression
@@ -70,29 +89,24 @@ from mindroom.tool_jobs.runtime import register_background_runtime
 from mindroom.tool_system import toolkit_builder
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.turn_policy import DispatchPlan, PreparedDispatch, TurnPolicy, TurnPolicyDeps
+from mindroom.voice import handler as voice_handler
 from tests.bot_helpers import _hook_plugin, dispatch_reaction_durably, make_test_agent_bot, unique_room_send_responses
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    TEST_PASSWORD,
-    install_model_providers,
-    install_runtime_journal_support,
-    make_matrix_client_mock,
-    make_visible_message,
-    message_origin,
-    patch_response_runner_module,
-    publish_hook_plugin,
-    publish_test_plugins,
-    test_runtime_paths,
-)
 from tests.contacts.test_tools import _setup as setup_without_contacts
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import persist_entity_accounts
+from tests.journal_helpers import admit_dispatch_event
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import streamed_answer
 from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import make_matrix_client_mock, test_runtime_paths
+from tests.support.common import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD
+from tests.support.plugins import publish_hook_plugin, publish_test_plugins
+from tests.support.turn_deps import install_runtime_journal_support
+from tests.support.turn_inputs import drain_coalescing, make_pending_event, message_origin
+from tests.support.turn_mocks import install_model_providers, make_visible_message, patch_response_runner_module
 from tests.test_generated_agents import BASE, CO_OWNER, OWNER, _load, _personal
 from tests.tool_job_helpers import tool_job_runtime
-from tests.turn_dispatch_helpers import dispatch_test_turn
+from tests.turn_dispatch_helpers import dispatch_test_turn, mentioned_voice_event
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -102,6 +116,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.contacts.store import ContactStatus
     from mindroom.final_delivery import FinalDeliveryOutcome
+    from mindroom.hooks.types import EnrichmentItem
     from mindroom.response_turn import ResponseTurnContext
 
 CAROL = "@carol:localhost"
@@ -132,6 +147,7 @@ def _setup(
     """Personal agents of Alice, Bob, and Carol with contacts and skill learning; ``sleep`` always needs approval."""
     data: dict[str, Any] = {
         **BASE,
+        "defaults": {**BASE["defaults"], "thread_summary_first_threshold": sys.maxsize},
         "memory": {"backend": memory_backend},
         "plugins": list(plugins),
         "tool_approval": {"rules": [{"match": "sleep", "action": "require_approval"}]},
@@ -633,6 +649,143 @@ def _bot(config: Config, paths: RuntimePaths) -> AgentBot:
     return bot
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("alias", ["hidden", "unknown"])
+async def test_contact_counterparty_cannot_split_a_batch_by_naming_the_owners_private_agent(
+    tmp_path: Path,
+    alias: str,
+) -> None:
+    """Busy contact threads do not surface a team request using the agent owner's grants."""
+    config, paths = _setup(tmp_path)
+    _contact(paths, _record(requester=DAVE_PERSON))
+    for name in ("dev", "hidden"):
+        config.agents[name] = AgentConfig(display_name=name.title(), access=ResponderAccessConfig(users=[CO_OWNER]))
+    persist_entity_accounts(config, paths)
+    bot = _bot(config, paths)
+    room = nio.MatrixRoom(CONTACT_ROOM, bot.matrix_id.full_id)
+    for user_id in (DAVE, CO_OWNER, bot.matrix_id.full_id):
+        room.add_member(user_id, None, None)
+    room.members_synced = True
+    idle = asyncio.Event()
+    dispatch = AsyncMock()
+
+    async def wait_until_idle(_room_id: str, _thread_id: str | None) -> None:
+        await idle.wait()
+
+    gate = CoalescingGate(
+        dispatch_turn=dispatch,
+        debounce_seconds=lambda: 0.0,
+        is_shutting_down=lambda: False,
+        wait_for_thread_response_idle=wait_until_idle,
+    )
+    try:
+        for index, (body, addressing) in enumerate((("@mind_bob, follow-up", False), (f"@dev @{alias}", None))):
+            event = nio.RoomMessageText.from_dict(
+                {
+                    "content": {
+                        "body": body,
+                        "msgtype": "m.text",
+                        "m.relates_to": {"rel_type": "m.thread", "event_id": THREAD_ID},
+                    },
+                    "type": "m.room.message",
+                    "sender": DAVE,
+                    "event_id": f"$event-{index}",
+                    "origin_server_ts": index + 1,
+                },
+            )
+            facts = bot._ingress_validator.classify(event, room_id=room.room_id)
+            assert facts.run_requester_id == CO_OWNER
+            actual = bot._turn_ingress._mentions_another_participant(room, event.source, facts)
+            assert actual is addressing
+            assert not await bot._turn_dispatcher._for_another_participant(room, event.event_id, event.source, facts)
+            pending = make_pending_event(
+                event,
+                room,
+                source_kind=MESSAGE_SOURCE_KIND,
+                active_follow_up=True,
+                facts=facts,
+            )
+            pending.event = replace(pending.event, for_another_participant=actual)
+            assert pending_event_addressing(pending) is False
+            await gate.admit(
+                active_follow_up_coalescing_key(room.room_id, THREAD_ID),
+                ready_result=ReadyPendingEvent(pending_event=pending),
+            )
+    finally:
+        idle.set()
+        await gate.drain_all()
+
+    [call] = dispatch.await_args_list
+    [turn] = call.args
+    assert turn.handled_turn.source_event_ids == ("$event-0", "$event-1")
+    prepared = await bot._turn_dispatcher._prepare_dispatch(turn)
+    assert prepared is not None
+    policy = bot._turn_policy
+    assert policy._context_team_mentions(prepared.context, CO_OWNER, room_id=room.room_id) is None
+    # Outside the contact room, the same requester really could ask for both agents.
+    assert (policy._context_team_mentions(prepared.context, CO_OWNER, room_id=OTHER_ROOM) is not None) is (
+        alias == "hidden"
+    )
+    plan = await policy.plan_turn(room, prepared, has_active_response_for_target=lambda _: True)
+    assert (plan.kind, _action(plan)) == ("respond", "individual")
+
+
+@pytest.mark.asyncio
+async def test_voice_policy_notice_skips_contact_room_ingress(tmp_path: Path) -> None:
+    """A contact room must not receive a policy refusal when speech is blocked."""
+    contact_config, paths = _setup(tmp_path)
+    contact_config.voice.enabled = True
+    contact_config.ai_policy = AIPolicyConfig(default=["local"])
+    _contact(paths, _record(requester=DAVE_PERSON))
+    bot = _bot(contact_config, paths)
+    assert bot.client is not None
+    bot_id = bot.client.user_id
+    room = nio.MatrixRoom(CONTACT_ROOM, bot_id)
+    room.add_member(DAVE, DAVE, None)
+    room.add_member(bot_id, bot_id, None)
+    addressed = mentioned_voice_event(room, sender=DAVE, mention=bot_id)
+    assert await bot._turn_ingress.handle_media_event(room, addressed) is TurnDispatchOutcome.DEFERRED
+    await bot._coalescing_gate.drain_all()
+    bot.client.room_send.assert_not_awaited()
+    journal = bot.orchestrator.event_journal_store()
+    assert await journal.room_event_owner(room.room_id, addressed.event_id, "voice_policy_blocked") is None
+
+
+@pytest.mark.asyncio
+async def test_voice_message_waiting_for_approval_in_contact_room_gets_an_hourglass(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With policy off, the voice readiness task can still send its fixed waiting reaction to a contact."""
+    config, paths = _setup(tmp_path)
+    _contact(paths, _record(requester=DAVE_PERSON))
+    bot = _bot(config, paths)
+    assert bot.client is not None
+    bot_id = bot.client.user_id
+    room = nio.MatrixRoom(CONTACT_ROOM, bot_id)
+    room.add_member(DAVE, DAVE, None)
+    room.add_member(bot_id, bot_id, None)
+    event = mentioned_voice_event(room, sender=DAVE, mention=bot_id)
+    monkeypatch.setattr(bot._response_runner.lifecycle_coordinator, "approval_holds", lambda *_: True)
+    monkeypatch.setattr(
+        voice_handler,
+        "_download_audio",
+        AsyncMock(return_value=Audio(content=b"audio", mime_type="audio/ogg")),
+    )
+
+    assert await bot._turn_ingress.handle_media_event(room, event) is TurnDispatchOutcome.DEFERRED
+    await bot._coalescing_gate.drain_all()
+    assert await wait_for_background_tasks(10, owner=bot._turn_ingress.deps.runtime)
+
+    [reaction] = [
+        call.kwargs["content"]
+        for call in bot.client.room_send.await_args_list
+        if call.kwargs.get("message_type") == "m.reaction"
+    ]
+    assert reaction["m.relates_to"] == {"rel_type": "m.annotation", "event_id": event.event_id, "key": "⏳"}
+
+
 def _request(room_id: str) -> ResponseRequest:
     """Return Alice's message to Bob's agent, which runs as Bob."""
     target = MessageTarget.resolve(room_id=room_id, thread_id=THREAD_ID, reply_to_event_id=EVENT_ID)
@@ -651,6 +804,33 @@ def _request(room_id: str) -> ResponseRequest:
         ),
         sources=ResponseSources(pending_event_ids=(EVENT_ID,), logical_source_event_ids=(EVENT_ID,)),
     )
+
+
+@pytest.mark.usefixtures("enforce_turn_authorization")
+def test_contact_counterparty_cannot_enrich_a_reply_with_the_owners_private_agent(tmp_path: Path) -> None:
+    """The request runs as Bob, but Alice in his contact room cannot disclose Bob's other agent."""
+    config, paths = _setup(tmp_path)
+    _contact(paths)
+    config.agents["bob_private"] = AgentConfig(
+        display_name="Bob's private agent",
+        access=ResponderAccessConfig(users=[CO_OWNER]),
+    )
+    persist_entity_accounts(config, paths)
+    envelope = replace(_request(CONTACT_ROOM).response_envelope, body="Ask @bob_private")
+    absent = [current_entity_id("bob_private", paths)]
+    index = AgentReplyMembershipIndex()
+
+    def notes(message: MessageEnvelope) -> tuple[EnrichmentItem, ...]:
+        return absent_mentioned_entities_items(
+            absent,
+            envelope=message,
+            config=config,
+            runtime_paths=paths,
+            membership_index=index,
+        )
+
+    assert notes(envelope) == ()
+    assert notes(replace(envelope, origin=message_origin(sender_id=CO_OWNER, requester_id=CO_OWNER)))
 
 
 @dataclass
@@ -673,7 +853,7 @@ def _sent_after_eyes(bot: AgentBot) -> list[Any]:
     return rest
 
 
-async def _run(bot: AgentBot, room_id: str) -> _Turn:
+async def _run(bot: AgentBot, room_id: str, *, request: ResponseRequest | None = None) -> _Turn:
     """Run one turn in ``room_id`` in a room that streams."""
     turn = _Turn()
 
@@ -694,7 +874,7 @@ async def _run(bot: AgentBot, room_id: str) -> _Turn:
         stream_agent_response=record_context,
         create_mid_turn_gate=record_gate,
     ):
-        await bot._response_runner.generate_response(_request(room_id))
+        await bot._response_runner.generate_response(request or _request(room_id))
     return turn
 
 
@@ -728,7 +908,6 @@ async def test_a_contact_turn_shows_only_eyes_and_offers_only_its_contacts_tools
     assert context.supports_native_tool_approval is False
     assert context.include_interactive_questions is False
     assert context.allow_no_report_response is True
-    assert context.compaction_lifecycle is None
     [request] = model.requests
     offered = {tool.name for tool in request.tools}
     assert {"matrix_message", "calculate"} <= offered
@@ -839,6 +1018,57 @@ async def test_a_silent_schedule_run_as_a_contact_turn_shows_no_eyes() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("suppression", [Suppression.SILENT_NO_REPORT, Suppression.HOOK])
+async def test_a_silent_contact_schedule_leaves_no_audit_for_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    suppression: Suppression,
+) -> None:
+    """A post-sync drain without the contact guard must have no payload to deliver."""
+    config, paths = _setup(tmp_path)
+    _contact(paths)
+    bot = _bot(config, paths)
+    text = "NO_REPLY" if suppression is Suppression.SILENT_NO_REPORT else "I found an answer."
+    install_model_providers(monkeypatch, {"default": ScriptedModel([answer(text)])})
+    request = _request(CONTACT_ROOM)
+    origin = message_origin(sender_id=CO_OWNER, source_kind=SILENT_SCHEDULE_SOURCE_KIND)
+    request = replace(
+        request,
+        response_envelope=replace(request.response_envelope, origin=origin),
+        silent_schedule={"task_id": "poll", "trigger_event_id": EVENT_ID, "thread_id": THREAD_ID},
+    )
+    principal = bot.journal_principal()
+    await principal.admit(
+        InboundEvent(
+            event_id=EVENT_ID,
+            room_id=CONTACT_ROOM,
+            thread_id=THREAD_ID,
+            kind=EventKind.SCHEDULE_TRIGGER,
+            event_class=EventClass.ACTIONABLE,
+            sender=CO_OWNER,
+            origin_server_ts=1,
+            source={},
+        ),
+    )
+
+    @hook(EVENT_MESSAGE_BEFORE_RESPONSE)
+    async def before_response(ctx: BeforeResponseContext) -> None:
+        ctx.draft.suppress = suppression is Suppression.HOOK
+
+    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins(
+        [_hook_plugin("suppress", [before_response])],
+    )
+    [delivery] = (await _run(bot, CONTACT_ROOM, request=request)).ended
+    assert delivery.ending == Suppressed(suppression)
+    assert not await principal.is_pending(EVENT_ID)
+    bot.client.room_send.assert_not_awaited()
+    drained = await asyncio.create_task(bot._delivery_gateway.recover_deliveries(), context=Context())
+    assert drained.complete
+    assert drained.recovered == 0
+    bot.client.room_send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_a_contact_turn_runs_its_tools_inline_while_the_instance_runs_background_jobs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -902,21 +1132,94 @@ async def test_a_contact_turn_s_calls_tell_their_hooks_that_no_reply_shows_them(
 
 
 @pytest.mark.asyncio
+async def test_acceptance_kickoff_gives_only_its_room_to_the_dispatched_model(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The kickoff carries the accepted room to the model, not to the people in the origin room."""
+    config, paths = _setup(tmp_path)
+    record = _record(requester=BOB_AGENT).model_copy(
+        update={
+            "target": ALICE_AGENT,
+            "origin_room_id": OTHER_ROOM,
+            "origin_thread_id": THREAD_ID,
+            "reason": "Coordinate with @mind_alice",
+        },
+    )
+    _contact(paths, record)
+    _contact(paths, record.model_copy(update={"id": "c2", "target": DAVE_PERSON, "room_id": "!unrelated:localhost"}))
+    bot = _bot(config, paths)
+    model = ScriptedModel([answer("I can continue there.")])
+    install_model_providers(monkeypatch, {"default": model})
+    room = nio.MatrixRoom(OTHER_ROOM, _agent(paths, "mind_bob"))
+    for member in (OWNER, CO_OWNER, _agent(paths, "mind_alice"), _agent(paths, "mind_bob")):
+        room.add_member(member, member, None)
+
+    bot.client.rooms[OTHER_ROOM] = room
+    await announce_acceptance(
+        ContactActor(OWNER, None, config, paths, lambda _name: bot),
+        record,
+        "mind_alice",
+        provenance=SYSTEM_OUTPUT,
+    )
+
+    [kickoff] = bot.client.room_send.await_args_list
+    content = kickoff.kwargs["content"]
+    bob, alice = _agent(paths, "mind_bob"), _agent(paths, "mind_alice")
+    assert content["m.mentions"] == {"user_ids": [bob]}
+    text = "mind_alice accepted your contact request. Continue the task in the contact room: Coordinate with"
+    assert content["body"] == f"{bob} {text} {alice}"
+    assert content["formatted_body"] == (
+        f'<p><a href="https://matrix.to/#/{bob}">@Bob&#x27;s Mind</a> {text} '
+        f'<a href="https://matrix.to/#/{alice}">@Alice&#x27;s Mind</a></p>\n'
+    )
+    event = nio.RoomMessageText.from_dict(
+        {
+            "content": content,
+            "event_id": EVENT_ID,
+            "sender": _agent(paths, "mind_bob"),
+            "origin_server_ts": 1,
+            "room_id": OTHER_ROOM,
+            "type": "m.room.message",
+        },
+    )
+    await admit_dispatch_event(bot._journal_dispatcher, room, event, EventKind.MESSAGE, EventClass.ACTIONABLE)
+    await bot._journal_dispatcher.drain_once()
+    await drain_coalescing(bot)
+
+    [request] = model.requests
+    prompt = "\n".join(str(message.content) for message in request.messages)
+    assert f"Contact room ID: {CONTACT_ROOM}" in prompt
+    assert "!unrelated:localhost" not in prompt
+    assert CONTACT_ROOM not in json.dumps(content)
+
+
+@pytest.mark.asyncio
 async def test_the_same_agent_answers_visibly_outside_its_contact_room(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Elsewhere the agent's turn shows its progress and answer and keeps its whole surface."""
+    """Outside a contact turn, send plain text through the normal reply, not the tool."""
     config, paths = _setup(tmp_path)
     _contact(paths)
-    install_model_providers(monkeypatch, {"default": ScriptedModel([answer("Friday works.")])})
+    model = ScriptedModel(
+        [
+            calls(tool_call("matrix_message", "call-1", action="send", message="Duplicate update.")),
+            answer("Friday works."),
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": model})
     bot = _bot(config, paths)
 
     turn = await _run(bot, OTHER_ROOM)
 
     [delivery], [context] = turn.ended, turn.contexts
-    assert delivery.final_visible_body == "Friday works."
-    bot.client.room_send.assert_awaited()
+    assert "normal response" in str(model.requests[-1].messages[-1].content)
+    assert delivery.final_visible_body is not None
+    assert delivery.final_visible_body.endswith("Friday works.")
+    assert all(
+        call.kwargs["content"].get("body") != "Duplicate update." for call in bot.client.room_send.await_args_list
+    )
     assert [on_defer is not None for on_defer in turn.on_defer] == [True]
     assert context.tool_names is None
     assert (context.supports_native_tool_approval, context.include_interactive_questions) == (True, True)
@@ -1103,11 +1406,11 @@ async def test_a_contact_turn_writes_no_memory_and_teaches_no_skill(tmp_path: Pa
     _contact(paths)
     bot = _bot(config, paths)
     store_memory = AsyncMock()
-    count_review = AsyncMock()
+    maybe_review = AsyncMock()
 
     with (
         patch("mindroom.reply_turn.locked_turn.store_conversation_memory", new=store_memory),
-        patch.object(SkillReviewRunner, "count", new=count_review),
+        patch.object(SkillReviewRunner, "maybe_review", new=maybe_review),
         patch_response_runner_module(
             should_use_streaming=AsyncMock(return_value=False),
             stream_agent_response=streamed_answer(AsyncMock(return_value="Friday works.")),
@@ -1118,7 +1421,7 @@ async def test_a_contact_turn_writes_no_memory_and_teaches_no_skill(tmp_path: Pa
 
     expected = room_id == OTHER_ROOM
     assert store_memory.called is expected
-    assert count_review.called is expected
+    assert maybe_review.called is expected
 
 
 @pytest.mark.asyncio
@@ -1306,7 +1609,7 @@ def test_only_another_deployments_agent_itself_speaks_for_it(tmp_path: Path) -> 
     config, paths = _setup(tmp_path)
     _contact(paths, _record(requester=remote_party(REMOTE)))
     admitted = contact_admission(config, paths, room_id=CONTACT_ROOM, agent_name="mind_bob", sender_ids=[REMOTE])
-    assert admitted == _ContactAdmission(CO_OWNER)
+    assert admitted == _ContactAdmission(CO_OWNER, remote_agent_id=REMOTE)
     refused = contact_admission(config, paths, room_id=CONTACT_ROOM, agent_name="mind_bob", sender_ids=[REMOTE_OWNER])
     assert refused == _ContactAdmission(None)
 

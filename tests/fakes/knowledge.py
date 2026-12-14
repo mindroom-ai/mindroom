@@ -33,6 +33,7 @@ class ScheduledRefresh:
     config: Config
     runtime_paths: RuntimePaths
     execution_identity: ToolExecutionIdentity | None
+    policy_agent: str | None = None
 
 
 @dataclass
@@ -50,11 +51,12 @@ class RecordingRefreshScheduler(KnowledgeRefreshScheduler):
         execution_identity: ToolExecutionIdentity | None,
         force_reindex: bool = False,
         waiter: asyncio.Future[KnowledgeRefreshResult] | None = None,
+        policy_agent: str | None = None,
     ) -> None:
         del force_reindex
         if waiter is not None:
             waiter.cancel()
-        self.scheduled.append(ScheduledRefresh(base_id, config, runtime_paths, execution_identity))
+        self.scheduled.append(ScheduledRefresh(base_id, config, runtime_paths, execution_identity, policy_agent))
 
     @property
     def scheduled_base_ids(self) -> list[str]:

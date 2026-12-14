@@ -31,7 +31,7 @@ from mindroom.llm.provider import DeferredTools, ModelRequest, ToolSpec, TurnCom
 from mindroom.prompts import INLINE_MEDIA_FALLBACK_PROMPT
 from mindroom.providers.pipeline.compose import wrap_provider
 from mindroom.providers.pipeline.request_log import RequestLog
-from mindroom.tool_jobs.execution import project_definitions
+from mindroom.tool_jobs.execution import _project_definitions
 from tests.agno_parity.golden_files import STORAGE_ONLY_MESSAGE_KEYS, sorted_keys, turn_message
 
 if TYPE_CHECKING:
@@ -83,10 +83,11 @@ _UUID4 = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0
 GENERATED_ID = "<uuid4>"
 # A request as an httpx or an httpx2 client sent it; both packages give it the same fields.
 type SentRequest = httpx.Request | httpx2.Request
-_TIMING_METRIC_KEYS = ("duration", "time_to_first_token")
+_TIMING_METRIC_KEYS = ("duration", "time_to_first_token", "decode_duration", "decode_output_tokens")
 # Every golden input key the harness turns into the owned request; a new key fails loudly instead of silently.
 _HANDLED_INPUT_KEYS = frozenset(
     {
+        "compact_on_demand",
         "deferred_tool_search",
         "messages",
         "model_config",
@@ -463,7 +464,7 @@ def regenerated_golden(golden: dict[str, Any], replay: Replay) -> dict[str, Any]
 
 
 def comparable_metrics(metrics: Any) -> dict[str, Any]:  # noqa: ANN401 - MessageMetrics
-    """Return a usage report without the wall-clock timings the goldens drop."""
+    """Return a usage report without the timing metrics the goldens drop."""
     values = metrics.to_dict()
     for key in _TIMING_METRIC_KEYS:
         values.pop(key, None)
@@ -495,7 +496,7 @@ def golden_request(case_input: dict[str, Any], *, native: NativeHistoryRoute | N
     assert not unhandled, f"the harness does not know how to send golden input {sorted(unhandled)}"
     tools = [ToolSpec(**tool) for tool in case_input["tools"]]
     if (tool_jobs := case_input.get("tool_jobs")) is not None:
-        tools = list(project_definitions(tools, dict.fromkeys(tool_jobs["managed"])))
+        tools = list(_project_definitions(tools, dict.fromkeys(tool_jobs["managed"])))
     native_compaction = None
     if (asked := case_input.get("native_compaction")) is not None:
         assert native is not None, "the golden's route has no native compaction"
@@ -520,6 +521,7 @@ def golden_request(case_input: dict[str, Any], *, native: NativeHistoryRoute | N
         else DeferredTools(names=frozenset(deferred["tool_names"]), portable=deferred["mode"] == "portable"),
         portable_replay=bool(case_input["portable_replay"]),
         native_compaction=native_compaction,
+        compact_on_demand=bool(case_input.get("compact_on_demand")),
     )
 
 

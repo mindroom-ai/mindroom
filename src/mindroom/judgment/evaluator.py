@@ -9,11 +9,18 @@ from functools import partial
 from time import perf_counter
 from typing import TYPE_CHECKING, Literal
 
+from mindroom.ai_policy import (
+    check_tags_allowed,
+    current_ai_policy_scope,
+    rebind_ai_policy_scope,
+    refresh_active_ai_policy_scope,
+)
+from mindroom.budgets.pricing import model_prices
 from mindroom.config.judgment import LLMJudgmentConfig, OpenAIDecisionsJudgmentConfig
 from mindroom.credentials.environment import get_secret_from_env
 from mindroom.credentials.sync import get_api_key_for_provider, get_api_key_for_service
 from mindroom.judgment._provider_calls import capture_provider_calls
-from mindroom.judgment.answers import ChoiceDecision, JudgmentError
+from mindroom.judgment.answers import ChoiceDecision, JudgmentError, JudgmentResult
 from mindroom.judgment.client import JudgmentClient
 from mindroom.judgment.execution import SHARED_CAPACITY
 from mindroom.judgment.llm import judge_choice_with_llm, judge_with_llm
@@ -21,6 +28,7 @@ from mindroom.judgment.observation import JudgmentSummary, current_judgment_obse
 from mindroom.judgment.openai_decisions import OPENAI_DECISIONS
 from mindroom.judgment.typesafe import SYSTEM_ONE
 from mindroom.logging_config import get_logger
+from mindroom.usage.settlement import price_provider_calls
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -28,11 +36,13 @@ if TYPE_CHECKING:
     from mindroom.config.judgment import JudgmentConfig, ProbabilityJudgmentConfig
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.judgment.answers import JudgmentFailure, JudgmentResult
+    from mindroom.judgment.answers import JudgmentFailure
     from mindroom.judgment.execution import JudgmentCapacity
     from mindroom.judgment.observation import JudgmentObserver
     from mindroom.judgment.state import JudgmentRequest
     from mindroom.llm.usage import ProviderCall
+
+__all__ = ["BatchEvaluator", "create_batch_evaluator", "create_choice_evaluator", "create_judgment_evaluator"]
 
 logger = get_logger(__name__)
 
@@ -48,17 +58,34 @@ def create_judgment_evaluator(
     *,
     owner: str,
     question_id: str,
+    threshold: float,
     summary_question_id: str | None = None,
 ) -> _JudgmentEvaluator[bool] | None:
     """Bind a boolean backend without starting an inference request."""
-    if isinstance(settings, LLMJudgmentConfig):
-        evaluate = partial(judge_with_llm, settings=settings, config=config, runtime_paths=runtime_paths, owner=owner)
-    else:
-        client = _probability_client(settings, runtime_paths, question_id=question_id)
-        if client is None:
-            return None
-        evaluate = partial(client.judge, owner=owner, allow_network=True)
-    return _logged_evaluator(evaluate, settings, question_id=question_id, summary_question_id=summary_question_id)
+    with refresh_active_ai_policy_scope(config):
+        if isinstance(settings, LLMJudgmentConfig):
+            evaluate = partial(
+                judge_with_llm,
+                settings=settings,
+                config=config,
+                runtime_paths=runtime_paths,
+                owner=owner,
+            )
+        elif _probability_blocked(settings, config):
+            evaluate = _policy_blocked_evaluator
+        else:
+            client = _probability_client(settings, runtime_paths, question_id=question_id, threshold=threshold)
+            if client is None:
+                return None
+            evaluate = partial(client.judge, owner=owner, allow_network=True)
+        return _logged_evaluator(
+            evaluate,
+            settings,
+            question_id=question_id,
+            threshold=None if isinstance(settings, LLMJudgmentConfig) else threshold,
+            summary_question_id=summary_question_id,
+            config=config,
+        )
 
 
 def create_choice_evaluator(
@@ -68,22 +95,33 @@ def create_choice_evaluator(
     *,
     owner: str,
     question_id: str,
+    threshold: float,
 ) -> _JudgmentEvaluator[ChoiceDecision] | None:
     """Bind a choice backend without starting an inference request."""
-    if isinstance(settings, LLMJudgmentConfig):
-        evaluate = partial(
-            judge_choice_with_llm,
-            settings=settings,
+    with refresh_active_ai_policy_scope(config):
+        if isinstance(settings, LLMJudgmentConfig):
+            evaluate = partial(
+                judge_choice_with_llm,
+                settings=settings,
+                config=config,
+                runtime_paths=runtime_paths,
+                owner=owner,
+            )
+        elif _probability_blocked(settings, config):
+            evaluate = _policy_blocked_evaluator
+        else:
+            client = _probability_client(settings, runtime_paths, question_id=question_id, threshold=threshold)
+            if client is None:
+                return None
+            evaluate = partial(client.judge_choice, owner=owner, allow_network=True)
+        return _logged_evaluator(
+            evaluate,
+            settings,
+            question_id=question_id,
+            threshold=None if isinstance(settings, LLMJudgmentConfig) else threshold,
+            kind="choice",
             config=config,
-            runtime_paths=runtime_paths,
-            owner=owner,
         )
-    else:
-        client = _probability_client(settings, runtime_paths, question_id=question_id)
-        if client is None:
-            return None
-        evaluate = partial(client.judge_choice, owner=owner, allow_network=True)
-    return _logged_evaluator(evaluate, settings, question_id=question_id, kind="choice")
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,9 +139,10 @@ def create_batch_evaluator(
     owner: str,
     capacity: JudgmentCapacity,
     summary_question_id: str,
+    threshold: float,
 ) -> BatchEvaluator | None:
     """Bind a probability backend's batched predicates under their own capacity."""
-    client = _probability_client(settings, runtime_paths, question_id=_BATCH, capacity=capacity)
+    client = _probability_client(settings, runtime_paths, question_id=_BATCH, threshold=threshold, capacity=capacity)
     if client is None:
         return None
     return BatchEvaluator(
@@ -111,10 +150,45 @@ def create_batch_evaluator(
             partial(client.judge_many, owner=owner, allow_network=True),
             settings,
             question_id=_BATCH,
+            threshold=threshold,
             kind="batch",
             summary_question_id=summary_question_id,
         ),
         fits=client.batch_fits,
+    )
+
+
+def _probability_blocked(settings: ProbabilityJudgmentConfig, config: Config | None) -> bool:
+    alias = settings.provider
+    if config is not None:
+        alias = next((name for name, candidate in config.judgments.items() if candidate is settings), None) or next(
+            (name for name, candidate in config.judgments.items() if candidate == settings),
+            settings.provider,
+        )
+    destination = f"judgments.{alias}"
+    return (
+        check_tags_allowed(
+            config.ai_policy if config is not None else None,
+            purpose="judgment",
+            destination=destination,
+            tags=settings.tags,
+            site=destination,
+            consequence="abstained",
+        )
+        is not None
+    )
+
+
+async def _policy_blocked_evaluator[T](request: JudgmentRequest) -> JudgmentResult[T]:
+    return JudgmentResult(
+        decision=None,
+        probability=None,
+        failure="policy_blocked",
+        model_id=None,
+        latency_ms=0,
+        input_tokens=None,
+        output_tokens=None,
+        state_bytes=request.state_bytes,
     )
 
 
@@ -123,6 +197,7 @@ def _probability_client(
     runtime_paths: RuntimePaths,
     *,
     question_id: str,
+    threshold: float,
     capacity: JudgmentCapacity = SHARED_CAPACITY,
 ) -> JudgmentClient | None:
     credentials_service = None
@@ -149,7 +224,7 @@ def _probability_client(
     return JudgmentClient(
         api_key=key,
         wire=wire,
-        threshold=settings.threshold,
+        threshold=threshold,
         timeout_seconds=settings.timeout_seconds,
         capacity=capacity,
     )
@@ -188,11 +263,13 @@ def _logged_evaluator[T](
     settings: JudgmentConfig,
     *,
     question_id: str,
+    threshold: float | None,
     kind: Literal["boolean", "choice", "batch"] = "boolean",
     summary_question_id: str | None = None,
+    config: Config | None = None,
 ) -> _JudgmentEvaluator[T]:
+    bound_scope = current_ai_policy_scope()
     model_alias = settings.model if isinstance(settings, LLMJudgmentConfig) else None
-    threshold = None if isinstance(settings, LLMJudgmentConfig) else settings.threshold
 
     def _emit(
         request: JudgmentRequest,
@@ -223,6 +300,7 @@ def _logged_evaluator[T](
         if observer is None:
             return
         choice, answered, refused, outcome = _summarize_decision(None if result is None else result.decision, failure)
+        priced_calls, _ = price_provider_calls(calls, model_prices(config) if config is not None else {})
         summary = JudgmentSummary(
             question_id=summary_question_id or question_id,
             kind=kind,
@@ -240,7 +318,7 @@ def _logged_evaluator[T](
             output_tokens=None if result is None else result.output_tokens,
             batch_answered=answered,
             batch_abstained=refused,
-            provider_calls=calls,
+            provider_calls=priced_calls,
         )
         try:
             observer(summary)
@@ -254,15 +332,20 @@ def _logged_evaluator[T](
         failure: JudgmentFailure | Literal["cancelled"] | None = None
         with capture_provider_calls() if observer is not None else nullcontext(()) as calls:
             try:
-                result = await evaluate(request)
+                with (
+                    rebind_ai_policy_scope(bound_scope),
+                    refresh_active_ai_policy_scope(config) if config is not None else nullcontext(),
+                ):
+                    if not isinstance(settings, LLMJudgmentConfig) and _probability_blocked(settings, config):
+                        result = await _policy_blocked_evaluator(request)
+                    else:
+                        result = await evaluate(request)
             except asyncio.CancelledError:
                 failure = "cancelled"
                 raise
             except Exception as error:
                 failure = error.failure if isinstance(error, JudgmentError) else "provider_error"
                 raise
-            else:
-                return result
             finally:
                 _emit(
                     request,
@@ -272,5 +355,7 @@ def _logged_evaluator[T](
                     observer=observer,
                     calls=tuple(calls),
                 )
+
+        return result
 
     return logged

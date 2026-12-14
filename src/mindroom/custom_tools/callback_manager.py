@@ -8,7 +8,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from mindroom.callbacks.script import build_callback_script, write_callback_script
+from mindroom.callbacks.script import build_callback_script, prune_orphaned_callback_scripts, write_callback_script
 from mindroom.config.validation import non_empty_stripped
 from mindroom.constants import DEFAULT_MINDROOM_URL
 from mindroom.custom_tools.external_trigger_context import (
@@ -24,15 +24,18 @@ from mindroom.external_triggers.store import (
 )
 from mindroom.runtime_state import get_api_server_address
 from mindroom.tool_system.agent_tools import resolve_agent_tools
-from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.worker_routing import shared_storage_root
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY
 from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.runtime import worker_visible_storage_root
 
 if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
+
+__all__ = ["CallbackManagerTools"]
 
 _CALLBACK_KIND = "mindroom.callback.completed"
 _MAX_LABEL_LENGTH = 200
@@ -52,7 +55,7 @@ class CallbackManagerTools(Toolkit):
     """Mint a script that wakes this agent when a background task finishes."""
 
     def __init__(self) -> None:
-        super().__init__(name="callback_manager", tools=[self.mint_callback])
+        super().__init__(name="callback_manager")
 
     @staticmethod
     def _context() -> ToolRuntimeContext:
@@ -62,6 +65,10 @@ class CallbackManagerTools(Toolkit):
             raise ExternalTriggerContextError(msg)
         return context
 
+    @tool(
+        required_capability=AUTOMATION_WRITE_CAPABILITY,
+        capability_error_formatter=lambda message: custom_tool_payload("callback_manager", "error", message=message),
+    )
     def mint_callback(self, label: str) -> str:
         """Create a single-use script for one background task.
 
@@ -111,11 +118,18 @@ class CallbackManagerTools(Toolkit):
                     label=normalized_label,
                 ),
             )
+            with suppress(ExternalTriggerStoreError, OSError, ValueError):
+                prune_orphaned_callback_scripts(
+                    workspace_root,
+                    _CALLBACKS_DIR,
+                    live_callback_ids=lambda: {item.trigger_id for item in store.list_records()},
+                )
             shell_path = str(shell_workspace_root / script_path.relative_to(workspace_root))
             return custom_tool_payload(
                 "callback_manager",
                 "ok",
                 script_path=shell_path,
+                expires_at=record.expires_at,
                 instruction=f'When finished, run: bash {shlex.quote(shell_path)} "<short result summary>"',
             )
         except (

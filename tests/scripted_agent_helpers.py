@@ -12,15 +12,16 @@ from typing import TYPE_CHECKING, Any, ClassVar
 from mindroom import run_storage
 from mindroom.cancellation import request_task_cancel
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
-from mindroom.llm.events import TextDelta
+from mindroom.llm.provider import TextDelta
 from mindroom.session_storage.agent_storage import create_session_storage
-from mindroom.tool_system.authoring import Toolkit
+from mindroom.session_storage.store import persist_to as store_persist_to
+from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.declarations import ToolCategory, ToolFileAccess
 from mindroom.tool_system.events import FailedReply
 from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tool_system.tool_function import ToolOutcome
-from tests.conftest import preserved_builtin_tools
 from tests.fakes.scripted_model import Await
+from tests.support.plugins import preserved_builtin_tools
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Iterator
@@ -68,6 +69,20 @@ def registered_toolkit(name: str, toolkit: type[Toolkit]) -> Iterator[None]:
             return toolkit
 
         yield
+
+
+APPLICATION_WAIT_TOOL = "application_wait"
+
+
+class ApplicationWaitTools(Toolkit):
+    """An application tool that owns the name of the framework's wait parameter."""
+
+    name = APPLICATION_WAIT_TOOL
+
+    @tool
+    async def echo_wait(self, background_after: float | None) -> str:
+        """Echo the explicitly supplied application argument (including null)."""
+        return f"application wait: {background_after!r}"
 
 
 PROBE_TOOL = "agent_path_probe"
@@ -209,7 +224,7 @@ class ProcessCrash(BaseException):
 
 def crash_after_first_terminal_store(monkeypatch: pytest.MonkeyPatch) -> None:
     """End the process with ``ProcessCrash`` right after the first terminal record a run hands over is stored."""
-    store_persist = run_storage.persist_to
+    store_persist = store_persist_to
     crashed = False
 
     def persist_to(*args: Any, **kwargs: Any) -> Callable[[AnyRunRecord], Awaitable[None]]:  # noqa: ANN401
@@ -228,7 +243,9 @@ def crash_after_first_terminal_store(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 __all__ = [
+    "APPLICATION_WAIT_TOOL",
     "PROBE_TOOL",
+    "ApplicationWaitTools",
     "ProbeTools",
     "ProcessCrash",
     "crash_after_first_terminal_store",

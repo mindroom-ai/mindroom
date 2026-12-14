@@ -9,19 +9,15 @@ import pytest
 
 from mindroom.agent_loop.tools import PlannedCall, dispatch_tool_calls
 from mindroom.config.plugin import PluginEntryConfig
-from mindroom.hooks import (
-    EVENT_TOOL_AFTER_CALL,
-    EVENT_TOOL_BEFORE_CALL,
-    HookRegistry,
-    ToolAfterCallContext,
-    ToolBeforeCallContext,
-    hook,
-)
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_TOOL_AFTER_CALL, EVENT_TOOL_BEFORE_CALL
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, complete
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.call_record import recording_tool_calls
-from mindroom.tool_system.invocation import ToolCallContext, current_tool_call, execute_tool_call
+from mindroom.tool_system.context_scope import current_tool_call
+from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
 from mindroom.tool_system.toolkits import adapt_toolkit
 from tests.agent_loop.helpers import context
 from tests.agent_tool_helpers import detached_policy
@@ -31,6 +27,8 @@ from tests.providers.golden_support import Wire, hide_provider_environment
 if TYPE_CHECKING:
     from collections.abc import Mapping
     from pathlib import Path
+
+    from mindroom.hooks.context import ToolAfterCallContext, ToolBeforeCallContext
 
 
 def _context() -> ToolCallContext:

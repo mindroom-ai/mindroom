@@ -28,14 +28,20 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from mindroom.failure_text import failure_text
 from mindroom.oauth.providers import is_oauth_connection_required_result
 from mindroom.tool_system.context_bound_streams import closing_async_stream
-from mindroom.tool_system.context_scope import bind_current_tool_call, current_tool_call
-from mindroom.tool_system.output_files import (
+from mindroom.tool_system.context_scope import bind_current_tool_call, get_tool_runtime_context
+from mindroom.tool_system.output_files import saved_output_envelope
+from mindroom.tool_system.runtime_context import tool_runtime_model_context
+from mindroom.tool_system.tool_function import (
     OUTPUT_PATH_ARGUMENT,
+    SERVICE_ARGUMENT,
+    ToolOutcome,
+    ToolValue,
+    media_reference,
     normalize_output_path_argument,
-    saved_output_envelope,
+    read_service,
+    read_tool_value,
+    tool_outcome,
 )
-from mindroom.tool_system.runtime_context import get_tool_runtime_context, tool_runtime_model_context
-from mindroom.tool_system.tool_function import ToolOutcome, ToolValue, media_reference, read_tool_value
 from mindroom.tool_system.tool_hooks import run_sync_tool_entrypoint
 from mindroom.tool_system.toolkits import StreamCollector, model_arguments
 
@@ -43,7 +49,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
 
     from mindroom.history.tool_output_lookup import ToolOutputReader
-    from mindroom.history.types import HistoryScope
+    from mindroom.history.types import HistoryScope, MidTurnCompactionRequest
     from mindroom.tool_system.tool_function import ToolFunction
 
 # What the loop sends the model for a call that names no function it offered.
@@ -82,8 +88,8 @@ class ToolCallContext:
     ``model_name`` is the configured model the run resolved, which ``run_tool_call`` binds as the tool runtime
     context's ``active_model_name`` around the call's middleware; None leaves that as the surrounding context names it.
     A team member's call carries the leader's model; its innermost step (``teams.members``) shows the tool the member's.
-    ``compaction_requests`` is the enclosing run's shared set of scopes queued for immediate mid-turn compaction, or
-    None when the call runs outside a model loop. ``tool_output_reader`` reads pruned results from the run's history.
+    ``compaction_requests`` is the enclosing run's shared mapping of scopes to queued mid-turn compaction requests, or
+    None when the call runs outside a model loop. ``tool_output_reader`` recalls pruned or folded results.
     """
 
     run_id: str
@@ -94,8 +100,10 @@ class ToolCallContext:
     metadata: dict[str, Any] = field(default_factory=dict)
     history_scope: HistoryScope | None = None
     model_name: str | None = None
-    compaction_requests: set[HistoryScope] | None = None
+    compaction_requests: dict[HistoryScope, MidTurnCompactionRequest] | None = None
     tool_output_reader: ToolOutputReader | None = None
+    # A person's grant to execute this call (including a matching timed grant), not approval by policy alone.
+    human_approved: bool = False
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -153,6 +161,18 @@ def _call_result(value: object) -> CallResult:
 
 type ToolNext = Callable[[dict[str, Any]], Awaitable[object]]
 type ToolMiddleware = Callable[[ToolCall, ToolNext], Awaitable[object]]
+
+
+@dataclass(frozen=True, slots=True)
+class JobAdmission:
+    """Middleware that admits jobs before policy hooks, possibly inside an identity scope."""
+
+    admit: ToolMiddleware
+
+    async def __call__(self, call: ToolCall, call_next: ToolNext) -> object:
+        """Run admission before the rest of the call chain."""
+        return await self.admit(call, call_next)
+
 
 # One way a parameter schema admits a value: its allowed JSON types and its choices, each None when unrestricted.
 type _Alternative = tuple[frozenset[str] | None, tuple[object, ...] | None]
@@ -263,8 +283,8 @@ def parse_tool_arguments(
 
     JSON first, then a Python literal; ``[]`` means the call has no arguments and decodes to None; any other
     non-object is an error the model reads.
-    Top-level strings none, null, true, and false read as ``_argument_value`` decides; a paused call stores the
-    result and resumes with it, so a resumed call receives the same values.
+    Top-level strings none, null, true, and false read as ``_argument_value`` decides unless the function marks
+    the argument as literal. A paused call stores the result and resumes with the same values.
     Values the model sent for framework-reserved parameter names are dropped.
     """
     if not raw_arguments:
@@ -280,7 +300,12 @@ def parse_tool_arguments(
         return None
     if not isinstance(decoded, dict):
         return ToolArgumentError(_NOT_AN_OBJECT_ERROR_TEXT, "not_object")
-    cleaned = {name: _argument_value(name, value, function.parameters) for name, value in decoded.items()}
+    cleaned = {
+        name: value
+        if name in function.literal_arguments or (function.offer_service and name == SERVICE_ARGUMENT)
+        else _argument_value(name, value, function.parameters)
+        for name, value in decoded.items()
+    }
     return model_arguments(cleaned, function)
 
 
@@ -306,6 +331,9 @@ async def run_tool_call(
         msg = f"{OUTPUT_PATH_ARGUMENT} is not available in this turn; the result stays in the call's answer."
         return CallResult("failed", error=ValueError(msg))
     try:
+        # Identity wrappers can precede job admission. With no admission, refuse service intent before policy runs.
+        has_job_admission = any(isinstance(step, JobAdmission) for step in middleware)
+        read_service(function, call.arguments, allow=has_job_admission)
         with bind_current_tool_call(call), tool_runtime_model_context(context.model_name):
             value = await _run_chain(call, middleware)
     except Exception as error:
@@ -313,21 +341,22 @@ async def run_tool_call(
     return _call_result(value)
 
 
-def client_tool_result(result: object) -> object:
+def client_tool_result(result: object, *, structured: bool = False) -> object:
     """Return what a runner outside the model loop hands its client for a tool's own return value.
 
-    A ``ToolValue`` gives its text. When the tool produced media, the text goes under ``content`` beside
-    ``attachments``, one reference per medium with its kind, its MIME type, and its URL when it has one, so the
-    media's bytes never reach the client. Any other value passes unchanged, for the runner to encode as JSON.
+    A ``ToolValue`` gives its presentation text, or its explicit JSON data with ``structured=True``. Media adds
+    an envelope with that value under ``content`` beside ``attachments`` (references only, never media bytes).
+    A saved output without media gives its receipt. Other values, including JSON-looking strings, pass unchanged.
     """
     if not isinstance(result, ToolValue):
         return result
     attachments = [media_reference(kind, item) for kind, item in result.media()]
-    if not attachments:
-        if isinstance(result, ToolOutcome) and result.saved_output is not None:
-            return result.saved_output
-        return result.content
-    return {"content": result.content, "attachments": attachments}
+    if not attachments and isinstance(result, ToolOutcome) and result.saved_output is not None:
+        return result.saved_output
+    content = result.structured_content if structured else None
+    if content is None:
+        content = result.content
+    return {"content": content, "attachments": attachments} if attachments else content
 
 
 async def execute_tool_call(
@@ -364,28 +393,6 @@ def model_tool_outcome(function: ToolFunction, result: CallResult) -> ToolOutcom
     )
 
 
-def tool_outcome(
-    value: ToolValue,
-    *,
-    stop_after_call: bool = False,
-    is_error: bool,
-    counts_as_tool_failure: bool = True,
-    saved_output: dict[str, object] | None = None,
-) -> ToolOutcome:
-    """Return ``value``'s text and media as one call's outcome, which stops the run after it or fails as given."""
-    return ToolOutcome(
-        content=value.content,
-        images=value.images,
-        audios=value.audios,
-        videos=value.videos,
-        files=value.files,
-        stop_after_call=stop_after_call,
-        is_error=is_error,
-        counts_as_tool_failure=counts_as_tool_failure,
-        saved_output=saved_output,
-    )
-
-
 async def _run_chain(call: ToolCall, middleware: Sequence[ToolMiddleware]) -> object:
     async def leaf(arguments: dict[str, Any]) -> object:
         return await _run_entrypoint(call.function, arguments)
@@ -409,6 +416,10 @@ async def _run_entrypoint(function: ToolFunction, arguments: dict[str, Any]) -> 
     # Arguments skip ``parse_tool_arguments`` when a paused call resumes from its stored arguments or middleware
     # rewrites them, so values for reserved names are dropped here as well.
     kwargs = model_arguments(arguments, function)
+    # Job admission strips service metadata. No middleware may send service intent straight to the tool body.
+    read_service(function, kwargs, allow=False)
+    if function.offer_service:
+        kwargs.pop(SERVICE_ARGUMENT, None)
     if inspect.iscoroutinefunction(entrypoint) or inspect.isasyncgenfunction(entrypoint):
         result = entrypoint(**kwargs)
     else:
@@ -455,16 +466,15 @@ __all__ = [
     "MISSING_TOOL_ERROR_TEXT",
     "CallResult",
     "CallStatus",
+    "JobAdmission",
     "ToolArgumentError",
     "ToolCall",
     "ToolCallContext",
     "ToolMiddleware",
     "ToolNext",
     "client_tool_result",
-    "current_tool_call",
     "execute_tool_call",
     "model_tool_outcome",
     "parse_tool_arguments",
     "run_tool_call",
-    "tool_outcome",
 ]

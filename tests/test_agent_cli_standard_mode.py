@@ -5,42 +5,73 @@ from __future__ import annotations
 import asyncio
 import gc
 import json
-import re
 import weakref
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
+from uuid import uuid4
 
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom import agents, ai
-from mindroom.agent_cli.cli_shell_agent import _cli_callable
-from mindroom.agent_cli.cli_shell_window import STANDARD_CLI_NOTE
+from mindroom.agent_cli.cli_shell_window import STANDARD_CLI_NOTE, cli_callable
 from mindroom.agent_cli.lifetime import current_cli_lifetime
-from mindroom.config.agent import AgentConfig, ToolConfigEntry
+from mindroom.agent_cli.protocol import ToolCallOperation
+from mindroom.agent_cli.shell_contract import current_agent_cli_shell_env
+from mindroom.agent_loop.build import prompt_for_turn
+from mindroom.authorization import is_sender_allowed_for_responder
+from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
-from mindroom.config.models import BackgroundToolJobsConfig
+from mindroom.config.models import BackgroundToolJobsConfig, ToolConfigEntry
 from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.thread_model import ThreadModelTools
+from mindroom.delegation.direct import run_direct_child_turn
+from mindroom.delegation.lifecycle import prepare_child_turn
+from mindroom.goal_mode import GOAL_INSTRUCTIONS
+from mindroom.hooks.context import HookBindings, ToolBeforeBatchContext
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.types import EVENT_TOOL_BEFORE_BATCH
+from mindroom.llm.events import ToolCompleted, ToolProgress
+from mindroom.llm.messages import is_continuation_notice, system_text
+from mindroom.owner_run_options import OwnerRun, OwnerRunOption
+from mindroom.redaction import REDACTED
+from mindroom.response_turn import collect_streamed_response_content
 from mindroom.runtime_state import clear_api_server_address, set_api_server_address
+from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_system import toolkit_builder
-from mindroom.tool_system.authoring import Toolkit, current_call
+from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.context_scope import current_call
+from mindroom.tool_system.events import CollectedStreamPresentation, build_tool_trace_content
+from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.toolkits import adapt_callable
+from mindroom.tool_system.worker_routing import agent_workspace_root_path
 from tests.access_schema_support import with_responder_access
 from tests.agent_tool_helpers import toolkit_offers
-from tests.conftest import test_runtime_paths
 from tests.delegation_helpers import ScriptedAgents
 from tests.fakes.scripted_model import ScriptedModel, answer
+from tests.goal_helpers import goal_context
 from tests.identity_helpers import persist_entity_accounts
-from tests.minimal_agent_fixtures import ScriptedProvider, offered_tools
+from tests.minimal_agent_fixtures import (
+    ScriptedProvider,
+    install_scripted_shell,
+    offered_tools,
+    settled_receipt,
+    shell_cli_owner,
+)
+from tests.runtime_fixture_helpers import flush_tool_call_logs, test_runtime_paths
+from tests.support.plugins import publish_hook_plugin
 from tests.test_agent_cli_authority import _runtime_context, _turn_context
 from tests.test_agent_cli_shell_access import running_api  # noqa: F401 - pytest fixture
+from tests.tool_job_helpers import tool_job_runtime
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
     from pathlib import Path
 
     from mindroom.agent_cli.session import TurnToolRegistry
@@ -50,29 +81,34 @@ if TYPE_CHECKING:
 
 def _helper_runtime(
     tmp_path: Path,
-    registry: TurnToolRegistry,
+    registry: TurnToolRegistry | None = None,
     *,
     memory_backend: str = "file",
 ) -> ToolRuntimeContext:
-    runtime = _runtime_context(tmp_path)
+    runtime = _runtime_context(tmp_path, cli_registry=registry)
     runtime.config.agents["helper"] = AgentConfig(
         display_name="Helper",
         tools=["shell", "calculator"],
         memory_backend=memory_backend,
     )
-    runtime = replace(runtime, orchestrator=SimpleNamespace(agent_cli_registry=registry))
     persist_entity_accounts(runtime.config, runtime.runtime_paths)
     return runtime
 
 
-async def _respond(runtime: ToolRuntimeContext) -> str:
+async def _respond(
+    runtime: ToolRuntimeContext,
+    *,
+    agent_mode: Literal["standard", "minimal"] = "standard",
+    owner_run: OwnerRun | None = None,
+) -> str:
     turn = replace(
         _turn_context(),
-        agent_mode="standard",
+        agent_mode=agent_mode,
         run_id=None,
         prompt="Add two and three",
         execution_identity=runtime.execution_identity,
         supports_native_tool_approval=True,
+        owner_run=owner_run,
     )
     with tool_runtime_context(runtime):
         return (await ai.ai_response(turn, runtime.runtime_paths, runtime.config)).text
@@ -110,11 +146,128 @@ async def test_standard_shell_command_calls_another_tool_through_mindroom_agent(
 
     first = provider.requests[0]
     assert {"run_shell_command", "calculate"} <= set(offered_tools(first))
-    assert STANDARD_CLI_NOTE in str(first.messages)
+    assert STANDARD_CLI_NOTE in system_text(first.messages)
     output = _tool_output(provider)
     assert '"status":"completed"' in output.replace(" ", ""), output
     assert "5" in output, output
     assert not running_api._owners
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("monty_enabled", [False, True], ids=["shell-only", "shell-and-monty"])
+async def test_standard_shell_python_discovers_and_calls_code_mode_only_tools(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+    *,
+    monty_enabled: bool,
+) -> None:
+    """The live standard shell grant reaches a toolkit the provider never receives."""
+    runtime = _helper_runtime(tmp_path, running_api)
+    runtime.config.agents["helper"].tools = ["shell", {"calculator": {"defer": "code_mode"}}]
+    if monty_enabled:
+        runtime.config.agents["helper"].tools.extend(
+            [
+                ToolConfigEntry(name="code_mode"),
+                ToolConfigEntry(name="filesystem", defer="code_mode"),
+                ToolConfigEntry(name="python_sandbox", defer="code_mode"),
+            ],
+        )
+    sandbox_probe = (
+        'assert describe_tool("python_sandbox.python_sandbox")["function"] == "python_sandbox"; '
+        if monty_enabled
+        else ""
+    )
+    command = (
+        "mindroom-agent python -c 'import json; "
+        f"{sandbox_probe}"
+        'assert describe_tool("calculator.calculate")["function"] == "calculate"; '
+        'json.loads(tool("calculator.calculate", action="add", a=20, b=22))["result"]'
+        "'"
+    )
+    provider = ScriptedProvider(steps=[[("run_shell_command", {"args": command})], "done"])
+    provider.install(monkeypatch)
+
+    with capture_logs() as logs:
+        assert "done" in await _respond(runtime)
+
+    first = provider.requests[0]
+    assert {"calculate", "read_file", "tool_search", "python_sandbox"}.isdisjoint(offered_tools(first))
+    prefix = "Discover and call these toolkits only through "
+    blocks = [block for block in system_text(first.messages).split("\n\n") if block.startswith(prefix)]
+    entries = builtin_tool_registry().entries
+    calculator = f"- calculator [calculate] - {entries['calculator'].description}"
+    filesystem = (
+        f"- filesystem [read_file, edit_file, write_file, grep, find_files, ls] - {entries['filesystem'].description}"
+    )
+    if monty_enabled:
+        sandbox = f"- python_sandbox [python_sandbox] - {entries['python_sandbox'].description}"
+        assert blocks == [
+            f"{prefix}`code_mode` (use `search_tools()` and `describe_tool()`) "
+            f"or `mindroom-agent python` in the shell:\n{calculator}\n{filesystem}",
+            f"{prefix}`mindroom-agent` in the shell:\n{sandbox}",
+        ]
+    else:
+        assert blocks == [f"{prefix}`mindroom-agent` in the shell:\n{calculator}"]
+    assert not any(log["event"] == "code_mode_deferred_tools_unreachable" for log in logs)
+    assert _tool_output(provider) == "42.0"
+
+
+def test_mixed_route_nested_toolkit_partitions_functions_by_actual_route(
+    tmp_path: Path,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+) -> None:
+    """Mixed-route toolkits split functions across headings so no route advertises a rejected function."""
+    runtime = _helper_runtime(tmp_path, running_api)
+    desktop_desc = builtin_tool_registry().entries["desktop"].description
+    prefix = "Discover and call these toolkits only through "
+
+    def _route_blocks(tools: list[str | ToolConfigEntry], *, agent_cli_in_shell: bool) -> list[str]:
+        runtime.config.agents["helper"].tools = tools
+        build = agents.create_agent(
+            "helper",
+            runtime.config,
+            runtime.runtime_paths,
+            execution_identity=runtime.execution_identity,
+            knowledge=None,
+            model=turn_model(runtime.config, runtime.runtime_paths, "helper"),
+            provider=ScriptedModel([]),
+            plugins=config_plugins(runtime.config, runtime.runtime_paths),
+            agent_cli_in_shell=agent_cli_in_shell,
+        )
+        return [block for block in system_text(prompt_for_turn(build)).split("\n\n") if block.startswith(prefix)]
+
+    mixed_blocks = _route_blocks(
+        ["shell", "code_mode", ToolConfigEntry(name="desktop", defer="code_mode")],
+        agent_cli_in_shell=True,
+    )
+    assert mixed_blocks == [
+        f"{prefix}`code_mode` (use `search_tools()` and `describe_tool()`) "
+        f"or `mindroom-agent python` in the shell:\n"
+        "- desktop [desktop_read, desktop_control]",
+        f"{prefix}`mindroom-agent` in the shell:\n- desktop [run_desktop_shell]",
+    ]
+    assert "run locally approved shell commands" not in mixed_blocks[0]
+
+    monty_only_blocks = _route_blocks(
+        ["code_mode", ToolConfigEntry(name="desktop", defer="code_mode")],
+        agent_cli_in_shell=False,
+    )
+    assert monty_only_blocks == [
+        f"{prefix}`code_mode` (use `search_tools()` and `describe_tool()`):\n- desktop [desktop_read, desktop_control]",
+    ]
+    assert all("run_desktop_shell" not in block for block in monty_only_blocks)
+    assert all("run locally approved shell commands" not in block for block in monty_only_blocks)
+
+    cli_only_blocks = _route_blocks(
+        ["shell", ToolConfigEntry(name="desktop", defer="code_mode")],
+        agent_cli_in_shell=True,
+    )
+    assert cli_only_blocks == [
+        f"{prefix}`mindroom-agent` in the shell:\n"
+        f"- desktop [desktop_read, desktop_control, run_desktop_shell] - {desktop_desc}",
+    ]
+    assert "run locally approved shell commands" in cli_only_blocks[0]
 
 
 @pytest.mark.asyncio
@@ -133,7 +286,7 @@ async def test_a_shell_a_preset_brings_in_calls_the_preset_s_tools_through_mindr
 
     assert "done" in await _respond(runtime)
 
-    assert STANDARD_CLI_NOTE in str(provider.requests[0].messages)
+    assert STANDARD_CLI_NOTE in system_text(provider.requests[0].messages)
     output = _tool_output(provider)
     assert '"status":"completed"' in output.replace(" ", ""), output
     assert "missing_attachment_ids" in output, output
@@ -177,33 +330,247 @@ async def test_cli_calls_count_against_the_agent_s_configured_call_limit(
 
 
 @pytest.mark.asyncio
-async def test_nested_cli_shell_call_runs_inside_the_outer_window(
+@pytest.mark.parametrize("mode", ["minimal", "standard"])
+async def test_cli_secrets_are_masked_in_live_progress_results_and_trace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+    mode: Literal["minimal", "standard"],
+) -> None:
+    """A nested shell shares its parent's private window; neither can expose it to the model or room."""
+    runtime = _helper_runtime(tmp_path, running_api)
+    runtime.config.agents["helper"].tools = [ToolConfigEntry(name="shell"), ToolConfigEntry(name="file")]
+    provider = ScriptedProvider()
+    provider.install(monkeypatch)
+    # Include adjacent text that requires exact-value masking in addition to prefix-based presentation redaction.
+    probe = (
+        'printf "MINDROOM_AGENT_CLI_TOKEN=%s\\nMINDROOM_AGENT_CLI_WINDOW=%s\\n%s\\n%s\\nT%s\\nW%s\\n" '
+        '"$MINDROOM_AGENT_CLI_TOKEN" "$MINDROOM_AGENT_CLI_WINDOW" '
+        '"$MINDROOM_AGENT_CLI_TOKEN" "$MINDROOM_AGENT_CLI_WINDOW" '
+        '"$MINDROOM_AGENT_CLI_TOKEN" "$MINDROOM_AGENT_CLI_WINDOW"'
+    )
+    command = (
+        probe
+        + " | tee grant-probe.txt; sleep 1; "
+        + _call_and_wait(
+            "00000000-0000-4000-8000-000000000002",
+            "shell",
+            "run_shell_command",
+            {"args": f"{probe} > nested-probe.txt; {probe}; sleep 1"},
+        )
+    )
+    read: dict[str, object] = {"path": "grant-probe.txt"}
+    if mode == "minimal":
+        read_command = _call_and_wait(str(uuid4()), "file", "read_file", read)
+        provider.steps = [[("bash", {"command": command})], [("bash", {"command": read_command})], "done"]
+    else:
+        provider.steps = [[("run_shell_command", {"args": command})], [("read_file", read)], "done"]
+    ctx = replace(
+        _turn_context(),
+        agent_mode=mode,
+        run_id=None,
+        prompt="Probe shell output",
+        execution_identity=runtime.execution_identity,
+        supports_native_tool_approval=True,
+        show_tool_calls=True,
+    )
+    progress = []
+
+    async def tapped() -> AsyncIterator[ai.AIStreamChunk]:
+        async for chunk in ai.stream_agent_response(ctx, runtime.runtime_paths, runtime.config):
+            if isinstance(chunk, ToolProgress):
+                progress.append(chunk.text)
+            yield chunk
+
+    with tool_runtime_context(runtime):
+        _, trace = await collect_streamed_response_content(
+            tapped(),
+            presentation=CollectedStreamPresentation(show_tool_calls=True),
+        )
+
+    output = _tool_output(provider)
+    workspace = agent_workspace_root_path(runtime.runtime_paths.storage_root, "helper")
+    written = (workspace / "grant-probe.txt").read_text()
+    assert (workspace / "nested-probe.txt").read_text() == written
+    token, window = written.splitlines()[2:4]
+    assert token.startswith("mrcli_")
+    assert window.startswith("mrwin_")
+    [receipt, *_] = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
+    assert receipt["status"] == "completed"
+    assert (
+        receipt["parent_bash_call_id"] == "provider-1-0"
+        if mode == "minimal"
+        else receipt["parent_bash_call_id"].startswith("native-")
+    )
+    room = str(build_tool_trace_content(trace))
+    assert "'result_preview':" in room
+    for surface in (
+        output,
+        receipt["outcome"],
+        receipt["progress"],
+        _tool_outputs(provider, 2)[-1],
+        "\n".join(progress),
+        room,
+    ):
+        assert f"W{REDACTED}" in surface
+        assert token not in surface
+        assert window not in surface
+
+
+@pytest.mark.asyncio
+async def test_nested_shell_exception_is_masked_before_the_cli_receipt_and_call_record(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
 ) -> None:
-    """A shell call made through the CLI runs in the outer command's window, without waiting for it."""
+    """A launch error with a secret becomes a safe failure before reaching callers and records."""
     runtime = _helper_runtime(tmp_path, running_api)
+    provider = ScriptedProvider(steps=[[("run_shell_command", {"args": "outer"})], "done"])
+    provider.install(monkeypatch)
+    call_id = uuid4()
+    secrets_seen: list[str] = []
+    receipts: list[dict[str, object]] = []
+
+    class ShellLaunchError(RuntimeError):
+        def __init__(self, detail: str) -> None:
+            super().__init__(detail)
+            self.detail = detail
+
+        def __str__(self) -> str:
+            return self.detail
+
+    async def run_shell_command(args: str) -> str:
+        shell_env = current_agent_cli_shell_env()
+        assert shell_env is not None
+        assert shell_env.window is not None
+        if args == "inner":
+            secrets_seen.extend((shell_env.token, shell_env.window))
+            detail = f"launch failed: T{shell_env.token}/W{shell_env.window}"
+            raise ShellLaunchError(detail)
+        owner = shell_cli_owner(running_api)
+        await owner.operation(
+            ToolCallOperation(
+                operation="tools.call",
+                call_id=call_id,
+                toolkit="shell",
+                function="run_shell_command",
+                arguments={"args": "inner"},
+            ),
+            window=shell_env.window,
+        )
+        receipt = await settled_receipt(owner, str(call_id))
+        receipts.append(receipt)
+        return str(receipt["outcome"])
+
+    install_scripted_shell(monkeypatch, run_shell_command)
+    await _respond(runtime)
+
+    [receipt] = receipts
+    expected = f"launch failed: T{REDACTED}/W{REDACTED}"
+    assert (receipt["status"], receipt["outcome"]) == ("failed", expected)
+    assert _tool_output(provider) == expected
+    flush_tool_call_logs()
+    path = runtime.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
+    [record] = [json.loads(line) for line in path.read_text().splitlines()]
+    assert (record["error_type"], record["error_message"]) == ("RuntimeError", expected)
+    assert not any(secret in record["traceback"] for secret in secrets_seen)
+
+
+@pytest.mark.asyncio
+async def test_a_backgrounded_native_shell_masks_cli_secrets_in_job_handle_and_results(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+) -> None:
+    """The managed job reporter sees masked progress before the caller stops waiting for it."""
+    runtime = _helper_runtime(tmp_path, running_api)
+    runtime.config.background_tool_jobs = BackgroundToolJobsConfig(enabled=True)
     provider = ScriptedProvider()
     provider.install(monkeypatch)
-    command = "echo OUTER=$MINDROOM_AGENT_CLI_WINDOW; " + _call_and_wait(
-        "00000000-0000-4000-8000-000000000002",
-        "shell",
-        "run_shell_command",
-        {"args": "echo NESTED=$MINDROOM_AGENT_CLI_WINDOW"},
+    provider.steps = [
+        [
+            (
+                "run_shell_command",
+                {
+                    "args": 'printf "T%s\\nW%s\\n" "$MINDROOM_AGENT_CLI_TOKEN" "$MINDROOM_AGENT_CLI_WINDOW" | tee grant-probe.txt; '
+                    "while [ ! -f release-shell ]; do sleep 0.1; done",
+                    "background_after": 1.5,
+                },
+            ),
+        ],
+    ]
+    workspace = agent_workspace_root_path(runtime.runtime_paths.storage_root, "helper")
+    release = workspace / "release-shell"
+    ctx = replace(
+        _turn_context(),
+        run_id=None,
+        prompt="Probe job progress",
+        execution_identity=runtime.execution_identity,
+        supports_native_tool_approval=True,
     )
-    provider.steps = [[("run_shell_command", {"args": command})], "done"]
+    jobs = await tool_job_runtime(tmp_path)
+    finished_calls = []
+    try:
+        with tool_runtime_context(runtime), background_runtime_scope(runtime.runtime_paths, jobs):
+            async for event in ai.stream_agent_response(ctx, runtime.runtime_paths, runtime.config):
+                if not isinstance(event, ToolCompleted):
+                    continue
+                finished_calls.append(str(event.call.result))
+                if event.call.tool_name == "run_shell_command":
+                    job_id = json.loads(finished_calls[-1])["job_id"]
+                    provider.steps.extend(
+                        [[("job", {"action": "list"})], [("job", {"action": "wait", "job_id": job_id})], "done"],
+                    )
+                elif len(finished_calls) == 2:
+                    release.touch()
+    finally:
+        await jobs.shutdown()
 
-    async with asyncio.timeout(60):
-        assert "done" in await _respond(runtime)
+    handle, listing, result = finished_calls
+    token, window = (workspace / "grant-probe.txt").read_text().splitlines()
+    assert json.loads(handle)["progress"] == json.loads(listing)[0]["progress"]
+    for surface in (handle, listing, result):
+        assert f"T{REDACTED}" in surface
+        assert f"W{REDACTED}" in surface
+        assert token not in surface
+        assert window not in surface
 
-    output = _tool_output(provider)
-    assert '"status":"completed"' in output.replace(" ", ""), output
-    outer = re.search(r"OUTER=(native-[0-9a-f]{32})", output)
-    nested = re.search(r"NESTED=(native-[0-9a-f]{32})", output)
-    assert outer is not None, output
-    assert nested is not None, output
-    assert nested.group(1) == outer.group(1)
+
+@pytest.mark.asyncio
+async def test_minimal_bash_runs_provider_batch_in_planned_stages(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+) -> None:
+    """The minimal projection plans provider-facing Bash calls, not the shell entrypoints that run them."""
+    runtime = _helper_runtime(tmp_path, running_api)
+    planned: list[list[str]] = []
+    executed: list[str] = []
+
+    @hook(EVENT_TOOL_BEFORE_BATCH, agents=("helper",))
+    async def plan(ctx: ToolBeforeBatchContext) -> None:
+        assert (ctx.room_id, ctx.thread_id, ctx.requester_id) == (
+            runtime.room_id,
+            runtime.resolved_thread_id,
+            runtime.requester_id,
+        )
+        planned.append([call.tool_name for call in ctx.calls])
+        ctx.calls[0].set_stage(1)
+
+    async def run_shell_command(args: str) -> str:
+        executed.append(args)
+        return args
+
+    plugins = publish_hook_plugin(runtime.config, runtime.runtime_paths, "bash-planner", [plan])
+    runtime = replace(runtime, plugins=plugins, hooks=HookBindings(registry=plugins.hooks))
+    install_scripted_shell(monkeypatch, run_shell_command)
+    provider = ScriptedProvider(steps=[[("bash", {"command": "later"}), ("bash", {"command": "first"})], "done"])
+    provider.install(monkeypatch)
+
+    assert "done" in await _respond(runtime, agent_mode="minimal")
+    assert planned == [["bash", "bash"]]
+    assert executed == ["first", "later"]
+    assert _tool_outputs(provider) == ["later", "first"]
 
 
 @pytest.mark.asyncio
@@ -307,14 +674,64 @@ async def test_approval_gated_tools_stay_native_only(
     assert '"function":"calculate"' not in listing, listing
 
 
+@pytest.mark.asyncio
+async def test_code_mode_stays_native_only_in_standard_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+) -> None:
+    """The standard shell's CLI catalog keeps ordinary tools but not native Code Mode."""
+    runtime = _helper_runtime(tmp_path, running_api)
+    runtime.config.agents["helper"].tools.append(ToolConfigEntry(name="code_mode"))
+    provider = ScriptedProvider(steps=[[("run_shell_command", {"args": "mindroom-agent tools list"})], "done"])
+    provider.install(monkeypatch)
+
+    assert "done" in await _respond(runtime)
+
+    assert "code_mode" in offered_tools(provider.requests[0])
+    listing = _tool_output(provider).replace(" ", "")
+    assert '"function":"calculate"' in listing, listing
+    assert '"toolkit":"code_mode"' not in listing, listing
+
+
+@pytest.mark.asyncio
+async def test_the_builtin_completion_tool_is_native_only_not_callable_via_the_shell(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+) -> None:
+    """A failed nested call does not satisfy the goal; the run can still complete it natively."""
+    runtime = _helper_runtime(tmp_path, running_api)
+    runtime.config.agents["helper"].max_tool_calls_per_turn = 6
+    provider = ScriptedProvider(
+        steps=[
+            [("run_shell_command", {"args": "mindroom-agent tools list"})],
+            [("run_shell_command", {"args": "mindroom-agent tools call agent complete_goal '{}'"})],
+            "Checking.",
+            [("complete_goal", {})],
+            "Done.",
+        ],
+    )
+    provider.install(monkeypatch)
+
+    assert "Done." in await _respond(runtime, owner_run=OwnerRun(OwnerRunOption.GOAL, "$goal"))
+    assert len(provider.requests) == 5
+    assert "complete_goal" in offered_tools(provider.requests[0])
+    listing, refused = _tool_outputs(provider, request=2)
+    assert '"function":"calculate"' in listing.replace(" ", ""), listing
+    assert "complete_goal" not in listing
+    assert "No toolkit 'agent'" in refused or "Toolkit 'agent' has no function 'complete_goal'" in refused
+    assert is_continuation_notice(provider.requests[3].messages[-1])
+
+
 def test_the_model_switch_is_not_offered_to_the_cli() -> None:
     """A switch for the current response stops the run, which a call a shell command makes cannot do."""
-    assert not _cli_callable(toolkit_offers(ThreadModelTools(), "thread_model"))
+    assert not cli_callable(toolkit_offers(ThreadModelTools(), "thread_model"))
 
 
 def test_the_job_controls_are_not_offered_to_the_cli(tmp_path: Path) -> None:
     """A job read through the CLI is never saved as the reply's own call, so the reply reads its jobs directly."""
-    assert not _cli_callable(toolkit_offers(JobTools(test_runtime_paths(tmp_path)), "job"))
+    assert not cli_callable(toolkit_offers(JobTools(test_runtime_paths(tmp_path)), "job"))
 
 
 def test_a_subagent_call_is_not_offered_to_the_cli() -> None:
@@ -325,8 +742,8 @@ def test_a_subagent_call_is_not_offered_to_the_cli() -> None:
 
     function = replace(adapt_callable(run_subagent), registered_toolkit="delegate")
 
-    assert not _cli_callable(function)
-    assert _cli_callable(replace(function, registered_toolkit="research"))
+    assert not cli_callable(function)
+    assert cli_callable(replace(function, registered_toolkit="research"))
 
 
 @pytest.mark.parametrize("gate", list(ToolGate))
@@ -338,14 +755,14 @@ def test_a_function_whose_calls_wait_is_not_offered_to_the_cli(gate: ToolGate) -
 
     function = adapt_callable(lookup)
 
-    assert _cli_callable(function)
-    assert not _cli_callable(replace(function, gate=gate))
+    assert cli_callable(function)
+    assert not cli_callable(replace(function, gate=gate))
 
 
 @pytest.mark.parametrize("jobs", [False, True], ids=["paused-run", "job-approval"])
 def test_a_shell_that_needs_approval_gets_the_cli_only_as_a_job(tmp_path: Path, *, jobs: bool) -> None:
     """A paused run resumes later without this response's CLI; a job asks first and then runs with it."""
-    runtime = _helper_runtime(tmp_path, registry=SimpleNamespace())
+    runtime = _helper_runtime(tmp_path)
     runtime.config.tool_approval = ToolApprovalConfig(
         rules=[ApprovalRuleConfig(match="run_shell_command", action="require_approval")],
     )
@@ -374,7 +791,7 @@ def test_a_shell_that_needs_approval_gets_the_cli_only_as_a_job(tmp_path: Path, 
 @pytest.mark.parametrize("managed", [False, True], ids=["excluded-shell", "managed-shell"])
 def test_a_shell_gets_the_cli_whether_or_not_it_runs_as_a_job(tmp_path: Path, *, managed: bool) -> None:
     """A shell job keeps its reply's CLI until the job settles, so both kinds of shell get it."""
-    runtime = _helper_runtime(tmp_path, registry=SimpleNamespace())
+    runtime = _helper_runtime(tmp_path)
     runtime.config.background_tool_jobs = BackgroundToolJobsConfig(
         enabled=True,
         exclude_toolkits=[] if managed else ["shell"],
@@ -399,8 +816,55 @@ def test_a_shell_gets_the_cli_whether_or_not_it_runs_as_a_job(tmp_path: Path, *,
 
 
 @pytest.mark.parametrize(
-    ("channel", "api_running", "response_turn"),
-    [("matrix", False, True), ("openai_compat", True, True), ("matrix", True, False), ("matrix", True, True)],
+    ("toolkit", "function_name", "prompt_name"),
+    [
+        ("temporary_secrets", "request_temporary_secret", "TEMPORARY_SECRETS_PROMPT"),
+        ("egress_credentials", "request_secret", "EGRESS_CREDENTIALS_PROMPT"),
+    ],
+)
+@pytest.mark.parametrize("cli_shell", [False, True], ids=["no-cli", "cli"])
+def test_code_mode_only_secret_cards_keep_safety_guidance_when_reachable_through_cli(
+    tmp_path: Path,
+    toolkit: str,
+    function_name: str,
+    prompt_name: str,
+    *,
+    cli_shell: bool,
+) -> None:
+    """Secret-card prompts follow shell reachability without exposing the toolkit's schemas."""
+    runtime = _helper_runtime(tmp_path)
+    config, paths = runtime.config, runtime.runtime_paths
+    config.agents["helper"].tools = ["shell", {toolkit: {"defer": "code_mode"}}]
+    set_api_server_address("127.0.0.1", 8765)
+    try:
+        agent = agents.create_agent(
+            "helper",
+            config,
+            paths,
+            runtime.execution_identity,
+            agent_cli_in_shell=cli_shell,
+            knowledge=None,
+            model=turn_model(config, paths, "helper"),
+            plugins=config_plugins(config, paths),
+        )
+    finally:
+        clear_api_server_address()
+
+    assert agent.surface.cli_shell is cli_shell
+    assert cli_callable(agent.spec.functions[function_name])
+    assert all(function.registered_toolkit != toolkit for function in agent.spec.model_functions.values())
+    assert (config.get_prompt(prompt_name) in system_text(prompt_for_turn(agent))) is cli_shell
+
+
+@pytest.mark.parametrize(
+    ("channel", "api_running", "response_turn", "hidden_shell"),
+    [
+        ("matrix", False, True, False),
+        ("openai_compat", True, True, False),
+        ("matrix", True, False, False),
+        ("matrix", True, True, False),
+        ("matrix", True, True, True),
+    ],
 )
 def test_cli_shell_agent_needs_a_matrix_response_turn_and_the_running_api(
     tmp_path: Path,
@@ -408,9 +872,12 @@ def test_cli_shell_agent_needs_a_matrix_response_turn_and_the_running_api(
     *,
     api_running: bool,
     response_turn: bool,
+    hidden_shell: bool,
 ) -> None:
-    """Without the API server, outside Matrix, or outside a response turn (teams, calls), there is no CLI or note."""
-    runtime = _helper_runtime(tmp_path, registry=SimpleNamespace())
+    """A hidden shell, missing API server, or non-Matrix response cannot offer a standard CLI window."""
+    runtime = _helper_runtime(tmp_path)
+    if hidden_shell:
+        runtime.config.agents["helper"].tools = [{"shell": {"defer": "code_mode"}}, "calculator"]
     identity = replace(runtime.execution_identity, channel=channel)
     if api_running:
         set_api_server_address("127.0.0.1", 8765)
@@ -428,35 +895,211 @@ def test_cli_shell_agent_needs_a_matrix_response_turn_and_the_running_api(
     finally:
         clear_api_server_address()
 
-    eligible = channel == "matrix" and api_running and response_turn
+    eligible = channel == "matrix" and api_running and response_turn and not hidden_shell
     assert agent.surface.cli_shell is eligible
     assert (STANDARD_CLI_NOTE in agent.prompt.instructions) is eligible
+    assert ("run_shell_command" in agent.spec.model_functions) is not hidden_shell
 
 
-def test_a_subagent_gets_no_cli_of_its_own_or_its_callers(tmp_path: Path) -> None:
-    """A standard subagent's shell runs as a plain shell, never inside its caller's CLI window or grant."""
-    runtime = _helper_runtime(tmp_path, registry=SimpleNamespace())
-    set_api_server_address("127.0.0.1", 8765)
-    try:
-        agent = agents.create_agent(
-            "helper",
-            runtime.config,
-            runtime.runtime_paths,
-            runtime.execution_identity,
-            agent_cli_in_shell=True,
-            delegation_depth=1,
-            knowledge=None,
-            model=turn_model(runtime.config, runtime.runtime_paths, "helper"),
-            plugins=config_plugins(runtime.config, runtime.runtime_paths),
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_team_only_workflow_child_runs_shell_without_code_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+) -> None:
+    """The team's grant lets the workflow run the member's own copy, not advertise direct CLI authorization."""
+    runtime = _helper_runtime(tmp_path)
+    runtime = replace(
+        runtime,
+        transport_agent_name="crew",
+        orchestrator=SimpleNamespace(
+            config=runtime.config,
+            agent_cli_registry=running_api,
+            budgets=None,
+            agent_bots={},
+            workflow_engine=None,
+        ),
+    )
+    config, paths, owner = runtime.config, runtime.runtime_paths, runtime.execution_identity
+    config.agents["helper"].tools.append(ToolConfigEntry(name="workflow"))
+    config.teams["crew"] = TeamConfig(display_name="Crew", role="Answers together.", agents=["helper"])
+    with_responder_access(config, "crew", users=[runtime.requester_id])
+    with_responder_access(config, "helper", users=["@someone-else:example.test"])
+    persist_entity_accounts(config, paths)
+    for responder, allowed in (("crew", True), ("helper", False)):
+        actual = is_sender_allowed_for_responder(
+            runtime.requester_id,
+            responder,
+            runtime.room_id,
+            config,
+            paths,
+            runtime.require_agent_reply_memberships(),
         )
-    finally:
-        clear_api_server_address()
+        assert actual is allowed
 
-    assert not agent.surface.cli_shell
-    assert STANDARD_CLI_NOTE not in agent.prompt.instructions
-    shell = next(toolkit for toolkit in agent.spec.toolkits if toolkit.name == "shell_tools")
-    run = next(function for function in shell.functions if function.name == "run_shell_command").entrypoint
-    assert run.__code__.co_name != "windowed"
+    child = prepare_child_turn(
+        "helper",
+        "helper",
+        "Check shell availability",
+        owner=owner,
+        config=config,
+        runtime_paths=paths,
+        depth=0,
+        budget_monitor=None,
+        model=None,
+        agent_mode="standard",
+        previous=None,
+        persona=None,
+    )
+    child.workflow_run_id, child.workflow_node_key, child.workflow_generation = "wf-" + "a" * 32, "@0", 1
+    provider = ScriptedProvider(
+        steps=[[("run_shell_command", {"args": 'echo "cli=${MINDROOM_AGENT_CLI_WINDOW:-disabled}"'})], "child done"],
+    )
+    provider.install(monkeypatch)
+    with tool_runtime_context(runtime):
+        result = await run_direct_child_turn(
+            child,
+            owner=owner,
+            parent_run_id=None,
+            config=config,
+            runtime_paths=paths,
+            refresh_scheduler=None,
+            run_child=ai.run_delegated_child_response,
+        )
+
+    assert "child done" in result.text, result.text
+    assert "run_shell_command" in offered_tools(provider.requests[0])
+    assert STANDARD_CLI_NOTE not in system_text(provider.requests[0].messages)
+    assert "cli=disabled" in _tool_output(provider)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("parent_mode", "cancel"),
+    [("standard", False), ("standard", True), ("minimal", False)],
+    ids=["standard-parent", "parent-cancelled", "minimal-parent"],
+)
+async def test_subagent_shell_gets_its_own_cli_and_closes_with_its_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+    parent_mode: Literal["standard", "minimal"],
+    *,
+    cancel: bool,
+) -> None:
+    """The child calls a tool under its own grant, which cannot outlive the parent."""
+    runtime = _helper_runtime(tmp_path, running_api)
+    runtime.config.agents["helper"].delegate_to = ["code"]
+    runtime.config.agents["code"] = AgentConfig(display_name="Code", tools=["shell", "calculator"])
+    with_responder_access(runtime.config, "code", users=[runtime.requester_id])
+    persist_entity_accounts(runtime.config, runtime.runtime_paths)
+    running, stopped = asyncio.Event(), asyncio.Event()
+
+    async def lookup() -> str:
+        lifetime = current_cli_lifetime()
+        assert lifetime is not None
+        assert lifetime.owner is not None
+        assert lifetime.owner.owner.execution_identity.agent_name == "code"
+        assert {owner.owner.execution_identity.agent_name for owner in running_api._owners} == {"helper", "code"}
+        running.set()
+        try:
+            if cancel:
+                await asyncio.Event().wait()
+            return "from the child"
+        finally:
+            stopped.set()
+
+    original = get_tool_by_name
+
+    def build(name: str, *args: object, **kwargs: object) -> object:
+        if name != "calculator":
+            return original(name, *args, **kwargs)
+        return Toolkit(name="calculator", tools=[lookup])
+
+    monkeypatch.setattr(toolkit_builder, "get_tool_by_name", build)
+    command = _call_and_wait("00000000-0000-4000-8000-000000000020", "calculator", "lookup", {})
+    child = ScriptedProvider(steps=[[("run_shell_command", {"args": command})], "child done"])
+    delegation = {"agent_name": "code", "task": "work", "title": "Read child report"}
+    parent_call = ("run_subagent", delegation)
+    if parent_mode == "minimal":
+        parent_call = (
+            "bash",
+            {"command": _call_and_wait("00000000-0000-4000-8000-000000000021", "delegate", "run_subagent", delegation)},
+        )
+    parent = ScriptedProvider(steps=[[parent_call], "parent done"])
+    ScriptedAgents({"helper": parent, "code": child}).install(monkeypatch)
+
+    async with asyncio.timeout(20):
+        if cancel:
+            task = asyncio.create_task(_respond(runtime, agent_mode=parent_mode))
+            try:
+                await running.wait()
+            finally:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+        else:
+            assert "parent done" in await _respond(runtime, agent_mode=parent_mode)
+            parent_result = _tool_output(parent)
+            assert "child done" in parent_result, parent_result
+            assert "from the child" in _tool_output(child)
+    assert STANDARD_CLI_NOTE in system_text(child.requests[0].messages)
+    assert stopped.is_set()
+    assert not running_api._owners
+
+
+@pytest.mark.asyncio
+async def test_minimal_subagent_can_delegate_to_a_standard_grandchild_with_its_own_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+) -> None:
+    """The goal stays with the root; its minimal child delegates directly to a grandchild with a fresh grant."""
+    runtime = _helper_runtime(tmp_path, running_api)
+    runtime.config.agents["helper"].tools = ["shell"]
+    runtime.config.agents["helper"].max_tool_calls_per_turn = 6
+    runtime.config.agents["helper"].delegate_to = ["middle"]
+    runtime.config.agents["middle"] = AgentConfig(display_name="Middle", tools=["shell"], delegate_to=["code"])
+    runtime.config.agents["code"] = AgentConfig(display_name="Code", tools=["shell", "calculator"])
+    for name in ("middle", "code"):
+        with_responder_access(runtime.config, name, users=[runtime.requester_id])
+    persist_entity_accounts(runtime.config, runtime.runtime_paths)
+    start_middle = {"agent_name": "middle", "title": "Delegate through Bash", "task": "work", "minimal": True}
+    root = ScriptedProvider(steps=[[("run_subagent", start_middle)], [("complete_goal", {})], "root done"])
+    delegate = _call_and_wait(
+        "00000000-0000-4000-8000-000000000030",
+        "delegate",
+        "run_subagent",
+        {"agent_name": "code", "title": "Calculate through Bash", "task": "work"},
+    )
+    middle = ScriptedProvider(steps=[[("bash", {"command": delegate})], "middle done"])
+    calculate = _call_and_wait(
+        "00000000-0000-4000-8000-000000000031",
+        "calculator",
+        "calculate",
+        {"action": "add", "a": 17, "b": 20},
+    )
+    grandchild = ScriptedProvider(steps=[[("run_shell_command", {"args": calculate})], "grandchild done"])
+    ScriptedAgents({"helper": root, "middle": middle, "code": grandchild}).install(monkeypatch)
+
+    async with asyncio.timeout(20):
+        assert "root done" in await _respond(runtime, owner_run=OwnerRun(OwnerRunOption.GOAL, "$goal"))
+    first, completing, _final = root.requests
+    assert "complete_goal" in offered_tools(first)
+    assert "complete_goal" in offered_tools(completing)
+    assert GOAL_INSTRUCTIONS in goal_context(first.messages)
+    for provider in (middle, grandchild):
+        assert "complete_goal" not in offered_tools(provider.requests[0])
+        assert GOAL_INSTRUCTIONS not in goal_context(provider.requests[0].messages)
+    assert "middle done" in _tool_output(root)
+    assert "grandchild done" in _tool_output(middle)
+    output = _tool_output(grandchild)
+    receipts = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
+    assert receipts, output
+    assert receipts[-1].get("status") == "completed", output
+    assert "37" in str(receipts[-1]["outcome"]), output
+    assert not running_api._owners
 
 
 @pytest.mark.asyncio
@@ -467,8 +1110,6 @@ async def test_cli_calls_share_state_with_the_run_a_subagent_result_continues(
 ) -> None:
     """After a subagent returns, CLI calls from the continued run's shell share that run's state with its native calls."""
     runtime = _helper_runtime(tmp_path, running_api)
-    # Delegation reads the managed runtime's spend monitor, which this harness leaves out.
-    runtime = replace(runtime, orchestrator=SimpleNamespace(agent_cli_registry=running_api, budgets=None))
     runtime.config.agents["helper"].delegate_to = ["code"]
     runtime.config.agents["code"] = AgentConfig(display_name="Code")
     with_responder_access(runtime.config, "code", users=[runtime.requester_id])
@@ -485,7 +1126,7 @@ async def test_cli_calls_share_state_with_the_run_a_subagent_result_continues(
         assert call is not None
         return f"recalled:{call.session_state.get('remembered')}"
 
-    original = toolkit_builder.get_tool_by_name
+    original = get_tool_by_name
 
     def build(name: str, *args: object, **kwargs: object) -> object:
         if name != "calculator":
@@ -533,7 +1174,7 @@ async def test_a_timer_cancelled_during_a_reply_does_not_keep_its_agent_alive(
         timers.append(timer)
         return "waited"
 
-    original = toolkit_builder.get_tool_by_name
+    original = get_tool_by_name
 
     def build(name: str, *args: object, **kwargs: object) -> object:
         if name != "calculator":

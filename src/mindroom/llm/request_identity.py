@@ -1,10 +1,10 @@
 """Identify what a model request holds before each of its messages, so an answer records which request it answered.
 
-A request's identity before message ``i`` digests the route's context key (``ModelProvider.context_key``: the model,
-its endpoint, and what the route renders besides the messages) and each message before ``i``: its fields a route can
-send, and the content of its media rather than their references. A queued-message notice adds nothing, since a reply
-only removes one, or moves it last, after the request that held it. An answer whose request held a URL media item, or
-a local file that is gone, has no identity from that message on: its content can change between requests unseen.
+A request's identity before message ``i`` digests the route's context key (``ModelProvider.context_key``: the cache
+route and what it renders besides the messages) and each message before ``i``: its fields a route can send, and the
+content of its media rather than their references. A queued-message notice adds nothing, since a reply only removes
+one, or moves it last, after the request that held it. An unknown context has no identities; a URL media item or a
+local file that is gone makes identities unknown from that message on.
 """
 
 from __future__ import annotations
@@ -12,30 +12,70 @@ from __future__ import annotations
 import hashlib
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
-from mindroom.llm.messages import EMPTY_META, is_queued_notice_message, media_items, stable_serialize
+from mindroom.llm.message_meta import EMPTY_META
+from mindroom.llm.messages import is_queued_notice_message, media_items, stable_serialize
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Sequence
 
     from mindroom.llm.media import Audio, File, Image, Video
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider, ModelRequest
 
-__all__ = ["cache_routing_digest", "message_digest", "request_prefixes"]
+__all__ = [
+    "is_v2_stamp",
+    "message_digest",
+    "plain_context_key",
+    "request_prefixes",
+    "v2_digest",
+    "wire_context_key",
+]
+
+_STAMP_VERSION = "v2:"
 
 # The message fields no route sends.
 _UNSENT_FIELDS = frozenset({"id", "created_at", "from_history", "metrics"})
 
 
-def cache_routing_digest(model_params: Mapping[str, Any]) -> str | None:
-    """Return the SHA-256 hex digest of ``(prompt_cache_key, session_id)`` when either is set, else ``None``."""
-    key = model_params.get("prompt_cache_key")
-    session_id = model_params.get("session_id")
-    if key is None and session_id is None:
-        return None
-    return hashlib.sha256(stable_serialize([key, session_id]).encode("utf-8", "surrogatepass")).hexdigest()
+def v2_digest(payload: object) -> str:
+    """Fingerprint a stably serialized payload with the wire-derived stamp version."""
+    return _STAMP_VERSION + hashlib.sha256(stable_serialize(payload).encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def is_v2_stamp(stamp: str | None) -> bool:
+    """Whether the stamp was written with the wire-derived format."""
+    return stamp is not None and stamp.startswith(_STAMP_VERSION)
+
+
+def wire_context_key(
+    *,
+    cache_route_key: str,
+    body: object,
+    request: ModelRequest,
+    flags: Sequence[object] = (),
+) -> str:
+    """Fingerprint a message-free wire body and the inputs that affect how it renders messages or loads tools."""
+    deferred = [
+        [tool.name, tool.description, tool.parameters, tool.strict]
+        for tool in request.tools
+        if tool.name in request.deferred_tools.names
+    ]
+    return v2_digest([cache_route_key, body, list(flags), deferred, request.deferred_tools.portable])
+
+
+def plain_context_key(cache_route_key: str, request: ModelRequest, *, flags: Sequence[object] = ()) -> str:
+    """Fingerprint typed tools and the output schema for routes without a wire body."""
+    body = {
+        "tools": [
+            (tool.name, tool.description, dict(tool.parameters), tool.strict)
+            for tool in request.tools
+            if tool.name not in request.deferred_tools.names
+        ],
+        "output_schema": request.output_schema.model_json_schema() if request.output_schema else None,
+    }
+    return wire_context_key(cache_route_key=cache_route_key, body=body, request=request, flags=flags)
 
 
 def request_prefixes(
@@ -46,17 +86,21 @@ def request_prefixes(
 ) -> list[str | None]:
     """Return, for each index ``i`` up to ``len(request.messages)``, the identity of what precedes message ``i``.
 
-    None from the first message that has no identity on. ``count_queued_notices`` includes notices by their text.
+    None for an unknown context or once the prefix includes an unknown message. ``count_queued_notices`` includes
+    notices by their text.
     """
-    digest = hashlib.sha256(model.context_key(request).encode())
-    identities: list[str | None] = [digest.hexdigest()]
+    key = model.context_key(request)
+    if key is None:
+        return [None] * (len(request.messages) + 1)
+    digest = hashlib.sha256(key.encode())
+    identities: list[str | None] = [_STAMP_VERSION + digest.hexdigest()]
     for message in request.messages:
         piece = None if identities[-1] is None else message_digest(message, count_queued_notices=count_queued_notices)
         if piece is None:
             identities.append(None)
             continue
         digest.update(piece)
-        identities.append(digest.hexdigest())
+        identities.append(_STAMP_VERSION + digest.hexdigest())
     return identities
 
 

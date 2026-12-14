@@ -2,12 +2,23 @@
 
 from __future__ import annotations
 
+__all__ = [
+    "CONSOLIDATED_APPROVAL_ONLY_ACTIONS",
+    "RETIRED_CONSOLIDATED_ACTIONS",
+    "RETIRED_CONSOLIDATED_FUNCTIONS",
+    "RETIRED_SPLIT_FUNCTIONS",
+    "SINGLE_VERB_RENAMED_TARGETS",
+    "SPLIT_APPROVAL_ONLY_FUNCTIONS",
+    "STRICT_WILDCARD_SCRIPT_RENAMES",
+    "STRICT_WILDCARD_SCRIPT_TOOLKITS",
+]
+
 # LEGACY_COMPAT: Retired individual functions of consolidated toolkits.
 # Legacy format: scheduler, searxng, memory, todo, Wave 2 native toolkits (calculator, duckduckgo, googlesearch,
 #   serper, youtube), Wave 3b native toolkits (gmail, google_calendar, github, google_drive, google_sheets,
 #   homeassistant), Wave 4 native toolkits (exa, trafilatura, brightdata, oxylabs, browserbase, spider), Wave 5 native
 #   toolkits (file_generation, visualization, unsplash), Wave 6 native toolkits (csv, duckdb, sql, postgres, redshift,
-#   neo4j, yfinance, openbb, financial_datasets_api, openweather, docker, e2b, daytona), Wave 7 comms toolkits (email,
+#   neo4j, yfinance, financial_datasets_api, openweather, docker, e2b, daytona), Wave 7 comms toolkits (email,
 #   twilio, discord, telegram, whatsapp, webex, zoom, x), Wave 8 native toolkits (linear, notion, todoist, clickup,
 #   trello, bitbucket, cal_com, shopify, spotify, reddit, google_maps, brandfetch, mem0, zep), Microsoft 365 toolkits
 #   (outlook_mail, outlook_calendar, microsoft_teams, microsoft_files, microsoft_sharepoint, microsoft_onenote,
@@ -339,13 +350,6 @@ _CONSOLIDATED_TOOLKIT_RENAMES: dict[str, dict[str, str]] = {
         "get_company_news": "yfinance_get",
         "get_technical_indicators": "yfinance_get",
         "get_historical_stock_prices": "yfinance_get",
-    },
-    "openbb": {
-        "get_stock_price": "openbb_get",
-        "search_company_symbol": "openbb_get",
-        "get_company_news": "openbb_get",
-        "get_company_profile": "openbb_get",
-        "get_price_targets": "openbb_get",
     },
     "financial_datasets_api": {
         "get_income_statements": "financial_datasets_financials",
@@ -1071,6 +1075,53 @@ RETIRED_CONSOLIDATED_FUNCTIONS: dict[str, dict[str, str]] = _merge_toolkit_renam
     _CONSOLIDATED_TOOLKIT_RENAMES,
     _NORMALIZED_INTEGRATION_RENAMES,
 )
+
+# LEGACY_COMPAT: Fixed action values for standalone function renames after argument filters shipped.
+# Legacy format: The old function had no `action` argument; the replacement requires it.
+# Last legacy release: v2026.11.665 (Atlassian/Slack) and v2026.11.675 (the small-toolkit consolidation).
+# Handling: Compare old rules with `action` absent and new rules with the mapped value known.
+# Coverage: tests/test_tool_approval_grants.py::test_consolidation_compares_approval_filters_for_the_mapped_action,
+#   tests/test_tool_approval_grants.py::test_prefixed_atlassian_connection_grants_and_fail_closed_migrations.
+RETIRED_CONSOLIDATED_ACTIONS: dict[tuple[str, str], str] = {
+    ("jira_search_issues", "jira_read"): "search",
+    ("jira_get_issue", "jira_read"): "get",
+    ("jira_create_issue", "jira_write"): "create",
+    ("jira_update_issue", "jira_write"): "update",
+    ("jira_add_comment", "jira_write"): "comment",
+    ("jira_transition_issue", "jira_write"): "transition",
+    ("confluence_search", "confluence_read"): "search",
+    ("confluence_get_page", "confluence_read"): "get",
+    ("confluence_list_attachments", "confluence_read"): "list_attachments",
+    ("confluence_download_attachment", "confluence_read"): "download_attachment",
+    ("confluence_create_page", "confluence_write"): "create",
+    ("confluence_update_page", "confluence_write"): "update",
+    ("confluence_add_comment", "confluence_write"): "comment",
+    ("slack_search", "slack_read"): "search",
+    ("slack_recent", "slack_read"): "recent",
+    ("slack_download", "slack_read"): "download",
+    ("slack_post", "slack_send"): "post",
+    ("slack_upload", "slack_send"): "upload",
+    ("slack_edit", "slack_manage"): "edit",
+    ("slack_delete", "slack_manage"): "delete",
+    ("slack_react", "slack_manage"): "react",
+    ("snooze_thread", "thread_snooze"): "snooze",
+    ("unsnooze_thread", "thread_snooze"): "unsnooze",
+    ("resolve_thread", "thread_resolution"): "resolve",
+    ("reopen_thread", "thread_resolution"): "reopen",
+    ("scrape_webpage", "serper"): "scrape",
+    ("get_top_hackernews_stories", "hackernews"): "top_stories",
+    ("get_user_details", "hackernews"): "user",
+    ("list_tables", "google_bigquery_inspect"): "list_tables",
+    ("describe_table", "google_bigquery_inspect"): "describe_table",
+}
+
+# LEGACY_COMPAT: Standalone Slack reads before action dispatch, under a name still offered today.
+# Legacy format: slack_read(target=...) without an `action` argument.
+# Last legacy release: v2026.11.665; replacement: slack_inspect(action="read") in v2026.11.666,
+#   renamed back to slack_read in v2026.11.670.
+# Handling: Compare approval predicates only. The name remains valid in tool filters.
+# Coverage: tests/test_tool_approval_grants.py::test_slack_read_approval_only_shape_change.
+CONSOLIDATED_APPROVAL_ONLY_ACTIONS: dict[str, dict[str, str]] = {"slack": {"slack_read": "read"}}
 
 # LEGACY_COMPAT: Mega-tools split 1-to-N into separate read and write/control functions.
 # Legacy format: `triggers`, `desktop`, `workflow`, and `matrix_api` were previously single multi-action functions,

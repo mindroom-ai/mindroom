@@ -47,18 +47,13 @@ from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.runtime_state import clear_api_server_address, set_api_server_address
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system.runtime_context import tool_runtime_context
-from mindroom.workers.backends.docker import DockerWorkerBackend
+from mindroom.workers.backends.docker import _DockerWorkerBackend
 from mindroom.workers.runtime import bind_worker_launch_config_source, shutdown_primary_worker_manager
 from tests.approval_continuation_helpers import answered_calls
-from tests.conftest import bind_runtime_paths
 from tests.identity_helpers import persist_entity_accounts
 from tests.minimal_agent_fixtures import PLUGIN, ScriptedProvider, offered_tools
+from tests.runtime_fixture_helpers import bind_runtime_paths
 from tests.test_agent_cli_authority import _runtime_context, _turn_context
-
-
-def _ip(container):
-    container.reload()
-    return container.attrs["NetworkSettings"]["Networks"]["bridge"]["IPAddress"]
 
 
 def _call(toolkit, function, arguments):
@@ -212,7 +207,7 @@ async def smoke(image, evidence_dir) -> None:  # noqa: C901, PLR0912, PLR0915 - 
     serve = None
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     patch = pytest.MonkeyPatch()
-    original_remove = DockerWorkerBackend._remove_container
+    original_remove = _DockerWorkerBackend._remove_container
 
     def remove_with_capture(backend, container):
         if container is not None and container.name.startswith(prefix):
@@ -220,7 +215,7 @@ async def smoke(image, evidence_dir) -> None:  # noqa: C901, PLR0912, PLR0915 - 
         else:
             original_remove(backend, container)
 
-    patch.setattr(DockerWorkerBackend, "_remove_container", remove_with_capture)
+    patch.setattr(_DockerWorkerBackend, "_remove_container", remove_with_capture)
     # This run owns the applied config its workers launch from, until the worker manager has shut down.
     worker_launch_binding = ExitStack()
     try:
@@ -238,18 +233,22 @@ async def smoke(image, evidence_dir) -> None:  # noqa: C901, PLR0912, PLR0915 - 
         primary_conf.write_text(
             "events {}\nhttp { access_log off; upstream api { server unix:/smoke/api.sock; } server { listen 8080; location / { proxy_pass http://api; } } }\n",
         )
+        # Publish only on Docker's bridge gateway. The host alias may point outside the Docker host on Colima.
+        host_gateway = client.networks.get("bridge").attrs["IPAM"]["Config"][0]["Gateway"]
         primary = client.containers.run(
             "nginx:1.28-alpine",
             name=f"{prefix}-primary",
             detach=True,
+            ports={"8080/tcp": (host_gateway, None)},
             volumes={
                 str(primary_dir): {"bind": "/smoke", "mode": "ro"},
                 str(primary_conf): {"bind": "/etc/nginx/nginx.conf", "mode": "ro"},
             },
         )
-        primary_url = f"http://{_ip(primary)}:8080"
-        # Like `mindroom run`, record where the API is served; workers reach it there.
-        set_api_server_address(_ip(primary), 8080)
+        primary.reload()
+        host_port = int(primary.ports["8080/tcp"][0]["HostPort"])
+        primary_url = f"http://{host_gateway}:{host_port}"
+        set_api_server_address(host_gateway, host_port)
         plugin_dir = data / "plugin"
         plugin_dir.mkdir()
         (plugin_dir / "mindroom.plugin.json").write_text(
@@ -352,7 +351,7 @@ async def smoke(image, evidence_dir) -> None:  # noqa: C901, PLR0912, PLR0915 - 
             runtime,
             runtime_paths=paths,
             config=config,
-            orchestrator=SimpleNamespace(agent_cli_registry=registry, budgets=None),
+            orchestrator=SimpleNamespace(config=config, agent_cli_registry=registry, budgets=None),
             cli_approval_handler=approve,
         )
         from mindroom.api.main import app, initialize_api_app  # noqa: PLC0415 - resolve runtime before app setup
@@ -493,8 +492,8 @@ async def smoke(image, evidence_dir) -> None:  # noqa: C901, PLR0912, PLR0915 - 
         assert "parent after minimal child" in str(result), result
         parent_request, child_first, child_second, parent_final = provider.requests[-4:]
         run_subagent = next(tool for tool in parent_request.tools if tool.name == "run_subagent")
-        assert "Subagents that support minimal mode: helper." in str(run_subagent.description)
-        assert "minimal" in run_subagent.parameters["properties"]
+        minimal_description = run_subagent.parameters["properties"]["minimal"]["description"]
+        assert minimal_description.startswith("Supported targets: helper: short prompt + one Bash tool")
         assert all(offered_tools(request) == ["bash"] for request in (child_first, child_second))
         listing = next(message.get_content_string() for message in child_second.messages if message.role == "tool")
         assert "integration" in listing, listing

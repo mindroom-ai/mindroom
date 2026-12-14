@@ -28,10 +28,9 @@ def turn_message(message: Message) -> dict[str, Any]:
     """Return ``message`` as the goldens record a provider-neutral turn.
 
     That is its stored fields without the storage-only ones, in sorted order, each value as stored. The identity of
-    the request an answer answered is storage-only too: it digests that whole request, so it would change with any
-    edit to it.
+    the request an answer answered and its cache-routing digest are storage-only too: neither is sent to the model.
     """
-    stored = replace(message, meta=replace(message.meta, request_identity=None)).to_dict()
+    stored = replace(message, meta=replace(message.meta, request_identity=None, cache_routing=None)).to_dict()
     return {key: stored[key] for key in sorted(stored) if key not in STORAGE_ONLY_MESSAGE_KEYS}
 
 

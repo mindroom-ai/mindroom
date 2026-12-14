@@ -26,28 +26,21 @@ from mindroom.desktop.protocol import DesktopResponse
 from mindroom.message_target import MessageTarget
 from mindroom.tool_jobs.execution import agent_tool_middleware
 from mindroom.tool_system import sandbox_proxy
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
-from mindroom.tool_system.output_files import OUTPUT_PATH_ARGUMENT
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.progress import structured_tool_result
-from mindroom.tool_system.runtime_context import (
-    get_tool_runtime_context,
-    tool_runtime_context,
-)
-from mindroom.tool_system.tool_function import ToolGate
+from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, ToolGate
 from mindroom.voice.openai_realtime_speech import pcm_to_wav
-from mindroom.workers.protocol import LeaseRequest
+from mindroom.workers.protocol import ExecuteResponse, LeaseRequest
 from tests.agent_tool_helpers import offered_function, run_offered, source_toolkit
 from tests.api.sandbox_runner_support import execute_call
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
-    call_proxy_sync_for_test,
-    make_conversation_reader_mock,
-    make_matrix_client_mock,
-    make_relation_lookup,
-    write_config_yaml,
-)
 from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_matrix_client_mock, make_relation_lookup
+from tests.support.plugins import write_config_yaml
+from tests.support.turn_inputs import call_proxy_sync_for_test
 from tests.test_agent_worker_routing import _create_routing_agent
 from tests.turn_model_helpers import turn_model
 from tests.workflow_helpers import NodeFailed, tool_args, workflow_stack
@@ -58,7 +51,7 @@ if TYPE_CHECKING:
 
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.desktop.protocol import DesktopCommand
-    from mindroom.matrix.olm_to_device import PinnedMatrixDevice
+    from mindroom.matrix.device_identity import PinnedMatrixDevice
     from mindroom.tool_system.invocation import ToolCall, ToolNext
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
@@ -116,7 +109,7 @@ def worker_requests(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[dic
         return httpx.Response(200, json=response.model_dump(mode="json"))
 
     monkeypatch.setattr(
-        sandbox_proxy.httpx,
+        httpx,
         "Client",
         lambda **kwargs: client_type(transport=httpx.MockTransport(execute), **kwargs),
     )
@@ -182,7 +175,7 @@ def _worker_shell(tmp_path: Path, command: str) -> object:
         tool_name="shell",
         function_name="run_shell_command",
         args=(),
-        kwargs={"args": command, "timeout": 30},
+        kwargs={"args": command, "kill_after": 30},
         credentials_manager=None,
     )
 
@@ -208,10 +201,10 @@ def test_a_plain_worker_call_answers_without_metadata(
     worker_requests: list[dict[str, object]],
 ) -> None:
     """A call that did not ask gets the answer it always got: no facts are collected for it or sent back."""
-    answers: list[sandbox_runner.ExecuteResponse] = []
+    answers: list[ExecuteResponse] = []
     execute = sandbox_runner._execute_request_inprocess
 
-    async def recording(call: sandbox_runner._ExecuteCall) -> sandbox_runner.ExecuteResponse:
+    async def recording(call: sandbox_runner._ExecuteCall) -> ExecuteResponse:
         answers.append(await execute(call))
         return answers[-1]
 
@@ -230,7 +223,7 @@ async def test_workflow_shell_node_on_a_worker_carries_the_real_exit_status(
     """A worker-routed `shell()` settles `completed` with its status, so a resume never runs the command again."""
     with workflow_stack(tmp_path, process_env=_PROXY_ENV) as stack:
         await stack.start()
-        command = tool_args("shell", "run_shell_command", args="echo 'Exit code 7'; exit 3", timeout=30)
+        command = tool_args("shell", "run_shell_command", args="echo 'Exit code 7'; exit 3", kill_after=30)
 
         result = await stack.result("@0", "tool", command)
 
@@ -250,11 +243,11 @@ async def test_workflow_shell_refusal_on_a_worker_fails_with_its_reason(
         await stack.start()
 
         with pytest.raises(NodeFailed) as ended:
-            await stack.result("@0", "tool", tool_args("shell", "run_shell_command", args="echo never", timeout=0))
+            await stack.result("@0", "tool", tool_args("shell", "run_shell_command", args="echo never", kill_after=0))
 
         await stack.engine.close()
     assert (ended.value.kind, len(worker_requests)) == ("failed", 1)
-    assert str(ended.value) == "Error: timeout must be a positive number of seconds; omit it for the default limit."
+    assert str(ended.value) == "Error: kill_after must be a positive number of seconds; omit it for the default limit."
 
 
 def _lost(_answer: httpx.Response) -> httpx.Response:
@@ -322,7 +315,7 @@ async def test_workflow_call_that_reached_its_worker_and_did_not_succeed_is_neve
     effect = tmp_path / "effect.txt"
     with workflow_stack(tmp_path, process_env=_PROXY_ENV) as stack:
         await stack.start()
-        command = tool_args("shell", "run_shell_command", args=f"echo ran >> {effect}", timeout=30)
+        command = tool_args("shell", "run_shell_command", args=f"echo ran >> {effect}", kill_after=30)
 
         with pytest.raises(NodeFailed) as ended:
             await stack.result("@0", "tool", command)
@@ -375,7 +368,7 @@ async def test_workflow_call_for_a_worker_is_safe_to_rerun_only_while_it_never_l
         await stack.start()
 
         with pytest.raises(NodeFailed) as ended:
-            await stack.result("@0", "tool", tool_args("shell", "run_shell_command", args="true", timeout=30))
+            await stack.result("@0", "tool", tool_args("shell", "run_shell_command", args="true", kill_after=30))
 
         await stack.engine.close()
     assert (ended.value.kind, len(ran), len(worker_requests)) == (kind, sent, sent)
@@ -397,7 +390,7 @@ async def test_workflow_write_on_a_worker_whose_result_could_not_be_sent_is_not_
     effect = tmp_path / "effect.txt"
     with workflow_stack(tmp_path, process_env=_PROXY_ENV) as stack:
         await stack.start()
-        command = tool_args("shell", "run_shell_command", args=f"echo ran >> {effect}", timeout=30)
+        command = tool_args("shell", "run_shell_command", args=f"echo ran >> {effect}", kill_after=30)
 
         with pytest.raises(NodeFailed) as ended:
             await stack.result("@0", "tool", command)
@@ -415,7 +408,7 @@ def test_a_plain_worker_call_whose_result_could_not_be_sent_fails_as_it_always_d
     answers: list[dict[str, object]] = []
     execute = sandbox_runner._execute_request_inprocess
 
-    async def recording(call: sandbox_runner._ExecuteCall) -> sandbox_runner.ExecuteResponse:
+    async def recording(call: sandbox_runner._ExecuteCall) -> ExecuteResponse:
         answer = await execute(call)
         answers.append(answer.model_dump(mode="json"))
         return answer
@@ -457,7 +450,7 @@ async def test_workflow_call_is_known_not_to_have_started_only_by_the_worker_s_o
         await stack.start()
 
         with pytest.raises(NodeFailed) as ended:
-            await stack.result("@0", "tool", tool_args("shell", "run_shell_command", args="true", timeout=30))
+            await stack.result("@0", "tool", tool_args("shell", "run_shell_command", args="true", kill_after=30))
 
         await stack.engine.close()
     assert (ended.value.kind, worker_requests) == (kind, [])
@@ -923,7 +916,7 @@ async def test_browser_primary_placement_binds_positional_arguments(
     ("arguments", "error"),
     [
         ({"target": "host", "node": "unsupported"}, "node parameter is not supported"),
-        ({"target": "desktop"}, "configured Matrix desktop device identity"),
+        ({"target": "desktop"}, "setup_required"),
     ],
 )
 async def test_browser_invalid_targets_fail_before_worker_lease(
@@ -937,7 +930,10 @@ async def test_browser_invalid_targets_fail_before_worker_lease(
         result = await run_offered(agent, "browser_read", {"action": "status", **arguments})
 
     assert result.is_error
-    assert error in result.content
+    if arguments["target"] == "desktop":
+        assert json.loads(result.content)["code"] == error
+    else:
+        assert error in result.content
 
 
 @pytest.mark.asyncio

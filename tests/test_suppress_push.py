@@ -16,20 +16,27 @@ import pytest
 from mindroom.attachments.storage import register_local_attachment
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.constants import SKIP_MENTIONS_KEY, STREAM_STATUS_KEY, SUPPRESS_PUSH_KEY
+from mindroom.constants import SKIP_MENTIONS_KEY
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
+from mindroom.delegation.lifecycle import NodeAdmission
 from mindroom.delivery_gateway import DeliveryGateway, DeliveryGatewayDeps, ResponseIdentity
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
-from mindroom.event_journal import EventClass, EventKind, InboundEvent
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.matrix.client_delivery import build_edit_event_content
 from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.encrypted_event_metadata import encryption_visible_metadata
 from mindroom.matrix.large_messages import prepare_large_message
+from mindroom.matrix_content_keys import (
+    SILENT_SCHEDULE_CLEARTEXT_KEY,
+    SILENT_SCHEDULE_RUN_EVENT_TYPE,
+    STREAM_STATUS_KEY,
+    SUPPRESS_PUSH_KEY,
+)
 from mindroom.message_target import MessageTarget
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import ResponseSources
 from mindroom.response_turn import publish_error_run_metadata
-from mindroom.tool_jobs.conversation import ConversationKey
+from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.follow_ups import (
     _FOLLOW_UP_LIMIT,
     _follow_up_event_id,
@@ -41,29 +48,32 @@ from mindroom.tool_jobs.follow_ups import (
 )
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.runtime import BackgroundOutcome, JobSpec, register_background_runtime
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.events import FailedReply
-from mindroom.tool_system.runtime_context import ToolRuntimeContext, get_tool_runtime_context, tool_runtime_context
+from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from mindroom.workflow_runs.agent_nodes import AgentRuntime, launch_child
 from mindroom.workflow_runs.models import WorkflowNode, WorkflowRun, new_workflow_run_id
 from mindroom.workflow_runs.store import WorkflowRunStore
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.bot_helpers import unique_room_send_responses
-from tests.conftest import (
-    bind_runtime_paths,
-    delivered_matrix_side_effect,
-    make_conversation_reader_mock,
-    make_latest_thread_event_id_mock,
-    make_matrix_client_mock,
-    make_relation_lookup,
-    message_origin,
-    patch_response_runner_module,
-    patch_send_file_outcome,
-    test_runtime_paths,
-    unwrap_extracted_collaborator,
-)
 from tests.identity_helpers import entity_ids
 from tests.response_runner_helpers import _bot, _envelope, _noop_typing, _target
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_conversation_reader_mock,
+    make_matrix_client_mock,
+    make_relation_lookup,
+    test_runtime_paths,
+)
+from tests.support.delivery import (
+    delivered_matrix_side_effect,
+    make_latest_thread_event_id_mock,
+    patch_send_file_outcome,
+)
+from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_inputs import message_origin
+from tests.support.turn_mocks import patch_response_runner_module
 from tests.tool_job_helpers import awaiting_approval, job_owner, start_job, tool_job_runtime, wait_for_status
 
 if TYPE_CHECKING:
@@ -187,6 +197,7 @@ async def _start_ended(
     *,
     source_event_id: str | None = "$msg",
     source_kind: str = "message",
+    adapter: dict[str, Any] | None = None,
 ) -> None:
     async def finish() -> BackgroundOutcome:
         return outcome
@@ -196,7 +207,7 @@ async def _start_ended(
         job_id,
         tool_name="work",
         depth=0,
-        adapter={},
+        adapter=adapter or {},
         owner=owner,
         operation=finish,
         source_event_id=source_event_id,
@@ -290,6 +301,8 @@ def test_encryption_visible_metadata_hoists_suppress_push_only_when_true(monkeyp
     assert encryption_visible_metadata({}) == {}
     assert encryption_visible_metadata({SUPPRESS_PUSH_KEY: False}) == {}
     assert encryption_visible_metadata({SUPPRESS_PUSH_KEY: "true"}) == {}
+    assert encryption_visible_metadata({SUPPRESS_PUSH_KEY: True}) == {SUPPRESS_PUSH_KEY: True}
+    assert encryption_visible_metadata({SILENT_SCHEDULE_CLEARTEXT_KEY: "true"}) == {}
 
     def fake_encrypt(
         _client: nio.AsyncClient,
@@ -303,11 +316,11 @@ def test_encryption_visible_metadata_hoists_suppress_push_only_when_true(monkeyp
     client = MindRoomAsyncClient("https://example.com", "@mindroom_agent:example.com")
     event_type, encrypted = client.encrypt(
         "!room:example.com",
-        "m.room.message",
-        {"msgtype": "m.text", "body": "working", SUPPRESS_PUSH_KEY: True},
+        SILENT_SCHEDULE_RUN_EVENT_TYPE,
+        {SUPPRESS_PUSH_KEY: True, SILENT_SCHEDULE_CLEARTEXT_KEY: True},
     )
     assert event_type == "m.room.encrypted"
-    assert encrypted[SUPPRESS_PUSH_KEY] is True
+    assert encrypted[SUPPRESS_PUSH_KEY] is encrypted[SILENT_SCHEDULE_CLEARTEXT_KEY] is True
 
 
 @pytest.mark.asyncio
@@ -627,6 +640,7 @@ async def test_silent_workflow_child_approval_preserves_source_kind_and_isolates
         engine = cast(
             "WorkflowEngine",
             SimpleNamespace(
+                admit_node_turn=AsyncMock(return_value=NodeAdmission(None, None)),
                 authorize=lambda _run: context,
                 agents=lambda: AgentRuntime(runtime, context.config, context.runtime_paths),
                 store=store,
@@ -694,6 +708,28 @@ async def test_silent_workflow_child_approval_preserves_source_kind_and_isolates
         await runtime.shutdown()
 
 
+async def _start_service_for_push_scenario(
+    runtime: ToolJobRuntime,
+    owner: ToolExecutionIdentity,
+    scenario: str,
+) -> None:
+    key = _conversation_key(owner)
+    adapter = {"service": True}
+    if scenario == "service_awaiting_approval":
+        await _start_awaiting_approval(runtime, "service", owner, adapter=adapter)
+        assert (await runtime.conversation_working_state(key)).awaiting_approval
+    elif scenario == "ended_service":
+        await _start_ended(runtime, "service", BackgroundOutcome("completed", "exited"), owner, adapter=adapter)
+        assert not (await runtime.conversation_working_state(key)).ended_jobs
+    else:
+        await _start_forever(runtime, "service", owner, adapter=adapter)
+        assert not (await runtime.conversation_working_state(key)).has_active
+        if scenario == "service_with_running_job":
+            await _start_forever(runtime, "work", owner)
+        elif scenario == "service_with_ended_job":
+            await _start_ended(runtime, "work", BackgroundOutcome("completed", "done"), owner)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [True, False])
 @pytest.mark.parametrize(
@@ -702,6 +738,11 @@ async def test_silent_workflow_child_approval_preserves_source_kind_and_isolates
         ("running_job", True),
         ("no_jobs", False),
         ("awaiting_approval", False),
+        ("running_service", False),
+        ("ended_service", False),
+        ("service_with_running_job", True),
+        ("service_with_ended_job", True),
+        ("service_awaiting_approval", False),
         ("interactive_with_running_job", False),
         ("error_with_running_job", False),
     ],
@@ -749,6 +790,8 @@ async def test_final_delivery_suppress_push(
             await _start_forever(runtime, "bg_running", owner)
         elif scenario == "awaiting_approval":
             await _start_awaiting_approval(runtime, "bg_approval", owner)
+        elif "service" in scenario:
+            await _start_service_for_push_scenario(runtime, owner, scenario)
 
         event_id = "$human-1"
         await _admit_human_event(bot, key, event_id)

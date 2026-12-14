@@ -3,14 +3,12 @@
 Each route maps the body its own builder renders for a request to ``RequestParts``: the text its model reads, counted
 as text; the values its model reads as JSON, such as tool arguments and tool schemas, counted serialized; and what
 counts by its cost instead of its characters, such as media and reasoning sent as ciphertext. Transport (ids, roles,
-signatures, media bytes) counts nothing. ``route_request_tokens`` and ``route_context_key`` run a route's map, so a
-route's size and its identity read one rendering.
+signatures, media bytes) counts nothing.
 """
 
 from __future__ import annotations
 
 import codecs
-import hashlib
 import io
 import stat
 from dataclasses import asdict, dataclass, field, replace
@@ -27,14 +25,13 @@ if TYPE_CHECKING:
     from typing import BinaryIO
 
     from mindroom.llm.messages import Message
-    from mindroom.llm.provider import ModelIdentity, ModelRequest, TokenCounter
+    from mindroom.llm.provider import ModelRequest, TokenCounter
 
 __all__ = [
     "MEDIA_ALLOWANCE_TOKENS",
     "RequestParts",
     "file_tokens_within_budget",
     "plain_request_parts",
-    "route_context_key",
     "route_request_tokens",
 ]
 
@@ -48,15 +45,11 @@ _UTF8_VALIDATION_CHUNK_BYTES = 65_536
 
 @dataclass(slots=True)
 class RequestParts:
-    """What one request gives a route's model, counted with ``counter``: text, JSON values, and costs, in body order.
-
-    ``flags`` identify settings that change how the route renders messages, for the request's identity only.
-    """
+    """What one request gives a route's model, counted with ``counter``: text, JSON values, and costs, in body order."""
 
     counter: TokenCounter
     pieces: list[str] = field(default_factory=list)
     tokens: int = 0
-    flags: list[object] = field(default_factory=list)
 
     def text(self, value: str | None) -> None:
         """Count ``value`` as text the model reads."""
@@ -71,10 +64,6 @@ class RequestParts:
     def cost(self, tokens: int) -> None:
         """Count ``tokens`` the provider charges for something its characters do not measure."""
         self.tokens += tokens
-
-    def flag(self, value: object) -> None:
-        """Record a setting that changes how the route renders messages."""
-        self.flags.append(value)
 
     def counted(self) -> int:
         """Return the tokens these parts hold."""
@@ -306,47 +295,27 @@ def route_request_tokens(
     *,
     keep_images: bool = False,
     reset_scope: str | None = None,
+    media_messages: Sequence[Message] | None = None,
 ) -> int:
     """Return what ``request`` gives the route's model from message ``start`` on, as ``parts_of`` renders it.
 
-    Media are priced by ``_media_tokens``, for the messages the request replays (``native_replay``, with the route's
-    ``reset_scope``): those its latest native checkpoint did not replace. ``keep_images`` leaves the images to a
+    Media are priced for the messages the request replays: ``media_messages`` when the route projects its own
+    history, otherwise ``native_replay`` with the route's ``reset_scope``. ``keep_images`` leaves the images to a
     route that prices them itself.
     """
     parts = RequestParts(counter)
-    route = request.native_compaction.route if request.native_compaction is not None else None
-    stripped = request.strip_encrypted_replay
-    sent = native_replay(request.messages[start:], route, reset_scope=reset_scope, stripped=stripped).messages
-    parts.cost(_media_tokens(counter, sent, keep_images=keep_images))
+    if media_messages is None:
+        route = request.native_compaction.route if request.native_compaction is not None else None
+        stripped = request.strip_encrypted_replay
+        media_messages = native_replay(
+            request.messages[start:],
+            route,
+            reset_scope=reset_scope,
+            stripped=stripped,
+        ).messages
+    parts.cost(_media_tokens(counter, media_messages, keep_images=keep_images))
     parts_of(replace(request, messages=_without_media(request.messages, keep_images=keep_images)), start, parts)
     return parts.counted()
-
-
-def route_context_key(identity: ModelIdentity, counter: TokenCounter, request: ModelRequest, parts_of: _PartsOf) -> str:
-    """Identify what ``request`` gives the route's model besides its messages, as ``parts_of`` renders it.
-
-    That is the model, its endpoint, the system prompt, tools, and settings the route renders, the flags that change
-    how it renders messages, and each deferred tool's definition, which renders nothing until a tool search loads it.
-    """
-    parts = RequestParts(counter)
-    parts_of(replace(request, messages=()), 0, parts)
-    deferred = [
-        [tool.name, tool.description, tool.parameters, tool.strict]
-        for tool in request.tools
-        if tool.name in request.deferred_tools.names
-    ]
-    digest = hashlib.sha256()
-    for piece in (
-        identity.id,
-        identity.provider,
-        identity.endpoint or "",
-        *parts.pieces,
-        stable_serialize(parts.flags),
-        stable_serialize(deferred),
-    ):
-        digest.update(piece.encode("utf-8", "surrogatepass"))
-        digest.update(b"\0")
-    return digest.hexdigest()
 
 
 def plain_request_parts(request: ModelRequest, start: int, parts: RequestParts) -> None:

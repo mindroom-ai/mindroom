@@ -21,23 +21,18 @@ from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import ATTACHMENT_IDS_KEY, resolve_runtime_paths
 from mindroom.matrix.client_delivery import send_message_result
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.message_target import MessageTarget
 from mindroom.providers.anthropic.wire import format_claude_messages
 from mindroom.response_turn import build_matrix_run_metadata
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
-from tests.conftest import (
-    bind_runtime_paths,
-    install_model_providers,
-    make_matrix_client_mock,
-    make_turn_context,
-    make_visible_message,
-    runtime_paths_for,
-)
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
+from tests.runtime_fixture_helpers import bind_runtime_paths, make_matrix_client_mock, runtime_paths_for
 from tests.scripted_agent_helpers import registered_toolkit
+from tests.support.turn_mocks import install_model_providers, make_turn_context, make_visible_message
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
@@ -74,7 +69,7 @@ class _PosterTools(Toolkit):
 
         """
         events = [
-            await send_message_result(self.client, _ROOM, content)
+            await send_message_result(self.client, _ROOM, content, provenance=SYSTEM_OUTPUT)
             for content in ({"msgtype": "m.text", "body": message}, {"msgtype": "m.image", "body": "mockup.png"})
         ]
         return " ".join(event.event_id for event in events if event is not None)

@@ -13,6 +13,8 @@ if TYPE_CHECKING:
     from mindroom.script_runs.models import ScriptRunRecord
     from mindroom.workers.backend import WorkerBackend
 
+__all__ = ["run_matches_recovery_signature", "script_process_authority", "script_recovery_signature"]
+
 
 @runtime_checkable
 class _RecoveringScriptBackend(Protocol):

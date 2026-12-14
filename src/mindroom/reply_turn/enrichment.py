@@ -5,33 +5,48 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from mindroom import reply_lifecycle as rl
-from mindroom.constants import (
-    MATRIX_MESSAGE_TARGET_ENRICHMENT_KEY,
-    ORIGINAL_SENDER_KEY,
-    SILENT_SCHEDULE_NO_REPLY_TOKEN,
-)
-from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
+from mindroom.authorization import filter_responders_by_sender_permissions
+from mindroom.constants import ORIGINAL_SENDER_KEY
+from mindroom.contacts.turns import contact_room
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.history.interrupted_replay import render_stopped_attempt
-from mindroom.hooks import EnrichmentItem, render_enrichment_block
+from mindroom.hooks.enrichment import render_enrichment_block
+from mindroom.hooks.types import EnrichmentItem
+from mindroom.managed_room_notice import join_names, responder_display_names
 from mindroom.matrix.client_visible_messages import replace_visible_message
 from mindroom.matrix.member_display_names import room_member_display_names
 from mindroom.matrix.thread_forks import fork_parent_scopes, fork_reference
-from mindroom.memory import strip_user_turn_time_prefix
+from mindroom.matrix_content_keys import SILENT_SCHEDULE_NO_REPLY_TOKEN
+from mindroom.memory.prompting import strip_user_turn_time_prefix
+from mindroom.run_metadata_keys import ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY, MATRIX_MESSAGE_TARGET_ENRICHMENT_KEY
 from mindroom.teams.presentation import strip_team_display
+from mindroom.tool_system.events import strip_visible_tool_markers
 from mindroom.user_turn_time import prefix_user_turn_time
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+    from mindroom.agent_reply_membership import AgentReplyMembershipIndex
     from mindroom.bot_runtime_view import BotRuntimeView
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.hooks import MessageEnvelope
+    from mindroom.hooks.context import MessageEnvelope
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
+    from mindroom.matrix.identity import MatrixID
     from mindroom.message_target import MessageTarget
-    from mindroom.streaming import UnfinishedStreamedReply
+    from mindroom.reply_presentation import Segment
     from mindroom.tool_system.events import ToolTraceEntry
+
+__all__ = [
+    "absent_mentioned_entities_items",
+    "interrupted_attempt_model_prompt",
+    "matrix_message_target_item",
+    "merge_fork_parent_display_names",
+    "prepare_memory_and_model_context",
+    "thread_fork_item",
+    "with_matrix_message_target",
+    "with_silent_schedule_delivery",
+]
 
 _INTERRUPTED_ATTEMPT_INSTRUCTION = (
     "Your reply to the current message was interrupted by a restart before it finished. The user still sees what "
@@ -79,6 +94,46 @@ def _cached_room_display_name(runtime: BotRuntimeView, room_id: str) -> str | No
     if room is None or not room.display_name:
         return None
     return room.display_name
+
+
+def absent_mentioned_entities_items(
+    unjoined_mentioned_agents: Sequence[MatrixID],
+    *,
+    envelope: MessageEnvelope,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    membership_index: AgentReplyMembershipIndex,
+) -> tuple[EnrichmentItem, ...]:
+    """Tell the model about absent mentions the human requester may address outside this room."""
+    # A contact counterparty must not use the agent owner's authority to discover its private agents.
+    origin = envelope.origin
+    if (
+        not unjoined_mentioned_agents
+        or not origin.may_answer_interactive_prompt
+        or (origin.acts_for_requester and contact_room(config, runtime_paths, envelope.room_id, envelope.agent_name))
+    ):
+        return ()
+    visible = filter_responders_by_sender_permissions(
+        unjoined_mentioned_agents,
+        envelope.requester_id,
+        config,
+        runtime_paths,
+        membership_index,
+        room_id=None,
+    )
+    if not visible:
+        return ()
+    names = responder_display_names(list(dict.fromkeys(visible)), config, runtime_paths)
+    absence = "was mentioned but is" if len(names) == 1 else "were mentioned but are"
+    return (
+        EnrichmentItem(
+            key=ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY,
+            text=f"{join_names(names, 'and')} {absence} not in this room and cannot see this message.",
+            cache_policy="volatile",
+            persist=False,
+            minimal_required=True,
+        ),
+    )
 
 
 def matrix_message_target_item(
@@ -200,9 +255,9 @@ def with_silent_schedule_delivery(
     items: Sequence[EnrichmentItem],
     envelope: MessageEnvelope,
 ) -> tuple[EnrichmentItem, ...]:
-    """Append quiet-delivery guidance, as a ``persist=False`` item, only for silent schedules."""
+    """Append quiet-delivery guidance, as a ``persist=False`` item, only for silent wakes."""
     enrichment_key = "silent_schedule_delivery"
-    if envelope.source_kind != SILENT_SCHEDULE_SOURCE_KIND:
+    if not envelope.origin.silent:
         return tuple(items)
     filtered_items = tuple(item for item in items if item.key != enrichment_key)
     return (
@@ -211,7 +266,7 @@ def with_silent_schedule_delivery(
             key=enrichment_key,
             minimal_required=True,
             text=(
-                f"Return exactly {SILENT_SCHEDULE_NO_REPLY_TOKEN} when this scheduled check completes "
+                f"Return exactly {SILENT_SCHEDULE_NO_REPLY_TOKEN} when this check completes "
                 "routinely without findings. Report findings or failures normally, and do not include "
                 f"{SILENT_SCHEDULE_NO_REPLY_TOKEN} with a report."
             ),
@@ -285,19 +340,19 @@ def interrupted_attempt_model_prompt(
     model_prompt: str,
     *,
     span_kind: rl.SpanKind,
-    unfinished: UnfinishedStreamedReply | None,
+    stopped_work: Segment | None,
     recorded: tuple[ToolTraceEntry, ...],
 ) -> str | None:
     """Return the model prompt telling a new attempt what its stopped attempts showed and which tool calls they made.
 
-    ``unfinished`` is the stopped attempt a replay resumes in place, and ``recorded`` the tool calls the reply's
+    ``stopped_work`` is the stopped attempt a replay resumes in place, and ``recorded`` the tool calls the reply's
     records hold, the only account of its calls, since a stopped attempt's running calls no longer show as running;
     an inline delegation leaves no record of its own. Returns None when there is nothing to tell.
     """
     completed_tools, interrupted_tools = _split_recorded_calls(recorded)
-    if unfinished is not None:
+    if stopped_work is not None:
         attempt = render_stopped_attempt(
-            partial_text=strip_team_display(unfinished.partial_text),
+            partial_text=strip_team_display(strip_visible_tool_markers(stopped_work.text).strip()),
             completed_tools=completed_tools,
             interrupted_tools=interrupted_tools,
         )

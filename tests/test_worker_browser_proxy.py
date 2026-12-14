@@ -22,18 +22,20 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 from structlog.testing import capture_logs
 
-from mindroom.constants import resolve_primary_runtime_paths
-from mindroom.custom_tools.browser import BrowserTools
-from mindroom.custom_tools.browser_mcp import BrowserMCPTools
-from mindroom.worker_computer import browser_proxy, mcp_provider
-from mindroom.worker_computer.browser_bundle import COMPUTER_BROWSER_MCP_CONFIG
-from mindroom.worker_computer.browser_proxy import (
+from mindroom.browser import destination_proxy as browser_proxy
+from mindroom.browser.destination_proxy import (
     PROXIED_WEBRTC_ONLY_ARG,
     BrowserDestinationProxy,
     BrowserEgress,
     _UpstreamProxy,
     browser_egress,
 )
+from mindroom.constants import resolve_primary_runtime_paths
+from mindroom.custom_tools.browser import BrowserTools
+from mindroom.custom_tools.browser_mcp import BrowserMCPTools
+from mindroom.server_fetch_url import validated_connect_addresses
+from mindroom.worker_computer import mcp_provider
+from mindroom.worker_computer.browser_bundle import COMPUTER_BROWSER_MCP_CONFIG
 from tests.browser_egress_helpers import SQUID_DEFAULT_CONNECT_PORTS, SquidLikeUpstream, socks5_connect
 from tests.browser_lifecycle_helpers import LifecycleBrowser
 
@@ -225,7 +227,7 @@ async def _relay_reply(proxy: BrowserDestinationProxy, host: str, port: int) -> 
 
 def _resolve_as(monkeypatch: pytest.MonkeyPatch, answers: dict[str, str]) -> None:
     """Answer relay lookups from a table while keeping the real destination policy."""
-    real = browser_proxy.validated_connect_addresses
+    real = validated_connect_addresses
 
     def validate(host: str, **kwargs: bool | int) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
         if host in answers:
@@ -732,9 +734,10 @@ def test_computer_mcp_browser_launches_with_proxied_webrtc_only(tmp_path: Path) 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("private", "loopback"), [(False, False), (True, False), (False, True)])
-async def test_destination_policy_and_owned_tunnel_cleanup(private: bool, loopback: bool) -> None:
-    """Private opt-in permits a real tunnel, never metadata or proxy recursion."""
+@pytest.mark.parametrize(("private", "loopback"), [(False, False), (True, None), (True, False), (False, True)])
+async def test_destination_policy_and_owned_tunnel_cleanup(private: bool, loopback: bool | None) -> None:
+    """Loopback policy controls real tunnels without allowing metadata or proxy recursion."""
+    loopback_allowed = private if loopback is None else loopback
     reached = asyncio.Event()
     disconnected = asyncio.Event()
 
@@ -765,8 +768,8 @@ async def test_destination_policy_and_owned_tunnel_cleanup(private: bool, loopba
             writer.close()
             await writer.wait_closed()
         reader, writer, status = await socks5_connect(proxy.endpoint, "127.0.0.1", port)
-        assert (status == 0) is (private or loopback)
-        if private or loopback:
+        assert (status == 0) is loopback_allowed
+        if loopback_allowed:
             writer.write(b"opaque TLS or HTTP bytes")
             await writer.drain()
             assert await reader.readexactly(24) == b"opaque TLS or HTTP bytes"
@@ -774,7 +777,7 @@ async def test_destination_policy_and_owned_tunnel_cleanup(private: bool, loopba
             assert not reached.is_set()
         await asyncio.wait_for(proxy.close(), 1)
         assert await reader.read() == b""
-        if private or loopback:
+        if loopback_allowed:
             await asyncio.wait_for(disconnected.wait(), 1)
         writer.close()
         await writer.wait_closed()
@@ -822,7 +825,7 @@ async def test_validated_numeric_address_is_dialed_once(monkeypatch: pytest.Monk
         *,
         port: int,
         allow_private_networks: bool,
-        allow_loopback: bool,
+        allow_loopback: bool | None,
     ) -> list[ipaddress.IPv4Address]:
         assert not allow_loopback
         assert threading.current_thread().name.startswith("mindroom-browser-dns")
@@ -1076,11 +1079,11 @@ async def test_pinned_browser_redirect_destinations(tmp_path: Path, monkeypatch:
     hits: list[str] = []
     denied_connection = asyncio.Event()
     loop = asyncio.get_running_loop()
-    original_validate = browser_proxy.validated_connect_addresses
+    original_validate = validated_connect_addresses
     original_open = asyncio.open_connection
     original_parameters = mcp_provider.WorkerBrowserMCP._server_parameters
 
-    def validate(host: str, *, port: int, allow_private_networks: bool, allow_loopback: bool) -> object:
+    def validate(host: str, *, port: int, allow_private_networks: bool, allow_loopback: bool | None) -> object:
         try:
             return original_validate(
                 host,

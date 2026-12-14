@@ -15,6 +15,8 @@ if TYPE_CHECKING:
     from mindroom.mcp_gateway.store import GatewayOAuthStore
     from mindroom.mcp_gateway.types import GatewayOwner
 
+__all__ = ["AgentSelections", "GatewaySelections", "SelectionAccessDeniedError"]
+
 type AgentSelections = dict[str, tuple[str, ...] | None]
 # None selects every compatible toolkit, including future additions.
 

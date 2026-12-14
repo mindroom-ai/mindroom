@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
+__all__ = ["ChoiceDecision", "JudgmentError", "JudgmentFailure", "JudgmentResponse", "JudgmentResult", "TokenUsage"]
+
 type JudgmentFailure = Literal[
     "capacity_exhausted",
     "http_error",
@@ -13,6 +15,7 @@ type JudgmentFailure = Literal[
     "invalid_response",
     "model_drift",
     "network_disabled",
+    "policy_blocked",
     "rate_limited",
     "response_too_large",
     "timeout",

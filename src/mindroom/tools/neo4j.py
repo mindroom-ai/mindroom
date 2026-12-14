@@ -27,6 +27,8 @@ from mindroom.tools.native_helpers import (
 if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
 
+__all__ = ["neo4j_tools"]
+
 logger = get_logger(__name__)
 
 _Neo4jInspectAction = Literal["list_labels", "list_relationship_types", "get_schema"]

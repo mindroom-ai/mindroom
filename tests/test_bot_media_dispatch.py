@@ -12,7 +12,7 @@ import pytest
 
 from mindroom.attachments.storage import _attachment_id_for_event, register_local_attachment
 from mindroom.coalescing.batch import CoalescingKey, PreparedTurn, RequesterCoalescingOwner
-from mindroom.coalescing.gate import CoalescingGate, LaneSlot, ReadyPendingEvent
+from mindroom.coalescing.gate import CoalescingGate
 from mindroom.constants import (
     ATTACHMENT_IDS_KEY,
     FORK_CONTENT_KEY,
@@ -25,9 +25,7 @@ from mindroom.dispatch_source import (
     VOICE_SOURCE_KIND,
 )
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import (
-    EnrichmentItem,
-)
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.inbound_turn_normalizer import (
     DispatchPayload,
     DispatchPayloadWithAttachmentsRequest,
@@ -64,18 +62,16 @@ from tests.bot_helpers import (
     make_mock_agent_user,
     make_test_agent_bot,
 )
-from tests.conftest import (
-    drain_coalescing,
-    install_generate_response_mock,
-    make_visible_message,
-    replace_turn_deps,
-    runtime_paths_for,
-)
+from tests.runtime_fixture_helpers import runtime_paths_for
+from tests.support.turn_deps import replace_turn_deps
+from tests.support.turn_inputs import drain_coalescing
+from tests.support.turn_mocks import install_generate_response_mock, make_visible_message
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.coalescing.ingress_lanes import ReceiptLaneKey
+    from mindroom.coalescing.cleanup import ReadyPendingEvent
+    from mindroom.coalescing.ingress_lanes import LaneSlot, ReceiptLaneKey
     from mindroom.matrix.users import AgentMatrixUser
 
 
@@ -97,6 +93,7 @@ def _assert_ready_voice_claim_handoff(ready_event: ReadyPendingEvent | None, lan
 
 def _synced_room(own_user_id: str) -> nio.MatrixRoom:
     room = nio.MatrixRoom("!test:localhost", own_user_id)
+    room.add_member(own_user_id, None, None)
     room.members_synced = True
     return room
 
@@ -182,6 +179,7 @@ class TestAgentBot(AgentBotTestBase):
             event_id="$img_event",
             requester_id="@user:localhost",
             source_event_prompts={"$img_event": "[Attached image]"},
+            has_media=True,
         )
         expected_handled_turn = replace(
             expected_handled_turn,
@@ -241,9 +239,10 @@ class TestAgentBot(AgentBotTestBase):
             lane_key: ReceiptLaneKey,
             *,
             receipt_time: float | None = None,
+            submission_id: str | None = None,
         ) -> LaneSlot:
             call_order.append("reserve")
-            return original_enter_lane(lane_key, receipt_time=receipt_time)
+            return original_enter_lane(lane_key, receipt_time=receipt_time, submission_id=submission_id)
 
         def record_submit(
             slot: LaneSlot,
@@ -711,8 +710,7 @@ class TestAgentBot(AgentBotTestBase):
         install_generate_response_mock(bot, generate_response)
         _replace_turn_policy_deps(bot, resolver=bot._conversation_resolver)
 
-        room = MagicMock()
-        room.room_id = "!test:localhost"
+        room = _synced_room(bot.matrix_id.full_id)
 
         event = _room_image_event(sender="@user:localhost", event_id="$img_event_history", body="photo.png")
         event.source = {
@@ -795,6 +793,7 @@ class TestAgentBot(AgentBotTestBase):
                 thread_id="$thread_root",
                 requester_id="@user:localhost",
                 source_event_prompts={"$img_event_history": "[Attached image]"},
+                has_media=True,
             ),
         )
 
@@ -1556,8 +1555,7 @@ class TestAgentBot(AgentBotTestBase):
         generate_response = AsyncMock(return_value="$response")
         install_generate_response_mock(bot, generate_response)
 
-        room = MagicMock()
-        room.room_id = "!test:localhost"
+        room = _synced_room(bot.matrix_id.full_id)
 
         event = _room_file_event(sender="@user:localhost", event_id="$file_event", body="report.pdf")
         event.url = "mxc://localhost/report"
@@ -1625,6 +1623,7 @@ class TestAgentBot(AgentBotTestBase):
                     event_id="$file_event",
                     requester_id="@user:localhost",
                     source_event_prompts={"$file_event": "[Attached file]"},
+                    has_media=True,
                 ),
                 response_owner=mock_agent_user.agent_name,
                 history_scope=HistoryScope(kind="agent", scope_id=mock_agent_user.agent_name),

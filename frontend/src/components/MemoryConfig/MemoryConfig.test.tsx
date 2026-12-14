@@ -114,27 +114,37 @@ describe("MemoryConfig", () => {
     expect(hostInput).toBeInTheDocument();
   });
 
-  it("binds the OpenAI embedder to a named credential service", async () => {
+  it("clears tags when the OpenAI embedder changes credential service", () => {
+    mockStore({
+      memory: {
+        embedder: {
+          provider: "openai",
+          tags: ["local"],
+          config: {
+            model: "text-embedding-3-small",
+            credentials_service: "embedding-local",
+          },
+        },
+      },
+    });
     render(<MemoryConfig />);
 
-    const credentialsServiceInput = document.getElementById(
-      "credentials-service",
-    ) as HTMLInputElement;
-    fireEvent.change(credentialsServiceInput, {
+    fireEvent.change(screen.getByLabelText("Credential Service"), {
       target: { value: "embedding-production" },
     });
 
-    await waitFor(() => {
-      expect(mockUpdateMemoryConfig).toHaveBeenCalledWith(
-        expect.objectContaining({
-          embedder: expect.objectContaining({
-            config: expect.objectContaining({
-              credentials_service: "embedding-production",
-            }),
-          }),
-        }),
-      );
-    });
+    expect(mockUpdateMemoryConfig).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        embedder: {
+          provider: "openai",
+          config: {
+            model: "text-embedding-3-small",
+            host: "",
+            credentials_service: "embedding-production",
+          },
+        },
+      }),
+    );
   });
 
   it("removes a cleared credential service from saved config", async () => {
@@ -163,6 +173,93 @@ describe("MemoryConfig", () => {
       expect(nextConfig.embedder.config).not.toHaveProperty(
         "credentials_service",
       );
+    });
+  });
+
+  it("preserves a plugin on save and edits only its selector", async () => {
+    const { useConfigStore: store } = await vi.importActual<
+      typeof import("@/store/configStore")
+    >("@/store/configStore");
+    const plugins = [{ path: "./notes", settings: { collection: "work" } }];
+    const config = {
+      agents: {},
+      models: {},
+      router: { model: "default" },
+      plugins,
+      memory: { ...mockConfig.memory!, backend: "plugin:notes" as const },
+    };
+    store.setState({
+      ...store.getInitialState(),
+      config,
+      committedGeneration: 1,
+    });
+    (useConfigStore as any).mockImplementation(() => store());
+    render(<MemoryConfig />);
+
+    const input = screen.getByLabelText("Memory plugin name");
+    expect(input).toHaveValue("notes");
+    expect(screen.queryByLabelText("Auto Flush")).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText(/Embedding Model/), {
+      target: { value: "custom" },
+    });
+    const save = async () => {
+      vi.mocked(fetch).mockResolvedValueOnce(new Response());
+      fireEvent.click(screen.getByRole("button", { name: /Save/i }));
+      await waitFor(() => expect(store.getState().isDirty).toBe(false));
+      return store.getState().loadedConfig!;
+    };
+    expect((await save()).memory.backend).toBe("plugin:notes");
+
+    const saveButton = screen.getByRole("button", { name: /Save/i });
+    fireEvent.change(input, { target: { value: "other" } });
+    expect(saveButton).toBeEnabled();
+    fireEvent.change(input, { target: { value: "other!" } });
+    expect(store.getState().config?.memory.backend).toBe("plugin:other");
+    expect(saveButton).toBeDisabled();
+    fireEvent.change(input, { target: { value: "other-notes_2" } });
+    expect(saveButton).toBeEnabled();
+    expect(await save()).toMatchObject({
+      plugins,
+      memory: {
+        backend: "plugin:other-notes_2",
+        embedder: { config: { model: "custom" } },
+      },
+    });
+    fireEvent.click(screen.getByLabelText(/Memory Backend/));
+    fireEvent.click(screen.getByRole("option", { name: "File (markdown)" }));
+    expect(input).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Auto Flush")).toBeInTheDocument();
+    fireEvent.click(screen.getByLabelText(/Memory Backend/));
+    fireEvent.click(screen.getByRole("option", { name: "Plugin" }));
+    const draft = screen.getByLabelText("Memory plugin name");
+    expect(draft).toHaveValue("");
+    expect(store.getState().config?.memory.backend).toBe("file");
+    fireEvent.change(draft, { target: { value: "notes" } });
+    expect(store.getState().config?.memory.backend).toBe("plugin:notes");
+    expect(screen.queryByLabelText("Auto Flush")).not.toBeInTheDocument();
+  });
+
+  it("keeps incomplete and invalid names local until corrected or replaced", () => {
+    mockStore({ memory: { ...mockConfig.memory!, backend: "none" } });
+    const { rerender } = render(<MemoryConfig />);
+    fireEvent.click(screen.getByLabelText(/Memory Backend/));
+    fireEvent.click(screen.getByRole("option", { name: "Plugin" }));
+    const input = screen.getByLabelText("Memory plugin name");
+    for (const value of ["", "Notes", " notes", "notes.py", "__headless__"]) {
+      fireEvent.change(input, { target: { value } });
+      fireEvent.blur(input);
+      expect(input).toHaveValue(value);
+      expect(input).toBeInvalid();
+      expect(input).toHaveAccessibleDescription(/Name not applied/);
+    }
+    expect(mockUpdateMemoryConfig).not.toHaveBeenCalled();
+    mockStore({ memory: { ...mockConfig.memory!, backend: "plugin:other" } });
+    rerender(<MemoryConfig />);
+    expect(input).toHaveValue("other");
+    fireEvent.change(input, { target: { value: "local-hooks" } });
+    expect(mockUpdateMemoryConfig).toHaveBeenCalledExactlyOnceWith({
+      ...mockConfig.memory,
+      backend: "plugin:local-hooks",
     });
   });
 
@@ -290,6 +387,28 @@ describe("MemoryConfig", () => {
     });
   });
 
+  it("does not transfer local AI policy tags to a different embedder provider", async () => {
+    mockStore({
+      memory: {
+        embedder: {
+          provider: "ollama",
+          tags: ["local"],
+          config: { model: "nomic-embed-text" },
+        },
+      },
+    });
+    render(<MemoryConfig />);
+
+    fireEvent.click(document.getElementById("provider")!);
+    fireEvent.click(await screen.findByText("OpenAI"));
+
+    expect(mockUpdateMemoryConfig).toHaveBeenCalledOnce();
+    expect(mockUpdateMemoryConfig.mock.calls[0][0].embedder).toEqual({
+      provider: "openai",
+      config: { model: "text-embedding-3-small", host: "" },
+    });
+  });
+
   it("changes provider to sentence-transformers and clears host", async () => {
     const configWithHost: Partial<Config> = {
       memory: {
@@ -380,28 +499,32 @@ describe("MemoryConfig", () => {
     });
   });
 
-  it("updates host when input changes", async () => {
-    render(<MemoryConfig />);
-
-    const hostInput = document.getElementById("host") as HTMLInputElement;
-    fireEvent.change(hostInput, {
-      target: { value: "http://localhost:9292/v1" },
-    });
-
-    await waitFor(() => {
-      expect(mockUpdateMemoryConfig).toHaveBeenCalledWith(
-        expect.objectContaining({
-          embedder: expect.objectContaining({
+  it.each(["http://localhost:9292/v1", ""])(
+    "updates the base URL to %j and clears the old endpoint's trust tags",
+    (host) => {
+      mockStore({
+        memory: {
+          embedder: {
             provider: "openai",
-            config: expect.objectContaining({
+            tags: ["local"],
+            config: {
               model: "text-embedding-3-small",
-              host: "http://localhost:9292/v1",
-            }),
-          }),
-        }),
-      );
-    });
-  });
+              host: "http://localhost:8080/v1",
+            },
+          },
+        },
+      });
+      render(<MemoryConfig />);
+      fireEvent.change(document.getElementById("host")!, {
+        target: { value: host },
+      });
+
+      expect(mockUpdateMemoryConfig.mock.calls[0][0].embedder).toEqual({
+        provider: "openai",
+        config: { model: "text-embedding-3-small", host },
+      });
+    },
+  );
 
   it("falls back to the default when a numeric field is cleared", () => {
     mockStore({
@@ -689,8 +812,8 @@ describe("MemoryConfig", () => {
     expect(mockUpdateMemoryConfig).not.toHaveBeenCalled();
   });
 
-  it("edits embedder options the page does not render through More embedder settings", () => {
-    mockStore(mockConfig, {
+  function renderMoreEmbedderSettings(config = mockConfig) {
+    mockStore(config, {
       agents: [],
       rooms: [],
       diagnostics: [],
@@ -710,6 +833,11 @@ describe("MemoryConfig", () => {
                 anyOf: [{ type: "integer", minimum: 1 }, { type: "null" }],
                 default: null,
               },
+              api_key: {
+                anyOf: [{ type: "string" }, { type: "null" }],
+                default: null,
+                "x-mindroom": { secret: true },
+              },
             },
           },
         },
@@ -722,6 +850,10 @@ describe("MemoryConfig", () => {
     fireEvent.click(
       screen.getByRole("button", { name: /More embedder settings/ }),
     );
+  }
+
+  it("edits embedder options the page does not render through More embedder settings", () => {
+    renderMoreEmbedderSettings();
     fireEvent.change(screen.getByRole("spinbutton", { name: "Dimensions" }), {
       target: { value: "768" },
     });
@@ -729,6 +861,28 @@ describe("MemoryConfig", () => {
     expect(mockUpdateConfigValue).toHaveBeenLastCalledWith(
       ["memory", "embedder", "config", "dimensions"],
       768,
+    );
+  });
+
+  it("clears tags when More embedder settings changes the explicit API key", () => {
+    const previous = mockConfig.memory!.embedder;
+    const embedder = {
+      ...previous,
+      tags: ["local"],
+      config: { ...previous.config, api_key: "old-key" },
+    };
+    renderMoreEmbedderSettings({ memory: { embedder } });
+
+    fireEvent.change(screen.getByLabelText("API key"), {
+      target: { value: "new-key" },
+    });
+
+    expect(mockUpdateConfigValue).toHaveBeenCalledExactlyOnceWith(
+      ["memory", "embedder"],
+      {
+        provider: "openai",
+        config: { model: "text-embedding-3-small", api_key: "new-key" },
+      },
     );
   });
 });

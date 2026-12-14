@@ -105,9 +105,10 @@ def _refresh_kimi_tokens(refresh_token: str) -> dict[str, Any]:
         _KIMI_REFRESH_URL,
         service="Kimi",
         error=KimiAuthError,
-        refused=lambda response: (
+        refused=lambda response: KimiAuthError(
             f"Kimi token refresh failed (HTTP {response.status_code}): {response.text}. "
-            "Run `kimi` and `/login` to re-authenticate if the refresh token expired."
+            "Run `kimi` and `/login` to re-authenticate if the refresh token expired.",
+            status_code=response.status_code,
         ),
         form_body={"client_id": _KIMI_CLIENT_ID, "grant_type": "refresh_token", "refresh_token": refresh_token},
     )

@@ -14,10 +14,11 @@ import subprocess
 import threading
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from typing import get_args, get_type_hints
+from typing import Any, cast, get_args, get_type_hints
 from unittest.mock import AsyncMock
 from urllib.parse import urlsplit
 
@@ -36,6 +37,7 @@ import mindroom.tool_system.plugins as plugins_module
 import mindroom.tools  # noqa: F401
 import mindroom.tools.custom_api as custom_api_module
 from mindroom import public_fetch
+from mindroom.browser.destination_proxy import BrowserDestinationProxy, BrowserEgress, _UpstreamProxy
 from mindroom.config.authored_overrides import AUTHORED_OVERRIDE_INHERIT
 from mindroom.config.main import Config, ConfigRuntimeValidationError
 from mindroom.config.runtime import load_config, validate_config_with_runtime
@@ -46,12 +48,14 @@ from mindroom.server_fetch_url import ServerFetchUrlError
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.declarations import (
     ConfigField,
+    FunctionDisableRule,
     SetupType,
     ToolAuthoredOverrideValidator,
     ToolCategory,
     ToolExecutionTarget,
     ToolFileAccess,
     ToolManagedInitArg,
+    ToolMetadata,
     ToolValidationInfo,
 )
 from mindroom.tool_system.metadata import get_tool_by_name
@@ -62,6 +66,7 @@ from mindroom.tool_system.settings import (
     ToolConfigOverrideError,
     deserialize_tool_validation_snapshot,
     export_tools_metadata,
+    offered_functions,
     serialize_tool_validation_snapshot,
     validate_authored_tool_entry_overrides,
 )
@@ -76,10 +81,10 @@ from mindroom.tools.crawl4ai import crawl4ai_tools
 from mindroom.tools.custom_api import custom_api_tools
 from mindroom.tools.newspaper4k import newspaper4k_tools
 from mindroom.tools.trafilatura import trafilatura_tools
-from mindroom.worker_computer.browser_proxy import BrowserDestinationProxy, BrowserEgress, _UpstreamProxy
 from tests.browser_egress_helpers import socks5_connect
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, preserved_builtin_tools
 from tests.public_fetch_helpers import TrickleBody, public_dns, serve
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.plugins import preserved_builtin_tools
 
 _BUILTINS = builtin_tool_registry()
 _CRAWL4AI_RUNTIME_PATHS = resolve_runtime_paths(config_path=Path("config.yaml"), process_env={})
@@ -122,6 +127,20 @@ def test_export_tools_metadata_json() -> None:
         for field in required_fields:
             assert field in first_tool, f"Missing required field: {field}"
         assert "managed_init_args" not in first_tool
+
+
+def test_export_omits_constructor_exclusions() -> None:
+    """Constructor prediction metadata is internal rather than part of the dashboard export."""
+    metadata = replace(
+        _BUILTINS.entries["slack"],
+        function_action_toggles={"slack_read": ("enable_history",)},
+        disabled_function_rules=(FunctionDisableRule("write", ("slack_send", "slack_manage")),),
+    )
+
+    (exported,) = export_tools_metadata({metadata.name: metadata})
+
+    assert "disabled_function_rules" not in exported
+    assert "function_action_toggles" not in exported
 
 
 def _icon_generator(expression: str, *args: str) -> str:
@@ -1548,6 +1567,150 @@ def test_validate_authored_overrides_rejects_an_empty_required_list(config_path_
         )
 
 
+@pytest.mark.parametrize(
+    ("toolkit", "toggles", "dispatcher"),
+    [
+        ("serper", ("enable_search", "enable_search_news", "enable_search_scholar", "enable_scrape_webpage"), "serper"),
+        ("hackernews", ("enable_get_top_stories", "enable_get_user_details"), "hackernews"),
+        ("google_bigquery", ("list_tables", "describe_table"), "google_bigquery_inspect"),
+        ("google_bigquery", ("run_sql_query",), "google_bigquery_run_sql_query"),
+    ],
+)
+def test_offered_functions_omit_dispatchers_with_no_enabled_actions(
+    tmp_path: Path,
+    toolkit: str,
+    toggles: tuple[str, ...],
+    dispatcher: str,
+) -> None:
+    """Both the settings preview and the constructor need at least one enabled action or `all`."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={})
+    metadata = _BUILTINS.entries[toolkit]
+    configured = {"project": "test", "dataset": "events", "location": "US"} if toolkit == "google_bigquery" else {}
+    disabled = dict.fromkeys(toggles, False)
+    declared = set(metadata.function_names)
+    for actions, expected in (
+        (disabled, declared - {dispatcher}),
+        ({**disabled, toggles[-1]: True}, declared),
+        ({**disabled, "all": True}, declared),
+    ):
+        settings: dict[str, object] = {**configured, **actions}
+        built = get_tool_by_name(
+            toolkit,
+            paths,
+            tools=_BUILTINS,
+            worker_target=None,
+            runs_in_worker=False,
+            tool_config_overrides=settings,
+        )
+        assert offered_functions(metadata, settings)[0] == set(toolkit_function_names(built)) == expected
+
+
+@pytest.mark.parametrize(
+    ("settings", "expected"),
+    [
+        ({}, {"search"}),
+        ({"enable_news": True}, {"search"}),
+        ({"enable_news": False}, set()),
+        ({"enable_news": False, "all": True}, {"search", "browse", "lookup"}),
+    ],
+)
+def test_offered_functions_do_not_reapply_an_action_toggle_as_a_whole_function_switch(
+    settings: dict[str, bool],
+    expected: set[str],
+) -> None:
+    """A shared switch is only an action toggle for its own group; standalone switches still apply."""
+    metadata = ToolMetadata(
+        name="example_search",
+        display_name="Example Search",
+        description="An example search toolkit.",
+        category=ToolCategory.DEVELOPMENT,
+        file_access=ToolFileAccess.NONE,
+        function_names=("search", "browse", "lookup"),
+        function_action_toggles={"search": ("enable_search", "enable_news"), "browse": ("enable_news",)},
+    )
+
+    switches = {"enable_search": False, "enable_browse": False, "enable_lookup": False, **settings}
+    assert offered_functions(metadata, switches) == (frozenset(expected), False)
+
+
+def test_constructor_exclusions_follow_registration_not_tool_name() -> None:
+    """An unrelated toolkit with an Atlassian-like name gets only its own exclusions."""
+
+    @register_tool_with_metadata(
+        name="example_atlassian",
+        display_name="Example",
+        description="An unrelated test toolkit.",
+        category=ToolCategory.DEVELOPMENT,
+        file_access=ToolFileAccess.NONE,
+        function_names=("example_jira_write", "dispatch", "update"),
+        function_action_toggles={"dispatch": ("enable_action",)},
+        disabled_function_rules=[FunctionDisableRule("updates", ("update",))],
+    )
+    def _example() -> type[Toolkit]:
+        return Toolkit
+
+    metadata = _BUILTINS.entries["example_atlassian"]
+    settings = {"enable_action": False, "updates": False, "write": False}
+    assert offered_functions(metadata, {})[0] == {"example_jira_write", "dispatch", "update"}
+    assert offered_functions(metadata, settings)[0] == {"example_jira_write"}
+    assert offered_functions(metadata, {**settings, "all": True})[0] == {"example_jira_write", "dispatch"}
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"function_action_toggles": {"dispatch": "enable_action"}}, "function_action_toggles values"),
+        ({"disabled_function_rules": [FunctionDisableRule("write", cast("tuple[str, ...]", "update"))]}, "functions"),
+        ({"disabled_function_rules": ["write"]}, "must contain FunctionDisableRule"),
+    ],
+)
+def test_registration_rejects_string_constructor_declarations(options: dict[str, Any], message: str) -> None:
+    """Reject malformed groups at registration instead of treating a string as a sequence of names."""
+    with pytest.raises(TypeError, match=message):
+        register_tool_with_metadata(
+            name="notes",
+            display_name="Notes",
+            description="Read and save notes.",
+            category=ToolCategory.PRODUCTIVITY,
+            file_access=ToolFileAccess.AGENT,
+            **options,
+        )
+
+
+@pytest.mark.parametrize("surface", ["declared", "unknown", "instance"])
+@pytest.mark.parametrize("exclusion", ["rule", "action_toggles"])
+def test_constructor_exclusions_remove_workspace_writers(surface: str, exclusion: str) -> None:
+    """Named writers count only while enabled, even when the full function surface is unknown or the tool runs code."""
+    names = ("read_note", "save_note")
+    available = names if surface == "instance" else None
+    allow_edits = ConfigField(name="allow_edits", label="Allow edits", type="boolean", required=False, default=False)
+    metadata = ToolMetadata(
+        name="notes",
+        display_name="Notes",
+        description="Read and save notes.",
+        category=ToolCategory.PRODUCTIVITY,
+        file_access=ToolFileAccess.AGENT,
+        executes_code=True,
+        function_names=names if surface == "declared" else (),
+        workspace_writers=("save_note",),
+        agent_override_fields=[allow_edits],
+        disabled_function_rules=(FunctionDisableRule("allow_edits", ("save_note",)),) if exclusion == "rule" else (),
+        function_action_toggles={"save_note": ("allow_edits",)} if exclusion == "action_toggles" else {},
+    )
+
+    read_only = (None if surface == "unknown" else frozenset({"read_note"}), False)
+    writable = (
+        None if surface == "unknown" else frozenset(names),
+        True,
+    )
+    assert offered_functions(metadata, {}, available_functions=available) == read_only
+    assert offered_functions(metadata, {"allow_edits": True}, available_functions=available) == writable
+
+    shared_field = replace(metadata, config_fields=[replace(allow_edits, default=True)])
+    assert offered_functions(shared_field, {}, available_functions=available) == writable
+    assert offered_functions(shared_field, {"allow_edits": False}, available_functions=available) == read_only
+
+
 def test_searxng_include_tools_override_filters_registered_functions(tmp_path: Path) -> None:
     """Universal Agno toolkit filters should retain selected functions."""
     runtime_paths = resolve_runtime_paths(
@@ -2227,13 +2390,30 @@ def test_config_load_rejects_a_retired_add_instructions_setting(tmp_path: Path) 
     assert expected in str(exc_info.value)
 
 
+@pytest.mark.parametrize("retired_toolkit", ["room_files", "sharing"])
+def test_config_load_requires_removing_retired_toolkits(tmp_path: Path, retired_toolkit: str) -> None:
+    """Removing the toolkit entry restores config validity without replacing it or dropping attachments."""
+    runtime_paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "storage")
+    tools = ["attachments", retired_toolkit]
+    config = {
+        "models": {"default": {"provider": "openai", "id": "test-model"}},
+        "agents": {"helper": {"display_name": "Helper", "tools": tools}},
+    }
+
+    with pytest.raises(ConfigRuntimeValidationError, match=f"Unknown tool '{retired_toolkit}'"):
+        validate_config_with_runtime(config, runtime_paths)
+
+    tools.remove(retired_toolkit)
+    validate_config_with_runtime(config, runtime_paths)
+
+
 @pytest.mark.parametrize(
     ("tool_name", "field_name"),
     [
-        ("openbb", "openbb_pat"),
         ("sql", "db_url"),
         ("custom_api", "headers"),
         ("daytona", "sandbox_env_vars"),
+        ("boxd", "machine_env_vars"),
         ("baidusearch", "headers"),
     ],
 )

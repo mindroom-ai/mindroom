@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import threading
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
+import nio
 import pytest
 import structlog
 import yaml
@@ -24,10 +25,11 @@ from mindroom.entity_resolution import current_entity_id
 from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.matrix.invited_rooms_store import invited_rooms_path, remember_invited_room
 from mindroom.matrix.personal_room_store import personal_room_record_path
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.sync_continuity import SyncContinuityStore
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.tool_system.runtime_context import tool_runtime_context
-from tests.conftest import TEST_PASSWORD, make_matrix_client_mock
 from tests.contacts.test_tools import (
     BOB_ROOM,
     CAROL,
@@ -46,6 +48,8 @@ from tests.contacts.test_tools import (
     _stored,
     _terms,
 )
+from tests.runtime_fixture_helpers import make_matrix_client_mock
+from tests.support.common import TEST_PASSWORD
 from tests.test_generated_agents import CO_OWNER, OWNER, _load, _personal
 
 if TYPE_CHECKING:
@@ -114,6 +118,7 @@ async def _accept(
     return await flow.accept_contact(
         flow.tool_actor(_context(config, paths, agent_name, requester_id, runtime), agent_name),
         contact_id,
+        provenance=SYSTEM_OUTPUT,
         rules=rules,
         tools=tools,
     )
@@ -221,7 +226,12 @@ async def test_accept_creates_room_invites_and_joins(tmp_path: Path) -> None:
         accepted = await _accept(config, paths, runtime, record.id)
 
     client = runtime.clients["mind_bob"]
-    matrix.create.assert_awaited_once_with(client, "Alice's Mind ↔ Bob's Mind", initial_state=ROOM_STATE)
+    matrix.create.assert_awaited_once_with(
+        client,
+        "Alice's Mind ↔ Bob's Mind",
+        initial_state=ROOM_STATE,
+        invite_power_level=50,
+    )
     invitees = (_account(paths, "mind_alice"), OWNER, CO_OWNER)
     assert matrix.invited() == {(client, CONTACT_ROOM, user_id) for user_id in invitees}
     assert matrix.invite.await_count == len(invitees)
@@ -246,7 +256,12 @@ async def test_the_personal_room_agent_accepts_and_the_target_agent_creates_the_
         await _accept(config, paths, runtime, record.id)
 
     client = runtime.clients["work_bob"]
-    matrix.create.assert_awaited_once_with(client, "Alice's Mind ↔ Bob's Work", initial_state=ROOM_STATE)
+    matrix.create.assert_awaited_once_with(
+        client,
+        "Alice's Mind ↔ Bob's Work",
+        initial_state=ROOM_STATE,
+        invite_power_level=50,
+    )
     invitees = (_account(paths, "mind_alice"), OWNER, CO_OWNER)
     assert matrix.invited() == {(client, CONTACT_ROOM, user_id) for user_id in invitees}
     assert _joined(runtime) == _kept(config, paths) == {"mind_alice", "work_bob"}
@@ -268,7 +283,12 @@ async def test_a_person_target_accepts_through_their_personal_agent_and_the_requ
         await _accept(config, paths, runtime, record.id, **carol)
 
     client = runtime.clients["mind_alice"]
-    matrix.create.assert_awaited_once_with(client, f"Alice's Mind ↔ {CAROL}", initial_state=ROOM_STATE)
+    matrix.create.assert_awaited_once_with(
+        client,
+        f"Alice's Mind ↔ {CAROL}",
+        initial_state=ROOM_STATE,
+        invite_power_level=50,
+    )
     assert matrix.invited() == {(client, CONTACT_ROOM, OWNER), (client, CONTACT_ROOM, CAROL)}
     assert _joined(runtime) == _kept(config, paths) == {"mind_alice"}
 
@@ -317,12 +337,13 @@ async def test_accept_kicks_off_requesting_agent_as_its_owner(tmp_path: Path) ->
     assert log_contexts == [{"room_id": ORIGIN_ROOM, "thread_id": ORIGIN_THREAD}]
     runtime.sent("mind_alice").assert_awaited_once_with(
         ORIGIN_ROOM,
-        f"@mind_alice mind_bob accepted your contact request. Continue the task in the contact room {CONTACT_ROOM}: "
-        "Plan the dinner",
+        "@mind_alice mind_bob accepted your contact request. Continue the task in the contact room: Plan the dinner",
         ORIGIN_THREAD,
-        "native:contacts",
+        f"native:contacts:{record.id}",
         {ORIGINAL_SENDER_KEY: OWNER},
+        provenance=UNRESTRICTED_OUTPUT,
         trigger_dispatch=True,
+        mentions=[current_entity_id("mind_alice", paths).full_id],
     )
     for name in ("mind_bob", "mind_carol", "work_bob"):
         runtime.sent(name).assert_not_awaited()
@@ -364,7 +385,9 @@ async def test_a_person_requester_hears_from_the_accepting_agent_only_in_a_room_
     (call,) = send.await_args_list
     client, room_id, content = call.args
     assert (client, room_id) == (runtime.clients["mind_carol"], ORIGIN_ROOM)
-    assert content["body"] == f"mind_carol accepted your contact request. The contact room is {CONTACT_ROOM}."
+    body = "mind_carol accepted your contact request. The contact room is ready."
+    assert content["body"] == body
+    assert content["formatted_body"] == f"<p>{body}</p>\n"
     assert content["m.relates_to"]["event_id"] == ORIGIN_THREAD
     assert (content["m.mentions"], content[SKIP_MENTIONS_KEY]) == ({}, True)
 
@@ -378,7 +401,7 @@ async def test_accept_refuses_non_pending(tmp_path: Path) -> None:
     declined = await _pending(config, paths, runtime, target=CAROL)
     removed = await _pending(config, paths, runtime, party="me", target="mind_carol")
     carol = _context(config, paths, "mind_carol", CAROL, runtime)
-    await flow.decline_contact(flow.tool_actor(carol, "mind_carol"), declined.id)
+    await flow.decline_contact(flow.tool_actor(carol, "mind_carol"), declined.id, provenance=SYSTEM_OUTPUT)
     await flow.remove_contact(
         flow.tool_actor(_context(config, paths, "mind_alice", OWNER, runtime), "mind_alice"),
         removed.id,
@@ -573,7 +596,7 @@ async def test_a_cancellation_during_the_store_write_keeps_the_contact_it_activa
     runtime = _runtime()
     record = await _pending(config, paths, runtime)
     writing, release = threading.Event(), threading.Event()
-    store = flow.update_contacts
+    store = update_contacts
 
     def slow_update(runtime_paths: RuntimePaths, change: Callable[[Any], Any]) -> Any:  # noqa: ANN401
         # The write that activates the contact comes once the room is named.
@@ -714,6 +737,69 @@ async def test_a_request_whose_agent_lost_contacts_cannot_be_accepted(tmp_path: 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("corrupt", [False, True], ids=["recorded", "corrupt"])
+@pytest.mark.parametrize("agent_name", ["mind_carol", "creator"])
+async def test_invite_reconciliation_never_joins_a_non_partys_contact_room(
+    tmp_path: Path,
+    corrupt: bool,
+    agent_name: str,
+) -> None:
+    """An ordinary invite from the counterparty must not join, even with accept_invites enabled."""
+    config, paths = _setup(tmp_path)
+    runtime = _runtime()
+    record = await _pending(config, paths, runtime)
+    with _matrix():
+        await _accept(config, paths, runtime, record.id)
+    if corrupt:
+        _contacts_path(paths).write_text("not json", encoding="utf-8")
+
+    assert config.agents[agent_name].accept_invites is True
+    lifecycle = _room_lifecycle(config, paths, agent_name)
+    invited = nio.MatrixInvitedRoom(CONTACT_ROOM, _account(paths, agent_name))
+    invited.inviter = _account(paths, "mind_bob")
+    lifecycle.deps.runtime.client.invited_rooms = {CONTACT_ROOM: invited}
+    lifecycle.deps.runtime.client.rooms = {}
+    await lifecycle.reconcile_pending_invites()
+
+    lifecycle.deps.change_membership.assert_not_awaited()
+    assert lifecycle._pending_room_invites == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kept_by", ["saved-invite", "space-child"])
+async def test_room_cleanup_drops_a_non_partys_contact_membership(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kept_by: str,
+) -> None:
+    """A saved invite or a canonical room listing cannot keep a non-party in an active contact room."""
+    config, paths = _setup(tmp_path)
+    runtime = _runtime()
+    record = await _pending(config, paths, runtime)
+    with _matrix():
+        await _accept(config, paths, runtime, record.id)
+
+    outsider = _room_lifecycle(config, paths, "creator")
+    outsider.deps = replace(outsider.deps, get_configured_rooms=lambda: [ADHOC_ROOM])
+    if kept_by == "saved-invite":
+        remember_invited_room(invited_rooms_path(paths, "creator"), CONTACT_ROOM)
+    else:
+        client = outsider.deps.runtime.client
+        parent = nio.MatrixRoom(ADHOC_ROOM, _account(paths, "creator"))
+        parent.children.add(CONTACT_ROOM)
+        client.rooms = {ADHOC_ROOM: parent}
+        monkeypatch.setattr("mindroom.bot_room_lifecycle._listed_rooms", AsyncMock(return_value={CONTACT_ROOM: OWNER}))
+        monkeypatch.setattr("mindroom.bot_room_lifecycle.names_canonical_parent", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        "mindroom.bot_room_lifecycle.get_joined_rooms",
+        AsyncMock(return_value=[ADHOC_ROOM, CONTACT_ROOM]),
+    )
+
+    assert await outsider._rooms_to_leave() == [CONTACT_ROOM]
+    assert CONTACT_ROOM not in await _room_lifecycle(config, paths, "mind_bob")._rooms_to_leave()
+
+
+@pytest.mark.asyncio
 async def test_room_cleanup_reads_the_contacts_store_only_for_a_personal_agent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -754,7 +840,7 @@ async def test_a_contact_room_is_never_kept_as_an_invited_room(
     await lifecycle.join_configured_rooms()
 
     assert lifecycle.invited_room_ids() == {ADHOC_ROOM}
-    lifecycle.deps.change_membership.assert_awaited_once_with(ADHOC_ROOM, "join")
+    lifecycle.deps.change_membership.assert_awaited_once_with(ADHOC_ROOM, "join", on_http_error=ANY)
 
 
 @pytest.mark.asyncio
@@ -819,14 +905,20 @@ async def test_an_owner_accepts_on_the_portal_and_the_request_thread_says_so(tmp
     record = await _pending(config, paths, runtime)
 
     with _matrix(), _delivered("$decided") as send:
-        accepted = await flow.accept_contact(_portal(config, paths, runtime), record.id, rules=None, tools=None)
+        accepted = await flow.accept_contact(
+            _portal(config, paths, runtime),
+            record.id,
+            rules=None,
+            tools=None,
+            provenance=SYSTEM_OUTPUT,
+        )
 
     assert (accepted.status, accepted.room_id) == ("active", CONTACT_ROOM)
     assert _thread_posts(send, BOB_ROOM) == [
         (
             runtime.clients["mind_bob"],
             "$notice",
-            f"Accepted on the Connections page. The contact room is {CONTACT_ROOM}.",
+            "Accepted on the Connections page. The contact room is ready.",
         ),
     ]
     runtime.sent("mind_alice").assert_awaited_once()
@@ -840,7 +932,7 @@ async def test_an_owner_declines_on_the_portal_and_both_threads_hear_it(tmp_path
     record = await _pending(config, paths, runtime)
 
     with _delivered("$decided") as send:
-        declined = await flow.decline_contact(_portal(config, paths, runtime), record.id)
+        declined = await flow.decline_contact(_portal(config, paths, runtime), record.id, provenance=SYSTEM_OUTPUT)
 
     assert declined.status == "declined"
     assert _thread_posts(send, BOB_ROOM) == [
@@ -859,7 +951,13 @@ async def test_a_portal_decision_on_a_request_never_posted_answers_no_thread(tmp
     (record,) = _stored(paths)
 
     with _matrix(), _delivered("$decided") as send:
-        accepted = await flow.accept_contact(_portal(config, paths, runtime), record.id, rules=None, tools=None)
+        accepted = await flow.accept_contact(
+            _portal(config, paths, runtime),
+            record.id,
+            rules=None,
+            tools=None,
+            provenance=SYSTEM_OUTPUT,
+        )
 
     assert accepted.status == "active"
     assert _thread_posts(send, BOB_ROOM) == []
@@ -873,8 +971,8 @@ async def test_a_decision_without_the_owners_personal_room_says_so(tmp_path: Pat
     record = await _pending(config, paths, runtime)
     personal_room_record_path(paths, "mind_bob", CO_OWNER).unlink()
     for decide in (
-        lambda actor: flow.accept_contact(actor, record.id, rules=None, tools=None),
-        lambda actor: flow.decline_contact(actor, record.id),
+        lambda actor: flow.accept_contact(actor, record.id, rules=None, tools=None, provenance=SYSTEM_OUTPUT),
+        lambda actor: flow.decline_contact(actor, record.id, provenance=SYSTEM_OUTPUT),
     ):
         with pytest.raises(ValueError, match=rf"^{CO_OWNER} has no personal room to answer this request in$"):
             await decide(_portal(config, paths, runtime))

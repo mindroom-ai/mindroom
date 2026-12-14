@@ -18,41 +18,51 @@ from typing import TYPE_CHECKING, Literal
 
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.agent_loop.spec import UnstoredSession
+from mindroom.ai_policy import current_ai_policy_scope, rebind_ai_policy_scope
 from mindroom.llm.events import ReportedCall
 from mindroom.llm.runs import RunRequirement
 from mindroom.runtime_resolution import resolve_agent_execution
 from mindroom.tool_jobs.control import job_owns_execution
 from mindroom.tool_system.dedicated_threads import JOB_CALL_EXECUTOR
-from mindroom.tool_system.invocation import execute_tool_call, model_tool_outcome, run_tool_call
+from mindroom.tool_system.invocation import CallResult, model_tool_outcome, run_tool_call
 from mindroom.tool_system.progress import structured_result_requested
 from mindroom.tool_system.runtime_context import (
-    detached_authority_scope,
+    DetachedToolRuntime,
     note_call_refusal,
-    tool_runtime_context,
+    tool_execution_scope,
 )
-from mindroom.tool_system.tool_access import ToolKey, UnknownToolError, validate_tool_arguments
+from mindroom.tool_system.tool_access import (
+    InvalidToolArgumentsError,
+    ToolKey,
+    UnknownToolError,
+    validate_tool_arguments,
+)
 from mindroom.tool_system.tool_function import (
     EXPLICIT_CONFIRMATION_APPROVAL_TYPE,
     POLICY_CONFIRMATION_APPROVAL_TYPE,
     ToolGate,
+    ToolOutcome,
+    check_turn_restrictions,
     close_toolkits,
     connect_toolkits,
+    turn_restrictions_refusal,
 )
 from mindroom.tool_system.tool_hooks import owned_sync_tool_completion
 from mindroom.workers.named import named_workers_refusal
 from mindroom.workers.placements import placement_for_session
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 
     from mindroom.agent_loop.spec import RunContext
+    from mindroom.ai_policy import AIPolicyScope
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.llm.runs import RunRecord
     from mindroom.session_storage.store import ConversationStore
     from mindroom.session_storage.types import ConversationSession
-    from mindroom.tool_system.invocation import CallResult, ToolMiddleware
-    from mindroom.tool_system.runtime_context import DetachedRequesterContext, ToolRuntimeContext
+    from mindroom.tool_system.invocation import ToolMiddleware
+    from mindroom.tool_system.runtime_context import ToolExecutionContext, ToolRuntimeContext
     from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction, ToolkitClose, ToolValue
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
 
@@ -65,9 +75,9 @@ def cli_dispatch_active() -> bool:
 
 
 @contextmanager
-def cli_dispatch_scope() -> Iterator[None]:
-    """Mark this context as executing a CLI-dispatched tool call, which ``cli_dispatch_active`` reports."""
-    token = _INNER.set(True)
+def cli_dispatch_scope(*, active: bool = True) -> Iterator[None]:
+    """Mark a CLI-dispatched tool call, or mask the marker when starting a separate response."""
+    token = _INNER.set(active)
     try:
         yield
     finally:
@@ -129,7 +139,7 @@ class AgentToolCallWaiting:
 
 @dataclass(frozen=True, slots=True)
 class AgentToolCallMedia:
-    """The media a successful CLI call returned beside its text."""
+    """The media a CLI call returned beside its text, without the programmatic payload."""
 
     media: ToolValue
 
@@ -137,12 +147,24 @@ class AgentToolCallMedia:
 type AgentToolCallEvent = AgentToolCallStep | AgentToolCallWaiting | AgentToolCallMedia
 
 
-@dataclass(frozen=True, slots=True)
-class HeadlessToolAuthority:
-    """The authenticated requester and roomless execution identity of a headless tool catalog."""
+class UnknownToolkitError(UnknownToolError):
+    """A toolkit is absent; only an authorizing caller may supply a suggestion."""
 
-    context: DetachedRequesterContext
-    execution_identity: ToolExecutionIdentity
+    def __init__(self, toolkit: str, *, suggestion: str | None = None) -> None:
+        self.toolkit = toolkit
+        message = f"No toolkit {toolkit!r}"
+        if suggestion is not None:
+            message += f"; did you mean {suggestion!r}?"
+        super().__init__(message)
+
+
+class AmbiguousToolkitError(UnknownToolError):
+    """A toolkit-only selector cannot resolve to a single function."""
+
+    def __init__(self, toolkit: str, keys: tuple[ToolKey, ...]) -> None:
+        self.keys = tuple(sorted(keys, key=lambda key: key.function))
+        functions = ", ".join(key.function for key in self.keys)
+        super().__init__(f"Toolkit {toolkit!r} has multiple functions: {functions}; specify TOOLKIT.FUNCTION")
 
 
 @dataclass
@@ -159,11 +181,14 @@ class PreparedAgentToolCatalog:
     """
 
     run: RunContext
-    authority: ToolRuntimeContext | HeadlessToolAuthority
+    authority: ToolExecutionContext
     store: ConversationStore | None
     middleware: Sequence[ToolMiddleware]
     max_tool_calls_per_turn: int | None
     record: RunRecord | None = None
+    enclosing_tool: str = SHELL_FUNCTION
+    allow_team_member: bool = False
+    _ai_policy_scope: AIPolicyScope | None = field(default_factory=current_ai_policy_scope, init=False)
     _bindings: dict[ToolKey, PreparedAgentToolBinding] = field(default_factory=dict, init=False)
     _deferred: dict[str, DeferredAgentToolkit] = field(default_factory=dict, init=False)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
@@ -178,8 +203,8 @@ class PreparedAgentToolCatalog:
         if isinstance(self.run.session, UnstoredSession):
             msg = "A tool catalog needs a run that belongs to a session"
             raise TypeError(msg)
-        if (detached := self.detached_authority) is not None:
-            context, identity = detached.context, detached.execution_identity
+        if isinstance(context := self.authority, DetachedToolRuntime):
+            identity = context.execution_identity
             if (
                 identity.channel != "headless"
                 or identity.room_id is not None
@@ -196,12 +221,7 @@ class PreparedAgentToolCatalog:
     @property
     def runtime_context(self) -> ToolRuntimeContext | None:
         """Return the catalog's Matrix context, if any."""
-        return None if isinstance(self.authority, HeadlessToolAuthority) else self.authority
-
-    @property
-    def detached_authority(self) -> HeadlessToolAuthority | None:
-        """Return the catalog's headless authority, if any."""
-        return self.authority if isinstance(self.authority, HeadlessToolAuthority) else None
+        return None if isinstance(self.authority, DetachedToolRuntime) else self.authority
 
     @property
     def agent_name(self) -> str:
@@ -211,14 +231,12 @@ class PreparedAgentToolCatalog:
     @property
     def config(self) -> Config:
         """Return the config snapshot under which the tools were prepared."""
-        authority = self.authority
-        return (authority.context if isinstance(authority, HeadlessToolAuthority) else authority).config
+        return self.authority.config
 
     @property
     def runtime_paths(self) -> RuntimePaths:
         """Return the paths of the runtime this catalog belongs to."""
-        authority = self.authority
-        return (authority.context if isinstance(authority, HeadlessToolAuthority) else authority).runtime_paths
+        return self.authority.runtime_paths
 
     @property
     def effective_execution_identity(self) -> ToolExecutionIdentity:
@@ -239,12 +257,8 @@ class PreparedAgentToolCatalog:
     @contextmanager
     def tool_scope(self) -> Iterator[None]:
         """Rebind this catalog's authority without manufacturing a Matrix conversation."""
-        if (detached := self.detached_authority) is not None:
-            with detached_authority_scope(detached.context, detached.execution_identity):
-                yield
-        else:
-            with tool_runtime_context(self.runtime_context):
-                yield
+        with tool_execution_scope(self.authority), rebind_ai_policy_scope(self._ai_policy_scope):
+            yield
 
     @property
     def session(self) -> ConversationSession:
@@ -351,6 +365,8 @@ class PreparedAgentToolCatalog:
         bindings: dict[ToolKey, PreparedAgentToolBinding] = {}
         instructions = (toolkit.guidance,) if toolkit.guidance else ()
         for function in functions:
+            if function.direct_only:
+                continue
             if namespace is None and function.registered_toolkit == "agent":
                 msg = "The agent toolkit namespace is reserved for generated functions"
                 raise ValueError(msg)
@@ -367,43 +383,45 @@ class PreparedAgentToolCatalog:
         self._check_open()
         return tuple(self._bindings.values())
 
-    def metadata(self) -> list[dict[str, object]]:
+    def metadata(self, toolkit: str | None = None) -> list[dict[str, object]]:
         """Return discovery records without preparing deferred schemas."""
         self._check_open()
-        return [
+        records: list[dict[str, object]] = [
             {"toolkit": key.toolkit, "function": key.function, "description": binding.function.description or ""}
             for key, binding in self._bindings.items()
-        ] + [
+            if toolkit is None or key.toolkit == toolkit
+        ]
+        records.extend(
             {"toolkit": item.name, "description": item.description, "deferred": True}
             for item in self._deferred.values()
-        ]
+            if toolkit is None or item.name == toolkit
+        )
+        return records
 
-    def prepared_single_key(self, toolkit: str) -> ToolKey | None:
-        """Return the sole already-prepared key for ``toolkit``, or None if deferred, missing, or multi-function."""
+    def prepared_keys(self, toolkit: str) -> tuple[ToolKey, ...]:
+        """Return the already-prepared function keys for this toolkit without loading it."""
         self._check_open()
-        if toolkit in self._deferred:
-            return None
-        matches = [known for known in self._bindings if known.toolkit == toolkit]
-        return matches[0] if len(matches) == 1 else None
+        return tuple(key for key in self._bindings if key.toolkit == toolkit)
+
+    def is_deferred(self, toolkit: str) -> bool:
+        """Check whether a toolkit still needs materialization."""
+        self._check_open()
+        return toolkit in self._deferred
 
     def _lookup_binding(self, key: ToolKey | str) -> PreparedAgentToolBinding:
         if isinstance(key, str):
-            matches = [binding for known, binding in self._bindings.items() if known.toolkit == key]
+            matches = self.prepared_keys(key)
             if len(matches) == 1:
-                return matches[0]
-            if matches:
-                functions = sorted(binding.key.function for binding in matches)
-                msg = f"Toolkit {key!r} has multiple functions: {', '.join(functions)}; specify TOOLKIT.FUNCTION"
-            else:
-                msg = f"No toolkit {key!r}"
-            raise UnknownToolError(msg)
+                return self._bindings[matches[0]]
+            if not matches:
+                raise UnknownToolkitError(key)
+            raise AmbiguousToolkitError(key, matches)
         binding = self._bindings.get(key)
         if binding is None:
             functions = sorted(known.function for known in self._bindings if known.toolkit == key.toolkit)
-            if functions:
-                msg = f"Toolkit {key.toolkit!r} has no function {key.function!r}; its functions: {', '.join(functions)}"
-            else:
-                msg = f"No toolkit {key.toolkit!r}"
+            if not functions:
+                raise UnknownToolkitError(key.toolkit)
+            msg = f"Toolkit {key.toolkit!r} has no function {key.function!r}; its functions: {', '.join(functions)}"
             raise UnknownToolError(msg)
         return binding
 
@@ -430,7 +448,8 @@ class PreparedAgentToolCatalog:
             if deferred is not None:
                 with self.tool_scope():
                     toolkit = await deferred.materialize()
-                await connect_toolkits((toolkit,), self._closes)
+                with rebind_ai_policy_scope(self._ai_policy_scope):
+                    await connect_toolkits((toolkit,), self._closes)
                 # A deferred toolkit's functions are reached under the name it was listed under, which an agent's
                 # build gives as the registered tool they come from.
                 self._prepare(toolkit, toolkit.functions, deferred.name)
@@ -478,7 +497,10 @@ def _failure(
     return AgentToolCallStep("completed", binding.key, call)
 
 
-def _invalid_arguments_reason(binding: PreparedAgentToolBinding, arguments: dict[str, object]) -> str:
+def _invalid_arguments_reason(
+    binding: PreparedAgentToolBinding,
+    arguments: dict[str, object],
+) -> str | None:
     """Explain an explicitly requested but unavailable named worker without opening the shell's schema."""
     if (
         binding.key == ToolKey("shell", SHELL_FUNCTION)
@@ -490,7 +512,7 @@ def _invalid_arguments_reason(binding: PreparedAgentToolBinding, arguments: dict
         # A CLI call reports this as a named-worker refusal, as it does one its shell raises.
         note_call_refusal()
         return reason or "Named workers need a shell that runs in a worker."
-    return "Invalid tool arguments"
+    return None
 
 
 def _check_resolves(
@@ -530,14 +552,23 @@ def execute_agent_tool_call(
     *,
     authorize: Callable[[], Awaitable[None]] | None = None,
     requirement: RunRequirement | None = None,
+    validation_parameters: Mapping[str, object] | None = None,
 ) -> AsyncIterator[AgentToolCallEvent]:
     """Execute a prepared call without a provider request or transcript insertion.
 
     Caller must authorize immediately before dispatch. Waiting and continuation
     events require the response owner's control adapter; never bypass pause checks.
     Closing/cancelling waits for the synchronous leaves a call started before releasing the catalog.
+    Validation and argument-error hints use the binding schema unless the caller supplies its own projection.
     """
-    return _execute_agent_tool_call(binding, call_id, arguments, authorize=authorize, requirement=requirement)
+    return _execute_agent_tool_call(
+        binding,
+        call_id,
+        arguments,
+        authorize=authorize,
+        requirement=requirement,
+        validation_parameters=validation_parameters,
+    )
 
 
 def execute_agent_shell_call(
@@ -572,6 +603,7 @@ def _admit_call(
     call_id: str,
     arguments: dict[str, object],
     requirement: RunRequirement | None,
+    validation_parameters: Mapping[str, object] | None,
 ) -> AgentToolCallStep | AgentToolCallWaiting | None:
     """Validate, plan, and charge the call under the catalog's admission lock."""
     catalog = binding.catalog
@@ -580,12 +612,26 @@ def _admit_call(
         if not requirement.confirmation:
             return _failure(binding, call_id, arguments, requirement.denial_note)
     try:
-        validate_tool_arguments(binding.function, arguments)
-    except ValueError:
-        return _failure(binding, call_id, arguments, _invalid_arguments_reason(binding, arguments))
+        if validation_parameters is None:
+            validate_tool_arguments(binding.function, arguments)
+        else:
+            nullable = binding.function.nullable_optional_parameters
+            validate_tool_arguments(validation_parameters, arguments, nullable_optional_parameters=nullable)
+    except InvalidToolArgumentsError as exc:
+        return _failure(binding, call_id, arguments, _invalid_arguments_reason(binding, arguments) or str(exc))
     limit = catalog.max_tool_calls_per_turn
     if limit is not None and catalog._call_count >= limit:
         return _failure(binding, call_id, arguments, "Tool call limit reached")
+    denial = check_turn_restrictions(
+        catalog.authority.turn_restrictions,
+        function=binding.function,
+        arguments=arguments,
+        runtime_context=catalog.runtime_context,
+    )
+    if denial is not None:
+        catalog._call_count += 1
+        outcome = turn_restrictions_refusal(binding.function, denial)
+        return _failure(binding, call_id, arguments, outcome.content)
     # A call that resumes from its decision runs now, so only a fresh call plans its execution.
     execution = binding.function.planned_execution(call_id, arguments) if requirement is None else None
     if execution is not None and execution.is_paused:
@@ -614,6 +660,7 @@ async def _execute_agent_tool_call(
     shell_leaf: Callable[[dict[str, object]], Awaitable[object]] | None = None,
     authorize: Callable[[], Awaitable[None]] | None = None,
     requirement: RunRequirement | None = None,
+    validation_parameters: Mapping[str, object] | None = None,
 ) -> AsyncIterator[AgentToolCallEvent]:
     catalog = binding.catalog
     # The call runs with the arguments it was admitted with, whatever the caller does with its dict later.
@@ -623,7 +670,7 @@ async def _execute_agent_tool_call(
         binding,
         authorize,
         exclusive=binding.function.controls_run,
-        admit=lambda: _admit_call(binding, call_id, arguments, requirement),
+        admit=lambda: _admit_call(binding, call_id, arguments, requirement, validation_parameters),
     ) as early:
         if early is not None:
             yield early
@@ -644,16 +691,21 @@ async def _execute_agent_tool_call(
         with catalog.tool_scope():
             async with owned_sync_tool_completion(JOB_CALL_EXECUTOR if job_owns_execution() else None):
                 with cli_dispatch_scope():
-                    context = catalog.run.call_context(call_id)
-                    structured = None
-                    if structured_result_requested():
-                        structured = await run_tool_call(function, arguments, context, middleware=catalog.middleware)
-                        outcome = model_tool_outcome(function, structured)
+                    context = catalog.run.call_context(
+                        call_id,
+                        human_approved=requirement is not None and requirement.tool_execution.human_approved,
+                    )
+                    result = await run_tool_call(function, arguments, context, middleware=catalog.middleware)
+                    if (error := result.error) is not None:
+                        params = function.parameters if validation_parameters is None else validation_parameters
+                        if arg_error := InvalidToolArgumentsError.from_unexpected_keyword(params, arguments, error):
+                            result = CallResult("failed", ToolOutcome(content=str(arg_error), is_error=True))
+                    outcome = model_tool_outcome(function, result)
+                    structured = result if structured_result_requested() else None
+                    if structured is not None:
                         outcome = replace(outcome, content=structured_result_preview(outcome.content))
-                    else:
-                        outcome = await execute_tool_call(function, arguments, context, middleware=catalog.middleware)
         if outcome.images or outcome.audios or outcome.videos or outcome.files:
-            yield AgentToolCallMedia(outcome)
+            yield AgentToolCallMedia(replace(outcome, structured_content=None))
         kind = "continuation_required" if outcome.stop_after_call else "completed"
         yield AgentToolCallStep(
             kind,
@@ -670,10 +722,11 @@ __all__ = [
     "AgentToolCallMedia",
     "AgentToolCallStep",
     "AgentToolCallWaiting",
+    "AmbiguousToolkitError",
     "DeferredAgentToolkit",
-    "HeadlessToolAuthority",
     "PreparedAgentToolBinding",
     "PreparedAgentToolCatalog",
+    "UnknownToolkitError",
     "cli_dispatch_active",
     "cli_dispatch_scope",
     "execute_agent_shell_call",

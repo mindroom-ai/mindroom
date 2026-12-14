@@ -1,5 +1,5 @@
 import { IntegrationProvider, IntegrationScope } from "../types";
-import { scopedApiUrl } from "..";
+import { scopedApiUrl } from "../index";
 import { HomeAssistantIntegration } from "@/components/HomeAssistantIntegration/HomeAssistantIntegration";
 
 const homeAssistantUrl = (

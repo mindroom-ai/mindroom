@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 from dataclasses import dataclass, field, replace
+from threading import Lock
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock
@@ -18,7 +19,9 @@ from mindroom.desktop.accessibility import (
     AccessibilityState,
     DesktopApp,
     DesktopRect,
-    filter_accessibility_state,
+    InputDestination,
+    _computer_scope_active,
+    _filter_accessibility_state,
 )
 from mindroom.desktop.bridge import DesktopBridge
 from mindroom.desktop.bridge_session import DesktopBridgeSessionDeps
@@ -35,7 +38,7 @@ from mindroom.desktop.shell import DesktopShell
 from mindroom.shell.output import SpoolCapture
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Sequence
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
@@ -83,6 +86,25 @@ MEDIA = EncryptedDesktopMedia(
     size=len(SCREENSHOT.content),
 )
 SAVED_SESSION = DesktopMatrixSession("https://matrix.example.org", "@desktop:example.org", "DESKTOP", "token")
+
+
+def virtual_ax_clock(monkeypatch: pytest.MonkeyPatch) -> Callable[[], float]:
+    """Share virtual monotonic time between bridge deadlines and AX worker threads."""
+    now = 100.0
+    lock = Lock()
+
+    def monotonic() -> float:
+        with lock:
+            return now
+
+    def sleep(seconds: float) -> None:
+        nonlocal now
+        with lock:
+            now += seconds
+
+    # Replace only AX's time reference, not the process-wide clock used by asyncio.
+    monkeypatch.setattr("mindroom.desktop.accessibility.time", SimpleNamespace(monotonic=monotonic, sleep=sleep))
+    return monotonic
 
 
 class IdleSource:
@@ -183,7 +205,7 @@ def fake_cloudflare_access(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         applications.append(app_url)
         return SimpleNamespace(current_token=lambda: "access-token")
 
-    monkeypatch.setattr("mindroom.desktop.cloudflare_access.CloudflareAccessTokenProvider.create", create)
+    monkeypatch.setattr("mindroom.desktop.cloudflare_access._CloudflareAccessTokenProvider.create", create)
     return applications
 
 
@@ -192,7 +214,6 @@ class FakeProvider:
     """Record the local operations requested of the GUI provider."""
 
     calls: list[tuple[str, object]] = field(default_factory=list)
-    all_apps: bool = False
     running_apps: list[DesktopApp] = field(default_factory=list)
     screenshot_error: bool = False
     click_error: bool = False
@@ -203,6 +224,7 @@ class FakeProvider:
     get_app_state_kwargs: list[dict[str, object]] = field(default_factory=list)
     window_id_calls: list[int | None] = field(default_factory=list)
     window_fallback_calls: list[tuple[str, bool]] = field(default_factory=list)
+    paste_deadlines: list[float | None] = field(default_factory=list)
 
     def status(self) -> dict[str, object]:
         """Record status."""
@@ -212,14 +234,10 @@ class FakeProvider:
             "accessibility": {"available": True, "backend": "fake"},
         }
 
-    def set_all_apps(self, enabled: bool) -> None:
-        """Remember the scope the bridge last gave the provider's own target checks."""
-        self.all_apps = enabled
-
     def list_apps(self) -> list[DesktopApp]:
         """Return the configured fake application, and with every app in scope the other running ones."""
         self.calls.append(("list_apps", None))
-        return [DesktopApp(APP_ID, "Editor", True), *(self.running_apps if self.all_apps else [])]
+        return [DesktopApp(APP_ID, "Editor", True), *(self.running_apps if _computer_scope_active() else [])]
 
     def launch_app(self, app_id: str) -> None:
         """Record one exact allowlisted application launch."""
@@ -266,7 +284,7 @@ class FakeProvider:
             elements=STATE.elements if include_elements else (),
             window_id=window_id,
         )
-        return filter_accessibility_state(
+        return _filter_accessibility_state(
             base,
             interactive_only=interactive_only,
             query=query,
@@ -281,50 +299,119 @@ class FakeProvider:
             raise DesktopProviderError(msg)
         return SCREENSHOT
 
-    def click_element(self, *, app_id: str, state_id: str, element_index: int) -> None:
+    def click_element(
+        self,
+        *,
+        destination: InputDestination,
+        element_index: int,
+        click_count: int = 1,
+        modifiers: Sequence[str] = (),
+        is_interrupted: Callable[[], bool] | None = None,
+    ) -> None:
         """Record one semantic press."""
-        self.calls.append(("click_element", (app_id, state_id, element_index)))
+        del is_interrupted
+        if click_count != 1 or modifiers:
+            self.calls.append(
+                (
+                    "click_element",
+                    (destination.app_id, destination.state_id, element_index, click_count, list(modifiers)),
+                ),
+            )
+        else:
+            self.calls.append(("click_element", (destination.app_id, destination.state_id, element_index)))
 
-    def set_value(self, *, app_id: str, state_id: str, element_index: int, value: str) -> None:
+    def set_value(
+        self,
+        *,
+        destination: InputDestination,
+        element_index: int,
+        value: str,
+        allow_value_change: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
+    ) -> None:
         """Record one semantic value change."""
-        self.calls.append(("set_value", (app_id, state_id, element_index, value)))
+        del allow_value_change, is_interrupted
+        self.calls.append(("set_value", (destination.app_id, destination.state_id, element_index, value)))
 
     def scroll_element(
         self,
         *,
-        app_id: str,
-        state_id: str,
+        destination: InputDestination,
         element_index: int,
         direction: str,
         pages: int,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Record one element-scoped scroll."""
-        self.calls.append(("scroll_element", (app_id, state_id, element_index, direction, pages)))
+        del is_interrupted
+        self.calls.append(
+            ("scroll_element", (destination.app_id, destination.state_id, element_index, direction, pages)),
+        )
 
     def perform_action(
         self,
         *,
-        app_id: str,
-        state_id: str,
+        destination: InputDestination,
         element_index: int,
         action_name: str,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Record one advertised accessibility action."""
-        self.calls.append(("perform_action", (app_id, state_id, element_index, action_name)))
+        del is_interrupted
+        self.calls.append(("perform_action", (destination.app_id, destination.state_id, element_index, action_name)))
+
+    def select_text(
+        self,
+        *,
+        destination: InputDestination,
+        element_index: int,
+        text: str | None = None,
+        start: int | None = None,
+        end: int | None = None,
+        allow_value_change: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
+    ) -> None:
+        """Record one semantic text selection."""
+        del allow_value_change, is_interrupted
+        self.calls.append(("select_text", (destination.app_id, destination.state_id, element_index, text, start, end)))
+
+    def paste(
+        self,
+        *,
+        destination: InputDestination,
+        text: str,
+        fmt: str = "text",
+        element_index: int | None = None,
+        allow_value_change: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
+        deadline_monotonic: float | None = None,
+    ) -> None:
+        """Record one rich paste action."""
+        del is_interrupted, allow_value_change
+        self.calls.append(("paste", (destination.app_id, destination.state_id, text, fmt, element_index)))
+        self.window_fallback_calls.append(("paste", destination.validation == "same_window"))
+        self.paste_deadlines.append(deadline_monotonic)
 
     def click(
         self,
         *,
-        app_id: str,
-        state_id: str,
+        destination: InputDestination,
         x: int,
         y: int,
         button: str,
-        allow_window_fallback: bool = False,
+        click_count: int = 1,
+        modifiers: Sequence[str] = (),
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Record one normalized fallback click."""
-        self.calls.append(("click", (app_id, state_id, x, y, button)))
-        self.window_fallback_calls.append(("click", allow_window_fallback))
+        del is_interrupted
+        if click_count != 1 or modifiers:
+            self.calls.append(
+                ("click", (destination.app_id, destination.state_id, x, y, button, click_count, list(modifiers))),
+            )
+        else:
+            self.calls.append(("click", (destination.app_id, destination.state_id, x, y, button)))
+        self.window_fallback_calls.append(("click", destination.validation == "same_window"))
         if self.stale_state:
             msg = "Accessibility state is stale; request get_app_state again before acting."
             raise AccessibilityError(msg)
@@ -335,57 +422,70 @@ class FakeProvider:
     def type_text(
         self,
         *,
-        app_id: str,
-        state_id: str,
+        destination: InputDestination,
         text: str,
         element_index: int | None = None,
-        allow_window_fallback: bool = False,
+        allow_value_change: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Record fallback text and the element it targets, if any."""
-        self.calls.append(("type_text", (app_id, state_id, text, element_index)))
-        self.window_fallback_calls.append(("type_text", allow_window_fallback))
+        del is_interrupted, allow_value_change
+        self.calls.append(("type_text", (destination.app_id, destination.state_id, text, element_index)))
+        self.window_fallback_calls.append(("type_text", destination.validation == "same_window"))
 
     def scroll(
         self,
         *,
-        app_id: str,
-        state_id: str,
-        direction: str,
-        pages: int,
-        x: int | None,
-        y: int | None,
-        allow_window_fallback: bool = False,
+        destination: InputDestination,
+        direction: str | None = None,
+        pages: int = 1,
+        x: int | None = None,
+        y: int | None = None,
+        element_index: int | None = None,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
-        """Record fallback scroll."""
-        self.calls.append(("scroll", (app_id, state_id, direction, pages, x, y)))
-        self.window_fallback_calls.append(("scroll", allow_window_fallback))
+        """Record fallback or element-targeted scroll."""
+        del is_interrupted
+        if element_index is not None:
+            self.calls.append(("scroll", (destination.app_id, destination.state_id, direction, pages, element_index)))
+        else:
+            self.calls.append(("scroll", (destination.app_id, destination.state_id, direction, pages, x, y)))
+        self.window_fallback_calls.append(("scroll", destination.validation == "same_window"))
 
     def keypress(
         self,
         *,
-        app_id: str,
-        state_id: str,
+        destination: InputDestination,
         keys: list[str],
         element_index: int | None = None,
-        allow_window_fallback: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Record fallback or element-targeted keypress."""
+        del is_interrupted
         if element_index is None:
-            self.calls.append(("keypress", (app_id, state_id, keys)))
+            self.calls.append(("keypress", (destination.app_id, destination.state_id, keys)))
         else:
-            self.calls.append(("keypress", (app_id, state_id, keys, element_index)))
-        self.window_fallback_calls.append(("keypress", allow_window_fallback))
+            self.calls.append(("keypress", (destination.app_id, destination.state_id, keys, element_index)))
+        self.window_fallback_calls.append(("keypress", destination.validation == "same_window"))
 
-    def double_click(self, **parameters: object) -> None:
+    def double_click(self, *, is_interrupted: Callable[[], bool] | None = None, **parameters: object) -> None:
         """Record a double click."""
+        del is_interrupted
         self.calls.append(("double_click", parameters))
 
-    def hover(self, **parameters: object) -> None:
+    def hover(self, *, is_interrupted: Callable[[], bool] | None = None, **parameters: object) -> None:
         """Record a hover."""
+        del is_interrupted
         self.calls.append(("hover", parameters))
 
-    def drag(self, **parameters: object) -> None:
+    def drag(
+        self,
+        *,
+        is_interrupted: Callable[[], bool] | None = None,
+        **parameters: object,
+    ) -> None:
         """Record a drag."""
+        del is_interrupted
         self.calls.append(("drag", parameters))
 
 

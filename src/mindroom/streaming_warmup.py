@@ -10,6 +10,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import WorkerProgressEvent
     from mindroom.workers.models import WorkerReadyProgress
 
+__all__ = ["RenderedWarmupLine", "WorkerWarmupState"]
+
 
 def _shorten_warmup_error(error: str | None) -> str:
     """Return a concise one-line startup failure message."""

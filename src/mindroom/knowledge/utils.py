@@ -10,11 +10,17 @@ from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING
 
+from mindroom.ai_policy import (
+    refresh_active_ai_policy_scope,
+    restricted_ai_policy_scope,
+    retained_destination,
+)
 from mindroom.config.resolution import agent_knowledge_base_ids
 from mindroom.embeddings.errors import extract_classified_embedder_detail
 from mindroom.knowledge.availability import KnowledgeAvailability
 from mindroom.knowledge.file_memory_knowledge import resolve_agent_file_memory_knowledge
 from mindroom.knowledge.refresh_policy import (
+    agent_knowledge_refresh_allowed,
     ready_index_effective_availability,
     refresh_cooldown_key,
     refresh_trigger,
@@ -28,6 +34,7 @@ from mindroom.knowledge.rerank import build_reranker
 from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
 from mindroom.logging_config import get_logger
 from mindroom.runtime_protocols import SupportsConfigOrchestrator  # noqa: TC001
+from mindroom.tool_system.runtime_context import live_runtime_config
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -46,7 +53,6 @@ __all__ = [
     "configured_reranker",
     "format_knowledge_availability_notice",
     "knowledge_runtime_identity",
-    "resolve_agent_knowledge_access",
     "resolve_agent_knowledge_access_async",
     "resolve_knowledge_base_access_async",
     "semantic_agent_knowledge_base_ids",
@@ -115,6 +121,17 @@ def _lookup_knowledge_for_base(
         return None
 
 
+def _knowledge_policy_agent(
+    agent_name: str,
+    config: Config,
+    base_id: str,
+    file_memory_base_id: str | None,
+) -> str | None:
+    if base_id == file_memory_base_id or config.get_private_knowledge_base_agent(base_id) == agent_name:
+        return agent_name
+    return None  # Shared bases refresh independently of the agents using them.
+
+
 def _schedule_refresh_for_availability(
     refresh_scheduler: KnowledgeRefreshScheduler,
     base_id: str,
@@ -122,6 +139,7 @@ def _schedule_refresh_for_availability(
     config: Config,
     runtime_paths: RuntimePaths,
     execution_identity: ToolExecutionIdentity | None,
+    policy_agent: str | None,
     lookup: PublishedIndexResolution,
     availability: KnowledgeAvailability,
     wall_now: datetime,
@@ -140,6 +158,7 @@ def _schedule_refresh_for_availability(
         config=config,
         runtime_paths=runtime_paths,
         execution_identity=execution_identity,
+        policy_agent=policy_agent,
         cooldown_key=refresh_cooldown_key(lookup, config, runtime_paths, availability),
         cooldown_seconds=trigger.cooldown_seconds,
     )
@@ -162,6 +181,7 @@ def _resolve_base_knowledge(
     runtime_paths: RuntimePaths,
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     execution_identity: ToolExecutionIdentity | None,
+    policy_agent: str | None,
 ) -> tuple[KnowledgeSource | None, KnowledgeAvailability, str | None]:
     """Resolve one knowledge base source with its effective availability and last error."""
     lookup = _lookup_knowledge_for_base(
@@ -177,6 +197,7 @@ def _resolve_base_knowledge(
         runtime_paths=runtime_paths,
         refresh_scheduler=refresh_scheduler,
         execution_identity=execution_identity,
+        policy_agent=policy_agent,
     )
 
 
@@ -187,6 +208,7 @@ async def _resolve_base_knowledge_async(
     runtime_paths: RuntimePaths,
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     execution_identity: ToolExecutionIdentity | None,
+    policy_agent: str | None = None,
 ) -> tuple[KnowledgeSource | None, KnowledgeAvailability, str | None]:
     """Resolve one knowledge base without blocking the event loop on storage I/O."""
     lookup = await asyncio.get_running_loop().run_in_executor(
@@ -207,6 +229,7 @@ async def _resolve_base_knowledge_async(
         runtime_paths=runtime_paths,
         refresh_scheduler=refresh_scheduler,
         execution_identity=execution_identity,
+        policy_agent=policy_agent,
     )
 
 
@@ -218,11 +241,18 @@ def _finish_base_knowledge_resolution(
     runtime_paths: RuntimePaths,
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     execution_identity: ToolExecutionIdentity | None,
+    policy_agent: str | None = None,
 ) -> tuple[KnowledgeSource | None, KnowledgeAvailability, str | None]:
     """Finish one lookup on the caller's thread, including refresh scheduling."""
     # A cold index has a resolution; None means the binding lookup raised.
     if lookup is None:
         return None, KnowledgeAvailability.REFRESH_FAILED, None
+    if (
+        refresh_scheduler is not None
+        and policy_agent is not None
+        and not agent_knowledge_refresh_allowed(policy_agent, config, base_id)
+    ):
+        refresh_scheduler = None
     # One instant per resolve: the poll-interval boundary must not be evaluated
     # against two different clock readings within a single turn.
     wall_now = datetime.now(tz=UTC)
@@ -244,6 +274,7 @@ def _finish_base_knowledge_resolution(
             config=config,
             runtime_paths=runtime_paths,
             execution_identity=execution_identity,
+            policy_agent=policy_agent,
             lookup=lookup,
             availability=availability,
             wall_now=wall_now,
@@ -264,7 +295,7 @@ def _agent_knowledge_base_ids(
     return (*base_ids, file_memory_base_id) if file_memory_base_id is not None else base_ids
 
 
-def resolve_agent_knowledge_access(
+def _resolve_agent_knowledge_access(
     agent_name: str,
     config: Config,
     runtime_paths: RuntimePaths,
@@ -280,10 +311,11 @@ def resolve_agent_knowledge_access(
         else resolve_agent_file_memory_knowledge(agent_name, config, runtime_paths, execution_identity)
     )
     effective_config = file_memory.config if file_memory is not None else config
+    file_memory_base_id = file_memory.base_id if file_memory is not None else None
     base_ids = _agent_knowledge_base_ids(
         agent_name,
         config,
-        file_memory.base_id if file_memory is not None else None,
+        file_memory_base_id,
         only,
     )
     resolved_bases = [
@@ -293,6 +325,7 @@ def resolve_agent_knowledge_access(
             runtime_paths=runtime_paths,
             refresh_scheduler=refresh_scheduler,
             execution_identity=execution_identity,
+            policy_agent=_knowledge_policy_agent(agent_name, effective_config, base_id, file_memory_base_id),
         )
         for base_id in base_ids
     ]
@@ -326,10 +359,11 @@ async def resolve_agent_knowledge_access_async(
         )
     )
     effective_config = file_memory.config if file_memory is not None else config
+    file_memory_base_id = file_memory.base_id if file_memory is not None else None
     base_ids = _agent_knowledge_base_ids(
         agent_name,
         config,
-        file_memory.base_id if file_memory is not None else None,
+        file_memory_base_id,
         only,
     )
     resolved_bases = [
@@ -339,6 +373,7 @@ async def resolve_agent_knowledge_access_async(
             runtime_paths=runtime_paths,
             refresh_scheduler=refresh_scheduler,
             execution_identity=execution_identity,
+            policy_agent=_knowledge_policy_agent(agent_name, effective_config, base_id, file_memory_base_id),
         )
         for base_id in base_ids
     ]
@@ -361,15 +396,22 @@ class _DeferredReranker:
 
     config: RerankerConfig
     runtime_paths: RuntimePaths
+    source_config: Config
 
     async def ascore(self, query: str, documents: Sequence[str]) -> list[float]:
-        reranker = await build_reranker(self.config, self.runtime_paths)
-        return await reranker.ascore(query, documents)
+        live = live_runtime_config()
+        active = live if live is not None else self.source_config
+        with refresh_active_ai_policy_scope(active):
+            config, policy = self.config, active.ai_policy
+            if live is not None and (policy is not None or restricted_ai_policy_scope() is not None):
+                config = retained_destination(config, live.reranker)
+            reranker = await build_reranker(config, self.runtime_paths, ai_policy=policy)
+            return await reranker.ascore(query, documents)
 
 
 def configured_reranker(config: Config, runtime_paths: RuntimePaths) -> Reranker | None:
     """Return the configured reranker, built when it scores, or None when none is configured."""
-    return None if config.reranker is None else _DeferredReranker(config.reranker, runtime_paths)
+    return None if config.reranker is None else _DeferredReranker(config.reranker, runtime_paths, config)
 
 
 def _merge_agent_knowledge_resolutions(

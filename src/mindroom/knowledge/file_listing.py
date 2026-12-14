@@ -36,6 +36,23 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
 
+__all__ = [
+    "OversizedKnowledgeFile",
+    "collected_oversized_files",
+    "git_checkout_present",
+    "git_tracked_relative_paths_from_checkout",
+    "include_knowledge_relative_path",
+    "include_semantic_knowledge_relative_path",
+    "is_utf8",
+    "knowledge_files_from_relative_paths",
+    "list_git_tracked_knowledge_files",
+    "list_knowledge_files",
+    "open_knowledge_file",
+    "pinned_canonical_directory",
+    "pinned_directories",
+    "warn_oversized_knowledge_file",
+]
+
 _GLOB_CHARS = frozenset("*?[")
 _TEXT_LIKE_EXTENSIONS = {
     ".md",

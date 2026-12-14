@@ -11,7 +11,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from mindroom.history.tool_output_lookup import ToolOutputReader
-    from mindroom.history.types import HistoryScope
+    from mindroom.history.types import HistoryScope, MidTurnCompactionRequest
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider
     from mindroom.session_storage.types import ConversationSession
@@ -25,8 +25,9 @@ class AgentSpec:
     ``id`` and ``name`` are stored on every run as ``agent_id`` and ``agent_name``. ``system_messages`` are the rendered
     prompt the loop sends first, the stable part before the turn part (``prompt.render_system_messages``), and empty for
     an agent without one. ``toolkits`` offer each function name once, as the agent's build resolved them
-    (``offered_toolkits``), and ``functions`` holds those functions by name in offer order. ``max_tool_calls_per_turn``
-    bounds the tool calls of one run, and with it the model requests.
+    (``offered_toolkits``). ``functions`` indexes all of them by name in offer order; ``model_functions`` excludes
+    nested-only functions. ``max_tool_calls_per_turn`` bounds the tool calls of one run, and with it the model requests.
+    ``max_model_calls_per_turn`` caps started model requests directly when the caller does not supply a shared budget.
     """
 
     id: str
@@ -35,18 +36,24 @@ class AgentSpec:
     system_messages: tuple[Message, ...]
     toolkits: tuple[AdaptedToolkit, ...]
     max_tool_calls_per_turn: int | None = None
+    max_model_calls_per_turn: int | None = None
     functions: Mapping[str, ToolFunction] = field(init=False, repr=False, compare=False)
+    model_functions: Mapping[str, ToolFunction] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         """Index the functions the toolkits offer by name, refusing a name two of them offer."""
         functions: dict[str, ToolFunction] = {}
+        model_functions: dict[str, ToolFunction] = {}
         for toolkit in self.toolkits:
             for function in toolkit.functions:
                 if function.name in functions:
                     msg = f"Agent {self.id!r} is offered two functions named {function.name!r}"
                     raise ValueError(msg)
                 functions[function.name] = function
+                if toolkit.model_visible:
+                    model_functions[function.name] = function
         object.__setattr__(self, "functions", functions)
+        object.__setattr__(self, "model_functions", model_functions)
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,10 +80,9 @@ class RunContext:
     run stores none of its team's. ``history_scope`` is the stored conversation a team run and its member runs belong
     to, which tools that address history by scope read; None for an agent's own run, whose scope is its agent's.
     ``model_name`` is the configured model the run resolved, which its tool calls carry; a team's member runs carry
-    the leader's. ``compaction_requests`` holds the history scopes for which tools in this run requested immediate
-    mid-turn compaction before the next model request of that scope (a team's member runs share the leader's set), or
-    None for callers that execute tool calls without a following model loop. ``tool_output_reader`` gives the
-    run's tools lookup access to its pruned history results, when one is bound.
+    the leader's. ``compaction_requests`` maps scopes to their queued mid-turn compaction requests.
+    Team members share the leader's requests. None means the caller executes tools without a following model loop.
+    ``tool_output_reader`` lets the run's tools recall eligible tool results.
     """
 
     run_id: str
@@ -86,7 +92,7 @@ class RunContext:
     metadata: dict[str, Any] | None = None
     history_scope: HistoryScope | None = None
     model_name: str | None = None
-    compaction_requests: set[HistoryScope] | None = field(default_factory=set)
+    compaction_requests: dict[HistoryScope, MidTurnCompactionRequest] | None = field(default_factory=dict)
     tool_output_reader: ToolOutputReader | None = None
 
     @property
@@ -99,7 +105,7 @@ class RunContext:
         """Return the state the run's tool calls share, its session's."""
         return self.session.session_state
 
-    def call_context(self, call_id: str) -> ToolCallContext:
+    def call_context(self, call_id: str, *, human_approved: bool = False) -> ToolCallContext:
         """Return the context of the call ``call_id`` this run makes, sharing the run's state and scope."""
         return ToolCallContext(
             run_id=self.run_id,
@@ -112,6 +118,7 @@ class RunContext:
             model_name=self.model_name,
             compaction_requests=self.compaction_requests,
             tool_output_reader=self.tool_output_reader,
+            human_approved=human_approved,
         )
 
 

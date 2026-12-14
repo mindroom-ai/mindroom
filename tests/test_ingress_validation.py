@@ -18,11 +18,9 @@ from mindroom.constants import (
     HOOK_MESSAGE_RECEIVED_DEPTH_KEY,
     HOOK_SOURCE_KEY,
     ORIGINAL_SENDER_KEY,
-    ROUTE_EVENT_TYPE,
+    PER_FIRE_THREAD_ROOT_KEY,
     SOURCE_KIND_KEY,
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_KEY,
-    TOOL_TRACE_CONTENT_KEY,
+    TURN_RESTRICTIONS_KEY,
     VISIBLE_ROUTER_VOICE_ECHO_KEY,
 )
 from mindroom.contacts.store import _contacts_path
@@ -35,20 +33,37 @@ from mindroom.dispatch_source import (
     IMAGE_SOURCE_KIND,
     INTERACTIVE_SELECTION_SOURCE_KIND,
     MEDIA_SOURCE_KIND,
+    REACTIVE_TRIGGER_SOURCE_KIND,
     SCHEDULED_SOURCE_KIND,
     SILENT_SCHEDULE_SOURCE_KIND,
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
     VOICE_SOURCE_KIND,
 )
-from mindroom.entity_resolution import mindroom_user_id
 from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
 from mindroom.journal_dispatch import _route_as_message
+from mindroom.matrix.state import MatrixState
+from mindroom.matrix_content_keys import (
+    ROUTE_EVENT_TYPE,
+    STREAM_STATUS_COMPLETED,
+    STREAM_STATUS_KEY,
+    TOOL_TRACE_CONTENT_KEY,
+)
+from mindroom.requester_identity import mindroom_user_id
 from mindroom.turn_origin import TurnIntent
+from mindroom.turn_restrictions import (
+    _MALFORMED_TURN_RESTRICTIONS,
+    AUTOMATION_WRITE_CAPABILITY,
+    SCRIPT_CHECK_WRITE_CAPABILITY,
+    GitHubPRScope,
+    TurnRestrictions,
+)
 from mindroom.turns.facts import command_for, is_voice_echo
 from tests.access_schema_support import with_current_room_member_access
-from tests.conftest import bind_runtime_paths, parsed_route, runtime_paths_for, test_runtime_paths
 from tests.identity_helpers import entity_ids
+from tests.matrix_state_helpers import save_matrix_state
 from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.support.delivery import parsed_route
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -216,6 +231,68 @@ def _validator(tmp_path: Path) -> tuple[IngressValidator, dict[str, MatrixID]]:
         ),
     )
     return validator, ids
+
+
+def test_retired_sender_authenticates_denials_but_not_identity(tmp_path: Path) -> None:
+    """Persisted bots are not trusted relays once removed, but their old policy stamps still apply."""
+    validator, _ = _validator(tmp_path)
+    paths = validator.deps.runtime_paths
+    state = MatrixState.load(paths)
+    state.add_account("agent_retired", "renamed_retired", None, domain="localhost")
+    save_matrix_state(state, paths)
+    room_id = "!room:localhost"
+    sender = "@renamed_retired:localhost"
+    scope = GitHubPRScope("github", "@user:localhost", "general", room_id, "$thread", "1" * 64)
+    restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope)
+    facts = validator.classify_source(
+        sender,
+        {
+            "content": {
+                TURN_RESTRICTIONS_KEY: restrictions.to_dict(),
+                SOURCE_KIND_KEY: HOOK_DISPATCH_SOURCE_KIND,
+                ORIGINAL_SENDER_KEY: scope.requester_id,
+                ACTING_REQUESTER_KEY: scope.requester_id,
+            },
+        },
+        room_id=room_id,
+    )
+    assert facts.origin.restrictions == restrictions.derived()
+    assert facts.run_requester_id == sender
+    assert (facts.sender_entity_name, facts.original_sender, facts.acting_requester_id) == (None, None, None)
+    assert facts.source_kind == "message"
+
+
+def test_only_trusted_ingress_reads_policy_and_binds_a_per_fire_scope_once(tmp_path: Path) -> None:
+    """A managed trigger can bind its scope at the native root; raw user content cannot."""
+    validator, ids = _validator(tmp_path)
+    room_id = "!room:localhost"
+    sender = ids["research"].full_id
+    scope = GitHubPRScope("github", "@user:localhost", "general", room_id, None, "1" * 64)
+    restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope)
+    content = {
+        SOURCE_KIND_KEY: REACTIVE_TRIGGER_SOURCE_KIND,
+        PER_FIRE_THREAD_ROOT_KEY: True,
+        TURN_RESTRICTIONS_KEY: restrictions.to_dict(),
+    }
+    source = {"event_id": "$created", "content": content}
+    assert not validator.classify_source("@user:localhost", source, room_id=room_id).origin.restrictions.is_restricted
+    facts = validator.classify_source(sender, source, room_id=room_id)
+    bound = TurnRestrictions(
+        restrictions.denied | {SCRIPT_CHECK_WRITE_CAPABILITY},
+        replace(scope, thread_id="$created"),
+    )
+    assert facts.restrictions == facts.origin.restrictions == bound
+
+    content[TURN_RESTRICTIONS_KEY] = bound.to_dict()
+    assert validator.classify_source(sender, {**source, "event_id": "$other"}, room_id=room_id).restrictions == bound
+
+    content[TURN_RESTRICTIONS_KEY] = {"denied": "malformed"}
+    # The same untrusted field is ignored, whereas a trusted corrupt value fails closed.
+    assert not validator.classify_source("@user:localhost", source, room_id=room_id).restrictions.is_restricted
+    assert validator.classify_source(sender, source, room_id=room_id).restrictions == TurnRestrictions(
+        _MALFORMED_TURN_RESTRICTIONS.denied | {SCRIPT_CHECK_WRITE_CAPABILITY},
+        no_tools=True,
+    )
 
 
 @pytest.mark.asyncio
@@ -481,6 +558,7 @@ _CONVERSATION = "conversation"
         ("hook", _CONVERSATION),
         ("hook_dispatch", _CONVERSATION),
         ("external_trigger", _CONVERSATION),
+        ("reactive_trigger", _CONVERSATION),
         ("trusted_internal_relay", _CONVERSATION),
         ("scheduled", _CONVERSATION),
         ("silent_scheduled", _CONVERSATION),
@@ -505,6 +583,7 @@ def test_command_rule_per_source_kind(tmp_path: Path, case: str, expected: str) 
         "hook": HOOK_SOURCE_KIND,
         "hook_dispatch": HOOK_DISPATCH_SOURCE_KIND,
         "external_trigger": EXTERNAL_TRIGGER_SOURCE_KIND,
+        "reactive_trigger": REACTIVE_TRIGGER_SOURCE_KIND,
         "trusted_internal_relay": TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
         "scheduled": SCHEDULED_SOURCE_KIND,
         "silent_scheduled": SILENT_SCHEDULE_SOURCE_KIND,
@@ -544,6 +623,9 @@ def test_command_rule_per_source_kind(tmp_path: Path, case: str, expected: str) 
     else:
         facts = validator.classify(_text(human, command_text), room_id="!room:localhost")
         source_count = 2 if case == "batch of two messages" else 1
+
+    unattended = case in automation_kinds and case != "trusted_internal_relay"
+    assert facts.restrictions.denied == (frozenset({SCRIPT_CHECK_WRITE_CAPABILITY}) if unattended else frozenset())
 
     command = command_for(facts, command_text, source_count)
 

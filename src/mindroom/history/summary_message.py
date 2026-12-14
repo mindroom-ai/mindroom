@@ -4,7 +4,17 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from mindroom.llm.messages import Message, MessageMeta
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import Message
+
+__all__ = [
+    "compaction_summary_message",
+    "compaction_summary_text",
+    "is_compaction_summary",
+    "is_scope_summary",
+    "mark_summary_follows",
+    "summary_follows",
+]
 
 
 def compaction_summary_message(summary: str, *, run_local: bool) -> Message:
@@ -43,9 +53,9 @@ def is_scope_summary(message: Message) -> bool:
     return message.meta.compaction_summary == "scope"
 
 
-def mark_summary_follows(prompt: Message) -> None:
-    """Record that the scope's summary replays right after this prompt, where a mid-turn compaction placed it."""
-    prompt.meta = replace(prompt.meta, compaction_summary_follows=True)
+def mark_summary_follows(message: Message) -> None:
+    """Mark a member of the leading stem that the scope summary follows on replay."""
+    message.meta = replace(message.meta, compaction_summary_follows=True)
 
 
 def summary_follows(message: Message) -> bool:

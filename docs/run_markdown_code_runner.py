@@ -19,10 +19,35 @@ console = Console()
 FIXED_TERMINAL_WIDTH = "90"
 
 
-def find_markdown_files_with_code_blocks(docs_dir: Path) -> list[Path]:
-    """Find all markdown files containing markdown-code-runner markers."""
+def find_markdown_files_with_code_blocks(repo_root: Path) -> list[Path]:
+    """Find documentation sources containing markdown-code-runner markers."""
+    resolved_root = repo_root.resolve()
+    tracked = subprocess.run(
+        ["git", "-C", str(repo_root), "ls-files", "-z", "--", "README.md", "docs"],
+        check=False,
+        capture_output=True,
+        env={**os.environ, "LC_ALL": "C"},
+    )
+    if tracked.returncode:
+        # A broken checkout can also report "not a git repository". Fail closed in that case.
+        if not tracked.stderr.startswith(b"fatal: not a git repository (") or any(
+            (directory / ".git").exists(follow_symlinks=False) for directory in (resolved_root, *resolved_root.parents)
+        ):
+            tracked.check_returncode()
+        candidates = [repo_root / "README.md"]
+        docs_dir = repo_root / "docs"
+        if docs_dir.is_dir(follow_symlinks=False):
+            candidates.extend(docs_dir.rglob("*.md"))
+    else:
+        candidates = [repo_root / os.fsdecode(path) for path in tracked.stdout.split(b"\0") if path]
+
     files_with_code = []
-    for md_file in docs_dir.rglob("*.md"):
+    for md_file in candidates:
+        if md_file.suffix != ".md" or not md_file.is_file(follow_symlinks=False):
+            continue
+        # Do not read through symlinked directories, even for tracked paths.
+        if md_file.resolve() != resolved_root / md_file.relative_to(repo_root):
+            continue
         content = md_file.read_text()
         # Match both CODE:START and CODE:BASH:START patterns
         if "<!-- CODE:START -->" in content or "<!-- CODE:BASH:START -->" in content:

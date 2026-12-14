@@ -10,7 +10,18 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import cast
 
-_THREAD_RELATION_EVENT_TYPES = frozenset({"m.room.encrypted", "m.room.message"})
+from mindroom.matrix.event_types import VISIBLE_MESSAGE_EVENT_TYPES
+from mindroom.matrix_identifiers import storable_matrix_id
+
+__all__ = [
+    "UNQUOTED_REPLY_RELATION_KEY",
+    "EventInfo",
+    "event_type_supports_thread_relations",
+    "origin_server_ts_from_event_source",
+    "reply_to_event_id_from_content",
+]
+
+_THREAD_RELATION_EVENT_TYPES = frozenset({"m.room.encrypted", *VISIBLE_MESSAGE_EVENT_TYPES})
 
 # The m.relates_to key a room-level MindRoom reply names its source under, so clients do not quote the source.
 UNQUOTED_REPLY_RELATION_KEY = "io.mindroom.in_reply_to"
@@ -43,8 +54,7 @@ def reply_to_event_id_from_content(content: Mapping[str, object] | None) -> str 
     if not isinstance(in_reply_to, Mapping):
         return None
     in_reply_to = cast("Mapping[str, object]", in_reply_to)
-    reply_to_event_id = in_reply_to.get("event_id")
-    return reply_to_event_id if isinstance(reply_to_event_id, str) else None
+    return storable_matrix_id(in_reply_to.get("event_id"))
 
 
 @dataclass
@@ -156,7 +166,7 @@ def _analyze_event_relations(event_source: dict | None) -> EventInfo:
     # Extract basic relation information
     relation_type = relates_to.get("rel_type")
     has_relations = bool(relates_to)
-    relates_to_event_id = _relation_target_event_id(relates_to)
+    relates_to_event_id = storable_matrix_id(relates_to.get("event_id"))
 
     # Thread analysis
     is_thread = relation_type == "m.thread"
@@ -202,21 +212,3 @@ def _analyze_event_relations(event_source: dict | None) -> EventInfo:
         relates_to_event_id=relates_to_event_id,
         is_thread_fallback=is_thread_fallback,
     )
-
-
-def _relation_target_event_id(relates_to: dict) -> str | None:
-    """Return the event a relation targets, or ``None`` when it names no event.
-
-    A relation target that is not a non-empty string is not an event ID, and no
-    homeserver MindRoom runs rejects one: Tuwunel's nested-thread check parses
-    ``m.relates_to`` with ruma and skips its own guard when the target fails to
-    deserialize, so the malformed relation is stored verbatim.
-
-    ``event_journal.projection.thread_root`` and ``replacement_target`` already
-    refuse such a target, so honoring it here would split the turn away from the
-    durable row that admitted the same event -- a turn resolved into thread ``''``
-    over a journal row that says room level. Guarding the shared derivation keeps
-    the thread root, the edit original, and the reaction target on one answer.
-    """
-    target = relates_to.get("event_id")
-    return target if isinstance(target, str) and target else None

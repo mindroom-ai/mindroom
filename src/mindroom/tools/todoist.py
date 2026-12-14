@@ -10,6 +10,8 @@ from mindroom.tool_system.declarations import ConfigField, SetupType, ToolCatego
 from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tools.native_helpers import error_json, json_dumps, require_non_empty, safe_path_segment
 
+__all__ = ["todoist_tools"]
+
 _ReadAction = Literal["get_task", "active_tasks", "projects"]
 _WriteAction = Literal["create_task", "update_task", "close_task", "delete_task"]
 

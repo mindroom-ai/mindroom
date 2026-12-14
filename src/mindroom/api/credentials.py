@@ -33,21 +33,40 @@ from mindroom.api.credentials_target import (
     save_credentials_for_target,
     target_reads_service_from,
 )
-from mindroom.credentials.manager import validate_service_name
 from mindroom.credentials.policy import (
     is_egress_broker_service,
     is_oauth_client_config_service,
     is_oauth_token_service,
 )
+from mindroom.credentials.service_names import validate_service_name
 from mindroom.credentials.sync import canonical_provider_service, resolve_provider_service_api_key
+from mindroom.desktop.configuration import DesktopConfigurationStatus, desktop_configuration_state
 from mindroom.embeddings.embedder_health import handle_embedder_credential_change
 from mindroom.embeddings.factory import embedder_client_signature
+from mindroom.tool_system.settings import validate_script_allowed_tools
 from mindroom.tool_system.worker_routing import unsupported_shared_only_integration_names
 
 if TYPE_CHECKING:
     from mindroom.api.credentials_oauth_policy import OAuthCredentialServiceMatch
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+
+__all__ = [
+    "CredentialStatus",
+    "SetApiKeyRequest",
+    "SetCredentialsRequest",
+    "copy_credentials",
+    "delete_credentials",
+    "get_api_key",
+    "get_credential_status",
+    "get_credentials",
+    "list_services",
+    "router",
+    "save_dashboard_api_key",
+    "set_api_key",
+    "set_credentials",
+    "validate_credentials",
+]
 
 router = APIRouter(prefix="/api/credentials", tags=["credentials"])
 
@@ -72,6 +91,14 @@ def _validated_service(service: str) -> str:
         raise HTTPException(status_code=400, detail=msg)
 
     return validated
+
+
+def _editable_service(service: str) -> str:
+    service = _validated_service(service)
+    if service.casefold() == "desktop":
+        msg = "Desktop credentials are managed by Desktop pairing. Use /desktop in the agent chat."
+        raise HTTPException(status_code=400, detail=msg)
+    return service
 
 
 def _save_service(access: _DashboardCredentialAccess, service: str) -> str:
@@ -159,10 +186,22 @@ class _DashboardCredentialAccess:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    def load_for_status(self, service: str) -> dict[str, Any] | None:
+        """Read credentials for status checks, excluding Desktop documents without a usable pairing."""
+        credentials = self.load(service)
+        if (
+            service.casefold() == "desktop"
+            and desktop_configuration_state(credentials).status is not DesktopConfigurationStatus.READY
+        ):
+            return None
+        return credentials
+
     def save(self, service: str, credentials: dict[str, Any]) -> None:
         """Save dashboard-visible credentials for one service."""
         reject_oauth_token_service(service)
         try:
+            if service == "script":
+                validate_script_allowed_tools(credentials.get("allowed_tools"))
             save_credentials_for_target(service, credentials, self.target)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -266,7 +305,7 @@ async def get_credential_status(
         agent_name=agent_name,
         service_names=(service,),
     )
-    credentials = access.load(service)
+    credentials = access.load_for_status(service)
 
     if credentials:
         reject_oauth_credentials_document(credentials)
@@ -288,7 +327,7 @@ async def set_credentials(
     agent_name: str | None = None,
 ) -> dict[str, str]:
     """Set multiple credentials for a service."""
-    service = _validated_service(service)
+    service = _editable_service(service)
     reject_oauth_credentials_document(payload.credentials)
     access = _DashboardCredentialAccess.resolve(
         http_request,
@@ -339,6 +378,7 @@ def save_dashboard_api_key(
     agent_name: str | None = None,
 ) -> str:
     """Save one UI-sourced API key through the dashboard credential access rules and return the stored service."""
+    service = _editable_service(service)
     access = _DashboardCredentialAccess.resolve(
         http_request,
         agent_name=agent_name,
@@ -461,7 +501,7 @@ async def delete_credentials(
     agent_name: str | None = None,
 ) -> dict[str, str]:
     """Delete all credentials for a service."""
-    service = _validated_service(service)
+    service = _editable_service(service)
     access = _DashboardCredentialAccess.resolve(
         request,
         agent_name=agent_name,
@@ -496,7 +536,7 @@ async def copy_credentials(
     agent_name: str | None = None,
 ) -> dict[str, str]:
     """Copy credentials from one service to another."""
-    service = _validated_service(service)
+    service = _editable_service(service)
     source_service = _validated_service(source_service)
     access = _DashboardCredentialAccess.resolve(
         request,
@@ -541,7 +581,7 @@ async def validate_credentials(
         agent_name=agent_name,
         service_names=(service,),
     )
-    credentials = access.load(service)
+    credentials = access.load_for_status(service)
 
     if not credentials:
         raise HTTPException(status_code=404, detail=f"No credentials found for {service}")

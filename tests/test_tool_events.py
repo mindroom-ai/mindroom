@@ -6,18 +6,19 @@ from dataclasses import replace
 import pytest
 
 from mindroom import redaction
-from mindroom.constants import MAX_TOOL_TRACE_PREVIEW_CHARS
+from mindroom.constants import DEFAULT_MAX_TOOL_RESULT_DISPLAY_CHARS as _MAX_TOOL_RESULT_DISPLAY_CHARS
+from mindroom.constants import MAX_TOOL_TRACE_PREVIEW_CHARS, ToolTracePreviewLimits
 from mindroom.judgment.state import JudgmentMessage, build_judgment_request
-from mindroom.llm.events import ReportedCall, ToolCallOrigin
+from mindroom.llm.events import ReportedCall, ToolCallOrigin, ToolCompleted, ToolStarted
+from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import ToolExecution
 from mindroom.matrix.message_builder import markdown_to_html
+from mindroom.matrix_content_keys import TOOL_TRACE_CONTENT_KEY as _TOOL_TRACE_KEY
 from mindroom.mid_turn import MID_TURN_QUESTION
 from mindroom.tool_system.events import (
-    _MAX_TOOL_RESULT_DISPLAY_CHARS,
-    _TOOL_TRACE_KEY,
+    CollectedStreamPresentation,
     StreamingToolTracker,
     ToolTraceEntry,
-    ToolTracePreviewLimits,
     _format_structured_result_preview,
     _format_tool_started,
     append_stream_text,
@@ -723,6 +724,36 @@ def test_streaming_tool_tracker_records_hidden_pending_and_completion() -> None:
     assert tracker.completed_tools[0].result_preview == "ok"
 
 
+@pytest.mark.parametrize(
+    ("track_hidden_tools", "live", "progress", "trace_count", "body"),
+    [
+        (False, False, False, 0, "Before. After."),
+        (True, False, True, 1, "Before.\n\n After."),
+        (False, True, True, 0, "Before.\n\n After."),
+    ],
+)
+def test_stream_reducer_hidden_tool_policies(
+    *,
+    track_hidden_tools: bool,
+    live: bool,
+    progress: bool,
+    trace_count: int,
+    body: str,
+) -> None:
+    """Live hidden calls count as progress without introducing uncommitted trace entries."""
+    presentation = CollectedStreamPresentation(show_tool_calls=False, track_hidden_tools=track_hidden_tools, live=live)
+    call = ReportedCall("call-1", "read", {})
+    presentation.apply_chunk(ToolStarted(call))
+    assert presentation.has_progress() is progress
+    presentation.apply_chunk(ToolCompleted(replace(call, result="read")))
+    assert len(presentation.tool_trace) == trace_count
+
+    presentation.apply_chunk("Before.")
+    presentation.apply_chunk(ToolStarted(replace(call, tool_call_id="call-2")))
+    presentation.apply_chunk(TextDelta(" After."))
+    assert presentation.response_text == body
+
+
 def test_streaming_tool_tracker_uses_the_member_for_name_fallback_matching() -> None:
     """A slot restored from a trace that kept no call ids matches by tool name, never across team and member slots."""
     member_trace = ToolTraceEntry(type="tool_call_started", tool_name="search", member_id="code")
@@ -966,7 +997,7 @@ def test_format_tool_started_redacts_top_level_key_value_secret_args() -> None:
 def test_format_tool_started_survives_structured_redaction_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     """A failed argument redaction must not abort tool event formatting."""
 
-    def raise_redaction_error(_value: str) -> str:
+    def raise_redaction_error(_value: str, **_kwargs: object) -> str:
         raise RuntimeError
 
     monkeypatch.setattr(redaction, "_redact_secret_assignments", raise_redaction_error)

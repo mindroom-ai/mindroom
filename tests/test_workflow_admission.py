@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 import pytest_asyncio
 
-from mindroom.event_journal import ToolJobStore
+from mindroom.event_journal.store import ToolJobStore
 from mindroom.orchestration import tool_job_runtime as coordinator_module
 from mindroom.script_runs import manager as manager_module
 from mindroom.script_runs.models import ScriptRunState
@@ -24,7 +24,7 @@ from mindroom.script_runs.reasons import MAX_RUNTIME_EXCEEDED, RUNTIME_RESTARTED
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs.limits import WorkflowLimits
 from mindroom.workflow_runs.models import WorkflowRunState
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.tool_job_helpers import wait_for_status
 from tests.workflow_helpers import CallFailed, WorkflowStack, owner_context, set_run, tool_args, workflow_stack
 
@@ -149,7 +149,7 @@ async def test_call_that_waits_for_its_run_itself_asks_again_until_the_check_ans
 
     assert (asked.count(WorkflowRunState.STARTING), len(stack.scripts.launched)) == (3, 2)
     await stack.finish_attempt(result="the report")
-    assert await call == "the report"
+    assert json.loads(await call)["report"] == "the report"
 
 
 @pytest.mark.asyncio

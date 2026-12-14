@@ -395,7 +395,7 @@ async def test_an_attached_viewer_keeps_marking_the_worker_used(
     """
     monkeypatch.setattr(client_module, "_KEEPALIVE_SECONDS", 0.01)
     lookups: list[bool] = []
-    real_worker_call = client_module.worker_call
+    real_worker_call = worker_call
 
     def recorded(*args: Any, start: bool) -> object:  # noqa: ANN401
         lookups.append(start)
@@ -441,7 +441,7 @@ async def test_a_viewer_whose_runner_goes_silent_is_told_to_attach_again(
     app.router.add_get("/{path:.*}", silent)
     server = web.AppRunner(app, access_log=None)
     await server.setup()
-    real_worker_call = client_module.worker_call
+    real_worker_call = worker_call
 
     def to_silent_peer(*args: Any, **kwargs: Any) -> object:  # noqa: ANN401
         return replace(real_worker_call(*args, **kwargs), api_root=f"http://127.0.0.1:{server.addresses[0][1]}")

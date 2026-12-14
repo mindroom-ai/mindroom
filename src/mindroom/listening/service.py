@@ -28,9 +28,9 @@ from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowe
 from mindroom.background_tasks import SupervisedLoop
 from mindroom.constants import tracking_dir
 from mindroom.contacts.turns import contact_room
-from mindroom.event_journal import ConversationCursor
+from mindroom.event_journal.models import ConversationCursor
 from mindroom.listening.markers import ListeningMarkers
-from mindroom.listening.turn import heard_within_window, run_silent_turn
+from mindroom.listening.turn import HeardMessage, heard_within_window, run_silent_turn
 from mindroom.llm.errors import ContextWindowExceeded, InvalidRequest, ModelSafeguardRefusal, ProviderError
 from mindroom.logging_config import get_logger
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
@@ -38,6 +38,7 @@ from mindroom.matrix.client_visible_messages import replace_visible_message
 from mindroom.matrix.conversation_reads import projected_visible_messages
 from mindroom.matrix.state import resolve_room_aliases
 from mindroom.matrix.transport_progress import is_unfinished_reply
+from mindroom.matrix_content_keys import is_member_notification
 from mindroom.response_admission import ResponseAdmissionRefusedError
 
 if TYPE_CHECKING:
@@ -49,6 +50,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
+
+__all__ = ["ListeningService"]
 
 logger = get_logger(__name__)
 
@@ -317,7 +320,7 @@ class ListeningService:
         # More after the page, or a message the page stops at, may be newer than any heard on it.
         busy = page.more or page.stopped_at is not None or len(kept) < len(messages)
         if self._due(heard, busy, now_ms, quiet_ms):
-            end = max((_cursor(heard[-1]), *(_cursor(message) for message in settled[-1:])), key=_position)
+            end = max((_cursor(heard[-1].message), *(_cursor(message) for message in settled[-1:])), key=_position)
             await self._admit_turn(bot, agent_name, listen, room_id, config, marker, heard, end, clock)
 
     async def _admit_turn(
@@ -328,7 +331,7 @@ class ListeningService:
         room_id: str,
         config: Config,
         marker: ConversationCursor,
-        heard: Sequence[ResolvedVisibleMessage],
+        heard: Sequence[HeardMessage],
         page_end: ConversationCursor,
         clock: Callable[[], float],
     ) -> None:
@@ -339,13 +342,9 @@ class ListeningService:
         either way keeps the marker.
         """
         try:
-            async with bot.admission_fence():
+            async with bot.new_work_admission_fence():
                 # Admission may have waited out a replacement, whose config judges this batch again on the next poll.
-                if (
-                    self.config_provider() is not config
-                    or not bot.accepting_work
-                    or not self._start_run(agent_name, room_id, listen, clock())
-                ):
+                if self.config_provider() is not config or not self._start_run(agent_name, room_id, listen, clock()):
                     return
                 turn = bot.create_owned_task(
                     self._run_turn(bot, agent_name, listen, room_id, config, marker, heard, page_end, clock),
@@ -370,7 +369,7 @@ class ListeningService:
         room_id: str,
         config: Config,
         marker: ConversationCursor,
-        heard: Sequence[ResolvedVisibleMessage],
+        heard: Sequence[HeardMessage],
         page_end: ConversationCursor,
         clock: Callable[[], float],
     ) -> None:
@@ -408,7 +407,7 @@ class ListeningService:
             else:
                 await self._turn_failed(agent_name, room_id, failures, batch)
             raise
-        end = page_end if len(batch) == len(heard) else _cursor(batch[-1])
+        end = page_end if len(batch) == len(heard) else _cursor(batch[-1].message)
         self._failures.pop((agent_name, room_id), None)
         if failures.batch is not None and failures.until is not None and _position(end) < _position(failures.until):
             # The rest of the batch that failed is heard at the halved size too, so it is not tried whole again.
@@ -420,12 +419,12 @@ class ListeningService:
         agent_name: str,
         room_id: str,
         failures: _Failures,
-        batch: Sequence[ResolvedVisibleMessage],
+        batch: Sequence[HeardMessage],
     ) -> None:
         """Count a failed turn over ``batch``; the third in a row halves the next batch, or skips a lone message."""
         failures.count += 1
         if failures.until is None:
-            failures.until = _cursor(batch[-1])
+            failures.until = _cursor(batch[-1].message)
         self._failures[agent_name, room_id] = failures
         if failures.count < _FAILURES_PER_BATCH:
             return
@@ -443,9 +442,9 @@ class ListeningService:
             "Listening skipped a message whose silent turn failed 3 times in a row; it is never heard",
             agent=agent_name,
             room_id=room_id,
-            event_id=batch[0].event_id,
+            event_id=batch[0].message.event_id,
         )
-        await self._mark(agent_name, room_id, _cursor(batch[0]))
+        await self._mark(agent_name, room_id, _cursor(batch[0].message))
 
     def _joined(self, agent_name: str, room_id: str, joined_rooms: Mapping[str, object]) -> bool:
         """Return whether the agent is in the room, reporting once that a listened room waits until it joins.
@@ -484,23 +483,23 @@ class ListeningService:
         messages: list[ResolvedVisibleMessage],
         config: Config,
         waited_out_ms: int,
-    ) -> tuple[list[ResolvedVisibleMessage], list[ResolvedVisibleMessage]]:
+    ) -> tuple[list[HeardMessage], list[ResolvedVisibleMessage]]:
         """Return the messages the agent hears, each shown as the one who said it, and the page's messages they span.
 
         Like a reply, a message is judged by whom it speaks for, as ingress classifies it: the person a trusted relay
-        names rather than the relaying account. The agent's own messages and senders not allowed to reach it in the
-        room are left out, as is a message marked agent-authored that an unmanaged sender's account carries. As for a
-        reply, the agent's own view of the room lets a sender it has seen join wait for the room's observer to apply the
-        join.
+        names rather than the relaying account. The agent's own messages, member notifications, and messages from
+        senders not allowed to reach it are left out, as is a message marked agent-authored that an unmanaged sender's
+        account carries. As for a reply, the agent's own view of the room lets a sender it has seen join wait for the
+        room's observer to apply the join.
 
         A message whose sender's membership is still pending, or a heard reply still being written, ends both lists
         before it, as a refetch ends a page, so it is judged, or heard whole, later. One sent before ``waited_out_ms``
         waits no longer: a pending sender is left out, and an unfinished reply is heard as it stands.
         """
         observed_room = bot.client.rooms.get(room_id) if bot.client is not None else None
-        heard: list[ResolvedVisibleMessage] = []
+        heard: list[HeardMessage] = []
         for index, message in enumerate(messages):
-            if message.sender == bot.matrix_id.full_id:
+            if message.sender == bot.matrix_id.full_id or is_member_notification(message.content):
                 continue
             facts = bot.ingress_validator.classify_source(message.sender, {"content": message.content}, room_id=room_id)
             if facts.sender_entity_name is None and carries_agent_authored_marker(message.content):
@@ -530,20 +529,20 @@ class ListeningService:
                 return heard, messages[:index]
             # An entity's reply written for someone stays its author's; a relayed message is its original sender's.
             speaker = facts.physical_sender if facts.acts_for_requester else facts.run_requester_id
-            heard.append(replace_visible_message(message, sender=speaker))
+            heard.append(HeardMessage(replace_visible_message(message, sender=speaker), facts.restrictions.derived()))
         self._membership_pending.discard((agent_name, room_id))
         return heard, messages
 
-    def _due(self, heard: Sequence[ResolvedVisibleMessage], busy: bool, now_ms: int, quiet_ms: int) -> bool:
+    def _due(self, heard: Sequence[HeardMessage], busy: bool, now_ms: int, quiet_ms: int) -> bool:
         """Return whether a silent turn over ``heard`` is due at ``now_ms``.
 
         It is once nothing the agent hears has been said in the room for ``quiet_ms``, so what it does not hear, such as
         a chatty bot or its own messages, never holds a turn back. A ``busy`` page, which more may follow, is not quiet
         yet. A turn is due anyway once the oldest heard message has waited ``_MAX_WAIT_QUIET_WINDOWS`` quiet windows.
         """
-        if heard[0].timestamp <= now_ms - _MAX_WAIT_QUIET_WINDOWS * quiet_ms:
+        if heard[0].message.timestamp <= now_ms - _MAX_WAIT_QUIET_WINDOWS * quiet_ms:
             return True
-        return not busy and heard[-1].timestamp <= now_ms - quiet_ms
+        return not busy and heard[-1].message.timestamp <= now_ms - quiet_ms
 
     def _at_cap(self, agent_name: str, room_id: str, listen: ListenConfig, now: float) -> bool:
         """Return whether the agent's hourly cap holds its turns back at ``now``, reporting it once per room."""

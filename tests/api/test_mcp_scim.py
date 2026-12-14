@@ -8,8 +8,8 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
-from starlette.applications import Starlette
-from starlette.testclient import TestClient
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from structlog.testing import capture_logs
 
 from mindroom.api.mcp_scim import scim_routes
@@ -46,7 +46,9 @@ def client(tmp_path: Path) -> Iterator[TestClient]:
         origin="https://example.org",
         scim_token=TOKEN,
     )
-    with TestClient(Starlette(routes=scim_routes(lambda _: runtime))) as http:
+    app = FastAPI(openapi_url=None)
+    app.router.routes.extend(scim_routes(lambda _: runtime))
+    with TestClient(app) as http:
         http.app.state.store = store
         http.headers["Authorization"] = "Bearer " + TOKEN
         yield http

@@ -11,9 +11,11 @@ import os
 import signal
 import socket
 import sys
+import threading
 import time
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -38,20 +40,25 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.script_runs.launch_contract import RUN_ID_ENV
 from mindroom.shell import streaming
-from mindroom.tool_system import sandbox_proxy
+from mindroom.shell.streaming import stream_command as streaming_stream_command
+from mindroom.tool_system import sandbox_proxy, worker_proxy_client
+from mindroom.tool_system.runtime_context import CallOutputStream
 from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.toolkits import toolkit_function
 from mindroom.workers.runtime import reset_primary_worker_manager
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.minimal_agent_fixtures import capture_bash_batch
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.terminal.conftest import agent_toolkit, primary_paths, serve_runner
 from tests.test_workers_run_control import _make_owner
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable
+    from contextvars import Context
     from pathlib import Path
 
     from mindroom.agent_cli.turn import LiveTurnTools
+    from mindroom.constants import RuntimePaths
+    from mindroom.tool_system.placement import SandboxProxyConfig
 
 pytestmark = pytest.mark.asyncio
 
@@ -77,16 +84,17 @@ class _Stack:
     url: str
     token: str
     owner: LiveTurnTools
+    window: str
     registry: TurnToolRegistry
 
     @property
     def headers(self) -> dict[str, str]:
-        return {"Authorization": f"Bearer {self.token}", AGENT_CLI_WINDOW_HEADER: _WINDOW}
+        return {"Authorization": f"Bearer {self.token}", AGENT_CLI_WINDOW_HEADER: self.window}
 
     async def spawn(self, *argv: str, **popen: Any) -> asyncio.subprocess.Process:  # noqa: ANN401
         """Start `mindroom-agent workers run w ARGV` as a real process."""
         env = {key: value for key, value in os.environ.items() if key != RUN_ID_ENV}
-        env.update({AGENT_CLI_URL_ENV: self.url, AGENT_CLI_TOKEN_ENV: self.token, AGENT_CLI_WINDOW_ENV: _WINDOW})
+        env.update({AGENT_CLI_URL_ENV: self.url, AGENT_CLI_TOKEN_ENV: self.token, AGENT_CLI_WINDOW_ENV: self.window})
         popen = {"stdin": asyncio.subprocess.DEVNULL, "stdout": asyncio.subprocess.PIPE, **popen}
         popen.setdefault("stderr", asyncio.subprocess.PIPE)
         return await asyncio.create_subprocess_exec(
@@ -119,7 +127,7 @@ class _Stack:
             "call_id": str(uuid4()),
             "toolkit": "shell",
             "function": "run_shell_command",
-            "arguments": {"args": ["bash", "-c", command], "worker": "w", "timeout": 600},
+            "arguments": {"args": ["bash", "-c", command], "worker": "w", "kill_after": 600},
             **operation,
         }
 
@@ -153,7 +161,7 @@ async def _stack(tmp_path: Path, mode: str = "forkserver") -> AsyncIterator[_Sta
     async def run_shell_command(
         args: list[str] | str,
         tail: int = 100,
-        timeout: int | None = None,  # noqa: ASYNC109
+        kill_after: int | None = None,
         worker: str | None = None,
     ) -> str:
         """Run a command in the runner; a named worker needs Kubernetes, so the shared runner stands in for it."""
@@ -162,7 +170,7 @@ async def _stack(tmp_path: Path, mode: str = "forkserver") -> AsyncIterator[_Sta
             entered.set()
             await release.wait()
             return "outer done"
-        return await function.entrypoint(args, tail=tail, timeout=timeout)
+        return await function.entrypoint(args, tail=tail, kill_after=kill_after)
 
     owner, token = await _make_owner(tmp_path, run_shell_command)
     registry = TurnToolRegistry()
@@ -177,11 +185,17 @@ async def _stack(tmp_path: Path, mode: str = "forkserver") -> AsyncIterator[_Sta
             bash = asyncio.create_task(
                 owner.execute_bash(ToolKey("shell", "run_shell_command"), {"args": "outer"}, _WINDOW),
             )
-            async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
-                await entered.wait()
             try:
-                yield _Stack(url, token, owner, registry)
-            finally:
+                async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+                    await entered.wait()
+                yield _Stack(url, token, owner, next(iter(owner._windows)), registry)
+            except BaseException:
+                # Cancel Bash and its admitted calls instead of waiting for them to drain.
+                bash.cancel()
+                with suppress(asyncio.CancelledError):
+                    await bash
+                raise
+            else:
                 release.set()
                 await bash
     finally:
@@ -210,6 +224,35 @@ async def _until(done, *, what: str) -> None:
 async def _pid(path: Path) -> int:
     await _until(lambda: path.exists() and path.read_text().strip(), what=f"{path.name} was never written")
     return int(path.read_text())
+
+
+class _AttachTimeout(float):
+    """Tag the attach delay by identity without changing its value."""
+
+
+def _capture_attach_timer(monkeypatch: pytest.MonkeyPatch) -> list[Callable[[], object]]:
+    """Capture only the stream attach timer, leaving its expiration up to the test."""
+    attach_timeout = _AttachTimeout(turn._STREAM_ATTACH_SECONDS)
+    monkeypatch.setattr(turn, "_STREAM_ATTACH_SECONDS", attach_timeout)
+    loop = asyncio.get_running_loop()
+    real_call_later = loop.call_later
+    timers: list[Callable[[], object]] = []
+
+    def call_later(
+        delay: float,
+        callback: Callable[..., object],
+        *args: object,
+        context: Context | None = None,
+    ) -> asyncio.TimerHandle:
+        if delay is not attach_timeout:
+            return real_call_later(delay, callback, *args, context=context)
+        timers.append(lambda: callback(*args))
+        handle = real_call_later(0, lambda: None)
+        handle.cancel()
+        return handle
+
+    monkeypatch.setattr(loop, "call_later", call_later)
+    return timers
 
 
 def _running_calls(owner: LiveTurnTools) -> int:
@@ -444,8 +487,11 @@ async def test_only_the_calls_own_reply_reads_its_stream_or_writes_its_stdin(tmp
         route = f"/api/agent-cli/calls/{operation['call_id']}"
         chunk = {"seq": 0, "b": base64.b64encode(b"hi\n").decode(), "eof": False}
         try:
-            for token in (other_token, "no-grant"):
-                refused = {"Authorization": f"Bearer {token}"}
+            for refused in (
+                {"Authorization": f"Bearer {other_token}"},
+                {"Authorization": f"Bearer {stack.token}"},
+                stack.headers | {AGENT_CLI_WINDOW_HEADER: _WINDOW},
+            ):
                 assert (await http.get(f"{route}/stream", headers=refused)).status_code == 401
                 assert (await http.post(f"{route}/stdin", headers=refused, json=chunk)).status_code == 401
             async with http.stream("GET", f"{route}/stream", headers=stack.headers) as response:
@@ -467,12 +513,15 @@ async def test_only_the_calls_own_reply_reads_its_stream_or_writes_its_stdin(tmp
 
 async def test_a_streamed_call_nobody_reads_is_cancelled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A call that asked to stream and whose reader never comes does not run on unread."""
-    monkeypatch.setattr(turn, "_STREAM_ATTACH_SECONDS", 0.5)
+    attach_timers = _capture_attach_timer(monkeypatch)
     leader = tmp_path / "leader"
     async with _stack(tmp_path) as stack, httpx.AsyncClient(base_url=stack.url, timeout=60) as http:
         operation = stack.submit(f"echo $$ > {leader}; sleep 300", stream=True)
         assert (await http.post("/api/agent-cli/operations", headers=stack.headers, json=operation)).status_code == 200
         pid = await _pid(leader)
+        assert len(attach_timers) == 1
+        assert _alive(pid)
+        attach_timers[0]()
         await _until(lambda: not _alive(pid), what="the unread command kept running")
         # The call ends once the runner said its command stopped.
         route = f"/api/agent-cli/calls/{operation['call_id']}"
@@ -574,25 +623,54 @@ async def test_a_reader_paused_past_the_calls_time_budget_still_gets_its_output_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Time the primary waits for a slow reader is not time it waited for the runner, so the call is not given up."""
-    budgeted = sandbox_proxy.worker_proxy_client_config
-    monkeypatch.setattr(
-        sandbox_proxy,
-        "worker_proxy_client_config",
-        lambda *args, **kwargs: replace(budgeted(*args, **kwargs), proxy_timeout_seconds=1.0),
-    )
+    budget: float | None = None
+    real_config = sandbox_proxy.worker_proxy_client_config
+
+    def capture_budget(
+        proxy_config: SandboxProxyConfig,
+        runtime_paths: RuntimePaths,
+        *,
+        request_budget_seconds: float = 0.0,
+    ) -> worker_proxy_client.WorkerProxyClientConfig:
+        nonlocal budget
+        config = real_config(proxy_config, runtime_paths, request_budget_seconds=request_budget_seconds)
+        budget = config.proxy_timeout_seconds
+        return config
+
+    monkeypatch.setattr(sandbox_proxy, "worker_proxy_client_config", capture_budget)
+    real_monotonic, offset = time.monotonic, 0.0
+    monkeypatch.setattr(worker_proxy_client, "time", SimpleNamespace(monotonic=lambda: real_monotonic() + offset))
+
+    paused, resume = asyncio.Event(), threading.Event()
+    real_put = CallOutputStream.put
+
+    def pause_on_output(self: CallOutputStream, frame: dict[str, object]) -> None:
+        if frame.get("t") == "out" and not resume.is_set():
+            self._loop.call_soon_threadsafe(paused.set)
+            assert resume.wait(timeout=4 * SETTLE_TIMEOUT_SECONDS), "the reader pause was never released"
+        real_put(self, frame)
+
+    monkeypatch.setattr(CallOutputStream, "put", pause_on_output)
+    leader = tmp_path / "leader"
     async with _stack(tmp_path) as stack:
-        process = await stack.spawn("--timeout", "2", "--", "yes")
-        assert process.stdout is not None
-        assert process.stderr is not None
-        await _until(lambda: _stream_frames(stack.owner) is not None, what="the call never streamed")
-        # Nothing reads the CLI's stdout until the call's budget and the command's time limit have both passed.
-        await asyncio.sleep(3)
-        async with asyncio.timeout(4 * SETTLE_TIMEOUT_SECONDS):
-            stdout, stderr = await process.communicate()
+        try:
+            process = await stack.spawn("--timeout", "1", "--", f"echo $$ > {leader}; exec yes")
+            async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+                await paused.wait()
+            pid = await _pid(leader)
+            assert budget is not None
+            # Spend more than the full call budget inside on_frame, not waiting for the runner.
+            offset += budget + 60.0
+            await _until(lambda: not _alive(pid), what="the command did not stop at its time limit")
+            resume.set()
+            async with asyncio.timeout(4 * SETTLE_TIMEOUT_SECONDS):
+                stdout, stderr = await process.communicate()
+        finally:
+            resume.set()
         assert process.returncode == 124
         assert stdout
         assert not stdout.replace(b"y\n", b"")
-        assert stderr == b"mindroom-agent: stopped after 2s\n"
+        assert stderr == b"mindroom-agent: stopped after 1s\n"
 
 
 async def test_a_command_that_never_reads_stdin_holds_one_pending_chunk(
@@ -701,7 +779,7 @@ async def test_output_written_before_the_time_limit_reaches_a_reader_that_was_pa
 ) -> None:
     """A stop at the time limit drops nothing the command had written, however long its reader takes to read it."""
     resume = asyncio.Event()
-    stream_command = sandbox_runner.stream_command
+    stream_command = streaming_stream_command
 
     async def paused(*args: Any, on_output: Any, **kwargs: Any) -> None:  # noqa: ANN401
         async def held(kind: str, chunk: bytes) -> None:
@@ -760,7 +838,7 @@ async def test_a_cancel_after_the_command_ended_on_its_own_does_not_say_it_stopp
 ) -> None:
     """Only the runner's word that the process group is gone says "stopped": a command's own exit leaves it unsaid."""
     child = tmp_path / "child"
-    stream_command = sandbox_runner.stream_command
+    stream_command = streaming_stream_command
 
     async def slow_to_answer(*args: Any, **kwargs: Any) -> None:  # noqa: ANN401
         await stream_command(*args, **kwargs)
@@ -792,17 +870,21 @@ async def test_a_stream_that_was_asked_for_is_the_calls_one_reader_and_must_star
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Asking for the stream claims it, before any of it is sent; a reader that then never reads is none."""
-    monkeypatch.setattr(turn, "_STREAM_ATTACH_SECONDS", 1.0)
+    attach_timers = _capture_attach_timer(monkeypatch)
     leader = tmp_path / "leader"
     async with _stack(tmp_path) as stack, httpx.AsyncClient(base_url=stack.url, timeout=60) as http:
         operation = stack.submit(f"echo $$ > {leader}; sleep 300", stream=True)
         assert (await http.post("/api/agent-cli/operations", headers=stack.headers, json=operation)).status_code == 200
-        never_read = stack.owner.stream_call(operation["call_id"])
+        call_id = str(operation["call_id"])
+        never_read = stack.owner.stream_call(call_id, window=stack.window)
         with pytest.raises(CliCallConflictError):
-            stack.owner.stream_call(operation["call_id"])
+            stack.owner.stream_call(call_id, window=stack.window)
         route = f"/api/agent-cli/calls/{operation['call_id']}/stream"
         assert (await http.get(route, headers=stack.headers)).status_code == 409
         pid = await _pid(leader)
+        assert len(attach_timers) == 1
+        assert _alive(pid)
+        attach_timers[0]()
         await _until(lambda: not _alive(pid), what="the command of a stream that never started kept running")
         await never_read.aclose()
 
@@ -885,12 +967,20 @@ async def test_a_refused_stdin_chunk_is_sent_again_or_ends_the_command(
     write_stdin = turn.LiveTurnTools.write_stdin
     writes = 0
 
-    async def refusing(self: LiveTurnTools, call_id: str, seq: int, data: str, *, eof: bool) -> bool:
+    async def refusing(
+        self: LiveTurnTools,
+        call_id: str,
+        seq: int,
+        data: str,
+        *,
+        eof: bool,
+        window: str | None,
+    ) -> bool:
         nonlocal writes
         writes += 1
         if writes == 3:
             raise HTTPException(status_code=status, detail="refused")
-        return await write_stdin(self, call_id, seq, data, eof=eof)
+        return await write_stdin(self, call_id, seq, data, eof=eof, window=window)
 
     monkeypatch.setattr(turn.LiveTurnTools, "write_stdin", refusing)
     sent = os.urandom(300_000)

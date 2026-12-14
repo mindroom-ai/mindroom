@@ -19,25 +19,21 @@ import psycopg
 import pytest
 import pytest_asyncio
 
-from mindroom.event_journal import (
-    ApprovalFailure,
-    DeliveryStage,
-    EventJournalStore,
-    legacy_turn_rows,
-    turn_rows,
-    upgrades,
-)
+from mindroom.event_journal import legacy_turn_rows, turn_rows, upgrades
+from mindroom.event_journal.approval_continuations import ApprovalFailure
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.legacy_ledger import (
     import_legacy_ledger_file,
     legacy_summary_sources,
 )
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.reply_lifecycle import ApprovalFailureKind, ReplyState
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.response_sources import ResponseSources
 from mindroom.turn_record import PreparedVoiceSource, TurnRecord
 from tests import test_event_journal_store as journal_tests
-from tests.conftest import postgres_journal_schema_url
 from tests.reply_span_helpers import paused_for_approval
+from tests.support.postgres import postgres_journal_schema_url
 from tests.test_event_journal_store import admit
 from tests.turn_state_oracle.adapter import AGENT, PRINCIPAL, ROOMS, TARGETS, record_json
 from tests.turn_state_oracle.legacy import FIXTURES
@@ -815,7 +811,10 @@ async def test_a_failed_conversion_rolls_back_and_the_next_open_converts(journal
     journal.opened.remove(store)
 
     with (
-        patch("mindroom.event_journal.legacy_turn_rows._convert", side_effect=RuntimeError("conversion failed")),
+        patch(
+            "mindroom.event_journal.legacy_turn_rows.convert_legacy_turn_groups",
+            side_effect=RuntimeError("conversion failed"),
+        ),
         pytest.raises(RuntimeError, match="conversion failed"),
     ):
         journal.upgraded()

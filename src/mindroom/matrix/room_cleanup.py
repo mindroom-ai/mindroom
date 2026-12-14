@@ -24,6 +24,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = ["cleanup_all_orphaned_bots"]
+
 logger = get_logger(__name__)
 
 

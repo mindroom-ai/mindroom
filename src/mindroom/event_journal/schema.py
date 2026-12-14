@@ -9,6 +9,22 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+__all__ = [
+    "APPROVAL_TABLES",
+    "OUTBOX_PAYLOAD_OR_INTENT_CHECK",
+    "OUTBOX_TABLE",
+    "PENDING_STATE",
+    "POSTGRES_DIALECT",
+    "SETTLED_STATE",
+    "SQLITE_DIALECT",
+    "TOOL_JOB_METADATA_COLUMNS",
+    "UNRESOLVED_EDITS_TABLE",
+    "SchemaDialect",
+    "create_statement",
+    "render",
+    "schema_statements",
+]
+
 _BYTE_ORDER_MARKER = "/*bytes*/"
 
 PENDING_STATE = "pending"
@@ -21,7 +37,22 @@ TOOL_JOB_METADATA_COLUMNS: tuple[tuple[str, str], ...] = (
     ("recipient", "TEXT"),
     ("room_id", "TEXT"),
     ("delegation_id", "TEXT"),
+    ("session_id", "TEXT"),
 )
+
+UNRESOLVED_EDITS_TABLE = """
+    CREATE TABLE IF NOT EXISTS unresolved_edits (
+        principal_id TEXT NOT NULL,
+        room_id TEXT NOT NULL,
+        target_event_id TEXT NOT NULL,
+        sender TEXT NOT NULL,
+        edit_event_id {ordered_text} NOT NULL,
+        edit_ts BIGINT NOT NULL,
+        content_json TEXT NOT NULL,
+        event_type TEXT NOT NULL DEFAULT 'm.room.message',
+        PRIMARY KEY (principal_id, room_id, target_event_id, sender, event_type)
+    )
+"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,7 +90,15 @@ POSTGRES_DIALECT = SchemaDialect(
 )
 
 
-OUTBOX_TABLE = """
+OUTBOX_PAYLOAD_OR_INTENT_CHECK = """
+    CONSTRAINT matrix_delivery_outbox_payload_or_intent_check CHECK (
+        (payload_json IS NOT NULL AND response_intent_json IS NULL)
+        OR (payload_json IS NULL AND response_intent_json IS NOT NULL AND attempted = 0)
+    )
+"""
+
+
+OUTBOX_TABLE = f"""
     CREATE TABLE IF NOT EXISTS matrix_delivery_outbox (
         principal_id TEXT NOT NULL,
         delivery_id TEXT NOT NULL,
@@ -69,7 +108,8 @@ OUTBOX_TABLE = """
         membership_epoch BIGINT NOT NULL,
         thread_id TEXT NOT NULL,
         transaction_id TEXT NOT NULL,
-        payload_json TEXT NOT NULL,
+        payload_json TEXT,
+        response_intent_json TEXT,
         -- Local semantic facts needed after acknowledgement. These are not
         -- Matrix event content and are never sent by the delivery worker.
         result_json TEXT,
@@ -96,7 +136,8 @@ OUTBOX_TABLE = """
         -- What a reply row's acknowledgement and late edit target need, kept
         -- apart from result_json, which the outbox's other readers treat as an answer.
         reply_row_json TEXT,
-        PRIMARY KEY (principal_id, delivery_id, stage)
+        PRIMARY KEY (principal_id, delivery_id, stage),
+        {OUTBOX_PAYLOAD_OR_INTENT_CHECK}
     )
 """
 
@@ -261,6 +302,38 @@ APPROVAL_TABLES = (
 
 _TABLES = (
     """
+    CREATE TABLE IF NOT EXISTS conversation_goals (
+        room_id TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        goal_id TEXT NOT NULL UNIQUE,
+        owner_entity TEXT NOT NULL,
+        owner_entity_kind TEXT NOT NULL CHECK (owner_entity_kind IN ('agent', 'team')),
+        requester_id TEXT NOT NULL,
+        objective TEXT NOT NULL CHECK (length(objective) BETWEEN 1 AND 4000),
+        origin_invocation TEXT NOT NULL,
+        bound_reply_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('active', 'waiting', 'paused', 'completed')),
+        revision INTEGER NOT NULL DEFAULT 1,
+        outcome TEXT CHECK (outcome IN ('achieved', 'partial', 'blocked')),
+        reason TEXT,
+        auto_wake_count INTEGER NOT NULL DEFAULT 0,
+        consecutive_empty_replies INTEGER NOT NULL DEFAULT 0,
+        last_wake_at TEXT,
+        completed_at TEXT,
+        CHECK ((status='completed') = (outcome IS NOT NULL)),
+        PRIMARY KEY (room_id, thread_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS conversation_goal_sources (
+        goal_id TEXT NOT NULL REFERENCES conversation_goals(goal_id) ON DELETE CASCADE ON UPDATE CASCADE,
+        event_id TEXT NOT NULL,
+        PRIMARY KEY (goal_id, event_id)
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS approval_grant_locks (
         principal_id TEXT PRIMARY KEY
     )
@@ -326,21 +399,11 @@ _TABLES = (
         content_json TEXT,
         refresh_token BIGINT,
         membership_epoch BIGINT NOT NULL,
+        event_type TEXT NOT NULL DEFAULT 'm.room.message',
         PRIMARY KEY (principal_id, room_id, logical_event_id)
     )
     """,
-    """
-    CREATE TABLE IF NOT EXISTS unresolved_edits (
-        principal_id TEXT NOT NULL,
-        room_id TEXT NOT NULL,
-        target_event_id TEXT NOT NULL,
-        sender TEXT NOT NULL,
-        edit_event_id {ordered_text} NOT NULL,
-        edit_ts BIGINT NOT NULL,
-        content_json TEXT NOT NULL,
-        PRIMARY KEY (principal_id, room_id, target_event_id, sender)
-    )
-    """,
+    UNRESOLVED_EDITS_TABLE,
     """
     CREATE TABLE IF NOT EXISTS room_membership (
         principal_id TEXT NOT NULL,
@@ -638,6 +701,7 @@ _TABLES = (
         requester_id TEXT,
         history_scope_json TEXT,
         conversation_target_json TEXT,
+        has_media BOOLEAN,
         command_execution_started BOOLEAN NOT NULL,
         command_result_text TEXT,
         command_result_extra_content_json TEXT,
@@ -655,6 +719,7 @@ _TABLES = (
         prompt TEXT,
         selected_rev_ts BIGINT,
         selected_rev_id TEXT,
+        disposition TEXT,
         -- NULL means no proof of who sent this source, never "the requester".
         sender TEXT,
         timestamp_ms DOUBLE PRECISION,
@@ -718,6 +783,7 @@ _TABLES = (
 
 
 _INDEXES = (
+    "CREATE INDEX IF NOT EXISTS reply_messages_by_id ON reply_messages (reply_id)",
     """
     CREATE INDEX IF NOT EXISTS approval_card_scopes_scope ON approval_card_scopes (principal_id, scope_key)
     """,
@@ -850,6 +916,11 @@ _INDEXES = (
     CREATE INDEX IF NOT EXISTS reply_messages_state ON reply_messages (principal_id, state, created_at_ns)
     """,
     """
+    CREATE INDEX IF NOT EXISTS reply_messages_finished_updated
+    ON reply_messages (principal_id, updated_at_ns)
+    WHERE state IN ('completed', 'cancelled', 'failed', 'gone')
+    """,
+    """
     -- Startup and recovery scan only open replies, not the full history of terminal replies.
     CREATE INDEX IF NOT EXISTS reply_messages_open
     ON reply_messages (principal_id, created_at_ns, reply_id)
@@ -873,11 +944,20 @@ _INDEXES = (
     ON matrix_delivery_outbox (principal_id, reply_id, reply_sequence)
     WHERE reply_id IS NOT NULL
     """,
+    "CREATE INDEX IF NOT EXISTS event_redactions_room_event ON event_redactions (room_id, event_id)",
     """
     CREATE INDEX IF NOT EXISTS turns_response ON turns (agent_name, response_event_id)
     """,
     """
     CREATE INDEX IF NOT EXISTS turns_final_delivery ON turns (agent_name, final_delivery_id)
+    """,
+    """
+    -- Retention sorts in Python; only the narrow turn metadata needs to be covered.
+    CREATE INDEX IF NOT EXISTS turns_retention ON turns (agent_name, updated_at, turn_key, completed)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS turn_sources_prepared_voice ON turn_sources (agent_name, turn_key)
+    WHERE prepared_voice_json IS NOT NULL
     """,
     """
     -- Partial: few sources hold a selected revision or a discovery alias, and
@@ -903,10 +983,11 @@ _INDEXES = (
         "CREATE INDEX IF NOT EXISTS tool_jobs_ended_rooms ON tool_jobs (recipient, room_id) "
         "WHERE cold AND recipient IS NOT NULL AND room_id IS NOT NULL"
     ),
-    # list_jobs fetches cold non-inline jobs for one conversation's (recipient, room_id).
+    # List cold non-inline jobs for one session, newest first.
     (
-        "CREATE INDEX IF NOT EXISTS tool_jobs_list "
-        "ON tool_jobs (recipient, room_id, updated_at_us DESC, job_id/*bytes*/) WHERE cold AND NOT returned_inline"
+        "CREATE INDEX IF NOT EXISTS tool_jobs_list_session "
+        "ON tool_jobs (recipient, room_id, session_id, updated_at_us DESC, job_id/*bytes*/) "
+        "WHERE cold AND NOT returned_inline"
     ),
     # Expiry sweeps cold inline and non-inline jobs past their respective retention cutoffs.
     (

@@ -44,9 +44,9 @@ _HEAVY_OPTIONAL_RUNTIME_ROOTS = (
     "google.oauth2",
     # Storage engines.
     "chromadb",
-    "falkordb",
     "graphiti_core",
     "mem0",
+    "relate",
     # ML and data stacks.
     "numpy",
     "pandas",
@@ -63,7 +63,6 @@ _CONFIG_RUNTIME_ROOTS = (
     "mindroom.delegation.personas",
     "mindroom.providers.registry",
     "mindroom.tool_system.agent_tools",
-    "mindroom.tool_system.catalog",
     "mindroom.tool_system.plugin_imports",
     "mindroom.tool_system.plugins",
     "mindroom.tool_system.registry",
@@ -154,7 +153,6 @@ _ALLOWED_THIRD_PARTY_ROOTS: dict[str, frozenset[str]] = {
     ),
     "mindroom.tool_system.settings": _CONFIG_LAYER_ROOTS,
     "mindroom.tool_system.metadata": _REGISTRY_ROOTS,
-    "mindroom.tool_system.catalog": _REGISTRY_ROOTS,
     "mindroom.tool_system.registration": _CONFIG_LAYER_ROOTS,
     # Plugins import their entry points without Agno: the registry footprint plus the OAuth helpers' clients
     # (authlib, requests, and the httpx transport tree), toolkit schema generation (docstring_parser),
@@ -164,6 +162,7 @@ _ALLOWED_THIRD_PARTY_ROOTS: dict[str, frozenset[str]] = {
     | frozenset(
         {
             "authlib",
+            "backports",  # HTTPX2/urllib3 can activate the zstd codec on Python 3.13.
             "chardet",
             "charset_normalizer",
             "docstring_parser",
@@ -185,6 +184,7 @@ _ALLOWED_THIRD_PARTY_ROOTS: dict[str, frozenset[str]] = {
             "authlib",
             "email_validator",
             "fastapi",
+            "opentelemetry",  # A direct FastAPI dependency in 0.165.2.
             "orjson",
             "pydantic_extra_types",
             "python_multipart",
@@ -287,12 +287,37 @@ def test_slim_entry_point_import_contract(module: str) -> None:
     )
 
 
+def test_plugin_api_defers_memory_storage() -> None:
+    """Importing public memory contracts must not import the concrete adapters."""
+    _assert_probe_clean(
+        "mindroom.plugin_api",
+        ("mindroom.memory.file_backend", "mindroom.memory._mem0_backend", "mindroom.memory._backend"),
+    )
+
+
 def test_participation_state_has_no_framework_dependencies() -> None:
     """Using turn participation state must not load execution or provider integration."""
     _assert_probe_clean(
         "mindroom.participation",
         ("agno", "mindroom.providers.tool_policy", "mindroom.hooks"),
     )
+
+
+@pytest.mark.parametrize(
+    ("module", "forbidden"),
+    [
+        ("mindroom.workflow_constants", ("mindroom.constants",)),
+        ("mindroom.run_metadata_keys", ("mindroom.constants",)),
+        ("mindroom.matrix_content_keys", ("mindroom.constants",)),
+        (
+            "mindroom.constants",
+            ("mindroom.workflow_runs", "mindroom.run_metadata_keys", "mindroom.matrix"),
+        ),
+    ],
+)
+def test_feature_keys_and_shared_constants_import_independently(module: str, forbidden: tuple[str, ...]) -> None:
+    """Importing one side of the split must not pull in the other as a runtime dependency."""
+    _assert_probe_clean(module, forbidden)
 
 
 _WINDOWS_DESKTOP_PROBE = """
@@ -417,23 +442,21 @@ print(json.dumps({"exports": module.__all__, "loaded": loaded}))
     assert json.loads(result.stdout) == {
         "exports": [
             "open_worker_state_root",
-            "open_workers_root",
             "read_worker_identity",
-            "read_worker_marker",
+            "read_worker_identity_record",
             "remove_directory_tree_at",
             "require_worker_identity",
             "worker_state_directories",
-            "write_worker_marker",
         ],
         "loaded": ["mindroom.workers.worker_retirement"],
     }
 
 
-def test_builtin_tool_manifest_does_not_import_runtime_catalog() -> None:
-    """Built-in registration may write registry state without loading catalog behavior."""
+def test_builtin_tool_manifest_does_not_import_tool_metadata() -> None:
+    """Built-in registration may write registry state without loading runtime metadata."""
     _assert_probe_clean(
         "mindroom.tools",
-        ("mindroom.tool_system.catalog", "mindroom.tool_system.metadata"),
+        ("mindroom.tool_system.metadata",),
     )
 
 
@@ -482,6 +505,11 @@ def test_tool_auto_install_smoke_entrypoint_imports() -> None:
 def test_delegation_dependencies_point_toward_state_and_storage(module: str, forbidden: tuple[str, ...]) -> None:
     """Storage/audit cannot boot execution; the driver cannot construct its response adapter."""
     _assert_probe_clean(module, forbidden)
+
+
+def test_tool_hooks_do_not_load_tool_job_runtime() -> None:
+    """Authority hooks look up the current runtime without importing job execution."""
+    _assert_probe_clean("mindroom.tool_system.tool_hooks", ("mindroom.tool_jobs.runtime",))
 
 
 def test_shell_supervisor_stays_independent_of_tool_jobs_and_background_scope() -> None:

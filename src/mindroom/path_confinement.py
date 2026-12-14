@@ -13,19 +13,175 @@ files non-blocking so a planted FIFO cannot stall it, and cap what they read.
 from __future__ import annotations
 
 import os
+import re
 import stat
+import time
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from mindroom.atomic_file import atomic_write_bytes_at
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterable, Iterator, Sequence
+    from re import Pattern
+
+__all__ = [
+    "MAX_READ_BYTES",
+    "OS_NOISE_ENTRY_NAMES",
+    "LinuxMount",
+    "is_git_metadata_path",
+    "linux_mounts",
+    "mount_backing",
+    "mount_backings_overlap",
+    "mount_tree_backings",
+    "open_directory_within_root",
+    "open_durable_directory_within_root",
+    "open_regular_file_at",
+    "open_regular_file_within_root",
+    "read_regular_file_within_root",
+    "resolve_path_within_root",
+    "sweep_generated_output",
+    "write_file_within_root",
+]
 
 MAX_READ_BYTES = 64 << 20
+# Ignore filesystem and OS metadata and placeholder entries when discovering runtime-owned state.
+OS_NOISE_ENTRY_NAMES: frozenset[str] = frozenset(
+    {
+        "lost+found",
+        ".DS_Store",
+        ".Spotlight-V100",
+        ".Trashes",
+        ".fseventsd",
+        "Thumbs.db",
+        "desktop.ini",
+        ".keep",
+        ".gitkeep",
+    },
+)
 # Directories a walk only passes through need search permission, not read permission.
 _WALK_ONLY = getattr(os, "O_PATH", 0)
+
+
+class LinuxMount(NamedTuple):
+    """A mount and the subtree it exposes on its backing device."""
+
+    device: str
+    root: Path
+    mountpoint: Path
+
+
+def linux_mounts() -> list[LinuxMount]:
+    """Read one complete Linux mount snapshot, rejecting unusable kernel metadata."""
+    try:
+        lines = Path("/proc/self/mountinfo").read_text().splitlines()
+    except (OSError, UnicodeError) as error:
+        message = "Linux mount table is unreadable"
+        raise ValueError(message) from error
+    if not lines:
+        msg = "Linux mount table is empty"
+        raise ValueError(msg)
+    mounts = []
+    for line in lines:
+        fields = line.split()
+        if (
+            len(fields) < 10
+            or not fields[0].isdigit()
+            or not fields[1].isdigit()
+            or re.fullmatch(r"[0-9]+:[0-9]+", fields[2]) is None
+            or fields.count("-") != 1
+            or fields.index("-") < 6
+            or len(fields) - fields.index("-") != 4
+        ):
+            msg = "Linux mount table is malformed"
+            raise ValueError(msg)
+        root = fields[3]
+        if fields[-3] == "nsfs" and re.fullmatch(r"[a-z_]+:\[[0-9]+\]", root):
+            # Namespace mounts expose one kernel object, not a directory tree. The kernel prints e.g. net:[42].
+            root = f"/{root}"
+        mounts.append(LinuxMount(fields[2], _mount_path(root), _mount_path(fields[4])))
+    return mounts
+
+
+def _mount_path(field: str) -> Path:
+    if not field.startswith("/") or re.search(r"\\(?![0-7]{3})", field):
+        msg = "Linux mount table is malformed"
+        raise ValueError(msg)
+    decoded = re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), field)
+    path = Path(decoded)
+    if ".." in path.parts or "\x00" in decoded:
+        msg = "Linux mount table contains an unnormalized path"
+        raise ValueError(msg)
+    return path
+
+
+def mount_backing(path: Path, mounts: Sequence[LinuxMount]) -> tuple[str, Path] | None:
+    """Resolve a canonical path into its device and path on that device."""
+    # max() keeps the first equal key; reverse mountinfo order so a later stacked mount wins.
+    mount = max(
+        (mount for mount in reversed(mounts) if path.is_relative_to(mount.mountpoint)),
+        key=lambda entry: len(entry.mountpoint.parts),
+        default=None,
+    )
+    return (mount.device, mount.root / path.relative_to(mount.mountpoint)) if mount else None
+
+
+def mount_tree_backings(root: Path, mounts: Sequence[LinuxMount]) -> list[tuple[str, Path]]:
+    """Resolve the backing paths of a canonical root and all mounts below it without walking it."""
+    points = {root, *(mount.mountpoint for mount in mounts if mount.mountpoint.is_relative_to(root))}
+    return [backing for point in points if (backing := mount_backing(point, mounts)) is not None]
+
+
+def mount_backings_overlap(left: Sequence[tuple[str, Path]], right: Iterable[tuple[str, Path]]) -> bool:
+    """Check whether either tree exposes a subtree of the other on the same device."""
+    return any(
+        left_device == right_device and (left_path.is_relative_to(right_path) or right_path.is_relative_to(left_path))
+        for right_device, right_path in right
+        for left_device, left_path in left
+    )
+
+
+def sweep_generated_output(
+    dir_fd: int,
+    *,
+    name_pattern: Pattern[str],
+    active_names: set[str],
+    max_age_seconds: int = 24 * 3600,
+    max_files: int = 64,
+    recent_protect_seconds: int = 5 * 60,
+) -> None:
+    """Expire or evict generated regular files, protecting active and recently written entries."""
+    now = time.time()
+    age_cutoff = now - max_age_seconds
+    recent_cutoff = now - recent_protect_seconds
+    evictable: list[tuple[float, str]] = []
+    protected_count = 0
+    try:
+        names = os.listdir(dir_fd)
+    except OSError:
+        return
+    for name in names:
+        if not name_pattern.fullmatch(name):
+            continue
+        try:
+            st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        mtime = st.st_mtime
+        if name in active_names or mtime >= recent_cutoff:
+            protected_count += 1
+        elif mtime < age_cutoff:
+            with suppress(OSError):
+                os.unlink(name, dir_fd=dir_fd)
+        else:
+            evictable.append((mtime, name))
+    evictable.sort(reverse=True)
+    for _, old_name in evictable[max(0, max_files - protected_count) :]:
+        with suppress(OSError):
+            os.unlink(old_name, dir_fd=dir_fd)
 
 
 def is_git_metadata_path(path: Path) -> bool:
@@ -109,10 +265,30 @@ def open_directory_within_root(
     A supplied root descriptor is borrowed, never closed. A supplied root path
     must already be trusted, with trusted ancestors; its final entry cannot be
     a symlink. Directory creation is relative to each pinned parent, which is
-    synced after it gains a new entry. Symlink swaps cannot redirect traversal;
-    arbitrary directory renames and hard links require the caller's storage
+    synced after it gains a new entry. Symlink swaps cannot redirect
+    traversal; arbitrary directory renames and hard links require the caller's storage
     ownership/isolation policy.
     """
+    with _open_directory_within_root(root, relative_path, create=create, mode=mode, durable=False) as directory:
+        yield directory
+
+
+@contextmanager
+def open_durable_directory_within_root(root: Path | int, relative_path: str | Path, *, mode: int) -> Iterator[int]:
+    """Create and pin a directory, syncing every traversed entry even if it already existed."""
+    with _open_directory_within_root(root, relative_path, create=True, mode=mode, durable=True) as directory:
+        yield directory
+
+
+@contextmanager
+def _open_directory_within_root(
+    root: Path | int,
+    relative_path: str | Path,
+    *,
+    create: bool,
+    mode: int,
+    durable: bool,
+) -> Iterator[int]:
     parts = _relative_parts(relative_path)
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     walk_flags = flags if create else flags | _WALK_ONLY
@@ -120,11 +296,16 @@ def open_directory_within_root(
     try:
         for index, part in enumerate(parts, start=1):
             if create:
+                created = False
                 try:
                     os.mkdir(part, mode=mode, dir_fd=directory)
                 except FileExistsError:
                     pass
                 else:
+                    created = True
+                if durable:
+                    os.fsync(directory)
+                elif created:
                     with suppress(OSError):
                         os.fsync(directory)
             child = os.open(part, flags if index == len(parts) else walk_flags, dir_fd=directory)

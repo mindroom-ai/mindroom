@@ -5,6 +5,14 @@ import hmac
 import secrets
 from typing import NamedTuple
 
+__all__ = [
+    "CONNECTIONS_SESSION_SECONDS",
+    "ConnectionsSession",
+    "connections_session_cookie",
+    "issue_connections_session",
+    "read_connections_session",
+]
+
 _HTTPS_SESSION_COOKIE = "__Host-mindroom_connections_session"
 # Browsers keep a `__Host-` cookie only when it is Secure, which they refuse to store over plain HTTP.
 _PLAIN_HTTP_SESSION_COOKIE = "mindroom_connections_session"

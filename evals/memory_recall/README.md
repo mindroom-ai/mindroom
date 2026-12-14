@@ -96,7 +96,7 @@ OPENAI_API_KEY=... TYPESAFE_API_KEY=... uv run python -m evals.memory_recall.run
   --arms shipped,A6o,A6t,A7o,A7t --out /tmp/recall/out --key-env OPENROUTER_API_KEY
 ```
 
-A second judge (`--judge-model google/gemini-3.8-flash`) reruns the same command into the same `--out`: verdicts are
+A second judge (`--judge-model google/gemini-4-hydrogen`) reruns the same command into the same `--out`: verdicts are
 cached per judge model, the reranker scores and indexes are reused, and the same `--split-seed` gives the same halves.
 With `--limit 400`, the held-out half holds the 200 paired turns.
 

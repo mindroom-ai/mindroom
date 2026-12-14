@@ -21,6 +21,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = ["may_invite", "refused_room_kind"]
+
 logger = get_logger(__name__)
 _Kind = Literal["personal", "onboarding", "space", "unknown"]
 

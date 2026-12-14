@@ -2,6 +2,8 @@
 
 import math
 
+__all__ = ["DuplicateJSONKeyError", "has_only_finite_numbers", "object_with_unique_keys"]
+
 
 class DuplicateJSONKeyError(ValueError):
     """Raised when a JSON object contains a repeated key."""

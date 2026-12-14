@@ -12,7 +12,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from mindroom.api import sandbox_runner
+from mindroom.api import sandbox_runner, sandbox_worker_prep
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import FileAccess
@@ -21,7 +21,7 @@ from mindroom.tool_system.media_transport import decode_media_result
 from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
 from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION, ViewFileRequest
-from tests.conftest import loop_runs_while_blocked
+from tests.support.common import loop_runs_while_blocked
 
 TOKEN = "view-file-test-token"  # noqa: S105
 HEADERS = {"x-mindroom-sandbox-token": TOKEN}
@@ -205,12 +205,12 @@ async def test_view_file_endpoint_reads_the_routing_agent_workspace_in_a_prepare
         runner_token=TOKEN,
     )
     monkeypatch.setattr(
-        sandbox_runner.sandbox_worker_prep,
+        sandbox_worker_prep,
         "normalize_request_worker_key",
         lambda worker_key, _runtime_paths: worker_key,
     )
     monkeypatch.setattr(
-        sandbox_runner.sandbox_worker_prep,
+        sandbox_worker_prep,
         "prepare_worker_request",
         lambda **_kwargs: SimpleNamespace(base_dir=workspace),
     )

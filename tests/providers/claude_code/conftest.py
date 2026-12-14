@@ -25,4 +25,4 @@ def _clear_parent_sdk_settings(monkeypatch: pytest.MonkeyPatch, request: pytest.
 async def _no_processes_left() -> AsyncIterator[None]:
     yield
     await session.SESSIONS.close_all()
-    assert (session.SESSIONS.live, session.SESSIONS.starting) == (set(), 0)
+    assert (session.SESSIONS.live, session.SESSIONS._slots) == (set(), 0)

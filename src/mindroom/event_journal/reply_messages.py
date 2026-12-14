@@ -10,6 +10,7 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
+from mindroom.matrix_identifiers import storable_matrix_id
 from mindroom.reply_lifecycle import (
     NoteKind,
     OwedWrite,
@@ -24,6 +25,37 @@ if TYPE_CHECKING:
     from mindroom.reply_lifecycle import Transition
 
     from .backend import Row, Transaction
+
+__all__ = [
+    "DeletionEnding",
+    "active_generation",
+    "depart_room",
+    "drop_unbindable_stops",
+    "event_ids_of_spans",
+    "for_event",
+    "for_sources",
+    "forget_pending_stops",
+    "forget_reply",
+    "forgettable_replies",
+    "has_open_delivery",
+    "has_unresolved_create",
+    "held_by",
+    "in_states",
+    "load",
+    "lock",
+    "naming_redaction_source",
+    "open_event_id",
+    "open_replies",
+    "persist",
+    "record_deletion_ending",
+    "record_pending_stop",
+    "spans_in_room",
+    "take_deletion_endings",
+    "take_pending_stop",
+    "waiting_to_replay",
+    "with_pending_work",
+    "write_generation",
+]
 
 # The approval that holds a ``reply_messages`` row: a continuation that names one of the
 # reply's spans. The continuation row is the only record of the hold; the reply reads
@@ -66,6 +98,8 @@ def _owed_json(owed: OwedWrite | None) -> str | None:
     payload: dict[str, Any] = {"span_id": owed.span_id, "note": owed.note, "text": owed.text}
     if owed.error_info is not None:
         payload["error_info"] = dict(owed.error_info)
+    if owed.silent_schedule is not None:
+        payload["silent_schedule"] = dict(owed.silent_schedule)
     return json.dumps(
         payload,
         separators=(",", ":"),
@@ -83,11 +117,13 @@ def _owed(stored: object) -> OwedWrite | None:
     data = cast("dict[str, object]", raw)
     text = data.get("text")
     raw_error_info = data.get("error_info")
+    raw_schedule = data.get("silent_schedule")
     return OwedWrite(
         span_id=str(data["span_id"]),
         note=NoteKind(str(data["note"])),
         text=text if isinstance(text, str) else None,
         error_info=dict(raw_error_info) if isinstance(raw_error_info, dict) else None,
+        silent_schedule=dict(raw_schedule) if isinstance(raw_schedule, dict) else None,
     )
 
 
@@ -100,7 +136,7 @@ def _reply(row: Row) -> Reply:
         reply_id=str(row["reply_id"]),
         entity_name=str(row["entity_name"]),
         room_id=str(row["room_id"]),
-        thread_id=cast("str | None", row["thread_id"]),
+        thread_id=storable_matrix_id(row["thread_id"]),
         membership_epoch=int(row["membership_epoch"]),
         state=ReplyState(str(row["state"])),
         last_span_id=str(row["last_span_id"]),
@@ -235,13 +271,13 @@ def depart_room(transaction: Transaction, principal_id: str, room_id: str, *, no
         persist(transaction, principal_id, departed(reply, current, now_ns=now_ns))
 
 
-def naming_logical_source(transaction: Transaction, principal_id: str, event_id: str) -> tuple[str, ...]:
-    """Return the replies one of whose spans answers this logical source."""
+def naming_redaction_source(transaction: Transaction, principal_id: str, event_id: str) -> tuple[str, ...]:
+    """Find replies that may lose an owned source or a discovered dependency to this redaction."""
     rows = transaction.fetchall(
         """
         SELECT DISTINCT span.reply_id FROM reply_span_sources AS source
         JOIN reply_spans AS span ON span.principal_id = source.principal_id AND span.span_id = source.span_id
-        WHERE source.principal_id = ? AND source.role = 'logical' AND source.event_id = ?
+        WHERE source.principal_id = ? AND source.role IN ('logical', 'discovery') AND source.event_id = ?
         """,
         (principal_id, event_id),
     )
@@ -299,6 +335,7 @@ def take_deletion_endings(transaction: Transaction, principal_id: str) -> tuple[
 
 
 # Whether the finished reply `reply` is forgettable; the one parameter is ``before_ns``.
+# Keep the state predicate identical to the reply_messages_finished_updated partial index.
 _FORGETTABLE = """
     reply.state IN ('completed', 'cancelled', 'failed', 'gone')
       AND reply.updated_at_ns < ?
@@ -388,6 +425,23 @@ _OPEN_REPLIES_SQL = (
     "WHERE state IN ('active', 'paused') "
     "ORDER BY principal_id, created_at_ns, reply_id"
 )
+
+
+def has_open_delivery(transaction: Transaction, entity_name: str, reply_id: str, delivery_id: str) -> bool:
+    """Return whether this delivery is still the reply's to run, even if its current span was lost."""
+    return (
+        transaction.fetchone(
+            """
+        SELECT 1 FROM reply_messages AS reply
+        WHERE entity_name = ? AND reply_id = ? AND state IN ('active', 'paused')
+          AND (stop_receipt_order IS NULL OR stop_applied_receipt_order >= stop_receipt_order)
+          AND EXISTS (SELECT 1 FROM reply_spans AS span WHERE span.principal_id = reply.principal_id
+            AND span.span_id = COALESCE(reply.current_span_id, reply.last_span_id) AND span.delivery_id = ?)
+        """,
+            (entity_name, reply_id, delivery_id),
+        )
+        is not None
+    )
 
 
 def open_replies(transaction: Transaction) -> tuple[tuple[str, Reply], ...]:

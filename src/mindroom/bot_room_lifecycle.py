@@ -21,7 +21,7 @@ from mindroom.contacts.federation import (
 )
 from mindroom.contacts.flow import withdraw_removed_contact_invites
 from mindroom.contacts.parties import agent_party
-from mindroom.contacts.store import contact_room_ids, remove_kept_contacts
+from mindroom.contacts.store import contact_room_ids, is_contact_room, remove_kept_contacts
 from mindroom.managed_room_notice import managed_room_join_notice
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, edit_message_outcome
 from mindroom.matrix.client_room_admin import get_joined_rooms, names_canonical_parent
@@ -38,7 +38,10 @@ from mindroom.matrix.invited_rooms_store import (
     update_pending_room_invites,
 )
 from mindroom.matrix.mentions import format_message_with_mentions
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.rooms import leave_non_dm_rooms
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
+from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.message_target import MessageTarget
 from mindroom.runtime_protocols import SupportsClientConfigMemberships  # noqa: TC001
 from mindroom.thread_summary.notices import send_welcome_thread_summary
@@ -49,6 +52,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     import structlog
+    from nio.durable.transport import HttpError
 
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
@@ -57,10 +61,14 @@ if TYPE_CHECKING:
     from mindroom.matrix.sync_continuity import SyncContinuityRecord, SyncContinuityStore
     from mindroom.matrix.users import AgentMatrixUser
 
+__all__ = ["BotRoomLifecycle", "BotRoomLifecycleDeps"]
 
 # An invitation whose join keeps failing stays pending for retry, so keep only
 # the newest entries and inviters cannot grow the ledger without bound.
 _MAX_PENDING_ROOM_INVITES = 1000
+
+_WELCOME_HISTORY_PAGE_LIMIT = 20
+_MAX_WELCOME_HISTORY_SCAN_PAGES = 10
 
 
 class _SendRoomResponse(Protocol):
@@ -86,6 +94,7 @@ class _ChangeRoomMembership(Protocol):
         target_membership: str,
         *,
         is_authorized: Callable[[], bool] | None = None,
+        on_http_error: Callable[[HttpError], None] | None = None,
     ) -> Awaitable[bool]:
         """Join or leave through the owned ingestion gateway."""
         ...
@@ -125,6 +134,13 @@ class _SentWelcome:
 
     event_id: str
     text: str
+
+
+def _is_welcome_history_event(event: nio.BaseEvent) -> bool:
+    return isinstance(event, (nio.RoomMessage, nio.MegolmEvent)) or event.source.get("type") in (
+        "m.room.message",
+        "m.room.encrypted",
+    )
 
 
 class BotRoomLifecycle:
@@ -218,10 +234,12 @@ class BotRoomLifecycle:
     async def _join_room_with_decrypt_notice_fence(
         self,
         room_id: str,
+        *,
+        on_http_error: Callable[[HttpError], None] | None = None,
     ) -> bool:
         """Fence decrypt callbacks before a live join can race its first sync."""
         await self._add_join_decrypt_notice_fence(room_id)
-        return await self.deps.change_membership(room_id, "join")
+        return await self.deps.change_membership(room_id, "join", on_http_error=on_http_error)
 
     async def _add_join_decrypt_notice_fence(self, room_id: str) -> None:
         """Persist the decrypt-notice fence required before one Matrix join."""
@@ -256,14 +274,20 @@ class BotRoomLifecycle:
     def invited_room_ids(self) -> frozenset[str]:
         """Return the rooms this entity keeps across restarts because it accepted their invites or followed their listing.
 
-        A personal agent's contact rooms never count, though it may have accepted their invites: it keeps a contact
-        room only while the contact is active and the agent has contacts.
+        Contact rooms are retained only by the contact lifecycle, never by an invite or room listing.
         """
-        config, paths = self._config(), self.deps.runtime_paths
-        invited = read_invited_rooms(paths, config, self.deps.agent_name)
+        config, paths, name = self._config(), self.deps.runtime_paths, self.deps.agent_name
+        invited = read_invited_rooms(paths, config, name)
         if not invited:
             return invited
-        return invited - contact_room_ids(config, paths, self.deps.agent_name, any_status=True)
+        invited -= contact_room_ids(config, paths, name, any_status=True)
+        try:
+            return frozenset(
+                room_id for room_id in invited if not is_contact_room(paths, room_id, include_unaccepted_inbound=False)
+            )
+        except (OSError, ValueError):
+            self._logger().warning("invited_contact_room_filter_failed", exc_info=True)
+            return invited
 
     async def _invited_room_ids_after_joined_invites(self) -> frozenset[str]:
         """Return invited rooms once every pending invite this client already joined is persisted.
@@ -417,29 +441,56 @@ class BotRoomLifecycle:
         client = self._client()
         joined_rooms = await get_joined_rooms(client)
         current_rooms = set(joined_rooms or ())
-        desired_rooms = set(self.deps.get_configured_rooms())
-        desired_rooms.update(self.deps.get_retained_room_ids())
+        configured_and_retained = set(self.deps.get_configured_rooms()) | self.deps.get_retained_room_ids()
+        invited_only = invited_rooms - configured_and_retained
+        desired_rooms = sorted(configured_and_retained)
         if self._should_accept_invite():
-            desired_rooms.update(invited_rooms)
-        # A room saved for an account that accepts no invite is never joined; one it is in is restored as joined.
-        for room_id in sorted(invited_rooms & current_rooms - desired_rooms):
-            await self.deps.publish_server_state(room_id)
-            await self._room_joined(room_id)
-            await self.deps.on_configured_room_joined(room_id)
+            # A restricted invited room can require membership in a configured or retained room.
+            desired_rooms.extend(sorted(invited_only))
+        else:
+            # An account that accepts no invite only restores saved rooms it is already in.
+            for room_id in sorted(invited_only & current_rooms):
+                await self.deps.publish_server_state(room_id)
+                await self._room_joined(room_id)
+                await self.deps.on_configured_room_joined(room_id)
 
+        # A missing or newly joined prerequisite can make a denied room reachable on the next pass.
+        can_prune = (
+            joined_rooms is not None
+            and not self._pending_room_invites
+            and not any(self._allowed_current_inviter(room_id) is not None for room_id in tuple(client.invited_rooms))
+        )
+        denied_invited: list[tuple[str, HttpError]] = []
         for room_id in desired_rooms:
             if room_id in current_rooms:
                 self._logger().debug("Already joined room", room_id=room_id)
                 if not await self.deps.change_membership(room_id, "join"):
+                    can_prune = False
                     self._logger().warning("Failed to reconcile joined room", room_id=room_id)
                     continue
-            elif await self._join_room_with_decrypt_notice_fence(room_id):
-                self._logger().info("Joined room", room_id=room_id)
             else:
-                self._logger().warning("Failed to join room", room_id=room_id)
-                continue
+                http_errors: list[HttpError] = []
+                if not await self._join_room_with_decrypt_notice_fence(room_id, on_http_error=http_errors.append):
+                    error = http_errors[0] if http_errors else None
+                    if (
+                        room_id in invited_only
+                        and error is not None
+                        and (error.status, error.errcode) in {(403, "M_FORBIDDEN"), (404, "M_NOT_FOUND")}
+                    ):
+                        denied_invited.append((room_id, error))
+                    else:
+                        can_prune = False
+                        self._logger().warning("Failed to join room", room_id=room_id)
+                    continue
+                can_prune = can_prune and room_id not in invited_only
+                self._logger().info("Joined room", room_id=room_id)
             await self._room_joined(room_id)
             await self.deps.on_configured_room_joined(room_id)
+
+        for room_id, error in denied_invited:
+            if not can_prune or not await self._forget_unreachable_invited_room(room_id, error):
+                self._logger().warning("Failed to join room", room_id=room_id)
+
         # Membership of a contact room with another deployment's agent can change while no live event reaches it.
         await reconcile_remote_contacts(
             self._config(),
@@ -447,6 +498,40 @@ class BotRoomLifecycle:
             self.deps.agent_name,
             self.deps.get_agent_bot,
         )
+
+    async def _forget_unreachable_invited_room(self, room_id: str, error: HttpError) -> bool:
+        """Remove a stale saved room, without dropping its pending invite or racing a new join."""
+        # Serialize persistence and fence cleanup with invite/listed joins, but never wait for one in progress.
+        lock = self._lock_for_room(self._invite_join_locks, room_id)
+        try:
+            async with asyncio.timeout(0):
+                await lock.acquire()
+        except TimeoutError:
+            return False
+        try:
+            if (
+                room_id in self._pending_room_invites
+                or room_id in self._client().invited_rooms
+                or self._client_has_joined_room(room_id)
+            ):
+                return False
+            # Leave the saved room in place if we cannot clear its fence.
+            await self._clear_join_decrypt_notice_fence(room_id)
+            if self._should_persist_invited_rooms():
+                await asyncio.to_thread(forget_invited_room, self._invited_rooms_file_path(), room_id)
+            self._welcomed_room_ids.discard(room_id)
+        except OSError:
+            self._logger().warning("Failed to forget unreachable invited room", room_id=room_id, exc_info=True)
+            return False
+        finally:
+            lock.release()
+        self._logger().info(
+            "Forgot unreachable invited room",
+            room_id=room_id,
+            http_status=error.status,
+            errcode=error.errcode,
+        )
+        return True
 
     async def leave_unconfigured_rooms(self) -> None:
         """Leave any rooms this bot is no longer configured for.
@@ -559,7 +644,7 @@ class BotRoomLifecycle:
         return list(leaving)
 
     async def send_welcome_message_if_empty(self, room_id: str) -> bool:
-        """Send the owner account's welcome in a configured room that has no other history."""
+        """Send the owner account's welcome only after confirming a configured room has no message history."""
         if room_id not in self.deps.get_configured_rooms():
             return True
         async with self._lock_for_room(self._welcome_locks, room_id):
@@ -568,30 +653,36 @@ class BotRoomLifecycle:
                 return True
 
             client = self._client()
-            response = await client.room_messages(
-                room_id,
-                limit=2,
-                message_filter={"types": ["m.room.message"]},
-            )
-            if not isinstance(response, nio.RoomMessagesResponse):
-                self._logger().error("Failed to check room messages", room_id=room_id, error=str(response))
-                return False
-
-            if not response.chunk:
-                return await self._deliver_welcome(room_id)
-
-            if len(response.chunk) != 1:
-                return True
-
-            message = response.chunk[0]
-            if (
-                isinstance(message, nio.RoomMessageText)
-                and message.sender == self.deps.agent_user.user_id
-                and "Welcome to MindRoom" in message.body
-            ):
-                self._welcomed_room_ids.add(room_id)
-                self._logger().debug("Welcome message already sent", room_id=room_id)
-            return True
+            start: str | None = None
+            seen_tokens: set[str] = set()
+            for _ in range(_MAX_WELCOME_HISTORY_SCAN_PAGES):
+                # Dendrite applies the limit before filtering and can lose the cursor on a filtered page.
+                response = await client.room_messages(
+                    room_id,
+                    start=start,
+                    direction=nio.MessageDirection.back,
+                    limit=_WELCOME_HISTORY_PAGE_LIMIT,
+                )
+                if not isinstance(response, nio.RoomMessagesResponse):
+                    self._logger().error("Failed to check room messages", room_id=room_id, error=str(response))
+                    return False
+                if any(_is_welcome_history_event(event) for event in response.chunk):
+                    self._welcomed_room_ids.add(room_id)
+                    return True
+                if not response.end:
+                    return await self._deliver_welcome(room_id)
+                if response.end in seen_tokens:
+                    self._logger().warning("Welcome history scan repeated a pagination token", room_id=room_id)
+                    break
+                seen_tokens.add(response.end)
+                start = response.end
+            else:
+                self._logger().warning(
+                    "Welcome history scan reached its page limit",
+                    room_id=room_id,
+                    max_pages=_MAX_WELCOME_HISTORY_SCAN_PAGES,
+                )
+            return False
 
     async def _deliver_welcome(self, room_id: str) -> bool:
         """Generate and deliver one welcome after its caller owns the send boundary."""
@@ -620,6 +711,7 @@ class BotRoomLifecycle:
                 room_id,
                 event_id,
                 self.deps.get_conversation_reader(),
+                provenance=SYSTEM_OUTPUT,
             )
         except Exception:
             self._logger().exception("Welcome thread summary send failed", room_id=room_id)
@@ -644,7 +736,14 @@ class BotRoomLifecycle:
                 text,
                 extra_content={SKIP_MENTIONS_KEY: True},
             )
-            outcome = await edit_message_outcome(self._client(), room_id, sent.event_id, content, text)
+            outcome = await edit_message_outcome(
+                self._client(),
+                room_id,
+                sent.event_id,
+                content,
+                text,
+                provenance=UNRESTRICTED_OUTPUT,
+            )
             if not isinstance(outcome, DeliveredMatrixEvent):
                 self._logger().warning("Welcome message edit failed", room_id=room_id, error=str(outcome))
                 return
@@ -727,9 +826,15 @@ class BotRoomLifecycle:
             await self._forget_pending_room_invite(room.room_id, expected_sender=sender)
 
     async def _is_contact_room(self, room_id: str) -> bool:
-        """Return whether a contact this agent has or had uses the room."""
+        """Return whether contact handling owns this bot's use of the room, or cannot be ruled out."""
         config, paths, name = self._config(), self.deps.runtime_paths, self.deps.agent_name
-        return room_id in await asyncio.to_thread(contact_room_ids, config, paths, name, any_status=True)
+        try:
+            if room_id in await asyncio.to_thread(contact_room_ids, config, paths, name, any_status=True):
+                return True
+            return await asyncio.to_thread(is_contact_room, paths, room_id, include_unaccepted_inbound=False)
+        except (OSError, ValueError):
+            self._logger().warning("contact_room_invite_check_failed", room_id=room_id, exc_info=True)
+            return True
 
     async def _join_current_invitation(self, room_id: str, sender: str) -> bool:
         """Authorize a new join at the point Nio takes command ownership."""
@@ -805,6 +910,8 @@ class BotRoomLifecycle:
             # The synced list decides, so a removal handled since the listing was read keeps the bot out.
             if self._client_has_joined_room(room_id) or parent is None or room_id not in parent.children:
                 return
+            if await self._is_contact_room(room_id):
+                return
             # Kept as an accepted invitation is, and before the join, so a cleanup pass meanwhile never leaves it.
             await self._remember_invited_room(room_id)
             joined = await self._join_room_with_decrypt_notice_fence(room_id)
@@ -832,6 +939,8 @@ class BotRoomLifecycle:
         except TimeoutError:
             return False
         try:
+            if await self._is_contact_room(room_id):
+                return False
             client = self._client()
             for parent_id in parent_ids:
                 parent = client.rooms.get(parent_id)
@@ -874,7 +983,7 @@ async def _listed_rooms(client: nio.AsyncClient, room_id: str) -> dict[str, str]
 
     A Space's rooms are its own, so a Space, like a room whose state cannot be read, returns None.
     """
-    response = await client.room_get_state(room_id)
+    response = await read_filtered_room_state(client, room_id, ("m.room.create", "m.space.child"))
     if not isinstance(response, nio.RoomGetStateResponse):
         return None
     listed: dict[str, str] = {}

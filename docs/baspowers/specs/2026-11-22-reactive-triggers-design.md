@@ -138,16 +138,14 @@ Primary-only SQLite database at `<control_state>/reactive_triggers.db` (WAL mode
 
 Optional `TriageSpec`:
 - `instructions: str` (max 1,000 chars: plain-English criteria for when to act)
-- `provider: Literal["llm", "typesafe", "openai_decisions"] = "llm"`
-- `model: str | None = None` (required when `provider="llm"`; validated against `config.models`)
-- `threshold: float = 0.8` (used by `typesafe` / `openai_decisions`; rejected for `llm` or defaulted cleanly)
-- `timeout_seconds: float | None = None`
+- `judgment: str | None = None` (alias in `config.judgments`, with `None` using `default`)
+- `threshold: float = 0.8` (used by `typesafe` and `openai_decisions`; ignored by `llm`)
 
 Execution:
 - Builds a `JudgmentQuestion` + `build_judgment_request(...)` framing event text inside explicit untrusted-data boundaries.
 - Calls `create_judgment_evaluator(...)` with `owner=f"reactive_trigger:{rule.trigger_id}"`, `question_id=f"reactive_trigger:{rule.trigger_id}"`.
 - Strictly **tool-less** (no tool calls, no target mutation).
-- **Fail-closed:** only `result.decision is True` triggers an action; `False`, `None`, timeout, missing key, or provider error drops silently without consuming `once=True`.
+- **Fail-closed:** only `result.decision is True` triggers an action; `False`, `None`, timeout, missing key, a removed alias (`unknown_judgment`), or provider error drops the candidate without consuming `once=True`.
 
 ## Action & Delivery (`src/mindroom/reactive_triggers/dispatch.py`)
 
@@ -172,9 +170,9 @@ v1 supports one action: **`wake_agent`**.
 
 Toolkit name: `triggers` (alias: `external_trigger_manager`).
 Functions:
-1. `watch_room(prompt, room_id=None, thread_id=None, senders=None, pattern=None, triage_instructions=None, triage_model=None, triage_provider="llm", triage_threshold=None, target_agent=None, target_room_id=None, target_thread_id=None, new_thread=False, once=False, max_fires_per_hour=10, cooldown_seconds=0, expires_in_hours=None, trigger_id=None, description="")` — when `new_thread=False` and `target_thread_id is None`, defaults to `"origin"` if targeting the watched room (replying in the triggering message's thread/root), or room timeline if targeting another room; explicit `target_thread_id` + `new_thread=True` is rejected.
+1. `watch_room(prompt, room_id=None, thread_id=None, senders=None, pattern=None, triage_instructions=None, triage_judgment=None, triage_threshold=None, target_agent=None, target_room_id=None, target_thread_id=None, new_thread=False, once=False, max_fires_per_hour=10, cooldown_seconds=0, expires_in_hours=None, trigger_id=None, description="")` — when `new_thread=False` and `target_thread_id is None`, defaults to `"origin"` if targeting the watched room (replying in the triggering message's thread/root), or room timeline if targeting another room; explicit `target_thread_id` + `new_thread=True` is rejected.
 2. `watch_thread(prompt, tag="resolved", transition="added", room_id=None, thread_id=None, target_agent=None, target_room_id=None, target_thread_id=None, new_thread=False, once=True, max_fires_per_hour=10, cooldown_seconds=0, expires_in_hours=None, trigger_id=None, description="")`
-3. `subscribe_event(source_id, kind, prompt, match=None, triage_instructions=None, triage_model=None, triage_provider="llm", triage_threshold=None, target_agent=None, target_room_id=None, target_thread_id=None, new_thread=False, once=True, max_fires_per_hour=10, cooldown_seconds=0, expires_in_hours=None, trigger_id=None, description="")`
+3. `subscribe_event(source_id, kind, prompt, match=None, triage_instructions=None, triage_judgment=None, triage_threshold=None, target_agent=None, target_room_id=None, target_thread_id=None, new_thread=False, once=True, max_fires_per_hour=10, cooldown_seconds=0, expires_in_hours=None, trigger_id=None, description="")`
 4. `create_trigger(...)` — existing direct Ed25519 webhook trigger (unchanged signature).
 5. `list_triggers(include_disabled=True)` — returns unified list of direct external triggers + reactive triggers (scoped to requester, or all for admins).
 6. `disable_trigger(trigger_id, enabled=False)` — toggles either direct or reactive trigger.

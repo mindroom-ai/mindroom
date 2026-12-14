@@ -14,26 +14,36 @@ import pytest
 import pytest_asyncio
 
 import mindroom.workflow as workflow_sdk
+from mindroom.constants import subagent_sessions_dir
 from mindroom.delegation import execution as delegation_execution
 from mindroom.delegation.background import delegation_child
-from mindroom.delegation.sessions import subagent_sessions_dir
+from mindroom.delegation.hooks import before_delegation
 from mindroom.delegation.state import SubagentPersona
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
 from mindroom.workflow_runs.agent_nodes import _turn_job_id
 from mindroom.workflow_runs.graph import graph_rows
-from mindroom.workflow_runs.models import WorkflowNodeState
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
+from mindroom.workflow_runs.models import NodeRequest, WorkflowNodeState
 from tests.fakes.scripted_model import Await, answer, usage
 from tests.scripted_agent_helpers import raising
-from tests.workflow_helpers import FakeWorkflowGateway, NodeFailed, WorkflowStack, completed, sdk_env, workflow_stack
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.workflow_helpers import (
+    FakeWorkflowGateway,
+    NodeFailed,
+    WorkflowStack,
+    assert_workflow_store_off_loop,
+    completed,
+    sdk_env,
+    workflow_stack,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
     from pathlib import Path
     from types import ModuleType
 
+    from mindroom.config.database import ResolvedStoreDatabase
     from mindroom.llm.provider import ModelRequest
 
 
@@ -98,8 +108,8 @@ def test_sdk_turn_numbers_count_per_session(gateway: FakeWorkflowGateway, sdk: M
     gateway.respond = lambda _request: next(answers)
     schema = {"type": "object", "required": ["ok"], "properties": {"ok": {"type": "boolean"}}}
 
-    dev = sdk.spawn("dev", model="haiku", system="Write code.")
-    reviewer = sdk.spawn("reviewer", system="Review diffs.")
+    dev = sdk.spawn("dev", model="haiku", system_prompt="Write code.")
+    reviewer = sdk.spawn("reviewer", system_prompt="Review diffs.")
     assert dev.ask("Implement feature") == "d1"
     assert reviewer.ask("Review diff") == "r1"
     assert dev.ask("Fix tests", schema=schema, timeout=30) == {"ok": True}
@@ -113,8 +123,11 @@ def test_sdk_turn_numbers_count_per_session(gateway: FakeWorkflowGateway, sdk: M
     ]
     assert gateway.nodes[4]["meta"] == {"cached": True, "name": "dev", "timeout": 30}
 
-    with pytest.raises(sdk.WorkflowError, match=r"spawn\(\) has no option 'system_prompt'\. Did you mean system\?"):
-        sdk.spawn("bad", system_prompt="Oops")
+    with pytest.raises(
+        sdk.WorkflowError,
+        match=r"spawn\(\) has no option 'sytem_prompt'\. Did you mean system_prompt\?",
+    ):
+        sdk.spawn("bad", sytem_prompt="Oops")
 
 
 @pytest.mark.asyncio
@@ -161,14 +174,21 @@ async def test_second_turn_continues_the_same_child_as_its_own_job(stack: Workfl
     graph = graph_rows(stack.store.nodes(stack.run_id), usage_by_node, (), ())
     by_id = {row["id"]: row for row in graph.nodes}
     session_row, turn1_row, turn2_row = by_id[f"n{session.seq}"], by_id[f"n{turn1.seq}"], by_id[f"n{turn2.seq}"]
-    assert (session_row["kind"], session_row["label"], session_row["turns"], session_row["subagent"]) == (
-        "session",
-        "dev",
-        2,
-        child1.subagent_id,
-    )
+    assert (session_row["kind"], session_row["label"], session_row["turns"]) == ("session", "dev", 2)
+    assert "subagent" not in session_row
     assert (turn1_row["kind"], turn1_row["label"], turn1_row["session"]) == ("turn", "Step one", session_row["id"])
     assert (turn2_row["kind"], turn2_row["label"], turn2_row["session"]) == ("turn", "Step two", session_row["id"])
+
+    # The next ask uses the saved model, not the new default that would be allowed for a fresh child.
+    live = stack.context.config.model_copy(deep=True)
+    live.models["fast"] = live.models["default"]
+    caller = live.agents[stack.context.agent_name]
+    caller.default_subagent_model, caller.allowed_subagent_models = "fast", ["fast"]
+    stack.context = replace(stack.context, config_provider=lambda: live)
+    with pytest.raises(NodeFailed, match=r"model is not allowed\. Allowed models: fast") as refused:
+        await stack.result("@3", "turn", _turn_args("@0", 3, "Step three"), meta={"name": "dev"})
+    assert "default" not in str(refused.value)
+    assert len(model.requests) == 2
 
 
 @pytest.mark.asyncio
@@ -373,28 +393,47 @@ async def test_moved_earlier_turn_reruns_later_turn_in_sibling_lane(stack: Workf
 
 
 @pytest.mark.asyncio
-async def test_session_ask_supports_schema_correction_on_later_turns(stack: WorkflowStack) -> None:
-    """A session turn with `schema` retries invalid JSON on the same child and returns parsed JSON."""
+async def test_session_ask_supports_schema_correction_on_later_turns(
+    tmp_path: Path,
+    workflow_database: ResolvedStoreDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A session turn retries invalid JSON on the same child without blocking the loop on store I/O."""
     schema = {"type": "object", "required": ["verdict"], "properties": {"verdict": {"type": "string"}}}
-    stack.child_script(answer("draft ready"), answer("not json"), answer('{"verdict": "APPROVE"}'))
-
-    await stack.result("@0", "session", {"name": "reviewer"}, meta={"name": "reviewer"})
-    assert (
-        await stack.result("@1", "turn", _turn_args("@0", 1, "Read diff"), meta={"name": "reviewer"}) == "draft ready"
-    )
-    verdict = await stack.result(
-        "@2",
-        "turn",
-        _turn_args("@0", 2, "Give verdict", schema=schema),
-        meta={"name": "reviewer"},
-    )
-    assert verdict == {"verdict": "APPROVE"}
-    assert (
-        stack.store.get_node(stack.run_id, "@2").links["subagent_id"]
-        == (  # type: ignore[union-attr]
-            stack.store.get_node(stack.run_id, "@1").links["subagent_id"]  # type: ignore[union-attr]
-        )
-    )
+    with workflow_stack(tmp_path, database=workflow_database, extra_tools=("workflow",), require_approval=()) as stack:
+        await stack.open_jobs()
+        try:
+            stack.script_agents(monkeypatch)
+            run = await stack.start()
+            respond = asyncio.Event()
+            stack.child_script(
+                answer("draft ready"),
+                (Await(respond.wait), *answer("not json")),
+                answer('{"verdict": "APPROVE"}'),
+            )
+            await stack.result("@0", "session", {"name": "reviewer"})
+            assert await stack.result("@1", "turn", _turn_args("@0", 1, "Read diff")) == "draft ready"
+            attempt = stack.attempt
+            request = NodeRequest("@2", "turn", _turn_args("@0", 2, "Give verdict", schema=schema), {})
+            with assert_workflow_store_off_loop(stack.store, monkeypatch):
+                started = await nodes_module.submit_node(stack.engine, attempt, request)
+                prompt = await stack.engine.node_prompt(run.run_id, request.key, 1)
+                assert prompt is not None
+                assert "Give verdict" in prompt
+                respond.set()
+                verdict = await nodes_module.node_receipt(
+                    stack.engine,
+                    attempt,
+                    started.id,
+                    wait=SETTLE_TIMEOUT_SECONDS,
+                )
+            assert (verdict.state, verdict.result) == ("completed", {"verdict": "APPROVE"})
+            first, second = (stack.store.get_node(stack.run_id, key) for key in ("@1", "@2"))
+            assert first is not None
+            assert second is not None
+            assert second.links["subagent_id"] == first.links["subagent_id"]
+        finally:
+            await stack.close()
 
 
 @pytest.mark.asyncio
@@ -439,7 +478,7 @@ async def test_session_turn_delegation_hooks_receive_turn_message_not_session_na
 ) -> None:
     """Delegation hooks see the turn's actual text while child job display labels stay the session name."""
     seen: list[tuple[str, dict[str, object]]] = []
-    original = delegation_execution.before_delegation
+    original = before_delegation
 
     async def record(**call: object) -> object:
         seen.append((str(call["tool_name"]), dict(call["arguments"])))  # type: ignore[call-overload]

@@ -9,6 +9,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+__all__ = ["AgentMessageSnapshot"]
+
 
 @dataclass(frozen=True, slots=True)
 class AgentMessageSnapshot:

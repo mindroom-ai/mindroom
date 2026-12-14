@@ -20,6 +20,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = ["AdmitCompaction", "handle_compact_command"]
+
 type AdmitCompaction = Callable[[str, MessageTarget, str], Awaitable[bool]]
 
 logger = get_logger(__name__)

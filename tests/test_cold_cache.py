@@ -10,18 +10,24 @@ import pytest
 from pydantic import ValidationError
 from structlog.testing import capture_logs
 
+from mindroom.ai_policy import agent_ai_policy_scope
 from mindroom.config.judgment import LLMJudgmentConfig
+from mindroom.config.judgment_resolution import cold_cache_judgment
 from mindroom.config.main import Config
 from mindroom.config.resolution import cheap_model
 from mindroom.judgment.answers import JudgmentResult
 from mindroom.judgment.cold_cache import idle_seconds_before_turn, select_cold_cache_model
 from mindroom.judgment.state import MAX_REQUEST_BYTES, JudgmentMessage
+from mindroom.judgment.typesafe import _PINNED_MODEL
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
-from tests.conftest import test_runtime_paths
+from tests.ai_policy_helpers import forbid_outbound_network as forbid_outbound_network  # noqa: PLC0414 - pytest fixture
+from tests.judgment_helpers import install_judgment_post
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.judgment.client import JudgmentClient
     from mindroom.judgment.state import JudgmentRequest
 
 _MODELS: dict[str, dict[str, Any]] = {
@@ -39,23 +45,29 @@ def _config(
     agent_model: str = "opus",
     cheap_model: str | None = "haiku",
     default_cheap_model: str | None = None,
+    judgments: dict[str, Any] | None = None,
 ) -> Config:
     agent: dict[str, Any] = {"display_name": "Assistant", "model": agent_model}
     if cheap_model is not None:
         agent["cheap_model"] = cheap_model
     if cold_cache is not None:
         agent["cold_cache"] = cold_cache
-    data: dict[str, Any] = {"models": _MODELS, "agents": {"assistant": agent}}
+    data: dict[str, Any] = {"models": _MODELS, "agents": {"assistant": agent}, "judgments": judgments or {}}
     if default_cheap_model is not None:
         data["defaults"] = {"cheap_model": default_cheap_model}
     return Config.model_validate(data)
 
 
-def test_cold_cache_defaults_to_self_judging_cheap_model() -> None:
-    """Without a judgment backend, the cheap model decides whether it can answer."""
-    settings = _config({}).agents["assistant"].cold_cache
+@pytest.mark.parametrize("disabled", [False, True])
+def test_cold_cache_defaults_to_self_judging_cheap_model(*, disabled: bool) -> None:
+    """Without a resolved backend, the cheap model decides whether it can answer."""
+    config = _config(
+        {"judgment": "disabled"} if disabled else {},
+        judgments={"default": {"provider": "typesafe"}} if disabled else None,
+    )
+    settings = config.agents["assistant"].cold_cache
     assert settings is not None
-    assert settings.effective_judgment("haiku") == LLMJudgmentConfig(provider="llm", model="haiku")
+    assert cold_cache_judgment(config, settings, "haiku") == LLMJudgmentConfig(provider="llm", model="haiku")
 
 
 def test_cheap_model_rejects_unknown_model() -> None:
@@ -66,8 +78,8 @@ def test_cheap_model_rejects_unknown_model() -> None:
 
 def test_cold_cache_rejects_unknown_judgment_model() -> None:
     """The judge's model alias is validated like other judgment settings."""
-    with pytest.raises(ValidationError, match="Unknown judgment model"):
-        _config({"judgment": {"provider": "llm", "model": "nope"}})
+    with pytest.raises(ValidationError, match="nope"):
+        _config({"judgment": "test-judge"}, judgments={"test-judge": {"provider": "llm", "model": "nope"}})
 
 
 def test_cheap_model_rejects_same_model() -> None:
@@ -207,7 +219,7 @@ async def _select(
     cold_cache: dict[str, Any] | None = None,
     model_settings: dict[str, Any] | None = None,
 ) -> str:
-    config = _config(cold_cache or {})
+    config = _config(cold_cache or {}, judgments={"typesafe": {"provider": "typesafe"}})
     config.models["opus"].extra_kwargs = model_settings
     monkeypatch.setattr("mindroom.judgment.cold_cache.create_judgment_evaluator", lambda *_args, **_kwargs: judge)
     settings = config.agents["assistant"].cold_cache
@@ -356,6 +368,84 @@ async def test_select_cold_falls_back(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("probability", "expected"), [(0.6, "haiku"), (0.59, "opus")])
+async def test_select_uses_cold_cache_threshold(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    probability: float,
+    expected: str,
+) -> None:
+    """A cold-cache switch compares the registry backend's score to the cold-cache threshold."""
+    config = _config({"threshold": 0.6}, judgments={"default": {"provider": "typesafe"}})
+    settings = config.agents["assistant"].cold_cache
+    assert settings is not None
+    paths = replace(test_runtime_paths(tmp_path), process_env={"TYPESAFE_API_KEY": "synthetic"})
+
+    async def post(_self: JudgmentClient, body: bytes) -> bytes:
+        (question_id,) = json.loads(body)["questions"]
+        assert question_id == "cold_cache_model"
+        return json.dumps(
+            {
+                "model": _PINNED_MODEL,
+                "answers": {question_id: {"type": "noul", "noul": probability}},
+                "usage": {"input_tokens": 20, "output_tokens": 1},
+            },
+        ).encode()
+
+    install_judgment_post(monkeypatch, post)
+    assert (
+        await select_cold_cache_model(
+            settings,
+            config=config,
+            runtime_paths=paths,
+            agent_name="assistant",
+            agent_model="opus",
+            cheap_model="haiku",
+            idle_seconds=7200,
+            context=(),
+            prompt="What time is it in Tokyo?",
+        )
+        == expected
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["llm", "typesafe"])
+async def test_cold_cache_uses_reloaded_principal_caps(
+    tmp_path: Path,
+    forbid_outbound_network: list[str],
+    backend: str,
+) -> None:
+    """A queued cold-cache switch cannot send the prompt under the old agent cap."""
+    settings = {"model": "haiku"} if backend == "llm" else {"tags": ["cloud"]}
+    config = _config({}, judgments={"default": {"provider": backend, **settings}})
+    config.models["haiku"].tags = ["cloud"]
+    live = config.model_copy(deep=True)
+    live.agents["assistant"].allow_ai_tags = ["local"]
+    cold_cache = live.agents["assistant"].cold_cache
+    assert cold_cache is not None
+    paths = replace(
+        test_runtime_paths(tmp_path),
+        process_env={"TYPESAFE_API_KEY": "synthetic", "ANTHROPIC_API_KEY": "synthetic"},
+    )
+    with agent_ai_policy_scope(config, "assistant"), capture_logs() as logs:
+        model = await select_cold_cache_model(
+            cold_cache,
+            config=live,
+            runtime_paths=paths,
+            agent_name="assistant",
+            agent_model="opus",
+            cheap_model="haiku",
+            idle_seconds=7200,
+            context=(),
+            prompt="What time is it in Tokyo?",
+        )
+    assert model == "opus"
+    assert [row["failure"] for row in logs if row["event"] == "Judgment evaluated"] == ["policy_blocked"]
+    assert forbid_outbound_network == []
+
+
+@pytest.mark.asyncio
 async def test_select_without_context_or_backend_keeps_agent_model(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -364,7 +454,7 @@ async def test_select_without_context_or_backend_keeps_agent_model(
     judge = _FakeJudge()
     assert await _select(tmp_path, monkeypatch, judge, context=None) == "opus"
     assert judge.requests == []
-    typesafe = {"judgment": {"provider": "typesafe"}}
+    typesafe = {"judgment": "typesafe"}
     assert await _select(tmp_path, monkeypatch, None, cold_cache=typesafe) == "opus"
     assert await _select(tmp_path, monkeypatch, judge, prompt="x" * MAX_REQUEST_BYTES) == "opus"
     assert judge.requests == []

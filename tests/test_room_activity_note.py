@@ -13,21 +13,20 @@ from structlog.testing import capture_logs
 
 from mindroom.ai import ai_response
 from mindroom.config.agent import AgentConfig
+from mindroom.config.models import ToolConfigEntry
 from mindroom.config.resolution import room_activity
 from mindroom.config.room_activity import AgentRoomActivityConfig, RoomActivityConfig
 from mindroom.hooks.enrichment import is_transient_context
 from mindroom.llm.messages import stable_serialize
 from mindroom.matrix.conversation_reads import ConversationReader
-from mindroom.memory import MemoryPromptParts
+from mindroom.memory.functions import MemoryPromptParts
 from mindroom.room_activity.note import (
-    _ROOM_ACTIVITY_ENRICHMENT_KEY,
-    _room_activity_item,
     _room_activity_note,
-    with_room_activity_note,
+    room_activity_context_message,
 )
-from tests.conftest import make_turn_context, make_visible_message
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.history_helpers import _make_config
+from tests.support.turn_mocks import make_turn_context, make_visible_message
 from tests.test_event_journal_store import OTHER_ROOM, ROOM, admit, summary_notice, text
 
 if TYPE_CHECKING:
@@ -37,10 +36,10 @@ if TYPE_CHECKING:
     from mindroom.agent_modes import AgentMode
     from mindroom.bot_runtime_view import BotRuntimeView
     from mindroom.config.main import Config
+    from mindroom.config.models import ToolDeferMode
     from mindroom.constants import RuntimePaths
-    from mindroom.event_journal import EventJournalStore
-    from mindroom.event_journal.store import PrincipalStore
-    from mindroom.hooks import EnrichmentItem
+    from mindroom.event_journal.store import EventJournalStore, PrincipalStore
+    from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 
@@ -263,14 +262,14 @@ def _config(
     tmp_path: Path,
     agent_settings: AgentRoomActivityConfig | None,
     *,
-    tools: list[str],
+    tools: list[str | ToolConfigEntry],
 ) -> tuple[Config, RuntimePaths]:
     config, runtime_paths = _make_config(tmp_path)
     config.agents["test_agent"] = AgentConfig(display_name="Helper", tools=tools, room_activity=agent_settings)
     return config, runtime_paths
 
 
-async def _turn_items(
+async def _turn_note(
     principal: PrincipalStore,
     config: Config,
     runtime_paths: RuntimePaths,
@@ -278,15 +277,19 @@ async def _turn_items(
     thread_id: str | None = "$current",
     agent_mode: AgentMode = "standard",
     reader: ConversationReader | None = None,
-) -> tuple[EnrichmentItem, ...]:
+    eager_deferred_tools: bool = False,
+    tool_names: tuple[str, ...] | None = None,
+) -> Message | None:
     ctx = replace(
         make_turn_context("test_agent", room_id=ROOM, thread_id=thread_id),
         thread_history=_history((AGENT, 30)),
         member_display_names=NAMES,
         agent_mode=agent_mode,
+        eager_deferred_tools=eager_deferred_tools,
+        tool_names=tool_names,
     )
     with patch("mindroom.room_activity.note.time.time", return_value=NOW / 1000):
-        return await with_room_activity_note(
+        return await room_activity_context_message(
             ctx,
             runtime=cast("BotRuntimeView", _Runtime(config, MagicMock(), MagicMock())),
             runtime_paths=runtime_paths,
@@ -301,19 +304,62 @@ async def test_the_turn_gets_the_note_only_when_the_setting_is_on(tmp_path: Path
     await _busy_room(principal)
 
     config, runtime_paths = _config(tmp_path, None, tools=["matrix_message"])
-    assert await _turn_items(principal, config, runtime_paths) == ()
+    assert await _turn_note(principal, config, runtime_paths) is None
 
     config, runtime_paths = _config(tmp_path, AgentRoomActivityConfig(enabled=True), tools=["matrix_message"])
-    (item,) = await _turn_items(principal, config, runtime_paths)
-    assert item.key == _ROOM_ACTIVITY_ENRICHMENT_KEY
-    assert item.persist is False
-    assert item.cache_policy == "volatile"
-    assert item.text.startswith("Other threads in this room with activity since your last reply here:")
-    assert await _turn_items(principal, config, runtime_paths, thread_id=None) == ()
-    assert await _turn_items(principal, config, runtime_paths, agent_mode="minimal") == ()
+    note = await _turn_note(principal, config, runtime_paths)
+    assert note is not None
+    assert note.is_turn_context
+    assert note.meta.runtime_event == "notice"
+    assert is_transient_context(note.content)
+    assert 'key="room_activity"' in str(note.content)
+    assert "Other threads in this room with activity since your last reply here:" in str(note.content)
+    assert await _turn_note(principal, config, runtime_paths, thread_id=None) is None
+    assert await _turn_note(principal, config, runtime_paths, agent_mode="minimal") is None
 
     config, runtime_paths = _config(tmp_path, AgentRoomActivityConfig(enabled=True), tools=[])
-    assert await _turn_items(principal, config, runtime_paths) == ()
+    assert await _turn_note(principal, config, runtime_paths) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("defer", "other_tools", "eager", "tool_names", "emits_note"),
+    [
+        pytest.param(True, [], False, None, True, id="tool-search"),
+        pytest.param("code_mode", [], False, None, False, id="no-nested-tools"),
+        pytest.param("code_mode", ["code_mode"], False, None, False, id="code-mode"),
+        pytest.param("code_mode", ["shell"], False, None, False, id="shell"),
+        pytest.param("code_mode", ["code_mode", "shell"], False, None, False, id="both-nested-tools"),
+        pytest.param("code_mode", [], True, None, False, id="eager"),
+        pytest.param("code_mode", [], False, ("matrix_message",), False, id="explicit-toolkit"),
+        pytest.param(False, [], False, ("matrix_room",), False, id="narrowed-away"),
+    ],
+)
+async def test_the_note_does_not_point_to_a_code_mode_only_tool(
+    tmp_path: Path,
+    principal: PrincipalStore,
+    defer: ToolDeferMode,
+    other_tools: list[str],
+    *,
+    eager: bool,
+    tool_names: tuple[str, ...] | None,
+    emits_note: bool,
+) -> None:
+    """The standard footer is useful only when the turn can call ``matrix_message`` outside Code Mode."""
+    await _busy_room(principal)
+    config, paths = _config(
+        tmp_path,
+        AgentRoomActivityConfig(enabled=True),
+        tools=[ToolConfigEntry(name="matrix_message", defer=defer), *other_tools],
+    )
+
+    note = await _turn_note(principal, config, paths, eager_deferred_tools=eager, tool_names=tool_names)
+
+    if emits_note:
+        assert note is not None
+        assert FOOTER in str(note.content)
+    else:
+        assert note is None
 
 
 @pytest.mark.asyncio
@@ -324,14 +370,14 @@ async def test_a_failed_read_costs_the_reply_only_its_note(tmp_path: Path, princ
     failing.room_thread_activity = AsyncMock(side_effect=TimeoutError("journal busy"))
 
     with capture_logs() as logs:
-        assert await _turn_items(principal, config, runtime_paths, reader=failing) == ()
+        assert await _turn_note(principal, config, runtime_paths, reader=failing) is None
 
     assert [(log["log_level"], log["error_type"], log["room_id"]) for log in logs] == [
         ("warning", "TimeoutError", ROOM),
     ]
     failing.room_thread_activity = AsyncMock(side_effect=asyncio.CancelledError)
     with pytest.raises(asyncio.CancelledError):
-        await _turn_items(principal, config, runtime_paths, reader=failing)
+        await _turn_note(principal, config, runtime_paths, reader=failing)
 
 
 def test_an_agent_overrides_the_defaults_field_by_field(tmp_path: Path) -> None:
@@ -366,18 +412,23 @@ def _scripted_provider(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Provider]:
 async def test_the_note_follows_the_prompt_and_every_request_extends_the_previous_one(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    principal: PrincipalStore,
 ) -> None:
-    """The note is turn context after the prompt, never a cache breakpoint, and stays where it was sent."""
+    """Unless compacted, a room notice follows its prompt and every later turn extends that prefix."""
+    await _busy_room(principal)
     config, runtime_paths = _make_config(tmp_path, num_history_runs=10)
-    notes = {"First prompt": "note one", "Second prompt": None, "Third prompt": "note three"}
+    config.agents["test_agent"].tools = ["matrix_message"]
+    config.agents["test_agent"].room_activity = AgentRoomActivityConfig(enabled=True)
+    note = await _turn_note(principal, config, runtime_paths)
+    assert note is not None
+    notes = {"First prompt": (note,), "Second prompt": (), "Third prompt": (replace(note, content="New activity"),)}
     requests: list[list[str]] = []
     with _scripted_provider(monkeypatch) as provider:
-        for prompt, note in notes.items():
-            items = () if note is None else (_room_activity_item(note),)
+        for prompt, messages in notes.items():
             ctx = replace(
                 make_turn_context("test_agent", session_id="session-1"),
                 prompt=prompt,
-                transient_enrichment_items=items,
+                runtime_context_messages=messages,
             )
             await ai_response(ctx, runtime_paths, config)
             # What a request sends of each message; ids and creation times stay local.
@@ -394,7 +445,7 @@ async def test_the_note_follows_the_prompt_and_every_request_extends_the_previou
     assert third[: len(second)] == second
     assert [message.role for message in last[-2:]] == ["user", "user"]
     assert last[-2].content == "Third prompt"
-    assert is_transient_context(last[-1].content)
-    assert "note three" in str(last[-1].content)
-    assert last[-1].is_turn_context is True
-    assert sum("note one" in str(message.content) for message in last) == 1
+    assert last[-1].content == "New activity"
+    assert last[-1].meta.runtime_event == "notice"
+    assert last[-1].is_turn_context
+    assert sum(message.content == note.content for message in last) == 1

@@ -8,7 +8,7 @@ import json
 import os
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 from mindroom.attachments.storage import (
     AttachmentRecord,
@@ -18,9 +18,10 @@ from mindroom.attachments.storage import (
     register_local_attachment,
 )
 from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contract introspection
-from mindroom.constants import SKIP_MENTIONS_KEY, SUPPRESS_PUSH_KEY
+from mindroom.constants import SKIP_MENTIONS_KEY
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
 from mindroom.file_access import resolve_agent_file
+from mindroom.llm.image_encoding import MAX_IMAGE_SOURCE_BYTES
 from mindroom.llm.media import Audio, File, Video, is_document_mime_type, named_mime_type
 from mindroom.matrix.client_delivery import (
     DeliveredMatrixEvent,
@@ -33,17 +34,19 @@ from mindroom.matrix.client_delivery import (
 )
 from mindroom.matrix.inline_media import register_inline_media
 from mindroom.matrix.media import resolve_image_mime_type
+from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
-from mindroom.media_delivery import MAX_SOURCE_BYTES, image_result, media_error, view_agent_image
+from mindroom.matrix_content_keys import SUPPRESS_PUSH_KEY
+from mindroom.media_delivery import image_result, media_error, view_agent_image
 from mindroom.path_confinement import open_regular_file_within_root
 from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.media_attachments import finalize_tool_media
 from mindroom.tool_system.output_files import (
     ToolOutputFilePolicy,
     ToolOutputFileRequest,
     current_tool_workdir,
     finalize_tool_output_file,
-    normalize_output_path_argument,
     prepare_tool_output_file,
     saved_tool_output_receipt,
     validate_output_path,
@@ -53,7 +56,6 @@ from mindroom.tool_system.output_files import (
 from mindroom.tool_system.runtime_context import (
     append_tool_runtime_attachment_id,
     attachment_id_available_in_tool_runtime_context,
-    get_tool_runtime_context,
     get_tool_runtime_media_attachment,
     list_tool_runtime_attachment_ids,
 )
@@ -62,7 +64,7 @@ from mindroom.tool_system.sandbox_proxy import (
     save_attachment_to_worker,
     view_file_from_worker,
 )
-from mindroom.tool_system.tool_function import ToolValue
+from mindroom.tool_system.tool_function import ToolValue, normalize_output_path_argument
 
 if TYPE_CHECKING:
     from mindroom.config.models import FileAccess
@@ -70,6 +72,16 @@ if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
+
+__all__ = [
+    "AttachmentReadError",
+    "AttachmentTools",
+    "read_context_attachment",
+    "resolve_context_attachment_path",
+    "resolve_context_attachment_record",
+    "resolve_send_attachment",
+    "send_resolved_attachments",
+]
 
 _LocalAttachmentKind = Literal["audio", "file", "image", "video"]
 _ResolvedSendAttachment = AttachmentRecord | RuntimeEncryptedMediaAttachment
@@ -154,18 +166,27 @@ def resolve_context_attachment_path(
     return attachment.local_path, None
 
 
+@dataclass(frozen=True, slots=True)
+class AttachmentReadError:
+    """A context attachment is unavailable or exceeds the destination's byte limit."""
+
+    code: Literal["unavailable", "too_large"]
+    message: str
+
+
 def read_context_attachment(
     context: ToolRuntimeContext,
     attachment_id: str,
     *,
     byte_limit: int,
     limit_label: str,
-) -> tuple[bytes | None, str | None]:
-    """Read the bytes of an attachment available in this conversation, or return why it cannot be read; blocking."""
+) -> tuple[AttachmentRecord, bytes] | AttachmentReadError:
+    """Resolve and read one authorized context attachment up to the byte limit; blocking."""
     attachment = resolve_context_attachment_record(context, attachment_id)
     if isinstance(attachment, str):
-        return None, attachment
-    return _read_attachment_bytes(attachment, byte_limit=byte_limit, limit_label=limit_label)
+        return AttachmentReadError("unavailable", attachment)
+    payload = _read_attachment_bytes(attachment, byte_limit=byte_limit, limit_label=limit_label)
+    return payload if isinstance(payload, AttachmentReadError) else (attachment, payload)
 
 
 def resolve_context_attachment_record(
@@ -193,7 +214,7 @@ def _read_attachment_bytes(
     *,
     byte_limit: int,
     limit_label: str,
-) -> tuple[bytes | None, str | None]:
+) -> bytes | AttachmentReadError:
     """Read attachment bytes with a bounded no-follow read and the selected destination cap."""
     try:
         with (
@@ -202,17 +223,20 @@ def _read_attachment_bytes(
         ):
             size_bytes = os.fstat(descriptor).st_size
             if size_bytes > byte_limit:
-                return (
-                    None,
+                return AttachmentReadError(
+                    "too_large",
                     f"Attachment {attachment.attachment_id} exceeds {limit_label} size limit "
                     f"({size_bytes} bytes > {byte_limit} bytes).",
                 )
             payload = attachment_file.read(byte_limit + 1)
     except (OSError, ValueError):
-        return None, f"Attachment file is missing on disk: {attachment.attachment_id}"
+        return AttachmentReadError("unavailable", f"Attachment file is missing on disk: {attachment.attachment_id}")
     if len(payload) > byte_limit:
-        return None, f"Attachment {attachment.attachment_id} exceeds {limit_label} size limit ({byte_limit} bytes)."
-    return payload, None
+        return AttachmentReadError(
+            "too_large",
+            f"Attachment {attachment.attachment_id} exceeds {limit_label} size limit ({byte_limit} bytes).",
+        )
+    return payload
 
 
 def _view_attachment(  # noqa: PLR0911
@@ -225,13 +249,13 @@ def _view_attachment(  # noqa: PLR0911
     attachment = resolve_context_attachment_record(context, attachment_id)
     if isinstance(attachment, str):
         return media_error(attachment, metadata=metadata)
-    payload, error = _read_attachment_bytes(
+    payload = _read_attachment_bytes(
         attachment,
-        byte_limit=MAX_SOURCE_BYTES,
+        byte_limit=MAX_IMAGE_SOURCE_BYTES,
         limit_label="media viewing",
     )
-    if error is not None or payload is None:
-        return media_error(error or "Attachment is unavailable.", metadata=metadata)
+    if isinstance(payload, AttachmentReadError):
+        return media_error(payload.message, metadata=metadata)
     if not payload:
         return media_error("Attachment file is empty.", metadata=metadata)
     mime_type = resolve_image_mime_type(payload, attachment.mime_type).detected_mime_type
@@ -474,7 +498,9 @@ async def send_resolved_attachments(
         thread_id=thread_id,
         known_latest_thread_event_id=known_latest_thread_event_id,
     )
-    extra_content: dict[str, Any] = {SKIP_MENTIONS_KEY: True}
+    extra_content = {
+        SKIP_MENTIONS_KEY: True,
+    }
     if suppress_push:
         extra_content[SUPPRESS_PUSH_KEY] = True
     for attachment in attachments:
@@ -483,6 +509,7 @@ async def send_resolved_attachments(
                 context.client,
                 room_id,
                 attachment.local_path,
+                provenance=TurnOutput(context.turn_restrictions),
                 filename=attachment.filename,
                 mimetype=attachment.mime_type,
                 thread_id=thread_id,
@@ -497,6 +524,7 @@ async def send_resolved_attachments(
                 context.client,
                 room_id,
                 attachment,
+                provenance=TurnOutput(context.turn_restrictions),
                 thread_id=thread_id,
                 latest_thread_event_id=latest_thread_event_id,
                 extra_content=dict(extra_content),
@@ -806,13 +834,17 @@ class AttachmentTools(Toolkit):
             assert local_policy is not None
             byte_limit = local_policy.max_bytes
             limit_label = "tool output redirect"
-        payload_bytes, read_error = _read_attachment_bytes(
+        payload_bytes = _read_attachment_bytes(
             attachment,
             byte_limit=byte_limit,
             limit_label=limit_label,
         )
-        if read_error is not None or payload_bytes is None:
-            return _attachment_tool_payload("error", attachment_id=requested_attachment_id, message=read_error)
+        if isinstance(payload_bytes, AttachmentReadError):
+            return _attachment_tool_payload(
+                "error",
+                attachment_id=requested_attachment_id,
+                message=payload_bytes.message,
+            )
 
         attachment_payload = attachments_for_tool_payload([attachment])[0]
         attachment_payload.pop("local_path", None)
@@ -888,8 +920,8 @@ class AttachmentTools(Toolkit):
     ) -> tuple[str, str] | str:
         if not room_encrypted:
             return "Inline images in unencrypted rooms need plaintext media, not encrypted Matrix media."
-        if record.size > MAX_SOURCE_BYTES:
-            return f"Attachment is too large to use as an inline image ({record.size} bytes; max {MAX_SOURCE_BYTES})."
+        if record.size > MAX_IMAGE_SOURCE_BYTES:
+            return f"Attachment is too large to use as an inline image ({record.size} bytes; max {MAX_IMAGE_SOURCE_BYTES})."
         register_inline_media(room_id, record.url, record.encrypted_file_content())
         return record.url, record.filename
 
@@ -933,14 +965,14 @@ class AttachmentTools(Toolkit):
                 return _attachment_tool_payload("error", message=result)
             mxc_uri, filename = result
         else:
-            data, error = await asyncio.to_thread(
+            data = await asyncio.to_thread(
                 _read_attachment_bytes,
                 record,
-                byte_limit=MAX_SOURCE_BYTES,
+                byte_limit=MAX_IMAGE_SOURCE_BYTES,
                 limit_label="inline image",
             )
-            if error is not None or data is None:
-                return _attachment_tool_payload("error", message=error or "Attachment is unavailable.")
+            if isinstance(data, AttachmentReadError):
+                return _attachment_tool_payload("error", message=data.message)
             mime_type = resolve_image_mime_type(data, record.mime_type).detected_mime_type
             if mime_type is None:
                 return _attachment_tool_payload("error", message="Attachment bytes are not a recognized image.")

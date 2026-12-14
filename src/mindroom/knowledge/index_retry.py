@@ -24,6 +24,8 @@ from mindroom.logging_config import get_logger
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
+__all__ = ["EmbeddingRetryPolicy", "run_with_embedding_retry"]
+
 logger = get_logger(__name__)
 _T = TypeVar("_T")
 

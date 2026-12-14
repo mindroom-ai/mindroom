@@ -11,7 +11,7 @@ import hashlib
 import json
 import os
 import secrets
-import select
+import selectors
 import shlex
 import signal
 import socket
@@ -377,14 +377,15 @@ def _await_up(client: subprocess.Popen[str]) -> None:
     assert client.stdout is not None
     deadline = time.monotonic() + 60
     line = b""
-    # Nothing is read through the client's own buffer, so no read waits longer than the deadline for a whole line.
-    while not line.endswith(b"\n") and (left := deadline - time.monotonic()) > 0:
-        ready, _, _ = select.select([client.stdout], [], [], left)
-        if ready:
-            byte = os.read(client.stdout.fileno(), 1)
-            if not byte:
-                break
-            line += byte
+    with selectors.DefaultSelector() as selector:
+        selector.register(client.stdout, selectors.EVENT_READ)
+        # Nothing is read through the client's own buffer, so no read waits longer than the deadline for a whole line.
+        while not line.endswith(b"\n") and (left := deadline - time.monotonic()) > 0:
+            if selector.select(left):
+                byte = os.read(client.stdout.fileno(), 1)
+                if not byte:
+                    break
+                line += byte
     if line != b"up\n":
         pytest.fail(f"The session did not start: it wrote {line!r}, and then {_end(client)}")
 
@@ -761,8 +762,9 @@ def _assert_session_still_works(held: subprocess.Popen[str]) -> None:
     assert held.stdout is not None
     held.stdin.write("still here\n")
     held.stdin.flush()
-    ready, _, _ = select.select([held.stdout], [], [], 30)
-    assert ready, "No reply from the already-open session"
+    with selectors.DefaultSelector() as selector:
+        selector.register(held.stdout, selectors.EVENT_READ)
+        assert selector.select(30), "No reply from the already-open session"
     assert held.stdout.readline() == "still here\n"
     assert held.wait(timeout=15) == 0
 

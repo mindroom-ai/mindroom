@@ -10,15 +10,7 @@ from typing import TYPE_CHECKING, Any, Literal
 import nio
 
 from mindroom.attachments.storage import AttachmentRecord
-from mindroom.constants import (
-    ACTING_REQUESTER_KEY,
-    ATTACHMENT_IDS_KEY,
-    ORIGINAL_SENDER_KEY,
-    SKIP_MENTIONS_KEY,
-    SOURCE_KIND_KEY,
-    STREAM_VISIBLE_BODY_KEY,
-    SUPPRESS_PUSH_KEY,
-)
+from mindroom.constants import ATTACHMENT_IDS_KEY, ORIGINAL_SENDER_KEY, SKIP_MENTIONS_KEY, SOURCE_KIND_KEY
 from mindroom.contacts.policy import ContactVerdict, check_contact_message
 from mindroom.contacts.turns import contact_room
 from mindroom.custom_tools.attachments import (
@@ -26,6 +18,7 @@ from mindroom.custom_tools.attachments import (
     send_resolved_attachments,
 )
 from mindroom.custom_tools.matrix_message_idempotency import MatrixMessageIdempotencyError
+from mindroom.custom_tools.room_read_history import read_room_history_window
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.interactive import parse_and_format_interactive
 from mindroom.logging_config import get_logger
@@ -34,18 +27,23 @@ from mindroom.matrix.client_visible_messages import (
     is_visible_room_message,
     message_preview,
     resolve_latest_visible_messages,
+    resolve_latest_visible_polls,
     trusted_visible_sender_ids,
 )
 from mindroom.matrix.conversation_reads import complete_thread_history
+from mindroom.matrix.event_types import POLL_START_EVENT_TYPES, VISIBLE_MESSAGE_EVENT_TYPES
 from mindroom.matrix.guarded_rooms import allowed_send
 from mindroom.matrix.inline_media import strip_inline_media_from_content
-from mindroom.matrix.mentions import format_message_with_mentions
+from mindroom.matrix.mentions import room_message_formatter
 from mindroom.matrix.message_builder import build_reaction_content
+from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.thread_fork_access import authorize_cross_room_fork_access
 from mindroom.matrix.thread_forks import with_fork_prefix
+from mindroom.matrix_content_keys import STREAM_VISIBLE_BODY_KEY, SUPPRESS_PUSH_KEY
 from mindroom.requester_identity import is_human_requester_id
 from mindroom.thread_summary.notices import set_initial_thread_summary
 from mindroom.tool_system.events import body_without_tool_markers, has_tool_trace, strip_visible_tool_markers
+from mindroom.turn_restrictions import TurnRestrictions
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -54,9 +52,12 @@ if TYPE_CHECKING:
 
     from mindroom.config.models import FileAccess
     from mindroom.custom_tools.matrix_message_idempotency import MatrixMessageSendClaim
+    from mindroom.custom_tools.room_read_history import RoomReadHistoryWindow
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
+
+__all__ = ["MatrixMessageOperationResult", "MatrixMessageOperations"]
 
 logger = get_logger(__name__)
 
@@ -206,6 +207,7 @@ class MatrixMessageOperations:
             known_latest_thread_event_id=known_latest_thread_event_id,
         )
         extra_content: dict[str, Any] = {}
+        acting_requester = None
         if recipient_user_id is None:
             extra_content[SKIP_MENTIONS_KEY] = True
         else:
@@ -219,12 +221,10 @@ class MatrixMessageOperations:
                 extra_content[SOURCE_KIND_KEY] = TRUSTED_INTERNAL_RELAY_SOURCE_KIND
             elif context.requester_id in context.config.bot_accounts:
                 # Name a bot-account requester the way ordinary agent replies do, so the recipient checks its access.
-                extra_content[ACTING_REQUESTER_KEY] = context.requester_id
+                acting_requester = context.requester_id
         if attachment_ids:
             extra_content[ATTACHMENT_IDS_KEY] = attachment_ids
-        content = format_message_with_mentions(
-            context.config,
-            context.runtime_paths,
+        content = room_message_formatter(context.client, room_id, context.config, context.runtime_paths)(
             f"{recipient_user_id} {text}".strip() if recipient_user_id else text,
             thread_event_id=thread_id,
             latest_thread_event_id=latest_thread_event_id,
@@ -234,9 +234,11 @@ class MatrixMessageOperations:
             # Formatting also finds names in quoted task text. Only the explicit
             # recipient should dispatch, regardless of those incidental mentions.
             content["m.mentions"] = {"user_ids": [recipient_user_id]}
+        provenance = TurnOutput(context.turn_restrictions, acting_requester=acting_requester)
         if send_claim is not None:
             await send_claim.prepare(
                 content,
+                provenance=provenance,
                 recipient=recipient_name,
                 recipient_user_id=recipient_user_id,
                 thread_id=thread_id,
@@ -245,7 +247,7 @@ class MatrixMessageOperations:
             )
             event_id, _ = await send_claim.deliver()
             return event_id
-        delivered = await send_message_result(context.client, room_id, content)
+        delivered = await send_message_result(context.client, room_id, content, provenance=provenance)
         return delivered.event_id if delivered is not None else None
 
     async def _send_message_attachments(
@@ -305,6 +307,9 @@ class MatrixMessageOperations:
         intent = send_claim.intent if send_claim is not None else None
         if intent is not None and intent.title_event_id is not None:
             return {"title": title, "title_event_id": intent.title_event_id}
+        restrictions = TurnRestrictions.combine(
+            (context.turn_restrictions, None if intent is None else intent.title_denials),
+        )
         timeout_scope = asyncio.timeout(send_claim.title_timeout_seconds) if send_claim is not None else nullcontext()
         try:
             async with timeout_scope:
@@ -313,6 +318,7 @@ class MatrixMessageOperations:
                     room_id,
                     thread_id,
                     title,
+                    provenance=TurnOutput(restrictions),
                     message_count=message_count,
                     conversation_reader=context.conversation_reader,
                     known_latest_thread_event_id=known_latest_thread_event_id,
@@ -524,6 +530,8 @@ class MatrixMessageOperations:
         room_id: str,
         thread_id: str | None,
         event_id: str | None,
+        target_verified: bool = False,
+        history_window: RoomReadHistoryWindow | None = None,
     ) -> MatrixMessageOperationResult:
         if event_id is None:
             return self._result("error", action="react", message="event_id is required.")
@@ -539,6 +547,10 @@ class MatrixMessageOperations:
         )
         if isinstance(contact_verdict, MatrixMessageOperationResult):
             return contact_verdict
+        if not target_verified:
+            window = history_window or await read_room_history_window(context, room_id)
+            if not window.is_unrestricted and await window.readable_event_info(event_id) is None:
+                return self._result("error", action="react", room_id=room_id, message="Target event is unavailable.")
         if contact_verdict is not None:
             reaction = contact_verdict.text
         with _policy_approved(contact_verdict):
@@ -547,6 +559,7 @@ class MatrixMessageOperations:
                 room_id,
                 "m.reaction",
                 build_reaction_content(event_id, reaction),
+                provenance=TurnOutput(context.turn_restrictions),
                 operation="matrix_message_react",
             )
         if isinstance(response, nio.RoomSendResponse):
@@ -575,6 +588,7 @@ class MatrixMessageOperations:
         room_id: str,
         effective_thread_id: str | None,
         read_limit: int,
+        history_window: RoomReadHistoryWindow | None,
     ) -> MatrixMessageOperationResult:
         if effective_thread_id is not None:
             return await self._thread_read_payload(
@@ -582,6 +596,7 @@ class MatrixMessageOperations:
                 room_id=room_id,
                 thread_id=effective_thread_id,
                 read_limit=read_limit,
+                history_window=history_window,
             )
 
         # Include encrypted wire events so the owned client can decrypt them
@@ -590,7 +605,7 @@ class MatrixMessageOperations:
             room_id,
             limit=read_limit,
             direction=nio.MessageDirection.back,
-            message_filter={"types": ["m.room.message", "m.room.encrypted"]},
+            message_filter={"types": [*VISIBLE_MESSAGE_EVENT_TYPES, "m.room.encrypted"]},
         )
         if not isinstance(response, nio.RoomMessagesResponse):
             return self._result(
@@ -607,12 +622,18 @@ class MatrixMessageOperations:
         # handed all three reads one corrected sentence as three near-identical
         # ones. Ordered by the original's timestamp, because an edit corrects a
         # message rather than moving it to the end of the room.
+        timeline = list(reversed(response.chunk))
         resolved = await resolve_latest_visible_messages(
-            [event for event in reversed(response.chunk) if is_visible_room_message(event)],
+            [event for event in timeline if is_visible_room_message(event)],
             context.client,
             trusted_sender_ids=trusted_visible_sender_ids(context.config, context.runtime_paths),
         )
-        messages = sorted(resolved.values(), key=lambda message: message.timestamp)
+        resolved.update(resolve_latest_visible_polls(timeline, context.client, room_id))
+        window = history_window or await read_room_history_window(context, room_id)
+        messages = sorted(
+            [message for message in resolved.values() if await window.allows_message(message)],
+            key=lambda message: message.timestamp,
+        )[-read_limit:]
         return self._result(
             "ok",
             action="read",
@@ -635,7 +656,7 @@ class MatrixMessageOperations:
                 continue
             event_id = message.event_id
             sender = message.sender
-            can_edit = current_user_id is not None and sender == current_user_id
+            can_edit = not message.is_poll and current_user_id is not None and sender == current_user_id
             option: dict[str, object] = {
                 "event_id": event_id,
                 "sender": sender,
@@ -654,39 +675,57 @@ class MatrixMessageOperations:
         room_id: str,
         thread_id: str,
         read_limit: int,
+        history_window: RoomReadHistoryWindow | None,
     ) -> MatrixMessageOperationResult:
         reader = context.conversation_reader
-        # A fork reads as its parent's messages up to the fork point, then its own.
-        thread_messages = await with_fork_prefix(
-            await complete_thread_history(reader, room_id, thread_id),
-            room_id=room_id,
-            thread_id=thread_id,
-            read_thread=lambda parent_room_id, parent_id: complete_thread_history(reader, parent_room_id, parent_id),
-            authorize_cross_room=lambda hop: authorize_cross_room_fork_access(
-                client=context.client,
-                config=context.config,
-                runtime_paths=context.runtime_paths,
-                hop=hop,
-                requester_id=context.requester_id,
-                nonblocking=False,
-                target_room=context.room if context.room is not None and context.room.room_id == room_id else None,
-                output_room_id=context.room_id,
-                output_room=context.room,
-            ),
-            logger=logger,
-        )
-        recent_messages = thread_messages[-read_limit:]
+        window = history_window or await read_room_history_window(context, room_id)
+        local_history = thread_messages = await complete_thread_history(reader, room_id, thread_id)
+        root = next((message for message in thread_messages if message.event_id == thread_id), None)
+        if root is not None and await window.allows_message(root, thread_history=local_history):
+            # A fork reads as its parent's messages up to the fork point, then its own.
+            thread_messages = await with_fork_prefix(
+                thread_messages,
+                room_id=room_id,
+                thread_id=thread_id,
+                read_thread=lambda parent_room_id, parent_id: complete_thread_history(
+                    reader,
+                    parent_room_id,
+                    parent_id,
+                ),
+                authorize_cross_room=lambda hop: authorize_cross_room_fork_access(
+                    client=context.client,
+                    config=context.config,
+                    runtime_paths=context.runtime_paths,
+                    hop=hop,
+                    requester_id=context.requester_id,
+                    nonblocking=False,
+                    output_room_id=context.room_id,
+                ),
+                logger=logger,
+            )
+        windows = {room_id: window}
+        visible_messages = []
+        for message in reversed(thread_messages):
+            source_room = message.room_id or room_id
+            if source_room not in windows:
+                windows[source_room] = await read_room_history_window(context, source_room)
+            known_history = local_history if source_room == room_id and message.thread_id == thread_id else None
+            if await windows[source_room].allows_message(message, thread_history=known_history):
+                visible_messages.append(message)
+                if len(visible_messages) == read_limit:
+                    break
+        visible_messages.reverse()
         return self._result(
             "ok",
             action="read",
             room_id=room_id,
             thread_id=thread_id,
             limit=read_limit,
-            messages=[_message_payload(message, room_id=room_id) for message in recent_messages],
-            edit_options=self._build_edit_options(context, room_id=room_id, messages=recent_messages),
+            messages=[_message_payload(message, room_id=room_id) for message in visible_messages],
+            edit_options=self._build_edit_options(context, room_id=room_id, messages=visible_messages),
         )
 
-    async def _message_edit(
+    async def _message_edit(  # noqa: PLR0911
         self,
         context: ToolRuntimeContext,
         *,
@@ -694,6 +733,7 @@ class MatrixMessageOperations:
         thread_id: str | None,
         event_id: str | None,
         message: str | None,
+        history_window: RoomReadHistoryWindow | None,
     ) -> MatrixMessageOperationResult:
         if event_id is None:
             return self._result("error", action="edit", message="event_id is required for edit.")
@@ -714,11 +754,18 @@ class MatrixMessageOperations:
         )
         if isinstance(contact_verdict, MatrixMessageOperationResult):
             return contact_verdict
+        window = history_window or await read_room_history_window(context, room_id)
+        target = await window.readable_event_info(event_id)
+        if target is None or target.event_type != "m.room.message":
+            error = (
+                'Use polls(action="edit") to edit a poll.'
+                if target is not None and target.event_type in POLL_START_EVENT_TYPES
+                else "Target event is unavailable."
+            )
+            return self._result("error", action="edit", room_id=room_id, message=error)
         if contact_verdict is not None:
             formatted_text = contact_verdict.text
-        content = format_message_with_mentions(
-            context.config,
-            context.runtime_paths,
+        content = room_message_formatter(context.client, room_id, context.config, context.runtime_paths)(
             formatted_text,
         )
         with _policy_approved(contact_verdict):
@@ -728,6 +775,7 @@ class MatrixMessageOperations:
                 event_id,
                 content,
                 formatted_text,
+                provenance=TurnOutput(context.turn_restrictions),
             )
         if delivered is None:
             return self._result(
@@ -765,6 +813,7 @@ class MatrixMessageOperations:
         send_claim: MatrixMessageSendClaim | None = None,
         recipient_name: str | None = None,
         title: str | None = None,
+        history_window: RoomReadHistoryWindow | None = None,
     ) -> MatrixMessageOperationResult:
         """Dispatch one authorized action with an already resolved conversation."""
         if action == "send":
@@ -787,6 +836,7 @@ class MatrixMessageOperations:
                 room_id=room_id,
                 effective_thread_id=thread_id,
                 read_limit=read_limit,
+                history_window=history_window,
             )
         if action == "react":
             return await self._message_react(
@@ -795,6 +845,7 @@ class MatrixMessageOperations:
                 room_id=room_id,
                 thread_id=thread_id,
                 event_id=event_id,
+                history_window=history_window,
             )
         return await self._message_edit(
             context,
@@ -802,4 +853,5 @@ class MatrixMessageOperations:
             thread_id=thread_id,
             event_id=event_id,
             message=message,
+            history_window=history_window,
         )

@@ -5,7 +5,6 @@ Generated from `docs/` via `.github/scripts/generate_skill_references.py`.
 ## Primary references
 
 - `llms.txt`: compact documentation index.
-- `llms-full.txt`: full merged documentation corpus.
 
 ## Page references
 
@@ -22,6 +21,7 @@ Generated from `docs/` via `.github/scripts/generate_skill_references.py`.
 | Configuration | Config File & Environment | `configuration/index.md` | `configuration/index.md` | `page__configuration__index.md` |
 | Configuration | Agents | `configuration/agents.md` | `configuration/agents/index.md` | `page__configuration__agents__index.md` |
 | Configuration | Models | `configuration/models.md` | `configuration/models/index.md` | `page__configuration__models__index.md` |
+| Configuration | Judgments & Decisions | `configuration/judgments.md` | `configuration/judgments/index.md` | `page__configuration__judgments__index.md` |
 | Configuration | Teams | `configuration/teams.md` | `configuration/teams/index.md` | `page__configuration__teams__index.md` |
 | Configuration | Routing & Responder Selection | `configuration/router.md` | `configuration/router/index.md` | `page__configuration__router__index.md` |
 | Configuration | Threads, Replies & Participation | `configuration/threads.md` | `configuration/threads/index.md` | `page__configuration__threads__index.md` |
@@ -55,6 +55,7 @@ Generated from `docs/` via `.github/scripts/generate_skill_references.py`.
 | Tools | Enable & Configure Tools | `tools/index.md` | `tools/index.md` | `page__tools__index.md` |
 | Tools | MCP Servers | `mcp.md` | `mcp/index.md` | `page__mcp__index.md` |
 | Tools | Dynamic Tools | `tools/dynamic-tools.md` | `tools/dynamic-tools/index.md` | `page__tools__dynamic-tools__index.md` |
+| Tools | Code Mode | `tools/code-mode.md` | `tools/code-mode/index.md` | `page__tools__code-mode__index.md` |
 | Tools | Minimal Agent Mode | `tools/agent-cli.md` | `tools/agent-cli/index.md` | `page__tools__agent-cli__index.md` |
 | Tools | Background Python Scripts | `tools/background-scripts.md` | `tools/background-scripts/index.md` | `page__tools__background-scripts__index.md` |
 | Tools | Workflows | `tools/workflows.md` | `tools/workflows/index.md` | `page__tools__workflows__index.md` |
@@ -69,6 +70,7 @@ Generated from `docs/` via `.github/scripts/generate_skill_references.py`.
 | Tools > Tool Catalog | Media & Content | `tools/media-and-content.md` | `tools/media-and-content/index.md` | `page__tools__media-and-content__index.md` |
 | Tools > Tool Catalog | Matrix & Threads | `tools/matrix-and-attachments.md` | `tools/matrix-and-attachments/index.md` | `page__tools__matrix-and-attachments__index.md` |
 | Tools > Tool Catalog | Matrix Message Tool | `tools/matrix-message.md` | `tools/matrix-message/index.md` | `page__tools__matrix-message__index.md` |
+| Tools > Tool Catalog | Matrix Polls | `tools/polls.md` | `tools/polls/index.md` | `page__tools__polls__index.md` |
 | Tools > Tool Catalog | Chat UI Actions | `tools/chat-ui.md` | `tools/chat-ui/index.md` | `page__tools__chat-ui__index.md` |
 | Tools > Tool Catalog | Messaging & Social | `tools/messaging-and-social.md` | `tools/messaging-and-social/index.md` | `page__tools__messaging-and-social__index.md` |
 | Tools > Tool Catalog | Project Management | `tools/project-management.md` | `tools/project-management/index.md` | `page__tools__project-management__index.md` |
@@ -81,6 +83,7 @@ Generated from `docs/` via `.github/scripts/generate_skill_references.py`.
 | Tools > Tool Catalog | Automation & Platforms | `tools/automation-and-platforms.md` | `tools/automation-and-platforms/index.md` | `page__tools__automation-and-platforms__index.md` |
 | Tools > Tool Catalog | Location, Commerce & Home | `tools/location-commerce-and-home.md` | `tools/location-commerce-and-home/index.md` | `page__tools__location-commerce-and-home__index.md` |
 | Security & Access | Access Control | `authorization.md` | `authorization/index.md` | `page__authorization__index.md` |
+| Security & Access | AI Policy & Trust Zones | `ai-policy.md` | `ai-policy/index.md` | `page__ai-policy__index.md` |
 | Security & Access | Tool Approval | `tool-approval.md` | `tool-approval/index.md` | `page__tool-approval__index.md` |
 | Security & Access | Email Invites | `email-invites.md` | `email-invites/index.md` | `page__email-invites__index.md` |
 | Security & Access | Credentials & OAuth | `oauth-framework.md` | `oauth-framework/index.md` | `page__oauth-framework__index.md` |

@@ -10,15 +10,18 @@ import pytest
 
 from mindroom import ai as ai_module
 from mindroom.config.agent import AgentConfig
+from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.knowledge import KnowledgeBaseConfig
 from mindroom.config.models import ModelConfig
+from mindroom.constants import MAX_DELEGATION_DEPTH
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation import execution as delegation_execution
-from mindroom.delegation.lifecycle import MAX_DELEGATION_DEPTH, prepare_child_turn
+from mindroom.delegation.lifecycle import prepare_child_turn
 from mindroom.delegation.personas import _inline_persona, follow_up_refusal
 from mindroom.delegation.sessions import reserve_subagent_turn, update_subagent_turn
 from mindroom.delegation.state import DelegationState, SubagentPersona
 from mindroom.delegation.targets import DelegationTarget, resolve_delegation_target
+from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
 from mindroom.llm.runs import RunStatus, ToolExecution
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -32,6 +35,7 @@ from tests.delegation_helpers import (
     approval_executor,
     authored_prompts,
     default_delegation_executor,
+    direct_failure_text,
     native_delegation_config,
     offered_tools,
     respond,
@@ -40,6 +44,7 @@ from tests.delegation_helpers import (
 )
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
+from tests.test_agent_cli_shell_access import running_api  # noqa: F401 - pytest fixture
 from tests.test_delegation_direct_audit import _identity
 
 if TYPE_CHECKING:
@@ -130,7 +135,7 @@ class _Harness:
             delegation_executor=default_delegation_executor(),
         )
 
-    async def run(self, call: Awaitable[str], config: Config | None = None) -> str:
+    async def run[Result](self, call: Awaitable[Result], config: Config | None = None) -> Result:
         context = _delegate_runtime_context(config or self.config, self.paths, execution_identity=self.identity)
         with tool_runtime_context(context):
             return await call
@@ -149,6 +154,7 @@ async def test_inline_persona_starts_self_child(tmp_path: Path, monkeypatch: pyt
         harness.toolkit.run_subagent(task="Review the plan", system_prompt="Inline {x} prompt", tools=["filesystem"]),
     )
 
+    assert isinstance(result, str)
     assert "Reply 0." in result
     assert authored_prompts(harness.model) == ["Inline {x} prompt"]
     system = "\n".join(str(m.content) for m in harness.model.requests[0].messages if m.role == "system")
@@ -227,7 +233,7 @@ async def test_invalid_authoring_is_refused_before_a_child_runs(
 
     result = await harness.run(harness.toolkit.run_subagent(task="Do it", **arguments))
 
-    assert result.startswith(refusal)
+    assert direct_failure_text(result).startswith(refusal)
     assert authored_prompts(harness.model) == []
 
 
@@ -237,26 +243,30 @@ def test_persona_parameters_hidden_without_self_delegation(tmp_path: Path, monke
     other_only = harness.tools(["child"])
     self_allowed = harness.tools(["leader", "child"])
 
-    def properties(toolkit: DelegateTools) -> set[str]:
-        return set(toolkit_offers(toolkit, "run_subagent").parameters["properties"])
+    hidden = toolkit_offers(other_only, "run_subagent")
+    offered = toolkit_offers(self_allowed, "run_subagent")
+    authoring = {"system_prompt", "tools", "skills", "knowledge", "profile"}
+    assert authoring.isdisjoint(hidden.parameters["properties"])
+    assert authoring <= offered.parameters["properties"].keys()
+    assert "system_prompt" not in (hidden.description or "")
+    assert "system_prompt" not in (offered.description or "")
+    assert offered.parameters["properties"]["system_prompt"]["description"] == (
+        "On a self-copy, replace your role/instructions."
+    )
 
-    assert {"system_prompt", "tools", "skills", "knowledge", "profile"}.isdisjoint(properties(other_only))
-    assert {"system_prompt", "tools", "skills", "knowledge", "profile"} <= properties(self_allowed)
-    assert "system_prompt" not in toolkit_offers(other_only, "run_subagent").description
-    assert "system_prompt" in toolkit_offers(self_allowed, "run_subagent").description
 
-
-def test_run_subagent_description_lists_profiles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The caller's run_subagent tool, which every model request carries, lists each saved profile and each one to fix."""
+def test_run_subagent_profile_parameter_lists_profiles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The profile parameter lists each saved profile and each one to fix."""
     _write_profile(tmp_path, "critic", _CRITIC)
     _write_profile(tmp_path, "broken", "---\ndescription: D\n---\n\n")
     harness = _Harness(tmp_path, monkeypatch, _config())
 
-    description = toolkit_offers(harness.tools(["leader"]), "run_subagent").description or ""
+    function = toolkit_offers(harness.tools(["leader"]), "run_subagent")
+    description = function.parameters["properties"]["profile"]["description"]
 
     assert "critic: Finds the biggest risk." in description
     assert "broken (invalid: " in description
-    assert "critic" not in (toolkit_offers(harness.tools(["child"]), "run_subagent").description or "")
+    assert "critic" not in (function.description or "")
 
 
 @pytest.mark.asyncio
@@ -302,7 +312,7 @@ async def test_follow_up_after_caller_lost_a_tool_is_refused(
         config=_config(tools=reduced),
     )
 
-    assert refusal in result
+    assert refusal in direct_failure_text(result)
     assert authored_prompts(harness.model) == ["P"]
 
 
@@ -330,7 +340,7 @@ async def test_a_new_subagent_takes_filesystem_by_an_old_name_and_a_saved_profil
     tools = ["coding", "file.read_file"]
     await harness.run(harness.toolkit.run_subagent(task="Read", system_prompt="P", tools=tools))
 
-    assert "unknown tool 'coding'" in refused
+    assert "unknown tool 'coding'" in direct_failure_text(refused)
     assert harness.session_child()["persona"]["tools"] == ["filesystem", "filesystem.read_file"]
 
 
@@ -351,7 +361,9 @@ async def test_a_direct_follow_up_is_refused_for_its_lost_tool_before_its_revoke
         config=reloaded,
     )
 
-    assert result == "Subagent tool 'filesystem' is no longer available to you; start a new subagent."
+    assert (
+        direct_failure_text(result) == "Subagent tool 'filesystem' is no longer available to you; start a new subagent."
+    )
     assert authored_prompts(harness.model) == ["P"]
 
 
@@ -367,7 +379,7 @@ async def test_persona_naming_a_function_its_caller_lacks_never_runs(
         harness.toolkit.run_subagent(task="Save it", system_prompt="P", tools=["filesystem.write_file"]),
     )
 
-    assert "'filesystem.write_file' is not available to you" in result
+    assert "'filesystem.write_file' is not available to you" in direct_failure_text(result)
     assert authored_prompts(harness.model) == []
 
 
@@ -438,7 +450,7 @@ async def test_native_resume_uses_frozen_persona_after_profile_delete(
     ScriptedAgents({"leader": model}, by_session={identity.session_id: parent}).install(monkeypatch)
     resumed_knowledge: list[object] = []
     # The child's resume resolves its knowledge through the delegation driver's import.
-    resolve = delegation_execution.resolve_agent_knowledge_access_async
+    resolve = resolve_agent_knowledge_access_async
 
     async def recording_resolve(*args: object, **kwargs: object) -> object:
         # The resumed parent resolves its own knowledge too; only the child's resolution is the persona's.
@@ -480,6 +492,71 @@ async def test_native_resume_uses_frozen_persona_after_profile_delete(
         skills=(),
         knowledge=("docs",),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("running_api")
+async def test_persona_resumes_approval_without_its_cli_window(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A CLI-only calculator is reachable at admission, not required again when the approved sleep resumes."""
+    config = _config(tools=("shell", {"calculator": {"defer": "code_mode"}}, "sleep"))
+    config.tool_approval.rules = [ApprovalRuleConfig(match="sleep", action="require_approval")]
+    paths = _runtime_paths(tmp_path)
+    entity_ids(config, paths)
+    identity = _identity()
+    child = ScriptedModel([calls(tool_call("sleep", "approved-sleep", seconds=0)), answer("Child finished.")])
+    parent = ScriptedModel(
+        [
+            calls(
+                tool_call(
+                    "run_subagent",
+                    "delegate",
+                    task="Wait.",
+                    system_prompt="Wait for approval.",
+                    tools=["shell", "calculator", "sleep"],
+                ),
+            ),
+            answer("Parent finished."),
+        ],
+    )
+    ScriptedAgents({"leader": child}, by_session={identity.session_id: parent}).install(monkeypatch)
+    options = {"config": config, "runtime_paths": paths, "identity": identity}
+
+    paused = await respond("leader", "Delegate", **options, run_id="parent-run")
+    assert isinstance(paused, PausedAttempt)
+    assert [tool.tool_name for tool in paused.tools] == ["sleep"]
+    assert "calculate" not in offered_tools(child)[0]
+    state = DelegationState.from_metadata(stored_run("leader", "parent-run", **options).metadata)
+    approvals = _saved_approval_calls(state)
+    result = await resume(
+        approval_executor(config, paths),
+        paused,
+        approvals,
+        agent_name="leader",
+        **options,
+        decisions={call.tool_call_id: True for call in approvals},
+    )
+
+    assert isinstance(result, CompletedApprovalRun)
+    assert any("Child finished." in text for text in _last_tool_results(parent))
+    assert any("Slept for 0 seconds" in text for text in _last_tool_results(child))
+
+
+@pytest.mark.asyncio
+async def test_persona_refuses_a_pruned_scheduler_helper(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A hidden scheduler cannot offer scheduled approvals in a child that has no CLI runner."""
+    pytest.importorskip("pydantic_monty")
+    config = _config(tools=("code_mode", {"scheduler": {"defer": "code_mode"}}, "calculator"), approval=True)
+    harness = _Harness(tmp_path, monkeypatch, config)
+    result = await harness.run(
+        harness.toolkit.run_subagent(
+            task="Schedule a calculation.",
+            system_prompt="Schedule work.",
+            tools=["code_mode", "scheduler.schedule_tool_call", "calculator"],
+        ),
+    )
+
+    assert "tool 'scheduler.schedule_tool_call' is not available to you" in direct_failure_text(result)
+    assert harness.model.requests == []
 
 
 @pytest.mark.asyncio
@@ -719,7 +796,7 @@ async def test_fresh_direct_persona_checks_the_current_config(tmp_path: Path, mo
         config=_config(tools=()),
     )
 
-    assert result.startswith("Cannot delegate: unknown tool 'filesystem'. Your tools: ")
+    assert direct_failure_text(result).startswith("Cannot delegate: unknown tool 'filesystem'. Your tools: ")
     assert authored_prompts(harness.model) == []
 
 
@@ -736,6 +813,7 @@ async def test_plain_delegation_never_lists_caller_tools(tmp_path: Path, monkeyp
 
     result = await harness.run(harness.toolkit.run_subagent(task="Summarize.", agent_name="child"))
 
+    assert isinstance(result, str)
     assert "Reply 0." in result
 
 
@@ -757,7 +835,7 @@ async def test_authored_skills_are_checked_against_the_callers_skills(
     refused = await harness.run(harness.toolkit.run_subagent(task="Read.", system_prompt="P", skills=["absent"]))
     await harness.run(harness.toolkit.run_subagent(task="Read.", system_prompt="P", skills=["research"]))
 
-    assert refused == "Cannot delegate: unknown skill 'absent'. Your skills: research."
+    assert direct_failure_text(refused) == "Cannot delegate: unknown skill 'absent'. Your skills: research."
     assert harness.session_child()["persona"]["skills"] == ["research"]
 
 
@@ -841,7 +919,7 @@ async def test_authored_knowledge_narrows_the_childs_knowledge_bases(
     """A named knowledge base must be one of the caller's, and the child resolves only the bases it keeps."""
     harness = _Harness(tmp_path, monkeypatch, _knowledge_config())
     requested: list[tuple[str, ...] | None] = []
-    resolve = ai_module.resolve_agent_knowledge_access_async
+    resolve = resolve_agent_knowledge_access_async
 
     async def recording_resolve(*args: object, **kwargs: object) -> object:
         requested.append(cast("tuple[str, ...] | None", kwargs.get("only")))
@@ -857,7 +935,13 @@ async def test_authored_knowledge_narrows_the_childs_knowledge_bases(
         harness.toolkit.run_subagent(task="Read.", system_prompt="P", tools=["filesystem"], knowledge=["faq"]),
     )
 
-    assert refused == "Cannot delegate: unknown knowledge base 'wiki'. Your knowledge bases: docs, faq."
-    assert refused_files == "Cannot delegate: unknown knowledge base 'notes'. Your knowledge bases: docs, faq."
+    assert (
+        direct_failure_text(refused)
+        == "Cannot delegate: unknown knowledge base 'wiki'. Your knowledge bases: docs, faq."
+    )
+    assert (
+        direct_failure_text(refused_files)
+        == "Cannot delegate: unknown knowledge base 'notes'. Your knowledge bases: docs, faq."
+    )
     assert requested == [("faq",)]
     assert harness.session_child()["persona"]["knowledge"] == ["faq"]

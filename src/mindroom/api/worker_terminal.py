@@ -32,6 +32,8 @@ from mindroom.terminal.session import (
 )
 from mindroom.workers.protocol import ExecuteRequest  # noqa: TC001 - pydantic reads it at runtime
 
+__all__ = ["close_terminal", "close_worker_terminals", "list_terminals", "open_terminal", "router", "terminal_io"]
+
 router = APIRouter(prefix="/api/sandbox-runner/terminal", tags=["worker-terminal"])
 # The runner's middleware checks the token of every HTTP request too; the websocket checks its own.
 _GUARDED = [Depends(validate_runner_token)]

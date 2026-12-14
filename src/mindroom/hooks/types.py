@@ -4,9 +4,71 @@ from __future__ import annotations
 
 import re
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Literal, Protocol
+
+__all__ = [
+    "BUILTIN_EVENT_NAMES",
+    "EVENT_AGENT_STARTED",
+    "EVENT_AGENT_STOPPED",
+    "EVENT_APPROVAL_DECIDED",
+    "EVENT_APPROVAL_REQUESTED",
+    "EVENT_BOT_READY",
+    "EVENT_COMPACTION_AFTER",
+    "EVENT_COMPACTION_BEFORE",
+    "EVENT_CONFIG_RELOADED",
+    "EVENT_CONTACT_BEFORE_SEND",
+    "EVENT_JUDGMENT_COMPLETED",
+    "EVENT_MESSAGE_AFTER_RESPONSE",
+    "EVENT_MESSAGE_BEFORE_RESPONSE",
+    "EVENT_MESSAGE_CANCELLED",
+    "EVENT_MESSAGE_ENRICH",
+    "EVENT_MESSAGE_FINAL_RESPONSE_TRANSFORM",
+    "EVENT_MESSAGE_RECEIVED",
+    "EVENT_REACTION_RECEIVED",
+    "EVENT_ROOM_MEMBER_JOINED",
+    "EVENT_ROOM_MEMBER_LEFT",
+    "EVENT_SCHEDULE_FIRED",
+    "EVENT_SESSION_STARTED",
+    "EVENT_SYSTEM_ENRICH",
+    "EVENT_TOOL_AFTER_CALL",
+    "EVENT_TOOL_BEFORE_BATCH",
+    "EVENT_TOOL_BEFORE_CALL",
+    "EVENT_TOOL_ENVIRONMENT",
+    "EVENT_TOOL_RESULT_TRANSFORM",
+    "EVENT_TURN_ENDED",
+    "EVENT_TURN_PAUSED",
+    "EVENT_TURN_RESOLVE_PLAN",
+    "EVENT_TURN_RESUMED",
+    "EVENT_TURN_STARTED",
+    "SERVICE_SCOPE_EVENTS",
+    "ApprovalOutcome",
+    "BoundTurnRerunner",
+    "EnrichmentCachePolicy",
+    "EnrichmentItem",
+    "HookCallback",
+    "HookMatrixAdmin",
+    "HookMessageSender",
+    "HookRoomStateEventsQuerier",
+    "HookRoomStatePutter",
+    "HookRoomStateQuerier",
+    "HookRoomStateSnapshotQuerier",
+    "HookScope",
+    "ModelSelectionSource",
+    "RegisteredHook",
+    "RoomStateEvent",
+    "TurnAgentMode",
+    "TurnOutcome",
+    "TurnPlan",
+    "TurnRerunResult",
+    "TurnRerunStatus",
+    "WorkflowPlan",
+    "default_timeout_ms_for_event",
+    "format_hook_source",
+    "split_hook_source",
+    "validate_event_name",
+]
 
 EVENT_MESSAGE_RECEIVED = "message:received"
 EVENT_MESSAGE_ENRICH = "message:enrich"
@@ -26,71 +88,21 @@ EVENT_ROOM_MEMBER_JOINED = "room:member_joined"
 EVENT_ROOM_MEMBER_LEFT = "room:member_left"
 EVENT_CONFIG_RELOADED = "config:reloaded"
 EVENT_SESSION_STARTED = "session:started"
+EVENT_TOOL_BEFORE_BATCH = "tool:before_batch"
 EVENT_TOOL_BEFORE_CALL = "tool:before_call"
 EVENT_TOOL_AFTER_CALL = "tool:after_call"
 EVENT_TOOL_RESULT_TRANSFORM = "tool:result_transform"
 EVENT_TOOL_ENVIRONMENT = "tool:environment"
 EVENT_CONTACT_BEFORE_SEND = "contact:before_send"
 EVENT_JUDGMENT_COMPLETED = "judgment:completed"
+EVENT_TURN_RESOLVE_PLAN = "turn:resolve_plan"
 EVENT_TURN_STARTED = "turn:started"
 EVENT_TURN_PAUSED = "turn:paused"
 EVENT_TURN_RESUMED = "turn:resumed"
 EVENT_TURN_ENDED = "turn:ended"
+EVENT_APPROVAL_REQUESTED = "approval:requested"
+EVENT_APPROVAL_DECIDED = "approval:decided"
 
-BUILTIN_EVENT_NAMES = frozenset(
-    {
-        EVENT_MESSAGE_RECEIVED,
-        EVENT_MESSAGE_ENRICH,
-        EVENT_SYSTEM_ENRICH,
-        EVENT_MESSAGE_BEFORE_RESPONSE,
-        EVENT_MESSAGE_FINAL_RESPONSE_TRANSFORM,
-        EVENT_MESSAGE_AFTER_RESPONSE,
-        EVENT_MESSAGE_CANCELLED,
-        EVENT_AGENT_STARTED,
-        EVENT_AGENT_STOPPED,
-        EVENT_BOT_READY,
-        EVENT_COMPACTION_BEFORE,
-        EVENT_COMPACTION_AFTER,
-        EVENT_SCHEDULE_FIRED,
-        EVENT_REACTION_RECEIVED,
-        EVENT_ROOM_MEMBER_JOINED,
-        EVENT_ROOM_MEMBER_LEFT,
-        EVENT_CONFIG_RELOADED,
-        EVENT_SESSION_STARTED,
-        EVENT_TOOL_BEFORE_CALL,
-        EVENT_TOOL_AFTER_CALL,
-        EVENT_TOOL_RESULT_TRANSFORM,
-        EVENT_TOOL_ENVIRONMENT,
-        EVENT_CONTACT_BEFORE_SEND,
-        EVENT_JUDGMENT_COMPLETED,
-        EVENT_TURN_STARTED,
-        EVENT_TURN_PAUSED,
-        EVENT_TURN_RESUMED,
-        EVENT_TURN_ENDED,
-    },
-)
-type HookScope = Literal["agent", "room", "service"] | None
-# The events one process emits once for itself, where a hook may take the service scope.
-SERVICE_SCOPE_EVENTS = frozenset({EVENT_BOT_READY, EVENT_CONFIG_RELOADED})
-_RESERVED_EVENT_NAMESPACES = frozenset(
-    {
-        "message",
-        "system",
-        "agent",
-        "bot",
-        "compaction",
-        "schedule",
-        "reaction",
-        "room",
-        "config",
-        "session",
-        "tool",
-        "contact",
-        "judgment",
-        "turn",
-    },
-)
-_EVENT_NAME_PATTERN = re.compile(r"^[a-z0-9_.-]+(:[a-z0-9_.-]+)+$")
 _DEFAULT_EVENT_TIMEOUT_MS: dict[str, int] = {
     EVENT_MESSAGE_RECEIVED: 15000,
     EVENT_MESSAGE_ENRICH: 2000,
@@ -110,20 +122,96 @@ _DEFAULT_EVENT_TIMEOUT_MS: dict[str, int] = {
     EVENT_COMPACTION_AFTER: 5000,
     EVENT_CONFIG_RELOADED: 5000,
     EVENT_SESSION_STARTED: 5000,
+    EVENT_TOOL_BEFORE_BATCH: 200,
     EVENT_TOOL_BEFORE_CALL: 200,
     EVENT_TOOL_AFTER_CALL: 300,
     EVENT_TOOL_RESULT_TRANSFORM: 30000,
     EVENT_TOOL_ENVIRONMENT: 200,
     EVENT_CONTACT_BEFORE_SEND: 10000,
     EVENT_JUDGMENT_COMPLETED: 500,
+    EVENT_TURN_RESOLVE_PLAN: 250,
     EVENT_TURN_STARTED: 2000,
     EVENT_TURN_PAUSED: 3000,
     EVENT_TURN_RESUMED: 2000,
     EVENT_TURN_ENDED: 3000,
+    EVENT_APPROVAL_REQUESTED: 3000,
+    EVENT_APPROVAL_DECIDED: 3000,
 }
+BUILTIN_EVENT_NAMES = frozenset(_DEFAULT_EVENT_TIMEOUT_MS)
+_RESERVED_EVENT_NAMESPACES = frozenset(name.split(":", 1)[0] for name in _DEFAULT_EVENT_TIMEOUT_MS)
+_EVENT_NAME_PATTERN = re.compile(r"^[a-z0-9_.-]+(:[a-z0-9_.-]+)+$")
 _DEFAULT_CUSTOM_EVENT_TIMEOUT_MS = 1000
 
+type HookScope = Literal["agent", "room", "service"] | None
+# The events one process emits once for itself, where a hook may take the service scope.
+SERVICE_SCOPE_EVENTS = frozenset({EVENT_BOT_READY, EVENT_CONFIG_RELOADED})
+
 EnrichmentCachePolicy = Literal["stable", "volatile"]
+
+
+type ModelSelectionSource = Literal["explicit", "thread", "room", "planned", "room_config", "agent"]
+type TurnAgentMode = Literal["standard", "minimal"]
+type TurnRerunStatus = Literal[
+    "scheduled",
+    "unavailable",
+    "not_found",
+    "unauthorized",
+    "not_latest",
+    "not_regenerable",
+    "invalid_model",
+    "unsupported_target",
+    "duplicate",
+]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class WorkflowPlan:
+    """Run one saved workflow directly to produce this turn's reply."""
+
+    name: str
+    args: dict[str, Any] = field(default_factory=dict)
+    max_cost_usd: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TurnPlan:
+    """A proposal for this turn only; routing metadata is opaque to the model and Matrix."""
+
+    model_name: str | None = None
+    agent_mode: TurnAgentMode | None = None
+    routing_metadata: dict[str, Any] = field(default_factory=dict)
+    workflow: WorkflowPlan | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TurnRerunResult:
+    """Whether the bound reaction scheduled a new reply, not whether the reply finished."""
+
+    status: TurnRerunStatus
+    agent_name: str | None = None
+    rerun_id: str | None = None
+    reason: str | None = None
+
+    @property
+    def accepted(self) -> bool:
+        """Return whether a rerun was scheduled."""
+        return self.status == "scheduled"
+
+
+class BoundTurnRerunner(Protocol):
+    """Schedule a new reply to the turn a single reaction targeted."""
+
+    def __call__(self, *, model_name: str | None = None) -> Awaitable[TurnRerunResult]:
+        """Request the bound rerun, optionally with a configured model reference."""
+
+
+class ApprovalOutcome(StrEnum):
+    """How a tool approval ended, as ``approval:decided`` reports it."""
+
+    APPROVED = "approved"
+    DENIED = "denied"
+    EXPIRED = "expired"
+    CANCELLED = "cancelled"
 
 
 class TurnOutcome(StrEnum):
@@ -238,6 +326,23 @@ class HookMatrixAdmin(Protocol):
         """Write one room state event."""
 
 
+@dataclass(frozen=True, slots=True)
+class RoomStateEvent:
+    """Matrix room state with its homeserver-supplied sender and optional event metadata."""
+
+    event_type: str
+    state_key: str
+    sender: str
+    content: dict[str, Any]
+    event_id: str | None = None
+    origin_server_ts: int | None = None
+
+
+type HookRoomStateEventsQuerier = Callable[[str, str], Awaitable[dict[str, RoomStateEvent] | None]]
+type HookRoomStateSnapshotQuerier = Callable[
+    [str, tuple[str, ...]],
+    Awaitable[dict[str, dict[str, RoomStateEvent]] | None],
+]
 type HookRoomStateQuerier = Callable[
     [str, str, str | None],
     Awaitable[dict[str, Any] | None],
@@ -290,10 +395,10 @@ def default_timeout_ms_for_event(event_name: str) -> int:
     return _DEFAULT_EVENT_TIMEOUT_MS.get(event_name, _DEFAULT_CUSTOM_EVENT_TIMEOUT_MS)
 
 
-def validate_event_name(event_name: str) -> str:
-    """Validate one hook event name and return the normalized value."""
+def validate_event_name(event_name: str, *, allow_builtin: bool = True) -> str:
+    """Validate and normalize a hook name, allowing only custom names when emitting a custom event."""
     normalized = event_name.strip()
-    if normalized in BUILTIN_EVENT_NAMES:
+    if allow_builtin and normalized in BUILTIN_EVENT_NAMES:
         return normalized
     if not _EVENT_NAME_PATTERN.fullmatch(normalized):
         msg = f"Invalid hook event name: {event_name!r}"

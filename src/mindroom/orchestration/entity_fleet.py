@@ -40,6 +40,8 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
 
+__all__ = ["EntityFleet", "EntityFleetHooks", "EntityStartResults"]
+
 logger = get_logger(__name__)
 
 _DEFERRED_RESPONSE_DIAGNOSTIC_INTERVAL_SECONDS = 5.0
@@ -75,6 +77,7 @@ class EntityFleetHooks:
     reconcile_removed: Callable[[set[str]], Awaitable[set[str]]]
     # End the journal replies of entities that no bot will ever finish.
     end_replies: Callable[[set[str]], Awaitable[None]]
+    on_session_poisoned: Callable[[AgentBot], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -151,7 +154,16 @@ class EntityFleet:
         results.retryable_entities.extend(sorted(blocked))
         slots = [(name, slot) for name, slot in slots if name not in blocked]
         before_start = self._hooks.before_start
-        outcomes = await asyncio.gather(*(_start_once(name, slot, before_start) for name, slot in slots))
+        tasks = [asyncio.create_task(_start_once(name, slot, before_start)) for name, slot in slots]
+        try:
+            outcomes = await asyncio.gather(*tasks)
+        except BaseException:
+            # A cancelled gather has already asked its children to cancel; do not interrupt their cleanup.
+            for task in tasks:
+                if not task.done() and not task.cancelling():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
         for (name, slot), outcome in zip(slots, outcomes, strict=True):
             slot.disabled = outcome is None
             if outcome is None:
@@ -185,7 +197,10 @@ class EntityFleet:
         for bot in bots:
             slot = self._slots[bot.agent_name]
             if slot.sync_task is None or slot.sync_task.done():
-                slot.sync_task = asyncio.create_task(sync_forever_with_restart(bot), name=f"sync_{bot.agent_name}")
+                slot.sync_task = asyncio.create_task(
+                    sync_forever_with_restart(bot, on_session_poisoned=self._hooks.on_session_poisoned),
+                    name=f"sync_{bot.agent_name}",
+                )
 
     def schedule_retries(self, entity_names: Iterable[str]) -> None:
         """Retry each entity's start in the background unless a retry already runs."""

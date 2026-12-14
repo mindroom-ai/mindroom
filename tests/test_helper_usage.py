@@ -22,23 +22,23 @@ from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
 from mindroom.config.approval import ToolApprovalConfig
 from mindroom.config.models import ModelConfig, ToolConfigEntry
 from mindroom.custom_tools.calculator import CalculatorTools
-from mindroom.event_journal import ApprovalCall, ApprovalDecision, approval_arguments_digest
+from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
 from mindroom.helper_usage import (
     HelperUsageOwner,
     get_helper_usage_owner,
     helper_usage_context,
     record_helper_usage,
-    record_run_usage,
 )
 from mindroom.history.session_context import (
     load_scope_session,
 )
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import HookRegistry
+from mindroom.hooks.registry import HookRegistry
 from mindroom.llm import usage as llm_usage
 from mindroom.llm.errors import ProviderError
-from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord
 from mindroom.llm.usage import HelperUsage, TokenCounts
 from mindroom.memory._mem0_usage import counted_mem0_usage, install_mem0_usage_capture, mem0_usage
@@ -60,14 +60,9 @@ from mindroom.tool_system.runtime_context import (
     tool_runtime_context,
 )
 from mindroom.usage.stats import collect_admin_usage, collect_self_usage
+from mindroom.usage.storage import carry_request_usage
 from tests.ai_user_id_helpers import team_orchestrator
 from tests.approval_continuation_helpers import approval_continuation
-from tests.conftest import (
-    install_model_providers,
-    make_turn_context,
-    seed_session_state,
-    unwrap_extracted_collaborator,
-)
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call
 from tests.fakes.scripted_model import usage as owned_usage
 from tests.history_helpers import (
@@ -79,6 +74,9 @@ from tests.history_helpers import (
 )
 from tests.identity_helpers import persist_entity_accounts
 from tests.response_runner_helpers import _bot
+from tests.support.sessions import seed_session_state
+from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_mocks import install_model_providers, make_turn_context
 from tests.team_turn_helpers import collect_team_reply
 
 if TYPE_CHECKING:
@@ -567,7 +565,7 @@ async def test_returned_helper_usage_write_finishes_after_cancellation(tmp_path:
 
 @pytest.mark.asyncio
 async def test_a_helper_run_lists_each_answer_of_its_own_model_as_a_request(tmp_path: Path) -> None:
-    """A helper that ran as a whole run records its time and its model's own answers, not history or summed retries."""
+    """A helper keeps carried and retained requests once, not history or summed retries."""
     config, paths, storage, _scope, _context = _forced_compaction_context(tmp_path, session=_session("session"))
     provenance = ModelProvenance("helper-model", "test-provider")
 
@@ -579,7 +577,7 @@ async def test_a_helper_run_lists_each_answer_of_its_own_model_as_a_request(tmp_
         model="helper-model",
         model_provider="test-provider",
         created_at=1_700_000_000,
-        metrics=llm_usage.RunMetrics(tokens=TokenCounts(input_tokens=30, total_tokens=30)),
+        metrics=llm_usage.RunMetrics(tokens=TokenCounts(input_tokens=35, total_tokens=35)),
         messages=[
             # A reply the run's input carried from the thread, with the usage its own run counted.
             Message(
@@ -606,8 +604,15 @@ async def test_a_helper_run_lists_each_answer_of_its_own_model_as_a_request(tmp_
             ),
         ],
     )
+    carry_request_usage(
+        run,
+        [
+            Message(role="assistant", created_at=1_700_000_000, metrics=metrics(5), meta=MessageMeta(model=provenance)),
+            run.messages[2],  # Its request is carried but the message is still retained.
+        ],
+    )
 
-    await record_run_usage(
+    await record_helper_usage(
         run,
         owner=HelperUsageOwner(
             storage_factory=partial(create_session_storage, "test_agent", config, paths, execution_identity=None),
@@ -621,6 +626,12 @@ async def test_a_helper_run_lists_each_answer_of_its_own_model_as_a_request(tmp_
     row = json.loads(stored)
     assert row["created_at"] == 1_700_000_000
     assert row["requests"] == [
+        {
+            "created_at": 1_700_000_000,
+            "metrics": {"input_tokens": 5, "total_tokens": 5},
+            "model": "helper-model",
+            "model_provider": "test-provider",
+        },
         {
             "created_at": 1_700_000_001,
             "metrics": {"input_tokens": 10, "total_tokens": 10},

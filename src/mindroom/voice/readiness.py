@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
+from mindroom.ai_policy import AIPolicyError
 from mindroom.coalescing.ingress_lanes import IngressRetryError
 from mindroom.constants import (
     ORIGINAL_SENDER_KEY,
@@ -18,6 +19,7 @@ from mindroom.inbound_turn_normalizer import VoiceNormalizationRequest
 from mindroom.matrix.media import carried_media_content, extract_media_caption
 from mindroom.timing import attach_dispatch_pipeline_timing
 from mindroom.turn_record import PreparedVoiceSource
+from mindroom.voice.handler import require_voice_message_stt_allowed, room_voice_ai_policy_scope
 
 if TYPE_CHECKING:
     import nio
@@ -28,6 +30,8 @@ if TYPE_CHECKING:
     from mindroom.message_target import MessageTarget
     from mindroom.timing import DispatchPipelineTiming
     from mindroom.turn_store import TurnStore
+
+__all__ = ["VoiceReadiness"]
 
 
 def _text_only_fallback(event: AudioMessageEvent, *, thread_id: str | None) -> PreparedIngress:
@@ -88,11 +92,16 @@ class VoiceReadiness:
         try:
             checkpoint = await self.prepared_source(event.event_id)
             if checkpoint is not None:
+                deps = self.normalizer.deps
+                config = deps.runtime.config
+                memberships = deps.runtime.agent_reply_memberships
+                with room_voice_ai_policy_scope(room, event.sender, config, deps.runtime_paths, memberships):
+                    require_voice_message_stt_allowed(config)
                 prepared_event = PreparedIngress(
                     sender=event.sender,
                     event_id=event.event_id,
                     body=checkpoint.body,
-                    source={**event.source, "content": checkpoint.to_content()},
+                    source=event.source,
                     server_timestamp=event.server_timestamp,
                     payload_trusted=True,
                 )
@@ -126,7 +135,7 @@ class VoiceReadiness:
                 source={**prepared_event.source, "content": checkpoint.to_content()},
             )
             attach_dispatch_pipeline_timing(prepared_event.source, dispatch_timing)
-        except IngressRetryError:
+        except (AIPolicyError, IngressRetryError):
             raise
         except Exception as exc:
             self.logger.exception(
@@ -141,6 +150,8 @@ class VoiceReadiness:
         """Limit audio fallback to input preparation failures, before checkpointing."""
         try:
             normalized = await self.normalizer.prepare_voice_event(request)
+        except AIPolicyError:
+            raise
         except Exception:
             self.logger.exception(
                 "Voice normalization failed; preparing raw-audio fallback",
@@ -152,6 +163,8 @@ class VoiceReadiness:
             return normalized.event
         try:
             return (await self.normalizer.prepare_raw_voice_fallback_event(request)).event
+        except AIPolicyError:
+            raise
         except Exception:
             self.logger.exception(
                 "Voice raw-audio preparation failed; using text-only fallback",

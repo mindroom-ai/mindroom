@@ -14,16 +14,21 @@ from unittest.mock import AsyncMock, MagicMock
 import nio
 import pytest
 
+from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.config.access import ResponderAccessConfig
+from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal import tool_jobs as journal_tool_jobs
+from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
 from mindroom.matrix.identity import MatrixID
 from mindroom.orchestration import tool_job_runtime as coord_module
 from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator, _key_order
 from mindroom.reply_lifecycle import ReplyState
 from mindroom.tool_jobs import publication
-from mindroom.tool_jobs.conversation import ConversationKey, unheld_jobs
+from mindroom.tool_jobs.conversation import unheld_jobs
+from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.follow_ups import (
     _FOLLOW_UP_LIMIT,
     _follow_up_event_id,
@@ -34,11 +39,9 @@ from mindroom.tool_jobs.follow_ups import (
 )
 from mindroom.tool_jobs.publication import _EMPTY, _jobs_state_content
 from mindroom.tool_jobs.runtime import (
-    TERMINAL_STATUSES,
     AcknowledgeWait,
     BackgroundJob,
     BackgroundOutcome,
-    FollowUpKey,
     JobClaim,
     JobGrant,
     JobSpec,
@@ -46,7 +49,7 @@ from mindroom.tool_jobs.runtime import (
     _parse_saved_jobs,
     is_workflow_node_job,
 )
-from tests.conftest import test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.tool_job_helpers import (
     backdate_job,
     intercept_job_saves,
@@ -62,6 +65,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
     from pathlib import Path
 
+    from mindroom.tool_jobs.runtime import JobWaitingOn
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 type _Op = Callable[[], Awaitable[BackgroundOutcome]]
@@ -104,7 +108,7 @@ def _coord(
     paths = test_runtime_paths(storage)
     journal_fn = lambda: tool_job_journal(paths.storage_root)  # noqa: E731
     coord = ToolJobRuntimeCoordinator(paths, cfg, bots, MagicMock(), journal_fn)
-    coord._runtime = rt
+    coord._runtime, coord._recovered = rt, True
     return coord
 
 
@@ -115,8 +119,8 @@ async def _seed_jobs(rt: ToolJobRuntime, jobs: Sequence[BackgroundJob]) -> None:
     await rt.recover()
 
 
-def _scan_candidates(jobs: Sequence[BackgroundJob]) -> dict[FollowUpKey, list[BackgroundJob]]:
-    buckets: dict[FollowUpKey, list[BackgroundJob]] = {}
+def _scan_candidates(jobs: Sequence[BackgroundJob]) -> dict[ConversationKey, list[BackgroundJob]]:
+    buckets: dict[ConversationKey, list[BackgroundJob]] = {}
     for j in jobs:
         o = j.owner
         if (
@@ -127,8 +131,9 @@ def _scan_candidates(jobs: Sequence[BackgroundJob]) -> dict[FollowUpKey, list[Ba
             and o.room_id
             and o.requester_id
         ):
-            silent = j.source_kind == SILENT_SCHEDULE_SOURCE_KIND
-            buckets.setdefault((o.recipient, o.room_id, o.resolved_thread_id, o.requester_id, silent), []).append(j)
+            silent = j.silent
+            key = ConversationKey(o.recipient, o.room_id, o.resolved_thread_id, o.requester_id, silent)
+            buckets.setdefault(key, []).append(j)
     return buckets
 
 
@@ -190,15 +195,23 @@ async def test_reconcile_scales_with_live_jobs_and_skips_idle_cleared_rooms(
 
         bot = _bot("parent", {f"!r{i}:t" for i in range(room_n)})
         coord = job_coordinator(tmp_path, rt, bot)
+        config = Config()
+        coord.config_provider = lambda: config
+        coord.agent_reply_memberships = AgentReplyMembershipIndex()
+        coord.stable_config_snapshots = True
         ret_c, st_c, cnt_c = [], [], []
         o_ret, o_st, o_cnt = rt.retained_jobs, publication._job_state, publication._jobs_state_content
         monkeypatch.setattr(rt, "retained_jobs", lambda: (ret_c.append(1), o_ret())[1])
-        monkeypatch.setattr(publication, "_job_state", lambda j: (st_c.append(j.job_id), o_st(j))[1])
+
+        def spy_state(job: BackgroundJob, *, waiting_on: JobWaitingOn | None = None) -> dict[str, object]:
+            st_c.append(job.job_id)
+            return o_st(job, waiting_on=waiting_on)
 
         def spy_cnt(jobs: Sequence[BackgroundJob], **kw: object) -> dict[str, object]:
             cnt_c.append((len(jobs), all(j.status not in TERMINAL_STATUSES for j in jobs)))
             return o_cnt(jobs, **kw)  # type: ignore[arg-type]
 
+        monkeypatch.setattr(publication, "_job_state", spy_state)
         monkeypatch.setattr(publication, "_jobs_state_content", spy_cnt)
 
         grants.clear()
@@ -217,10 +230,114 @@ async def test_reconcile_scales_with_live_jobs_and_skips_idle_cleared_rooms(
         cnt_c.clear()
         bot.client.room_put_state.reset_mock()
         await coord._reconcile()
-        assert (len(ret_c), len(grants), len(st_c), bot.client.room_put_state.await_count) == (0, live_n, live_n, 0)
+        assert grants == []
+        assert (len(ret_c), len(st_c), bot.client.room_put_state.await_count) == (0, live_n, 0)
         assert cnt_c == [(live_n, True)]
     finally:
         gate.set()
+        await rt.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_revocation_rechecks_pending_new_and_changed_authority(tmp_path: Path) -> None:
+    """Only proven, still-current grants can skip revocation work on the next wakeup."""
+    config = Config()
+    grants: list[str] = []
+    decisions: dict[str, JobGrant] = {}
+
+    def grant(job: BackgroundJob) -> JobGrant:
+        grants.append(job.job_id)
+        return decisions.get(job.job_id, "allowed")
+
+    async def blocked() -> BackgroundOutcome:
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    rt = await tool_job_runtime(tmp_path, grant=grant)
+    coord = _coord(tmp_path, rt, lambda _: None, lambda: config)
+    coord.agent_reply_memberships = AgentReplyMembershipIndex()
+    coord.stable_config_snapshots = True
+    owner = job_owner()
+    try:
+        await _launch(rt, "steady", owner, blocked)
+        await _launch(rt, "pending", owner, blocked)
+        await _launch(rt, "desktop", owner, blocked, toolkit_name="desktop")
+        decisions["pending"] = "pending"
+        await coord._reconcile()
+
+        decisions["pending"] = "allowed"
+        await _launch(rt, "new", owner, blocked)
+        grants.clear()
+        await coord._reconcile()
+        assert grants == ["pending", "desktop", "new"]
+
+        await rt.save_adapter("new", authority={})
+        grants.clear()
+        await coord._reconcile()
+        assert grants == ["desktop", "new"]
+
+        config = config.model_copy()
+        grants.clear()
+        await coord._reconcile()
+        assert grants == ["steady", "pending", "desktop", "new"]
+
+        decisions["steady"] = "denied"
+        coord.agent_reply_memberships.forget_joined_rooms()
+        grants.clear()
+        await coord._reconcile()
+        assert grants[:4] == ["steady", "pending", "desktop", "new"]
+        await wait_for_status(rt, "steady", "cancelled")
+    finally:
+        await rt.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_revocation_cancels_removed_agent_job_when_matrix_state_is_unreadable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unreadable snapshot input must not keep a formerly authorized job running."""
+    owner = job_owner()
+    config = Config(
+        agents={
+            owner.agent_name: AgentConfig(
+                display_name="Parent",
+                tools=["workflow"],
+                access=ResponderAccessConfig(users=["@alice:test"], current_room_members=False),
+            ),
+        },
+    )
+    paths = test_runtime_paths(tmp_path)
+    coord = ToolJobRuntimeCoordinator(
+        paths,
+        lambda: config,
+        lambda _: None,
+        AgentReplyMembershipIndex(),
+        lambda: tool_job_journal(paths.storage_root),
+        stable_config_snapshots=True,
+    )
+    rt = await tool_job_runtime(tmp_path, grant=coord._grant)
+    coord._runtime, coord._recovered = rt, True
+
+    async def blocked() -> BackgroundOutcome:
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    try:
+        await _launch(rt, "job", owner, blocked, kind="workflow", toolkit_name="workflow")
+        await coord._reconcile()
+        entry = rt._entries["job"]
+        assert entry.revocation_epoch is not None
+        assert entry.job.status == "running"
+
+        unreadable_state = MagicMock(side_effect=OSError("unreadable state"))
+        monkeypatch.setattr(coord_module, "matrix_state_for_runtime", unreadable_state)
+        config = Config()
+        await coord._reconcile()
+
+        assert rt._revocation_snapshot == ()
+        assert entry.job.status in {"cancel_requested", "cancelled"}
+    finally:
         await rt.shutdown()
 
 
@@ -369,7 +486,7 @@ async def test_index_transitions_lifecycle_claims_and_expiry(tmp_path: Path) -> 
         _, claim_a = await rt.start("job-a", tool_name="t", depth=0, adapter={"v": 1}, owner=owner_a, operation=op_a)
         await rt.set_awaiting_approval("job-a", awaiting=True)
         await rt.set_awaiting_approval("job-a", awaiting=False)
-        async with rt.human_decision_wait("job-a"):
+        async with rt.human_decision_wait("job-a", kind="user"):
             await _assert_indexes(rt)
         await rt.save_adapter("job-a", v=2)
 
@@ -399,7 +516,13 @@ async def test_index_transitions_lifecycle_claims_and_expiry(tmp_path: Path) -> 
         await rt.acknowledge_waits((AcknowledgeWait("job-a", claim_ack),))
         await _assert_indexes(rt)
 
-        b_key = (owner_b.recipient, "!rb:t", owner_b.resolved_thread_id, str(owner_b.requester_id), False)
+        b_key = ConversationKey(
+            recipient=owner_b.recipient,
+            room_id="!rb:t",
+            thread_id=owner_b.resolved_thread_id,
+            requester_id=str(owner_b.requester_id),
+            silent=False,
+        )
         old_rev = rt.follow_up_candidate_revisions()[b_key]
         backdate_job(rt, "job-cancel", datetime.now(UTC) - timedelta(days=31))
         expired = await rt.expire_ended(now=datetime.now(UTC), source_finished=AsyncMock(return_value=True))
@@ -587,7 +710,7 @@ async def test_follow_up_cache_invalidation_and_external_change_retries(
     sent_notices = AsyncMock(return_value=MagicMock())
     monkeypatch.setattr(coord_module, "send_message_result", sent_notices)
     id_c, notice_c = [], []
-    o_id, o_notice = coord_module.next_follow_up_id, coord_module.held_notice
+    o_id, o_notice = next_follow_up_id, held_notice
     monkeypatch.setattr(coord_module, "next_follow_up_id", lambda k, g: (id_c.append(1), o_id(k, g))[1])
     monkeypatch.setattr(coord_module, "held_notice", lambda k, g: (notice_c.append(1), o_notice(k, g))[1])
     try:
@@ -625,7 +748,7 @@ async def test_follow_up_cache_invalidation_and_external_change_retries(
         backdate_job(rt, "b-held", datetime.now(UTC) - timedelta(days=31))
         await rt.expire_ended(now=datetime.now(UTC), source_finished=AsyncMock(return_value=True))
         await coord._reconcile()
-        assert {"!ra:t", "!rb:t"}.isdisjoint({raw[1] for raw in coord._follow_up_known})
+        assert {"!ra:t", "!rb:t"}.isdisjoint({key.room_id for key in coord._follow_up_known})
         assert coord._sent_notices == {}
     finally:
         await rt.shutdown()
@@ -647,6 +770,10 @@ class _FullScanOracle:
         retained = rt.retained_jobs()
         ended_rooms = await _expected_ended_rooms(rt)
         awaited = frozenset(jid for jid, e in rt._entries.items() if e.claim is not None)
+        # The randomized harness opens only approval-card waits.
+        waiting_on: dict[str, JobWaitingOn] = {
+            jid: "approval" for jid, e in rt._entries.items() if e.approval_cards_open
+        }
         writes: list[tuple[str, str, dict[str, object]]] = []
         groups: dict[tuple[str, str], list[BackgroundJob]] = {pair: [] for pair in self.published}
         for pair in ended_rooms:
@@ -657,7 +784,7 @@ class _FullScanOracle:
         for (agent, room_id), group in groups.items():
             pub = self.published.get((agent, room_id))
             listed = set() if pub is None else {str(item["job_id"]) for item in pub["jobs"]}  # type: ignore[attr-defined]
-            content = _jobs_state_content(group, awaited=awaited, listed_before=listed)
+            content = _jobs_state_content(group, awaited=awaited, listed_before=listed, waiting_on=waiting_on)
             has_terminal = (agent, room_id) in ended_rooms
             if pub is None and not has_terminal:
                 pub = _EMPTY
@@ -671,10 +798,10 @@ class _FullScanOracle:
         rt: ToolJobRuntime,
         bots: dict[str, MagicMock],
     ) -> tuple[list[tuple[ConversationKey, str]], list[tuple[str, str]]]:
-        raw = {ConversationKey(*k): tuple(v) for k, v in _scan_candidates(rt.retained_jobs()).items()}
+        candidates = _scan_candidates(rt.retained_jobs())
         due, adm_now, notices_now = set(), [], []
-        for key in sorted(raw, key=_key_order):
-            group = raw[key]
+        for key in sorted(candidates, key=_key_order):
+            group = candidates[key]
             cands, held = follow_up_jobs(group), held_jobs(group)
             known = ({next_follow_up_id(key, cands)} if cands else set()) | (
                 {held_notice(key, held)[0]} if held and not key.silent else set()
@@ -705,7 +832,7 @@ class _FullScanOracle:
                     notices_now.append((key.room_id, nid))
                     self.sent_notices[nid] = frozenset(j.job_id for j in held_now)
         self.admitted &= due
-        waiting = {j.job_id for g in raw.values() for j in g}
+        waiting = {j.job_id for group in candidates.values() for j in group}
         self.sent_notices = {nid: ids for nid, ids in self.sent_notices.items() if ids <= waiting}
         return adm_now, notices_now
 
@@ -835,8 +962,7 @@ class _EquivalenceHarness:
         assert self.coord._sent_notices == self.oracle.sent_notices
         assert set(self.coord._sent_notice_revisions) == set(self.coord._sent_notices)
 
-        for raw_key, group in _scan_candidates(self.rt.retained_jobs()).items():
-            key = ConversationKey(*raw_key)
+        for key, group in _scan_candidates(self.rt.retained_jobs()).items():
             ok = [
                 j.job_id
                 for j in group
@@ -900,3 +1026,56 @@ async def test_randomized_reconcile_equivalence_against_full_scan_oracle(
         for ev, _ in harness.gates.values():
             ev.set()
         await harness.rt.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("active", [False, True])
+async def test_room_workflow_progress_cursor_survives_recovery(tmp_path: Path, *, active: bool) -> None:
+    """A room workflow's last published cursor remains valid when it ends or recovers into continuing work."""
+    owner = job_owner()
+    gate = asyncio.Event()
+
+    async def operation() -> BackgroundOutcome:
+        await gate.wait()
+        return BackgroundOutcome("completed", "workflow report")
+
+    def continues(job: BackgroundJob) -> bool:
+        return job.kind == "workflow"
+
+    adapter = {"workflow": "workflow-run"}
+    rt = await tool_job_runtime(tmp_path, continues=continues)
+    try:
+        await _launch(rt, "workflow-job", owner, operation, kind="workflow", adapter=adapter)
+        await rt.publish_progress_revision("workflow-job", 8)
+        if not active:
+            gate.set()
+            await wait_for_status(rt, "workflow-job", "completed")
+    finally:
+        await rt.shutdown()
+
+    rt = await tool_job_runtime(tmp_path, continues=continues)
+    try:
+        await rt.recover()
+        [listed] = await rt.list_jobs(owner=owner, depth=0)
+        assert listed.progress_revision == 8
+        if active:
+            assert listed.status == "running"
+            polled = await rt.wait("workflow-job", owner=owner, depth=0, after_revision=8, timeout=0)
+            assert polled.wake_reason == "timeout"
+            await rt.continue_stopped(
+                "workflow-job",
+                JobSpec(tool_name="t", kind="workflow", adapter=adapter, operation=operation),
+            )
+            await rt.publish_progress_revision("workflow-job", 9)
+            changed = await rt.wait("workflow-job", owner=owner, depth=0, after_revision=8)
+            assert changed.wake_reason == "progress"
+            assert changed.job.progress_revision == 9
+            gate.set()
+            await wait_for_status(rt, "workflow-job", "completed")
+        # A terminal job is always readable, even with an older process's unknown or larger cursor.
+        ended = await rt.wait("workflow-job", owner=owner, depth=0, after_revision=100)
+        assert ended.claim is not None
+        assert ended.job.result == "workflow report"
+        await rt.release_wait("workflow-job", ended.claim)
+    finally:
+        await rt.shutdown()

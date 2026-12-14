@@ -9,13 +9,13 @@ import os
 import time
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
+from unittest.mock import Mock
 
 import pytest
 
 import mindroom.approval.execution as approval_execution_module
 from mindroom.agents import create_agent
 from mindroom.ai import ai_response, stream_agent_response
-from mindroom.ai_run_metadata import prior_usage_by_run, with_prior_usage
 from mindroom.approval.execution import (
     AgentApprovalExecution,
     _collect_agent_continuation,
@@ -26,31 +26,45 @@ from mindroom.approval.receipt_readers import approval_receipt_context
 from mindroom.approval.response import continuation_target
 from mindroom.approval.tool_owners import required_approval_tool_names
 from mindroom.config.main import Config
-from mindroom.constants import (
-    AI_RUN_METADATA_KEY,
-    PRIOR_USAGE_BY_RUN_METADATA_KEY,
-    PRIOR_USAGE_RUN_METADATA_KEY,
-    SUBAGENT_COST_RUN_METADATA_KEY,
-    resolve_runtime_paths,
-)
+from mindroom.config.models import CompactionConfig, ModelConfig
+from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.custom_tools.sleep import SleepTools
 from mindroom.delegation.cost import SubagentCost, receive_subagent_cost
-from mindroom.event_journal import ApprovalCall, ApprovalDecision, approval_arguments_digest
+from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
+from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT, GOAL_INSTRUCTIONS
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
 from mindroom.history.mid_turn_compaction import without_run_usage
-from mindroom.history.run_checkpoint import STOPPED_BY_USER_NOTE, is_recovered_run
+from mindroom.history.run_checkpoint import (
+    FAILED_TURN_NOTE,
+    STOPPED_BY_USER_NOTE,
+    is_recovered_run,
+    recover_interrupted_turn,
+)
 from mindroom.history.storage import remove_history_of_redacted_events
+from mindroom.history.summary_message import compaction_summary_message
 from mindroom.history.turn_recorder import TurnRecorder
-from mindroom.hooks import EnrichmentItem
-from mindroom.llm.errors import ProviderError
-from mindroom.llm.events import RunFinished, TextDelta, ToolCompleted, ToolStarted
-from mindroom.llm.messages import system_text
-from mindroom.llm.provider import ToolCallReady
-from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, ToolExecution, provider_calls_from_dicts
+from mindroom.history.types import HistoryScope, owner_scope
+from mindroom.hooks.types import EnrichmentItem
+from mindroom.llm.errors import QUOTA_EXHAUSTED, ProviderError, ProviderUnavailable
+from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
+from mindroom.llm.message_meta import EMPTY_META, MessageMeta
+from mindroom.llm.messages import Message, is_context_gauge_message, is_continuation_notice, system_text
+from mindroom.llm.provider import TextDelta, ToolCallReady
+from mindroom.llm.runs import (
+    PROVIDER_CALLS_INCOMPLETE,
+    RunRecord,
+    RunRequirement,
+    RunStatus,
+    ToolExecution,
+    decode_provider_calls,
+    provider_calls_from_dicts,
+)
 from mindroom.llm.usage import MessageMetrics, RunMetrics, TokenCounts
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn import MidTurnMode
+from mindroom.owner_run_options import OwnerRun, OwnerRunOption, restore_owner_run
+from mindroom.prompts import BACKGROUND_JOBS_FOLLOW_UP_PROMPT
 from mindroom.reply_presentation import Presentation, Segment, decode_presentation, encode_presentation
 from mindroom.response_runner import _paused_with_committed_presentation
 from mindroom.response_turn import (
@@ -62,8 +76,19 @@ from mindroom.response_turn import (
     TurnResume,
     TurnSinks,
 )
+from mindroom.run_metadata_keys import (
+    AI_RUN_METADATA_KEY,
+    CONTINUED_RUNS_METADATA_KEY,
+    MATRIX_EVENT_ID_METADATA_KEY,
+    MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
+    PRIOR_USAGE_BY_RUN_METADATA_KEY,
+    PRIOR_USAGE_RUN_METADATA_KEY,
+    SUBAGENT_COST_RUN_METADATA_KEY,
+)
 from mindroom.run_telemetry import TurnTelemetry
 from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.session_storage.summary_rows import Fold, StoredPrefixProof, append_summary
+from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_system.events import (
     CollectedStreamPresentation,
     StructuredStreamChunk,
@@ -73,21 +98,28 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import current_execution_identity, tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
 from mindroom.usage.storage import COMPACTED_REQUESTS_METADATA_KEY
-from tests.approval_continuation_helpers import RECEIPT_CALLS, approval_continuation, carries_approval_receipt
-from tests.conftest import (
-    bind_runtime_paths,
-    install_model_providers,
-    make_turn_context,
-    message_origin,
-    publish_test_plugins,
-    record_store_threads,
-    unwrap_extracted_collaborator,
+from mindroom.usage.turn import prior_usage_by_run, with_prior_usage
+from tests.approval_continuation_helpers import (
+    RECEIPT_CALLS,
+    approval_continuation,
+    carries_approval_receipt,
+    request_call_ids,
 )
 from tests.delegation_helpers import turn_tool_context
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
+from tests.fakes.summary_model import summary_model
+from tests.goal_helpers import goal_context
+from tests.history_helpers import SummaryCalls
 from tests.providers.golden_support import pipeline_provider
+from tests.reply_span_helpers import response_span
 from tests.response_runner_helpers import _bot
+from tests.runtime_fixture_helpers import bind_runtime_paths
 from tests.scripted_agent_helpers import stop_turn, stored_runs
+from tests.support.plugins import publish_test_plugins
+from tests.support.sessions import record_store_threads
+from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_inputs import message_origin
+from tests.support.turn_mocks import install_model_providers, make_turn_context
 from tests.usage_helpers import counted_total, counted_usage, usage_rows
 
 if TYPE_CHECKING:
@@ -95,11 +127,12 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
-    from mindroom.event_journal import ApprovalContinuation
+    from mindroom.event_journal.approval_continuations import ApprovalContinuation
     from mindroom.llm.events import RunEvent
     from mindroom.llm.provider import ModelRequest, StreamEvent
     from mindroom.response_lifecycle import QueuedHumanNoticeReservation
     from mindroom.response_turn import ResponseTurnContext
+    from mindroom.tool_jobs.notices import JobNotices
 
 
 def _continue_call(
@@ -163,6 +196,10 @@ async def _paused_turn(
     prompt: str,
     *,
     show_tool_calls: bool = True,
+    prompt_meta: MessageMeta = EMPTY_META,
+    reply_to_event_id: str | None = None,
+    sinks: TurnSinks | None = None,
+    owner_run: OwnerRun | None = None,
 ) -> PausedAttempt:
     """Run one reply of ``general`` as the response runner does and return the pause it suspended on, as it shows.
 
@@ -176,14 +213,17 @@ async def _paused_turn(
             room_id=identity.room_id,
             thread_id=identity.thread_id,
             requester_id=identity.requester_id,
+            reply_to_event_id=reply_to_event_id,
         ),
         prompt=prompt,
+        prompt_meta=prompt_meta,
         execution_identity=identity,
         show_tool_calls=show_tool_calls,
         supports_native_tool_approval=True,
+        owner_run=owner_run,
     )
     with pytest.raises(ResponsePausedForApproval) as raised:
-        await ai_response(ctx, paths, config)
+        await ai_response(ctx, paths, config, sinks=sinks)
     return _paused_with_committed_presentation(raised.value, show_tool_calls=show_tool_calls)
 
 
@@ -235,6 +275,8 @@ async def test_a_named_shell_call_gets_a_worker_after_approval_pauses_its_reply(
         ),
         paths,
     )
+    has_folded_wake = Mock(return_value=True)
+    monkeypatch.setattr("mindroom.history.run_checkpoint.has_folded_wake", has_folded_wake)
     identity = _identity("named-worker-approval")
     args = {"args": ["printf", "approved"], "worker": "build"}
     model = _CheckedModel([_call("run_shell_command", "approved", **args), answer("Done.")])
@@ -296,6 +338,7 @@ async def test_a_named_shell_call_gets_a_worker_after_approval_pauses_its_reply(
             quiet=False,
         )
     assert isinstance(result, CompletedApprovalRun)
+    has_folded_wake.assert_not_called()
     assert len(backend.specs) == 1, [msg.content for msg in model.requests[-1].messages if msg.role == "tool"]
     [spec] = backend.specs
     [(_, request)] = posts
@@ -362,6 +405,7 @@ async def test_deferred_call_through_call_tool_pauses_under_its_real_name(
         "pause_limit",
         "immediate_pause",
         "limit",
+        "model_budget",
         "error",
         "preparation_error",
         "switch_after",
@@ -415,6 +459,8 @@ async def test_approved_run_continues_after_a_same_turn_continuation(  # noqa: C
         ),
         paths,
     )
+    if outcome == "model_budget":
+        config.agents["general"].max_model_calls_per_turn = 2
     identity = _identity("approval-session")
     turns: list[list[ScriptStep]] = [
         _call("calculate", "approved", action="add", a=2, b=3),
@@ -551,6 +597,14 @@ async def test_approved_run_continues_after_a_same_turn_continuation(  # noqa: C
         assert len(model.turns) == (2 if outcome == "preparation_error" else 0)
         return
     result = await resume()
+    if outcome == "model_budget":
+        # One request before pausing and one after resuming leave no room for a fresh continuation attempt.
+        assert isinstance(result, CompletedApprovalRun)
+        assert result.metadata_content[AI_RUN_METADATA_KEY]["status"] == "completed"
+        assert len(model.requests) == 2
+        assert run_ids == []
+        assert executed == ["calculate"]
+        return
     if outcome == "immediate_pause":
         assert isinstance(result, PausedAttempt)
         assert result.continuation_count == 2
@@ -690,19 +744,17 @@ async def test_approval_settlement_preserves_tool_boundary(
     collected = await _collect_agent_continuation(_events(*events), presentation, run_id="run", progress=None)
     trace: list[ToolTraceEntry] = []
     result = await _stream_continuation_turn(
-        _continuation_turn_context(continuation, model_name="default", metadata=None),
+        replace(
+            _continuation_turn_context(continuation, model_name="default", metadata=None),
+            prompt=continuation.request_body,
+            show_tool_calls=presentation.show_tool_calls,
+        ),
         presentation,
-        prompt=continuation.request_body,
         resume=TurnResume(CompletedAttempt(response_text=collected.terminal_content)),
         config=config,
         runtime_paths=paths,
-        knowledge=None,
-        refresh_scheduler=None,
         tool_trace_collector=trace,
-        tool_context=turn_tool_context(config, paths, identity),
         progress=None,
-        system_enrichment_items=(),
-        quiet=False,
         subagent_cost=SubagentCost(),
     )
     assert isinstance(result, CompletedApprovalRun)
@@ -739,19 +791,18 @@ async def _settle_scripted(
     )
     monkeypatch.setattr("mindroom.approval.execution.stream_agent_response", stream)
     return await _stream_continuation_turn(
-        _continuation_turn_context(continuation, model_name="default", metadata=None),
+        replace(
+            _continuation_turn_context(continuation, model_name="default", metadata=None),
+            prompt=continuation.request_body,
+            show_tool_calls=False,
+            allow_no_report_response=quiet,
+        ),
         CollectedStreamPresentation(show_tool_calls=False),
-        prompt=continuation.request_body,
         resume=TurnResume(CompletedAttempt()),
         config=config,
         runtime_paths=paths,
-        knowledge=None,
-        refresh_scheduler=None,
         tool_trace_collector=[],
-        tool_context=turn_tool_context(config, paths, _identity("session")),
         progress=None,
-        system_enrichment_items=(),
-        quiet=quiet,
         subagent_cost=SubagentCost(),
     )
 
@@ -1232,12 +1283,14 @@ async def _approve_add(
     system_enrichment_items: tuple[EnrichmentItem, ...] = (),
     *,
     turn_recorder: TurnRecorder | None = None,
+    request_body: str = "Add them.",
+    continuation: ApprovalContinuation | None = None,
 ) -> CompletedApprovalRun | PausedAttempt:
     """Approve ``paused``'s addition ``call_id`` through a response runner built after the pause, as after a restart.
 
     The runner reads the paused run from storage alone, and resumes with ``system_enrichment_items``.
     """
-    continuation = approval_continuation(
+    continuation = continuation or approval_continuation(
         approval_id=f"approval-{call_id}",
         run_id=paused.run_id,
         session_id=identity.session_id,
@@ -1256,7 +1309,7 @@ async def _approve_add(
                 arguments_digest=approval_arguments_digest({"action": "add", "a": 2, "b": 3}),
             ),
         ),
-        request_body="Add them.",
+        request_body=request_body,
         show_tool_calls=False,
         continuation_count=paused.continuation_count,
     )
@@ -1269,6 +1322,58 @@ async def _approve_add(
         progress=None,
         system_enrichment_items=system_enrichment_items,
         turn_recorder=turn_recorder,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "recovered"),
+    [pytest.param(None, True, id="unavailable"), pytest.param(QUOTA_EXHAUSTED, False, id="quota")],
+)
+async def test_approval_resume_replays_the_approved_tool_only_after_a_recoverable_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    code: str | None,
+    *,
+    recovered: bool,
+) -> None:
+    """A failed resume still raises, but a later request can read safe native history without rerunning the tool."""
+    error = ProviderUnavailable("Provider failed after the approval", provider="Synthetic", code=code)
+
+    async def fail() -> None:
+        raise error
+
+    paths, config = _usage_config(tmp_path)
+    identity = _identity("failed-resume")
+    model = _CheckedModel([_add("approved", 10, 1), [Await(fail)], answer("Done.")])
+    install_model_providers(monkeypatch, {"default": model})
+    paused = await _paused_turn(config, paths, identity, "Add them.", show_tool_calls=False)
+
+    with pytest.raises(ProviderUnavailable) as raised:
+        await _approve_add(tmp_path, config, paths, identity, paused, "approved")
+
+    assert raised.value is error
+    [run] = stored_runs(config, paths, identity.session_id)
+    assert run.run_id == paused.run_id
+    assert run.status is (RunStatus.completed if recovered else RunStatus.error)
+    assert is_recovered_run(run) is recovered
+    [tool] = run.tools or ()
+    assert tool.tool_call_id == "approved"
+    assert isinstance(tool.result, str)
+    assert json.loads(tool.result) == {"operation": "addition", "result": 5}
+    if recovered:
+        assert (run.metadata or {})[MATRIX_RESPONSE_EVENT_ID_METADATA_KEY] == "$waiting"
+        assert run.messages[-1].content == FAILED_TURN_NOTE
+
+    ctx = make_turn_context("general", session_id=identity.session_id, requester_id=identity.requester_id)
+    await ai_response(replace(ctx, prompt="Continue.", execution_identity=identity), paths, config)
+
+    _, resumed, follow_up = model.requests
+    [result] = [message for message in resumed.messages if message.tool_call_id == "approved"]
+    assert result.content == tool.result
+    assert request_call_ids(follow_up) == (["approved"] if recovered else [])
+    assert [message.content for message in follow_up.messages if message.role == "tool"] == (
+        [tool.result] if recovered else []
     )
 
 
@@ -1397,6 +1502,298 @@ async def test_a_fresh_attempt_after_an_approved_run_sends_its_resume_s_system_e
 
 
 @pytest.mark.asyncio
+async def test_cold_approval_rebuild_restores_the_goal_tool_and_loop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reload a paused run and finish its goal with the restored native completion tool."""
+    paths, config = _usage_config(tmp_path)
+    identity = _identity("goal-session")
+    owner = OwnerRun(OwnerRunOption.GOAL, "$goal", objective="Verify the calculation.")
+    prompt = "/goal Add two and three, then verify the result."
+    store = create_session_storage("general", config, paths, execution_identity=identity)
+
+    async def verify_completion_checkpoint() -> None:
+        # A hard restart at the next provider request must not re-enter goal mode.
+        replay = recover_interrupted_turn(
+            store,
+            identity.session_id,
+            HistoryScope(kind="agent", scope_id="general"),
+            {"$goal"},
+            natively=False,
+            owner_run_invocation=owner.invocation,
+        )
+        assert replay.owner_run == replace(owner, fulfilled=True)
+
+    model = _CheckedModel(
+        [
+            _add("approved", 10, 1),
+            answer("Checked the result."),
+            answer("Verified the calculation."),
+            _call("complete_goal", "goal-receipt"),
+            [Await(verify_completion_checkpoint), *answer("Done.")],
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    paused = await _paused_turn(config, paths, identity, prompt, show_tool_calls=False, owner_run=owner)
+    saved = store.get_run(paused.run_id)
+    assert saved is not None
+    assert restore_owner_run(saved) == owner
+
+    result = await _approve_add(tmp_path, config, paths, identity, paused, "approved", request_body=prompt)
+
+    assert isinstance(result, CompletedApprovalRun)
+    assert result.response_text == "Checked the result.\n\nVerified the calculation.\n\nDone."
+    assert len(model.requests) == 5
+    assert all("complete_goal" in {tool.name for tool in request.tools} for request in model.requests[1:])
+    assert GOAL_INSTRUCTIONS in goal_context(model.requests[1].messages)
+    assert owner.objective in goal_context(model.requests[1].messages)
+    third, fourth = model.requests[2:4]
+    for notice in (third.messages[-1], fourth.messages[-2]):
+        assert is_continuation_notice(notice)
+        assert GOAL_CONTINUATION_NOTICE_TEXT in notice.get_content_string()
+    assert fourth.messages[: len(third.messages)] == third.messages
+    assert "step 4" in fourth.messages[-1].get_content_string()
+    assert is_context_gauge_message(fourth.messages[-1])
+    run = store.get_run(paused.run_id)
+    assert run is not None
+    assert restore_owner_run(run) == replace(owner, fulfilled=True)
+    receipt = next(message for message in run.messages if message.tool_call_id == "goal-receipt")
+    assert (receipt.role, receipt.tool_call_error) == ("tool", False)
+
+
+async def _suspend_follow_up(
+    tmp_path: Path,
+    identity: ToolExecutionIdentity,
+    paused: PausedAttempt,
+    *,
+    restarted_prompt: str | None = None,
+) -> ApprovalContinuation:
+    """Journal the approval pause of a job follow-up under its original wake envelope."""
+    runner = unwrap_extracted_collaborator(_bot(tmp_path)._response_runner)
+    request = runner._job_follow_up_request(
+        ConversationKey("general", identity.room_id, identity.thread_id, identity.requester_id, silent=False),
+        "$wake",
+    )
+    if restarted_prompt is not None:
+        request = replace(request, prompt=restarted_prompt, model_prompt=restarted_prompt, follow_up_prompt_folded=True)
+    async with response_span(runner, request, placeholder_event_id="$waiting", show_tool_calls=False):
+        await runner.approvals.suspend_for_approval(
+            paused,
+            request=request,
+            target=request.response_envelope.target,
+            execution_identity=identity,
+            entity_kind="agent",
+            history_scope=runner.deps.state_writer.history_scope(),
+            show_tool_calls=False,
+        )
+    continuation = await runner.deps.approval_store.approval_continuation_for_source("$wake")
+    assert continuation is not None
+    return continuation
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restarted", [False, True], ids=["folded-in-run", "restarted-before-pause"])
+async def test_a_model_switch_after_approval_does_not_repeat_a_folded_wake(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    restarted: bool,
+) -> None:
+    """The approval resumes its stored request, and a fresh model continues without the spent wake."""
+    paths, config = _usage_config(tmp_path)
+    identity = _identity("folded-wake-approval")
+    model = _CheckedModel([_add("approved", 10, 1), _continue_call("continue"), answer("Done.")])
+    install_model_providers(monkeypatch, {"default": model})
+    neutral = "[SYSTEM NOTICE - INTERRUPTED TURN RESUMED] Continue from the compacted history."
+    prompt = neutral if restarted else BACKGROUND_JOBS_FOLLOW_UP_PROMPT
+    paused = await _paused_turn(config, paths, identity, prompt, show_tool_calls=False)
+    continuation = None
+    store = create_session_storage("general", config, paths, identity)
+    session = store.load_session(identity.session_id)
+    assert session is not None
+    if restarted:
+        folded = append_summary(
+            store,
+            session_id=identity.session_id,
+            scope_key=owner_scope(session).key,
+            proof=StoredPrefixProof(based_on=None, covered=()),
+            summary="The job was collected before the restart.",
+            fold=Fold(
+                run=RunRecord(
+                    run_id="before-restart",
+                    session_id=identity.session_id,
+                    agent_id="general",
+                    metadata={MATRIX_EVENT_ID_METADATA_KEY: "$wake"},
+                ),
+                messages=(
+                    Message(
+                        role="user",
+                        content=BACKGROUND_JOBS_FOLLOW_UP_PROMPT,
+                        meta=MessageMeta(runtime_event="wake"),
+                    ),
+                ),
+                member_run_ids=frozenset(),
+            ),
+        )
+        assert folded is not None
+        continuation = await _suspend_follow_up(tmp_path / "suspend", identity, paused, restarted_prompt=neutral)
+        assert continuation.request_body == BACKGROUND_JOBS_FOLLOW_UP_PROMPT
+    else:
+        record = store.get_run(paused.run_id)
+        assert isinstance(record, RunRecord)
+        summary = compaction_summary_message("The job was collected before the approval.", run_local=True)
+        record.messages = [summary if message.role == "user" else message for message in record.messages]
+        assert store.save_run(session, record, record_usage=False) == "written"
+    recorder = TurnRecorder()
+
+    result = await _approve_add(
+        tmp_path,
+        config,
+        paths,
+        identity,
+        paused,
+        "approved",
+        turn_recorder=recorder,
+        request_body=BACKGROUND_JOBS_FOLLOW_UP_PROMPT,
+        continuation=continuation,
+    )
+
+    assert isinstance(result, CompletedApprovalRun)
+    assert result.response_text.endswith("Done.")
+    assert recorder.prompt_folded
+    _, resumed, fresh = model.requests
+    fresh_prompt = fresh.messages[-1].get_content_string()
+    assert "MODEL SWITCH TOOL CALL COMPLETED" in fresh_prompt
+    if not restarted:
+        assert any(message.meta.compaction_summary == "run" for message in resumed.messages)
+    for request in (resumed, fresh):
+        assert all(BACKGROUND_JOBS_FOLLOW_UP_PROMPT not in message.get_content_string() for message in request.messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fold_before_pause", [False, True], ids=["unfolded-wake", "live-fold-before-model-switch"])
+async def test_a_wake_across_a_model_switch_and_approval_is_folded_only_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fold_before_pause: bool,
+) -> None:
+    """A live fold spends the wake before approval; otherwise the fresh attempt can still fold it."""
+    paths, config = _usage_config(tmp_path)
+    config.agents["general"].tools = ["calculator", "thread_model", "compact_context"]
+    config.defaults.compaction = CompactionConfig(model="summary")
+    config.models["default"].context_window = 48_000
+    config.models["alternate"] = ModelConfig(provider="synthetic", id="alternate", context_window=48_000)
+    config.models["summary"] = ModelConfig(provider="synthetic", id="summary", context_window=48_000)
+    identity = _identity("wake-approval")
+    compact = _call("compact_context", "compact")
+    if fold_before_pause:
+        first = _CheckedModel([compact, _continue_call("switch", model_name="alternate"), answer("Done.")])
+        second = _CheckedModel([_add("approved", 10, 1), _continue_call("continue")])
+    else:
+        first = _CheckedModel([_add("approved", 10, 1), _continue_call("continue", model_name="alternate")])
+        second = _CheckedModel([compact, answer("Done.")])
+    install_model_providers(monkeypatch, {"default": first, "alternate": second, "summary": summary_model()})
+    summaries = SummaryCalls()
+    monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", summaries)
+    recorder = TurnRecorder()
+    wake = BACKGROUND_JOBS_FOLLOW_UP_PROMPT
+    with tool_runtime_context(turn_tool_context(config, paths, identity)):
+        paused = await _paused_turn(
+            config,
+            paths,
+            identity,
+            wake,
+            show_tool_calls=False,
+            prompt_meta=MessageMeta(runtime_event="wake"),
+            reply_to_event_id="$wake",
+            sinks=TurnSinks(turn_recorder=recorder),
+        )
+
+    assert recorder.prompt_folded is fold_before_pause
+    continuation = await _suspend_follow_up(tmp_path / "suspend", identity, paused)
+    assert continuation.request_body == wake
+    assert continuation.memory_prompt == wake
+    continuation = replace(
+        continuation,
+        state="claimed",
+        calls=tuple(replace(call, decision=ApprovalDecision.APPROVED) for call in continuation.calls),
+    )
+    result = await _approve_add(tmp_path, config, paths, identity, paused, "approved", continuation=continuation)
+
+    assert isinstance(result, CompletedApprovalRun)
+    assert result.response_text.endswith("Done.")
+    [summary] = summaries.inputs
+    assert wake in summary
+    if not fold_before_pause:
+        [prompt] = [m for m in second.requests[0].messages if "MODEL SWITCH" in m.get_content_string()]
+        assert prompt.meta.runtime_event == "wake"
+    final = (first if fold_before_pause else second).requests[-1]
+    assert all(wake not in message.get_content_string() for message in final.messages)
+
+
+@pytest.mark.asyncio
+async def test_a_model_switch_after_an_approval_fold_keeps_the_new_blocker_on_empty_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A fresh notices scope reads a different blocker once; the prior attempt's fold cannot dispose of it."""
+    paths, config = _usage_config(tmp_path)
+    config.agents["general"].tools = ["calculator", "thread_model", "compact_context"]
+    config.defaults.compaction = CompactionConfig(model="summary")
+    config.models["default"].context_window = 48_000
+    config.models["alternate"] = ModelConfig(provider="synthetic", id="alternate", context_window=48_000)
+    config.models["summary"] = ModelConfig(provider="synthetic", id="summary", context_window=48_000)
+    identity = _identity("approval-handoff")
+    default = _CheckedModel(
+        [
+            _add("approved", 10, 1),
+            _call("compact_context", "compact"),
+            _continue_call("switch", model_name="alternate"),
+        ],
+    )
+    alternate = _CheckedModel([answer(""), answer("Done.")])
+    install_model_providers(monkeypatch, {"default": default, "alternate": alternate, "summary": summary_model()})
+    summaries = SummaryCalls()
+    monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", summaries)
+    first, second = "Blocker A: choose a report.", "Blocker B: choose a destination."
+    paused = await _paused_turn(config, paths, identity, "Add them.", show_tool_calls=False)
+    store = create_session_storage("general", config, paths, identity)
+    session, record = store.load_session(identity.session_id), store.get_run(paused.run_id)
+    assert session is not None
+    assert isinstance(record, RunRecord)
+    # The paused request already delivered A, which the resumed model folds before switching.
+    prompt_index = next(index for index, message in enumerate(record.messages) if message.role == "user")
+    record.messages.insert(
+        prompt_index + 1,
+        Message(role="user", content=first, is_turn_context=True, meta=MessageMeta(runtime_event="handoff")),
+    )
+    assert store.save_run(session, record, record_usage=False) == "written"
+    unread = [second]
+
+    async def read_and_acknowledge_blocker(notices: JobNotices, *, split_blockers: bool = False) -> list[str]:
+        # A parent-channel read consumes B once, when the new model opens a fresh notices scope.
+        return [unread.pop(0)] if split_blockers and notices.started and unread else []
+
+    monkeypatch.setattr("mindroom.tool_jobs.notices._unnoticed_notice", read_and_acknowledge_blocker)
+    config.background_tool_jobs.enabled = True
+    result = await _approve_add(tmp_path, config, paths, identity, paused, "approved", turn_recorder=TurnRecorder())
+
+    assert isinstance(result, CompletedApprovalRun)
+    assert result.response_text.endswith("Done.")
+    [summary] = summaries.inputs
+    assert first in summary
+    assert second not in summary
+    switched, retry = alternate.requests
+    for request in (switched, retry):
+        handoffs = [m.get_content_string() for m in request.messages if m.meta.runtime_event == "handoff"]
+        [handoff] = handoffs
+        assert second in handoff
+        assert first not in handoff
+    assert not unread
+
+
+@pytest.mark.asyncio
 async def test_a_resume_leaves_its_conversation_s_memory_copy_s_idle_time_alone(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1443,7 +1840,7 @@ async def test_a_resume_leaves_its_conversation_s_memory_copy_s_idle_time_alone(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("before", ["empty_retry", "model_switch"])
-@pytest.mark.parametrize("after", ["answered", "continued"])
+@pytest.mark.parametrize("after", ["answered", "continued", "continued-with-incomplete-pause"])
 async def test_an_approved_reply_publishes_the_usage_of_the_attempt_its_turn_spent_before_the_pause(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1464,7 +1861,7 @@ async def test_an_approved_reply_publishes_the_usage_of_the_attempt_its_turn_spe
         else _continue_call("spent", usage(100, 5), model_name="alternate")
     )
     resumed = [answer("Done.", usage(30, 3))]
-    if after == "continued":
+    if after != "answered":
         resumed = [_continue_call("continue", usage(20, 2)), *resumed]
     model = pipeline_provider(_CheckedModel([spent, _add("approved", 10, 1), *resumed]))
     install_model_providers(monkeypatch, {"default": model, "alternate": model})
@@ -1472,14 +1869,40 @@ async def test_an_approved_reply_publishes_the_usage_of_the_attempt_its_turn_spe
     with tool_runtime_context(turn_tool_context(config, paths, identity)):
         paused = await _paused_turn(config, paths, identity, "Add them.", show_tool_calls=False)
     storage = create_session_storage("general", config, paths, execution_identity=identity)
+    if after == "continued-with-incomplete-pause":
+        assert storage.patch_run_metadata(paused.session_id, paused.run_id, {PROVIDER_CALLS_INCOMPLETE: True})
     persisted = storage.get_run(paused.run_id)
-    assert persisted is not None
+    assert isinstance(persisted, RunRecord)
     [pre_pause] = persisted.provider_calls
     [spent_id] = prior_usage_by_run(persisted.metadata)
     [snapshot] = usage_rows(storage, spent_id)
     [earlier] = provider_calls_from_dicts(snapshot["provider_calls"]) or ()
+    predecessors = [earlier.provider_attempt_id]
     if before == "empty_retry":
         assert storage.get_run(spent_id) is None  # The empty run survives only in the ledger.
+        # A recovered interruption with no usage is linked by the continued IDs, not the billed-usage map.
+        session = storage.load_session(paused.session_id)
+        assert session is not None
+        interrupted = replace(
+            earlier,
+            provider_attempt_id="interrupted",
+            run_id="stopped",
+            started_at=earlier.started_at - 1,
+            tokens=None,
+            outcome="interrupted",
+        )
+        storage.save_run(
+            session,
+            RunRecord(
+                run_id="stopped",
+                session_id=paused.session_id,
+                status=RunStatus.cancelled,
+                provider_calls=[interrupted],
+            ),
+            record_usage=True,
+        )
+        assert storage.patch_run_metadata(paused.session_id, paused.run_id, {CONTINUED_RUNS_METADATA_KEY: ["stopped"]})
+        predecessors.insert(0, interrupted.provider_attempt_id)
 
     telemetry = TurnTelemetry(config, "default", None)
     result = await _approve_add(
@@ -1496,10 +1919,13 @@ async def test_an_approved_reply_publishes_the_usage_of_the_attempt_its_turn_spe
     assert _published_tokens(result) == counted_total(storage, identity.session_id)
     assert telemetry.run is not None
     attempt_ids = [call.provider_attempt_id for call in telemetry.run.provider_calls]
-    assert attempt_ids[:2] == [earlier.provider_attempt_id, pre_pause.provider_attempt_id]
-    assert len(attempt_ids) == len(set(attempt_ids)) == 2 + len(resumed)
+    assert attempt_ids[: len(predecessors) + 1] == [*predecessors, pre_pause.provider_attempt_id]
+    assert len(attempt_ids) == len(set(attempt_ids)) == len(predecessors) + 1 + len(resumed)
     for record in storage.list_runs(identity.session_id):
         assert all(call.run_id == record.run_id for call in record.provider_calls)
+    if after == "continued-with-incomplete-pause":
+        [replacement] = usage_rows(storage, telemetry.run.run_id)
+        assert decode_provider_calls(replacement).complete
 
 
 @pytest.mark.asyncio
@@ -1724,7 +2150,6 @@ async def test_fresh_attempt_pause_publishes_its_progress_before_returning_the_p
     """A fresh model attempt after approval streams its text, then hands its pause back with that presentation."""
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "storage")
     config = Config.model_validate({"agents": {"general": {"display_name": "General", "tools": []}}})
-    identity = _identity("session")
     continuation = approval_continuation(
         approval_id="approval-fresh-pause",
         run_id="run-saved",
@@ -1755,19 +2180,17 @@ async def test_fresh_attempt_pause_publishes_its_progress_before_returning_the_p
         published.append(chunk.content)
 
     result = await _stream_continuation_turn(
-        _continuation_turn_context(continuation, model_name="default", metadata=None),
+        replace(
+            _continuation_turn_context(continuation, model_name="default", metadata=None),
+            prompt=continuation.request_body,
+            show_tool_calls=True,
+        ),
         CollectedStreamPresentation(show_tool_calls=True, response_text="Checked."),
-        prompt=continuation.request_body,
         resume=TurnResume(CompletedAttempt()),
         config=config,
         runtime_paths=paths,
-        knowledge=None,
-        refresh_scheduler=None,
         tool_trace_collector=[],
-        tool_context=turn_tool_context(config, paths, identity),
         progress=progress,
-        system_enrichment_items=(),
-        quiet=False,
         subagent_cost=SubagentCost(),
     )
 

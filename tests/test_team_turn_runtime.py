@@ -12,7 +12,6 @@ record after the loop stored its own terminal record.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import re
 import threading
@@ -27,28 +26,24 @@ from structlog.testing import capture_logs
 
 from mindroom import ai_runtime, loop_hooks, response_turn
 from mindroom.agent_loop.model_loop import LoopHooks
+from mindroom.agent_loop.tools import MAX_CONSECUTIVE_TOOL_FAILURES
 from mindroom.approval.manager import get_approval_store
-from mindroom.approval.receipt import build_approval_receipt
+from mindroom.approval.receipt import _build_approval_receipt
 from mindroom.approval.receipt_readers import approval_receipt_context
 from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.coalescing.batch import CoalescingKey, RequesterCoalescingOwner, build_prepared_turn
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.main import Config
-from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.delegation.state import DelegationState, child_execution_identity
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, ScheduledHistoryBudget
-from mindroom.event_journal import ApprovalDecision
-from mindroom.history.interrupted_replay import _render_interrupted_replay_content
+from mindroom.event_journal.approval_calls import ApprovalDecision
+from mindroom.history.interrupted_replay import _render_interrupted_replay_content, persist_interrupted_replay_snapshot
+from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.storage import read_scope_seen_event_ids
-from mindroom.hooks import (
-    EVENT_TOOL_BEFORE_CALL,
-    EnrichmentItem,
-    HookBindings,
-    HookRegistry,
-    MessageEnvelope,
-    ToolBeforeCallContext,
-    hook,
-)
+from mindroom.hooks.context import HookBindings, MessageEnvelope, ToolBeforeCallContext
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL, EnrichmentItem
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.messages import Message, system_text
 from mindroom.llm.provider import ModelRequest, NativeCompactionReplay, TextDelta, TurnCompleted, UsageReported
@@ -59,27 +54,28 @@ from mindroom.message_target import MessageTarget
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import ResponseSources
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt, ResponsePausedForApproval
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.teams import leader as leader_module
 from mindroom.teams.members import _as_member
 from mindroom.teams.presentation import NO_TEAM_RESPONSE
+from mindroom.teams.runtime import run_team
 from mindroom.teams.spec import TeamMode
+from mindroom.tool_jobs.consumption import finalize_consumption as consumption_finalize_consumption
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.resources import execution_resources
-from mindroom.tool_jobs.runtime import register_background_runtime
+from mindroom.tool_jobs.runtime import call_job_id, register_background_runtime
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.call_record import recording_tool_calls
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.declarations import ToolCategory, ToolFileAccess, ToolManagedInitArg
 from mindroom.tool_system.events import FailedReply, StructuredStreamChunk, tool_markers_in_text
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.registration import register_tool_with_metadata
-from mindroom.tool_system.runtime_context import (
-    current_execution_identity,
-    detached_tool_scope,
-    get_tool_runtime_context,
-)
+from mindroom.tool_system.runtime_context import current_execution_identity, detached_tool_scope
 from mindroom.tool_system.tool_function import ToolFunction
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from mindroom.turn_record import SourceDisposition
 from tests.agent_tool_helpers import UnansweredCallTools
 from tests.ai_user_id_helpers import _install_inert_post_response_effects
 from tests.approval_continuation_helpers import (
@@ -90,27 +86,18 @@ from tests.approval_continuation_helpers import (
     request_call_ids,
 )
 from tests.bot_helpers import make_test_agent_bot, unique_room_send_responses
-from tests.conftest import (
-    GENERATION_PROBE_TOOL,
-    TEST_PASSWORD,
-    handle_card_response_for_test,
-    initialize_approval_store_for_test,
-    install_model_providers,
-    install_runtime_journal_support,
-    make_matrix_client_mock,
-    make_pending_event,
-    make_visible_message,
-    message_origin,
-    patch_response_runner_module,
-    publish_test_plugins,
-    test_runtime_paths,
-    write_generation_probe_plugin,
-)
 from tests.delegation_helpers import _saved_approval_calls
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
 from tests.response_attempt_helpers import install_direct_response_admission
+from tests.runtime_fixture_helpers import make_matrix_client_mock, test_runtime_paths
 from tests.scripted_agent_helpers import registered_toolkit
+from tests.support.approvals import handle_card_response_for_test, initialize_approval_store_for_test
+from tests.support.common import TEST_PASSWORD
+from tests.support.plugins import GENERATION_PROBE_TOOL, publish_test_plugins, write_generation_probe_plugin
+from tests.support.turn_deps import install_runtime_journal_support
+from tests.support.turn_inputs import make_pending_event, message_origin
+from tests.support.turn_mocks import install_model_providers, make_visible_message, patch_response_runner_module
 from tests.team_turn_helpers import (
     EVENT_ID,
     PROBE_TOOL,
@@ -140,7 +127,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.bot import AgentBot
-    from mindroom.event_journal import ApprovalCall, MatrixDelivery
+    from mindroom.event_journal.approval_calls import ApprovalCall
+    from mindroom.event_journal.models import MatrixDelivery
     from mindroom.teams.envelope import TeamStreamChunk
     from mindroom.tool_jobs.runtime import BackgroundJob
     from mindroom.tool_system.events import ToolTraceEntry
@@ -153,6 +141,89 @@ _TOUCH_NEEDS_APPROVAL = [ApprovalRuleConfig(match="touch", action="require_appro
 
 # Every test registers the members' probe toolkit.
 pytestmark = pytest.mark.usefixtures("squad_probe")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("member_limit", [1, 2])
+async def test_team_leader_and_member_have_separate_model_budgets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    member_limit: int,
+) -> None:
+    """The leader stops after delegating, and the member applies its independent limit."""
+    team = squad_turn(
+        tmp_path,
+        monkeypatch,
+        leader=[delegate("delegate", "writer", "Report")],
+        writer=[calls(tool_call("touch", "touch", label="a"), content="Starting."), answer("Member answer.")],
+    )
+    team.config.teams["squad"].max_model_calls_per_turn = 1
+    team.config.agents["writer"].max_model_calls_per_turn = member_limit
+
+    with capture_logs() as logs:
+        chunks = await team.stream(show_tool_calls=False)
+
+    assert "Starting." in rendered(chunks[-1])
+    assert ("Member answer." in rendered(chunks[-1])) == (member_limit == 2)
+    record, [member] = team.stored_runs()
+    assert record.status is member.status is RunStatus.completed
+    assert (record.model_calls, member.model_calls) == (1, member_limit)
+    assert ProbeToolkit.calls == ["a"]
+    warnings = {(entry["entity"], entry["calls"]) for entry in logs if entry["event"] == "model_call_limit_reached"}
+    assert warnings == ({("squad", 1), ("writer", 1)} if member_limit == 1 else {("squad", 1)})
+
+
+@pytest.mark.asyncio
+async def test_team_model_budget_prevents_an_empty_reply_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An empty leader reply at the model-call cap stores the prompt and ends cleanly."""
+    team = squad_turn(tmp_path, monkeypatch, leader=[answer("")])
+    team.config.teams["squad"].max_model_calls_per_turn = 1
+
+    assert await team.stream(show_tool_calls=False) == []
+
+    record, members = team.stored_runs()
+    assert record.status is RunStatus.completed
+    assert record.model_calls == 1
+    assert any(message.role == "user" for message in record.messages)
+    assert all(message.role != "assistant" for message in record.messages)
+    assert not members
+    assert team.recorder.outcome == "completed"
+
+
+@pytest.mark.asyncio
+async def test_approval_resume_counts_requests_the_team_and_member_started_before_pausing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A restored approval runs its decided tool but does not reset either model budget."""
+    team = squad_turn(
+        tmp_path,
+        monkeypatch,
+        leader=[delegate("delegate", "checker", "Touch it")],
+        checker=[calls(tool_call("touch", "call-touch", label="dangerous"), content="I will touch it.")],
+        approval_rules=_TOUCH_NEEDS_APPROVAL,
+    )
+    team.config.teams["squad"].max_model_calls_per_turn = 1
+    team.config.agents["checker"].max_model_calls_per_turn = 1
+    with pytest.raises(ResponsePausedForApproval) as raised:
+        await team.stream(show_tool_calls=False)
+    assert ProbeToolkit.calls == []
+
+    result = await team.resume(
+        raised.value.paused,
+        approved=True,
+        approvals=(member_approval("call-touch", "dangerous"),),
+    )
+
+    assert isinstance(result, CompletedApprovalRun)
+    assert ProbeToolkit.calls == ["dangerous"]
+    record, [member] = team.stored_runs()
+    assert record.status is member.status is RunStatus.completed
+    assert (record.model_calls, member.model_calls) == (1, 1)
+    assert len(team.models["default"].requests) == len(team.models["checker-model"].requests) == 1
 
 
 @pytest.mark.asyncio
@@ -653,8 +724,7 @@ def _assert_member_touch_job(team: TeamTurn, job: BackgroundJob, *, agent_name: 
     # The member's run ID is random, so the ID is pinned as the hash of the pinned owner with the member's run.
     _, [member] = team.stored_runs()
     assert (job.adapter["run_id"], job.adapter["tool_call_id"]) == (member.run_id, "call-touch")
-    hashed = {"owner": owner, "run_id": member.run_id, "tool_call_id": "call-touch"}
-    assert job.job_id == hashlib.sha256(json.dumps(hashed, sort_keys=True).encode()).hexdigest()
+    assert job.job_id == call_job_id(job.owner, member.run_id, "call-touch")
 
 
 @pytest.mark.asyncio
@@ -912,8 +982,8 @@ async def test_the_leader_runs_with_compaction_bound_to_the_team_scope(
     captured: dict[str, Any] = {}
     # Every member's hooks come from the same builder; the leader's compaction is the one built for the team.
     compactions: list[dict[str, Any]] = []
-    real_run_team = leader_module.run_team
-    real_compaction_hook = loop_hooks.mid_turn_compaction_hook
+    real_run_team = run_team
+    real_compaction_hook = mid_turn_compaction_hook
 
     def capture_run_team(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
         captured["hooks"] = kwargs["hooks"]
@@ -970,7 +1040,7 @@ async def test_approved_team_member_shell_reaches_its_named_worker(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The team resumes the persisted member shell call before running its follow-up."""
-    from mindroom.event_journal import ApprovalCall, approval_arguments_digest  # noqa: PLC0415
+    from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest  # noqa: PLC0415
     from mindroom.workers import named  # noqa: PLC0415
     from mindroom.workers.runtime import idle_worker_cleanup_owner  # noqa: PLC0415
     from tests.test_named_workers import (  # noqa: PLC0415
@@ -1014,7 +1084,10 @@ async def test_approved_team_member_shell_reaches_its_named_worker(
             await team.stream(show_tool_calls=False)
         assert posts == []
         paused = raised.value.paused
-        assert paused.toolkit_owners == {("checker", "run_shell_command"): "shell"}
+        assert paused.toolkit_owners == {
+            ("checker", "run_shell_command"): "shell",
+            ("checker", "read_tool_output"): "read_tool_output",
+        }
         call = ApprovalCall(
             tool_call_id="call-shell",
             tool_name="run_shell_command",
@@ -1326,7 +1399,7 @@ async def test_an_approval_resume_sends_the_receipt_to_the_member_and_the_leader
     team.models["writer-model"] = ScriptedModel([answer("Polished.")])
     call = member_approval("call-touch", "dangerous")
     decided = (replace(call, decision=ApprovalDecision.APPROVED, human_approval_required=True),)
-    receipt = build_approval_receipt(decided)
+    receipt = _build_approval_receipt(decided)
 
     with approval_receipt_context(decided, run_id=raised.paused.run_id):
         await team.resume(raised.paused, approved=True, approvals=(call,))
@@ -1413,7 +1486,7 @@ async def test_an_approval_resume_repeats_the_request_the_leader_and_the_member_
             "tool",
             "user",
         ], model
-        assert receipts(resumed) == [build_approval_receipt(decided)], model
+        assert receipts(resumed) == [_build_approval_receipt(decided)], model
     assert [len(receipts(request)) for request in team.models["default"].requests] == [1, 1]
 
 
@@ -1451,7 +1524,7 @@ async def test_a_member_continued_after_its_own_delegation_in_an_approval_resume
     team.models["helper-model"] = ScriptedModel([answer("Helper found it.")])
     call = member_approval("call-touch", "dangerous")
     decided = (replace(call, decision=ApprovalDecision.APPROVED, human_approval_required=True),)
-    receipt = build_approval_receipt(decided)
+    receipt = _build_approval_receipt(decided)
 
     with approval_receipt_context(decided, run_id=paused.run_id):
         result = await team.resume(paused, approved=True, approvals=(call,))
@@ -1485,7 +1558,7 @@ async def test_each_approval_of_a_chained_team_approval_reaches_the_runs_it_resu
     )
     approvals = (member_approval("call-touch", "dangerous"), member_approval("call-touch-2", "again"))
     receipts = tuple(
-        build_approval_receipt((replace(call, decision=ApprovalDecision.APPROVED, human_approval_required=True),))
+        _build_approval_receipt((replace(call, decision=ApprovalDecision.APPROVED, human_approval_required=True),))
         for call in approvals
     )
 
@@ -2425,13 +2498,16 @@ async def test_two_members_delegations_under_one_call_id_each_run_once_and_the_t
         answers[child.caller_agent_name] = str(helper_run.content)
     assert sorted(answers.values()) == ["Helper one.", "Helper two."]
     # The driver's events about each member's call land in that member's slot, each call finished with its child.
-    assert sorted(
-        (entry.member_id or "", entry.type, (entry.result_preview or "").partition("\n")[0])
-        for entry in chunks[-1].tool_trace or []
-        if entry.tool_name == "run_subagent"
-    ) == [
-        ("checker", "tool_call_completed", answers["checker"]),
-        ("writer", "tool_call_completed", answers["writer"]),
+    completed = []
+    for entry in chunks[-1].tool_trace or []:
+        if entry.tool_name != "run_subagent":
+            continue
+        assert entry.result_preview is not None
+        envelope = json.loads(entry.result_preview)
+        completed.append((entry.member_id or "", entry.type, envelope["runtime"]["status"], envelope["result"]))
+    assert sorted(completed) == [
+        ("checker", "tool_call_completed", "completed", answers["checker"]),
+        ("writer", "tool_call_completed", "completed", answers["writer"]),
     ]
 
 
@@ -3067,7 +3143,7 @@ async def test_a_team_turn_stopped_after_its_run_ended_records_the_finished_docu
     The checker failed before any text and shows its error, which the document added once the team run ended.
     """
     finishing = asyncio.Event()
-    finalize_consumption = response_turn.finalize_consumption
+    finalize_consumption = consumption_finalize_consumption
 
     async def stop_once_the_run_ended() -> None:
         if not finishing.is_set():
@@ -3314,7 +3390,7 @@ async def test_the_driver_writes_the_interrupted_record_after_the_loop_stored_th
     )
     runner = _team_bot(team)._response_runner
     statuses_when_interrupted_record_written: list[RunStatus | None] = []
-    original = response_turn.persist_interrupted_replay_snapshot
+    original = persist_interrupted_replay_snapshot
 
     def spy(**kwargs: Any) -> None:  # noqa: ANN401
         stored = team.storage.get_run(kwargs["run_id"])
@@ -3385,7 +3461,7 @@ async def test_a_stopped_team_turn_cancelled_again_while_its_record_is_stored_en
     team = squad_turn(tmp_path, monkeypatch, leader=_leader_writing_then_waiting(working))
     storing = threading.Event()
     release = threading.Event()
-    original = response_turn.persist_interrupted_replay_snapshot
+    original = persist_interrupted_replay_snapshot
 
     def slow_store(**kwargs: Any) -> None:  # noqa: ANN401
         storing.set()
@@ -3477,6 +3553,85 @@ def _shown(bot: AgentBot) -> str:
     content = bot.client.room_send.await_args_list[-1].kwargs["content"]
     shown = content.get("m.new_content", content)
     return str(tool_markers_in_text(shown)["body"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stop", "reason"),
+    [("max_tool_calls", "step_limit"), ("output_limit", "budget_limit"), ("failing_tool", "step_limit")],
+)
+async def test_team_goal_pauses_on_leader_stop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stop: str,
+    reason: str,
+) -> None:
+    """The team leader's stop must reach the bound goal, even when the reply has visible prose."""
+    if stop == "failing_tool":
+        turns = [
+            calls(tool_call("wait_goal", f"wait-{i}", reason="")) for i in range(MAX_CONSECUTIVE_TOOL_FAILURES + 2)
+        ]
+    elif stop == "output_limit":
+        turns = [[TurnCompleted(message=Message(role="assistant", content="Partial"), stop_reason="output_limit")]]
+    else:
+        turns = [answer("Still working.") for _ in range(3)]
+    team = squad_turn(
+        tmp_path,
+        monkeypatch,
+        leader=turns,
+        max_tool_calls_per_turn=1 if stop == "max_tool_calls" else None,
+    )
+    bot = _team_bot(team)
+    await bot._response_runner.generate_team_response_helper(
+        replace(_request("/goal Investigate"), disposition=SourceDisposition.GOAL),
+        member_names=team.member_names,
+        team_mode="coordinate",
+    )
+    leader, _ = team.stored_runs()
+    assert leader.loop_stop_reason == stop
+    goal = await bot.journal_principal().goals.get(ROOM_ID, THREAD_ID)
+    assert goal
+    assert (goal.status, goal.reason) == ("paused", reason)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["step_limit", "budget_limit"])
+@pytest.mark.parametrize("approval", [False, True])
+async def test_team_goal_pauses_at_limit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reason: str,
+    *,
+    approval: bool,
+) -> None:
+    """The leader's last step pauses the goal even if it can still return partial prose."""
+    team = squad_turn(
+        tmp_path,
+        monkeypatch,
+        leader=[delegate("delegate", "checker", "Touch it"), answer("Partial")],
+        checker=[calls(tool_call("touch", "call-touch", label="dangerous")), answer("Touched.")],
+        approval_rules=_TOUCH_NEEDS_APPROVAL if approval else [],
+    )
+    if reason == "step_limit":
+        team.config.teams["squad"].max_tool_calls_per_turn = 1
+    else:
+        team.config.teams["squad"].max_model_calls_per_turn = 1
+    async with _approving_team_bot(team, streaming=False) as (bot, cards):
+        await bot._response_runner.generate_team_response_helper(
+            replace(_request("/goal Investigate"), disposition=SourceDisposition.GOAL),
+            member_names=team.member_names,
+            team_mode="coordinate",
+        )
+        assert len(cards) == int(approval)
+        if approval:
+            await _approve(bot, "$card-1")
+    leader, [member] = team.stored_runs()
+    assert member.loop_stop_reason is None
+    if reason == "step_limit":
+        assert leader.content == "Partial"
+    goal = await bot.journal_principal().goals.get(ROOM_ID, THREAD_ID)
+    assert goal
+    assert (goal.status, goal.reason, goal.consecutive_empty_replies) == ("paused", reason, 0)
 
 
 @pytest.mark.asyncio

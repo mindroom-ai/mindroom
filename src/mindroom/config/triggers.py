@@ -10,7 +10,18 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from mindroom.config.legacy_fields import retired_tool_message
 from mindroom.config.schema_hints import dashboard_hint
+
+__all__ = [
+    "EVENT_SOURCE_ID_PATTERN",
+    "Ed25519EventSourceConfig",
+    "ExternalEventSourceConfig",
+    "GitHubEventSourceConfig",
+    "HmacEventSourceConfig",
+    "TriggersConfig",
+    "normalize_ed25519_public_key",
+]
 
 _ENV_VAR_NAME_PATTERN = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 _GITHUB_REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -197,6 +208,7 @@ class GitHubEventSourceConfig(BaseModel):
             "issue_comment",
             "check_run",
             "check_suite",
+            "workflow_run",
             "release",
             "issues",
             "push",
@@ -443,6 +455,12 @@ class TriggersConfig(BaseModel):
         le=1000,
         description="Maximum trigger records one owner may create",
     )
+    callback_ttl_seconds: int = Field(
+        default=86400,
+        ge=60,
+        le=30 * 86400,
+        description="Default lifetime in seconds for single-use agent callbacks",
+    )
     admin_users: list[str] = Field(
         default_factory=list,
         description="Matrix users allowed to manage external triggers for other owners",
@@ -452,7 +470,7 @@ class TriggersConfig(BaseModel):
         default=50,
         ge=1,
         le=1000,
-        description="Maximum reactive trigger records one owner may create",
+        description="Maximum active (enabled, unexpired) reactive triggers per owner; terminal and expired rules are pruned automatically",
     )
     max_fires_per_hour: int = Field(
         default=60,
@@ -499,12 +517,14 @@ class TriggersConfig(BaseModel):
     @field_validator("script_check_allowed_tools")
     @classmethod
     def validate_script_check_allowed_tools(cls, values: list[str] | None) -> list[str] | None:
-        """Require non-empty stripped toolkit names when script_check_allowed_tools is set."""
-        return (
-            None
-            if values is None
-            else _validate_non_empty_list_items(values, field_name="script_check_allowed_tools entry")
-        )
+        """Require non-empty stripped toolkit names and reject retired toolkits."""
+        if values is None:
+            return None
+        names = _validate_non_empty_list_items(values, field_name="script_check_allowed_tools entry")
+        for name in names:
+            if guidance := retired_tool_message(name):
+                raise ValueError(guidance)
+        return names
 
     @field_validator("event_sources")
     @classmethod

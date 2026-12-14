@@ -18,38 +18,38 @@ from uuid import uuid4
 
 from mindroom import agents, ai
 from mindroom.agent_loop.build import prompt_for_turn
-from mindroom.agent_loop.prompt import MARKDOWN_OUTPUT_FORMAT, MATRIX_MARKDOWN_OUTPUT_FORMAT
+from mindroom.agent_loop.prompt import _MATRIX_MARKDOWN_OUTPUT_FORMAT, MARKDOWN_OUTPUT_FORMAT
 from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import RunContext, UnstoredSession
 from mindroom.ai import ai_response
-from mindroom.ai_run_metadata import with_prior_usage
 from mindroom.approval.execution import AgentApprovalExecution
 from mindroom.approval.resume import ResumeRunner
 from mindroom.config.main import Config
-from mindroom.constants import CONTINUED_RUNS_METADATA_KEY, resolve_runtime_paths
+from mindroom.constants import resolve_runtime_paths
 from mindroom.delegation.cost import (
-    carried_receipts,
-    receipts_metadata,
+    SubagentCost,
+    carried_subagent_cost,
+    descendant_receipts,
     receive_subagent_cost,
-    received_subagent_cost_usd,
 )
 from mindroom.delegation.execution import delegation_call_job
 from mindroom.delegation.state import DelegationExecutor
-from mindroom.event_journal import ApprovalCall, approval_arguments_digest
+from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
 from mindroom.history.session_context import create_scope_session_storage
 from mindroom.history.storage import new_scope_session
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import HookBindings
+from mindroom.hooks.context import HookBindings
 from mindroom.knowledge.utils import KnowledgeAccessSupport
 from mindroom.llm.events import RunFinished
 from mindroom.llm.messages import Message as OwnedMessage
 from mindroom.llm.runs import RunRecord, RunStatus
-from mindroom.memory import MemoryPromptParts
+from mindroom.memory.functions import MemoryPromptParts
 from mindroom.message_target import MessageTarget
 from mindroom.providers import registry as provider_registry
 from mindroom.response_runner import _paused_with_committed_presentation
 from mindroom.response_turn import PausedAnswer, ResponsePausedForApproval, TurnSinks
+from mindroom.run_metadata_keys import CONTINUED_RUNS_METADATA_KEY
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.store import persist_to
@@ -57,15 +57,18 @@ from mindroom.teams.envelope import TeamTurnSpec
 from mindroom.teams.resume import continue_paused_team_run
 from mindroom.teams.spec import TeamMode
 from mindroom.tool_system.authoring import Toolkit
-from mindroom.tool_system.invocation import current_tool_call
+from mindroom.tool_system.context_scope import current_tool_call
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.tool_function import ToolOutcome
+from mindroom.usage.turn import with_prior_usage
 from tests.agent_tool_helpers import UnansweredCallTools
 from tests.ai_user_id_helpers import team_orchestrator
 from tests.approval_continuation_helpers import approval_continuation, decided_calls
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import make_conversation_reader_mock, make_relation_lookup, make_turn_context
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
 from tests.scripted_agent_helpers import registered_toolkit
+from tests.support.turn_mocks import make_turn_context
 from tests.team_turn_helpers import collect_team_reply
 from tests.turn_model_helpers import team_member_models, turn_model
 
@@ -76,10 +79,11 @@ if TYPE_CHECKING:
     import pytest
 
     from mindroom.config.agent import AgentConfig
+    from mindroom.config.ai_policy import AIPurpose
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.state import DelegationState
     from mindroom.history.run_checkpoint import InterruptedTurn
-    from mindroom.hooks import HookRegistry
+    from mindroom.hooks.registry import HookRegistry
     from mindroom.llm.provider import ModelProvider
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.response_turn import CompletedApprovalRun, PausedAttempt
@@ -99,6 +103,14 @@ def default_delegation_executor() -> DelegationExecutor:
     )
 
 
+def direct_failure_text(result: object) -> str:
+    """Assert a direct call marked its result as a tool failure and return the model-facing error text."""
+    assert isinstance(result, ToolOutcome)
+    assert result.is_error
+    assert result.counts_as_tool_failure
+    return result.content
+
+
 def _runtime_paths(storage_path: Path) -> RuntimePaths:
     """Create explicit runtime paths for delegate-tool agent creation tests."""
     return resolve_runtime_paths(
@@ -115,7 +127,8 @@ def replay_run_metadata(turn: InterruptedTurn, jobs: Mapping[str, str | None]) -
     """
     if not turn.attempts:
         return {}
-    received = receipts_metadata(carried_receipts(turn.ran, jobs))
+    cost = SubagentCost.from_metadata(*turn.ran.values())
+    received = carried_subagent_cost(turn.ran, jobs, cost).to_metadata()
     return with_prior_usage({CONTINUED_RUNS_METADATA_KEY: turn.attempts, **received}, turn.usage) or {}
 
 
@@ -186,6 +199,7 @@ def turn_tool_context(
 class ScriptedAgents:
     """One scripted model per agent, handed to ``create_agent`` for the agent its execution identity names.
 
+    An explicitly scripted model alias takes precedence over identity, except for the shared chat default.
     ``by_session`` serves a model by the identity's session first, for an agent that delegates to itself.
     ``team`` leads every configured team's reply; ``built_models`` names the model each agent build asked for.
     """
@@ -198,6 +212,7 @@ class ScriptedAgents:
     def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Serve the scripted models from the seam every configured model builds at."""
         monkeypatch.setattr(provider_registry, "build_model_provider", self._build)
+        monkeypatch.setattr(provider_registry, "build_single_model_provider", self._build)
 
     def _build(
         self,
@@ -206,12 +221,19 @@ class ScriptedAgents:
         model_name: str = "default",
         *,
         execution_identity: ToolExecutionIdentity | None = None,
+        purpose: AIPurpose = "chat",
     ) -> ModelProvider:
+        use_named_model = model_name in self.models and (model_name != "default" or purpose != "chat")
         # A team leader builds with the team's identity; each agent builds with its own.
-        if self.team is not None and execution_identity is not None and execution_identity.agent_name in config.teams:
+        if (
+            not use_named_model
+            and self.team is not None
+            and execution_identity is not None
+            and execution_identity.agent_name in config.teams
+        ):
             return self.team
         self.built_models.append(model_name)
-        if execution_identity is None:
+        if use_named_model or execution_identity is None:
             return self.models[model_name]
         if (session := execution_identity.session_id) is not None and session in self.by_session:
             return self.by_session[session]
@@ -239,7 +261,7 @@ def system_prompts(model: ScriptedModel) -> list[str]:
 
 _RUNTIME_SECTION_MARKERS = (
     "\n\n<your_role>",
-    f"\n\n{MATRIX_MARKDOWN_OUTPUT_FORMAT}",
+    f"\n\n{_MATRIX_MARKDOWN_OUTPUT_FORMAT}",
     f"\n\n{MARKDOWN_OUTPUT_FORMAT}",
     "\n\nYou are inside a workflow run.",
     "\n<mindroom_session_context>",
@@ -648,7 +670,7 @@ class CostProbeTools(Toolkit):
 
     async def checked(self) -> str:
         """Do work that asks for an approval first."""
-        type(self).received_when_checked = received_subagent_cost_usd()
+        type(self).received_when_checked = descendant_receipts(live=True).usd
         return "checked"
 
     async def stall(self) -> str:

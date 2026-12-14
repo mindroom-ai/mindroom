@@ -197,7 +197,7 @@
 
 - [ ] **Step 1: Write failing tests in `tests/test_triggers_tool.py`**
   Cover:
-  - `watch_room`: initializes cursor at journal head, validates triage model / regex / room & target access, rejects `target_thread_id` + `new_thread=True`, defaults `target_thread_id="origin"` when targeting same room.
+  - `watch_room`: initializes cursor at journal head, validates triage judgment alias / regex / room & target access, rejects `target_thread_id` + `new_thread=True`, defaults `target_thread_id="origin"` when targeting same room.
   - `watch_thread`: initializes `thread_checkpoints` from current room state, sets `already_in_state=True` note if already resolved without firing, supports cross-thread `target_thread_id="$B"` and `once=True`.
   - `subscribe_event`: validates source exists, enforces `subscribers` allowlist + `allowed_repos`/`allowed_events`/`allowed_kinds`, stores structured `match`, supports `once=True`.
   - Unified inventory: `list_triggers` shows both direct Ed25519 triggers and reactive triggers; `disable_trigger` and `delete_trigger` work seamlessly on both; `trigger_id` collision across stores is rejected; non-admin cannot view/modify another owner's triggers or target unauthorized rooms/agents.

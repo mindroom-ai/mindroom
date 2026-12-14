@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 
     from mcp.types import CallToolResult, Tool
 
-PLAYWRIGHT_MCP_PACKAGE = "@playwright/mcp@0.0.78"
+__all__ = ["PlaywrightMCPSession"]
 
 logger = logging.getLogger(__name__)
 

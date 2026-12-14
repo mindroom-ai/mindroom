@@ -12,6 +12,7 @@ import { Label } from "@/components/ui/label";
 import { useScopedConfigValidation } from "@/hooks/useScopedConfigValidation";
 import {
   classifySchemaNode,
+  configuredFeatureParent,
   fieldLabel,
   hasEmptyDefault,
   initialValue,
@@ -23,12 +24,14 @@ import {
   type JsonSchema,
   type SchemaNode,
 } from "@/lib/configSchema";
+import { withoutStaleDestinationTags } from "@/lib/destinationTags";
 import {
   toolEntriesForNames,
   toolNames,
   type ToolEntry,
 } from "@/lib/toolEntry";
 import { cn } from "@/lib/utils";
+import { useConfigStore } from "@/store/configStore";
 
 import {
   DEFAULT_OPTION,
@@ -44,6 +47,7 @@ import {
   Suggestions,
   YamlEditor,
   helperText,
+  inheritanceLabel,
   inlineLabel,
   moveItem,
   presenceMode,
@@ -145,6 +149,20 @@ export function SchemaField({
 }: SchemaFieldProps) {
   const node = classifySchemaNode(schema, root);
   const references = useReferenceOptions();
+  const config = useConfigStore((state) => state.config);
+  const parent = configuredFeatureParent(config, path);
+  const isJudgmentOverride =
+    parent !== undefined &&
+    (node.hint.reference === "judgment" ||
+      node.hint.reference === "judgment_or_disabled");
+  const unsetLabel =
+    (parent &&
+      inheritanceLabel(
+        parent.source,
+        parent.value,
+        isJudgmentOverride ? "use judgments.default" : undefined,
+      )) ??
+    (isJudgmentOverride ? "Default (judgments.default)" : undefined);
   const errorForPath = useScopedConfigValidation(path);
   // Plain-union errors carry a branch name in their location, so match any
   // error under the field; discriminated unions render tagged paths below.
@@ -244,7 +262,7 @@ export function SchemaField({
       <FieldChrome
         label={label}
         htmlFor={id}
-        helper={helperText(node)}
+        helper={helperText(node, unsetLabel)}
         error={error}
         actions={reset}
       >
@@ -256,6 +274,10 @@ export function SchemaField({
           required={required}
           presence={presence}
           references={references}
+          unsetLabel={unsetLabel}
+          noneLabel={
+            isJudgmentOverride ? "None (use judgments.default)" : undefined
+          }
           onChange={onChange}
         />
       </FieldChrome>
@@ -385,7 +407,10 @@ function ValueEditor({
           value={value}
           path={path}
           onFieldChange={(key, next) => {
-            const updated = setObjectKey(value, key, next);
+            const updated = withoutStaleDestinationTags(
+              value,
+              setObjectKey(value, key, next),
+            );
             // An emptied optional block falls back to its defaults.
             onChange(
               Object.keys(updated).length === 0 && !keepEmpty
@@ -508,7 +533,11 @@ function NestedValue({
         value={value}
         path={path}
         showOwnError
-        onFieldChange={(key, next) => onChange(setObjectKey(value, key, next))}
+        onFieldChange={(key, next) =>
+          onChange(
+            withoutStaleDestinationTags(value, setObjectKey(value, key, next)),
+          )
+        }
       />
     );
   }
@@ -842,10 +871,12 @@ function UnionEditor({
   if (node.discriminator != null) {
     const discriminator = node.discriminator;
     const selected = index >= 0 ? node.variants[index] : null;
+    const record = isPlainObject(effective) ? effective : {};
     // Discriminated variants are objects; keep fields both variants define
     // the same way, such as timeout_seconds, but not a free-form model ID that
-    // would become a configured model name.
+    // would become a configured model name or trust tags for the old destination.
     const switchVariant = (next: number) => {
+      if (next === index) return;
       const source = index >= 0 ? variantNodes[index] : null;
       const target = variantNodes[next];
       const sameField = (key: string) => {
@@ -861,13 +892,18 @@ function UnionEditor({
           fromNode.hint.reference === toNode.hint.reference
         );
       };
-      const shared = Object.entries(
-        isPlainObject(effective) ? effective : {},
-      ).filter(([key]) => key !== discriminator && sameField(key));
-      onChange({
+      const shared = Object.entries(record).filter(
+        ([key]) => key !== discriminator && sameField(key),
+      );
+      const updated = {
         ...(initialValue(target, root, references) as Record<string, unknown>),
         ...Object.fromEntries(shared),
-      });
+      };
+      onChange(
+        withoutStaleDestinationTags(effective, updated, {
+          variantChanged: true,
+        }),
+      );
     };
     return (
       <div className="space-y-4">
@@ -895,17 +931,22 @@ function UnionEditor({
             value={effective}
             // Pydantic reports discriminated-union errors under the tag value,
             // which a variant with a free tag takes from the entry itself.
-            path={[
-              ...path,
-              selected.errorTag ??
-                String((effective as Record<string, unknown>)[discriminator]),
-            ]}
+            path={[...path, selected.errorTag ?? String(record[discriminator])]}
             // A variant with a fixed tag sets it itself; the fallback variant lets the user type it.
             exclude={
               selected.discriminatorValue === undefined ? [] : [discriminator]
             }
             onFieldChange={(key, next) =>
-              onChange(setObjectKey(effective, key, next))
+              onChange(
+                withoutStaleDestinationTags(
+                  effective,
+                  setObjectKey(effective, key, next),
+                  {
+                    variantChanged:
+                      key === discriminator && next !== record[discriminator],
+                  },
+                ),
+              )
             }
           />
         )}
@@ -928,10 +969,12 @@ function UnionEditor({
       : index >= 0
         ? `variant-${index}`
         : "";
+  // The mode picker already displays boolean and constant values in full.
+  const selected = variantNodes[index];
   const selectedNode =
-    index >= 0 && variantNodes[index].kind !== "boolean"
-      ? variantNodes[index]
-      : null;
+    selected?.kind === "boolean" || selected?.kind === "const"
+      ? null
+      : selected;
   return (
     <div className="space-y-3">
       <NativeSelect

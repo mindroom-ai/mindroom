@@ -11,10 +11,11 @@ from structlog.testing import capture_logs
 
 from mindroom.config.main import Config
 from mindroom.config.voice import VoiceConfig, VoiceSTTConfig
+from mindroom.credentials import sync as credential_keys
 from mindroom.llm.usage import TokenCounts
 from mindroom.model_defaults import LOCAL_OPENAI_API_KEY_DEFAULT, OPENAI_BASE_URL_DEFAULT
 from mindroom.voice import handler as voice_handler
-from tests.conftest import test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -40,7 +41,7 @@ def _patch_stt(
         return respond(request)
 
     monkeypatch.setattr(
-        voice_handler.httpx,
+        httpx,
         "AsyncClient",
         lambda *, timeout: client_type(transport=httpx.MockTransport(handle), timeout=timeout),
     )
@@ -95,7 +96,8 @@ async def test_transcribe_speech_has_no_usage_when_the_provider_reports_none(
 
     transcript = await voice_handler.transcribe_speech(b"audio", _config(), test_runtime_paths(tmp_path))
 
-    assert transcript == voice_handler.SpeechTranscript(text="hello", usage=None)
+    assert transcript is not None
+    assert (transcript.text, transcript.usage) == ("hello", None)
 
 
 @pytest.mark.asyncio
@@ -159,7 +161,7 @@ async def test_transcribe_speech_returns_none_without_a_key(
 ) -> None:
     """Cloud speech-to-text without a resolvable key sends nothing."""
     requests = _patch_stt(monkeypatch, lambda _request: httpx.Response(200, json={"text": "unreachable"}))
-    monkeypatch.setattr(voice_handler, "get_api_key_for_service", lambda *_args: None)
+    monkeypatch.setattr(credential_keys, "get_api_key_for_service", lambda *_args: None)
     config = Config(voice=VoiceConfig(stt=VoiceSTTConfig(credentials_service="openai")))
 
     assert await voice_handler.transcribe_speech(b"audio", config, test_runtime_paths(tmp_path)) is None
@@ -173,7 +175,7 @@ def test_resolve_stt_connection_handles_providers_and_credentials(
     """STT connection resolution handles OpenAI keys, credential services, and keyless compatible hosts."""
     paths = test_runtime_paths(tmp_path)
     monkeypatch.setattr(
-        voice_handler,
+        credential_keys,
         "get_api_key_for_service",
         lambda service, _paths: "svc-key" if service == "custom" else None,
     )
@@ -269,7 +271,7 @@ async def test_transcribe_speech_reuses_http_client_without_closing_it(
         raise AssertionError(msg)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as pooled:
-        monkeypatch.setattr(voice_handler.httpx, "AsyncClient", unexpected_client)
+        monkeypatch.setattr(httpx, "AsyncClient", unexpected_client)
         transcript = await voice_handler.transcribe_speech(
             b"audio",
             _config(),
@@ -279,7 +281,8 @@ async def test_transcribe_speech_reuses_http_client_without_closing_it(
         )
         assert not pooled.is_closed
 
-    assert transcript == voice_handler.SpeechTranscript(text="pooled", usage=None)
+    assert transcript is not None
+    assert (transcript.text, transcript.usage) == ("pooled", None)
     assert len(requests) == 1
     assert requests[0].extensions["timeout"] == {"connect": 5.0, "read": 25.0, "write": 10.0, "pool": 5.0}
 

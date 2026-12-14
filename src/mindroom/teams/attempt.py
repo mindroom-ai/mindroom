@@ -11,25 +11,25 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from mindroom.ai_run_metadata import build_ai_run_metadata_content
-from mindroom.budgets.pricing import model_prices
 from mindroom.constants import TEAM_MEMBERS_CONTENT_KEY
 from mindroom.history.interrupted_replay import stored_turn_input
-from mindroom.llm.events import TextDelta, ToolCompleted, ToolStarted
-from mindroom.llm.runs import RunStatus, TeamRunRecord, run_tool_executions
+from mindroom.llm.events import ToolCompleted, ToolStarted
+from mindroom.llm.provider import TextDelta
+from mindroom.llm.runs import RunStatus, TeamRunRecord
+from mindroom.providers.login_notices import FallbackLoginCapture
 from mindroom.response_turn import TurnPartialSnapshot
 from mindroom.run_storage import TerminalRecord
 from mindroom.teams.presentation import apply_team_event
-from mindroom.teams.runtime import MemberEvent, team_usage
+from mindroom.teams.runtime import MemberEvent
 from mindroom.timing import emit_timing_event
 from mindroom.tool_system.events import StructuredStreamChunk
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Mapping
 
     from mindroom.config.main import Config
     from mindroom.history.types import PreparedHistoryState
     from mindroom.llm.runs import AnyRunRecord
-    from mindroom.llm.usage import RunMetrics
     from mindroom.teams.members import ResolvedExactTeamMembers
     from mindroom.teams.presentation import TeamStreamPresentation
     from mindroom.teams.runtime import TeamRunEvent
@@ -71,6 +71,8 @@ class TeamAttempt:
     leader_streamed: bool = field(default=False, init=False)
     streamed_member_runs: set[str] = field(default_factory=set, init=False)
 
+    login_fallback: FallbackLoginCapture = field(default_factory=FallbackLoginCapture, init=False)
+
     def terminal_record(self) -> TeamRunRecord:
         """Return the team run's terminal record, which the run hands over before its events end."""
         return self.records.terminal(self.team_name)
@@ -80,14 +82,14 @@ class TeamAttempt:
         tracker = self.presentation.tool_tracker
         record = self.records.record
         return TurnPartialSnapshot(
-            assistant_text=self.interrupted_text(),
+            assistant_text=self._interrupted_text(),
             completed_tools=tuple(tracker.completed_tools),
             interrupted_tools=tuple(pending.trace_entry for pending in tracker.pending_tools),
             attempt_run_id=self.run_id,
             turn_input=stored_turn_input(record.messages) if record is not None else None,
         )
 
-    def interrupted_text(self) -> str:
+    def _interrupted_text(self) -> str:
         """Return the text the turn records when this attempt is stopped or fails: its document without tool markers.
 
         A stopped leader that wrote nothing contributes nothing; a failed one contributes the reason its run recorded,
@@ -125,7 +127,7 @@ class TeamAttempt:
         apply_team_event(self.presentation, event)
         return True
 
-    def show_unshown_handover(self, run: AnyRunRecord) -> None:
+    def _show_unshown_handover(self, run: AnyRunRecord) -> None:
         """Add to ``run``'s slot what the run hands over and its events did not show.
 
         The team run is the leader, whose text only the consensus holds; a member run goes to its member's slot and is
@@ -140,16 +142,20 @@ class TeamAttempt:
             handover = _unshown_handover(run, streamed=run.run_id in self.streamed_member_runs)
             self.presentation.append_member(member_id, handover, separate=True)
 
-    def show_failure_reasons(self, record: TeamRunRecord) -> None:
-        """Add the reason each failed run of ``record``, the team run or a member run, recorded, credentials redacted.
+    def reconcile_handovers(
+        self,
+        record: TeamRunRecord,
+        *,
+        failures_only: bool = False,
+        skip_run_ids: frozenset[str] = frozenset(),
+    ) -> None:
+        """Add terminal handovers the document did not stream, including recorded failure reasons.
 
-        A turn shows its runs' deltas and, once the team run ends however it ends, each failed run's reason, as a
-        resumed reply shows it (``show_unshown_handover``): a failed leader's in the consensus, a failed member's in
-        its slot.
+        A resume skips members whose handovers were already reconciled before the pause.
         """
         for run in (record, *record.ended_member_runs):
-            if run.status is RunStatus.error:
-                self.show_unshown_handover(run)
+            if run.run_id not in skip_run_ids and (not failures_only or run.status is RunStatus.error):
+                self._show_unshown_handover(run)
 
     def chunk(self, *, finished: bool) -> StructuredStreamChunk | None:
         """Return the rendered document as a stream chunk, or None while it is still empty.
@@ -171,31 +177,23 @@ class TeamAttempt:
         *,
         session_id: str,
         status: RunStatus,
-        prior_usage: Sequence[RunMetrics] = (),
         error_info: Mapping[str, Any] | None = None,
+        ended_for_follow_up: bool = False,
     ) -> dict[str, Any]:
         """Return the stored run's metadata payload: the leader's identity, the team's usage, and the prepared history.
 
-        The usage adds ``prior_usage``, the usage of the turn's attempts before this one. The context reported is the
-        leader's last request's, since each member's requests held a context of their own.
+        The context covers the leader's last request, not the members'.
         """
         record = self.terminal_record()
         content = build_ai_run_metadata_content(
-            config=config,
-            prices=model_prices(config),
-            model_name=self.runtime_model_name,
-            run_id=record.run_id,
+            config,
+            record,
             session_id=session_id,
             status=status,
-            model=record.model,
-            model_provider=record.model_provider,
-            answering_model_name=record.model_name,
-            metrics=team_usage(record),
-            prior_usage=prior_usage,
-            context_run=record,
-            tool_count=len(run_tool_executions(record)),
+            model_name=self.runtime_model_name,
             prepared_history=self.prepared_history,
             error_info=error_info,
+            ended_for_follow_up=ended_for_follow_up,
         )
         if self.configured_team_name is None:
             content[TEAM_MEMBERS_CONTENT_KEY] = list(self.members.requested_agent_names)

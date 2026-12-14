@@ -15,21 +15,24 @@ from __future__ import annotations
 
 import asyncio
 import time
+from contextlib import AsyncExitStack
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Protocol, TypedDict
 
-from mindroom.agent_loop.model_loop import NO_HOOKS, LoopEnded, LoopHooks, run_model_loop
-from mindroom.agent_loop.tools import PreparedTools
+from mindroom.agent_loop.model_loop import NO_HOOKS, LoopEnded, LoopHooks, ModelCallBudget, run_model_loop
+from mindroom.agent_loop.tools import NestedToolHost, PreparedTools
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.failure_text import failure_text
+from mindroom.goal_mode import persist_goal_outcome
 from mindroom.llm.events import RunFinished
-from mindroom.llm.messages import is_own_model_message
-from mindroom.llm.runs import RunRecord, RunStatus, run_tool_executions
+from mindroom.llm.messages import is_own_model_message, is_point_in_time_notice
+from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, RUN_LOOP_STOP_REASON, RunRecord, RunStatus, run_tool_executions
 from mindroom.llm.usage import RunMetrics
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.context_bound_streams import closing_async_stream
+from mindroom.tool_system.context_scope import turn_disallows_tools
 from mindroom.tool_system.tool_function import close_toolkits, connect_toolkits
 
 if TYPE_CHECKING:
@@ -39,8 +42,9 @@ if TYPE_CHECKING:
     from mindroom.llm.events import RunEvent
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider, ModelRequest
-    from mindroom.llm.runs import AnyRunRecord, RunRequirement
-    from mindroom.tool_system.tool_function import ToolkitClose
+    from mindroom.llm.runs import AnyRunRecord, ProviderCalls, RunRequirement
+    from mindroom.llm.usage import Decoded
+    from mindroom.tool_system.tool_function import ToolFunction, ToolkitClose, ToolRunBind
 
 logger = get_logger(__name__)
 
@@ -88,6 +92,11 @@ class ApprovedCall(Protocol):
         """The function the call paused on."""
         ...
 
+    @property
+    def human_approval_required(self) -> bool | None:
+        """Whether this approved call required a person's grant; None when its provenance is unavailable."""
+        ...
+
     def binds_arguments(self, tool_args: Mapping[str, object] | None) -> bool:
         """Return whether these are exactly the arguments the approval was granted for."""
         ...
@@ -102,6 +111,7 @@ def run_agent(
     request_template: ModelRequest,
     hooks: LoopHooks = NO_HOOKS,
     metadata: dict[str, Any] | None = None,
+    prior_provider_calls: Decoded[ProviderCalls] = EMPTY_PROVIDER_CALLS,
 ) -> AsyncIterator[RunEvent]:
     """Run one agent turn: the spec's system messages, stable then turn, then ``run_input`` as history built it.
 
@@ -117,6 +127,7 @@ def run_agent(
         **started_run_fields(ctx, spec.model, metadata=metadata),
         agent_id=spec.id,
         agent_display_name=spec.name,
+        prior_provider_calls=prior_provider_calls,
     )
     messages = [*spec.system_messages, *run_input]
     return drive_run(
@@ -214,6 +225,7 @@ def plan_resume(
     A team resumes several members from one approval, so it plans every member before any of them runs.
     """
     record = resumed_record(paused)
+    record.model_calls = paused.model_calls_before_resume
     decided = decide_requirements(record, approved=approved, denied=denied, external_results=external_results)
     check_approved_tools_offered(spec, approved)
     return ResumePlan(record=record, decided=tuple(decided))
@@ -248,7 +260,7 @@ def resume_planned(
 def check_approved_tools_offered(spec: AgentSpec, approved: Sequence[ApprovedCall]) -> None:
     """Refuse a resume with an approved call whose tool the spec no longer offers."""
     for call in approved:
-        if call.tool_name not in spec.functions:
+        if call.tool_name not in spec.model_functions:
             msg = f"Approved tool {call.tool_name!r} is no longer offered to agent {spec.id!r}"
             raise ValueError(msg)
 
@@ -257,10 +269,11 @@ def resumed_record[R: AnyRunRecord](paused: R) -> R:
     """Return the record the resume continues: a running copy of ``paused`` without its messages.
 
     The copy records its content as what the run carried from its pause (``carried_content``), and the loop joins what
-    the model writes after the resume to it: a team leader or delegating parent reads both, while the reply the resume
+    the model writes after the resume to it: a team leader reads both, while the reply the resume
     continues, which already shows the text written before the pause, adds only the rest (``new_handover_content``).
     The copy is deep, so no field it carries is shared with ``paused`` and a refused resume changes nothing; a team
     record keeps its own copy of the member runs that ended before the pause and of its paused member runs.
+    Copying preserves the stored count as-is; the caller that actually runs the resume seeds its request accounting.
     """
     if paused.status is not RunStatus.paused:
         msg = f"Only a paused run can be resumed; run {paused.run_id!r} is {paused.status.value}"
@@ -303,12 +316,67 @@ def decide_requirements(
             msg = f"Approved call {call.tool_call_id!r} no longer matches the paused call; retry the request"
             raise ValueError(msg)
     for call in approved:
-        requirements[call.tool_call_id].confirm()
+        requirements[call.tool_call_id].confirm(human_approved=call.human_approval_required is True)
     for call_id, note in denied.items():
         requirements[call_id].reject(note)
     for call_id, result in external_results.items():
         requirements[call_id].set_external_execution_result(result)
     return list(requirements.values())
+
+
+def _start_run(
+    spec: AgentSpec,
+    record: AnyRunRecord,
+    ctx: RunContext,
+    hooks: LoopHooks,
+    *,
+    resuming: bool,
+) -> LoopHooks:
+    """Restore the model call budget before notifying the start hook."""
+    budget = hooks.model_call_budget
+    if budget is None and spec.max_model_calls_per_turn is not None:
+        budget = ModelCallBudget(spec.max_model_calls_per_turn)
+        hooks = replace(hooks, model_call_budget=budget)
+    if budget is not None:
+        budget.started = max(budget.started, record.model_calls or 0)
+        record.model_calls = budget.started
+    if hooks.on_run_start is not None:
+        hooks.on_run_start(record, ctx, resuming=resuming)
+    return hooks
+
+
+def _with_once_loop_end(hooks: LoopHooks) -> LoopHooks:
+    """Share one end hook between the model loop and the interrupted run's fallback."""
+    end_hook = hooks.on_loop_end
+    if end_hook is None:
+        return hooks
+
+    def settle_loop_once(
+        messages: list[Message],
+        record: AnyRunRecord,
+        run: RunContext,
+        /,
+        *,
+        paused: bool,
+        interrupted: bool,
+        results_unsent: bool,
+    ) -> None:
+        nonlocal end_hook
+        hook, end_hook = end_hook, None
+        if hook is not None:
+            hook(messages, record, run, paused=paused, interrupted=interrupted, results_unsent=results_unsent)
+
+    return replace(hooks, on_loop_end=settle_loop_once)
+
+
+def _settle_interrupted(hooks: LoopHooks, messages: list[Message], record: AnyRunRecord, run: RunContext) -> None:
+    """Settle unsent results if setup failed before the model loop could settle them."""
+    if hooks.on_loop_end is not None:
+        try:
+            hooks.on_loop_end(messages, record, run, paused=False, interrupted=True, results_unsent=True)
+        except Exception:
+            # A failing hook must not prevent the interrupted record from being stored or hide the original failure.
+            logger.exception("interrupted_run_loop_end_failed", run_id=record.run_id)
 
 
 async def drive_run[R: AnyRunRecord](
@@ -328,46 +396,60 @@ async def drive_run[R: AnyRunRecord](
     ``spec`` supplies the model, the tools (its ``functions``), and the tool-call limit; ``record`` is the agent
     or team run the loop fills; ``entry`` is work the run does before the loop (a team resume's paused members), and
     ``resumed`` holds a resume's decided requirements, which the loop answers before its first request. The spec's
-    toolkits that hold a connection for one run are connected before ``entry`` and closed after the run reports its
-    end, once the consumer reads past ``RunFinished`` (into the failure, for a run that failed) or closes the stream;
-    a cancelled run closes them once its record is stored.
+    toolkits connect and run-bound tools bind before ``entry`` unless tools are disabled for the turn.
+    Both close after ``RunFinished`` or cancellation.
     """
     # The clock reading the run's duration counts from: a resume continues the paused run's duration, and however this
     # leg ends, once or again after a terminal store fails, its duration is the time since then.
     carried = record.metrics.duration if record.metrics is not None else None
     started = time.monotonic() - (carried or 0.0)
     paused = False
+    hooks = _with_once_loop_end(hooks)
     closes: list[ToolkitClose] = []
+    run_closes = AsyncExitStack()
+    run_closes.push_async_callback(close_toolkits, closes)  # Toolkit connections close last.
     try:
-        await connect_toolkits(spec.toolkits, closes)
+        hooks = _start_run(spec, record, ctx, hooks, resuming=resumed is not None)
+        tools, nested_host = await _prepare_run_tools(spec, ctx, record, hooks, closes, run_closes, started=started)
         if entry is not None:
             await entry()
         loop = run_model_loop(
             spec.model,
             messages,
-            PreparedTools(functions=spec.functions),
+            tools,
             record=record,
             run=ctx,
             hooks=hooks,
             max_tool_calls_per_turn=spec.max_tool_calls_per_turn,
             request_template=template,
             resumed=resumed,
+            nested_host=nested_host,
+            started_monotonic=started,
         )
-        async with closing_async_stream(loop):
-            async for event in loop:
-                if isinstance(event, LoopEnded):
-                    paused = event.paused
-                else:
-                    yield event
+        try:
+            async with closing_async_stream(loop):
+                async for event in loop:
+                    if isinstance(event, LoopEnded):
+                        paused = event.paused
+                        if event.stop_reason is not None and not paused:
+                            reason = record.loop_stop_reason or event.stop_reason
+                            record.metadata = {**(record.metadata or {}), RUN_LOOP_STOP_REASON: reason}
+                    else:
+                        yield event
+        finally:
+            if hooks.turn_control is not None:
+                hooks.turn_control.discard_unsent()
         _end(record, messages, started, RunStatus.paused if paused else RunStatus.completed)
         if persist is not None:
             await persist(record)
     except (asyncio.CancelledError, GeneratorExit):
         # GeneratorExit is the consumer closing the run while it handles an event, where a stop lands when a reply
         # is being sent; the usage the loop settled must reach the stored run before the caller writes its own record.
+        _settle_interrupted(hooks, messages, record, ctx)
         await _store_interrupted(record, messages, started, persist, error=None)
         raise
     except Exception as error:
+        _settle_interrupted(hooks, messages, record, ctx)
         await _store_interrupted(record, messages, started, persist, error=error)
         # A failed run's record ends its stream as a finished run's does, so a reader such as a delegated child's
         # observer takes every record it can report from the stream; the failure follows on the next read.
@@ -379,7 +461,43 @@ async def drive_run[R: AnyRunRecord](
         # through it.
         yield RunFinished(record)
     finally:
-        await close_toolkits(closes)
+        await run_closes.aclose()
+
+
+async def _prepare_run_tools(
+    spec: AgentSpec,
+    ctx: RunContext,
+    record: AnyRunRecord,
+    hooks: LoopHooks,
+    closes: list[ToolkitClose],
+    run_closes: AsyncExitStack,
+    *,
+    started: float,
+) -> tuple[PreparedTools, NestedToolHost | None]:
+    if turn_disallows_tools():
+        return PreparedTools(functions={}), None
+    await connect_toolkits(spec.toolkits, closes)
+    functions = spec.model_functions
+    if not (binders := {name: fn.bind_run for name, fn in functions.items() if fn.bind_run is not None}):
+        return PreparedTools(functions=functions), None
+    host = NestedToolHost(ctx, spec.toolkits, hooks.tool_middleware, record, spec.max_tool_calls_per_turn, started)
+    run_closes.callback(host.clear)
+    return PreparedTools(functions=_bind_run_tools(functions, binders, host, run_closes)), host
+
+
+def _bind_run_tools(
+    functions: Mapping[str, ToolFunction],
+    binders: Mapping[str, ToolRunBind],
+    host: NestedToolHost,
+    run_closes: AsyncExitStack,
+) -> dict[str, ToolFunction]:
+    bound_functions = dict(functions)
+    for name, bind in binders.items():
+        function, bound = functions[name], bind(host)
+        if bound.close is not None:
+            run_closes.push_async_callback(bound.close)
+        bound_functions[name] = replace(function, middleware=(*function.middleware, bound.middleware))
+    return bound_functions
 
 
 async def _store_interrupted[R: AnyRunRecord](
@@ -421,13 +539,24 @@ def _end(record: AnyRunRecord, messages: Sequence[Message], started: float, stat
     the next turn's request can extend this run's last one whole, which append-only prompt caches such as Codex's
     need. A run that stopped after a call, or whose team member run did (``run_tool_executions``), drops it instead:
     such a stop is normally a model switch, whose continuation attempt replays this run and sends the turn context
-    again.
+    again. A scoped fold's marked standing context stays so replay can put its summary after the same stem.
+    Context meters and compaction status notices also stay so replay keeps the sent prefix.
     """
     stopped = status is not RunStatus.paused and any(tool.stop_after_call for tool in run_tool_executions(record))
     record.messages = [
-        message for message in messages if not message.from_history and (not message.is_turn_context or not stopped)
+        message.for_history()
+        for message in messages
+        if not message.from_history
+        and not message.ephemeral
+        and (
+            not message.is_turn_context
+            or not stopped
+            or message.meta.compaction_summary_follows
+            or is_point_in_time_notice(message)
+        )
     ]
     record.status = status
+    persist_goal_outcome(record)
     assert record.metrics is not None
     record.metrics.duration = time.monotonic() - started
 

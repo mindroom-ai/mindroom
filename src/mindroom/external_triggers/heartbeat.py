@@ -30,6 +30,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.external_triggers.store import ExternalTriggerRecord
 
+__all__ = ["ExternalTriggerHeartbeatMonitor"]
+
 
 class ExternalTriggerHeartbeatMonitor:
     """Post one notice per quiet period to the currently authorized trigger target."""
@@ -75,13 +77,13 @@ class ExternalTriggerHeartbeatMonitor:
             await asyncio.sleep(self._check_interval_seconds)
 
     async def _check_once(self, *, now: int | None = None) -> int:
-        """Post notices for triggers past their heartbeat deadline and return the number posted."""
+        """Prune expired callbacks, post overdue heartbeat notices, and return the number posted."""
         store = self._store
         if store is None or not self._config_provider().triggers.enabled:
             return 0
         current_time = int(time.time()) if now is None else now
         posted = 0
-        for record in await asyncio.to_thread(store.list_records):
+        for record in await asyncio.to_thread(store.prune_expired_single_use_and_list, now=current_time):
             interval = record.heartbeat_interval_seconds
             if not record.enabled or record.delivery_mode != "reusable" or interval is None:
                 continue
@@ -155,7 +157,10 @@ class ExternalTriggerHeartbeatMonitor:
             client=client,
             snapshot=snapshot,
             text=f"⚠️ Trigger `{latest.trigger_id}` has gone quiet: no heartbeat {since}.",
+            status="failed",
             conversation_reader=bot.conversation_reader,
+            error_code="heartbeat_missed",
+            detail=f"No heartbeat {since}.",
             transaction_id=f"mindroom-heartbeat-quiet:{latest.uid}:{anchor}",
         )
         return event_id is not None

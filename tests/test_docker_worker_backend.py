@@ -16,14 +16,20 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Never
 
 import httpx
 import pytest
 import yaml
 from structlog.testing import capture_logs
 
+from mindroom.config import worker_projection
+from mindroom.config.agent import AgentConfig, AgentPrivateConfig, AgentPrivateKnowledgeConfig
+from mindroom.config.knowledge import KnowledgeBaseConfig
+from mindroom.config.memory import MemoryConfig
+from mindroom.config.models import DefaultsConfig
 from mindroom.config.personal_agents import CreatedAgentEntry, GeneratedAgentEdits, PersonalAgentRoster
+from mindroom.config.plugin import PluginEntryConfig
 from mindroom.config.runtime import load_config
 from mindroom.config.worker_projection import worker_config_data
 from mindroom.constants import (
@@ -35,6 +41,8 @@ from mindroom.constants import (
     sandbox_startup_manifest_path,
 )
 from mindroom.credentials.manager import CredentialsManager, sync_shared_credentials_to_worker
+from mindroom.orchestration.script_checks import script_check_launch_timeout_seconds
+from mindroom.orchestration.storage_preparation import prepare_runtime_storage
 from mindroom.personal_agents import _append_personal_agent_roster_entry, _write_personal_agent_roster
 from mindroom.private_storage.private_instance_identity_store import ensure_private_instance_identity
 from mindroom.runtime_env_policy import (
@@ -46,7 +54,7 @@ from mindroom.script_runs.models import script_worker_key_for_run
 from mindroom.shared_directories.store import add_shared_directory_member, create_shared_directory
 from mindroom.tool_system.worker_routing import (
     ToolExecutionIdentity,
-    agent_state_root_path,
+    agent_scope_root_path,
     private_instance_scope_root_path,
     resolve_unscoped_worker_key,
     resolve_worker_key,
@@ -56,19 +64,18 @@ from mindroom.tool_system.worker_routing import (
     worker_root_path,
 )
 from mindroom.workers import progress as progress_module
-from mindroom.workers import worker_retirement as worker_retirement_module
 from mindroom.workers.backend import WorkerBackendError, WorkerStartTimeoutError
 from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
 from mindroom.workers.backends import docker as docker_backend_module
 from mindroom.workers.backends import docker_projection as docker_projection_module
 from mindroom.workers.backends.docker import (
     _WORKER_CONTROL_DIRNAME,
-    DockerWorkerBackend,
+    _DockerWorkerBackend,
+    _ensure_docker_dependencies,
     _load_docker_client_and_errors,
     _WorkerImageIncompatibleError,
     check_docker_workers_absent_for_storage_upgrade,
     configure_docker_worker_backend,
-    ensure_docker_dependencies,
 )
 from mindroom.workers.backends.docker_config import (
     DockerWorkerBackendConfig,
@@ -84,14 +91,16 @@ from mindroom.workers.backends.local import local_worker_state_paths_for_root
 from mindroom.workers.compatibility import WorkerProtocolMismatch
 from mindroom.workers.models import WorkerLaunchConfig, WorkerReadyProgress, WorkerSpec, WorkerSshEndpoint
 from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION
-from mindroom.workers.runtime import build_worker_launch_config, configured_primary_worker_manager_identity
-from mindroom.workspaces import resolve_agent_workspace_from_state_path
-from tests.conftest import test_runtime_paths
+from mindroom.workers.runtime import _build_worker_launch_config, configured_primary_worker_manager_identity
+from mindroom.workspaces import resolve_agent_workspace_from_scope, validate_local_copy_source_dir
+from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.test_personal_agents_config import BASE as PERSONAL_AGENTS_BASE
 from tests.test_personal_agents_config import _entry as personal_agent_entry
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
+
+    from pydantic import BaseModel
 
 _TEST_AUTH_TOKEN = "test-token"  # noqa: S105
 _ROTATED_AUTH_TOKEN = "rotated-token"  # noqa: S105
@@ -179,7 +188,7 @@ class _FakeContainer:
 
 
 class _FakeContainersApi:
-    def __init__(self, *, images: _FakeImagesApi | None = None) -> None:
+    def __init__(self, *, networks: _FakeNetworksApi, images: _FakeImagesApi | None = None) -> None:
         self.by_name: dict[str, _FakeContainer] = {}
         self.created_containers: list[_FakeContainer] = []
         self.run_calls: list[dict[str, object]] = []
@@ -187,6 +196,7 @@ class _FakeContainersApi:
         self.get_calls: list[str] = []
         self.next_host_port = 43001
         self.images = images
+        self.networks = networks
 
     def get(self, name: str) -> _FakeContainer:
         self.get_calls.append(name)
@@ -232,6 +242,9 @@ class _FakeContainersApi:
             environment=dict(environment) if isinstance(environment, dict) else {},
             labels=dict(labels) if isinstance(labels, dict) else {},
         )
+        network = kwargs.get("network")
+        if isinstance(network, str):
+            container.attrs["NetworkSettings"]["Networks"] = {network: {"NetworkID": self.networks.get(network).id}}
         ports = kwargs.get("ports")
         if isinstance(ports, dict) and "2222/tcp" in ports:
             container.attrs["NetworkSettings"]["Ports"]["2222/tcp"] = [
@@ -284,11 +297,48 @@ class _FakeImagesApi:
         return image
 
 
+class _FakeNetwork:
+    def __init__(self, network_id: str, attrs: dict[str, object]) -> None:
+        self.id = network_id
+        self.attrs = attrs
+        self.removed = False
+
+    def remove(self) -> None:
+        self.removed = True
+
+
+class _FakeNetworksApi:
+    def __init__(self) -> None:
+        self.by_name: dict[str, _FakeNetwork] = {}
+        self.next_id = 1
+
+    def get(self, name: str) -> _FakeNetwork:
+        network = self.by_name.get(name)
+        if network is None or network.removed:
+            raise _FakeNotFoundError(name)
+        return network
+
+    def create(
+        self,
+        name: str,
+        *,
+        driver: str,
+        options: dict[str, str],
+        labels: dict[str, str],
+    ) -> _FakeNetwork:
+        assert name not in self.by_name or self.by_name[name].removed
+        network = _FakeNetwork(str(self.next_id), {"Driver": driver, "Options": dict(options), "Labels": dict(labels)})
+        self.next_id += 1
+        self.by_name[name] = network
+        return network
+
+
 class _FakeDockerClient:
     def __init__(self) -> None:
         self.api = SimpleNamespace(timeout=None)
         self.images = _FakeImagesApi()
-        self.containers = _FakeContainersApi(images=self.images)
+        self.networks = _FakeNetworksApi()
+        self.containers = _FakeContainersApi(images=self.images, networks=self.networks)
 
 
 class _WorkerThreadContext(threading.local):
@@ -298,7 +348,7 @@ class _WorkerThreadContext(threading.local):
 class _ConcurrentTagUpdate:
     def __init__(
         self,
-        backend: DockerWorkerBackend,
+        backend: _DockerWorkerBackend,
         *,
         recovering_key: str,
         stale_reader_key: str,
@@ -689,7 +739,9 @@ def test_docker_worker_projection_includes_created_agents_and_edits(
     """Created agents and owners' edits reach Docker workers through the applied config, scoped per worker."""
     paths = test_runtime_paths(tmp_path)
     helper = {"display_name": "Helper", "model": "default", "tools": ["shell"], "worker_scope": "shared"}
-    config_data = PERSONAL_AGENTS_BASE | {"agents": {"helper": helper | {"created_agents_per_owner": 1}}}
+    config_data = PERSONAL_AGENTS_BASE | {
+        "agents": {"helper": helper | {"created_agents_per_owner": 1, "delegate_to": ["helper"]}},
+    }
     created = CreatedAgentEntry(
         agent_name="helper_research",
         creator="helper",
@@ -720,7 +772,9 @@ def test_docker_worker_projection_includes_created_agents_and_edits(
     agents = projected_agents(None)
     assert agents["helper_research"]["display_name"] == "Research"
     assert agents["mind_alice_smith"]["display_name"] == "Scout"
-    assert list(projected_agents("v1:default:shared:helper_research")) == ["helper_research"]
+    scoped = projected_agents("v1:default:shared:helper_research")
+    assert list(scoped) == ["helper_research"]
+    assert scoped["helper_research"]["delegate_to"] == ["helper_research"]
 
 
 def _backend(
@@ -728,6 +782,7 @@ def _backend(
     tmp_path: Path,
     *,
     idle_timeout_seconds: float = 60.0,
+    ready_timeout_seconds: float = 5.0,
     security_policy: Literal["runtime_default", "computer"] = "runtime_default",
     runtime: str | None = None,
     config_text: str = "agents: {}\n",
@@ -735,7 +790,7 @@ def _backend(
     storage_root: Path | None = None,
     host_config_path: Path | None = None,
     name_prefix: str = "mindroom-worker",
-) -> tuple[DockerWorkerBackend, _FakeDockerClient, list[tuple[str, frozenset[str]]]]:
+) -> tuple[_DockerWorkerBackend, _FakeDockerClient, list[tuple[str, frozenset[str]]]]:
     config = DockerWorkerBackendConfig(
         image="ghcr.io/mindroom-ai/mindroom:latest",
         worker_port=8766,
@@ -745,7 +800,7 @@ def _backend(
         idle_timeout_seconds=idle_timeout_seconds,
         security_policy=security_policy,
         runtime=runtime,
-        ready_timeout_seconds=5.0,
+        ready_timeout_seconds=ready_timeout_seconds,
         name_prefix=name_prefix,
         publish_host="127.0.0.1",
         endpoint_host="127.0.0.1",
@@ -799,10 +854,10 @@ def _launch(
 ) -> WorkerLaunchConfig:
     """Return the launch a primary that applied the config file of ``runtime_paths`` now would capture."""
     config = load_config(runtime_paths, tolerate_plugin_load_errors=True)
-    return build_worker_launch_config(config, tool_validation_snapshot=tool_validation_snapshot or {})
+    return _build_worker_launch_config(config, tool_validation_snapshot=tool_validation_snapshot or {})
 
 
-def _docker_backend(**kwargs: Any) -> DockerWorkerBackend:  # noqa: ANN401
+def _docker_backend(**kwargs: Any) -> _DockerWorkerBackend:  # noqa: ANN401
     """Build a backend whose applied launch is read from its config file, which these tests make the primary's."""
     if kwargs.get("runtime_paths") is None:
         # A primary whose environment declares nothing, booted from the backend's config file.
@@ -811,17 +866,17 @@ def _docker_backend(**kwargs: Any) -> DockerWorkerBackend:  # noqa: ANN401
             storage_path=kwargs["storage_root"],
             process_env={},
         )
-    backend = DockerWorkerBackend(current_launch=lambda: _applied_launch(backend), **kwargs)
+    backend = _DockerWorkerBackend(current_launch=lambda: _applied_launch(backend), **kwargs)
     return backend
 
 
 # The tool validation snapshot each test backend's applied launch carries; the config is the backend's config file.
-_APPLIED_TOOL_SNAPSHOTS: weakref.WeakKeyDictionary[DockerWorkerBackend, dict[str, dict[str, object]] | None] = (
+_APPLIED_TOOL_SNAPSHOTS: weakref.WeakKeyDictionary[_DockerWorkerBackend, dict[str, dict[str, object]] | None] = (
     weakref.WeakKeyDictionary()
 )
 
 
-def _applied_launch(backend: DockerWorkerBackend) -> WorkerLaunchConfig:
+def _applied_launch(backend: _DockerWorkerBackend) -> WorkerLaunchConfig:
     """Return the launch the backend's primary applies now: its config file, with the snapshot last set."""
     if backend in _APPLIED_TOOL_SNAPSHOTS and _APPLIED_TOOL_SNAPSHOTS[backend] is None:
         msg = "Dedicated workers need the applied config, and none is available yet."
@@ -830,7 +885,7 @@ def _applied_launch(backend: DockerWorkerBackend) -> WorkerLaunchConfig:
 
 
 def _spec(
-    backend: DockerWorkerBackend,
+    backend: _DockerWorkerBackend,
     worker_key: str,
     *,
     private_agent_names: frozenset[str] | None = None,
@@ -1043,7 +1098,7 @@ def test_docker_retirement_keeps_removing_old_containers_after_one_fails(
     assert [container.removed for container in containers[1:]] == [1, 1]
 
 
-def _committed_startup_runtime(backend: DockerWorkerBackend, worker_key: str) -> RuntimePaths:
+def _committed_startup_runtime(backend: _DockerWorkerBackend, worker_key: str) -> RuntimePaths:
     """Return the runtime one Docker worker boots from, as its startup manifest records it."""
     manifest_path = sandbox_startup_manifest_path(backend._worker_paths(worker_key).state.root)
     runtime_paths, _tool_validation_snapshot = deserialize_startup_manifest(
@@ -1052,11 +1107,11 @@ def _committed_startup_runtime(backend: DockerWorkerBackend, worker_key: str) ->
     return runtime_paths
 
 
-def _use_real_wait_for_ready(monkeypatch: pytest.MonkeyPatch, backend: DockerWorkerBackend) -> None:
+def _use_real_wait_for_ready(monkeypatch: pytest.MonkeyPatch, backend: _DockerWorkerBackend) -> None:
     monkeypatch.setattr(
         backend,
         "_wait_for_ready",
-        DockerWorkerBackend._wait_for_ready.__get__(backend),
+        _DockerWorkerBackend._wait_for_ready.__get__(backend),
     )
 
 
@@ -1078,7 +1133,7 @@ def _control_progress_clock(monkeypatch: pytest.MonkeyPatch) -> _ProgressClock:
 
 def _slow_configured_image_pull(
     monkeypatch: pytest.MonkeyPatch,
-    backend: DockerWorkerBackend,
+    backend: _DockerWorkerBackend,
     clock: _ProgressClock,
 ) -> None:
     """Make pulling the configured image take two seconds on ``clock``, past the cold-start grace period."""
@@ -1188,6 +1243,7 @@ def test_docker_worker_host_config_path_resolves_relative_to_runtime_config_dir(
             "MINDROOM_WORKER_BACKEND": "docker",
             "MINDROOM_DOCKER_WORKER_IMAGE": "ghcr.io/mindroom-ai/mindroom:latest",
             "MINDROOM_DOCKER_WORKER_HOST_CONFIG_PATH": "./docker-host-config.yaml",
+            "MINDROOM_DOCKER_WORKER_USER": "1000:1000",
         },
     )
 
@@ -1655,7 +1711,7 @@ def _projection_signature_for_hash_seed(hash_seed: str, workspace_root: Path) ->
         from mindroom.workers.backends.docker_config import DockerWorkerBackendConfig
         from mindroom.workers.backends.docker_projection import DockerProjectionManager
         from mindroom.workers.backends.local import local_worker_state_paths_for_root
-        from mindroom.workers.runtime import build_worker_launch_config
+        from mindroom.workers.runtime import _build_worker_launch_config
 
         tmp_path = Path(__WORKSPACE_ROOT__)
         runtime_paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path)
@@ -1680,7 +1736,7 @@ def _projection_signature_for_hash_seed(hash_seed: str, workspace_root: Path) ->
             runtime_paths=runtime_paths,
         )
         paths = local_worker_state_paths_for_root(tmp_path / "workers" / "worker-a")
-        launch = build_worker_launch_config(load_config(runtime_paths), tool_validation_snapshot={})
+        launch = _build_worker_launch_config(load_config(runtime_paths), tool_validation_snapshot={})
         projection = manager._projected_config(
             paths,
             launch=launch,
@@ -1751,8 +1807,8 @@ def test_docker_backend_ensures_worker_container_and_bind_mount(
     _assert_projected_config_snapshot(projection_root, tmp_path)
     assert run_call["user"] == "1000:1000"
     assert run_call["ports"] == {"8766/tcp": ("127.0.0.1", None)}
-    assert "cap_drop" not in run_call
-    assert "security_opt" not in run_call
+    assert run_call["cap_drop"] == ["ALL"]
+    assert run_call["security_opt"] == ["no-new-privileges:true"]
 
     labels = run_call["labels"]
     assert isinstance(labels, dict)
@@ -1788,8 +1844,10 @@ def test_docker_computer_worker_uses_argument_filtered_browser_seccomp_profile(
 
     backend.ensure_worker(_spec(backend, _TEST_UNSCOPED_WORKER_KEY), now=10.0)
 
-    assert fake_client.containers.run_calls[0]["cap_drop"] == ["ALL"]
-    security_opt = fake_client.containers.run_calls[0]["security_opt"]
+    run_call = fake_client.containers.run_calls[0]
+    assert run_call["cap_drop"] == ["ALL"]
+    assert run_call["network"] == backend._worker_network_name()
+    security_opt = run_call["security_opt"]
     assert isinstance(security_opt, list)
     assert security_opt[0] == "no-new-privileges:true"
     assert len(security_opt) == 2
@@ -2294,7 +2352,8 @@ def test_docker_worker_that_never_answers_fails_with_a_start_timeout(
     tmp_path: Path,
 ) -> None:
     """A worker that never answers its health check in time fails with a start timeout."""
-    backend, _fake_client, _sync_calls = _backend(monkeypatch, tmp_path)
+    backend, _fake_client, _sync_calls = _backend(monkeypatch, tmp_path, ready_timeout_seconds=0.01)
+    assert script_check_launch_timeout_seconds(backend) == 60.0 + 0.01
     container = _FakeContainer(
         name="mindroom-worker-slow",
         image_identity="sha256:slow",
@@ -2304,10 +2363,9 @@ def test_docker_worker_that_never_answers_fails_with_a_start_timeout(
     )
     _install_health(monkeypatch, lambda _url: httpx.Response(503))
     monkeypatch.setattr(docker_backend_module, "_READY_POLL_INTERVAL_SECONDS", 0.0)
-    object.__setattr__(backend.config, "ready_timeout_seconds", 0.01)
 
     with pytest.raises(WorkerStartTimeoutError, match="did not become ready"):
-        DockerWorkerBackend._wait_for_ready(backend, container)
+        _DockerWorkerBackend._wait_for_ready(backend, container)
 
 
 def test_docker_backend_reports_no_progress_when_a_running_worker_fails_its_health_check(
@@ -2413,7 +2471,7 @@ def test_docker_worker_readiness_poll_wakes_the_progress_reporter_on_each_retry(
     monkeypatch.setattr(docker_backend_module, "_READY_POLL_INTERVAL_SECONDS", 0.0)
     ticks: list[None] = []
 
-    DockerWorkerBackend._wait_for_ready(backend, container, on_poll_tick=lambda: ticks.append(None))
+    _DockerWorkerBackend._wait_for_ready(backend, container, on_poll_tick=lambda: ticks.append(None))
 
     assert len(ticks) == 2
 
@@ -2604,7 +2662,7 @@ def test_docker_projection_copy_refuses_an_entry_swapped_after_validation(
         runtime_paths=runtime_paths,
         storage_root=storage,
     )
-    validate = docker_projection_module.validate_local_copy_source_dir
+    validate = validate_local_copy_source_dir
 
     def validate_then_swap(source_dir: Path, **kwargs: object) -> Path:
         validated = validate(source_dir, **kwargs)
@@ -3178,10 +3236,27 @@ administrators:
     }
 
 
+@pytest.mark.parametrize(
+    ("model", "fields"),
+    [
+        (DefaultsConfig, worker_projection._DEFAULTS_FIELDS),
+        (AgentConfig, worker_projection._AGENT_FIELDS),
+        (AgentPrivateConfig, worker_projection._PRIVATE_FIELDS),
+        (AgentPrivateKnowledgeConfig, worker_projection._PRIVATE_KNOWLEDGE_FIELDS),
+        (KnowledgeBaseConfig, worker_projection._KNOWLEDGE_BASE_FIELDS),
+        (PluginEntryConfig, worker_projection._PLUGIN_FIELDS),
+        (MemoryConfig, worker_projection._MEMORY_FIELDS),
+    ],
+)
+def test_worker_projection_allowlists_reference_live_fields(model: type[BaseModel], fields: tuple[str, ...]) -> None:
+    """Model field renames must not silently drop settings from the worker config."""
+    assert not set(fields).difference(model.model_fields)
+
+
 def test_worker_config_data_error_for_a_malformed_tool_entry_omits_its_values() -> None:
     """A tool entry the worker projection cannot read fails without repeating the credential written into it."""
     with pytest.raises(ValueError, match="Tool entries must be") as exc_info:
-        worker_config_data({"agents": {"code": {"tools": [{"openbb": {}, "extra": "inline-secret-value"}]}}})
+        worker_config_data({"agents": {"code": {"tools": [{"yfinance": {}, "extra": "inline-secret-value"}]}}})
 
     assert "inline-secret-value" not in str(exc_info.value)
 
@@ -3208,7 +3283,7 @@ def test_load_docker_client_auto_installs_optional_runtime(
         msg = f"Unexpected import: {name}"
         raise AssertionError(msg)
 
-    monkeypatch.setattr("mindroom.workers.backends.docker.ensure_docker_dependencies", _ensure)
+    monkeypatch.setattr("mindroom.workers.backends.docker._ensure_docker_dependencies", _ensure)
     monkeypatch.setattr("mindroom.workers.backends.docker.importlib.import_module", _import_module)
 
     client, errors = _load_docker_client_and_errors(runtime_paths=runtime_paths)
@@ -3242,7 +3317,7 @@ def test_load_docker_client_applies_migration_request_timeout(
         raise AssertionError(msg)
 
     monkeypatch.setattr(
-        "mindroom.workers.backends.docker.ensure_docker_dependencies",
+        "mindroom.workers.backends.docker._ensure_docker_dependencies",
         lambda _paths: pytest.fail("migration client must not install dependencies"),
     )
     monkeypatch.setattr("mindroom.workers.backends.docker.importlib.import_module", import_module)
@@ -3278,7 +3353,7 @@ def test_ensure_docker_dependencies_uses_explicit_runtime_paths(
 
     monkeypatch.setattr("mindroom.workers.backends.docker.ensure_optional_deps", _ensure_optional_deps)
 
-    ensure_docker_dependencies(runtime_paths)
+    _ensure_docker_dependencies(runtime_paths)
 
     assert captured["dependencies"] == ["docker"]
     assert captured["extra_name"] == "docker"
@@ -3634,7 +3709,7 @@ def test_docker_backend_retires_worker_despite_tampered_mounted_metadata(
     assert _control_metadata_path(tmp_path, run_key).exists() is False
 
 
-def _restart_backend(backend: DockerWorkerBackend, storage_root: Path) -> DockerWorkerBackend:
+def _restart_backend(backend: _DockerWorkerBackend, storage_root: Path) -> _DockerWorkerBackend:
     """Construct a new primary over the same storage root and fake Docker daemon."""
     return _docker_backend(config=backend.config, auth_token=_TEST_AUTH_TOKEN, storage_root=storage_root)
 
@@ -3646,6 +3721,68 @@ def _move_control_record_into_mounted_root(storage_root: Path, worker_key: str, 
     control_metadata_path.unlink()
     control_metadata_path.parent.rmdir()
     control_metadata_path.parent.parent.rmdir()
+
+
+@pytest.mark.asyncio
+async def test_startup_adopts_docker_records_but_not_local_worker_records(tmp_path: Path) -> None:
+    """Sharing a workers directory does not make local worker metadata a retired Docker record."""
+    paths = test_runtime_paths(tmp_path)
+    root = paths.storage_root
+    docker_key = "v1:default:unscoped:agent_a"
+    local_key = "v1:default:unscoped:agent_b"
+    explicit_non_docker_key = "v1:default:unscoped:agent_c"
+    for key, fields in (
+        (docker_key, {"backend_name": "docker", "container_name": "untrusted"}),
+        (local_key, {"backend_name": "local_sandbox_runner", "endpoint": "https://example.org"}),
+        (explicit_non_docker_key, {"backend_name": "local", "container_name": "untrusted"}),
+    ):
+        mounted = worker_root_path(root, key) / "metadata" / "worker.json"
+        mounted.parent.mkdir(parents=True)
+        mounted.write_text(json.dumps({"worker_key": key, **fields}), encoding="utf-8")
+
+    await prepare_runtime_storage(paths)
+
+    adopted = json.loads(_control_metadata_path(root, docker_key).read_bytes())
+    assert adopted["worker_key"] == docker_key
+    assert adopted["container_name"] != "untrusted"
+    assert not _control_metadata_path(root, local_key).parents[1].exists()
+    assert not _control_metadata_path(root, explicit_non_docker_key).parents[1].exists()
+
+
+@pytest.mark.asyncio
+async def test_startup_skips_corrupt_docker_records_and_adopts_healthy_peers(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Review the whole tree at startup even when mounted or control records cannot be decoded."""
+    paths = test_runtime_paths(tmp_path)
+    root = paths.storage_root
+    healthy_key = "v1:default:unscoped:agent_a"
+    healthy = worker_root_path(root, healthy_key) / "metadata" / "worker.json"
+    healthy.parent.mkdir(parents=True)
+    healthy.write_text(json.dumps({"worker_key": healthy_key, "container_name": "untrusted"}), encoding="utf-8")
+    nested = b'{"worker_key":' + b"[" * 65536 + b"0" + b"]" * 65536 + b"}"
+    bad_records = {
+        worker_root_path(root, "v1:default:unscoped:agent_b") / "metadata" / "worker.json": nested,
+        worker_root_path(root, "v1:default:unscoped:agent_c") / "metadata" / "worker.json": (
+            b'{"worker_key":"\\ud800","container_name":"untrusted"}'
+        ),
+        worker_root_path(root, "v1:default:unscoped:agent_d") / "metadata" / "worker.json": b'{"worker_key":"\xff"}',
+        _control_metadata_path(root, "v1:default:unscoped:agent_e"): nested,
+    }
+    for path, record in bad_records.items():
+        path.parent.mkdir(parents=True)
+        path.write_bytes(record)
+
+    await prepare_runtime_storage(paths)
+
+    assert {path: path.read_bytes() for path in bad_records} == bad_records
+    adopted = json.loads(_control_metadata_path(root, healthy_key).read_bytes())
+    assert adopted["worker_key"] == healthy_key
+    assert adopted["container_name"] != "untrusted"
+    assert adopted["status"] == "idle"
+    assert sum("Skipping unreadable legacy Docker worker record" in msg for msg in caplog.messages) == 3
+    assert sum("Skipping unreadable Docker control record" in msg for msg in caplog.messages) == 1
 
 
 def test_docker_backend_adopts_legacy_mounted_worker_records(
@@ -3744,11 +3881,12 @@ def test_docker_backend_skips_unverifiable_legacy_worker_records(
     _move_control_record_into_mounted_root(tmp_path, _TEST_UNSCOPED_WORKER_KEY, {})
     victim_record = worker_root_path(tmp_path, victim_key) / "metadata" / "worker.json"
     attacker_record = worker_root_path(tmp_path, _TEST_UNSCOPED_WORKER_KEY) / "metadata" / "worker.json"
+    released = victim_record.read_bytes()
     victim_record.unlink()
     if tampering == "foreign_key":
-        attacker_record.write_text(json.dumps({"worker_key": victim_key}), encoding="utf-8")
+        attacker_record.write_bytes(released)
     elif tampering == "symlinked_record":
-        victim_record.write_text(json.dumps({"worker_key": victim_key}), encoding="utf-8")
+        victim_record.write_bytes(released)
         attacker_record.unlink()
         attacker_record.symlink_to(victim_record)
     else:
@@ -3824,7 +3962,7 @@ def test_docker_backend_refuses_worker_root_swapped_after_identity_validation(
     sentinel.write_text("keep", encoding="utf-8")
     retired_root = tmp_path / "retired-original"
     swapped = False
-    original_stat = worker_retirement_module.os.stat
+    original_stat = os.stat
 
     def stat_after_swap(
         path: str | bytes,
@@ -3833,16 +3971,19 @@ def test_docker_backend_refuses_worker_root_swapped_after_identity_validation(
         follow_symlinks: bool = True,
     ) -> object:
         nonlocal swapped
-        if path == state_root.name and dir_fd is not None and not swapped:
-            descriptor_root = Path(f"/proc/self/fd/{dir_fd}").resolve()
-            if descriptor_root == backend._workers_root:
-                state_root.rename(retired_root)
-                replacement_root.rename(state_root)
-                replacement_root.symlink_to(state_root, target_is_directory=True)
-                swapped = True
+        if (
+            path == state_root.name
+            and dir_fd is not None
+            and not swapped
+            and os.path.samestat(os.fstat(dir_fd), original_stat(backend._workers_root))
+        ):
+            state_root.rename(retired_root)
+            replacement_root.rename(state_root)
+            replacement_root.symlink_to(state_root, target_is_directory=True)
+            swapped = True
         return original_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
 
-    monkeypatch.setattr(worker_retirement_module.os, "stat", stat_after_swap)
+    monkeypatch.setattr(os, "stat", stat_after_swap)
 
     with pytest.raises(WorkerBackendError, match="changed during retirement"):
         backend.retire_worker(run_key)
@@ -3870,7 +4011,7 @@ def test_docker_backend_refuses_projection_root_swapped_after_validation(
     (replacement_root / "keep.txt").write_text("keep", encoding="utf-8")
     retired_projection_root = tmp_path / "retired-projection"
     swapped = False
-    original_stat = worker_retirement_module.os.stat
+    original_stat = os.stat
 
     def stat_after_swap(
         path: str | bytes,
@@ -3879,15 +4020,18 @@ def test_docker_backend_refuses_projection_root_swapped_after_validation(
         follow_symlinks: bool = True,
     ) -> object:
         nonlocal swapped
-        if path == worker_name and dir_fd is not None and not swapped:
-            descriptor_root = Path(f"/proc/self/fd/{dir_fd}").resolve()
-            if descriptor_root == projected_configs_root:
-                projection_root.rename(retired_projection_root)
-                replacement_root.rename(projection_root)
-                swapped = True
+        if (
+            path == worker_name
+            and dir_fd is not None
+            and not swapped
+            and os.path.samestat(os.fstat(dir_fd), original_stat(projected_configs_root))
+        ):
+            projection_root.rename(retired_projection_root)
+            replacement_root.rename(projection_root)
+            swapped = True
         return original_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
 
-    monkeypatch.setattr(worker_retirement_module.os, "stat", stat_after_swap)
+    monkeypatch.setattr(os, "stat", stat_after_swap)
 
     with pytest.raises(WorkerBackendError, match="changed during retirement"):
         backend.retire_worker(run_key)
@@ -3968,7 +4112,7 @@ def test_docker_worker_ready_failure_surfaces_container_logs(
 
     # Call the real implementation; _backend patches the instance attribute.
     with pytest.raises(WorkerBackendError) as exc_info:
-        DockerWorkerBackend._wait_for_ready(backend, container)
+        _DockerWorkerBackend._wait_for_ready(backend, container)
     message = str(exc_info.value)
     assert "display_name" in message
     assert "sk-secret-value" not in message
@@ -4018,7 +4162,7 @@ def test_docker_worker_readiness_rejects_incompatible_image(
         WorkerBackendError,
         match=r"^Docker worker image '.+' is incompatible.*expected worker protocol",
     ):
-        DockerWorkerBackend._wait_for_ready(backend, container)
+        _DockerWorkerBackend._wait_for_ready(backend, container)
 
 
 @pytest.mark.parametrize("stale_protocol", [0, 3], ids=["no-protocol", "before-environment-removals"])
@@ -4203,6 +4347,35 @@ def test_docker_worker_concurrent_tag_update_converges_each_ensure_on_the_pulled
     backend.ensure_worker(_spec(backend, recovering_key), now=1.0)
     backend.ensure_worker(_spec(backend, stale_reader_key), now=1.0)
     assert len(fake_client.containers.created_containers) == created_count
+
+
+def test_docker_worker_lookup_does_not_wait_for_another_cold_start(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A lookup of a ready worker must not inspect a worker still waiting for readiness."""
+    backend, fake_client, _sync_calls = _backend(monkeypatch, tmp_path)
+    running = backend.ensure_worker(_spec(backend, _TEST_UNSCOPED_WORKER_KEY), now=0.0)
+    starting_spec = _spec(backend, "v1:default:unscoped:research")
+    waiting_for_ready = threading.Event()
+    release_start = threading.Event()
+
+    def wait_for_ready(_container: _FakeContainer, **_kwargs: object) -> None:
+        waiting_for_ready.set()
+        assert release_start.wait(timeout=5.0)
+
+    monkeypatch.setattr(backend, "_wait_for_ready", wait_for_ready)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        start = executor.submit(backend.ensure_worker, starting_spec, now=1.0)
+        try:
+            assert waiting_for_ready.wait(timeout=5.0)
+            fake_client.containers.get_calls.clear()
+            query = executor.submit(backend.get_worker, running.worker_key, now=1.0)
+            assert query.result(timeout=1.0) == running
+            assert fake_client.containers.get_calls == [backend._container_name_for_worker(running.worker_key)]
+        finally:
+            release_start.set()
+        assert start.result(timeout=5.0).status == "ready"
 
 
 def test_docker_backend_cleanup_reaps_abandoned_failed_container(
@@ -4659,6 +4832,7 @@ def test_docker_backend_uses_distinct_container_names_for_different_storage_root
 
     assert first_handle.worker_id != second_handle.worker_id
     assert first_client.containers.run_calls[0]["name"] != second_client.containers.run_calls[0]["name"]
+    assert first_client.containers.run_calls[0]["network"] != second_client.containers.run_calls[0]["network"]
 
 
 def test_docker_backend_shutdown_removes_running_containers_and_keeps_idle_metadata(
@@ -4670,13 +4844,143 @@ def test_docker_backend_shutdown_removes_running_containers_and_keeps_idle_metad
 
     handle = backend.ensure_worker(_spec(backend, _TEST_UNSCOPED_WORKER_KEY), now=10.0)
     container = fake_client.containers.by_name[handle.worker_id]
+    network = fake_client.networks.get(backend._worker_network_name())
 
     backend.shutdown()
+    backend.shutdown()  # Missing containers and networks are harmless.
 
     assert container.removed == 1
+    assert network.removed
     idle_handle = backend.list_workers(now=20.0)[0]
     assert idle_handle.status == "idle"
     assert idle_handle.failure_reason is None
+
+
+def test_docker_backend_shutdown_keeps_network_when_container_removal_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Do not try to remove an owned network if a worker could still be attached."""
+    backend, client, _ = _backend(monkeypatch, tmp_path)
+    handle = backend.ensure_worker(_spec(backend, _TEST_UNSCOPED_WORKER_KEY), now=10.0)
+
+    def fail_removal(*, force: bool) -> Never:
+        assert force
+        msg = "Docker container removal denied"
+        raise _FakeDockerError(msg)
+
+    monkeypatch.setattr(client.containers.get(handle.worker_id), "remove", fail_removal)
+    with pytest.raises(WorkerBackendError, match="Docker container removal denied"):
+        backend.shutdown()
+    assert not client.networks.get(backend._worker_network_name()).removed
+
+
+def test_docker_backend_shutdown_reports_network_removal_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """An unexpected daemon error removing the owned bridge surfaces after worker cleanup."""
+    backend, client, _ = _backend(monkeypatch, tmp_path)
+    handle = backend.ensure_worker(_spec(backend, _TEST_UNSCOPED_WORKER_KEY), now=10.0)
+    container = client.containers.get(handle.worker_id)
+
+    def fail_removal() -> Never:
+        msg = "network has active endpoints"
+        raise _FakeDockerError(msg)
+
+    monkeypatch.setattr(client.networks.get(backend._worker_network_name()), "remove", fail_removal)
+    with pytest.raises(WorkerBackendError, match=r"Failed to shut down Docker workers: .*network has active endpoints"):
+        backend.shutdown()
+    assert container.removed == 1
+
+
+@pytest.mark.parametrize(
+    ("attr", "value", "error"),
+    [
+        ("Labels", {}, "not owned"),
+        ("Driver", "overlay", "must be a bridge"),
+        ("Options", {}, "enable_icc=false"),
+        (
+            "Options",
+            {"com.docker.network.bridge.enable_icc": "false", "com.docker.network.bridge.name": "other-bridge"},
+            r"bridge\.name=mr-",
+        ),
+    ],
+)
+def test_docker_backend_rejects_untrusted_worker_network(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    attr: str,
+    value: object,
+    error: str,
+) -> None:
+    """An unsafe bridge cannot be used for a new or restarted worker; shutdown leaves foreign networks alone."""
+    backend, client, _ = _backend(monkeypatch, tmp_path)
+    spec = _spec(backend, _TEST_UNSCOPED_WORKER_KEY)
+    backend._ensure_worker_network()
+    network = client.networks.get(backend._worker_network_name())
+    attrs = dict(network.attrs)
+    network.attrs[attr] = value
+    with pytest.raises(WorkerBackendError, match=error):
+        backend.ensure_worker(spec, now=10.0)
+    assert not client.containers.run_calls
+    network.attrs = attrs
+    handle = backend.ensure_worker(spec, now=20.0)
+    container = client.containers.get(handle.worker_id)
+    container.stop()
+    network.attrs[attr] = value
+    with pytest.raises(WorkerBackendError, match=error):
+        backend.ensure_worker(spec, now=30.0)
+    assert container.started == 0
+    backend.shutdown()
+    assert network.removed == (attr != "Labels")
+
+
+def test_docker_backend_adopts_network_created_concurrently(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A failed create can reuse a verified bridge created by another backend."""
+    backend, client, _ = _backend(monkeypatch, tmp_path)
+    create = client.networks.create
+
+    def concurrent_create(name: str, **kwargs: Any) -> Never:  # noqa: ANN401 - mirrors fake Docker API
+        create(name, **kwargs)
+        msg = "network with that name already exists"
+        raise _FakeDockerError(msg)
+
+    monkeypatch.setattr(client.networks, "create", concurrent_create)
+    backend.ensure_worker(_spec(backend, _TEST_UNSCOPED_WORKER_KEY), now=10.0)
+    assert client.containers.run_calls[0]["network"] == backend._worker_network_name()
+
+
+def test_docker_backend_recreates_stopped_worker_only_after_bridge_is_pruned(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A stopped worker can restart only while it still references the current bridge ID."""
+    backend, client, _ = _backend(monkeypatch, tmp_path)
+    spec = _spec(backend, _TEST_UNSCOPED_WORKER_KEY)
+    handle = backend.ensure_worker(spec, now=10.0)
+    container = client.containers.get(handle.worker_id)
+    name = backend._worker_network_name()
+    network = client.networks.get(name)
+
+    container.stop()
+    backend.ensure_worker(spec, now=20.0)
+    assert container.started == 1
+    assert container.removed == 0
+    assert client.containers.get(handle.worker_id) is container
+
+    container.stop()
+    network.remove()
+    del client.images.by_name[backend.config.image]
+    backend.ensure_worker(spec, now=30.0)
+    assert container.started == 1
+    assert container.removed == 1
+    assert client.images.pulls == []
+    new_container = client.containers.get(handle.worker_id)
+    new_network = client.networks.get(name)
+    assert new_network.id != network.id
+    assert new_network.attrs["Options"] == network.attrs["Options"]
+    assert new_container.attrs["NetworkSettings"]["Networks"][name]["NetworkID"] == new_network.id
 
 
 def _edit_config_file(path: Path, edit: Callable[[dict[str, Any]], None]) -> None:
@@ -5041,12 +5345,12 @@ models:
         process_env={"MINDROOM_SANDBOX_RUNNER_MODE": "true"},
     )
     projected_runtime_config = load_config(projected_runtime_paths)
-    workspace = resolve_agent_workspace_from_state_path(
+    workspace = resolve_agent_workspace_from_scope(
         "alpha",
         projected_runtime_config,
         runtime_paths=projected_runtime_paths,
-        state_storage_path=tmp_path / "private-root",
-        use_state_storage_path=True,
+        scope_root=projected_runtime_paths.storage_root / "private-root",
+        use_private_scope=True,
         create=True,
     )
 
@@ -5245,8 +5549,8 @@ def test_docker_backend_projects_shared_agent_for_narrower_user_agent_worker(
     volumes = _volumes_by_source(fake_client.containers.run_calls[0]["volumes"])
     projected_config = yaml.safe_load((_projection_root(volumes) / "config.yaml").read_text(encoding="utf-8"))
     assert list(projected_config["agents"]) == ["alpha"]
-    assert str(agent_state_root_path(tmp_path, "alpha") / "workspace") in volumes
-    assert str(agent_state_root_path(tmp_path, "alpha")) not in volumes
+    assert str(agent_scope_root_path(tmp_path, "alpha") / "workspace") in volumes
+    assert str(agent_scope_root_path(tmp_path, "alpha")) not in volumes
 
 
 def test_docker_backend_precreates_nested_storage_mount_targets(
@@ -5347,7 +5651,9 @@ def test_docker_backend_never_mounts_a_missing_or_linked_private_workspace(
         "@alice:localhost",
     )
     ensure_private_instance_identity(tmp_path, worker_key=worker_key, requester_id="@mallory:localhost")
-    (private_instance_scope_root_path(tmp_path, worker_key) / "alpha").symlink_to(
+    scope = private_instance_scope_root_path(tmp_path, worker_key)
+    scope.mkdir(parents=True, exist_ok=True)
+    (scope / "alpha").symlink_to(
         victim_workspace.parent,
         target_is_directory=True,
     )
@@ -6124,8 +6430,11 @@ def test_docker_backend_restarts_a_stopped_worker_whose_image_left_the_local_dae
     assert len(fake_client.containers.run_calls) == 1
 
 
-def test_docker_workers_get_their_own_runner_tokens(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """A runner token taken from one requester's worker must not authenticate to another requester's worker."""
+def test_docker_workers_share_an_isolated_bridge_but_not_runner_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A runtime shares one isolated bridge and gives each worker its own runner token."""
     runtime_paths = resolve_primary_runtime_paths(
         config_path=tmp_path / "config.yaml",
         storage_path=tmp_path,
@@ -6139,15 +6448,30 @@ def test_docker_workers_get_their_own_runner_tokens(monkeypatch: pytest.MonkeyPa
     for call, handle in zip(fake_client.containers.run_calls, handles, strict=True):
         assert call["environment"][SANDBOX_RUNTIME_ENV_BY_KEY["proxy_token"]] == handle.auth_token
         assert _TEST_AUTH_TOKEN not in json.dumps(call, default=str)
+    name = f"mindroom-worker-net-{backend._runtime_namespace}"
+    assert [call["network"] for call in fake_client.containers.run_calls] == [name, name]
+    assert fake_client.networks.by_name.keys() == {name}
+    assert fake_client.networks.get(name).attrs == {
+        "Driver": "bridge",
+        "Options": {
+            "com.docker.network.bridge.enable_icc": "false",
+            "com.docker.network.bridge.name": f"mr-{hashlib.sha256(name.encode()).hexdigest()[:12]}",
+        },
+        "Labels": {
+            "app.mindroom.ai/managed-by": "mindroom",
+            "mindroom.ai/component": "worker-network",
+            "mindroom.ai/runtime-namespace": backend._runtime_namespace,
+        },
+    }
 
 
 @pytest.mark.parametrize("flag", [None, "false"])
-def test_docker_ordinary_workers_run_without_computer_security_options(
+def test_docker_ordinary_workers_run_with_baseline_security(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     flag: str | None,
 ) -> None:
-    """Without the Computer opt-in, a worker keeps Docker's default security and is reused while nothing changes."""
+    """Ordinary workers keep Docker's default seccomp policy alongside the baseline hardening."""
     env = {
         "MINDROOM_WORKER_BACKEND": "docker",
         "MINDROOM_DOCKER_WORKER_IMAGE": "ghcr.io/mindroom-ai/mindroom:latest",
@@ -6165,8 +6489,8 @@ def test_docker_ordinary_workers_run_without_computer_security_options(
     first = backend.ensure_worker(_spec(backend, _TEST_UNSCOPED_WORKER_KEY), now=10.0)
     second = backend.ensure_worker(_spec(backend, _TEST_UNSCOPED_WORKER_KEY), now=20.0)
 
-    assert "cap_drop" not in client.containers.run_calls[0]
-    assert "security_opt" not in client.containers.run_calls[0]
+    assert client.containers.run_calls[0]["cap_drop"] == ["ALL"]
+    assert client.containers.run_calls[0]["security_opt"] == ["no-new-privileges:true"]
     assert second.worker_id == first.worker_id
     assert client.containers.by_name[first.worker_id].removed == 0
     assert len(client.containers.run_calls) == 1
@@ -6262,11 +6586,10 @@ def test_docker_security_policy_changes_identity_and_replaces_worker(
     assert container.removed == 1
     assert len(client.containers.run_calls) == 2
     latest = client.containers.run_calls[-1]
+    assert latest["cap_drop"] == ["ALL"]
     if initial_policy == "computer":
-        assert "cap_drop" not in latest
-        assert "security_opt" not in latest
+        assert latest["security_opt"] == ["no-new-privileges:true"]
     else:
-        assert latest["cap_drop"] == ["ALL"]
         assert latest["security_opt"][0] == "no-new-privileges:true"
 
 
@@ -6376,70 +6699,53 @@ def test_docker_security_policy_resolution(
     assert DockerWorkerBackendConfig.from_runtime(paths).security_policy == expected
 
 
-@pytest.mark.parametrize("user", ["0", "0:0", "000:1000", "+0:0", "-0:0", "root", "root:users"])
-@pytest.mark.parametrize("worker_override", [False, True])
-def test_docker_computer_rejects_root_user(tmp_path: Path, user: str, *, worker_override: bool) -> None:
-    """Known root identities fail configuration before sandboxed Chromium starts."""
+@pytest.mark.parametrize("user", ["0", "0:0", "000:1000", "+0:0", "-0:0", "root", "root:users", ":1000", " :1000"])
+@pytest.mark.parametrize(("policy", "enabled"), [("runtime_default", "false"), ("computer", "true")])
+def test_docker_rejects_root_user(tmp_path: Path, user: str, policy: str, enabled: str) -> None:
+    """Known root identities fail configuration under either worker policy."""
     env = {
         "MINDROOM_DOCKER_WORKER_IMAGE": "test-image",
-        "MINDROOM_DOCKER_WORKER_SECURITY_POLICY": "computer",
+        "MINDROOM_DOCKER_WORKER_SECURITY_POLICY": policy,
         "MINDROOM_DOCKER_WORKER_USER": user,
-        WORKER_COMPUTER_ENABLED_ENV: "false" if worker_override else "true",
+        WORKER_COMPUTER_ENABLED_ENV: enabled,
     }
-    if worker_override:
-        env["MINDROOM_DOCKER_WORKER_ENV_JSON"] = json.dumps({WORKER_COMPUTER_ENABLED_ENV: "true"})
     paths = resolve_primary_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env=env)
-    with pytest.raises(WorkerBackendError, match="non-root"):
+    with pytest.raises(WorkerBackendError, match=r"non-root.*MINDROOM_DOCKER_WORKER_USER"):
         DockerWorkerBackendConfig.from_runtime(paths)
 
 
-def test_docker_computer_rejects_inherited_root_user(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The POSIX host-user default must pass the same Computer identity check."""
+def test_docker_rejects_inherited_root_user(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The POSIX host-user default must pass the same identity check."""
     monkeypatch.setattr("mindroom.workers.backends.docker_config.os.getuid", lambda: 0)
-    env = {
-        "MINDROOM_DOCKER_WORKER_IMAGE": "test-image",
-        "MINDROOM_DOCKER_WORKER_SECURITY_POLICY": "computer",
-        WORKER_COMPUTER_ENABLED_ENV: "true",
-    }
+    env = {"MINDROOM_DOCKER_WORKER_IMAGE": "test-image"}
     paths = resolve_primary_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env=env)
     with pytest.raises(WorkerBackendError, match="non-root"):
         DockerWorkerBackendConfig.from_runtime(paths)
 
 
-@pytest.mark.parametrize("user", ["0:0", "root"])
-def test_docker_direct_computer_rejects_root_before_client(
+@pytest.mark.parametrize("user", ["0:0", "root", ":1000", " :1000"])
+def test_docker_direct_config_rejects_root(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     user: str,
 ) -> None:
-    """Supplied configuration cannot skip the user check at backend construction."""
+    """A directly supplied config rejects root without needing a Docker backend."""
     backend, _, _ = _backend(monkeypatch, tmp_path)
-    paths = resolve_primary_runtime_paths(
-        config_path=tmp_path / "config.yaml",
-        storage_path=tmp_path,
-        process_env={WORKER_COMPUTER_ENABLED_ENV: "true"},
-    )
-    config = replace(backend.config, user=user, security_policy="computer")
-
-    def forbidden_client(**_kwargs: object) -> None:
-        pytest.fail("Root Computer configuration reached Docker client construction")
-
-    monkeypatch.setattr("mindroom.workers.backends.docker._load_docker_client_and_errors", forbidden_client)
     with pytest.raises(WorkerBackendError, match="non-root"):
-        _docker_backend(config=config, auth_token=_TEST_AUTH_TOKEN, storage_root=tmp_path, runtime_paths=paths)
+        replace(backend.config, user=user)
 
 
 @pytest.mark.parametrize(
     ("enabled", "policy", "user"),
     [
-        (False, "runtime_default", "root"),
-        (False, "computer", "0:0"),
+        (False, "runtime_default", "1000:0"),
+        (False, "runtime_default", ""),
         (True, "computer", "1000:0"),
         (True, "computer", "mindroom:users"),
         (True, "computer", ""),
     ],
 )
-def test_docker_computer_identity_validation_preserves_supported_users(
+def test_docker_identity_validation_preserves_supported_users(
     tmp_path: Path,
     *,
     enabled: bool,
@@ -6549,7 +6855,7 @@ def _ssh_backend(
     *,
     publish_host: str = "127.0.0.1",
     endpoint_host: str = "127.0.0.1",
-) -> tuple[DockerWorkerBackend, _FakeDockerClient]:
+) -> tuple[_DockerWorkerBackend, _FakeDockerClient]:
     base_backend, fake_client, _sync_calls = _backend(monkeypatch, tmp_path, config_text=_SSH_CONFIG_TEXT)
     if (publish_host, endpoint_host) == (base_backend.config.publish_host, base_backend.config.endpoint_host):
         return base_backend, fake_client
@@ -6920,7 +7226,7 @@ def test_docker_backend_ready_cache_invalidates_on_lifecycle_transitions_and_cre
     assert len(fake_client.containers.get_calls) >= 1
 
     # Credential mirroring failure on cache hit invalidates cache, records failure, and forces restart next ensure.
-    original_sync = docker_backend_module.sync_shared_credentials_to_worker
+    original_sync = sync_shared_credentials_to_worker
     failing = True
 
     def _flaky_sync(*args: object, **kwargs: object) -> None:
@@ -7135,7 +7441,7 @@ def test_open_health_http_client_reuses_default_ssl_context_and_respects_monkeyp
         created_contexts.append(ctx)
         return ctx
 
-    monkeypatch.setattr(docker_backend_module.httpx, "create_ssl_context", _tracking_create_ssl_context)
+    monkeypatch.setattr(httpx, "create_ssl_context", _tracking_create_ssl_context)
     monkeypatch.delenv("SSL_CERT_FILE", raising=False)
     monkeypatch.delenv("SSL_CERT_DIR", raising=False)
 
@@ -7186,7 +7492,7 @@ def test_open_health_http_client_reuses_default_ssl_context_and_respects_monkeyp
         seen_kwargs.append(kwargs)
         return contextlib.nullcontext()
 
-    monkeypatch.setattr(docker_backend_module.httpx, "Client", _patched_client)
+    monkeypatch.setattr(httpx, "Client", _patched_client)
     with docker_backend_module._open_health_http_client(timeout=3.0):
         pass
     assert seen_kwargs == [{"timeout": 3.0}]

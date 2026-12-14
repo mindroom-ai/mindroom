@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
+__all__ = ["probe", "profile"]
+
 _EXECUTABLE = "/usr/bin/sandbox-exec"
 _SYSTEM = (
     "/System",

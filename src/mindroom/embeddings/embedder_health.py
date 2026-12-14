@@ -5,13 +5,13 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING
 
+from mindroom.ai_policy import AIPolicyError, allowed_tags
 from mindroom.background_tasks import create_background_task
-from mindroom.config.resolution import memory_backend, memory_search
+from mindroom.config.resolution import memory_backend, memory_search, team_uses_mem0
 from mindroom.embeddings.errors import EMBEDDER_EMPTY_VECTOR_DETAIL, describe_embedder_error
 from mindroom.embeddings.health_state import (
     EmbedderHealthRecorder,
     capture_embedder_health_recorder,
-    get_embedder_failure,
     reset_embedder_health_generation,
 )
 from mindroom.logging_config import get_logger
@@ -46,19 +46,16 @@ def embedder_in_use(config: Config) -> bool:
 
 
 def semantic_embedder_configured(config: Config) -> bool:
-    """Return whether any memory backend or knowledge base needs the shared embedder."""
-    if any(base.mode == "semantic" for base in config.knowledge_bases.values()):
+    """Return whether memory, a knowledge base, or a knowledge graph uses the shared embedder."""
+    if config.knowledge_graph_agents() or any(base.mode == "semantic" for base in config.knowledge_bases.values()):
         return True
-    if _memory_backend_uses_embedder(config.memory.backend, config.memory.search.mode):
-        return True
-    for agent_name in config.agents:
-        if _memory_backend_uses_embedder(memory_backend(config, agent_name), memory_search(config, agent_name).mode):
+    for name in config.agents or (None,):
+        backend = memory_backend(config, name)
+        if backend == "mem0" or (backend == "file" and memory_search(config, name).mode == "semantic"):
             return True
-    return False
-
-
-def _memory_backend_uses_embedder(backend: str, search_mode: str) -> bool:
-    return backend == "mem0" or (backend == "file" and search_mode == "semantic")
+    return any(team_uses_mem0(config, name) for name in config.teams) or any(
+        policy.private_agent_knowledge_enabled for policy in config.get_agent_policies().values()
+    )
 
 
 _PROBE_TIMEOUT_SECONDS = 10.0
@@ -100,6 +97,8 @@ def probe_embedder(
         embedder = create_configured_embedder(config, runtime_paths, health_recorder=health_recorder)
         _bound_probe_client_timeout(embedder, config.memory.embedder.provider)
         vector = embedder.embed([_PROBE_TEXT], purpose="query")[0]
+    except AIPolicyError as exc:
+        return str(exc)
     except Exception as exc:
         return describe_embedder_error(exc)
     if not vector:
@@ -131,15 +130,16 @@ async def check_embedder_health(
 
 
 def handle_embedder_config_reload(current_config: Config, new_config: Config, runtime_paths: RuntimePaths) -> None:
-    """Reset recorded health and re-probe when a reload changed embedder use.
+    """Reset recorded health when the embedder, its use, or its policy allowlist changes.
 
-    A reload that only enables or disables the last semantic consumer changes
-    what the recorded health describes even when the embedder block itself is
-    identical, so both signals reset the generation.
+    Re-probe only when a consumer still uses the embedder after reload.
     """
-    if current_config.memory.embedder == new_config.memory.embedder and embedder_in_use(
-        current_config,
-    ) == embedder_in_use(new_config):
+    if (
+        current_config.memory.embedder == new_config.memory.embedder
+        and embedder_in_use(current_config) == embedder_in_use(new_config)
+        and allowed_tags(current_config.ai_policy, "embedding", include_active_scope=False)
+        == allowed_tags(new_config.ai_policy, "embedding", include_active_scope=False)
+    ):
         return
     reset_embedder_health_generation()
     if not embedder_in_use(new_config):
@@ -151,11 +151,8 @@ def handle_embedder_config_reload(current_config: Config, new_config: Config, ru
 
 
 __all__ = [
-    "EmbedderHealthRecorder",
-    "capture_embedder_health_recorder",
     "check_embedder_health",
     "embedder_in_use",
-    "get_embedder_failure",
     "handle_embedder_config_reload",
     "handle_embedder_credential_change",
     "probe_embedder",

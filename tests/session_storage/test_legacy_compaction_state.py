@@ -12,9 +12,9 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom.constants import MINDROOM_HISTORY_METADATA_KEY
 from mindroom.history.types import HistoryScope, ScopeSummary
 from mindroom.llm.runs import RunRecord
+from mindroom.run_metadata_keys import MINDROOM_HISTORY_METADATA_KEY
 from mindroom.session_storage import legacy_compaction_state, summary_rows
 from mindroom.session_storage.agent_storage import (
     create_agent_state_storage,
@@ -29,9 +29,9 @@ from mindroom.session_storage.legacy_scope_metadata import (
 from mindroom.session_storage.schema import TableNames, table_names
 from mindroom.session_storage.store import ConversationStore
 from mindroom.session_storage.types import ConversationSession
-from tests.conftest import create_agno_2_sessions_db
 from tests.history_helpers import StoredSummaryRow, stored_run_ids, summary_rows_of
 from tests.session_storage.agno_layout import recorded_owner, write_agno_database
+from tests.support.sessions import create_agno_2_sessions_db
 
 if TYPE_CHECKING:
     from pathlib import Path

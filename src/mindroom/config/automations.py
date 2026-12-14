@@ -21,6 +21,17 @@ from pydantic import (
 from mindroom.config.schema_hints import dashboard_hint
 from mindroom.config.validation import duplicate_items
 
+__all__ = [
+    "BUILTIN_AUTOMATION_NAMES",
+    "MAX_FILE_SHRINK",
+    "Automation",
+    "AutomationList",
+    "DreamingAutomation",
+    "ExplorationAutomation",
+    "PluginAutomation",
+    "PromptCurationAutomation",
+]
+
 _CRON_FIELDS = 5
 # No file may shrink by more than this in one pass, so no pass can be asked to cut more in total.
 MAX_FILE_SHRINK = 0.25

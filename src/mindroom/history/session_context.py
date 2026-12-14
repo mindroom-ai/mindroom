@@ -15,6 +15,10 @@ from mindroom.session_storage.agent_storage import (
     agent_session_database_path,
     create_session_storage,
     create_state_storage,
+    postgres_state_storage,
+    probe_agent_postgres_storage,
+    session_database_settings,
+    state_store_key,
 )
 from mindroom.session_storage.schema import TableNames
 
@@ -28,6 +32,18 @@ if TYPE_CHECKING:
     from mindroom.session_storage.types import ConversationSession
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = [
+    "ScopeSessionContext",
+    "create_scope_session_storage",
+    "load_bound_scope_session",
+    "load_scope_session",
+    "load_scope_session_from_storage",
+    "load_scrubbed_scope_session",
+    "probe_scope_postgres_storage",
+    "resolve_bound_team_scope",
+    "scope_session_database_path",
+    "scope_session_storage_identity",
+]
 
 _TEAM_STATE_ROOT_DIRNAME = "teams"
 
@@ -49,6 +65,7 @@ class ScopeSessionContext:
     session_id: str
     storage_factory: Callable[[], ConversationStore]
     session_exists: bool = True
+    execution_identity: ToolExecutionIdentity | None = None
 
     def first_session(self) -> ConversationSession:
         """Return a new session of this scope under ``session_id``, as the scope's first run starts it."""
@@ -92,11 +109,21 @@ def load_scope_session_from_storage(
     scope: HistoryScope,
     session_id: str,
     storage_factory: Callable[[], ConversationStore],
+    *,
+    execution_identity: ToolExecutionIdentity | None = None,
 ) -> ScopeSessionContext:
     """Open one scope's conversation store and load its session context."""
     storage = storage_factory()
     session = storage.load_session(session_id)
-    return ScopeSessionContext(scope, storage, session, session_id, storage_factory, session_exists=session is not None)
+    return ScopeSessionContext(
+        scope,
+        storage,
+        session,
+        session_id,
+        storage_factory,
+        session_exists=session is not None,
+        execution_identity=execution_identity,
+    )
 
 
 def load_scope_session(
@@ -114,7 +141,7 @@ def load_scope_session(
         runtime_paths=runtime_paths,
         execution_identity=execution_identity,
     )
-    return load_scope_session_from_storage(scope, session_id, storage_factory)
+    return load_scope_session_from_storage(scope, session_id, storage_factory, execution_identity=execution_identity)
 
 
 async def load_scrubbed_scope_session(
@@ -173,7 +200,31 @@ def create_scope_session_storage(
     if scope.kind == "agent":
         return create_session_storage(scope.scope_id, config, runtime_paths, execution_identity=execution_identity)
     storage_name = TableNames.of_team(scope).storage_name
-    return create_state_storage(storage_name, _team_session_state_root(storage_name, runtime_paths), scope)
+    return create_state_storage(
+        storage_name,
+        _team_session_state_root(storage_name, runtime_paths),
+        scope,
+        runtime_paths=runtime_paths,
+        config=config,
+    )
+
+
+def probe_scope_postgres_storage(
+    *,
+    scope: HistoryScope,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    execution_identity: ToolExecutionIdentity | None,
+) -> ConversationStore | None:
+    """Resolve a PostgreSQL scope for read-only inspection without publishing it."""
+    if scope.kind == "agent":
+        return probe_agent_postgres_storage(scope.scope_id, config, runtime_paths, execution_identity)
+    names = TableNames.of_team(scope)
+    return postgres_state_storage(
+        names.database_path(_team_session_state_root(names.storage_name, runtime_paths)),
+        session_database_settings(runtime_paths, config),
+        state_store_key(names.storage_name, scope),
+    )
 
 
 def scope_session_database_path(
@@ -188,6 +239,30 @@ def scope_session_database_path(
         return agent_session_database_path(scope.scope_id, config, runtime_paths, execution_identity)
     names = TableNames.of_team(scope)
     return names.database_path(_team_session_state_root(names.storage_name, runtime_paths))
+
+
+def scope_session_storage_identity(
+    *,
+    scope: HistoryScope,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    execution_identity: ToolExecutionIdentity | None,
+) -> Path | str | None:
+    """Resolve the store's cache identity without creating a database or catalog entry."""
+    if session_database_settings(runtime_paths, config).backend == "postgres":
+        store = probe_scope_postgres_storage(
+            scope=scope,
+            config=config,
+            runtime_paths=runtime_paths,
+            execution_identity=execution_identity,
+        )
+        return store.identity_key if store is not None else None
+    return scope_session_database_path(
+        scope=scope,
+        config=config,
+        runtime_paths=runtime_paths,
+        execution_identity=execution_identity,
+    ).resolve()
 
 
 def _team_session_state_root(storage_name: str, runtime_paths: RuntimePaths) -> Path:

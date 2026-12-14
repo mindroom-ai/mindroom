@@ -18,8 +18,9 @@ from mindroom.config.main import Config
 from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.delegation import records
 from mindroom.delegation.audit import start_child_record
+from mindroom.delegation.sessions import reserve_subagent_turn
 from mindroom.delegation.state import DelegationState, child_execution_identity
-from mindroom.event_journal import ApprovalDecision
+from mindroom.event_journal.approval_calls import ApprovalDecision
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.response_turn import paused_attempt_from_response
 from mindroom.runtime_resolution import resolve_agent_storage
@@ -27,9 +28,9 @@ from mindroom.session_ids import create_session_id
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.schema import TableNames
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-from tests.conftest import bind_runtime_paths, test_runtime_paths
 from tests.delegation_helpers import ScriptedAgents, approval_calls_for, approval_executor, resume
 from tests.fakes.scripted_model import ScriptStep, answer, usage
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 from tests.session_storage.goldens import STORAGE
 from tests.teams.squad import scripted
 
@@ -39,7 +40,7 @@ if TYPE_CHECKING:
     import pytest
 
     from mindroom.constants import RuntimePaths
-    from mindroom.event_journal import ApprovalCall
+    from mindroom.event_journal.approval_calls import ApprovalCall
     from mindroom.response_turn import PausedAttempt
     from mindroom.session_storage.store import ConversationStore
     from tests.fakes.scripted_model import ScriptedModel
@@ -175,6 +176,8 @@ async def setup_resume(
     assert paused.status is RunStatus.paused
     for child in DelegationState.from_metadata(paused.metadata).children:
         _open_dump("helper", config, paths, child_execution_identity(child), f"agent_helper__before_{run_id}")
+        # The run dumps do not include the primary-owned subagent session from the paused capture.
+        await reserve_subagent_turn(child, owner=identity, runtime_paths=paths)
         # The child's audit record is on disk beside its store; the capture started it on its frozen clock.
         monkeypatch.setattr(records, "_utc_timestamp", lambda: "2027-01-15T08:26:00+00:00")
         await start_child_record(

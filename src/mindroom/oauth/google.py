@@ -13,6 +13,7 @@ import httpx
 
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.credentials.manager import get_runtime_credentials_manager
+from mindroom.credentials.policy import RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY
 from mindroom.logging_config import get_logger
 from mindroom.matrix.provisioning_env import (
     local_client_headers,
@@ -25,11 +26,11 @@ from mindroom.oauth.google_platform_relay import (
     PlatformGoogleOAuthRelay,
 )
 from mindroom.oauth.providers import (
-    RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY,
     OAuthClaimValidationError,
     OAuthConsentGroup,
     OAuthProvider,
     OAuthProviderError,
+    OAuthRuntimeBootstrapper,
     OAuthRuntimeEndpoints,
     OAuthTokenResult,
     is_oauth_loopback_hostname,
@@ -39,6 +40,17 @@ from mindroom.oauth.providers import (
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.oauth.providers import OAuthClientConfig, OAuthClientConfigResolution
+
+__all__ = [
+    "GOOGLE_DRIVE_READ_OAUTH_SCOPES",
+    "GOOGLE_DRIVE_WRITE_SCOPE",
+    "GOOGLE_GMAIL_SETTINGS_SCOPE",
+    "google_cloud_oauth_provider",
+    "google_oauth_provider",
+    "google_oauth_providers",
+    "google_service_scopes",
+    "with_google_account_picker",
+]
 
 logger = get_logger(__name__)
 
@@ -59,6 +71,7 @@ GOOGLE_DRIVE_READ_OAUTH_SCOPES = (
     "https://www.googleapis.com/auth/drive.readonly",
 )
 GOOGLE_DRIVE_WRITE_SCOPE = "https://www.googleapis.com/auth/drive"
+GOOGLE_GMAIL_SETTINGS_SCOPE = "https://www.googleapis.com/auth/gmail.settings.basic"
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +83,8 @@ class _GoogleProviderSpec:
     # Requested after `_GOOGLE_IDENTITY_SCOPES`.
     service_scopes: tuple[str, ...]
     status_capabilities: tuple[str, ...]
+    # Service scopes a stored grant may lack and stay connected, with the capability each adds.
+    optional_service_scopes: tuple[tuple[str, str], ...] = ()
     include_granted_scopes: bool = True
     # The provisioned client is not verified for this scope, so Google warns about or blocks a request that asks for it;
     # the provider keeps its own sign-in instead of joining the Google consent group.
@@ -113,8 +128,10 @@ _GOOGLE_PROVIDERS = {
     "google_gmail": _GoogleProviderSpec(
         display_name="Gmail",
         tool_config_service="gmail",
-        service_scopes=("https://www.googleapis.com/auth/gmail.modify",),
-        status_capabilities=("Gmail read, send, draft, and mailbox management",),
+        service_scopes=("https://www.googleapis.com/auth/gmail.modify", GOOGLE_GMAIL_SETTINGS_SCOPE),
+        status_capabilities=("Gmail read, send, draft, and mailbox management", "Gmail filters"),
+        optional_service_scopes=((GOOGLE_GMAIL_SETTINGS_SCOPE, "Gmail filters"),),
+        provisioned_client_unverified=True,
     ),
     "google_sheets": _GoogleProviderSpec(
         display_name="Google Sheets",
@@ -179,7 +196,28 @@ def _paired_desktop_request(runtime_paths: RuntimePaths) -> tuple[str, Mapping[s
     return f"{provisioning_url}{_GOOGLE_PROVISIONING_PATH}", local_client_headers(*credentials)
 
 
+def _can_attempt_client_setup(provider_id: str, runtime_paths: RuntimePaths, on_loopback: bool) -> bool:
+    """Check whether Connect could provision a client, without contacting a provisioning service."""
+    if PlatformGoogleOAuthRelay.configured(runtime_paths):
+        relay = PlatformGoogleOAuthRelay.from_runtime(runtime_paths)
+        if on_loopback or relay is None or relay.key is None:
+            return False
+        manager = get_runtime_credentials_manager(runtime_paths)
+        cached = manager.load_credentials(GOOGLE_SHARED_OAUTH_CLIENT_SERVICE)
+        return not cached or (
+            cached.get(RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY) is True
+            and (not _is_fresh(cached) or not relay.matches_cache(cached) or provider_id in cached["allowed_providers"])
+        )
+    if not on_loopback:
+        return False
+    try:
+        return _paired_desktop_request(runtime_paths) is not None
+    except (OAuthProviderError, httpx.InvalidURL):
+        return False
+
+
 def _desktop_client_metadata(payload: object) -> dict[str, Any] | None:
+    """Validate paired desktop metadata without treating a relay cache as a direct Google client."""
     if not isinstance(payload, Mapping) or payload.get(PLATFORM_RELAY_MARKER) is True:
         return None
     client_id, client_secret = payload.get("client_id"), payload.get("client_secret")
@@ -377,8 +415,12 @@ def google_oauth_provider(provider_id: str) -> OAuthProvider:
         allowed_hosted_domains_env=_google_domain_env_names(provider_id, "ALLOWED_HOSTED_DOMAINS"),
         extra_auth_params=extra_auth_params,
         pkce_code_challenge_method="S256",
-        runtime_bootstrapper=_google_runtime_bootstrapper,
+        runtime_bootstrapper=OAuthRuntimeBootstrapper(
+            _google_runtime_bootstrapper,
+            partial(_can_attempt_client_setup, provider_id),
+        ),
         status_capabilities=spec.status_capabilities,
+        optional_scopes=dict(spec.optional_service_scopes),
         token_parser=_google_token_parser,
     )
 

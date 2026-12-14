@@ -19,6 +19,15 @@ if TYPE_CHECKING:
 
     from mindroom.mcp_gateway.store import GatewayOAuthStore
 
+__all__ = [
+    "AccountConflictError",
+    "AccountNotFoundError",
+    "AccountValidationError",
+    "GatewayAccounts",
+    "account_is_active",
+    "canonical_fields",
+]
+
 _EXTERNAL_CLOCK_SKEW_SECONDS = 60
 
 

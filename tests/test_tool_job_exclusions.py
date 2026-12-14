@@ -18,16 +18,16 @@ from mindroom.tool_jobs.control import pending_human_messages_context
 from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_background_tool_jobs
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_jobs.runtime import ToolJobRuntime, register_background_runtime
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.tool_system.runtime_context import (
-    get_tool_runtime_context,
-    tool_runtime_context,
-)
+from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.toolkits import toolkit_function_names
-from tests.conftest import make_config_reload_lifecycle, publish_test_plugins, test_runtime_paths
 from tests.delegation_helpers import _delegate_runtime_context, _runtime_paths
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.config_reload import make_config_reload_lifecycle
+from tests.support.plugins import publish_test_plugins
 from tests.tool_job_helpers import (
     JOB_TEST_TIMEOUT,
     job_actor,
@@ -112,7 +112,7 @@ async def test_an_excluded_shell_command_stops_at_its_timeout_without_a_job(
         stopped, schemas = await _invoke(
             actor,
             "run_shell_command",
-            timeout=1,
+            kill_after=1,
             args="echo $$ > started; while [ ! -f release ]; do sleep 0.01; done; printf 'native result'",
         )
         assert stopped.is_error, stopped.result
@@ -123,7 +123,7 @@ async def test_an_excluded_shell_command_stops_at_its_timeout_without_a_job(
         for name in toolkit_function_names(toolkit):
             assert "background_after" not in schemas[name]["properties"]
         run_schema = schemas["run_shell_command"]
-        assert "timeout" in run_schema["properties"]
+        assert "kill_after" in run_schema["properties"]
         assert "mindroom_output_path" in run_schema["properties"]
     finally:
         (tmp_path / "release").touch()
@@ -167,7 +167,7 @@ async def test_human_followup_keeps_shell_under_native_wait(tmp_path: Path, shel
             _invoke(
                 actor,
                 "run_shell_command",
-                timeout=5,
+                kill_after=5,
                 args="echo started > started; while [ ! -f release ]; do sleep 0.01; done; printf 'native result'",
             ),
         )

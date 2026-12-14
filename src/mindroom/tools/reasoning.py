@@ -17,6 +17,8 @@ from mindroom.tool_system.registration import register_tool_with_metadata
 if TYPE_CHECKING:
     from mindroom.custom_tools.reasoning import ReasoningTools
 
+__all__ = ["reasoning_tools"]
+
 
 @register_tool_with_metadata(
     name="reasoning",

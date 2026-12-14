@@ -5,7 +5,7 @@
 > A malicious plugin has full access to your credentials, Matrix sessions, file system, and network.
 > Only install plugins you trust and have reviewed.
 
-Plugins extend MindRoom with custom tools, [hooks](https://docs.mindroom.chat/hooks/), [automations](#automations), OAuth providers, and skills without changing MindRoom itself.
+Plugins extend MindRoom with custom tools, [hooks](https://docs.mindroom.chat/hooks/), [automations](#automations), OAuth providers, [memory backends](#memory-backends), and skills without changing MindRoom itself.
 Use one to add an integration MindRoom does not ship, react to or transform events, run agent maintenance on a schedule, or connect an additional Google or Atlassian account.
 A plugin is a directory with a `mindroom.plugin.json` manifest, loaded from the paths listed under `plugins:` in `config.yaml`.
 
@@ -56,14 +56,14 @@ The [mindroom-ai](https://github.com/mindroom-ai) organization maintains these o
 | [shell-guard-plugin](https://github.com/mindroom-ai/shell-guard-plugin) | Hooks | Blocks dangerous shell commands, such as `systemctl restart mindroom-chat`, through `tool:before_call` gating. |
 | [voice-enrich-plugin](https://github.com/mindroom-ai/voice-enrich-plugin) | Hooks | Warns the model about possible transcription errors in voice-transcribed messages. |
 | [location-enrich-plugin](https://github.com/mindroom-ai/location-enrich-plugin) | Hooks | Adds real-time GPS location from [Dawarich](https://dawarich.app/) to prompts, with place matching and movement classification. |
-| [response-audit-plugin](https://github.com/mindroom-ai/response-audit-plugin) | Hooks | Audits delivered answers with a [judgment backend](https://docs.mindroom.chat/configuration/threads/#judgment-backends) and asks the agent to verify facts that no lookup supported. |
+| [response-audit-plugin](https://github.com/mindroom-ai/response-audit-plugin) | Hooks | Audits delivered answers with a [judgment backend](https://docs.mindroom.chat/configuration/judgments/#judgment-backends) and asks the agent to verify facts that no lookup supported. |
 | [restart-resume-plugin](https://github.com/mindroom-ai/restart-resume-plugin) | Hooks | Re-activates threads tagged `pending-restart` after a bot restart. |
 | [thread-goal-plugin](https://github.com/mindroom-ai/thread-goal-plugin) | Hooks and tools | Per-thread goals stored in Matrix room state that survive context compaction and restarts. |
 | [thread-worktree-plugin](https://github.com/mindroom-ai/thread-worktree-plugin) | Hooks and tools | Ties a thread to a git worktree in Matrix room state and tells the agent that tied it to work there on every turn. |
 | [pull-request-plugin](https://github.com/mindroom-ai/pull-request-plugin) | Hooks and tools | Links GitHub pull requests to a thread in Matrix room state, by a tool and automatically when an agent creates one. |
 | [openviking-plugin](https://github.com/mindroom-ai/openviking-plugin) | Hooks and tools | Long-term memory through [OpenViking](https://github.com/volcengine/OpenViking) with automatic extraction, recall, and compaction archiving. |
 | [error-notifier-plugin](https://github.com/mindroom-ai/error-notifier-plugin) | Hooks | Posts a short, redacted alert to one Matrix room when MindRoom logs an error, with a suggested fix when it knows one. |
-| [injection-guard-plugin](https://github.com/mindroom-ai/injection-guard-plugin) | Hooks | Checks tool results with outside text for prompt injection with a [judgment backend](https://docs.mindroom.chat/configuration/threads/#judgment-backends) before the model reads them. |
+| [injection-guard-plugin](https://github.com/mindroom-ai/injection-guard-plugin) | Hooks | Checks tool results with outside text for prompt injection with a [judgment backend](https://docs.mindroom.chat/configuration/judgments/#judgment-backends) before the model reads them. |
 | [deep-research-plugin](https://github.com/mindroom-ai/deep-research-plugin) | Tools | Bounded, multi-round web research on the agent's own model that returns cited reports. |
 | [compaction-export-plugin](https://github.com/mindroom-ai/compaction-export-plugin) | Hooks | Automatically archives conversation compaction summaries to redacted per-compaction YAML snapshots in each agent's workspace (and plugin state for teams). |
 
@@ -99,7 +99,7 @@ plugins:
 | `path` | string | *required* | Plugin directory or Python package spec (see [Path resolution](#path-resolution)) |
 | `enabled` | bool | `true` | Set to `false` to disable the plugin without removing the entry |
 | `required` | bool | `false` | Set to `true` to make startup fail, and a reload be refused, when the plugin is skipped for any reason, instead of running without it; see [Broken plugins](#broken-plugins) |
-| `settings` | dict | `{}` | Free-form values passed to the plugin's hooks, automations, and OAuth module, and read by its routes and tools through its [plugin context](#plugin-context); masked as secret in the dashboard |
+| `settings` | dict | `{}` | Free-form values passed to the plugin's hooks, automations, OAuth module, and [memory factory](#memory-backends), and read by its routes and tools through its [plugin context](#plugin-context); masked as secret in the dashboard |
 | `hooks` | dict | `{}` | Per-hook overrides keyed by hook function name |
 
 Each hook override supports:
@@ -157,19 +157,20 @@ Keep in mind:
 - Only plugins already listed under `plugins:` are watched; a new plugin directory on disk is not loaded until you add it to `config.yaml`.
 - Callbacks already running finish on the old code; the new code applies to new events.
 - An editor that saves a file in two writes can briefly trigger an import error, followed by a successful reload on the second write.
-- Reload cancels `asyncio` tasks the plugin keeps in module-level variables, before its old [lifespan](#plugin-lifecycle)'s stop code runs; close connections and other resources in the lifespan, and keep tasks its stop code still needs in the lifespan's own variables or `process_state`.
+- A full module reload requests cancellation of unfinished `asyncio` tasks that replaced modules hold in globals or in containers one level deep, before the old [lifespan](#plugin-lifecycle) stops.
+  Keep tasks the stop code needs in the lifespan's own variables or `process_state`, which are exempt; MindRoom does not search all running coroutines by source file.
 
 ### Broken plugins
 
-`mindroom run` startup does not crash on a broken plugin unless its entry sets `required: true`, which stops startup with `Required plugin <path> failed to load: <reason>`.
-It logs `Failed to load plugin, skipping` (or `Plugin path does not exist, skipping`) and disables that plugin's tools.
-Only the primary process enforces `required`; a worker that cannot load the plugin skips it like any other.
+A broken plugin blocks `mindroom run` startup if selected for [memory](#memory-backends) or if its entry sets `required: true`; a required plugin reports `Required plugin <path> failed to load: <reason>`.
+Otherwise MindRoom logs `Failed to load plugin, skipping` (or `Plugin path does not exist, skipping`) and disables that plugin's tools.
+The primary process and headless runs enforce `required`; a worker that cannot load the plugin skips it like any other.
 If a broken tools module hides which tools it would have registered, unknown tool names in agent configs are also disabled with a warning.
 Agents keep a disabled tool in their config, including the tools a generated agent's owner chose, and offer it again once the plugin loads.
 Two plugins whose manifests share a `name` stop the whole configured plugin set from loading.
 `mindroom config validate` and `mindroom plugins check` report the same problems as errors instead.
 
-When a save breaks a plugin during hot reload, MindRoom skips that plugin the same way and keeps the other plugins active.
+When a save breaks an optional plugin that is not selected for memory during hot reload, MindRoom skips it and keeps the other plugins active.
 When the configured plugins cannot load together, such as two plugins sharing a `name`, or a required plugin would be skipped, MindRoom logs `Plugin reload failed; the previous plugins stay active` and keeps the previous plugins with their tools and hooks.
 A config change that would leave a required plugin skipped is refused, and the running config stays.
 The next valid save reloads normally.
@@ -205,7 +206,7 @@ mindroom plugins check pkg:my_skill_pack:plugins/demo
 ```
 
 The argument takes every form a `plugins:` entry takes, as listed in [Path resolution](#path-resolution) and [Python package plugins](#python-package-plugins), and relative paths resolve against the current directory instead of the config directory.
-The check strictly validates the manifest, imports declared modules, validates tool, hook, automation, and OAuth registrations, rejects automation names that are built-in or registered twice, and verifies that declared skill directories exist.
+The check strictly validates the manifest, imports declared modules, checks memory factories and tool, hook, automation, and OAuth registrations, rejects automation names that are built-in or registered twice, and verifies that declared skill directories exist.
 It prints the discovered tools, hooks, automations, and skill directories, and exits nonzero on failure.
 It also warns about each `import` statement of a `mindroom` module or name outside the [plugin API](#plugin-structure) in the plugin's Python files, with its file and line, even when the plugin fails to load.
 It leaves out the plugin's top-level `tests/` directory, the `conftest.py` and `test_*.py` files beside its manifest unless the manifest names one as a module, and any directory inside the plugin with its own manifest, which is a separate plugin.
@@ -219,6 +220,18 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](https://docs.mindroom.chat/hooks/) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
+Plugin API 1.70 adds [`runtime_room_reader`](#reading-a-room) for trusted background room reads.
+Plugin API 1.69 adds verified plaintext power reads for [routes](#reading-a-room) and [tools](#tool-runtime-context), and the [requester identity helpers](#people-agents-and-administrators).
+Plugin API 1.68 adds [`OAuthDiscoveryConfig.client_registration`](#oauth-providers), an opt-in registration preference of `"auto"`, `"dcr"`, or `"cimd"`.
+Plugin API 1.67 adds [memory backends](#memory-backends), [reply memory exposures](https://docs.mindroom.chat/hooks/#reply-memory-exposures), and [multi-type room state snapshots](https://docs.mindroom.chat/hooks/#room-state-and-recent-messages).
+Plugin API 1.66 adds optional `ProviderCall.request_tokens`, the known individual token counts when one dispatch combines multiple billable requests.
+Plugin API 1.65 adds [`RoomReader.human_members()`](#reading-a-room) to list joined people eligible for notifications.
+Plugin API 1.64 adds [`RoomMessenger.notify_members()`](#http-routes) to notify joined people without waking agents.
+Plugin API 1.63 adds [idempotent EventSource notices](#idempotent-notices).
+Plugin API 1.62 adds `function_action_toggles`, `disabled_function_rules`, and `FunctionDisableRule` to [tool registration](#decorator-fields).
+Plugin API 1.61 adds the optional `access_verifier` argument to `OAuthProvider`, along with `OAuthAccessVerificationContext` and `OAuthAccessVerificationResult`.
+Plugin API 1.60 adds [EventSource delivery receipt lookup](#delivery-receipts).
+Plugin API 1.59 adds [`query_room_state_events` and `RoomStateEvent`](https://docs.mindroom.chat/hooks/#room-state-and-recent-messages) and the optional [`requester_id` on hook sends](https://docs.mindroom.chat/hooks/#sending-messages).
 A breaking change, one that removes or changes anything a plugin uses, bumps the major version.
 Anything a major bump removes or changes is first deprecated for at least 30 days, announced in this section with the date from which it may go.
 The hook filter `agents=(ROUTER_AGENT_NAME,)` is deprecated since plugin API 1.33 and may go from 2027-01-01; a hook says [`scope="room"` or `scope="service"`](https://docs.mindroom.chat/hooks/#the-hook-decorator) instead.
@@ -235,6 +248,7 @@ my-plugin/
 ├── mindroom.plugin.json   # Required manifest
 ├── tools.py               # Tool factories (optional)
 ├── oauth.py               # OAuth providers (optional)
+├── memory.py              # Memory backend factory (optional)
 ├── routes.py              # HTTP routes (optional)
 ├── origin.py              # Pages on hosts of the plugin's own (optional)
 ├── hooks.py               # Event hooks and automations (optional)
@@ -244,7 +258,7 @@ my-plugin/
         └── SKILL.md
 ```
 
-Only the manifest `name` is required; a plugin may provide any combination of tools, hooks, automations, OAuth providers, HTTP routes, a lifespan, and skills.
+Only the manifest `name` is required; a plugin may provide any combination of tools, hooks, automations, OAuth providers, a memory backend, HTTP routes, a lifespan, and skills.
 Import MindRoom's plugin entry points from `mindroom.plugin_api`; only `GoogleCloudToolkit`, the memory helpers, the HTTP route helpers, and the [testing kit](#testing-plugins) stay in the modules their sections name.
 `mindroom.plugin_api` also exports the types to annotate with: `Config` and `RuntimePaths` for the `config` and `runtime_paths` that hooks, tools, and automations receive, `HookContext` for any hook's context, `HookMessageSender` and `HookMatrixAdmin` for `message_sender` and `matrix_admin`, and `ToolTraceEntry` for the entries of a response draft's `tool_trace`.
 Other `mindroom` modules can change in any release.
@@ -269,10 +283,11 @@ Other `mindroom` modules can change in any release.
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
-| `name` | string | **yes** | Plugin identifier using only lowercase ASCII letters, digits, `-`, and `_`; must be unique among configured plugins |
+| `name` | string | **yes** | Plugin identifier using only lowercase ASCII letters, digits, `-`, and `_`; must be unique among configured plugins; `__headless__` is reserved |
 | `mindroom_plugin_api` | string | no | Plugin API version the plugin needs, as `"MAJOR.MINOR"`; see [Plugin API versions](#plugin-api-versions) |
 | `tools_module` | string | no | Relative path to the module with `@register_tool_with_metadata` factories |
 | `oauth_module` | string | no | Relative path to the module defining `register_oauth_providers(settings, runtime_paths)` |
+| `memory_module` | string | no | Relative path to the module defining async `create_memory_backend(settings, runtime_paths)`; see [Memory backends](#memory-backends) |
 | `hooks_module` | string | no | Relative path to the module with `@hook` functions and `@automation` checks; when omitted, `tools_module` is scanned for them |
 | `routes_module` | string | no | Relative path to the module defining `router`, a FastAPI `APIRouter` served under `/api/plugins/<name>/`; see [HTTP routes](#http-routes) |
 | `lifecycle_module` | string | no | Relative path to the module defining `lifespan(lifecycle)`, the plugin's start and stop code; see [Plugin lifecycle](#plugin-lifecycle) |
@@ -332,6 +347,7 @@ def greeter_tools() -> type[GreeterTools]:
 ```
 
 Each `@tool` method, synchronous or `async`, is a function the model can call, and `@tool(name="...")` offers it under another name.
+With Plugin API `1.48`, `@tool(returns="...")` records a short return-shape hint for programmatic discovery without changing the model's tool schema.
 The model reads its docstring as its description, its `Args:` entries as parameter descriptions, and its annotations as parameter types.
 A `@tool` method receives only the model's arguments, so MindRoom refuses one that takes `agent`, `team`, or `run_context`; read the call through `current_call()` instead.
 Annotations are read when an agent is built, so import the types they name at runtime, not only under `TYPE_CHECKING`.
@@ -343,6 +359,14 @@ A `str` parameter receives the model's string unchanged, and a `Literal[...]` pa
 A parameter with a default, such as `title: str | None = None`, receives a model's `"none"` or `"null"`, in any case, as `None` unless that exact string is one of its choices.
 Other parameters receive a model's `"none"`, `"null"`, `"true"`, or `"false"` string, in any case, as `None` or a boolean.
 To return media alongside text, return a `ToolValue` carrying `Image`, `Audio`, `Video`, or `File` values imported from `mindroom.plugin_api` (a plugin that imports `Image`, `Audio`, `Video`, or `File` states `"mindroom_plugin_api": "1.37"`).
+For structured callers, pass a non-null JSON value as `structured_content` when constructing a `ToolValue`; text callers still receive `content`.
+If a `tool:result_transform` hook checks the text, callers get the checked text and any media, not the separate JSON value.
+Plugins using `returns` or `structured_content` declare `"mindroom_plugin_api": "1.48"` in their manifest.
+
+To show the latest progress while a tool runs, call `report_tool_progress(text)` from `mindroom.plugin_api`.
+Each call replaces the previous update and does nothing when no one is listening, such as when calling the tool method directly.
+If your plugin starts its own thread, copy the calling context with `contextvars.copy_context()` before starting it and run the thread's target with the copied context's `run()` method so `report_tool_progress` reaches the active reporter.
+A plugin that uses it states `"mindroom_plugin_api": "1.55"` in its manifest.
 
 Assign the tool to agents like any built-in tool:
 
@@ -386,6 +410,7 @@ See [Security Posture](https://docs.mindroom.chat/architecture/security-posture/
 | `setup_type` | `SetupType` | `NONE` | `NONE`, `API_KEY`, `OAUTH`, or `SPECIAL`; which setup flow the dashboard shows |
 | `config_fields` | list of `ConfigField` | `None` | Constructor parameters configurable through the dashboard (see [ConfigField](#configfield)) |
 | `agent_override_fields` | list of `ConfigField` | `None` | Constructor parameters an agent can set in its own `tools:` entry but `defaults.tools` cannot |
+| `ai_service_tool` | bool | `False` | Whether the tool calls an external AI service and must follow `ai_policy`; plugins setting this field need `"mindroom_plugin_api": "1.49"` |
 | `dependencies` | list of strings | `None` | Python packages the tool requires (see [Dependencies](#dependencies)) |
 | `docs_url` | string | `None` | Link to external documentation |
 | `icon` | string | `None` | Dashboard icon name, such as `"FaGoogle"` or `"Home"` |
@@ -406,6 +431,14 @@ See [Security Posture](https://docs.mindroom.chat/architecture/security-posture/
 | `approval_aliases` | dict of function name to `ApprovalAlias` | `None` | Functions whose calls another function's approval rules judge too (see [Approval aliases](#approval-aliases)) |
 | `action_scoped_grants` | sequence of strings | `()` | Action-dispatched function names whose timed approval grants bind to `(tool_name, action)` instead of only `tool_name` (and whose scheduled calls never offer approving any arguments); a plugin that passes it states `"mindroom_plugin_api": "1.35"` |
 | `retired_functions` | dict of retired name to replacement name | `None` | Retired function names mapped to their replacement function name so config validation fails closed when `tool_approval.rules` still decides a retired name differently from its replacement; a plugin that passes it states `"mindroom_plugin_api": "1.35"` |
+| `function_action_toggles` | mapping of function name to tuple of setting names | `None` | Omit a function from the settings preview if all its constructor action toggles are off and `all` is not set; a plugin that passes it states `"mindroom_plugin_api": "1.62"` |
+| `disabled_function_rules` | sequence of `FunctionDisableRule` | `()` | Describe functions the constructor omits due to its settings, even when `all` is set; a plugin that passes it states `"mindroom_plugin_api": "1.62"` |
+
+An unset action toggle defaults to enabled if no declared default supplies a value.
+If `enable_<function>` is in that function's own toggle group, it is only an action toggle, not a standalone off switch.
+
+Import `FunctionDisableRule` from `mindroom.plugin_api`; for example, `FunctionDisableRule("write", ("notes_save",))` omits `notes_save` when `write` is falsy.
+The default `when="falsy"` does not match a missing setting; `when="empty_list"` matches only `[]`, not a missing setting or `None`.
 
 Set `requires_primary_runtime=True` when the toolkit depends on primary-process services, keeps state or an open resource between calls, or needs what [`current_call()` or `get_tool_runtime_context()`](#tool-runtime-context) returns, since both return `None` in a worker.
 A worker builds a fresh toolkit for every call and accepts only JSON values and paths as arguments.
@@ -687,9 +720,32 @@ Inside a tool call, `mindroom.plugin_api.current_call()` returns a `CurrentCall`
 It carries the provider's `call_id`, the agent's `tools:` entry that offered the function as `toolkit`, the `session_id`, the `session_state` dict the function may change in place and MindRoom stores after the run, the team's stored conversation as `history_scope` in a team run, and the same `ToolRuntimeContext` as `runtime`.
 
 To resolve a room reference and enforce requester access inside a tool call, call `await resolve_accessible_room_id(context, room_id=None, *, contact_room_ok=False)` from `mindroom.plugin_api`: it defaults to `context.room_id` and returns `(resolved_room_id, None)` on success or `(None, error_message)` when the target room is invalid, unknown, unauthorized, or cannot be verified because of a transport failure.
+`room_id` also accepts an accessible joined-room display name, following the [built-in tools' room lookup rules](https://docs.mindroom.chat/tools/matrix-and-attachments/#tool-runtime-context).
 To list every room the agent has joined where a human effective requester (`context.requester_id`) is proven joined right now and authorized to access (preserving room order), call `await shared_room_ids(context, *, contact_room_ok=False)`; a non-human effective requester receives `[]`, including for the current room, while a trusted relay acting for a human uses that human's membership.
 Passing `contact_room_ok=True` to either helper permits read-only inspection of contact rooms, not unrestricted posts to active or removed contact rooms.
 A plugin that uses `resolve_accessible_room_id` or `shared_room_ids` states `"mindroom_plugin_api": "1.35"` in its manifest.
+
+`await tool_room_plaintext_power(context: ToolRuntimeContext) -> RoomPower | None` from `mindroom.plugin_http` verifies the turn's room with the same [fresh state read and 503 failures](#reading-a-room) as `RoomReader.plaintext_power()`.
+It returns `None` when encryption is reported; it does not check requester membership or permissions, which the tool must verify separately using the authenticated requester, not its bot's identity.
+Plugins using this helper declare `"mindroom_plugin_api": "1.69"` and run the tool in the primary runtime to use the live Matrix client.
+
+### Planning provider tool batches
+
+Plugin API 1.54 exports `EVENT_TOOL_BEFORE_BATCH`, `ToolBeforeBatchContext`, and `ToolBatchCall` from `mindroom.plugin_api`.
+Declare `"mindroom_plugin_api": "1.54"` in the manifest if you use them.
+See [Planning tool batches](https://docs.mindroom.chat/hooks/#planning-tool-batches) for the scope and ordering guarantees.
+
+```python
+from mindroom.plugin_api import EVENT_TOOL_BEFORE_BATCH, ToolBeforeBatchContext, hook
+
+
+@hook(EVENT_TOOL_BEFORE_BATCH)
+async def run_reads_first(ctx: ToolBeforeBatchContext) -> None:
+    if any(call.tool_name == "read_record" for call in ctx.calls):
+        for call in ctx.calls:
+            if call.tool_name == "summarize_record":
+                call.set_stage(1)
+```
 
 ### Redacting credentials
 
@@ -722,6 +778,8 @@ To show a tool call's whole arguments as its reply's tool trace does, use the ho
 A tool that runs its own model calls, such as a research loop, builds a provider for a model named in `config.yaml` and sends it one prompt at a time:
 
 ```python
+import asyncio
+
 from pydantic import BaseModel
 
 from mindroom.plugin_api import (
@@ -748,7 +806,8 @@ async def find(question: str) -> Finding | str:
         thread_id=context.resolved_thread_id,
         explicit=context.active_model_name,
     )
-    provider = build_model_provider(
+    provider = await asyncio.to_thread(
+        build_model_provider,
         context.config,
         context.runtime_paths,
         resolve_turn_model(context.config, context.runtime_paths, scope, None).model_name,
@@ -909,6 +968,14 @@ provider = OAuthProvider(
 ```
 
 A provider whose authorization server offers no registration endpoint but accepts client ID metadata documents also gets a client under the conditions in [OAuth Client Registration](https://docs.mindroom.chat/mcp/#oauth-client-registration), which include a public client, dynamic registration left enabled, and an HTTPS `MINDROOM_PUBLIC_URL` on a public DNS hostname; a plugin that relies on this states `"mindroom_plugin_api": "1.29"` in its manifest.
+
+To opt into a specific registration method, set `OAuthDiscoveryConfig.client_registration` to `"dcr"` for Dynamic Client Registration or `"cimd"` for a client ID metadata document; `"auto"` is the default and prefers DCR for new clients.
+Plugins that set this field declare `"mindroom_plugin_api": "1.68"` in their manifest.
+
+An `access_verifier` is an async function that takes an `OAuthAccessVerificationContext` and returns an `OAuthAccessVerificationResult`, both available from `mindroom.plugin_api`.
+Use `context.access_token` to check the configured destination, and return `ok`, `reauth_required`, `destination_mismatch`, or `temporarily_unavailable`.
+Set a timeout on the check and use fixed, user-facing text in `detail`; never include provider responses or account or destination identifiers.
+MindRoom rejects a new grant on a deterministic failure, including for the affected member of Connect all, and stores it when verification is temporarily unavailable. A live status check reports the issue without undoing a token refresh.
 
 OAuth-backed tools set `setup_type=SetupType.OAUTH` and `auth_provider="<provider_id>"`.
 When credentials are missing, return an instruction with a browser-openable connect link so the user can connect and retry the request.
@@ -1109,7 +1176,7 @@ async def hello(user: Annotated[ClientUser, Depends(require_room_member)]) -> di
     MindRoom serves plugin routes from the same origin as its dashboard, so script in a page a plugin route returns would run with the dashboard's signed-in session.
     Never return `text/html`, or any other content a browser would render, such as SVG, built from untrusted input such as Matrix messages, room names, or request parameters.
     Return JSON, and serve pages from [origins of your own](#origins-of-your-own).
-    MindRoom answers every response under `/api/plugins/` with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox; default-src 'none'`, whatever the route sets, so a browser neither guesses another type nor runs script or loads anything in a page a route returns; that is a backstop, not a licence to return pages.
+    MindRoom answers direct HTTP requests under `/api/plugins/` with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox; default-src 'none'`, whatever the route sets, so a browser neither guesses another type nor runs script or loads anything in a page a route returns; that is a backstop, not a licence to return pages.
 
 MindRoom builds each plugin's app from its router as the plugin loads, and a reload builds a new one.
 A routes module that raises as it loads, has no `router` (`Plugin routes module must define router: APIRouter`), or has a router FastAPI refuses to serve (`Plugin router cannot be served: ...`), such as one with a route at `""` rather than `"/"`, costs the plugin only its routes: MindRoom logs `Plugin routes failed to load; serving none` with the reason, its paths answer 404, and its tools and hooks keep working, after a reload too.
@@ -1121,7 +1188,12 @@ A route that raises answers 500 with no detail of the error, and the other route
 A route that uses its [plugin context](#plugin-context) after a config reload disabled or removed its plugin answers 503 instead.
 Only the primary serves plugin routes, and workers never import a routes module, so it may import packages that workers lack.
 That holds only while the routes module is its own file that the tools and hooks modules do not import, because workers load those.
-MindRoom adds no authentication of its own to these routes, so a route without `require_client_user`, `require_room_member`, `require_room_reader`, `require_room_messenger`, or [`require_platform_administrator`](#people-agents-and-administrators) is public.
+MindRoom adds no authentication of its own to direct HTTP requests, so a route with no authentication of its own is public.
+Over Olm-encrypted Matrix HTTP, HTTP routes work automatically when their FastAPI dependencies include `require_client_user`, `require_room_member`, `require_room_reader`, or `require_room_messenger`, including router-level guards and dependencies that compose them with `Depends`.
+The verified Matrix user replaces the bearer session; the room checks still run. No manifest setting is needed.
+Routes whose dependency tree includes [`require_platform_administrator`](#people-agents-and-administrators) or dashboard `verify_user` are excluded even if they also require a client user.
+Unauthenticated or custom-auth-only routes, WebSockets, mounts, and plugin origin apps are not exposed over Matrix HTTP. Excluded routes return `404 Not Found`.
+Use the exact route path, including any trailing slash, because plugin routes do not redirect slash variants over Matrix HTTP.
 
 Each plugin's router runs in that FastAPI app of its own, served under `/api/plugins/<name>/`:
 
@@ -1129,16 +1201,17 @@ Each plugin's router runs in that FastAPI app of its own, served under `/api/plu
 - A `GET` route answers `HEAD` with 405, as in any FastAPI app; list both in `@router.api_route(path, methods=["GET", "HEAD"])` if a client needs `HEAD`.
 - The `dependency_overrides` of MindRoom's main app do not reach plugin routes, so a test that overrides a dependency there does not change a plugin route.
 - `request.url_for` finds only the plugin's own route names, and `request.base_url` is the plugin's `/api/plugins/<name>/`.
+  Over Matrix HTTP, return `request.url_for(...).path` for Matrix links; the generated host is an internal placeholder, not a direct HTTPS or WebSocket endpoint.
 
 A plugin route that serves a Matrix web client authenticates its caller with `require_client_user` from `mindroom.plugin_http`, as a FastAPI dependency: `user: ClientUser = Depends(require_client_user)`.
 `ClientUser.user_id` is the caller's Matrix user ID.
-The client signs in by posting a Matrix OpenID token to `POST /api/client-sessions`, which returns `session_token`, `user_id`, and `expires_at` in Unix seconds, and then sends `Authorization: Bearer <session_token>`.
+For direct HTTPS, the client signs in by posting a Matrix OpenID token to `POST /api/client-sessions`, which returns `session_token`, `user_id`, and `expires_at` in Unix seconds, and then sends `Authorization: Bearer <session_token>`.
 Sign-in needs a homeserver that binds OpenID tokens to this deployment, MindRoom's Tuwunel fork with `mindroom_openid_audience` on (see [Token Binding](https://docs.mindroom.chat/connections-portal/#token-binding)); on any other homeserver `POST /api/client-sessions` answers 403, with no setting to allow it, because another backend the user opens could replay their token here.
 Sessions last one hour, and the route answers 401 for a missing, unknown, or expired token; the client then signs in again.
 To end its session at once, as at sign-out, the client sends `DELETE /api/client-sessions` with the same header, which answers 204; from then on that token answers 401 like an expired one.
 A response a route is already streaming continues after its session expires or is revoked; a [websocket](#websocket-routes) instead closes.
 Browser origins that may call these routes and `/api/client-sessions` come from `MINDROOM_COMPUTER_ALLOWED_ORIGINS`, the same list that lets MindRoom Chat open [worker computers](https://docs.mindroom.chat/tools/worker-computer/); there is no separate setting for plugin routes.
-Every response under `/api/plugins/` carries `Cache-Control: no-store`, whatever the route sets, besides the two headers above, and of the headers beyond those every browser lets pages read, such as `Content-Type`, other origins can read only `WWW-Authenticate`, so a client on another origin cannot read `ETag`, `Content-Disposition`, or `Retry-After`.
+Every response under `/api/plugins/` carries `Cache-Control: no-store`, whatever the route sets. Over direct HTTPS it also carries the two browser security headers above, and of the headers beyond those every browser lets pages read, such as `Content-Type`, other origins can read only `WWW-Authenticate`, so a client on another origin cannot read `ETag`, `Content-Disposition`, or `Retry-After`.
 A route that acts on one room depends on `require_room_member` instead, as in the example above: `user: ClientUser = Depends(require_room_member)`.
 It authenticates the caller as `require_client_user` does and takes the room from the route's `{room_id}` path parameter, and it returns the same `ClientUser` once that user is joined to the room.
 It never takes the room from the query string: as a dependency of a route without `{room_id}` in its path, it answers 422.
@@ -1146,6 +1219,8 @@ A route that finds its room some other way awaits `require_room_member(request, 
 Either way the user is always the session's own: no parameter of the request can name another.
 It reads live membership through the Matrix client of a running MindRoom bot in the room, and answers 403 unless the user is joined.
 It answers 503 when membership is unavailable: `No running MindRoom bot is in this room.` lasts until a bot joins the room, `Room membership lookup failed; try again.` means the Matrix call failed or timed out, and `Room membership is unavailable.` means the API is served without MindRoom's bots, as outside `mindroom run` or while it stops.
+
+### Reading a room
 
 A route that shows a room's people, checks their power, reads or changes the room's modes, or shows what happened in the room depends on `require_room_reader` instead.
 It checks the caller exactly as `require_room_member` does, with the same answers, before it reads anything else of the room, and then returns a `RoomReader`:
@@ -1168,6 +1243,7 @@ async def roster(reader: Annotated[RoomReader, Depends(require_room_reader)]) ->
 |--------|-------|
 | `user` | The caller's `ClientUser` |
 | `members` | A read-only mapping from each joined user's ID to their display name in the room, or `None` when they have none, from the lookup that checked the caller |
+| `human_members()` | The same roster filtered to people eligible for [`RoomMessenger.notify_members()`](#posting-to-a-room), as a read-only `Mapping[str, str \| None]` that includes the caller when eligible; answers 503 without a running agent in the room |
 | `await power()` | A `RoomPower` read from the room's power levels at that moment |
 | `await is_direct()` | Whether MindRoom's agents treat the room as a direct message: the bot's direct-message list names it, it is an unnamed room of two without a topic, or a member joined it as direct; show it, but never grant anything by it |
 | `await agents()` | An `AgentWorkspace` for each agent joined to the room that the caller may use there, in config order |
@@ -1204,6 +1280,11 @@ The start falls later, so the caller sees less, never more, when MindRoom cannot
 Each call to `power()` or `history()` reads again, and `members` is read anew for each request, so a changed name, power level, or history visibility shows on the next one.
 `power()`, `is_direct()`, and `history()` pick their bot as membership does and answer 503 with `No running MindRoom bot is in this room.` once none is in the room.
 `power()` answers 503 rather than `False` with `Room state read failed; try again.` when its read fails or times out.
+`await reader.plaintext_power() -> RoomPower | None` reads the room's power levels afresh for operations that require a room without Matrix encryption.
+It returns `None` when the room reports encryption, including at a nonstandard state key, and answers 503 when it cannot verify the relevant room state.
+It neither rechecks membership nor grants permission: use `reader.user.user_id` with the returned `RoomPower` to check the session user's power, not the bot's.
+Verified reads accept integer strings as power levels only in Matrix room versions 1–9.
+Plugins using this method declare `"mindroom_plugin_api": "1.69"`.
 `history()` reads the caller's membership again and answers 403 like `require_room_member` once they are no longer joined, and 503 with `Room history read failed; try again.` when its read fails or times out.
 `is_direct()` keeps its answer for a few minutes; it answers 503 with `Direct message lookup failed; try again.` when the bot's direct-message list or the room's state cannot be read and nothing else marks the room as direct, or when the lookup raises or times out.
 
@@ -1265,6 +1346,15 @@ MindRoom resolves `root` itself, never from the request; a route that opens file
 `await client_rooms(request, candidates)` returns those of the room IDs in `candidates` that the session's user is joined to now, in their order.
 It checks each room as `require_room_member` does and leaves out a room whose check fails, and it answers 401 without a live session and 503 with `Room membership is unavailable.` outside `mindroom run`.
 A plugin that uses `require_room_reader` or `client_rooms` states `"mindroom_plugin_api": "1.7"` in its manifest, one that uses `modes()` or `set_modes()` states `"1.9"`, one that calls `history()` states `"1.11"`, one that uses `agents()` or `agent()` states `"1.13"`, one that relies on `terminal` being `none` for a shell in the primary process, or `watch` for a `static_runner` that does not mount the agents' storage, states `"1.18"`, and one that relies on `files` being `read` for writing toolkits on such a `static_runner` states `"1.19"`.
+A plugin that calls `human_members()` states `"mindroom_plugin_api": "1.65"`.
+
+`await runtime_room_reader(runtime_paths, user, room_id, expected_config=config)` from `mindroom.plugin_http` opens a fresh `RoomReader` for trusted background work without an HTTP request or WebSocket connection.
+Pass the runtime and `ClientUser` from server-owned state, never from an unauthenticated request.
+It checks room membership and workspace admission just as a client request does, and answers 503 if the embedded room API or its config is unavailable or if the live config no longer matches `expected_config`.
+Open a fresh reader for each background check because it keeps its opening roster and config snapshot, and expect 503 during startup, shutdown, or config reload.
+Plugins using this helper declare `"mindroom_plugin_api": "1.70"`.
+
+### Posting to a room
 
 A route that posts to a room depends on `require_room_messenger`.
 It checks the caller exactly as `require_room_member` does, with the same answers, and returns a `RoomMessenger`, which posts as a MindRoom account, never from the caller's account:
@@ -1290,15 +1380,25 @@ async def ask(body: Ask, messenger: Annotated[RoomMessenger, Depends(require_roo
 | `user` | The caller's `ClientUser` |
 | `await notice(text, *, thread_id=None, content=None)` | Posts `text` as an `m.notice` from a MindRoom account in the room, which mentions no one, acts for no one, and no agent answers; it checks no power level, so the route decides who may have MindRoom post |
 | `await relay(text, *, mentions, thread_id=None, content=None)` | Posts `text` for the caller as the first agent or team in `mentions`, below a line `Sent for <their Matrix ID>:`, mentioning exactly the agents and teams whose Matrix IDs `mentions` lists; each one, the one that posts included, answers the caller, and only if its access rules admit the caller |
+| `await notify_members(text, *, mentions, thread_id=None, content=None)` | Posts a push-capable `m.text` from a MindRoom account in the room, with `m.mentions.user_ids` set to exactly the named people; it neither attributes the message to the caller (`com.mindroom.original_sender`) nor adds a `Sent for` prefix |
 
-Both return the message's event ID, and post in the thread `thread_id` names, else in the room's timeline.
+All three return the message's event ID, and post in the thread `thread_id` names, else in the room's timeline.
 `content` adds namespaced keys of the plugin's own to the message, such as a card under one of its [reserved namespaces](#reserved-namespaces).
 It answers 400 and sends nothing when `content` sets a key of Matrix's own, one without a namespace such as `body` or `msgtype` or one under `m.` or `org.matrix.`, or, anywhere in it, a key under `com.mindroom.`, `io.mindroom.`, MindRoom Chat's `chat.mindroom.`, or a namespace another loaded plugin reserves and the posting plugin does not, so a route may pass a client's content through without letting it change the text, edit another message, forge another plugin's card, or claim to be someone else.
 Plugins that reserve the same namespace, such as a family of plugins sharing one, can each post keys in it, but a narrower namespace another plugin reserves inside it, such as `com.example.cards.` inside `com.example.`, stays refused.
 `relay()` answers 400 unless `mentions` names at least one agent or team and only agents and teams joined to the room, never a person or the owner account.
-Just before it sends, `relay()` checks the caller again, with the answers of `require_room_member` and `power()`: 401 once their session has ended, 403 once they have left the room or may no longer send `m.room.message` there, and 503 when either cannot be read.
-Both answer 503 with `No MindRoom agent is running; try again.` while none runs, with `No MindRoom agent is in this room.` in a room none has joined, or for `relay()` while the first one it mentions is not running there, and with `The message could not be sent; try again.` when Matrix refuses the message or the posting bot stops before it is sent.
+`notify_members()` answers 400 unless `mentions` contains Matrix IDs for 1–32 distinct joined people, which may include the caller; duplicates count once.
+It excludes bots MindRoom knows about: agents, teams, the router, configured bot accounts, the service user, retired managed accounts, and admitted remote agents in the room.
+Use [`RoomReader.human_members()`](#reading-a-room) to list eligible recipients; `notify_members()` checks the selected IDs again before sending.
+Names and `@room` in the text do not add any mentions or notify the room.
+Client push settings and room encryption determine whether and how a named person receives an alert.
+Oversized bodies use MindRoom's standard sidecar transport, with `m.mentions` preserved on the `m.file` preview.
+The message does not wake any agent, listener, or router, even in a single-responder room, in a continuing thread, under unmentioned-message judgment, or with an `include_bots` reactive trigger.
+It does not reopen resolved threads and stays visible to models and summaries without making the posting bot a thread participant.
+Before sending, `relay()` and `notify_members()` check the caller again: 401 without a live session, 403 if the caller is not joined or cannot send `m.room.message`, and 503 if membership or power levels cannot be read.
+All three answer 503 with `No MindRoom agent is running; try again.` while none runs, with `No MindRoom agent is in this room.` in a room none has joined, or for `relay()` while the first one it mentions is not running there, and with `The message could not be sent; try again.` when Matrix refuses the message or the posting bot stops before it is sent.
 A plugin that uses `require_room_messenger` states `"mindroom_plugin_api": "1.12"` in its manifest, and `"1.15"` when it posts keys in a namespace another plugin also reserves.
+A plugin that calls `notify_members()` states `"mindroom_plugin_api": "1.64"`.
 
 A signed-in client asks which plugins the server serves with `GET /api/plugins`, with the same `Authorization` header and from the same browser origins, and a missing, unknown, or expired session answers 401.
 The answer's `plugin_api_version` is this MindRoom's [plugin API version](#plugin-api-versions) as `"MAJOR.MINOR"`, and `plugins` lists each enabled plugin that loaded, in config order, with its manifest `name` and `mindroom_plugin_api`, which is `null` when the manifest leaves it out:
@@ -1450,11 +1550,13 @@ async def echo(websocket: WebSocket, room_id: str) -> None:
 ```
 
 The client offers two subprotocols, `mindroom-session` and `mindroom-session.<session_token>`, as in `new WebSocket(url, ["mindroom-session", "mindroom-session." + sessionToken])`, and the server accepts with `mindroom-session`, never echoing the token.
-`client_stream` accepts the websocket only from an origin `MINDROOM_COMPUTER_ALLOWED_ORIGINS` lists, for a live session, and, given `room_id`, for a user joined to that room, checked as `require_room_member` checks it; leave `room_id` out for a stream that serves no room.
+By default, `client_stream` accepts the websocket only from an origin `MINDROOM_COMPUTER_ALLOWED_ORIGINS` lists, for a live session, and, given `room_id`, for a user joined to that room, checked as `require_room_member` checks it; leave `room_id` out for a stream that serves no room.
 It refuses any other handshake with an HTTP answer before accepting, as `require_room_member` answers: 401 for a missing, unknown, or expired session, 403 for an unlisted origin or a non-member, and 503 when membership is unavailable; a browser reports only a failed connection.
+A native-only credential flow is available to routes that pass `allow_native_bearer=True`: a live `Authorization: Bearer <session_token>` header is accepted with no negotiated subprotocol, but never together with an Origin, Cookie, session credential subprotocol, or token query parameter.
 Once accepted, the websocket closes with code 4401 as soon as its session ends: it expires, the client revokes it, or the same user's ninth session replaces it, since MindRoom keeps eight per user; the client then signs in again.
 Each user may hold 16 open streams at once across every route on `client_stream`, MindRoom's own included, whatever their sessions; past that, a handshake that passed every other check and the route's `admit` below is refused with 503 and `This user has too many open streams; close one and try again.` until one of them closes.
 Given `room_id`, it rechecks membership every 60 seconds, closing with 1008 once the user has left the room and with 1013 when membership is unavailable, with the same reason `require_room_member` gives for its 503, which the client may retry.
+Pass `on_invalidation`, a synchronous callback with no arguments, to distinguish these forced closes from a normal hangup: it runs before `client_stream` cancels the block and closes the socket. This option requires plugin API 1.53.
 Closing cancels the `async with` block where it waits, and the route runs on after the block.
 A client that leaves ends the block only once the route reads or sends on the websocket, so a route that only waits to send also reads it in a task beside its sends; otherwise each stream a client left keeps its place among the user's 16 until its next send or the session's end.
 
@@ -1523,7 +1625,7 @@ async def greeting(ctx: Annotated[PluginContext, Depends(plugin_context)]) -> di
 
 Each call returns the context of the config MindRoom serves at that moment, so a long-lived websocket calls `plugin_context(websocket)` again to see a later config reload; a reload that changes `plugins:`, such as this plugin's `settings`, closes the websocket instead, and the reconnected client reads the new settings.
 
-A tool calls `current_plugin_context(plugin_name)` from `mindroom.plugin_api` with its plugin's manifest `name`, during a tool call in a Matrix conversation or in an OpenAI-compatible API request whose API key is [mapped to a user](https://docs.mindroom.chat/openai-api/#requester-identities-and-delegation).
+A tool calls `current_plugin_context(plugin_name)` from `mindroom.plugin_api` with its plugin's manifest `name`, during a Matrix conversation, a headless turn, or an OpenAI-compatible API request whose API key is [mapped to a user](https://docs.mindroom.chat/openai-api/#requester-identities-and-delegation).
 Anywhere else, such as in the MCP gateway or a worker, it raises `RuntimeError`, so a tool that uses it sets [`requires_primary_runtime=True`](#decorator-fields).
 A plugin that uses its context states `"mindroom_plugin_api": "1.4"` in its manifest, so an older MindRoom skips it with a clear reason.
 
@@ -1596,6 +1698,225 @@ A lifecycle module that fails to import or defines no `lifespan` logs `Plugin li
 Either failure costs the plugin only its lifespan, and its tools, hooks, and routes keep working, except that a lifecycle module that fails to import also fails a module that imports it: MindRoom then skips the plugin when that is its tools or hooks module, and serves no routes when it is its routes module.
 A plugin with a lifecycle module states `"mindroom_plugin_api": "1.8"` in its manifest, so an older MindRoom skips it with a clear reason.
 
+## Memory backends
+
+A plugin can supply one provider for automatic recall, the existing `memory` tool, and eligible completed conversations.
+Select it as `plugin:<name>`, where `<name>` is the exact manifest name, not the path or module name.
+See [Choosing a backend](https://docs.mindroom.chat/memory/#choosing-a-backend) and [Memory scopes](https://docs.mindroom.chat/memory/#memory-scopes) for global, per-agent, and team selection.
+
+Declare `mindroom_plugin_api` and `memory_module` in `mindroom.plugin.json`:
+
+```json
+{
+  "name": "notes",
+  "mindroom_plugin_api": "1.67",
+  "memory_module": "memory.py"
+}
+```
+
+Enable and select it in `config.yaml`:
+
+```yaml
+plugins:
+  - path: ./plugins/notes
+    settings:
+      label: Notebook
+memory:
+  backend: plugin:notes
+```
+
+### Minimal provider
+
+This example keeps notes only in RAM and scopes them by agent name or configured team, so it shares an agent's notes across all its requesters and is not suitable for private agents.
+A team turn saves one note that either member can find through search.
+
+```python
+# memory.py
+from typing import Any
+from uuid import uuid4
+
+from mindroom.plugin_api import (
+    MemoryAddResult,
+    MemoryCallContext,
+    MemoryCapabilities,
+    MemoryEntrypointContext,
+    MemoryNotFoundError,
+    MemoryProvider,
+    MemoryResult,
+    MemorySearchOutcome,
+    RuntimePaths,
+)
+
+type Scope = tuple[str | tuple[str, ...], str | None]
+
+
+class Notes:
+    capabilities = MemoryCapabilities(stores_conversations=True)
+
+    def __init__(self, label: str) -> None:
+        self.context_label = label
+        self._notes: dict[str, tuple[Scope, str]] = {}
+
+    def _save(self, ctx: MemoryCallContext, content: str) -> None:
+        self._notes[uuid4().hex] = ((ctx.caller, ctx.team_name), content)
+
+    def _visible(self, ctx: MemoryCallContext, scope: Scope) -> bool:
+        if scope == (ctx.caller, ctx.team_name):
+            return True
+        caller, team_name = scope
+        team = ctx.config.teams.get(team_name) if team_name is not None else None
+        return team is not None and ctx.agent_name in team.agents and tuple(sorted(team.agents)) == caller
+
+    def _editable(self, ctx: MemoryCallContext, memory_id: str) -> tuple[Scope, str]:
+        note = self._notes.get(memory_id)
+        if note is None or not self._visible(ctx, note[0]):
+            raise MemoryNotFoundError(memory_id)
+        return note
+
+    async def add(self, ctx: MemoryCallContext, content: str, *, metadata: dict[str, Any] | None = None) -> MemoryAddResult:
+        self._save(ctx, content)
+        return MemoryAddResult("created")
+
+    async def search(
+        self, ctx: MemoryCallContext, query: str, *, limit: int, editable: bool = False, recall: bool = False
+    ) -> MemorySearchOutcome:
+        rows: list[MemoryResult] = [
+            {"id": memory_id, "memory": content}
+            for memory_id, (scope, content) in self._notes.items()
+            if self._visible(ctx, scope) and query.casefold() in content.casefold()
+        ][:limit]
+        for row in rows:
+            ctx.expose(row["id"])
+        return MemorySearchOutcome(rows)
+
+    async def list_all(self, ctx: MemoryCallContext, *, limit: int) -> list[MemoryResult]:
+        rows: list[MemoryResult] = [
+            {"id": memory_id, "memory": content}
+            for memory_id, (scope, content) in self._notes.items()
+            if scope == (ctx.caller, ctx.team_name)
+        ][:limit]
+        for row in rows:
+            ctx.expose(row["id"])
+        return rows
+
+    async def get(self, ctx: MemoryCallContext, memory_id: str) -> MemoryResult | None:
+        note = self._notes.get(memory_id)
+        if note is None or not self._visible(ctx, note[0]):
+            return None
+        ctx.expose(memory_id)
+        return {"id": memory_id, "memory": note[1]}
+
+    async def update(self, ctx: MemoryCallContext, memory_id: str, content: str) -> None:
+        scope, _ = self._editable(ctx, memory_id)
+        self._notes[memory_id] = (scope, content)
+
+    async def delete(self, ctx: MemoryCallContext, memory_id: str) -> None:
+        self._editable(ctx, memory_id)
+        del self._notes[memory_id]
+
+    async def store_conversation(self, ctx: MemoryCallContext, messages: list[dict[str, str]]) -> None:
+        if messages:
+            self._save(ctx, messages[-1]["content"])
+
+    async def load_entrypoint_context(self, ctx: MemoryCallContext) -> MemoryEntrypointContext:
+        return MemoryEntrypointContext()
+
+    async def aclose(self) -> None:
+        self._notes.clear()
+
+
+async def create_memory_backend(settings: dict[str, Any], runtime_paths: RuntimePaths) -> MemoryProvider:
+    return Notes(str(settings.get("label", "Notes")))
+```
+
+### Activation and reloads
+
+`create_memory_backend` receives the enabled entry's `plugins[].settings` and this runtime's `RuntimePaths`, in that order.
+Treat settings as read-only and never log or expose them as capabilities, errors, or tool output.
+Load dependencies, including sibling plugin modules, with module-level imports, and open connections in the async factory rather than at import time or in `lifespan`.
+Return a ready `MemoryProvider` instance safe for overlapping calls and clean up any partial initialization if the factory raises.
+A missing return or incomplete provider fails activation, even for an optional plugin selected as a backend.
+MindRoom opens each selected provider once for the serving runtime, even if multiple agents share it, and awaits `backend.aclose()` once no runtime or in-flight call uses it.
+
+`mindroom config validate` and `mindroom plugins check` import the declared module and check that the factory is async and accepts two positional arguments without calling it or checking connectivity.
+Every configured selector, including an overridden global choice, must name an enabled, compatible, loadable provider, even if its plugin is optional.
+MindRoom does not fall back to Mem0 or an empty store.
+If activation fails, MindRoom closes the providers already opened for the candidate, fails startup or rejects the reload, and leaves any running config and providers in place.
+Returning an invalid or incomplete provider signals a permanent contract error and stops startup retries.
+Factory exceptions, including `MemoryBackendUnavailableError`, are treated as transient and allow startup to retry.
+
+Changing just which providers are selected keeps the instances still selected, opens additions, and retires removals without re-importing plugin code or cancelling module tasks.
+A full plugin reload calls `create_memory_backend()` for the new generation before calling `aclose()` on the retiring instance.
+Allow both instances to be open briefly and avoid process-exclusive locks that would block the new instance.
+MindRoom [cancels tasks held by replaced modules](#live-development-hot-reload) at the switch; keep provider-owned resources on the instance and clean them up in `aclose()`.
+Calls already in flight finish on the old instance.
+A later operation pinned to a retired primary binding can use the same selector on the live primary for the same runtime paths, without changing the original caller or retrying work that already entered a provider.
+If that selector is no longer available, the operation fails rather than following a new default.
+Headless sessions, team runs, and workflows own and close separate provider instances even when they share imported code, without running plugin lifespans or borrowing a primary replacement.
+Workers do not activate memory providers.
+
+### Calls and results
+
+Each operation gets a fresh `MemoryCallContext`; `ctx.backend` is the full selector and `ctx.caller` is an agent name or, on a team save, a sorted tuple of member names.
+`ctx.operation` names the provider method being called, such as `search` (including automatic recall), `load_entrypoint_context`, or `store_conversation`.
+`ctx.team_name` is the configured team name supplied for a team save, not inferred from the roster, and is `None` for an agent's own operations, including member tools.
+Use `ctx.agent_name` for a solo caller and `ctx.identity`, `ctx.requester_id`, `ctx.room_id`, `ctx.thread_id`, and `ctx.session_id` for the supplied execution facts.
+The requester is not necessarily the calling agent, and absent facts are `None`, not values to infer from the session ID.
+Treat `ctx.config` and `ctx.runtime_paths` as read-only.
+
+`await ctx.query_room_state_events(room_id, event_type)` reads current Matrix state as a mapping of state keys to `RoomStateEvent` objects, with `{}` for a successful empty read, `None` if the read is unavailable, and a raised exception for transport failure.
+Use [`await ctx.query_room_state_snapshot(room_id, event_types)`](https://docs.mindroom.chat/hooks/#room-state-and-recent-messages) when several types must come from the same Matrix response.
+Headless calls have no Matrix reader, and other detached calls may lack one too.
+If your policy needs live state, deny the operation or report unavailability when you cannot establish that state rather than treating a missing reader as permission.
+
+All eight `MemoryProvider` operations are async, in addition to `aclose()`:
+
+| Operation | Contract |
+| --- | --- |
+| `add(ctx, content, *, metadata=None)` | Return `MemoryAddResult`; the provider owns duplicate and similarity checks |
+| `search(ctx, query, *, limit, editable=False, recall=False)` | Return `MemorySearchOutcome` with visible results in display order, filtered before `limit`; `editable=True` asks for results the caller can mutate and `recall=True` marks automatic recall |
+| `list_all(ctx, *, limit)` | Return up to `limit` visible `MemoryResult` rows |
+| `get(ctx, memory_id)` | Return a visible `MemoryResult` or `None` for a miss |
+| `update(ctx, memory_id, content)` | Replace the content of an editable record |
+| `delete(ctx, memory_id)` | Delete an editable record |
+| `store_conversation(ctx, messages)` | Process redacted `{"role": ..., "content": ...}` pairs for an eligible completed conversation, with the current prompt in the last user message; may return without storing anything |
+| `load_entrypoint_context(ctx)` | Return a reusable `MemoryEntrypointContext` for the session preamble |
+
+Supply `memory` in each display row and an `id` when the row is addressable.
+Core does not rerank or merge plugin results, and the provider must check mutation rights independently of read visibility.
+For `MemoryAddResult`, use `created` or `updated` when a write succeeds, `duplicate` when the memory was already present, and `similar` when no write occurred but there are possible matches.
+Return only safe, editable rows in `similar`; MindRoom does not run its own similarity search on a plugin add.
+
+Set `context_label` to label recalled notes in the prompt and declare capabilities with `MemoryCapabilities`, whose three flags default to `False`:
+
+| Flag | When enabled |
+| --- | --- |
+| `stores_conversations` | MindRoom hands eligible completed agent or configured team conversations to the provider |
+| `supports_entrypoint_context` | MindRoom loads reusable entrypoint context and can refresh it on compaction |
+| `supports_scope_hint` | The `memory` tool accepts a nonblank `scope` for `add`, `search`, and `list` and passes it as `ctx.scope` |
+
+`scope` is an advisory provider input, not an access grant, and the tool rejects it when unsupported.
+Implement unused optional methods as no-ops, returning `None` or `MemoryEntrypointContext()` as appropriate.
+
+An empty result or missing read is not a refusal; raise `MemoryNotFoundError(memory_id)` for a missing mutation target, `MemoryPolicyError()` to refuse access, and `MemoryBackendUnavailableError()` for an outage.
+The last two report `Memory access denied.` and `Memory backend unavailable.`, respectively; unexpected provider errors are reported as unavailable without their raw details.
+A refusal during automatic recall or entrypoint loading stops the reply before model dispatch, whereas a failed automatic save does not undo a delivered reply.
+Only put a safe partial-search notice in `MemorySearchOutcome.degraded_reason`, never a denial or a raw provider error.
+
+### Prompt reuse and reply references
+
+`search(..., recall=True)` supplies only turn-local context, including any degradation notice.
+Opt into `supports_entrypoint_context` only for stable, file-like text safe for every reuse of that conversation's cached preamble, and set a real `source_path` for nonempty text.
+Keep dynamic or audience-dependent material in recall, not the preamble.
+Turn-local placement does not erase replayed history, summaries, saved tool results, displayed progress, provider caches, or earlier replies, and a final transform cannot take back text already streamed or data already seen by the model.
+
+Call `ctx.expose(token)` for every contribution you return to a reply, including recall, search, list, get, and any similar rows returned by add.
+For an entrypoint, record a reference to the entire reusable source on each turn it is read, even if MindRoom keeps its previous copy in the preamble.
+`ctx.turn_id` matches the response hooks for the same turn, including team member calls and replies resumed after approval, and is `None` outside a turn.
+`ctx.exposures` returns an immutable tuple of contributions so far, `()` for an empty reply ledger, or `None` when there is no reply ledger.
+A deferred `store_conversation` receives the completed reply's frozen tuple, including contributions after approval, and `ctx.expose()` has no effect there or on detached calls.
+Use non-secret strings and see [Reply memory exposures](https://docs.mindroom.chat/hooks/#reply-memory-exposures) for the snapshots, approval retention, and delivered event ID.
+
 ## Event sources
 
 A plugin can feed normalized events into MindRoom's reactive trigger pipeline so agents and users can subscribe to them with `triggers_write(action="subscribe_event", source_id=..., ...)` and manage them in the Room Triggers UI (plugin API `1.38`).
@@ -1660,6 +1981,70 @@ Key contracts:
 - **Namespace:** A plugin's `source_id` must match `^[A-Za-z0-9_-]{1,64}$` and equal the plugin's `name` or start with `<name>_` or `<name>-`. Collisions with built-in sources, YAML `triggers.event_sources`, or other plugins raise `ValueError`.
 - **Reload safety:** Registrations are token-fenced. During hot reload, the new lifespan atomically replaces the plugin's registration; when the old lifespan exits, its teardown leaves the replacement intact, and any call to the old `EventSourceEmitter.emit(...)` fails closed with `EventSourceInactiveError`.
 - **Access control & hooks on `EventSource`:** Override `describe_for_user(ctx) -> EventSourceDescriptor | None` to restrict which users can discover or subscribe to your source (returning `None` hides the source; otherwise any user with the `triggers` tool can subscribe). Always authenticate incoming webhook requests in your route before calling `event_source_emitter(...).emit(...)`. You can also override `validate_subscription(ctx, *, kind, match, existing_binding=None) -> ValidatedSubscription`, `matches_rule(rule, event, *, audience=None, has_thread_binding=False) -> bool`, `dry_run_audience(rule)`, `check_delivery_access(ctx, *, rule, event=None) -> EventSourceAccessDenial | None`, and `check_history_access(ctx, *, rule, event=None)` for per-user discovery, OAuth or room-privacy checks, ephemeral audience filtering, and private history gating. `EventSourceDescriptor.private_room_only` controls core listing visibility for non-owners, while plugins must enforce room and user access inside `validate_subscription`, `check_delivery_access` (returning `EventSourceAccessDenial`), and `check_history_access`. Returning `EventSourceAccessDenial(reason=..., retry=True)` retries the firing later, whereas `retry=False` (the default) skips it permanently.
+
+### Wake-message limits
+
+When MindRoom renders `<untrusted_event_data>` in a reactive wake message, it limits `title`, `summary`, and `text` to 8,000 characters each.
+Longer values keep the first 8,000 characters followed by `[... <N> characters truncated ...]`, where `<N>` is the number omitted.
+
+The same 8,000-character limit applies to the unindented JSON serialization of `data`.
+If that JSON exceeds the limit, `data` becomes a string containing the first 8,000 characters of the JSON and the same truncation marker, so putting a long document in `data` does not preserve it verbatim.
+
+When cheap triage (`triage_instructions`) is enabled, it evaluates a smaller excerpt: up to 2,000 UTF-8 bytes each for `title`, `summary`, `text`, and the unindented JSON serialization of `data`, and up to 10,000 UTF-8 bytes for the full pretty-printed payload inside `<untrusted_event_data>`.
+
+If your agent needs a long document verbatim (such as an email or incident report), give it a separate way to read the original.
+For example, emit an identifier or summary and let the agent retrieve the full document through a plugin tool or an external reference.
+
+### Delivery receipts
+
+`await emitter.delivery_receipts(owner_user_id=..., event_id=..., dedupe_key=..., trigger_id=..., room_id=...)` reconciles an emitted event against the retained firings for one owner and the emitter's source; `emit` itself returns only the number enqueued.
+Provide `event_id`, `dedupe_key`, or both (both must match when supplied); optional `trigger_id` and `room_id` narrow the results.
+When a custom dedupe key coalesces later events, looking up that key returns the originally enqueued event ID.
+In an HTTP route, use `await event_source_delivery_receipts(request, user, source_id, ...)` from `mindroom.plugin_http` with the `ClientUser` returned by `require_client_user` or another authenticated dependency, not an owner ID supplied by the caller.
+The HTTP helper answers 400 if neither `event_id` nor `dedupe_key` is supplied or if any supplied filter is blank or not a string.
+
+`EventSourceDeliveryReceipts` reports `outcome="found"` with all matches, or `"unknown"` with no receipts; `"unknown"` is not proof that delivery failed or never happened.
+Each `EventSourceDeliveryReceipt` contains the trigger, room, source event and dedupe IDs, timestamps, and firing status, but no event payload or trigger settings.
+Its state is `pending` (queued or claimed), `delivered` (with a Matrix event ID), or `not_delivered`.
+A `delivered` receipt confirms delivery of the rendered wake message, including any truncation applied at dispatch (see [wake-message limits](#wake-message-limits)).
+A `not_delivered` receipt means MindRoom reached a terminal firing status (`triaged_no`, `failed`, or `skipped`) without recording a Matrix delivery, but the homeserver may still have accepted the send if its acknowledgment was lost before retries ran out or the rule expired.
+Finished firings are eligible for pruning 30 days after their last update (`retention_seconds`); disabling or expiring a trigger does not erase its receipts, but deleting it does.
+The lookup remains available while reactive delivery is disabled and does not recheck live delivery or payload access.
+An inactive emitter raises `EventSourceInactiveError`, and an unavailable ledger raises `EventSourceReceiptReadError`; the HTTP helper answers 503 for either rather than reporting `"unknown"`.
+
+### Idempotent notices
+
+`await emitter.deliver_notice(owner_user_id=..., room_id=..., event_id=..., text=..., thread_id=None, content=None)` posts a plain-text `m.notice` and returns its Matrix event ID.
+It uses the room's neutral MindRoom poster, including in encrypted rooms, and does not mention anyone or wake an agent.
+It does not require a trigger subscription or enabled reactive triggers.
+Optional `content` adds strict JSON metadata under namespaced keys, subject to the same Matrix, MindRoom, and other-plugin key restrictions as `RoomMessenger.notice`.
+Metadata numbers must be integers from `-(2**53 - 1)` to `2**53 - 1`, including inside nested objects and arrays.
+The text and metadata must fit in one Matrix event, including any room encryption overhead.
+MindRoom does not upload an attachment or truncate an oversized notice.
+
+The plugin owns enrollment and authorization: authenticate the incoming event and resolve the owner and destination from trusted enrollment, not from untrusted request data.
+In a plugin route, obtain the emitter with `event_source_emitter(request, source_id)`.
+`deliver_notice` does not call `check_delivery_access` or any subscription hook. Before each send or pending replay, MindRoom checks that the owner is a human who is still joined to the room.
+
+Choose one stable `event_id` per logical notice.
+The key is scoped to the source, its registering plugin (or built-in scope), the owner (including equivalent requester IDs), and the resolved room.
+Retry with the same text, thread and extra content. A delivered key returns its saved Matrix event ID without contacting Matrix. A pending key reuses the frozen payload and the same Matrix transaction ID, sender and device.
+This recovers an acceptance lost before the local receipt was written, without a second visible notice while the homeserver still recognizes the transaction ID.
+If that sender or device is unavailable, delivery fails closed rather than switching accounts or devices.
+If the room becomes encrypted while a plaintext delivery is pending, retrying fails closed and the receipt stays pending rather than risking a duplicate.
+If the homeserver accepts a notice but the owner leaves the room before the receipt is recorded, retrying raises `owner_not_joined` (`retry=False`) and the receipt stays `pending`.
+
+`await emitter.notice_receipt(owner_user_id=..., room_id=..., event_id=...)` reads one payload-free `EventSourceNoticeReceipt`: `pending` (delivery not yet confirmed), `delivered` (with the Matrix event ID), or `unknown` (no retained row, not proof that no notice was sent).
+Delivered receipts become eligible for pruning 30 days after confirmation (`retention_seconds`). Pending rows survive pruning, but the homeserver's transaction replay window can be shorter; reconcile promptly rather than assuming an indefinite exactly-once guarantee.
+
+Both methods raise `ValueError` for invalid arguments and `EventSourceInactiveError` if the emitter was revoked. An unreadable receipt ledger raises `EventSourceReceiptReadError`, not `unknown`.
+Delivery refusals raise `EventSourceNoticeError` with `retry=False` and reason `owner_not_human`, `owner_not_joined`, `payload_conflict`, or `payload_too_large`.
+For `payload_too_large`, a local inline size rejection creates no reservation, while a homeserver `M_TOO_LARGE` rejection leaves the notice `pending`.
+Operational failures use the same exception with `retry=True` and reason `poster_unavailable`, `pinned_sender_unavailable`, `room_state_unreadable`, `store_unavailable`, or `send_failed`. Retry using the original key and payload.
+
+On cold startup, plugin lifespans start before bots are created, and startup and reload holds close admission to new work.
+A lifespan can read `notice_receipt(...)` before `yield` to reconcile, but should defer `deliver_notice(...)` to background work that retries once a poster is available and admission is open.
+During reload, an in-flight send from the previous emitter can also cause `send_failed` until it settles.
 
 ## Worker services
 
@@ -2185,6 +2570,52 @@ The `__Host-` prefix keeps a page on another host from setting the cookie, and `
 Safari keeps no `Secure` cookie on `http://localhost`, so try such a gate in Safari only over HTTPS.
 A plugin that uses `origin_module`, `plugin_origin_url`, or `client_origins` states `"mindroom_plugin_api": "1.23"` in its manifest, and `"1.25"` when a tool calls `plugin_origin_url`.
 
+## Deciding approvals from a plugin
+
+A plugin can offer a tool call's requester another place to answer its [approval card](https://docs.mindroom.chat/tool-approval/), such as a chat message with buttons, by calling `decide_tool_approval` from `mindroom.plugin_api` with the `approval_id` that [`approval:requested`](https://docs.mindroom.chat/hooks/#event-notes) reported:
+
+```python
+# plugin.py
+from mindroom.plugin_api import ApprovalRequestedContext, decide_tool_approval, hook
+
+
+@hook("approval:requested")
+async def offer_buttons(ctx: ApprovalRequestedContext) -> None:
+    # Show the requester the tool and arguments preview; link to the Matrix card if truncated.
+    # If ctx.approval.scheduled_for is not None, show when the scheduled call will run.
+    # Offer approve buttons only if ctx.approval.approvable, with timed options from ctx.approval.auto_approve_minutes.
+    ...
+
+
+async def on_button(approval_id: str, user_id: str, choice: str) -> None:
+    # user_id is the Matrix ID of the person who pressed the button, as the plugin verified it.
+    if choice == "deny":
+        await decide_tool_approval(approval_id, acting_user_id=user_id, approve=False, reason="Denied from Slack")
+    elif choice == "once":
+        await decide_tool_approval(approval_id, acting_user_id=user_id, approve=True)
+    else:
+        await decide_tool_approval(approval_id, acting_user_id=user_id, approve=True, auto_approve_minutes=int(choice))
+```
+
+Before offering an approve button, check `ctx.approval.approvable` and `ctx.approval.arguments_truncated`.
+If the preview is truncated but the card is approvable, direct the requester to the Matrix card to review the full arguments.
+If the card is not approvable, offer only a deny button: approving raises `ToolApprovalDecisionRefusedError` without deciding the card, while denying still works.
+
+`await decide_tool_approval(approval_id, *, acting_user_id, approve, auto_approve_minutes=None, reason=None)` records the requester's decision and edits the card.
+It also resumes a waiting reply or background job, or authorizes a scheduled call on approval.
+`approve` must be a `bool`.
+`auto_approve_minutes`, if given, must be an `int` of 5, 10, or 30 and is only valid with `approve=True`; it starts [auto-approval for that long](https://docs.mindroom.chat/tool-approval/#auto-approval-for-a-few-minutes).
+`reason` must be a `str` or `None`.
+A reason is only valid with `approve=False`; passing one with `approve=True` raises `ValueError`.
+Invalid argument types or values raise `TypeError` or `ValueError`.
+It returns a `ToolApprovalDecisionResult` whose `status` is `"decided"` when the requested decision was recorded, `"already_decided"` when the approval was already decided or expired, or `"not_found"` for an unknown or no longer available request card.
+`acting_user_id` must identify the approval's requester, who must currently be a joined member of the card's room and allowed to use its agent there. Otherwise the decision raises `ToolApprovalDecisionRefusedError`.
+A timed approval also raises `ToolApprovalDecisionRefusedError` if the card does not offer it or can no longer start a grant, for example after a configuration change.
+It raises `RuntimeError` if MindRoom is not running, if the agent that posted the card is not in its room, if the homeserver's current membership could not be verified, or if called during a tool call.
+MindRoom trusts the `acting_user_id` it is given, so the plugin must verify who answered, such as by mapping a Slack user to the Matrix ID they linked, before deciding for them.
+**Security for Matrix-based plugins:** Verify the sender is a real human and ignore messages marked `io.mindroom.agent_authored`, even when their Matrix sender looks like the requester. Otherwise an agent could trigger approvals on a user's behalf.
+A plugin that uses it declares `"mindroom_plugin_api": "1.47"` in its manifest.
+
 ## People, agents, and administrators
 
 These functions in `mindroom.plugin_api` tell people from MindRoom's own accounts and check administrators.
@@ -2203,7 +2634,19 @@ A tool name grants nothing, so never decide what a caller may do from one.
 
 A route only administrators may use depends on `require_platform_administrator` from `mindroom.plugin_http`, which returns the same `ClientUser` as `require_client_user`.
 It answers 401 as `require_client_user` does, and 403 unless the caller is an administrator in the config MindRoom serves at that moment, so a config change that removes someone from `administrators` refuses their next request.
-A plugin that uses anything in this section states `"mindroom_plugin_api": "1.5"` in its manifest, so an older MindRoom skips it with a clear reason.
+A plugin that uses these helpers declares `"mindroom_plugin_api": "1.5"` in its manifest.
+
+The following requester identity helpers in `mindroom.plugin_api` require `"mindroom_plugin_api": "1.69"`.
+They use the bridge aliases in the supplied config, so pass the current config rather than caching the result across calls.
+
+| Function | Returns |
+|----------|---------|
+| `canonical_human_requester_id(user_id, config, runtime_paths) -> str \| None` | The canonical human Matrix ID, resolving a human bridge alias, or `None` for an invalid ID, a configured bot, or a MindRoom account including previously managed bots |
+| `equivalent_requester_ids(user_id, config, runtime_paths) -> set[str]` | The canonical ID and its equivalent bridge aliases; a configured bot account matches only itself |
+| `is_access_checked_requester_id(user_id, config, runtime_paths) -> bool` | Whether responder access rules apply to the requester, including humans and configured bot accounts, rather than a grant of access or proof of human ownership |
+
+`equivalent_requester_ids` checks equivalence, not whether an ID is human, and its results can include previously managed bot accounts.
+For a human-only check, pass each candidate ID to `canonical_human_requester_id` and reject candidates for which it returns `None`.
 
 ## Plugin skills
 
@@ -2221,6 +2664,27 @@ An agent whose code execution tools run in the primary process instead of a work
 
 Plugins can ship typed event hooks for message enrichment, response transformation, lifecycle observation, tool-call gating, reactions, schedules, and custom events.
 See [Hooks](https://docs.mindroom.chat/hooks/) for the `@hook` decorator, events, execution modes, timeouts and errors, the hook context and Matrix helpers, and testing.
+
+## Chat commands
+
+Use `@command` from `mindroom.plugin_api` in the plugin's tools or hooks module, and declare `"mindroom_plugin_api": "1.57"` in its manifest.
+
+```python
+from mindroom.plugin_api import CommandContext, command
+
+
+@command("greet", description="Send a greeting", syntax="/greet [name]", aliases=("hello",))
+async def greet(ctx: CommandContext) -> str:
+    return f"Hello, {ctx.args_text or 'there'}!"
+```
+
+Room users can run `/greet` or `!greet` and find it under `/help` or `/help greet`.
+Names and aliases are case-insensitive and cannot shadow another command or built-in, even if they differ only by hyphens or underscores.
+Return text to reply in the same conversation, or `None` to finish without sending a reply.
+Use `ctx.plugin_context` for this plugin's settings and state directory.
+Set `admin_only=True` to require a platform administrator and `allow_entity_for_human=True` to let an agent run the command on a person's behalf.
+A contact counterparty cannot invoke a plugin command as the room's local owner, and a turn carrying capability denials cannot invoke one at all.
+Set `side_effects=True` for a command that changes state so recovery does not repeat an interrupted invocation.
 
 ## Automations
 

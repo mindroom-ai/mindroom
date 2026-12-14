@@ -17,7 +17,7 @@ import pytest
 import yaml
 from rich.console import Console
 
-from tests.conftest import normalize_console_output
+from tests.support.common import normalize_console_output
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -1559,6 +1559,21 @@ def test_tuwunel_registration_requires_the_instance_token(
     config = tomllib.loads(Path("local/instances/deploy/templates/tuwunel/tuwunel.toml").read_text())["global"]
     assert not config.get("yes_i_am_very_very_sure_i_want_an_open_registration_server_prone_to_abuse", False)
     assert not config.get("allow_guest_registration", False)
+
+
+def test_tuwunel_admin_privileges_are_opt_in() -> None:
+    """Compose requires explicit admin grants and confines admin commands to the admin room."""
+    config = tomllib.loads(Path("local/instances/deploy/templates/tuwunel/tuwunel.toml").read_text())["global"]
+    assert config["grant_admin_to_first_user"] is False
+    assert config["admin_escape_commands"] is False
+
+    compose = yaml.safe_load(Path("local/instances/deploy/docker-compose.tuwunel.yml").read_text())
+    tuwunel_env = compose["services"]["tuwunel"]["environment"]
+    for prefix in ("TUWUNEL_", "CONDUWUIT_", "CONDUIT_"):
+        assert f"{prefix}GRANT_ADMIN_TO_FIRST_USER" not in tuwunel_env
+        assert f"{prefix}REGISTRATION__GRANT_ADMIN_TO_FIRST_USER" not in tuwunel_env
+        assert f"{prefix}ADMIN_ESCAPE_COMMANDS" not in tuwunel_env
+        assert f"{prefix}ADMIN__ESCAPE_COMMANDS" not in tuwunel_env
 
 
 def test_ensure_env_secrets_fills_only_empty_values(tmp_path: Path) -> None:

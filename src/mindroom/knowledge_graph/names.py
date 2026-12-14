@@ -18,6 +18,8 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
 
+__all__ = ["EntityNames", "KnownEntity", "entity_names"]
+
 
 @dataclass(frozen=True)
 class KnownEntity:

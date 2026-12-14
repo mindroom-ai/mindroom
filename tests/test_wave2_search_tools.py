@@ -12,6 +12,7 @@ import httpx
 import pytest
 import serpapi
 from ddgs.exceptions import DDGSException, TimeoutException
+from structlog.testing import capture_logs
 
 from mindroom.config.main import Config, ConfigRuntimeValidationError
 from mindroom.config.runtime import validate_config_with_runtime
@@ -452,6 +453,78 @@ def test_serper_error_paths_and_toggles(monkeypatch: pytest.MonkeyPatch) -> None
         all=True,
     )
     assert list(all_enabled.functions) == ["serper"]
+
+
+@pytest.mark.parametrize(
+    ("outcome", "expected_error", "level", "log_fields"),
+    [
+        pytest.param(
+            httpx.Response(400, json={"message": "Missing query parameter", "statusCode": 400}),
+            "Serper API error (400): Missing query parameter",
+            "warning",
+            {"status_code": 400},
+            id="bad-request",
+        ),
+        pytest.param(
+            httpx.Response(401, json={"message": "Unauthorized. Key: serper-test-key", "statusCode": 401}),
+            "Serper API error (401): Unauthorized. Key: [REDACTED]",
+            "error",
+            {"status_code": 401},
+            id="unauthorized-with-key",
+        ),
+        pytest.param(
+            httpx.Response(403, json={"message": "Unauthorized.", "statusCode": 403}),
+            "Serper API error (403): Unauthorized.",
+            "error",
+            {"status_code": 403},
+            id="forbidden",
+        ),
+        pytest.param(
+            httpx.Response(500, text="server error"),
+            "Serper API error (500)",
+            "warning",
+            {"status_code": 500},
+            id="non-json-outage",
+        ),
+        pytest.param(
+            httpx.ConnectError("Connection failed; key: serper-test-key"),
+            "Serper request failed: ConnectError",
+            "warning",
+            {"event": "Serper API request failed", "error": "ConnectError"},
+            id="transport-error",
+        ),
+        pytest.param(
+            httpx.Response(200, text="<html>not json</html>"),
+            "Serper request failed: JSONDecodeError",
+            "error",
+            {"exc_info": True},
+            id="invalid-success-body",
+        ),
+    ],
+)
+def test_serper_http_error_logging(
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: httpx.Response | httpx.ConnectError,
+    expected_error: str,
+    level: str,
+    log_fields: dict[str, object],
+) -> None:
+    """Serper surfaces safe error details and only logs tracebacks for unexpected errors."""
+
+    def respond(_request: httpx.Request) -> httpx.Response:
+        if isinstance(outcome, httpx.ConnectError):
+            raise outcome
+        return outcome
+
+    toolkit = serper_tools()(api_key="serper-test-key")
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client, capture_logs() as logs:
+        monkeypatch.setattr(httpx, "post", client.post)
+        result = json.loads(toolkit.serper("web", query="python"))
+
+    assert result == {"error": expected_error}
+    assert [log for log in logs if log["log_level"] != "debug"] == [
+        {"event": "Serper API error", "log_level": level, "endpoint": "search", **log_fields},
+    ]
 
 
 def test_serpapi_google_youtube_env_fallback_and_key_redaction(

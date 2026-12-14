@@ -13,13 +13,14 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 
+from mindroom.llm.errors import AuthenticationFailed
 from mindroom.model_defaults import OPENROUTER_BASE_URL_DEFAULT
 from mindroom.providers.claude_code import launcher as claude_launcher
-from mindroom.providers.openai.codex_auth import CodexAuthError, borrow_codex_key
+from mindroom.providers.openai.codex_auth import CodexAuthError, borrow_codex_key, borrow_managed_codex_login
 from mindroom.usage.limit_store import (
     PassiveWindow,
     WindowKind,
@@ -28,15 +29,15 @@ from mindroom.usage.limit_store import (
     codex_window_metadata,
     finite_float,
     format_utc_iso,
+    normalize_codex_scope_key,
     parse_reset_timestamp,
     sort_windows,
 )
 
+if TYPE_CHECKING:
+    from mindroom.credentials.manager import CredentialsManager
+
 __all__ = [
-    "CLAUDE_PROBE_TIMEOUT_SECONDS",
-    "CODEX_USAGE_URL",
-    "HTTP_PROBE_TIMEOUT_SECONDS",
-    "OPENROUTER_KEY_URL",
     "ProbeResult",
     "UnavailableReason",
     "probe_claude_code",
@@ -46,10 +47,10 @@ __all__ = [
 
 UnavailableReason = Literal["unsupported", "not_signed_in", "probe_failed"]
 
-CLAUDE_PROBE_TIMEOUT_SECONDS = 10.0
-HTTP_PROBE_TIMEOUT_SECONDS = 10.0
-CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
-OPENROUTER_KEY_URL = f"{OPENROUTER_BASE_URL_DEFAULT}/key"
+_CLAUDE_PROBE_TIMEOUT_SECONDS = 10.0
+_HTTP_PROBE_TIMEOUT_SECONDS = 10.0
+_CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
+_OPENROUTER_KEY_URL = f"{OPENROUTER_BASE_URL_DEFAULT}/key"
 
 _CLAUDE_PLAN_RE = re.compile(r"Claude (Pro|Team|Enterprise|Max( \d+x)?)")
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
@@ -107,7 +108,7 @@ def _as_mapping(value: object) -> Mapping[str, Any] | None:
 
 async def _fetch_json_or_error(url: str, headers: dict[str, str]) -> dict[str, Any] | UnavailableReason:
     try:
-        async with httpx.AsyncClient(timeout=HTTP_PROBE_TIMEOUT_SECONDS, follow_redirects=False) as client:
+        async with httpx.AsyncClient(timeout=_HTTP_PROBE_TIMEOUT_SECONDS, follow_redirects=False) as client:
             response = await client.get(url, headers=headers)
     except Exception:
         return "probe_failed"
@@ -163,10 +164,29 @@ def _is_transient_codex_auth_error(exc: CodexAuthError) -> bool:
     return "token refresh returned" in message or "token refresh response" in message
 
 
-async def probe_codex(codex_home: str | None, now: datetime) -> ProbeResult:
-    """Probe Codex ChatGPT usage windows via ``borrow_codex_key`` and ``wham/usage``."""
+async def probe_codex(
+    codex_home: str | None,
+    now: datetime,
+    *,
+    credentials_manager: CredentialsManager | None = None,
+    expected_scope: str | None = None,
+) -> ProbeResult:
+    """Probe Codex usage for CLI or managed credentials, never for a replacement login."""
     try:
-        token, account_id = await asyncio.to_thread(borrow_codex_key, codex_home=codex_home)
+        if credentials_manager is None:
+            token, account_id = await asyncio.to_thread(borrow_codex_key, codex_home=codex_home)
+        else:
+            assert codex_home is not None
+            login = await asyncio.to_thread(
+                borrow_managed_codex_login,
+                codex_home,
+                credentials_manager=credentials_manager,
+            )
+            if expected_scope is not None and normalize_codex_scope_key(codex_home, login.owner) != expected_scope:
+                return ProbeResult(unavailable_reason="not_signed_in")
+            token, account_id = login.access_token, login.account_id
+    except AuthenticationFailed:
+        return ProbeResult(unavailable_reason="not_signed_in")
     except CodexAuthError as exc:
         reason: UnavailableReason = "probe_failed" if _is_transient_codex_auth_error(exc) else "not_signed_in"
         return ProbeResult(unavailable_reason=reason)
@@ -175,18 +195,18 @@ async def probe_codex(codex_home: str | None, now: datetime) -> ProbeResult:
     headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
     if account_id:
         headers["ChatGPT-Account-Id"] = account_id
-    fetched = await _fetch_json_or_error(CODEX_USAGE_URL, headers)
+    fetched = await _fetch_json_or_error(_CODEX_USAGE_URL, headers)
     if isinstance(fetched, str):
         return ProbeResult(unavailable_reason=fetched)
     return _parse_codex_payload(fetched, now)
 
 
 async def probe_openrouter(api_key: str | None, now: datetime) -> ProbeResult:
-    """Probe OpenRouter key credit cap via ``OPENROUTER_KEY_URL``."""
+    """Probe OpenRouter key credit cap via ``_OPENROUTER_KEY_URL``."""
     if not api_key:
         return ProbeResult(unavailable_reason="not_signed_in")
     fetched = await _fetch_json_or_error(
-        OPENROUTER_KEY_URL,
+        _OPENROUTER_KEY_URL,
         {"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
     )
     if isinstance(fetched, str):
@@ -389,7 +409,7 @@ async def probe_claude_code(cli_path: str | None, now: datetime) -> ProbeResult:
     with tempfile.TemporaryDirectory(prefix="mindroom-claude-usage-") as tmpdir:
         Path(tmpdir).chmod(0o700)
         try:
-            async with asyncio.timeout(CLAUDE_PROBE_TIMEOUT_SECONDS):
+            async with asyncio.timeout(_CLAUDE_PROBE_TIMEOUT_SECONDS):
                 proc = await asyncio.create_subprocess_exec(
                     sys.executable,
                     "-IS",

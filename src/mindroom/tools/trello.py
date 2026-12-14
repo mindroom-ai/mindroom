@@ -9,6 +9,8 @@ from mindroom.tool_system.declarations import ConfigField, SetupType, ToolCatego
 from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tools.native_helpers import error_json, json_dumps, require_non_empty, safe_path_segment
 
+__all__ = ["trello_tools"]
+
 _ReadAction = Literal["list_boards", "board_lists", "cards"]
 _WriteAction = Literal["create_board", "create_list", "create_card", "move_card"]
 _BoardFilter = Literal["all", "open", "closed", "organization", "public", "starred"]

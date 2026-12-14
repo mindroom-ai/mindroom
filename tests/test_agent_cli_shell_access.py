@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shlex
 import shutil
 import socket
 import stat
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -23,6 +23,7 @@ from mindroom.agent_cli.shell_access import agent_cli_shell_env, minimal_shell_p
 from mindroom.agent_cli.shell_contract import bound_agent_cli_shell_env
 from mindroom.api.agent_cli import bind_agent_cli_registry, router
 from mindroom.config.agent import AgentConfig
+from mindroom.config.models import ToolConfigEntry
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.runtime_state import clear_api_server_address, set_api_server_address
 from mindroom.tool_system.metadata import get_tool_by_name
@@ -76,7 +77,7 @@ async def test_local_minimal_bash_runs_the_real_cli_against_the_running_api(
     running_api: TurnToolRegistry,
 ) -> None:
     """Without workers, the response's Bash finds `mindroom-agent` and reaches the API with its grant."""
-    runtime = _runtime_context(tmp_path)
+    runtime = _runtime_context(tmp_path, cli_registry=running_api)
     # An older `mindroom-agent` on the agent's own PATH, like a `uv tool install`, must not shadow the response's CLI.
     stale_bin = tmp_path / "stale-bin"
     stale_bin.mkdir()
@@ -85,14 +86,16 @@ async def test_local_minimal_bash_runs_the_real_cli_against_the_running_api(
     runtime.config.agents["helper"] = AgentConfig(
         display_name="Helper",
         tools=[
-            {"shell": {"extra_env_passthrough": ["PASSTHROUGH_PROBE"], "shell_path_prepend": str(stale_bin)}},
-            "calculator",
+            ToolConfigEntry(
+                name="shell",
+                overrides={"extra_env_passthrough": ["PASSTHROUGH_PROBE"], "shell_path_prepend": str(stale_bin)},
+            ),
+            ToolConfigEntry(name="calculator"),
         ],
         memory_backend="file",
     )
     runtime = replace(
         runtime,
-        orchestrator=SimpleNamespace(agent_cli_registry=running_api),
         runtime_paths=replace(
             runtime.runtime_paths,
             # Arbitrary process variables reach shells only through the agent's passthrough setting.
@@ -128,13 +131,57 @@ async def test_local_minimal_bash_runs_the_real_cli_against_the_running_api(
     assert '"toolkit":"calculator"' in output.replace(" ", ""), output
     # The agent's own shell settings still apply, like in its ordinary local shell.
     assert "pass=visible" in output, output
-    # Only `mindroom-agent` is added, from a private directory, not MindRoom's whole environment.
+    # Only the private launchers are added, not MindRoom's whole environment.
     bin_dir = Path(output.split("path=", 1)[1].splitlines()[0].split(os.pathsep)[0])
-    assert [path.name for path in bin_dir.iterdir()] == ["mindroom-agent"]
+    assert {path.name for path in bin_dir.iterdir()} == {"mindroom-agent", "apply_patch"}
     # Outside every agent directory that worker code could write.
     assert not bin_dir.is_relative_to(runtime.runtime_paths.storage_root / "agents")
     # The grant dies with the response.
     assert not running_api._owners
+
+
+@pytest.mark.asyncio
+async def test_local_minimal_bash_applies_a_heredoc_in_a_checkout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    running_api: TurnToolRegistry,
+) -> None:
+    """The private launcher works even when a workspace could shadow the installed package."""
+    runtime = _runtime_context(tmp_path, cli_registry=running_api)
+    runtime.config.agents["helper"] = AgentConfig(
+        display_name="Helper",
+        tools=[ToolConfigEntry(name="shell")],
+        memory_backend="file",
+    )
+    persist_entity_accounts(runtime.config, runtime.runtime_paths)
+    checkout = tmp_path / "checkout"
+    (checkout / "mindroom").mkdir(parents=True)
+    (checkout / "mindroom" / "__init__.py").write_text("raise SystemExit(9)\n")
+    command = (
+        f"cd {shlex.quote(str(checkout))} && apply_patch <<'EOF'\n"
+        "*** Begin Patch\n*** Add File: nested/file.txt\n+hello\n*** End Patch\nEOF\n"
+    )
+    provider = ScriptedProvider()
+    provider.install(monkeypatch)
+    provider.steps = [[("bash", {"command": command})], "done"]
+
+    with tool_runtime_context(runtime):
+        await ai.ai_response(
+            replace(
+                _turn_context(),
+                agent_mode="minimal",
+                run_id=None,
+                prompt="Edit the checkout",
+                execution_identity=runtime.execution_identity,
+                supports_native_tool_approval=True,
+            ),
+            runtime.runtime_paths,
+            runtime.config,
+        )
+
+    output = next(message.get_content_string() for message in provider.requests[1].messages if message.role == "tool")
+    assert "Success. Updated the following files:\nA nested/file.txt" in output, output
+    assert (checkout / "nested" / "file.txt").read_bytes() == b"hello\n"
 
 
 @pytest.fixture
@@ -162,24 +209,66 @@ def _worker_paths(tmp_path: Path, **env: str) -> RuntimePaths:
 
 @pytest.mark.usefixtures("api_address")
 @pytest.mark.parametrize(
-    ("env", "expected"),
+    ("env", "expected", "gateway_only"),
     [
-        ({"MINDROOM_WORKER_BACKEND": "docker"}, "http://host.docker.internal:8765"),
+        ({"MINDROOM_WORKER_BACKEND": "docker"}, "http://host.docker.internal:8765", False),
         (
             {"MINDROOM_WORKER_BACKEND": "kubernetes", "MINDROOM_AGENT_CLI_PRIMARY_URL": "http://mindroom:8765/"},
             "http://mindroom:8765",
+            False,
         ),
         (
             {"MINDROOM_WORKER_BACKEND": "kubernetes", **_ISOLATED_GATEWAY},
             "http://mindroom-script-gateway:8767",
+            True,
         ),
         (
             {
                 "MINDROOM_WORKER_BACKEND": "kubernetes",
                 **_ISOLATED_GATEWAY,
+                "MINDROOM_AGENT_CLI_PRIMARY_URL": "http://mindroom:8767",
+            },
+            "http://mindroom:8767",
+            False,
+        ),
+        (
+            {
+                "MINDROOM_WORKER_BACKEND": "kubernetes",
+                **_ISOLATED_GATEWAY,
+                "MINDROOM_AGENT_CLI_PRIMARY_URL": "http://mindroom-script-gateway:8767/",
+            },
+            "http://mindroom-script-gateway:8767",
+            True,
+        ),
+        (
+            {
+                "MINDROOM_WORKER_BACKEND": "kubernetes",
+                **_ISOLATED_GATEWAY,
+                "MINDROOM_SCRIPT_GATEWAY_URL": "https://gateway.example/api/script-gateway",
+                "MINDROOM_AGENT_CLI_PRIMARY_URL": "https://gateway.example:443",
+            },
+            "https://gateway.example:443",
+            True,
+        ),
+        (
+            {
+                "MINDROOM_WORKER_BACKEND": "kubernetes",
+                **_ISOLATED_GATEWAY,
+                "MINDROOM_SCRIPT_GATEWAY_PORT": "misconfigured",
                 "MINDROOM_AGENT_CLI_PRIMARY_URL": "https://mindroom.example",
             },
             "https://mindroom.example",
+            False,
+        ),
+        (
+            {
+                "MINDROOM_WORKER_BACKEND": "kubernetes",
+                **_ISOLATED_GATEWAY,
+                "MINDROOM_SCRIPT_GATEWAY_URL": "https://proxy.example/prefix/api/script-gateway",
+                "MINDROOM_AGENT_CLI_PRIMARY_URL": "https://proxy.example",
+            },
+            "https://proxy.example",
+            False,
         ),
     ],
 )
@@ -187,6 +276,8 @@ def test_worker_shells_call_back_through_the_address_workers_reach(
     tmp_path: Path,
     env: dict[str, str],
     expected: str,
+    *,
+    gateway_only: bool,
 ) -> None:
     """The agent's ordinary worker gets the API as the worker reaches it, with no launcher directory."""
     config = _runtime_context(tmp_path).config
@@ -196,6 +287,17 @@ def test_worker_shells_call_back_through_the_address_workers_reach(
     shell_env = agent_cli_shell_env(config, paths, "helper", "grant")
     assert (shell_env.api_url, shell_env.token) == (expected, "grant")
     assert shell_env.bin_dir is None
+    assert shell_env.gateway_only is gateway_only
+
+
+@pytest.mark.usefixtures("api_address")
+def test_primary_shell_keeps_its_general_api_grant_when_a_gateway_is_configured(tmp_path: Path) -> None:
+    """The listener used by worker shells must not limit a shell running in the primary."""
+    runtime = _runtime_context(tmp_path)
+    paths = replace(runtime.runtime_paths, process_env=_ISOLATED_GATEWAY)
+    shell_env = agent_cli_shell_env(runtime.config, paths, "helper", "grant")
+    assert shell_env.api_url.endswith(":8765")
+    assert not shell_env.gateway_only
 
 
 @pytest.mark.usefixtures("api_address")

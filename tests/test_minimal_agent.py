@@ -5,8 +5,8 @@
 import time
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Literal
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -30,27 +30,36 @@ from mindroom.agent_loop.model_loop import NO_HOOKS
 from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import RunContext
 from mindroom.agent_modes import resolve_agent_mode, set_agent_mode
-from mindroom.config.agent import AgentConfig
+from mindroom.config.agent import AgentConfig, RoomConfig
+from mindroom.config.generated_agents import GeneratedAgentInfo
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, ModelConfig
 from mindroom.constants import primary_records_dir, resolve_runtime_paths
+from mindroom.dispatch_source import HOOK_SOURCE_KIND
+from mindroom.entity_resolution import entity_identity_registry
 from mindroom.error_handling import MinimalModeUnavailableError, describe_reply_error
-from mindroom.hooks import EnrichmentItem
 from mindroom.hooks.enrichment import is_transient_context
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.llm.events import RunFinished
 from mindroom.llm.messages import Message, system_text
+from mindroom.llm.provider import DeferredTools
 from mindroom.memory.functions import MemoryPromptParts
+from mindroom.owner_run_options import OwnerRun, OwnerRunOption, resolve_owner_run
+from mindroom.reply_turn.enrichment import absent_mentioned_entities_items
 from mindroom.run_storage import RunStorage
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.store import ConversationStore, persist_to
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system import toolkit_builder
+from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
+from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
-from mindroom.tool_system.tool_access import ToolKey
-from tests.conftest import install_model_providers, prepare_agent_and_prompt_for_test
+from mindroom.tool_system.tool_access import ToolKey, UnknownToolError
+from mindroom.turn_restrictions import TurnRestrictions
+from tests.access_schema_support import membership_index, with_responder_access
 from tests.identity_helpers import persist_entity_accounts
 from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a pytest fixture
     ScriptedProvider,
@@ -61,6 +70,10 @@ from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a py
     settled_receipt,
     shell_cli_owner,
 )
+from tests.scripted_agent_helpers import registered_toolkit
+from tests.support.turn_inputs import request_envelope
+from tests.support.turn_mocks import install_model_providers
+from tests.support.turn_preparation import prepare_agent_and_prompt_for_test
 from tests.test_agent_cli_authority import _runtime_context, _turn_context
 from tests.turn_model_helpers import turn_model
 
@@ -179,7 +192,7 @@ def test_explicit_mode_keeps_standard_factory_default(tmp_path: Path) -> None:
 
 
 def test_minimal_mode_with_background_jobs_keeps_its_shell_command(tmp_path: Path) -> None:
-    """Background jobs leave minimal Bash its shell's run function, timeout included."""
+    """Background jobs leave minimal Bash its shell's run function, including its kill_after argument."""
     config = Config(
         models={"default": ModelConfig(provider="openai", id="test-model")},
         agents={"helper": AgentConfig(display_name="Helper", tools=["shell"])},
@@ -200,7 +213,7 @@ def test_minimal_mode_with_background_jobs_keeps_its_shell_command(tmp_path: Pat
 
     functions = {function.name: function for toolkit in minimal.spec.toolkits for function in toolkit.functions}
     assert "run_shell_command" in functions
-    assert "timeout" in functions["run_shell_command"].parameters["properties"]
+    assert "kill_after" in functions["run_shell_command"].parameters["properties"]
 
 
 @pytest.mark.parametrize("delegation_depth", [0, 1])
@@ -225,7 +238,7 @@ def test_toolkit_construction_failure_keeps_minimal_recovery_hint(
         tools=["shell", "calculator"],
         memory_backend="file",
     )
-    original = toolkit_builder.get_tool_by_name
+    original = get_tool_by_name
 
     def load(tool_name, *args, **kwargs):
         if tool_name == "calculator":
@@ -407,12 +420,12 @@ async def test_the_bash_facade_hands_its_own_provider_call_to_the_owner() -> Non
     [bash] = minimal_bash_toolkit(execute=execute).functions
     outcome = await execute_tool_call(
         bash,
-        {"command": "true", "timeout": 5},
+        {"command": "true", "kill_after": 5},
         ToolCallContext(run_id="run", session_id="session", call_id="outer", user_id=None),
         middleware=(),
     )
     assert outcome.content == "canonical owner"
-    assert seen == [(ToolKey("shell", "run_shell_command"), {"args": "true", "tail": 100, "timeout": 5}, "outer")]
+    assert seen == [(ToolKey("shell", "run_shell_command"), {"args": "true", "kill_after": 5}, "outer")]
     refused = await execute_tool_call(
         bash,
         {"command": "true"},
@@ -425,11 +438,10 @@ async def test_the_bash_facade_hands_its_own_provider_call_to_the_owner() -> Non
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
-async def test_live_preparation_keeps_hidden_catalog_and_budget_pure(tmp_path: Path) -> None:
-
-    context = _runtime_context(tmp_path)
+@pytest.mark.parametrize("owner", [None, OwnerRun(OwnerRunOption.GOAL, "$goal")], ids=["ordinary", "goal"])
+async def test_live_preparation_keeps_hidden_catalog_and_budget_pure(tmp_path: Path, owner: OwnerRun | None) -> None:
+    context = _runtime_context(tmp_path, cli_registry=TurnToolRegistry())
     context.config.agents["helper"] = AgentConfig(display_name="Helper", tools=["shell"], memory_backend="file")
-    context = replace(context, orchestrator=SimpleNamespace(agent_cli_registry=TurnToolRegistry()))
     build = agents.create_agent(
         "helper",
         context.config,
@@ -439,29 +451,88 @@ async def test_live_preparation_keeps_hidden_catalog_and_budget_pure(tmp_path: P
         knowledge=None,
         model=turn_model(context.config, context.runtime_paths, "helper"),
         plugins=config_plugins(context.config, context.runtime_paths),
+        owner_tool_offers=resolve_owner_run(owner).owner_tool_offers,
     )
+    direct = ["bash"] if owner is None else ["bash", "complete_goal"]
     with tool_runtime_context(context):
         async with response_cli_lifetime() as lifetime:
             spec, _hooks, _run = await _attempt(build, context, _session(context))
-            assert [function.name for toolkit in spec.toolkits for function in toolkit.functions] == ["bash"]
-            owner = lifetime.owner
-            assert owner is not None
-            shell_env = owner.shell_env
+            assert list(spec.functions) == direct
+            cli_owner = lifetime.owner
+            assert cli_owner is not None
+            shell_env = cli_owner.shell_env
             assert shell_env is not None
             # This agent's shell runs in MindRoom, so its commands call the local API.
             assert shell_env.api_url == "http://127.0.0.1:8765"
-            assert owner.authenticate(shell_env.token, now_ns=time.time_ns()) is owner.owner
+            assert cli_owner.authenticate(shell_env.token, now_ns=time.time_ns()) is cli_owner.owner
             assert lifetime.grant_expires_at_ns is not None
             assert 0 < lifetime.grant_expires_at_ns - time.time_ns() <= MAX_CLI_GRANT_LIFETIME_NS
-            assert any(item.get("function") == "run_shell_command" for item in owner.catalog.metadata())
-            catalog = owner.catalog
-            # Sizing a minimal request presents Bash alone and never touches the bound catalog or grant.
-            assert _function_names(presented_build(build)) == ["bash"]
-            assert owner.catalog is catalog
-            assert lifetime.owner is owner
-            assert owner.shell_env is shell_env
+            assert any(item.get("function") == "run_shell_command" for item in cli_owner.catalog.metadata())
+            assert all(item.get("function") != "complete_goal" for item in cli_owner.catalog.metadata())
+            catalog = cli_owner.catalog
+            # Sizing presents the same tools without touching the bound catalog or grant.
+            assert _function_names(presented_build(build)) == direct
+            assert cli_owner.catalog is catalog
+            assert lifetime.owner is cli_owner
+            assert cli_owner.shell_env is shell_env
     with pytest.raises(CliAuthenticationError):
-        owner.authenticate(shell_env.token, now_ns=time.time_ns())
+        cli_owner.authenticate(shell_env.token, now_ns=time.time_ns())
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api")
+@pytest.mark.parametrize("owner", [None, OwnerRun(OwnerRunOption.GOAL, "$goal")], ids=["ordinary", "goal"])
+@pytest.mark.parametrize("deferred", [False, True], ids=["eager", "deferred"])
+async def test_minimal_catalog_reserves_the_completion_name_only_for_the_goal_owner(
+    tmp_path: Path,
+    owner: OwnerRun | None,
+    *,
+    deferred: bool,
+) -> None:
+    """An equally named plugin works on ordinary turns and loses only its conflicting function on a goal."""
+
+    class PluginGoal(Toolkit):
+        def __init__(self) -> None:
+            super().__init__(name="plugin_goal", tools=[self.complete_goal, self.plugin_goal_status])
+
+        def complete_goal(self) -> str:
+            return "ordinary plugin result"
+
+        def plugin_goal_status(self) -> str:
+            return "ordinary plugin status"
+
+    runtime = _runtime_context(tmp_path, cli_registry=TurnToolRegistry())
+    with registered_toolkit("plugin_goal", PluginGoal):
+        runtime.config.agents["helper"] = AgentConfig(
+            display_name="Helper",
+            tools=["shell", {"plugin_goal": {"defer": deferred}}],
+        )
+        build = agents.create_agent(
+            "helper",
+            runtime.config,
+            runtime.runtime_paths,
+            runtime.execution_identity,
+            agent_mode="minimal",
+            knowledge=None,
+            model=turn_model(runtime.config, runtime.runtime_paths, "helper"),
+            plugins=config_plugins(runtime.config, runtime.runtime_paths),
+            owner_tool_offers=resolve_owner_run(owner).owner_tool_offers,
+        )
+        with tool_runtime_context(runtime):
+            async with response_cli_lifetime() as lifetime:
+                spec, _, _ = await _attempt(build, runtime, _session(runtime))
+                assert ("complete_goal" in spec.functions) is (owner is not None)
+                assert lifetime.owner is not None
+                catalog = lifetime.owner.catalog
+                key = ToolKey("plugin_goal", "complete_goal")
+                if owner is None:
+                    plugin = await catalog.bind(key)
+                    assert plugin.function.entrypoint() == "ordinary plugin result"
+                else:
+                    with pytest.raises(UnknownToolError, match="has no function 'complete_goal'"):
+                        await catalog.bind(key)
+                status = await catalog.bind(ToolKey("plugin_goal", "plugin_goal_status"))
+                assert status.function.entrypoint() == "ordinary plugin status"
 
 
 @pytest.mark.asyncio
@@ -484,14 +555,13 @@ async def test_saved_minimal_mode_checks_shell_before_initial_or_rebuilt_request
     shell_settings: dict[str, list[str]],
 ) -> None:
     """A saved choice cannot publish a Bash facade after losing shell operations."""
-    runtime = _runtime_context(tmp_path)
+    registry = TurnToolRegistry()
+    runtime = _runtime_context(tmp_path, cli_registry=registry)
     runtime.config.agents["helper"] = AgentConfig(
         display_name="Helper",
         tools=["shell"],
         memory_backend="file",
     )
-    registry = TurnToolRegistry()
-    runtime = replace(runtime, orchestrator=SimpleNamespace(agent_cli_registry=registry))
     identity = runtime.execution_identity
     root = resolve_agent_storage("helper", runtime.config, runtime.runtime_paths, identity).state_root
     set_agent_mode(runtime.runtime_paths, root, "helper", runtime.session_id, "minimal")
@@ -569,14 +639,54 @@ async def test_saved_minimal_mode_checks_shell_before_initial_or_rebuilt_request
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["minimal", "standard"])
+async def test_tool_free_attempt_does_not_prepare_cli_tools(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: Literal["minimal", "standard"],
+) -> None:
+    """A draft can answer in either CLI mode even when no CLI owner is available."""
+    runtime = replace(_runtime_context(tmp_path), turn_restrictions=TurnRestrictions(no_tools=True))
+    runtime.config.agents["helper"] = AgentConfig(display_name="Helper", tools=["shell"], memory_backend="file")
+    provider = ScriptedProvider(steps=["Draft reply"])
+    provider.install(monkeypatch)
+    catalog = AsyncMock(side_effect=AssertionError("Must not prepare or connect a catalog"))
+    grant = AsyncMock(side_effect=AssertionError("Must not bind a CLI owner"))
+    connect = AsyncMock(side_effect=AssertionError("Must not connect toolkits"))
+    monkeypatch.setattr(minimal_agent, "prepare_minimal_catalog", catalog)
+    monkeypatch.setattr(ai, "bind_standard_cli", grant)
+    monkeypatch.setattr("mindroom.agent_loop.run.connect_toolkits", connect)
+    monkeypatch.setattr(agents, "standard_cli_eligible", lambda *_args, **_kwargs: True)
+    ctx = replace(
+        _turn_context(),
+        agent_mode=mode,
+        agent_cli_in_shell=True,
+        run_id=None,
+        prompt="Draft a PR update",
+        execution_identity=runtime.execution_identity,
+    )
+
+    with tool_runtime_context(runtime):
+        reply = await ai.ai_response(ctx, runtime.runtime_paths, runtime.config)
+
+    assert reply.text == "Draft reply"
+    [request] = provider.requests
+    assert request.tools == ()
+    assert request.deferred_tools == DeferredTools()
+    assert request.tool_choice == "none"
+    catalog.assert_not_called()
+    grant.assert_not_called()
+    connect.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_unreachable_cli_offers_standard_mode_without_downgrading(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A deployment without the API server leaves the saved mode intact and shows the recovery command."""
-    runtime = _runtime_context(tmp_path)
+    runtime = _runtime_context(tmp_path, cli_registry=TurnToolRegistry())
     runtime.config.agents["helper"] = AgentConfig(display_name="Helper", tools=["shell"], memory_backend="file")
-    runtime = replace(runtime, orchestrator=SimpleNamespace(agent_cli_registry=TurnToolRegistry()))
     identity = runtime.execution_identity
     root = resolve_agent_storage("helper", runtime.config, runtime.runtime_paths, identity).state_root
     set_agent_mode(runtime.runtime_paths, root, "helper", runtime.session_id, "minimal")
@@ -605,6 +715,7 @@ async def test_unreachable_cli_offers_standard_mode_without_downgrading(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
 async def test_prepared_minimal_prompt_moves_optional_enrichment_to_context(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -612,6 +723,43 @@ async def test_prepared_minimal_prompt_moves_optional_enrichment_to_context(
     """Minimal turns skip eager memory recall while keeping optional enrichment in CLI context."""
     runtime = _runtime_context(tmp_path)
     runtime.config.agents["helper"] = AgentConfig(display_name="Helper", tools=["shell"], memory_backend="file")
+
+    config = runtime.config
+    requester, other = "@alice:localhost", "@bob:localhost"
+    config.rooms["grant"] = RoomConfig()
+    for name in ("calendar", "research", "current", "personal"):
+        config.agents[name] = AgentConfig(display_name=name.title())
+    config.record_generated_agents(
+        {"personal": GeneratedAgentInfo(created=False, allowed_tools=())},
+        added_agents_section=False,
+    )
+    with_responder_access(config, "personal", users=[other])
+    with_responder_access(config, "current", current_room_members=True)
+    with_responder_access(config, "calendar", users=[requester])
+    with_responder_access(config, "research", members_of_rooms=["grant"])
+    persist_entity_accounts(config, runtime.runtime_paths)
+    index = await membership_index(config, {"grant": {requester}})
+    assert index.is_current_room_member(requester, "!grant:example.com", config, runtime.runtime_paths)
+    registry = entity_identity_registry(config, runtime.runtime_paths)
+    mentions = [registry.current_id(name) for name in ("current", "calendar", "research", "personal", "calendar")]
+
+    def absent_note(envelope):
+        return absent_mentioned_entities_items(
+            mentions,
+            envelope=envelope,
+            config=config,
+            runtime_paths=runtime.runtime_paths,
+            membership_index=index,
+        )
+
+    envelope = request_envelope(room_id="!grant:example.com", user_id=requester)
+    [note] = absent_note(envelope)
+    assert note.text == "Calendar and Research were mentioned but are not in this room and cannot see this message."
+    assert not note.persist
+    assert note.cache_policy == "volatile"
+    assert absent_note(request_envelope(user_id=requester, source_kind=HOOK_SOURCE_KIND)) == ()
+    [personal_note] = absent_note(request_envelope(user_id=other))
+    assert personal_note.text == "Personal was mentioned but is not in this room and cannot see this message."
 
     async def fail_memory_recall(*_args: object, **_kwargs: object) -> MemoryPromptParts:
         msg = "minimal mode must not recall memory automatically"
@@ -623,7 +771,7 @@ async def test_prepared_minimal_prompt_moves_optional_enrichment_to_context(
         agent_mode="minimal",
         transient_enrichment_items=(
             EnrichmentItem(key="plugin", text="optional plugin " * 100),
-            EnrichmentItem(key="required", text="required current target", minimal_required=True),
+            note,
         ),
         system_enrichment_items=(EnrichmentItem(key="system_plugin", text="optional system " * 100),),
     )
@@ -635,9 +783,7 @@ async def test_prepared_minimal_prompt_moves_optional_enrichment_to_context(
         execution_identity=runtime.execution_identity,
     )
     assert "actual current user request" in prepared.prompt_text
-    turn_context = next(
-        message for message in prepared.turn.in_request_order() if "required current target" in str(message.content)
-    )
+    turn_context = next(message for message in prepared.turn.in_request_order() if note.text in str(message.content))
     assert is_transient_context(turn_context.get_content_string())
     assert "optional plugin" not in prepared.prompt_text
     assert prepared.spec.system_messages
@@ -648,15 +794,22 @@ async def test_prepared_minimal_prompt_moves_optional_enrichment_to_context(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("defer_code_mode", [False, True], ids=["code-mode-eager", "code-mode-deferred"])
 async def test_deferred_catalog_uses_normal_builder_without_opening_unrelated_tools(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    defer_code_mode: bool,
 ) -> None:
-
     runtime = _runtime_context(tmp_path)
     runtime.config.agents["helper"] = AgentConfig(
         display_name="Helper",
-        tools=["shell", {"calculator": {"defer": True}}, {"duckduckgo": {"defer": True}}],
+        tools=[
+            "shell",
+            {"calculator": {"defer": True}},
+            {"duckduckgo": {"defer": True}},
+            {"code_mode": {"defer": defer_code_mode}},
+        ],
     )
     original = toolkit_builder.build_agent_toolkit
 
@@ -691,6 +844,7 @@ async def test_deferred_catalog_uses_normal_builder_without_opening_unrelated_to
         )
         try:
             metadata = catalog.metadata()
+            assert all(item["toolkit"] != "code_mode" for item in metadata)
             assert any(item["toolkit"] == "calculator" and item.get("deferred") for item in metadata)
             binding = await catalog.bind(ToolKey("calculator", "calculate"))
             assert binding.catalog.runtime_context.agent_name == "helper"
@@ -703,27 +857,27 @@ async def test_deferred_catalog_uses_normal_builder_without_opening_unrelated_to
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
 @pytest.mark.parametrize("switch_model", [False, True])
+@pytest.mark.parametrize("defer", [True, "code_mode"], ids=["deferred", "code-mode-only"])
 async def test_real_response_requests_only_bash_after_deferred_call_and_history(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     switch_model: bool,
+    defer: Literal[True, "code_mode"],
 ) -> None:
     """The supported response entrypoints send requests that offer one tool and replay the Bash history."""
-    runtime = _runtime_context(tmp_path)
+    registry = TurnToolRegistry()
+    runtime = _runtime_context(tmp_path, cli_registry=registry)
     runtime.config.agents["helper"] = AgentConfig(
         display_name="Helper",
         role="optional long role " * 500,
-        tools=["shell", "thread_model", {"calculator": {"defer": True}}],
+        tools=["shell", "thread_model", {"calculator": {"defer": defer}}, {"code_mode": {"defer": True}}],
         memory_backend="file",
     )
-    registry = TurnToolRegistry()
-    # The switch reads the runtime's budgets, which this runtime has none of.
-    runtime = replace(runtime, orchestrator=SimpleNamespace(agent_cli_registry=registry, budgets=None))
     persist_entity_accounts(runtime.config, runtime.runtime_paths)
     runtime.config.models["other"] = runtime.config.models["default"].model_copy(update={"id": "other-model"})
     owners = []
 
-    async def run_shell_command(args: str, timeout: int = 120, tail: int = 100) -> str:  # noqa: ASYNC109
+    async def run_shell_command(args: str, kill_after: int = 120, tail: int = 100) -> str:
         assert args == "discover"
         owner = shell_cli_owner(registry)
         owners.append(owner)
@@ -783,6 +937,11 @@ async def test_real_response_requests_only_bash_after_deferred_call_and_history(
     with tool_runtime_context(runtime):
         result = await respond()
     assert "done" in result.text
+    first_prompt = system_text(models["default"].requests[0].messages)
+    assert "code_mode" not in first_prompt
+    prefix = "Toolkits callable through mindroom-agent: "
+    roster = next(line.removeprefix(prefix) for line in first_prompt.splitlines() if line.startswith(prefix))
+    assert {"shell", "calculator", "thread_model"} <= set(roster.split(", "))
     minimal_requests = models["default"].requests + models["other"].requests
     assert len(minimal_requests) == 2
     assert len(models["other"].requests) == (1 if switch_model else 0)
@@ -838,14 +997,13 @@ async def test_every_cli_toolkit_answers_to_its_own_tool_name(
     roster: str,
 ) -> None:
     """Bash runs the shell a preset brings in, and the prompt lists each toolkit by the name the CLI calls it."""
-    runtime = _runtime_context(tmp_path)
-    runtime.config.agents["helper"] = AgentConfig(display_name="Helper", tools=tools, memory_backend="file")
     registry = TurnToolRegistry()
-    runtime = replace(runtime, orchestrator=SimpleNamespace(agent_cli_registry=registry))
+    runtime = _runtime_context(tmp_path, cli_registry=registry)
+    runtime.config.agents["helper"] = AgentConfig(display_name="Helper", tools=tools, memory_backend="file")
     persist_entity_accounts(runtime.config, runtime.runtime_paths)
     offered: set[str] = set()
 
-    async def run_shell_command(args: str, timeout: int = 120, tail: int = 100) -> str:  # noqa: ASYNC109
+    async def run_shell_command(args: str, kill_after: int = 120, tail: int = 100) -> str:
         owner = shell_cli_owner(registry)
         offered.update(str(item["toolkit"]) for item in owner.catalog.metadata())
         call_id = uuid4()
@@ -893,7 +1051,7 @@ async def test_every_cli_toolkit_answers_to_its_own_tool_name(
 @pytest.mark.usefixtures("agent_cli_api")
 async def test_routed_shell_calls_back_through_worker_origin_and_sizing_stays_pure(tmp_path: Path) -> None:
     """A worker shell gets the API origin it can reach, and sizing a request never prepares or grants."""
-    runtime = _runtime_context(tmp_path)
+    runtime = _runtime_context(tmp_path, cli_registry=TurnToolRegistry())
     runtime.config.agents["helper"] = AgentConfig(
         display_name="Helper",
         memory_backend="file",
@@ -902,7 +1060,6 @@ async def test_routed_shell_calls_back_through_worker_origin_and_sizing_stays_pu
     )
     runtime = replace(
         runtime,
-        orchestrator=SimpleNamespace(agent_cli_registry=TurnToolRegistry()),
         runtime_paths=replace(
             runtime.runtime_paths,
             process_env={

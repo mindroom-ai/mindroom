@@ -13,7 +13,7 @@ from mindroom.runtime_resolution import shared_knowledge_path
 from mindroom.shared_directories.store import add_shared_directory_member, create_shared_directory
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_unscoped_worker_key, resolve_worker_key
 from mindroom.workers.backends._dedicated_worker_common import SharedDirectoryMount, plan_shared_directory_mounts
-from tests.conftest import test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths

@@ -10,8 +10,21 @@ from mindroom.bounded_bytes import ByteLimitExceededError, collect_bounded_bytes
 from mindroom.constants import RuntimePaths, runtime_matrix_homeserver
 from mindroom.logging_config import get_logger
 from mindroom.matrix.server_features import homeserver_unstable_features
+from mindroom.matrix_identifiers import is_concrete_matrix_user_id, storable_matrix_id
 from mindroom.origins import deployment_origin, local_api_origin, normalized_origin
 from mindroom.requester_identity import runtime_matrix_domain
+
+__all__ = [
+    "MatrixOpenIDError",
+    "MatrixOpenIDToken",
+    "homeserver_binds_openid_audience",
+    "homeserver_openid_binding",
+    "is_eligible_local_matrix_user",
+    "openid_audience",
+    "verify_bound_matrix_openid",
+    "verify_matrix_openid",
+    "verify_unbound_matrix_openid",
+]
 
 # MindRoom's Tuwunel fork binds tokens to this audience (`io.mindroom.openid_audience`); other homeservers ignore it.
 _AUDIENCE_PARAM = "io.mindroom.audience"
@@ -81,12 +94,53 @@ async def verify_matrix_openid(
     never comes from the request, whose `Host` header a replaying backend controls; `request_origin` only adds the fix
     to a failure's message.
     """
-    domain = runtime_matrix_domain(paths)
-    if token.matrix_server_name != domain:
+    if token.matrix_server_name != runtime_matrix_domain(paths):
         raise MatrixOpenIDError(401, "OpenID server does not match the configured Matrix server.")
+    return await _verify_openid_subject(
+        token.access_token,
+        paths,
+        audience=openid_audience(paths),
+        request_origin=request_origin,
+    )
+
+
+async def verify_bound_matrix_openid(
+    token: MatrixOpenIDToken,
+    paths: RuntimePaths,
+    *,
+    binding_required_detail: str,
+    request_origin: str | None = None,
+) -> str:
+    """Require a token verified for this deployment by a homeserver that enforces audience binding.
+
+    Verify on both sides of the capability check: it only shows binding was on at the time of the probe,
+    so a single switch during verification cannot make both checks accept an unbound token.
+    """
+    user_id = await verify_matrix_openid(token, paths, request_origin=request_origin)
+    binding = await homeserver_openid_binding(paths)
+    if binding is None:
+        raise MatrixOpenIDError(503, _BINDING_CHECK_FAILED + ".")
+    if not binding:
+        raise MatrixOpenIDError(403, binding_required_detail)
+    if await verify_matrix_openid(token, paths, request_origin=request_origin) != user_id:
+        raise MatrixOpenIDError(401, "Matrix OpenID verification failed.")
+    return user_id
+
+
+async def verify_unbound_matrix_openid(access_token: str, paths: RuntimePaths) -> str:
+    """Verify a standard Matrix OpenID token without a deployment audience or client session exchange."""
+    return await _verify_openid_subject(access_token, paths, audience=None)
+
+
+async def _verify_openid_subject(
+    access_token: str,
+    paths: RuntimePaths,
+    *,
+    audience: str | None,
+    request_origin: str | None = None,
+) -> str:
     url = runtime_matrix_homeserver(paths).rstrip("/") + "/_matrix/federation/v1/openid/userinfo"
-    params = {"access_token": token.access_token}
-    audience = openid_audience(paths)
+    params = {"access_token": access_token}
     if audience is not None:
         params[_AUDIENCE_PARAM] = audience
     try:
@@ -108,12 +162,18 @@ async def verify_matrix_openid(
     except (ValueError, UnicodeError):
         raise MatrixOpenIDError(401, "Invalid Matrix OpenID response.") from None
     subject = payload.get("sub") if isinstance(payload, dict) else None
-    if not isinstance(subject, str) or not subject.startswith("@") or ":" not in subject:
-        raise MatrixOpenIDError(401, "Invalid Matrix OpenID subject.")
-    localpart, subject_domain = subject[1:].split(":", 1)
-    if not localpart or subject_domain != domain or len(subject) > 255:
+    if not isinstance(subject, str) or not is_eligible_local_matrix_user(subject, paths):
         raise MatrixOpenIDError(401, "Invalid Matrix OpenID subject.")
     return subject
+
+
+def is_eligible_local_matrix_user(user_id: str, paths: RuntimePaths) -> bool:
+    """Use the same concrete, local-domain Matrix subject policy for OpenID and authenticated Olm."""
+    return (
+        storable_matrix_id(user_id) == user_id
+        and is_concrete_matrix_user_id(user_id)
+        and user_id.partition(":")[2] == runtime_matrix_domain(paths)
+    )
 
 
 async def homeserver_openid_binding(paths: RuntimePaths) -> bool | None:

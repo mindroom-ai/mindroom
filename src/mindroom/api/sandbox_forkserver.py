@@ -25,7 +25,7 @@ import hashlib
 import json
 import math
 import os
-import select
+import selectors
 import shutil
 import signal
 import socket
@@ -44,6 +44,23 @@ from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
+
+__all__ = [
+    "PRELOAD_ENV",
+    "TEMPLATE_ARG",
+    "ForkserverError",
+    "ForkserverStartupError",
+    "ForkserverTimeoutError",
+    "ForkserverUnreachableError",
+    "SandboxForkserver",
+    "abandon_preload",
+    "forkserver_supported",
+    "get_sandbox_forkserver",
+    "preloading_forkserver",
+    "serve_template",
+    "start_preloading_forkserver",
+    "threads_and_open_files",
+]
 
 logger = get_logger(__name__)
 
@@ -209,7 +226,7 @@ class _SocketLineReader:
         return line
 
 
-class _SandboxForkserver:
+class SandboxForkserver:
     """Runner-side manager for warm template processes keyed by interpreter."""
 
     def __init__(
@@ -541,37 +558,37 @@ def _hang_up(conn: socket.socket) -> None:
         conn.shutdown(socket.SHUT_RDWR)
 
 
-_forkserver: _SandboxForkserver | None = None
+_forkserver: SandboxForkserver | None = None
 _forkserver_lock = threading.Lock()
 
 
-def get_sandbox_forkserver() -> _SandboxForkserver:
+def get_sandbox_forkserver() -> SandboxForkserver:
     """Return the process-wide forkserver manager, creating it on first use."""
     global _forkserver
     with _forkserver_lock:
         if _forkserver is None:
-            _forkserver = _SandboxForkserver()
+            _forkserver = SandboxForkserver()
             atexit.register(_forkserver.shutdown)
         return _forkserver
 
 
 # The manager whose one template imports the worker's opt-in plugins first, until that preload is given up.
-_preloading_forkserver: _SandboxForkserver | None = None
+_preloading_forkserver: SandboxForkserver | None = None
 
 
-def start_preloading_forkserver(template_preload: str) -> _SandboxForkserver:
+def start_preloading_forkserver(template_preload: str) -> SandboxForkserver:
     """Add and return this process's manager of the one template that imports ``template_preload`` before it serves.
 
     The plain manager's templates never import it, for the requests it does not suit and once it is given up.
     """
     global _preloading_forkserver
     with _forkserver_lock:
-        _preloading_forkserver = _SandboxForkserver(template_preload=template_preload)
+        _preloading_forkserver = SandboxForkserver(template_preload=template_preload)
         atexit.register(_preloading_forkserver.shutdown)
         return _preloading_forkserver
 
 
-def preloading_forkserver() -> _SandboxForkserver | None:
+def preloading_forkserver() -> SandboxForkserver | None:
     """Return the manager of the preloading template, or None when there is no preload or it was given up."""
     return _preloading_forkserver
 
@@ -708,7 +725,7 @@ def _run_child_request(
         os.environ.update(request.env)
     if request.cwd is not None:
         os.chdir(request.cwd)
-    if select.select([conn], [], [], 0)[0]:
+    if _wait_until_readable(conn, timeout=0):
         # The runner hung up while handing this request over; never start it.
         return 1
     answered = threading.Event()
@@ -733,11 +750,18 @@ def _exit_when_runner_hangs_up(conn: socket.socket, answered: threading.Event) -
 
     A stopped request also kills what its tool started; a hang-up after the response keeps what the tool left running.
     """
-    select.select([conn], [], [])
+    _wait_until_readable(conn, timeout=None)
     if not answered.is_set():
         with suppress(OSError):
             os.killpg(0, signal.SIGKILL)
     os._exit(1)
+
+
+def _wait_until_readable(conn: socket.socket, *, timeout: float | None) -> bool:
+    """Wait for socket readability without select()'s descriptor limit."""
+    with selectors.DefaultSelector() as selector:
+        selector.register(conn, selectors.EVENT_READ)
+        return bool(selector.select(timeout))
 
 
 def _send_json(conn: socket.socket, payload: dict[str, object]) -> None:

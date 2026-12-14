@@ -14,7 +14,7 @@ from nio.crypto.sessions import OutboundGroupSession
 
 from mindroom.delegation.activity import SubagentSnapshot
 from mindroom.live_frames.subagents import _SUBAGENT_EVENT_TYPE, publish
-from tests.conftest import make_matrix_client_mock
+from tests.runtime_fixture_helpers import make_matrix_client_mock
 
 if TYPE_CHECKING:
     from collections.abc import Callable

@@ -14,6 +14,7 @@ from mindroom.agent_cli.events import emit_cli_suspension
 from mindroom.agent_cli.lifetime import current_cli_lifetime
 from mindroom.approval.continuation_rules import CliExit
 from mindroom.approval.failure import cancelled_failure
+from mindroom.cancellation import classify_cancel_source, current_task_is_process_shutdown
 from mindroom.final_delivery import (
     AwaitingApproval,
     Cancelled,
@@ -24,20 +25,21 @@ from mindroom.final_delivery import (
     TurnEnding,
     approval_failure,
 )
-from mindroom.orchestration.runtime import classify_cancel_source, current_task_is_process_shutdown
+from mindroom.reply_scope import current_span
 from mindroom.response_turn import ResponsePausedForApproval, apply_exact_approval_decisions
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
 
     from mindroom.cancellation import CancelSource
-    from mindroom.event_journal import ApprovalContinuation, ApprovalFailure
+    from mindroom.event_journal.approval_continuations import ApprovalContinuation, ApprovalFailure
     from mindroom.event_journal.approval_store import ApprovalStore
     from mindroom.final_delivery import TurnProgress
     from mindroom.llm.runs import RunRequirement
     from mindroom.message_target import MessageTarget
     from mindroom.response_turn import PausedAttempt
 
+__all__ = ["CliApprovalWaits", "CliWaiters"]
 
 # What a response that ended without saying how leaves its paused CLI call to fail with.
 _ENDED_BEFORE_FINAL = approval_failure(
@@ -116,7 +118,11 @@ class CliApprovalWaits:
         current = await self.store.approval_continuation_for_source(source)
         if current is None:
             await publish(paused)
-        elif current.state == "claimed" and current.cli_call is not None:
+        elif (
+            current.state == "claimed"
+            and (handle := current_span()) is not None
+            and current.claim_span_id == handle.span_id
+        ):
             await self.advance(current, paused, target)
         else:
             msg = "CLI approval source already has another owner"

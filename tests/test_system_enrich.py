@@ -15,29 +15,31 @@ from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.delivery_gateway import DeliveryGateway
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
-from mindroom.final_delivery import Completed, FinalDeliveryOutcome, StreamTransportOutcome
-from mindroom.hooks import (
+from mindroom.final_delivery import Completed, FinalDeliveryOutcome
+from mindroom.goal_mode import GOAL_INSTRUCTIONS
+from mindroom.hooks.context import MessageEnvelope, SystemEnrichContext
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.enrichment import render_system_enrichment_block
+from mindroom.hooks.execution import emit_collect
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import (
     BUILTIN_EVENT_NAMES,
     EVENT_SYSTEM_ENRICH,
     EnrichmentItem,
-    HookRegistry,
-    MessageEnvelope,
-    SystemEnrichContext,
-    emit_collect,
-    hook,
-    render_system_enrichment_block,
+    default_timeout_ms_for_event,
+    validate_event_name,
 )
-from mindroom.hooks.types import default_timeout_ms_for_event, validate_event_name
 from mindroom.llm.messages import system_text
 from mindroom.logging_config import get_logger
 from mindroom.matrix.users import AgentMatrixUser
-from mindroom.memory import MemoryPromptParts
+from mindroom.memory.functions import MemoryPromptParts
 from mindroom.message_target import MessageTarget
+from mindroom.owner_run_options import OwnerRun, OwnerRunOption, resolve_owner_run
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import Owned, ResponseSources
 from mindroom.response_turn import CompletedApprovalRun
 from mindroom.session_storage.agent_storage import create_session_storage
-from mindroom.teams.envelope import prepare_materialized_team_execution
+from mindroom.teams.envelope import _prepare_materialized_team_execution
 from mindroom.teams.members import BuiltTeam, ResolvedExactTeamMembers, build_team_spec, resolve_exact_team_members
 from mindroom.teams.spec import TeamMode
 from mindroom.tool_jobs.runtime import BackgroundOutcome
@@ -46,24 +48,21 @@ from mindroom.turn_origin import TurnIntent
 from tests.access_schema_support import with_current_room_member_access
 from tests.approval_continuation_helpers import approval_continuation, resumed_approval
 from tests.bot_helpers import _hook_plugin, make_test_agent_bot, unique_room_send_responses
-from tests.conftest import (
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    install_model_providers,
-    make_turn_context,
-    make_visible_message,
-    message_origin,
-    patch_response_runner_module,
-    request_envelope,
-    runtime_paths_for,
-    test_runtime_paths,
-    unstored_team_scope_context,
-    unwrap_extracted_collaborator,
-)
 from tests.delegation_helpers import turn_tool_context
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.reply_span_helpers import paused_for_approval
-from tests.response_runner_helpers import _bot, _noop_typing, _plain_request, _target, stream_transport
+from tests.response_runner_helpers import _bot, _noop_typing, _plain_request, _target, stream_completion
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.support.common import TEST_PASSWORD
+from tests.support.sessions import unstored_team_scope_context
+from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_inputs import message_origin, request_envelope
+from tests.support.turn_mocks import (
+    install_model_providers,
+    make_turn_context,
+    make_visible_message,
+    patch_response_runner_module,
+)
 from tests.test_reply_records_turns import (
     _acknowledge_selection,
     _answer,
@@ -82,6 +81,7 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
     from mindroom.response_turn import ResponseTurnContext
+    from mindroom.streaming import StreamCompletion
 
 
 def _config(tmp_path: Path) -> Config:
@@ -354,10 +354,10 @@ async def test_a_reply_keeps_transient_enrichment_out_of_its_system_message_and_
     assert stored_transient.is_turn_context is True
 
 
-def _team_members(config: Config, monkeypatch: pytest.MonkeyPatch) -> ResolvedExactTeamMembers:
+async def _team_members(config: Config, monkeypatch: pytest.MonkeyPatch) -> ResolvedExactTeamMembers:
     """Materialize the code and research members on scripted providers, as a team reply does."""
     install_model_providers(monkeypatch, {"default": ScriptedModel([])})
-    return resolve_exact_team_members(
+    return await resolve_exact_team_members(
         ["code", "research"],
         config=config,
         runtime_paths=runtime_paths_for(config),
@@ -367,7 +367,14 @@ def _team_members(config: Config, monkeypatch: pytest.MonkeyPatch) -> ResolvedEx
     )
 
 
-def _built_team(config: Config, members: ResolvedExactTeamMembers, *, system_enrichment: str = "") -> BuiltTeam:
+def _built_team(
+    config: Config,
+    members: ResolvedExactTeamMembers,
+    *,
+    system_enrichment: str = "",
+    owner: OwnerRun | None = None,
+) -> BuiltTeam:
+    effects = resolve_owner_run(owner)
     return build_team_spec(
         members=members,
         mode=TeamMode.COORDINATE,
@@ -379,15 +386,18 @@ def _built_team(config: Config, members: ResolvedExactTeamMembers, *, system_enr
         configured_team_name=None,
         timezone="UTC",
         system_enrichment=system_enrichment,
+        owner_tool_offers=effects.owner_tool_offers,
     )
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("owner", [None, OwnerRun(OwnerRunOption.GOAL, "$goal")], ids=["ordinary", "goal"])
 async def test_a_team_turn_renders_system_enrichment_for_the_leader_and_every_member(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    owner: OwnerRun | None,
 ) -> None:
-    """The leader and every member get the turn's system enrichment; transient context stays a separate message."""
+    """Shared enrichment reaches every member; private goal instructions and completion belong to the leader."""
     config = _config(tmp_path)
     system_items = (
         EnrichmentItem(key="a", text="stable", cache_policy="stable"),
@@ -395,20 +405,31 @@ async def test_a_team_turn_renders_system_enrichment_for_the_leader_and_every_me
     )
     transient_items = (EnrichmentItem(key="location", text="Current location", persist=False),)
     rendered = render_system_enrichment_block(system_items)
-    built = _built_team(config, _team_members(config, monkeypatch), system_enrichment=rendered)
+    built = _built_team(config, await _team_members(config, monkeypatch), system_enrichment=rendered, owner=owner)
     spec = built.spec
 
-    assert rendered.strip() in system_text(spec.leader.system_messages)
-    assert all(rendered.strip() in system_text(member.build().spec.system_messages) for member in spec.members)
-    prepared = await prepare_materialized_team_execution(
-        make_turn_context(
-            room_id="!room:localhost",
-            thread_id="$thread",
-            requester_id="@user:localhost",
-            correlation_id="$event",
-            reply_to_event_id="$event",
-            transient_enrichment_items=transient_items,
-            system_enrichment_items=system_items,
+    leader_prompt = system_text(spec.leader.system_messages)
+    assert rendered.strip() in leader_prompt
+    assert GOAL_INSTRUCTIONS not in leader_prompt
+    assert ("complete_goal" in spec.leader.functions) is (owner is not None)
+    for member in spec.members:
+        member_spec = member.build().spec
+        member_prompt = system_text(member_spec.system_messages)
+        assert rendered.strip() in member_prompt
+        assert GOAL_INSTRUCTIONS not in member_prompt
+        assert "complete_goal" not in member_spec.functions
+    prepared = await _prepare_materialized_team_execution(
+        replace(
+            make_turn_context(
+                room_id="!room:localhost",
+                thread_id="$thread",
+                requester_id="@user:localhost",
+                correlation_id="$event",
+                reply_to_event_id="$event",
+                transient_enrichment_items=transient_items,
+                system_enrichment_items=system_items,
+            ),
+            owner_run=owner,
         ),
         scope_context=unstored_team_scope_context(
             config,
@@ -438,9 +459,9 @@ async def test_a_prepared_team_turn_sends_the_prompt_without_unseen_context(
 ) -> None:
     """A team turn without thread history sends its prompt alone, with no unseen context ahead of it."""
     config = _config(tmp_path)
-    built = _built_team(config, _team_members(config, monkeypatch))
+    built = _built_team(config, await _team_members(config, monkeypatch))
 
-    prepared = await prepare_materialized_team_execution(
+    prepared = await _prepare_materialized_team_execution(
         make_turn_context(room_id=None, thread_id=None, requester_id=None, reply_to_event_id="$event"),
         scope_context=unstored_team_scope_context(
             config,
@@ -470,7 +491,7 @@ async def test_a_routed_team_reads_each_message_of_its_batch_once(
 ) -> None:
     """A team a route names gets the route's prompt, and the thread's copies of the messages it holds are left out."""
     config = _config(tmp_path)
-    built = _built_team(config, _team_members(config, monkeypatch))
+    built = _built_team(config, await _team_members(config, monkeypatch))
     turn = make_turn_context(
         room_id="!room:localhost",
         thread_id="$root",
@@ -478,7 +499,7 @@ async def test_a_routed_team_reads_each_message_of_its_batch_once(
         reply_to_event_id="$question",
     )
 
-    prepared = await prepare_materialized_team_execution(
+    prepared = await _prepare_materialized_team_execution(
         # What the runner's shared turn context holds for a routed request: the messages its route names.
         replace(turn, prompt_source_event_ids=("$first", "$question")),
         scope_context=unstored_team_scope_context(
@@ -526,10 +547,10 @@ async def test_agent_delivery_threads_system_enrichment_items(tmp_path: Path, st
         seen_items.append(ctx.system_enrichment_items)
         yield "handled"
 
-    async def fake_send_streaming_response(*args: object, **_kwargs: object) -> StreamTransportOutcome:
+    async def fake_send_streaming_response(*args: object, **_kwargs: object) -> StreamCompletion:
         response_stream = args[4]
         chunks = [str(chunk) async for chunk in response_stream]
-        return stream_transport("$response", "".join(chunks))
+        return stream_completion("$response", "".join(chunks))
 
     request = ResponseRequest(
         sources=ResponseSources(
@@ -563,7 +584,7 @@ async def test_agent_delivery_threads_system_enrichment_items(tmp_path: Path, st
             "mindroom.delivery_gateway.send_streaming_response",
             new=AsyncMock(side_effect=fake_send_streaming_response),
         ),
-        patch.object(DeliveryGateway, "finalize_streamed_response", new=AsyncMock(return_value=delivered)),
+        patch.object(DeliveryGateway, "deliver_final", new=AsyncMock(return_value=delivered)),
         patch_response_runner_module(
             typing_indicator=_noop_typing,
             stream_agent_response=fake_stream_agent_response,
@@ -789,7 +810,6 @@ async def test_an_approval_resume_runs_system_enrich_for_the_run_it_resumes(
                 target=target,
                 tool_trace_collector=[],
                 progress=None,
-                cli_approval_handler=None,
             )
 
     [ctx] = seen

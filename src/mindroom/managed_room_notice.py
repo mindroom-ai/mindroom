@@ -21,6 +21,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.identity import MatrixID
 
+__all__ = ["join_names", "managed_room_join_notice", "managed_room_notice", "responder_display_names"]
+
 _ROOM_RULE = "This room is managed in the MindRoom configuration"
 
 

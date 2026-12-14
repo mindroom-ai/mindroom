@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
 from mindroom.matrix.sidecar_content import holds_unresolved_sidecar
+from mindroom.matrix_identifiers import storable_matrix_id
 
 from . import turn_rows
 from .identity import agent_of_principal, encode_thread_id
@@ -29,6 +30,21 @@ if TYPE_CHECKING:
 
     from .backend import Row, Transaction
     from .models import RefreshRequest
+
+__all__ = [
+    "ProjectedEvent",
+    "decode_content",
+    "discard_delivery_event",
+    "drop_refetched_message",
+    "install_refetched_revision",
+    "is_newer_revision",
+    "is_redacted",
+    "project",
+    "replacement_target",
+    "scrub_redacted_projection",
+    "thread_root",
+    "visible_content",
+]
 
 _RELATES_TO = "m.relates_to"
 _REL_TYPE = "rel_type"
@@ -50,6 +66,7 @@ class ProjectedEvent:
     replaces_event_id: str | None
     redacts_event_id: str | None
     transaction_id: str | None = None
+    event_type: str = "m.room.message"
 
 
 def _relation(content: Mapping[str, object]) -> Mapping[str, object]:
@@ -62,8 +79,7 @@ def replacement_target(content: Mapping[str, object]) -> str | None:
     relation = _relation(content)
     if relation.get(_REL_TYPE) != _REPLACE_REL_TYPE:
         return None
-    target = relation.get("event_id")
-    return target if isinstance(target, str) and target else None
+    return storable_matrix_id(relation.get("event_id"))
 
 
 def thread_root(content: Mapping[str, object]) -> str | None:
@@ -71,8 +87,7 @@ def thread_root(content: Mapping[str, object]) -> str | None:
     relation = _relation(content)
     if relation.get(_REL_TYPE) != _THREAD_REL_TYPE:
         return None
-    root = relation.get("event_id")
-    return root if isinstance(root, str) and root else None
+    return storable_matrix_id(relation.get("event_id"))
 
 
 def visible_content(content: Mapping[str, object]) -> Mapping[str, object]:
@@ -213,8 +228,8 @@ def _project_original(
         INSERT INTO visible_messages (
             principal_id, room_id, logical_event_id, thread_id, sender,
             created_ts, revision_event_id, revision_ts, content_json,
-            refresh_token, membership_epoch
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            refresh_token, membership_epoch, event_type
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (principal_id, room_id, logical_event_id) DO NOTHING
         """,
         (
@@ -229,6 +244,7 @@ def _project_original(
             content_json,
             refresh_token,
             membership_epoch,
+            event.event_type,
         ),
     )
     record_projected_prompt(
@@ -260,16 +276,15 @@ def _apply_unresolved_edit(
 ) -> None:
     """Apply the original sender's held edit, then drop every held edit.
 
-    Unresolved edits are keyed by sender as well as target. Without the sender
-    in the key, anyone in the room could send an edit for a message that has not
-    arrived yet and evict the author's real edit before it could apply.
+    Unresolved edits are keyed by target, sender and type. An edit from a
+    different sender or of a different type cannot evict the valid edit.
     """
     held = transaction.fetchone(
         """
         SELECT edit_event_id, edit_ts, content_json FROM unresolved_edits
-        WHERE principal_id = ? AND room_id = ? AND target_event_id = ? AND sender = ?
+        WHERE principal_id = ? AND room_id = ? AND target_event_id = ? AND sender = ? AND event_type = ?
         """,
-        (principal_id, event.room_id, event.event_id, event.sender),
+        (principal_id, event.room_id, event.event_id, event.sender, event.event_type),
     )
     transaction.execute(
         """
@@ -327,7 +342,7 @@ def _project_edit(
     """Replace the target's visible body, or hold the edit until it arrives."""
     current = transaction.fetchone(
         """
-        SELECT sender, revision_event_id, revision_ts FROM visible_messages
+        SELECT sender, event_type, revision_event_id, revision_ts FROM visible_messages
         WHERE principal_id = ? AND room_id = ? AND logical_event_id = ?
         """,
         (principal_id, event.room_id, target_event_id),
@@ -337,7 +352,7 @@ def _project_edit(
             return
         _hold_unresolved_edit(transaction, principal_id, event, target_event_id=target_event_id)
         return
-    if current["sender"] != event.sender:
+    if current["sender"] != event.sender or current["event_type"] != event.event_type:
         return
     content = visible_content(event.content)
     record_projected_prompt(
@@ -386,7 +401,7 @@ def _hold_unresolved_edit(
     *,
     target_event_id: str,
 ) -> None:
-    """Keep at most one latest edit per target and sender.
+    """Keep at most one latest edit per target, sender and event type.
 
     A held edit is not scoped to a membership. It survives until its target
     arrives or that target is redacted, whichever happens first, and the fence
@@ -406,9 +421,9 @@ def _hold_unresolved_edit(
     held = transaction.fetchone(
         """
         SELECT edit_event_id, edit_ts FROM unresolved_edits
-        WHERE principal_id = ? AND room_id = ? AND target_event_id = ? AND sender = ?
+        WHERE principal_id = ? AND room_id = ? AND target_event_id = ? AND sender = ? AND event_type = ?
         """,
-        (principal_id, event.room_id, target_event_id, event.sender),
+        (principal_id, event.room_id, target_event_id, event.sender, event.event_type),
     )
     if held is not None and not _held_edit_yields_to(held, event):
         return
@@ -416,9 +431,9 @@ def _hold_unresolved_edit(
         """
         INSERT INTO unresolved_edits (
             principal_id, room_id, target_event_id, sender,
-            edit_event_id, edit_ts, content_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT (principal_id, room_id, target_event_id, sender) DO UPDATE SET
+            edit_event_id, edit_ts, content_json, event_type
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (principal_id, room_id, target_event_id, sender, event_type) DO UPDATE SET
             edit_event_id = excluded.edit_event_id,
             edit_ts = excluded.edit_ts,
             content_json = excluded.content_json
@@ -431,6 +446,7 @@ def _hold_unresolved_edit(
             event.event_id,
             event.origin_server_ts,
             _dumps(event.content),
+            event.event_type,
         ),
     )
 
@@ -594,6 +610,7 @@ def install_refetched_revision(
     request: RefreshRequest,
     *,
     revision_event_id: str,
+    revision_event_type: str,
     revision_ts: int,
     revision_sender: str,
     revision_transaction_id: str | None,
@@ -655,7 +672,7 @@ def install_refetched_revision(
         UPDATE visible_messages
         SET revision_event_id = ?, revision_ts = ?, content_json = ?, refresh_token = NULL
         WHERE principal_id = ? AND room_id = ? AND logical_event_id = ?
-          AND revision_event_id = ? AND refresh_token = ? AND membership_epoch = ?
+          AND revision_event_id = ? AND refresh_token = ? AND membership_epoch = ? AND event_type = ?
         RETURNING sender, membership_epoch
         """,
         (
@@ -668,6 +685,7 @@ def install_refetched_revision(
             request.revision_event_id,
             request.refresh_token,
             request.membership_epoch,
+            revision_event_type,
         ),
     )
     if row is None:

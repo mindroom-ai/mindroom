@@ -24,9 +24,9 @@ if TYPE_CHECKING:
     from mindroom.oauth.credential_lifecycle import OAuthCredentialContext
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
-__all__ = ["OAUTH_REUSE_CREDENTIAL_SERVICE", "oauth_reuse_access", "set_oauth_reuse"]
+__all__ = ["oauth_reuse_access", "set_oauth_reuse"]
 
-OAUTH_REUSE_CREDENTIAL_SERVICE = "egress__oauth_reuse"
+_OAUTH_REUSE_CREDENTIAL_SERVICE = "egress__oauth_reuse"
 # Serializes read-modify-write of the opt-in documents in this process, so concurrent changes lose nothing.
 _write_lock = threading.Lock()
 
@@ -98,9 +98,9 @@ def set_oauth_reuse(
             stored.pop(service, None)
         manager, target = context.credentials_manager, _store_target(context)
         if stored:
-            save_egress_document(manager, target, OAUTH_REUSE_CREDENTIAL_SERVICE, {"services": stored})
+            save_egress_document(manager, target, _OAUTH_REUSE_CREDENTIAL_SERVICE, {"services": stored})
         else:
-            delete_egress_document(manager, target, OAUTH_REUSE_CREDENTIAL_SERVICE)
+            delete_egress_document(manager, target, _OAUTH_REUSE_CREDENTIAL_SERVICE)
 
 
 def _store_target(context: OAuthCredentialContext) -> ResolvedWorkerTarget | None:
@@ -110,6 +110,10 @@ def _store_target(context: OAuthCredentialContext) -> ResolvedWorkerTarget | Non
 
 
 def _stored(context: OAuthCredentialContext) -> dict[str, object]:
-    document = load_egress_document(context.credentials_manager, _store_target(context), OAUTH_REUSE_CREDENTIAL_SERVICE)
+    document = load_egress_document(
+        context.credentials_manager,
+        _store_target(context),
+        _OAUTH_REUSE_CREDENTIAL_SERVICE,
+    )
     services = None if document is None else document.get("services")
     return dict(services) if isinstance(services, dict) else {}

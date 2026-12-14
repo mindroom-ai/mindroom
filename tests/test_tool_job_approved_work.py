@@ -23,7 +23,6 @@ from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.declarations import ToolCategory, ToolFileAccess
 from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tool_system.tool_function import ToolFunction, ToolGate
-from tests.conftest import preserved_builtin_tools
 from tests.delegation_helpers import (
     ScriptedAgents,
     _delegate_runtime_context,
@@ -35,6 +34,7 @@ from tests.delegation_helpers import (
 )
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
+from tests.support.plugins import preserved_builtin_tools
 from tests.tool_job_helpers import lookup, pending_outcomes, tool_job_runtime
 
 if TYPE_CHECKING:

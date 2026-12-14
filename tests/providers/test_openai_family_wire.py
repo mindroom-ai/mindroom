@@ -16,70 +16,109 @@ from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
+from functools import partial
 from typing import TYPE_CHECKING, Any
+from unittest.mock import Mock
 
 import httpx
 import httpx2
 import openai
 import pytest
 from openai.types.chat import ChatCompletionChunk
-from openai.types.responses import ResponseOutputItemAddedEvent, ResponseReasoningSummaryTextDeltaEvent
+from openai.types.responses import ResponseOutputItem, ResponseToolSearchOutputItem
 from pydantic import BaseModel
 from structlog.testing import capture_logs
 
+from mindroom.agent_loop.model_loop import LoopHooks
+from mindroom.agent_loop.output_limit import OutputLimitPolicy
+from mindroom.budgets.pricing import model_prices
 from mindroom.config.main import Config
-from mindroom.config.models import ModelConfig
+from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.error_handling import describe_reply_error
 from mindroom.history.request_size import RequestSizer
 from mindroom.history.summary_call import generate_compaction_summary
+from mindroom.hooks.enrichment import continuation_notice_message, runtime_enrichment_message
 from mindroom.llm.errors import (
     MALFORMED_TOOL_CALL,
     AuthenticationFailed,
     ContextWindowExceeded,
     InvalidRequest,
+    ModelOutputLimitError,
     ModelSafeguardRefusal,
     ProviderError,
     ProviderUnavailable,
     RateLimited,
+    ToolFreeRequestUnsupported,
+    WarmCacheUnavailableError,
 )
 from mindroom.llm.media import Audio, File, Image, Video
-from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
-from mindroom.llm.prompt_cache import ELASTIC_PROMPT_CACHE, EXTENDED_PROMPT_CACHE
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import COMPACTION_STATUS_KEY, CONTEXT_GAUGE_KEY, MEDIA_FOLLOW_UP_TEXT, Message
+from mindroom.llm.prompt_cache import (
+    ELASTIC_PROMPT_CACHE,
+    EXTENDED_PROMPT_CACHE,
+    FIXED_24H_PROMPT_CACHE,
+    PromptCachePolicy,
+    PromptCacheStatus,
+    assess_request_prompt_cache,
+)
 from mindroom.llm.provider import (
     DeferredTools,
     ModelRequest,
     NativeCompactionReplay,
+    ProviderCallSink,
     ReasoningDelta,
+    ReasoningReset,
     RequestOverrides,
+    StreamProgress,
     TextDelta,
+    ToolCallReady,
     ToolSpec,
     TurnCompleted,
     UsageReported,
     complete,
 )
+from mindroom.llm.request_context import bind_request_headers
+from mindroom.llm.request_identity import is_v2_stamp, request_prefixes, v2_digest, wire_context_key
+from mindroom.llm.runs import RunRecord
 from mindroom.llm.usage import MessageMetrics, TokenCounts
-from mindroom.native_compaction import native_compaction_route
+from mindroom.model_defaults import AZURE_OPENAI_API_VERSION_DEFAULT
+from mindroom.native_compaction import AFTER_CHECKPOINT_KEY, checkpoint_items, native_compaction_route
 from mindroom.prompts import INLINE_MEDIA_FALLBACK_PROMPT
 from mindroom.providers.openai import build as openai_build
+from mindroom.providers.openai import responses_wire
 from mindroom.providers.openai.build import ProviderRuntime, accepted_extra_kwargs, build_provider
 from mindroom.providers.openai.chat import ChatAdapter
-from mindroom.providers.openai.chat_wire import ChatStream, ChatWire
-from mindroom.providers.openai.codex_auth import CODEX_BASE_URL
+from mindroom.providers.openai.chat_wire import _CHAT_CHUNK_FIELDS, ChatStream, ChatWire, is_empty_keepalive_chunk
+from mindroom.providers.openai.codex_auth import CODEX_BASE_URL, borrow_codex_key
 from mindroom.providers.openai.errors import provider_error
 from mindroom.providers.openai.response_replay import RESPONSE_OUTPUT_KEY
 from mindroom.providers.openai.responses import ResponsesAdapter
-from mindroom.providers.openai.responses_wire import ResponsesStream
+from mindroom.providers.openai.responses_wire import ResponsesStream, _replay_item, is_heartbeat_event, usage_report
 from mindroom.providers.pipeline import retry as retry_stage
-from mindroom.providers.pipeline.guidance_retry import MALFORMED_FUNCTION_CALL_GUIDANCE
-from mindroom.providers.pipeline.media import ANSWERED_AUDIO_MARKER, FALLBACK_MARKER
+from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
+from mindroom.providers.pipeline.guidance_retry import _MALFORMED_FUNCTION_CALL_GUIDANCE
+from mindroom.providers.pipeline.media import _ANSWERED_AUDIO_MARKER, _FALLBACK_MARKER
+from mindroom.providers.pipeline.wrapped import WrappedProvider
+from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 from mindroom.providers.registry import check_extra_kwargs, configured_model
 from mindroom.redaction import redact_sensitive_data
 from mindroom.token_counting.counts import count
-from mindroom.token_counting.requests import MEDIA_ALLOWANCE_TOKENS, RequestParts
+from mindroom.usage.settlement import price_provider_calls
+from mindroom.usage.turn import project_turn_usage
+from tests.agent_loop.helpers import run_loop, spec
 from tests.history_helpers import stamp_request_identity
-from tests.providers.golden_support import PacedBytes, encoded_response, httpx2_transport, pipeline_provider
+from tests.providers.bare_adapter import completed, drain, patch_turn_clock
+from tests.providers.golden_support import (
+    PacedBytes,
+    Wire,
+    encoded_response,
+    hide_provider_environment,
+    httpx2_transport,
+    pipeline_provider,
+)
 from tests.providers.openai_family_support import (
     golden_provider,
     openai_family_adapter,
@@ -92,12 +131,14 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.llm.provider import ModelProvider
+    from mindroom.llm.usage import ProviderCall
 
 _USAGE = {"prompt_tokens": 42, "completion_tokens": 12, "total_tokens": 54}
 _RESPONSE_USAGE = {"input_tokens": 42, "output_tokens": 12, "total_tokens": 54}
 _OPENAI_CHAT = {"provider": "openai", "api": "chat_completions", "id": "gpt-6-astra", "api_key": "test-key"}
 _OPENAI_RESPONSES = {"provider": "openai", "api": "responses", "id": "gpt-6-astra", "api_key": "test-key"}
-_CALL = {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'}}
+_CALL_ID = "call_1"
+_CALL = {"id": _CALL_ID, "type": "function", "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'}}
 # A new id a Chat turn stores a call under: when its server sent none, or one outside the id rule Chat requests keep.
 _NEW_CHAT_ID = r"call_[0-9a-f]{32}"
 
@@ -201,6 +242,158 @@ async def _adapter_turn(built: _Built, request: ModelRequest) -> Any:  # noqa: A
 
 
 # --- Chat parsing ---------------------------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_chat_tool_call_ready_after_trailing_usage_does_not_extend_decode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    patch_turn_clock(monkeypatch, 0, 7, 8, 9)
+    reply = _chat_reply(
+        _chunk({"content": "Checking.", "tool_calls": [{**_CALL, "index": 0}]}, finish_reason="tool_calls"),
+    )
+    built = _Built(tmp_path, _OPENAI_CHAT, reply)
+
+    turn = await complete(built.adapter, ModelRequest(messages=[_user()]))
+
+    assert (turn.content, turn.tool_calls, turn.usage.tokens.output_tokens) == ("Checking.", [_CALL], 12)
+    assert (turn.usage.decode_duration, turn.usage.decode_output_tokens) == (None, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reasoning_tokens", "encrypted"),
+    [(1000, False), (None, False), (None, True)],
+    ids=["counted-summary", "unknown-summary", "encrypted-only"],
+)
+async def test_openrouter_only_times_visible_text_with_counted_reasoning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reasoning_tokens: int | None,
+    *,
+    encrypted: bool,
+) -> None:
+    patch_turn_clock(monkeypatch, 0, 8, 8.25, 8.5, 9)
+    details = [{"type": "reasoning.encrypted", "data": "c2VhbGVk", "index": 0}]
+    reply = _chat_reply(
+        _chunk({"reasoning_details": details} if encrypted else {"reasoning": "A summary."}),
+        _chunk({"content": "Pack "}),
+        _chunk({"content": "light."}, finish_reason="stop"),
+    )
+    usage = {**_USAGE, "completion_tokens": 1020, "total_tokens": 1062}
+    if reasoning_tokens is not None:
+        usage["completion_tokens_details"] = {"reasoning_tokens": reasoning_tokens}
+    reply["sse"][-2] = _chunk(usage=usage)
+    config = {"provider": "openrouter", "id": "google/gemini-4-neon", "api_key": "test-key"}
+
+    turn = await complete(_Built(tmp_path, config, reply).adapter, ModelRequest(messages=[_user()]))
+
+    assert turn.message.reasoning_content == (None if encrypted else "A summary.")
+    if encrypted:
+        assert turn.message.provider_data["reasoning_details"] == details
+    assert (turn.usage.decode_duration, turn.usage.decode_output_tokens) == (
+        (0.25, 20) if reasoning_tokens is not None else (None, 0)
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source", "server_tool_use", "commits"),
+    [
+        pytest.param("usage", {"web_search_requests": 1}, True, id="web-search"),
+        pytest.param("usage", {"tool_search_requests": 1}, False, id="tool-search"),
+        pytest.param("usage", {"tool_search_requests": 1, "web_search_requests": 1}, True, id="mixed"),
+        pytest.param("usage", {"web_search_requests": 0, "tool_search_requests": -1}, None, id="non-positive"),
+        pytest.param("online-model", None, None, id="online-model"),
+        pytest.param("search-options", None, None, id="search-options"),
+    ],
+)
+async def test_chat_omits_decode_for_hosted_search(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+    server_tool_use: dict[str, int] | None,
+    commits: bool | None,
+) -> None:
+    patch_turn_clock(monkeypatch, 0, 0.25, 0.5, 1)
+    reply = _chat_reply(_chunk({"content": "Pack "}), _chunk({"content": "light."}, finish_reason="stop"))
+    config: dict[str, Any] = {"provider": "openrouter", "id": "openai/gpt-6-astra", "api_key": "test-key"}
+    if source == "online-model":
+        config["id"] += ":online"
+    elif source == "search-options":
+        config = {**_OPENAI_CHAT, "extra_kwargs": {"request_params": {"web_search_options": {}}}}
+    elif server_tool_use is not None:
+        reply["sse"][-2] = _chunk(usage={**_USAGE, "server_tool_use": server_tool_use})
+    built = _Built(tmp_path, config, reply)
+
+    events = [event async for event in built.adapter.stream(ModelRequest(messages=[_user()]))]
+
+    progress = [event for event in events if isinstance(event, StreamProgress)]
+    assert progress == ([StreamProgress(commits=commits, hosted_tool=True)] if commits is not None else [])
+    [turn] = [event for event in events if isinstance(event, TurnCompleted)]
+    metrics = turn.message.metrics
+    assert metrics.tokens.output_tokens == 12
+    expected = (0.25, 12) if source == "usage" and commits is None else (None, 0)
+    assert (metrics.decode_duration, metrics.decode_output_tokens) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("counter", "retry"), [("web_search_requests", False), ("tool_search_requests", True)])
+async def test_chat_empty_output_limit_retries_only_read_only_hosted_work(
+    tmp_path: Path,
+    counter: str,
+    *,
+    retry: bool,
+) -> None:
+    config = {"provider": "openrouter", "id": "openai/gpt-6-astra:online", "api_key": "test-key"}
+    cut_off = _chat_reply(_chunk({"reasoning": "Consider the weather."}, finish_reason="length"))
+    cut_off["sse"][-2] = _chunk(usage={**_USAGE, "server_tool_use": {counter: 1}})
+    recovery = _chat_reply(_chunk({"content": "Pack a raincoat."}, finish_reason="stop"))
+    wire = Wire(encoded_response(cut_off), encoded_response(recovery if retry else cut_off))
+    agent = spec(openai_family_adapter(config, tmp_path, wire.respond))
+    hooks = LoopHooks(retry_empty_output=OutputLimitPolicy().retry_empty_output)
+
+    if retry:
+        _, record = await run_loop(agent, [_user()], hooks=hooks)
+        assert record.content == "Pack a raincoat."
+    else:
+        with pytest.raises(ModelOutputLimitError, match="output token limit while reasoning"):
+            await run_loop(agent, [_user()], hooks=hooks)
+
+    assert len(wire.requests) == (2 if retry else 1)
+
+
+_GROQ_EXECUTED_TOOLS = [{"index": 0, "type": "search", "output": "Rain tomorrow."}]
+
+
+def test_groq_compound_executed_tools_mark_hosted_work() -> None:
+    stream = ChatStream(ChatWire(route="groq", system_role="system"))
+    payload = _chunk(
+        {"executed_tools": _GROQ_EXECUTED_TOOLS},
+        finish_reason="length",
+        x_groq={"usage": {**_USAGE, "server_tool_use": {"tool_search_requests": 1}}},
+    )
+
+    events = stream.add(payload["data"])
+
+    assert [event for event in events if isinstance(event, StreamProgress)] == [
+        StreamProgress(commits=True, hosted_tool=True),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_groq_compound_does_not_repeat_hosted_work_after_an_empty_output_limit(tmp_path: Path) -> None:
+    config = {"provider": "groq", "id": "groq/compound", "api_key": "test-key"}
+    cut_off = _chat_reply(_chunk({"executed_tools": _GROQ_EXECUTED_TOOLS}, finish_reason="length"))
+    recovery = _chat_reply(_chunk({"content": "Pack a raincoat."}, finish_reason="stop"))
+    wire = Wire(encoded_response(cut_off), encoded_response(recovery))
+    agent = spec(openai_family_adapter(config, tmp_path, wire.respond))
+
+    with pytest.raises(ModelOutputLimitError):
+        await run_loop(agent, [_user()], hooks=LoopHooks(retry_empty_output=OutputLimitPolicy().retry_empty_output))
+
+    assert len(wire.requests) == 1
 
 
 @pytest.mark.asyncio
@@ -347,19 +540,57 @@ async def test_chat_stream_tolerates_sparse_tool_call_indexes(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
-async def test_chat_stream_places_calls_streamed_without_an_index_by_their_position(tmp_path: Path) -> None:
-    """A server that sends no index keeps parallel calls apart by their place in the delta, and continues each there."""
+@pytest.mark.parametrize(("first_index", "second_index"), [(0.0, 1.0), ("0", "1")], ids=["floats", "strings"])
+async def test_chat_stream_keeps_coerced_tool_call_indexes_separate(
+    tmp_path: Path,
+    first_index: float | str,
+    second_index: float | str,
+) -> None:
+    second = {"id": "call_2", "type": "function", "function": {"name": "get_time", "arguments": '{"city": "Rome"}'}}
+    reply = _chat_reply(
+        _chunk({"tool_calls": [{**_CALL, "index": first_index}]}),
+        _chunk({"tool_calls": [{**second, "index": second_index}]}, finish_reason="tool_calls"),
+    )
+    built = _Built(tmp_path, _OPENAI_CHAT, reply)
+
+    turn = await _adapter_turn(built, ModelRequest(messages=[_user()]))
+
+    assert turn.tool_calls == [_CALL, second]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fallback",
+    [{}, {"index": False}, {"index": 0.5}, {"index": "invalid"}],
+    ids=["missing", "boolean", "fractional", "invalid-string"],
+)
+async def test_chat_stream_places_calls_by_explicit_index_or_position(tmp_path: Path, fallback: dict[str, Any]) -> None:
+    """An explicit zero wins over position; a missing or invalid index uses its position after a malformed entry."""
     calls = [
         {"id": f"call_{city}", "type": "function", "function": {"name": "get_weather", "arguments": '{"city": '}}
         for city in ("paris", "rome")
     ]
-    more = {"tool_calls": [{"function": {"arguments": f'"{city}"}}'}} for city in ("Paris", "Rome")]}
+    more = {
+        "tool_calls": [
+            None,
+            {**fallback, "function": {"arguments": '"Rome"}'}},
+            {"index": 0, "function": {"arguments": '"Paris"}'}},
+        ],
+    }
     reply = _chat_reply(_chunk({"tool_calls": calls}), _chunk(more, finish_reason="tool_calls"))
     built = _Built(tmp_path, _OPENAI_CHAT, reply)
 
-    turn = await _turn(built, ModelRequest(messages=[_user()]))
+    events = await drain(built.provider, ModelRequest(messages=[_user()]))
 
-    assert [(call["id"], call["function"]["arguments"]) for call in turn.tool_calls] == [
+    assert [event for event in events if isinstance(event, StreamProgress)] == [
+        StreamProgress(produced_work=True, tool_args='{"city": ', tool_call_key=0),
+        StreamProgress(produced_work=True, tool_args='{"city": ', tool_call_key=1),
+        StreamProgress(produced_work=True, tool_args='"Rome"}', tool_call_key=1),
+        StreamProgress(produced_work=True, tool_args='"Paris"}', tool_call_key=0),
+    ]
+    tool_calls = completed(events).message.tool_calls
+    assert tool_calls is not None
+    assert [(call["id"], call["function"]["arguments"]) for call in tool_calls] == [
         ("call_paris", '{"city": "Paris"}'),
         ("call_rome", '{"city": "Rome"}'),
     ]
@@ -396,11 +627,114 @@ def _openrouter_choice_chunk(
     }
 
 
+@pytest.mark.parametrize(
+    ("payload", "keepalive"),
+    [
+        (_chunk(), True),
+        (_chunk({}), True),
+        (_chunk({"role": "assistant", "content": ""}), True),
+        (_chunk({"content": "Pack a coat."}), False),
+        (_chunk({"refusal": "Cannot comply"}), False),
+        (_chunk({"tool_calls": [{"index": 0, "function": {"arguments": "{"}}]}), False),
+        (_chunk({"function_call": {"name": "lookup"}}), False),
+        (_chunk({"function_call": {"name": "", "arguments": ""}}), True),
+        (_chunk({"reasoning": "Plan."}), False),
+        (_chunk({"reasoning_content": ""}), True),
+        (_chunk({"reasoning_details": [{"type": "reasoning.text", "text": "Plan."}]}), False),
+        (_chunk(choices=[{"index": 0, "delta": {}}, {"index": 1, "delta": {"content": "Plan."}}]), False),
+        (_chunk({"executed_tools": _GROQ_EXECUTED_TOOLS}), False),
+        (_chunk(x_groq={"usage": _USAGE}), False),
+        (_chunk(usage=_USAGE), False),
+        (_chunk(usage={}), False),
+        (_chunk(x_groq={"usage": {}}), False),
+        (_chunk(usage=[]), True),
+        (_chunk({}, finish_reason="stop"), False),
+        (_openrouter_choice_chunk({}, native_finish_reason="RECITATION"), False),
+    ],
+)
+def test_only_empty_chat_chunks_are_keepalives(payload: dict[str, Any], keepalive: bool) -> None:
+    """A choice's progress, usage, and finish reasons make otherwise empty chunks semantic."""
+    assert is_empty_keepalive_chunk(payload["data"]) is keepalive
+
+
+@pytest.mark.parametrize(
+    "chunk",
+    [None, "proxy", [], {"choices": {}}, {"choices": [None]}, _chunk({"tool_calls": {"bad": "shape"}})["data"]],
+)
+def test_chat_malformed_frames_are_ignored(chunk: Any) -> None:  # noqa: ANN401
+    stream = ChatStream(ChatWire(route="openai", system_role="system"))
+
+    assert stream.add(chunk) == []
+    assert is_empty_keepalive_chunk(chunk)
+
+
+@pytest.mark.parametrize(("route", "report"), [("openai", {"usage": {}}), ("groq", {"x_groq": {"usage": {}}})])
+def test_chat_empty_usage_is_a_zero_report(route: str, report: dict[str, Any]) -> None:
+    stream = ChatStream(ChatWire(route=route, system_role="system"))
+
+    assert stream.add(report) == [UsageReported(MessageMetrics(tokens=TokenCounts()), final=False)]
+
+
+@pytest.mark.parametrize("route", ["openai", "groq"])
+def test_chat_usage_normalizes_wire_integers(route: str) -> None:
+    stream = ChatStream(ChatWire(route=route, system_role="system"))
+    usage = {
+        "prompt_tokens": "12",
+        "completion_tokens": 3.0,
+        "total_tokens": "15",
+        "prompt_tokens_details": {"cached_tokens": 8.0, "cache_write_tokens": "1", "audio_tokens": "2"},
+        "completion_tokens_details": {"reasoning_tokens": "1", "audio_tokens": 2.0},
+    }
+    chunk = {"x_groq": {"usage": usage}} if route == "groq" else {"usage": usage}
+
+    [report] = stream.add(chunk)
+
+    counts = TokenCounts(
+        input_tokens=12,
+        output_tokens=3,
+        total_tokens=15,
+        cache_read_tokens=8,
+        cache_write_tokens=1,
+        reasoning_tokens=1,
+        audio_input_tokens=2,
+        audio_output_tokens=2,
+        audio_total_tokens=4,
+    )
+    assert isinstance(report, UsageReported)
+    assert report == UsageReported(MessageMetrics(tokens=counts), final=False)
+    assert all(type(count) is int for count in report.usage.tokens.to_dict().values())
+
+
+def test_chat_metadata_excludes_declared_sdk_fields() -> None:
+    stream = ChatStream(ChatWire(route="openrouter", system_role="system"))
+    chunk = _chunk({"content": "Hi"}, moderation={}, obfuscation="pad", provider="upstream", x_groq={})["data"]
+
+    stream.add(chunk)
+
+    assert frozenset(ChatCompletionChunk.model_fields) == _CHAT_CHUNK_FIELDS
+    assert stream.parts.provider_data == {"id": "chatcmpl-1", "model_extra": {"provider": "upstream", "x_groq": {}}}
+
+
 @pytest.mark.asyncio
-async def test_openrouter_recitation_finish_reason_maps_to_content_filter_and_logs(tmp_path: Path) -> None:
-    """OpenRouter reasoning-only + finish_reason='error', native_finish_reason='RECITATION' becomes content_filter."""
+async def test_chat_stream_skips_null_choices_keepalive(tmp_path: Path) -> None:
+    reply = _chat_reply(_chunk(choices=None), _chunk({"content": "Pack a coat."}, finish_reason="stop"))
+    built = _Built(tmp_path, _OPENAI_CHAT, reply)
+
+    turn = await _turn(built, ModelRequest(messages=[_user()]))
+
+    assert (turn.content, turn.stop_reason) == ("Pack a coat.", "end")
+    assert len(built.requests) == 1
+
+
+@pytest.mark.parametrize("refusal", [{}, {"refusal": "I can't provide that."}], ids=["reasoning-only", "refusal-delta"])
+@pytest.mark.asyncio
+async def test_openrouter_recitation_finish_reason_maps_to_content_filter_and_logs(
+    tmp_path: Path,
+    refusal: dict[str, str],
+) -> None:
+    """OpenRouter RECITATION stays a content filter even when the stream contains a refusal delta."""
     reply = _streamed_chat(
-        _openrouter_choice_chunk({"reasoning": "Thinking..."}),
+        _openrouter_choice_chunk({"reasoning": "Thinking...", **refusal}),
         _openrouter_choice_chunk({}, finish_reason="error", native_finish_reason="RECITATION"),
         _DONE,
     )
@@ -472,7 +806,7 @@ async def test_openrouter_malformed_function_call_triggers_guidance_retry_before
     assert turn.content == "Fixed."
     assert len(sent) == 2
     second_messages = json.loads(sent[1].content)["messages"]
-    assert second_messages[-1]["content"] == MALFORMED_FUNCTION_CALL_GUIDANCE
+    assert second_messages[-1]["content"] == _MALFORMED_FUNCTION_CALL_GUIDANCE
 
 
 @pytest.mark.asyncio
@@ -507,10 +841,48 @@ async def test_openrouter_generic_error_finish_reason_retries_uncommitted_and_fa
     committed_dir = tmp_path / "committed"
     committed_dir.mkdir()
     committed = _Built(committed_dir, model_cfg, committed_error)
+    attempts: list[ProviderCall] = []
+    request = ModelRequest(messages=[_user()], provider_call_sink=ProviderCallSink(record=attempts.append))
     with pytest.raises(ProviderUnavailable) as raised:
-        await _turn(committed, ModelRequest(messages=[_user()]))
+        await _turn(committed, request)
     assert raised.value.provider_code == "error"
     assert len(committed.requests) == 1
+    [call] = attempts
+    assert call.outcome == "failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "delta",
+    [
+        {"content": "<thi"},
+        {
+            "tool_calls": [
+                {"index": 0, "id": "c1", "type": "function", "function": {"name": "search", "arguments": "{"}},
+            ],
+        },
+    ],
+    ids=["buffered-thinking", "buffered-tool-arguments"],
+)
+async def test_chat_failure_after_buffered_output_stays_retryable_and_unmetered(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    delta: dict[str, Any],
+) -> None:
+    """Unmetered model work is not the commitment that blocks retries."""
+    monkeypatch.setattr(retry_stage, "_retry_delay_seconds", lambda _attempt: 0.0)
+    model = {"provider": "openrouter", "id": "google/gemini-4-neon", "api_key": "k"}
+    reply = _streamed_chat(_chunk(delta), _chunk({}, finish_reason="error"), _DONE)
+    built = _Built(tmp_path, model, reply)
+    attempts: list[ProviderCall] = []
+    request = ModelRequest(messages=[_user()], provider_call_sink=ProviderCallSink(record=attempts.append))
+    with pytest.raises(ProviderUnavailable):
+        await _turn(built, request)
+
+    assert len(built.requests) == len(attempts) == 5
+    assert {(call.outcome, call.tokens, call.time_to_first_token_ms, call.cost_unknown) for call in attempts} == {
+        ("failed", None, None, True),
+    }
 
 
 @pytest.mark.asyncio
@@ -590,15 +962,68 @@ async def test_responses_stop_populates_raw_stop_reason_only_when_abnormal(
     assert (completed.stop_reason, completed.raw_stop_reason) == (expected_stop, expected_raw)
 
 
+@pytest.mark.parametrize(
+    ("delta", "finish_reason", "raw_reason"),
+    [({"content": ""}, "content_filter", "content_filter"), ({"refusal": "I can't help."}, "stop", "refusal")],
+)
 @pytest.mark.asyncio
-async def test_a_chat_content_filter_stop_is_a_safeguard_refusal(tmp_path: Path) -> None:
-    """OpenRouter reports Claude's refusal as ``content_filter``; the reply must say so, not read as empty."""
-    built = _Built(tmp_path, _OPENAI_CHAT, _chat_reply(_chunk({"content": ""}, finish_reason="content_filter")))
+async def test_chat_safeguard_stop_is_a_refusal(
+    tmp_path: Path,
+    delta: dict[str, str],
+    finish_reason: str,
+    raw_reason: str,
+) -> None:
+    """Content-filter stops and refusal-only deltas are safeguards, not empty answers."""
+    built = _Built(tmp_path, _OPENAI_CHAT, _chat_reply(_chunk(delta, finish_reason=finish_reason)))
 
-    with pytest.raises(ModelSafeguardRefusal):
+    with pytest.raises(ModelSafeguardRefusal) as raised:
         await _turn(built, ModelRequest(messages=[_user()]))
 
+    assert raised.value.provider_code == raw_reason
     assert len(built.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_openrouter_refusal_delta_preserves_the_native_finish_reason(tmp_path: Path) -> None:
+    reply = _streamed_chat(
+        _openrouter_choice_chunk({"refusal": "I can't help."}),
+        _openrouter_choice_chunk({}, finish_reason="stop", native_finish_reason="stop"),
+        _DONE,
+    )
+    model_cfg = {"provider": "openrouter", "id": "google/gemini-4-neon", "api_key": "k"}
+    built = _Built(tmp_path, model_cfg, reply)
+
+    with pytest.raises(ModelSafeguardRefusal) as raised:
+        await _turn(built, ModelRequest(messages=[_user()]))
+
+    assert raised.value.provider_code == "stop"
+
+
+@pytest.mark.parametrize("streamed", [True, False], ids=["refusal-delta", "terminal-content"])
+@pytest.mark.asyncio
+async def test_responses_refusal_only_completion_is_a_safeguard_refusal(tmp_path: Path, streamed: bool) -> None:
+    """A completed response can report a refusal in streamed deltas or only in its final output."""
+    item = {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "refusal", "refusal": "I can't help."}],
+    }
+    delta = {
+        "type": "response.refusal.delta",
+        "sequence_number": 1,
+        "item_id": "msg_1",
+        "output_index": 0,
+        "content_index": 0,
+        "delta": "I can't help.",
+    }
+    events = [delta, _completed()] if streamed else [_completed([item])]
+    built = _Built(tmp_path, _OPENAI_RESPONSES, _responses_reply(*events))
+
+    with pytest.raises(ModelSafeguardRefusal) as raised:
+        await _turn(built, ModelRequest(messages=[_user()]))
+    assert raised.value.provider_code == "refusal"
 
 
 @pytest.mark.asyncio
@@ -907,9 +1332,13 @@ async def test_a_chat_call_id_may_arrive_after_its_name_and_arguments(tmp_path: 
         ),
     )
 
-    turn = await _turn(built, ModelRequest(messages=[_user()]))
+    events = await drain(built.provider, ModelRequest(messages=[_user()]))
 
-    assert turn.tool_calls == [_CALL]
+    assert [event for event in events if isinstance(event, StreamProgress)] == [
+        StreamProgress(produced_work=True, tool_args='{"city": "Paris"}', tool_call_key=0),
+        StreamProgress(produced_work=True),
+    ]
+    assert completed(events).message.tool_calls == [_CALL]
 
 
 @pytest.mark.asyncio
@@ -1032,13 +1461,13 @@ def test_chat_reasoning_carries_when_its_call_or_last_text_began() -> None:
     time.sleep(0.01)
 
     def delta(fields: dict[str, Any]) -> ReasoningDelta:
-        [event] = stream.add(ChatCompletionChunk.model_validate(_chunk(fields)["data"]))
+        [event] = stream.add(_chunk(fields)["data"])
         assert isinstance(event, ReasoningDelta)
         return event
 
     # OpenRouter's reasoning chunks carry an empty ``content`` beside the reasoning.
     first = delta({"reasoning": "Plan.", "content": ""})
-    stream.add(ChatCompletionChunk.model_validate(_chunk({"content": "Checking."})["data"]))
+    stream.add(_chunk({"content": "Checking."})["data"])
     text_sent = time.monotonic()
     time.sleep(0.01)
     second = delta({"reasoning": "Next.", "content": ""})
@@ -1053,7 +1482,7 @@ def test_chat_reasoning_streamed_as_written_starts_when_it_arrives() -> None:
     """Routes other than OpenRouter stream reasoning as the model writes it, so a thought starts at its first piece."""
     stream = ChatStream(ChatWire(route="deepseek", system_role="system"))
 
-    [event] = stream.add(ChatCompletionChunk.model_validate(_chunk({"reasoning_content": "Plan."})["data"]))
+    [event] = stream.add(_chunk({"reasoning_content": "Plan."})["data"])
 
     assert event == ReasoningDelta("Plan.")
 
@@ -1065,8 +1494,7 @@ def test_chat_typed_content_parts_split_into_text_and_reasoning() -> None:
         {"type": "thinking", "thinking": [{"type": "text", "text": "Plan."}], "closed": True},
         {"type": "text", "text": "pong"},
     ]
-    # The SDK builds stream chunks without validation, so the list reaches ``delta.content`` as sent.
-    chunk = openai._models.construct_type(type_=ChatCompletionChunk, value=_chunk({"content": content})["data"])
+    chunk = _chunk({"content": content})["data"]
 
     events = stream.add(chunk)
     stream.finish()
@@ -1082,8 +1510,9 @@ def test_chat_typed_content_parts_split_into_text_and_reasoning() -> None:
     [
         {"provider": "kimi", "id": "k3", "extra_kwargs": {"kimi_home": "<kimi_home>"}},
         {"provider": "deepseek", "id": "deepseek-flash", "api_key": "k"},
+        {"provider": "llama_cpp", "id": "qwen"},
     ],
-    ids=["kimi", "deepseek"],
+    ids=["kimi", "deepseek", "llama_cpp"],
 )
 async def test_an_empty_reasoning_field_is_sent_back_in_the_tool_loop(
     tmp_path: Path,
@@ -1101,6 +1530,132 @@ async def test_an_empty_reasoning_field_is_sent_back_in_the_tool_loop(
     await _turn(built, ModelRequest(messages=[_user(), turn.message, result]))
 
     assert built.body(1)["messages"][1]["reasoning_content"] == ""
+
+
+@pytest.mark.parametrize(
+    ("provider", "override", "replays"),
+    [
+        ("llama_cpp", {}, True),
+        ("llama_cpp", {"replay_reasoning_content": False}, False),
+        ("openai", {}, False),
+        ("openai", {"replay_reasoning_content": True}, True),
+    ],
+    ids=["llama-default", "llama-opt-out", "openai-default", "openai-opt-in"],
+)
+@pytest.mark.parametrize("reasoning", ["Check the forecast.", ""], ids=["text", "empty"])
+@pytest.mark.asyncio
+async def test_chat_replays_only_assistant_reasoning_when_enabled(
+    tmp_path: Path,
+    provider: str,
+    override: dict[str, bool],
+    replays: bool,
+    reasoning: str,
+) -> None:
+    model_config = {
+        "provider": provider,
+        "id": "qwen",
+        "api_key": "test-key",
+        "extra_kwargs": {"base_url": "http://localhost:8080/v1", **override},
+    }
+    built = _Built(tmp_path, model_config, _chat_reply(_chunk({"content": "ok"}, finish_reason="stop")))
+    history = [
+        Message(role="system", content="Be brief.", reasoning_content="not assistant reasoning"),
+        Message(role="user", content="Hello.", reasoning_content="not assistant reasoning"),
+        Message(role="assistant", content="Hi!", reasoning_content=reasoning),
+        _user(),
+        Message(role="assistant", tool_calls=[_CALL], reasoning_content=reasoning),
+        Message(role="tool", content="Rain.", tool_call_id=_CALL_ID, reasoning_content="not assistant reasoning"),
+        Message(role="assistant", content="Pack a coat."),
+        _user("And for the evening?"),
+    ]
+
+    await _adapter_turn(built, ModelRequest(messages=history))
+
+    body = built.body()
+    assert "replay_reasoning_content" not in body
+    replayed = {i: msg["reasoning_content"] for i, msg in enumerate(body["messages"]) if "reasoning_content" in msg}
+    assert replayed == ({2: reasoning, 4: reasoning} if replays else {})
+
+
+@pytest.mark.parametrize("provider", ["llama_cpp", "openai"])
+def test_reasoning_content_replay_changes_chat_cache_identity(tmp_path: Path, provider: str) -> None:
+    runtime = provider_runtime(resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={}))
+    extra = {"base_url": "http://localhost:8080/v1"}
+    model = ModelConfig(provider=provider, id="qwen", extra_kwargs=extra)
+    default = build_provider(model, runtime)
+    enabled, disabled = (
+        build_provider(model.model_copy(update={"extra_kwargs": {**extra, "replay_reasoning_content": value}}), runtime)
+        for value in (True, False)
+    )
+
+    request = ModelRequest(messages=[_user()])
+    matching = enabled if provider == "llama_cpp" else disabled
+    assert default.cache_route_key == matching.cache_route_key
+    assert default.context_key(request) == matching.context_key(request)
+    assert enabled.cache_route_key != disabled.cache_route_key
+    assert enabled.context_key(request) != disabled.context_key(request)
+
+
+@pytest.mark.parametrize(
+    ("provider", "replay", "preserves_key"),
+    [
+        ("openrouter", None, True),
+        ("deepseek", None, True),
+        ("kimi", None, True),
+        ("azure", None, True),
+        ("zai", None, True),
+        ("groq", None, True),
+        ("cerebras", None, True),
+        ("openai", None, True),
+        ("openai", False, True),
+        ("openai", True, False),
+        ("llama_cpp", False, True),
+        ("llama_cpp", None, False),
+        ("llama_cpp", True, False),
+    ],
+)
+def test_only_new_reasoning_replay_changes_the_old_cache_route_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    replay: bool | None,
+    preserves_key: bool,
+) -> None:
+    """Existing warm conversations retain their persisted cache key unless their replay format changes."""
+    hide_provider_environment(monkeypatch)
+    runtime = provider_runtime(resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={}))
+    model = ModelConfig(
+        provider=provider,
+        api="chat_completions" if provider == "openai" else None,
+        id="m",
+        api_key="test-key",
+        extra_kwargs={"replay_reasoning_content": replay} if replay is not None else None,
+    )
+    adapter = build_provider(model, runtime)
+    identity = adapter.identity
+    old_key = v2_digest(
+        (
+            identity.id,
+            identity.provider,
+            identity.endpoint,
+            provider,
+            "developer" if provider == "openai" else "system",
+            (None, AZURE_OPENAI_API_VERSION_DEFAULT) if provider == "azure" else None,
+            identity.id,
+            {},  # headers
+            {},  # query
+            (None, None),  # cache key and user
+            None,  # cache retention
+            None,  # cache options
+            None,  # upstream provider
+            None,  # upstream models
+            None,  # upstream route
+            None,  # preset
+            (True, True) if provider == "openrouter" else None,
+        ),
+    )
+
+    assert (adapter.cache_route_key == old_key) is preserves_key
 
 
 @pytest.mark.asyncio
@@ -1272,7 +1827,7 @@ async def test_openrouter_chat_sends_voice_audio_only_before_an_assistant_messag
     first, second, third = (built.body(i)["messages"][0] for i in range(3))
     assert any(part.get("type") == "input_audio" for part in first["content"])
     assert isinstance(second["content"], str)
-    assert ANSWERED_AUDIO_MARKER in second["content"]
+    assert _ANSWERED_AUDIO_MARKER in second["content"]
     assert "audio (att_voice)" in second["content"]
     assert json.dumps(second, sort_keys=True) == json.dumps(third, sort_keys=True)
 
@@ -1458,7 +2013,7 @@ async def test_attachments_deleted_since_their_turn_are_sent_as_the_media_note(
 
     body = built.body()
     sent = body["messages"][0] if "messages" in body else body["input"][0]
-    assert sent["content"] == f"Compare these.\n\n{FALLBACK_MARKER}\n{INLINE_MEDIA_FALLBACK_PROMPT}"
+    assert sent["content"] == f"Compare these.\n\n{_FALLBACK_MARKER}\n{INLINE_MEDIA_FALLBACK_PROMPT}"
     assert [log["path"] for log in logs if log["event"] == "media_file_unreadable"] == [str(photo), str(report)]
     assert len(built.requests) == 1
 
@@ -1909,7 +2464,155 @@ async def test_a_codex_request_sends_no_temperature_override_on_any_model(tmp_pa
     assert "temperature" not in built.body()
 
 
+@pytest.mark.asyncio
+async def test_codex_cache_routing_checks_the_account_at_assessment_and_borrow(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the borrowed account affects Codex routing, and its stamp survives a switch mid-stream."""
+    monkeypatch.setenv("OPENAI_ORG_ID", "ambient-org")
+    monkeypatch.setenv("OPENAI_PROJECT_ID", "ambient-project")
+    monkeypatch.delenv("OPENAI_CUSTOM_HEADERS", raising=False)
+    home = tmp_path / "login"
+    home.mkdir()
+    access_token = unsigned_jwt({"exp": 4102444800})
+
+    def login(account: str, token: str = access_token) -> None:
+        auth = {"auth_mode": "chatgpt", "tokens": {"account_id": account, "access_token": token}}
+        (home / "auth.json").write_text(json.dumps(auth), encoding="utf-8")
+
+    login("account-a")
+    built = _Built(
+        tmp_path,
+        {"provider": "codex", "id": "gpt-6.2-sol", "extra_kwargs": {"codex_home": str(home), "store": True}},
+        _responses_reply(*_text_events("ok"), _completed()),
+    )
+    request = ModelRequest(messages=[_user()])
+    warm = replace(request, overrides=RequestOverrides(warm_cache_only=True))
+    account_a_route = built.adapter.cache_route_key
+    turn = None
+    async for event in built.adapter.stream(warm):
+        if isinstance(event, TextDelta):
+            login("account-b")
+        elif isinstance(event, TurnCompleted):
+            turn = event
+    assert turn is not None
+    answer = turn.message
+    stamp_request_identity(answer, built.adapter, request)
+    assert answer.meta.cache_routing == account_a_route != built.adapter.cache_route_key
+    answer.created_at = 1000
+    followup = replace(request, messages=[*request.messages, answer, _user("Continue.")])
+    assert assess_request_prompt_cache(built.adapter, followup, now=1001).reason == "routing_mismatch"
+
+    login("account-a")
+    # The model loop digested the newly logged-in account; align the prefix to the originally dispatched account
+    # so the next checks isolate the read-only static account assessment.
+    answer.meta = replace(answer.meta, request_identity=None)
+    stamp_request_identity(answer, built.adapter, request)
+    login("account-a", "rotated-dummy-token")
+    assert assess_request_prompt_cache(built.adapter, followup, now=1001).is_warm
+    login("account-b")
+    assert assess_request_prompt_cache(built.adapter, followup, now=1001).reason == "routing_mismatch"
+
+    borrow = borrow_codex_key
+
+    def switch_login(*, codex_home: str | Path | None) -> tuple[str, str | None]:
+        login("account-b")
+        return borrow(codex_home=codex_home)
+
+    monkeypatch.setattr(openai_build, "borrow_codex_key", switch_login)
+    login("account-a")
+    with pytest.raises(WarmCacheUnavailableError, match=r"^routing_key_mismatch$"):
+        await _adapter_turn(built, replace(followup, overrides=RequestOverrides(warm_cache_only=True)))
+    assert len(built.requests) == 1
+
+    login("account-a")
+    changed = await _adapter_turn(built, followup)
+    assert [sent.headers["chatgpt-account-id"] for sent in built.requests] == ["account-a", "account-b"]
+    assert built.requests[0].headers["openai-organization"] == "ambient-org"
+    assert built.requests[0].headers["openai-project"] == "ambient-project"
+    assert changed.message.meta.cache_routing == built.adapter.cache_route_key != answer.meta.cache_routing
+    assert "previous_response_id" not in built.body(1)
+    assert "account-" not in json.dumps(built.adapter.model_params)
+
+
 # --- Responses lifecycle --------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("fields", "heartbeat"),
+    [
+        (None, True),
+        ([], True),
+        ("proxy", True),
+        ({}, True),
+        ({"type": None}, True),
+        ({"type": 123}, True),
+        ({"type": ""}, True),
+        ({"type": "keepalive"}, True),
+        ({"type": "response.keepalive"}, True),
+        ({"type": "proxy.status"}, True),
+        ({"type": "response.output_text.delta"}, False),
+        ({"type": "response.function_call_arguments.delta"}, False),
+        ({"type": "response.reasoning_summary_text.delta"}, False),
+        ({"type": "response.reasoning_text.delta"}, False),
+        ({"type": "response.output_item.added"}, False),
+        ({"type": "response.output_item.done"}, False),
+        ({"type": "response.web_search_call.searching"}, False),
+        ({"type": "response.code_interpreter_call.interpreting"}, False),
+        ({"type": "response.file_search_call.in_progress"}, False),
+        ({"type": "response.mcp_call.in_progress"}, False),
+        ({"type": "response.compaction.in_progress"}, False),
+        ({"type": "response.completed"}, False),
+        ({"type": "response.incomplete"}, False),
+        ({"type": "response.failed"}, False),
+        ({"type": "error"}, False),
+    ],
+)
+def test_responses_heartbeats_are_not_response_activity(fields: object, heartbeat: bool) -> None:
+    """The SDK can decode unrecognized or untyped frames, alongside semantic events and errors."""
+    assert is_heartbeat_event(fields) is heartbeat
+
+
+def test_responses_empty_usage_is_a_zero_report() -> None:
+    stream = ResponsesStream("openai", None, False, None, "")
+    event = {"type": "response.completed", "response": {"status": "completed", "usage": {}}}
+
+    for malformed in (None, [], {"type": []}, {"type": "response.output_item.added", "item": []}):
+        assert stream.add(malformed) == []
+        assert usage_report(malformed) is None
+    assert usage_report(event) == UsageReported(MessageMetrics(tokens=TokenCounts()), final=False)
+    stream.add(event)
+    assert stream.finish().usage == MessageMetrics(tokens=TokenCounts())
+
+
+def test_responses_usage_normalizes_wire_integers() -> None:
+    stream = ResponsesStream("openai", None, False, None, "")
+    usage = {
+        "input_tokens": "12",
+        "output_tokens": 3.0,
+        "total_tokens": "15.0",
+        "input_tokens_details": {"cached_tokens": 8.0, "cache_write_tokens": "1"},
+        "output_tokens_details": {"reasoning_tokens": "1"},
+    }
+    event = {"type": "response.completed", "response": _response(usage=usage)}
+    metrics = MessageMetrics(
+        tokens=TokenCounts(
+            input_tokens=12,
+            output_tokens=3,
+            total_tokens=15,
+            cache_read_tokens=8,
+            cache_write_tokens=1,
+            reasoning_tokens=1,
+        ),
+    )
+
+    report = usage_report(event)
+    assert report is not None
+    assert report == UsageReported(metrics, final=False)
+    assert all(type(count) is int for count in report.usage.tokens.to_dict().values())
+    stream.add(event)
+    assert stream.finish().usage == metrics
 
 
 @pytest.mark.asyncio
@@ -1926,23 +2629,42 @@ async def test_responses_error_event_is_classified_by_its_code(tmp_path: Path) -
 
 
 @pytest.mark.asyncio
-async def test_failed_response_reports_its_usage_before_raising(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("code", "error_type"),
+    [("context_length_exceeded", ContextWindowExceeded), ("server_error", ProviderUnavailable)],
+)
+async def test_failed_response_reports_its_usage_before_raising(
+    tmp_path: Path,
+    code: str,
+    error_type: type[ProviderError],
+) -> None:
     failed = {
         "type": "response.failed",
         "sequence_number": 2,
-        "response": _response("failed", error={"code": "context_length_exceeded", "message": "too long"}),
+        "response": _response("failed", error={"code": code, "message": "Rejected", "resets_in_seconds": 3}),
     }
     built = _Built(tmp_path, _OPENAI_RESPONSES, _responses_reply(_text_events("")[0], failed))
     events: list[Any] = []
+    attempts: list[ProviderCall] = []
+    request = ModelRequest(
+        messages=[_user()],
+        provider_call_sink=ProviderCallSink(record=attempts.append),
+        overrides=RequestOverrides(transient_retries="caller"),
+    )
 
     async def drain() -> None:
-        async for event in built.adapter.stream(ModelRequest(messages=[_user()])):
+        async for event in built.provider.stream(request):
             events.append(event)  # noqa: PERF401 - the events before the raise are the subject
 
-    with pytest.raises(ContextWindowExceeded):
+    with pytest.raises(error_type) as error:
         await drain()
 
+    assert error.value.retry_after_seconds == 3
     assert [event.usage.tokens.input_tokens for event in events if isinstance(event, UsageReported)] == [42]
+    model = ModelConfig(**_OPENAI_RESPONSES, pricing=ModelPricing(input=1, output=1))
+    priced, unknown = price_provider_calls(attempts, model_prices(Config(models={"default": model})))
+    [call] = priced
+    assert (call.outcome, call.cost_usd, unknown) == ("failed", 0.000054, False)
 
 
 _REASONING_ITEM = {"id": "rs_1", "type": "reasoning", "summary": [{"type": "summary_text", "text": "Rain is likely."}]}
@@ -1978,25 +2700,183 @@ _FUNCTION_CALL = {
 _SERVER_ERROR = {"type": "error", "sequence_number": 8, "code": "server_error", "message": "boom", "param": None}
 
 
-def _item_event(kind: str, item: dict[str, Any]) -> dict[str, Any]:
-    return {"type": f"response.output_item.{kind}", "sequence_number": 1, "output_index": 0, "item": item}
+def _item_event(kind: str, item: dict[str, Any], *, output_index: float = 0) -> dict[str, Any]:
+    return {"type": f"response.output_item.{kind}", "sequence_number": 1, "output_index": output_index, "item": item}
 
 
-def _argument_delta(delta: str) -> dict[str, Any]:
+def _argument_delta(delta: str, *, output_index: float = 0, item_id: str = "fc_1") -> dict[str, Any]:
     return {
         "type": "response.function_call_arguments.delta",
         "sequence_number": 2,
-        "item_id": "fc_1",
-        "output_index": 0,
+        "item_id": item_id,
+        "output_index": output_index,
         "delta": delta,
     }
 
 
 @pytest.mark.asyncio
+async def test_responses_cyber_policy_rolls_back_thinking_after_a_proposed_tool_call(tmp_path: Path) -> None:
+    message = "This content was flagged for possible cybersecurity risk."
+    failed = {
+        "type": "response.failed",
+        "sequence_number": 5,
+        "response": _response("failed", error={"code": "cyber_policy", "message": message}),
+    }
+    built = _Built(
+        tmp_path,
+        _OPENAI_RESPONSES,
+        _responses_reply(
+            _text_events("")[0],
+            {"type": "response.reasoning_summary_text.delta", "delta": "Abandoned thought."},
+            _item_event("added", _FUNCTION_CALL),
+            _item_event("done", {**_FUNCTION_CALL, "arguments": "{}", "status": "completed"}),
+            failed,
+        ),
+    )
+    request = ModelRequest(messages=[_user()])
+    with pytest.raises(ModelSafeguardRefusal) as refused:
+        await complete(built.adapter, request)
+    assert str(refused.value) == message
+    assert refused.value.provider_code == "cyber_policy"
+    assert refused.value.usage.tokens.input_tokens == 42
+
+    backup_path = tmp_path / "backup"
+    backup_path.mkdir()
+    backup = _Built(backup_path, _OPENAI_RESPONSES, _responses_reply(*_text_events("Fallback answer."), _completed()))
+    provider = WrappedProvider(
+        built.provider,
+        partial(
+            fallback_stream,
+            model_name="responses",
+            cooldown_key="responses:cyber-policy-test",
+            chain=(ChainModel("backup", None, lambda: backup.provider, "responses:backup-test"),),
+        ),
+    )
+    calls: list[ProviderCall] = []
+    events = await drain(provider, replace(request, provider_call_sink=ProviderCallSink(record=calls.append)))
+    assert [
+        type(event)
+        for event in events
+        if isinstance(event, ReasoningDelta | ToolCallReady | ReasoningReset | TextDelta)
+    ] == [
+        ReasoningDelta,
+        ToolCallReady,
+        ReasoningReset,
+        TextDelta,
+    ]
+    assert isinstance(turn := events[-1], TurnCompleted)
+    assert turn.message.get_content_string() == "Fallback answer."
+    assert turn.message.tool_calls is None
+    assert [(call.outcome, call.tokens.input_tokens) for call in calls if call.tokens] == [
+        ("failed", 42),
+        ("completed", 42),
+    ]
+    assert len(built.requests) == 2  # Bare call and configured call, neither retried.
+
+
+def test_responses_tool_call_accepts_integral_float_output_index() -> None:
+    stream = ResponsesStream("openai", None, False, None, "")
+    arguments = '{"city": "Paris"}'
+    finished = {**_FUNCTION_CALL, "arguments": arguments, "status": "completed"}
+
+    assert stream.add(_item_event("added", _FUNCTION_CALL, output_index=0.0)) == [StreamProgress(produced_work=True)]
+    assert stream.add(_argument_delta("stray", output_index=0.5)) == []
+    assert stream.add(_argument_delta(arguments, output_index=0.0)) == [
+        StreamProgress(produced_work=True, tool_args=arguments, tool_call_key="fc_1"),
+    ]
+    [ready] = stream.add(_item_event("done", finished, output_index=0.0))
+    assert isinstance(ready, ToolCallReady)
+    assert ready.call["function"]["arguments"] == arguments
+
+    assert stream.add(_completed()) == []
+    parts = stream.finish()
+    assert parts.tool_calls == [ready.call]
+    assert parts.provider_data[RESPONSE_OUTPUT_KEY] == [finished]
+
+
+@pytest.mark.asyncio
+async def test_responses_stream_emits_only_new_tool_arguments_and_assembles_them_exactly(tmp_path: Path) -> None:
+    opening, *deltas = ('{"city": ', '"Pa', 'ris"}')
+    finished = {**_FUNCTION_CALL, "arguments": '{"city": "Paris"}', "status": "completed"}
+    reply = _responses_reply(
+        _text_events("")[0],
+        _item_event("added", {**_FUNCTION_CALL, "arguments": opening}),
+        *map(_argument_delta, deltas),
+        _item_event("done", finished),
+        _completed([finished]),
+    )
+    built = _Built(tmp_path, _OPENAI_RESPONSES, reply)
+
+    events = await drain(built.provider, ModelRequest(messages=[_user()]))
+
+    assert [event for event in events if isinstance(event, StreamProgress) and event.tool_args] == [
+        StreamProgress(produced_work=True, tool_args=part, tool_call_key="fc_1") for part in [opening, *deltas]
+    ]
+    [ready] = [event.call for event in events if isinstance(event, ToolCallReady)]
+    assert ready["function"]["arguments"] == '{"city": "Paris"}'
+    assert completed(events).message.tool_calls == [ready]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second_done", [True, False], ids=["out-of-order-done", "terminal-only"])
+@pytest.mark.parametrize("item_ids", [True, False], ids=["item-ids", "index-fallback"])
+async def test_responses_stream_keeps_interleaved_tool_arguments_separate(
+    tmp_path: Path,
+    *,
+    second_done: bool,
+    item_ids: bool,
+) -> None:
+    # The repeated deltas would fill a guard window only if the two calls shared a tail.
+    spaces = " " * 8_192
+    opening = '{"city": '
+    first = {**_FUNCTION_CALL, "id": "fc_1" if item_ids else None, "arguments": opening}
+    second = {**first, "id": "fc_2" if item_ids else None, "call_id": "call_2"}
+    finished = [
+        {**first, "arguments": opening + spaces + '"Paris"}', "status": "completed"},
+        {**second, "arguments": opening + spaces + '"Rome"}', "status": "completed"},
+    ]
+    reply = _responses_reply(
+        _text_events("")[0],
+        _item_event("added", first),
+        _item_event("added", second, output_index=1),
+        _argument_delta(spaces),
+        _argument_delta(spaces, output_index=1, item_id="fc_2"),
+        _argument_delta('"Rome"}', output_index=1, item_id="fc_2"),
+        *([_item_event("done", finished[1], output_index=1)] if second_done else []),
+        _argument_delta('"Paris"}'),
+        _completed(finished),
+    )
+    built = _Built(tmp_path, _OPENAI_RESPONSES, reply)
+
+    events = await drain(built.provider, ModelRequest(messages=[_user()]))
+
+    progress = [
+        (event.tool_call_key, event.tool_args)
+        for event in events
+        if isinstance(event, StreamProgress) and event.tool_args
+    ]
+    first_key, second_key = ("fc_1", "fc_2") if item_ids else (0, 1)
+    assert progress == [
+        (first_key, opening),
+        (second_key, opening),
+        (first_key, spaces),
+        (second_key, spaces),
+        (second_key, '"Rome"}'),
+        (first_key, '"Paris"}'),
+    ]
+    ready = [event.call for event in events if isinstance(event, ToolCallReady)]
+    assert [(call["call_id"], call["function"]["arguments"]) for call in ready] == [
+        (item["call_id"], item["arguments"]) for item in (finished[::-1] if second_done else finished)
+    ]
+    assert completed(events).message.tool_calls == (ready[::-1] if second_done else ready)
+    assert len(built.requests) == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("events", "drop_connection", "requests"),
+    ("events", "drop_connection", "requests", "unmetered_work"),
     [
-        ([_text_events("")[0], _SERVER_ERROR], False, 5),
+        ([_text_events("")[0], _SERVER_ERROR], False, 5, False),
         (
             [
                 _text_events("")[0],
@@ -2006,8 +2886,15 @@ def _argument_delta(delta: str) -> dict[str, Any]:
             ],
             False,
             1,
+            True,
         ),
-        ([_text_events("")[0], _item_event("added", _FUNCTION_CALL), _argument_delta('{"city"')], True, 5),
+        ([_text_events("")[0], _item_event("added", _FUNCTION_CALL), _argument_delta('{"city"')], True, 5, True),
+        (
+            [_text_events("")[0], _item_event("added", _FUNCTION_CALL), _argument_delta('{"city"'), _SERVER_ERROR],
+            False,
+            5,
+            True,
+        ),
         (
             [
                 _text_events("")[0],
@@ -2017,12 +2904,14 @@ def _argument_delta(delta: str) -> dict[str, Any]:
             ],
             False,
             5,
+            True,
         ),
     ],
     ids=[
         "before-output",
         "hosted-tool-then-error-event",
         "function-call-then-dropped-connection",
+        "function-call-arguments-then-error-event",
         "finished-reasoning-then-error-event",
     ],
 )
@@ -2032,6 +2921,7 @@ async def test_responses_failure_is_final_once_a_hosted_tool_started(
     events: list[dict[str, Any]],
     drop_connection: bool,
     requests: int,
+    unmetered_work: bool,
 ) -> None:
     """A retry after a hosted tool started could run the tool again, so the failure stands.
 
@@ -2040,11 +2930,27 @@ async def test_responses_failure_is_final_once_a_hosted_tool_started(
     monkeypatch.setattr(retry_stage, "_retry_delay_seconds", lambda _attempt: 0.0)
     reply = {**_responses_reply(*events), "drop_connection": drop_connection}
     built = _Built(tmp_path, _OPENAI_RESPONSES, reply)
+    attempts: list[ProviderCall] = []
+    request = ModelRequest(messages=[_user()], provider_call_sink=ProviderCallSink(record=attempts.append))
 
     with pytest.raises(ProviderUnavailable):
-        await _turn(built, ModelRequest(messages=[_user()]))
+        await _turn(built, request)
 
-    assert len(built.requests) == requests
+    assert len(built.requests) == len(attempts) == requests
+    outcome = "interrupted" if drop_connection else "failed"
+    assert {(call.outcome, call.tokens, call.time_to_first_token_ms, call.cost_unknown) for call in attempts} == {
+        (outcome, None, None, unmetered_work),
+    }
+    model = ModelConfig(**_OPENAI_RESPONSES, pricing=ModelPricing(input=1, output=2))
+    usage = project_turn_usage(
+        RunRecord(run_id="run", model_name="default", provider_calls=attempts),
+        Config(models={"default": model}),
+        scope="own_run",
+    )
+    assert usage.cost_unknown is unmetered_work
+    assert usage.cost_usd is None
+    assert usage.ledger_cost_usd == (None if unmetered_work else 0.0)
+    assert all(call.cost_unknown is unmetered_work for call in usage.provider_calls)
 
 
 _IDLE_LIMIT_SECONDS = 0.5
@@ -2140,11 +3046,37 @@ _UNSTORED_OUTPUT = [
 ]
 
 
+@pytest.mark.parametrize(
+    "item",
+    [
+        {
+            "id": "mcp_1",
+            "type": "mcp_list_tools",
+            "server_label": "catalog",
+            "error": None,
+            "tools": [{"name": "lookup", "description": None, "input_schema": {"default": None}}],
+        },
+        {"id": "rs_1", "type": "reasoning", "summary": [], "encrypted_content": None},
+        {"type": "function_call", "name": "lookup"},
+        {"type": "future_item", "payload": {"value": None}},
+    ],
+)
+def test_responses_replay_item_matches_sdk_dump(item: dict[str, Any]) -> None:
+    sdk_item = openai._models.construct_type(type_=ResponseOutputItem, value=item)
+    assert isinstance(sdk_item, BaseModel)
+
+    replay = _replay_item(item)
+    assert replay == sdk_item.model_dump(mode="json", exclude_none=True)
+    if item["type"] == "mcp_list_tools":
+        assert replay["tools"] == [{"name": "lookup", "input_schema": {"default": None}}]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("store", [True, False], ids=["stored", "unstored"])
 @pytest.mark.parametrize("listed", [True, False], ids=["listed-by-the-ended-response", "only-streamed"])
 async def test_a_response_keeps_its_output_for_replay_without_its_compaction_item(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     *,
     listed: bool,
     store: bool,
@@ -2153,9 +3085,15 @@ async def test_a_response_keeps_its_output_for_replay_without_its_compaction_ite
 
     It does on every route, whatever the route stores, and the compaction item stays out of that output.
     """
+    normalize = Mock(wraps=_replay_item)
+    monkeypatch.setattr(responses_wire, "_replay_item", normalize)
     done = [
-        {"type": "response.output_item.done", "sequence_number": 2 + index, "output_index": index, "item": item}
-        for index, item in enumerate(_UNSTORED_OUTPUT)
+        {
+            "type": "response.output_item.done",
+            "output_index": index,
+            "item": {**item, "id": "streamed"} if listed else item,
+        }
+        for index, item in reversed(list(enumerate(_UNSTORED_OUTPUT)))
     ]
     ended = _completed(_UNSTORED_OUTPUT if listed else None)
     reply = _responses_reply(*_text_events("Pack"), *done, ended)
@@ -2165,6 +3103,7 @@ async def test_a_response_keeps_its_output_for_replay_without_its_compaction_ite
 
     reasoning, _compaction, message = _UNSTORED_OUTPUT
     assert turn.message.provider_data[RESPONSE_OUTPUT_KEY] == [reasoning, message]
+    assert [call.args[0] for call in normalize.call_args_list] == _UNSTORED_OUTPUT
 
 
 def test_responses_native_compaction_settings_match_the_claude_contract(tmp_path: Path) -> None:
@@ -2290,6 +3229,12 @@ async def test_openrouter_provider_responses_sends_low_effort(
             {"request_params": {"extra_body": {"model": "anthropic/claude-opus-5.5"}}},
             False,
         ),
+        (
+            "openai/gpt-6.2-sol",
+            "https://openrouter.ai/api/v1",
+            {"extra_body": {"model": "openai/gpt-6.2-sol"}},
+            False,
+        ),
         ("openai/gpt-6.2-sol", "https://openrouter.ai/api/v1", {"extra_body": {"preset": "@preset/fast"}}, False),
         ("openai/gpt-6.2-sol", "https://openrouter.ai/api/v1", {"request_params": {"preset": "@preset/fast"}}, False),
         (
@@ -2303,6 +3248,9 @@ async def test_openrouter_provider_responses_sends_low_effort(
         ("openai/gpt-6.2-sol", "https://openrouter.ai/api/v1", {"store": True}, False),
         ("openai/gpt-6.2-sol", "https://api.openai.com/v1", {}, False),
         ("gpt-6.2-sol", "https://api.openai.com/v1", {}, True),
+        ("gpt-5.5", "https://api.openai.com/v1", {}, False),
+        ("gpt-5.6", "https://api.openai.com/v1", {}, False),
+        ("openai/gpt-7", "https://openrouter.ai/api/v1", {}, True),
         # ``request_params.extra_body`` replaces ``extra_body``, so its ``models`` is never sent and cannot reroute.
         (
             "openai/gpt-6.2-sol",
@@ -2313,7 +3261,7 @@ async def test_openrouter_provider_responses_sends_low_effort(
             },
             True,
         ),
-        # As on main, an authored replay policy opts out wherever it is written.
+        # An authored replay policy that is replaced does not reach the SDK.
         (
             "openai/gpt-6.2-sol",
             "https://openrouter.ai/api/v1",
@@ -2321,7 +3269,7 @@ async def test_openrouter_provider_responses_sends_low_effort(
                 "extra_body": {"background": True},
                 "request_params": {"extra_body": {"provider": {"order": ["openai"]}}},
             },
-            False,
+            True,
         ),
         # As on main, the ``openai`` route stays eligible at the Codex endpoint.
         ("gpt-6.2-sol", CODEX_BASE_URL, {}, True),
@@ -2600,6 +3548,51 @@ def _encrypted_history(native: NativeCompactionReplay) -> list[Message]:
         Message(role="tool", tool_call_id="fc_lookup", content="Sunny, 20C"),
         Message(role="user", content="Next question after provider change"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_openrouter_responses_on_demand_appends_only_a_trigger_and_replays_or_strips_after_checkpoint(
+    tmp_path: Path,
+) -> None:
+    """The native idle call changes no warm prefix fields; sticky recovery still sends canonical history."""
+    item = {"type": "compaction", "id": "cmp_after", "encrypted_content": "opaque-content"}
+    finished = _responses_reply(*_text_events("Done"), _completed())
+    adapter, provider, native, sent = _openrouter_route(
+        tmp_path,
+        finished,
+        _responses_reply(_completed([{**item, "created_by": "server"}])),
+        _json_reply(_STICKY_400_BODY, status=400),
+        finished,
+    )
+    base = ModelRequest(
+        messages=[
+            Message(role="system", content="Keep the system instructions."),
+            _user(),
+            Message(role="assistant", content="Preserve the original answer."),
+        ],
+        tools=[ToolSpec(name="lookup", description="Lookup", parameters={"type": "object"}, strict=None)],
+        native_compaction=native,
+    )
+    compact = replace(base, compact_on_demand=True)
+    assert adapter.capabilities.native_compaction_on_demand
+    assert not adapter.capabilities.native_compaction_client_triggered
+    assert adapter.context_key(compact) == adapter.context_key(base)
+    await complete(provider, base)
+    turn = await complete(provider, compact)
+    first, second = (json.loads(request.content) for request in sent)
+    assert second == {**first, "input": [*first["input"], {"type": "compaction_trigger"}]}
+    assert checkpoint_items(turn.message, native.route) == [item]
+
+    anchor = replace(
+        base.messages[-1],
+        provider_data={AFTER_CHECKPOINT_KEY: {"route": native.route, "basis": "verified-basis", "items": [item]}},
+    )
+    await complete(provider, replace(base, messages=[*base.messages[:-1], anchor, _user("Follow-up")]))
+    replayed, recovered = (json.loads(request.content)["input"] for request in sent[2:])
+    assert item in replayed
+    assert "Preserve the original answer." not in json.dumps(replayed)
+    assert {"role": "assistant", "content": "Preserve the original answer."} in recovered
+    assert not any(entry.get("type") == "compaction" for entry in recovered)
 
 
 @pytest.mark.asyncio
@@ -2910,7 +3903,10 @@ async def test_openrouter_responses_request_after_recovery_is_sized_as_the_wire_
     assert early_text in json.dumps(third_input)
     assert any(part.get("type") == "input_image" for part in third_input[0]["content"])
     assert not size.reported
-    assert size.tokens >= count(adapter.token_counter, early_text) + MEDIA_ALLOWANCE_TOKENS
+    assert size.tokens >= count(adapter.token_counter, early_text)
+    without_image = replace(follow_up, messages=[replace(history[0], images=[]), *follow_up.messages[1:]])
+    # The recovered request prices the 1x1 PNG by its visual patch and small wire descriptor, not a flat allowance.
+    assert 2 <= size.tokens - sizer.size(without_image).tokens < 100
     assert size.tokens == provider.request_tokens(follow_up)
 
 
@@ -3172,7 +4168,7 @@ async def test_openrouter_responses_media_fallback_after_recovery_stays_stripped
     inputs = [json.dumps(json.loads(request.content)["input"]) for request in sent]
     assert ["encrypted_content" in sent_input for sent_input in inputs] == [True, False, False]
     assert ["input_image" in sent_input for sent_input in inputs] == [True, True, False]
-    assert FALLBACK_MARKER in inputs[2]
+    assert _FALLBACK_MARKER in inputs[2]
     # The answer records the reset, so the next request keeps the old upstream's state out too.
     assert turn.message.meta.encrypted_replay_reset == adapter.capabilities.replay_reset_scope
 
@@ -3287,8 +4283,39 @@ async def test_a_temperature_override_is_sent_as_the_models_temperature(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "model_config",
-    [_OPENAI_CHAT, {"provider": "openrouter", "id": "anthropic/claude-sonnet-5.5", "api_key": "test-key"}],
-    ids=["gpt-6", "claude-5.5-through-openrouter"],
+    [
+        pytest.param(_OPENAI_CHAT, id="gpt-6"),
+        pytest.param(
+            {**_OPENAI_CHAT, "id": "gpt-4o", "extra_kwargs": {"extra_body": {"model": "gpt-6.2-sol"}}},
+            id="fixed-model-override",
+        ),
+        pytest.param(
+            {"provider": "openrouter", "id": "anthropic/claude-sonnet-5.5", "api_key": "test-key"},
+            id="claude-5.5-through-openrouter",
+        ),
+        pytest.param(
+            {"provider": "openrouter", "id": "anthropic/claude-fable-5.2@preset/review", "api_key": "test-key"},
+            id="claude-fable-through-openrouter-preset",
+        ),
+        pytest.param(
+            {
+                "provider": "openrouter",
+                "id": "openai/gpt-6.2-sol",
+                "api_key": "test-key",
+                "extra_kwargs": {"extra_body": {"model": "openai/gpt-4o@PRESET/review"}},
+            },
+            id="openrouter-uppercase-preset-falls-back-to-configured-sampling",
+        ),
+        pytest.param(
+            {
+                "provider": "openrouter",
+                "id": "openai/gpt-6.2-sol",
+                "api_key": "test-key",
+                "extra_kwargs": {"models": ["openai/gpt-6.2-sol"], "extra_body": {"model": "openai/gpt-4o"}},
+            },
+            id="openrouter-models-fall-back-to-configured-sampling",
+        ),
+    ],
 )
 async def test_temperature_override_is_left_to_default_sampling_models(
     tmp_path: Path,
@@ -3298,6 +4325,7 @@ async def test_temperature_override_is_left_to_default_sampling_models(
 
     await _turn(built, ModelRequest(messages=[_user()], overrides=RequestOverrides(temperature=0.2)))
 
+    assert built.adapter.capabilities.provider_default_sampling
     assert "temperature" not in built.body()
 
 
@@ -3320,6 +4348,37 @@ def _decision_reply(kind: str) -> dict[str, Any]:
     if kind == "responses":
         return _responses_reply(*_text_events("{}"), _completed())
     return _chat_reply(_chunk({"content": "{}"}, finish_reason="stop"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api", ["chat", "responses"])
+@pytest.mark.parametrize("in_extra_body", [False, True], ids=["request-params", "extra-body"])
+async def test_plain_text_strips_authored_structured_output_from_the_wire(
+    tmp_path: Path,
+    api: str,
+    *,
+    in_extra_body: bool,
+) -> None:
+    """Explicit plain-text requests override both ways of configuring a wire format, but not verbosity."""
+    fmt = {"type": "json_object"}
+    if api == "chat":
+        config = _OPENAI_CHAT
+        fields = {"response_format": fmt}
+    else:
+        config = _OPENAI_RESPONSES
+        fields = {"text": {"format": fmt, "verbosity": "low"}}
+    params = {"extra_body": fields} if in_extra_body else fields
+    built = _Built(tmp_path, {**config, "extra_kwargs": {"request_params": params}}, _decision_reply(api))
+    request = ModelRequest(messages=[_user()])
+    await _turn(built, replace(request, overrides=RequestOverrides(plain_text=True)))
+    await _turn(built, request)
+    plain, regular = built.body(0), built.body(1)
+    if api == "chat":
+        assert "response_format" not in plain
+        assert regular["response_format"] == fmt
+    else:
+        assert plain["text"] == {"verbosity": "low"}
+        assert regular["text"] == fields["text"]
 
 
 async def _regular_and_decision_bodies(
@@ -3364,6 +4423,23 @@ async def test_decisions_disable_tool_selection_after_authored_overrides(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("route", sorted(_DECISION_ROUTES))
+@pytest.mark.parametrize("nested", [False, True], ids=["request-params", "extra-body"])
+async def test_tool_free_reply_discards_authored_choice(tmp_path: Path, route: str, *, nested: bool) -> None:
+    model_config = deepcopy(_DECISION_ROUTES[route][0])
+    params = {"tool_choice": "required"}
+    model_config["extra_kwargs"] = {"request_params": {"extra_body": params} if nested else params}
+    kind = "responses" if model_config.get("api") == "responses" else "text"
+    built = _Built(tmp_path, model_config, _decision_reply(kind))
+
+    await _turn(built, ModelRequest(messages=[_user()], tools=[_DECISION_TOOL]).without_tools())
+
+    assert not built.body().get("tools")
+    assert "tool_choice" not in built.body()
+    assert params == {"tool_choice": "required"}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("tool_type", ["web_search", "code_interpreter", "mcp", "file_search"])
 async def test_responses_decisions_disable_authored_hosted_tools(tmp_path: Path, tool_type: str) -> None:
     """Authored hosted tools stay in the request but cannot run, because the decision selects no tool."""
@@ -3373,6 +4449,62 @@ async def test_responses_decisions_disable_authored_hosted_tools(tmp_path: Path,
 
     assert decision["tool_choice"] == "none"
     assert decision["tools"] == regular["tools"] == [{"type": tool_type}]
+
+    draft_root = tmp_path / "draft"
+    draft_root.mkdir()
+    built = _Built(draft_root, model_config, _decision_reply("responses"))
+    draft = ModelRequest(
+        messages=[_user()],
+        tools=[_DECISION_TOOL],
+        deferred_tools=DeferredTools(names=frozenset({_DECISION_TOOL.name})),
+    ).without_tools()
+    await _turn(built, draft)
+    assert built.body(0)["tools"] == [{"type": tool_type}]
+    assert built.body(0)["tool_choice"] == "none"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("suffix", "params"),
+    [
+        (":online", {}),
+        ("", {"plugins": [{"id": "web"}]}),
+        ("", {"extra_body": {"web_search_options": {}}}),
+    ],
+    ids=["online-model", "web-plugin", "web-search-options"],
+)
+async def test_openrouter_responses_refuses_non_disableable_search(
+    tmp_path: Path,
+    suffix: str,
+    params: dict[str, Any],
+) -> None:
+    """OpenRouter search options can run independently of the Responses tool selector."""
+    config = {
+        **_OPENROUTER_RESPONSES,
+        "id": _OPENROUTER_RESPONSES["id"] + suffix,
+        "extra_kwargs": {"base_url": "https://openrouter.ai/api/v1", "request_params": params},
+    }
+    built = _Built(tmp_path, config, _decision_reply("responses"))
+
+    with pytest.raises(ToolFreeRequestUnsupported, match="OpenRouter search"):
+        await _turn(built, ModelRequest(messages=[_user()], tool_choice="none"))
+    assert built.requests == []
+
+
+@pytest.mark.asyncio
+async def test_openrouter_responses_disables_ordinary_hosted_tools(tmp_path: Path) -> None:
+    """The hosted tools declared in the Responses tool list still respect its selector."""
+    tools = [{"type": "web_search"}]
+    config = {
+        **_OPENROUTER_RESPONSES,
+        "extra_kwargs": {"base_url": "https://openrouter.ai/api/v1", "request_params": {"tools": tools}},
+    }
+    built = _Built(tmp_path, config, _decision_reply("responses"))
+
+    await _turn(built, ModelRequest(messages=[_user()], tool_choice="none"))
+
+    assert built.body()["tool_choice"] == "none"
+    assert built.body()["tools"] == tools
 
 
 @pytest.mark.asyncio
@@ -3452,10 +4584,24 @@ async def test_decisions_fail_before_sending_on_routes_whose_hosted_search_alway
 ) -> None:
     built = _Built(tmp_path, model_config, _chat_reply())
 
-    with pytest.raises(ValueError, match=error):
+    with pytest.raises(ToolFreeRequestUnsupported, match=error):
         await _turn(built, ModelRequest(messages=[_user()], tools=[_DECISION_TOOL], tool_choice="none"))
 
     assert built.requests == []
+
+
+@pytest.mark.asyncio
+async def test_tool_free_chat_rejects_presets_on_an_openai_compatible_openrouter_endpoint(tmp_path: Path) -> None:
+    """The Chat adapter guard recognizes the endpoint even when configured as provider openai."""
+    config = {
+        **_OPENAI_CHAT,
+        "id": "openai/gpt-5@preset/writer",
+        "extra_kwargs": {"base_url": "https://openrouter.ai/api/v1/"},
+    }
+    built = _Built(tmp_path, config, _chat_reply())
+    with pytest.raises(ToolFreeRequestUnsupported, match="native OpenRouter presets"):
+        await _turn(built, ModelRequest(messages=[_user()], tool_choice="none"))
+    assert not built.requests
 
 
 @pytest.mark.asyncio
@@ -3597,6 +4743,40 @@ def _reasoning_reply(*, summary: bool) -> dict[str, Any]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reasoning", ["before-text", "hidden-between", "summary-between"])
+async def test_responses_decode_measures_visible_text_not_the_reasoning_summary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reasoning: str,
+) -> None:
+    """Neither summaries nor hidden reasoning measure visible decode; reasoning between text deltas interrupts it."""
+    patch_turn_clock(monkeypatch, 0, 1, 9, 9.25, 9.5, 10)
+    created, text = _text_events("Pack ")
+    usage = {**_RESPONSE_USAGE, "output_tokens": 1020, "output_tokens_details": {"reasoning_tokens": 1000}}
+    ended = {**_completed(), "response": _response(output=[_PACK_REASONING, _PACK_MESSAGE], usage=usage)}
+    reply = _responses_reply(
+        created,
+        *([_PACK_SUMMARY_DELTA] if reasoning == "before-text" else []),
+        {**text, "sequence_number": 2, "output_index": 1},
+        *([_item_event("added", _PACK_REASONING)] if reasoning == "hidden-between" else []),
+        *([_PACK_SUMMARY_DELTA] if reasoning == "summary-between" else []),
+        {**text, "sequence_number": 3, "output_index": 1, "delta": "light."},
+        ended,
+    )
+    built = _Built(tmp_path, _OPENAI_RESPONSES, reply)
+
+    turn = await complete(built.adapter, ModelRequest(messages=[_user()]))
+
+    assert turn.message.reasoning_content == (None if reasoning == "hidden-between" else "Think. ")
+    metrics = turn.usage
+    assert metrics.duration is not None
+    assert metrics.time_to_first_token == pytest.approx(metrics.duration - 9.0)
+    assert (metrics.decode_output_tokens, metrics.decode_duration) == (
+        (20, 0.25) if reasoning == "before-text" else (0, None)
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("extra_kwargs", "summary", "stored"),
     [
@@ -3636,13 +4816,11 @@ def test_a_reasoning_summary_carries_when_the_model_began_reasoning() -> None:
     )
     reasoning_item = {"id": "rs_1", "type": "reasoning", "summary": []}
     stream.add(
-        ResponseOutputItemAddedEvent.model_validate(
-            {"type": "response.output_item.added", "sequence_number": 0, "output_index": 0, "item": reasoning_item},
-        ),
+        {"type": "response.output_item.added", "sequence_number": 0, "output_index": 0, "item": reasoning_item},
     )
     summary_arrives = time.monotonic()
 
-    [delta] = stream.add(ResponseReasoningSummaryTextDeltaEvent.model_validate(_PACK_SUMMARY_DELTA))
+    [delta] = stream.add(_PACK_SUMMARY_DELTA)
 
     assert isinstance(delta, ReasoningDelta)
     assert delta.text == "Think. "
@@ -3665,15 +4843,13 @@ def test_each_reasoning_summary_part_starts_a_paragraph() -> None:
         delta.text
         for index, (item_id, summary_index, text) in enumerate(parts)
         for delta in stream.add(
-            ResponseReasoningSummaryTextDeltaEvent.model_validate(
-                {
-                    **_PACK_SUMMARY_DELTA,
-                    "sequence_number": index,
-                    "item_id": item_id,
-                    "summary_index": summary_index,
-                    "delta": text,
-                },
-            ),
+            {
+                **_PACK_SUMMARY_DELTA,
+                "sequence_number": index,
+                "item_id": item_id,
+                "summary_index": summary_index,
+                "delta": text,
+            },
         )
     ]
 
@@ -3714,7 +4890,7 @@ async def test_responses_wire_sets_strict_false_only_when_unset_strict_has_optio
 
     (bash_fn,) = minimal_bash_toolkit().functions
     assert bash_fn.strict is None
-    assert bash_fn.parameters["properties"]["timeout"]["type"] == "integer"
+    assert bash_fn.parameters["properties"]["kill_after"]["type"] == "integer"
 
     tools = [
         bash_fn.definition(),
@@ -3871,6 +5047,600 @@ async def test_client_params_override_the_configured_client_options(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_config", "reply"),
+    [
+        (_OPENAI_CHAT, _chat_reply(_chunk({"content": "ok"}, finish_reason="stop"))),
+        (_OPENAI_RESPONSES, _responses_reply(*_text_events("ok"), _completed())),
+    ],
+    ids=["chat", "responses"],
+)
+async def test_openai_default_tenant_header_omission_wins_across_casing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    model_config: dict[str, Any],
+    reply: dict[str, Any],
+) -> None:
+    """The last spelling wins before the SDK overlays headers onto its canonical tenant defaults."""
+    monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "openai-organization: org-custom\nopenai-project: project-custom")
+    monkeypatch.setenv("OPENAI_ORG_ID", "org-env")
+    monkeypatch.setenv("OPENAI_PROJECT_ID", "project-env")
+    options = {
+        "organization": "org-option",
+        "prompt_cache_options": {"ttl": "30m"},
+        "client_params": {
+            "project": "project-option",
+            "default_headers": {
+                "openai-organization": "org-shadowed",
+                "OpenAI-Organization": openai.omit,
+                "openai-project": "project-shadowed",
+                "OpenAI-Project": openai.omit,
+            },
+        },
+    }
+    requests: list[httpx2.Request] = []
+
+    def respond(request: httpx2.Request) -> httpx.Response:
+        requests.append(request)
+        return encoded_response(reply)
+
+    async with httpx2.AsyncClient(transport=httpx2_transport(respond)) as http_client:
+        adapter = build_provider(
+            ModelConfig(**{**model_config, "extra_kwargs": options}),
+            replace(_runtime(tmp_path), http_client=http_client),
+        )
+        await complete(adapter, ModelRequest(messages=[_user()]))
+
+    assert "openai-organization" not in requests[0].headers
+    assert "openai-project" not in requests[0].headers
+    assert json.loads(requests[0].content)["prompt_cache_options"] == {"ttl": "30m"}
+    monkeypatch.delenv("OPENAI_CUSTOM_HEADERS")
+    monkeypatch.delenv("OPENAI_ORG_ID")
+    monkeypatch.delenv("OPENAI_PROJECT_ID")
+    unscoped = build_provider(
+        ModelConfig(**{**model_config, "extra_kwargs": {"prompt_cache_options": {"ttl": "30m"}}}),
+        _runtime(tmp_path),
+    )
+    assert adapter.cache_route_key == unscoped.cache_route_key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("layer", ["none", "env", "default", "client", "extra", "request", "empty"])
+async def test_responses_cache_routing_follows_the_wire_organization(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    layer: str,
+) -> None:
+    """Fingerprint the winning organization, without recording any other header."""
+    monkeypatch.delenv("OPENAI_ORG_ID", raising=False)
+    monkeypatch.delenv("OPENAI_PROJECT_ID", raising=False)
+    monkeypatch.delenv("OPENAI_CUSTOM_HEADERS", raising=False)
+    if layer != "none":
+        monkeypatch.setenv("OPENAI_ORG_ID", "org-env")
+        monkeypatch.setenv("OPENAI_PROJECT_ID", "project-env")
+
+    def headers(source: str) -> dict[str, str]:
+        return {
+            "oPeNaI-OrGaNiZaTiOn": f"org-{source}",
+            "oPeNaI-PrOjEcT": f"project-{source}",
+            "X-Private": "not-for-metadata",
+        }
+
+    layers: dict[str, dict[str, Any]] = {
+        "default": {"organization": "org-config", "default_headers": headers("default")},
+        "client": {"client_params": {"organization": "org-client-option", "default_headers": headers("client")}},
+        "extra": {"extra_headers": headers("extra")},
+        "request": {"request_params": {"extra_headers": headers("request")}},
+        # The SDK overrides replace their header maps; they do not merge with the named settings.
+        "empty": {"request_params": {"extra_headers": None}, "client_params": {"default_headers": {}, "project": ""}},
+    }
+    options: dict[str, Any] = {}
+    if layer in layers:
+        for key, layer_options in layers.items():
+            options.update(layer_options)
+            if key == layer:
+                break
+    built = _Built(
+        tmp_path,
+        {**_OPENAI_RESPONSES, "extra_kwargs": options},
+        _responses_reply(*_text_events("ok"), _completed()),
+    )
+
+    await _turn(built, ModelRequest(messages=[_user()]))
+
+    expected = {"none": None, "empty": "org-config"}.get(layer, f"org-{layer}")
+    assert built.requests[0].headers.get("openai-organization") == expected
+    expected_project = {"none": None, "empty": ""}.get(layer, f"project-{layer}")
+    assert built.requests[0].headers.get("openai-project") == expected_project
+    params = built.provider.model_params
+    assert params.get("organization") == options.get("organization")
+    assert "not-for-metadata" not in json.dumps(params)
+    wire_headers = {
+        key: value
+        for key in ("openai-organization", "openai-project", "x-private")
+        if (value := built.requests[0].headers.get(key)) is not None
+    }
+    identity = built.adapter.identity
+    assert built.adapter.cache_route_key == v2_digest(
+        (
+            identity.id,
+            identity.provider,
+            identity.endpoint,
+            "openai",
+            built.body()["model"],
+            wire_headers,
+            {},
+            (None, None),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ),
+    )
+
+
+_CACHE_WIRE_CASES = [
+    pytest.param(_OPENAI_CHAT, _chat_reply(_chunk({"content": "ok"}, finish_reason="stop")), "messages", id="chat"),
+    pytest.param(_OPENAI_RESPONSES, _responses_reply(*_text_events("ok"), _completed()), "input", id="responses"),
+]
+
+
+@pytest.mark.parametrize("config", [_OPENAI_CHAT, _OPENAI_RESPONSES], ids=["chat", "responses"])
+@pytest.mark.parametrize("cache_key", [None, "cache-bucket"], ids=["legacy-user", "explicit-key"])
+def test_openai_legacy_user_buckets_cache_only_without_a_key(
+    tmp_path: Path,
+    config: dict[str, Any],
+    cache_key: str | None,
+) -> None:
+    keys = []
+    for user in ("user-A", "user-B"):
+        extra = {"user": user, "request_params": {"prompt_cache_key": cache_key} if cache_key else {}}
+        adapter = build_provider(ModelConfig(**config, extra_kwargs=extra), _runtime(tmp_path))
+        keys.append(adapter.cache_route_key)
+
+    assert (keys[0] == keys[1]) is (cache_key is not None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("config", "reply", "history"), _CACHE_WIRE_CASES)
+async def test_openai_custom_project_pins_wire_and_cache_route(
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    config: dict[str, Any],
+    reply: dict[str, Any],
+    history: str,
+) -> None:
+    """Changing the masked env project does nothing; changing the custom project affects the key and wire."""
+    keys = []
+    for ambient, pinned in (("ambient-A", "proj-A"), ("ambient-B", "proj-A"), ("ambient-B", "proj-B")):
+        monkeypatch.setenv("OPENAI_PROJECT_ID", ambient)
+        monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", f"ignored line\n oPeNaI-PrOjEcT : {pinned} \n X-Marker : a:b ")
+        built = _Built(tmp_path_factory.mktemp("project"), config, reply)
+        assert isinstance(built.adapter, (ChatAdapter, ResponsesAdapter))
+        await _adapter_turn(built, ModelRequest(messages=[_user()]))
+        assert built.requests[0].headers.get_list("openai-project") == [pinned]
+        assert built.requests[0].headers["x-marker"] == "a:b"
+        assert history in built.body()
+        keys.append(built.adapter.cache_route_key)
+
+    assert keys[0] == keys[1] != keys[2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bound", [False, True], ids=["static", "bound"])
+async def test_stored_responses_replay_the_transcript_after_a_project_change(
+    tmp_path_factory: pytest.TempPathFactory,
+    *,
+    bound: bool,
+) -> None:
+    """Only the project that stored a response may chain to it, even if the conversation is unchanged."""
+
+    def build(project: str) -> _Built:
+        config = {**_OPENAI_RESPONSES, "extra_kwargs": {"default_headers": {"OpenAI-Project": project}}}
+        completed = _completed()
+        completed["response"]["id"] = f"resp_{project}"
+        reply = _responses_reply(*_text_events("Pack a coat."), completed)
+        return _Built(tmp_path_factory.mktemp("project"), config, reply)
+
+    first = ModelRequest(messages=[_user()])
+    project_a = build("proj-A")
+    answer = (await _adapter_turn(project_a, first)).message
+    stamp_request_identity(answer, project_a.adapter, first)
+    history = replace(first, messages=(*first.messages, answer, _user("Anything else?")))
+    await _adapter_turn(project_a, history)
+    assert project_a.body(1)["previous_response_id"] == "resp_proj-A"
+    assert project_a.body(1)["input"] == [{"role": "user", "content": "Anything else?"}]
+
+    configured_b = build("proj-B")
+    dispatched_b = project_a if bound else configured_b
+    index = len(dispatched_b.requests)
+    loop_thread = threading.get_ident()
+    calls = 0
+
+    def headers() -> dict[str, str]:
+        nonlocal calls
+        assert threading.get_ident() == loop_thread
+        calls += 1
+        return {"openai-project": "proj-B"}
+
+    with bind_request_headers(headers if bound else None):
+        assert dispatched_b.adapter.request_tokens(history) > 0
+        assess_request_prompt_cache(dispatched_b.adapter, history, now=time.time())
+        assert calls == 0
+        next_answer = (await _adapter_turn(dispatched_b, history)).message
+        stamp_request_identity(next_answer, dispatched_b.adapter, history)
+        assert next_answer.meta.cache_routing == configured_b.adapter.cache_route_key
+        assert calls == int(bound)
+        next_answer.metrics.tokens = replace(next_answer.metrics.tokens, reasoning_tokens=271)
+        later = replace(history, messages=(*history.messages, next_answer, _user("Thanks!")))
+        estimated = dispatched_b.adapter.request_tokens(later)
+        assert calls == int(bound)
+        await _adapter_turn(dispatched_b, later)
+
+    assert estimated == dispatched_b.adapter.request_tokens(later) + (271 if bound else 0)
+    assert calls == (2 if bound else 0)
+    assert [sent.headers.get_list("openai-project") for sent in dispatched_b.requests[index:]] == [["proj-B"]] * 2
+    body = dispatched_b.body(index)
+    assert "previous_response_id" not in body
+    assert [item["role"] for item in body["input"]] == ["user", "assistant", "user"]
+    assert "Pack a coat." in json.dumps(body["input"])
+    assert dispatched_b.body(index + 1)["previous_response_id"] == next_answer.provider_data["response_id"]
+    assert dispatched_b.body(index + 1)["input"] == [{"role": "user", "content": "Thanks!"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("config", "reply", "history"), _CACHE_WIRE_CASES)
+async def test_prompt_cache_sdk_defaults_share_route_policy_and_replay(
+    tmp_path_factory: pytest.TempPathFactory,
+    config: dict[str, Any],
+    reply: dict[str, Any],
+    history: str,
+) -> None:
+    first = ModelRequest(messages=[_user()])
+    retention = {"prompt_cache_retention": "24h"}
+    defaults = {"mode": "implicit", "ttl": "30m"}
+    baseline = {**config, "extra_kwargs": {**retention, "prompt_cache_options": defaults}}
+    before = _Built(tmp_path_factory.mktemp("before"), baseline, reply)
+    answer = (await _adapter_turn(before, first)).message
+    stamp_request_identity(answer, before.adapter, first)
+    follow_up = replace(first, messages=(*first.messages, answer, _user("Anything else?")))
+    now = answer.created_at + 2 * 3600
+    policy = PromptCachePolicy(warm_ttl_seconds=1800, cold_ttl_seconds=86700)
+    for options in (
+        {},
+        {"comparison_response_id": "a"},
+        {"comparison_response_id": "b"},
+        {"mode": "implicit"},
+        {"ttl": "30m"},
+        defaults,
+    ):
+        after_config = {**config, "extra_kwargs": {**retention, "prompt_cache_options": options}}
+        after = _Built(tmp_path_factory.mktemp("after"), after_config, reply)
+        assert isinstance(after.adapter, (ChatAdapter, ResponsesAdapter))
+        assert after.adapter.settings.effective_prompt_cache_options() == defaults
+        assert after.adapter.cache_route_key == before.adapter.cache_route_key
+        assert configured_prompt_cache_policy(ModelConfig(**after_config)) == policy
+        state = assess_request_prompt_cache(after.adapter, follow_up, now=now)
+        assert state.status is PromptCacheStatus.EXPIRING
+        assert state.policy == policy
+        await _adapter_turn(after, follow_up)
+        assert after.body()["prompt_cache_options"] == options
+        if history == "input":
+            assert after.body()["previous_response_id"] == answer.provider_data["response_id"]
+
+    removed_config = {**config, "extra_kwargs": retention}
+    removed = _Built(tmp_path_factory.mktemp("removed"), removed_config, reply).adapter
+    assert isinstance(removed, (ChatAdapter, ResponsesAdapter))
+    assert removed.settings.effective_prompt_cache_options() is None
+    assert removed.cache_route_key != before.adapter.cache_route_key
+    elastic_24h = PromptCachePolicy(warm_ttl_seconds=240, cold_ttl_seconds=FIXED_24H_PROMPT_CACHE.cold_ttl_seconds)
+    assert configured_prompt_cache_policy(ModelConfig(**removed_config)) == elastic_24h
+    assert removed.capabilities.prompt_cache == elastic_24h
+    state = assess_request_prompt_cache(removed, follow_up, now=now)
+    assert (state.status, state.reason) == (PromptCacheStatus.COLD, "routing_mismatch")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "config",
+    [
+        _OPENAI_CHAT,
+        _OPENAI_RESPONSES,
+        {**_OPENAI_CHAT, "api": None, "provider": "azure", "extra_kwargs": _AZURE_CLIENT},
+    ],
+    ids=["chat", "responses", "azure"],
+)
+async def test_sdk_project_env_defaults_identify_fresh_wire_routes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    config: dict[str, Any],
+) -> None:
+    """A fresh client under a different SDK tenant default contacts a different cache partition."""
+    reply = (
+        _responses_reply(*_text_events("ok"), _completed())
+        if config["api"] == "responses"
+        else _chat_reply(_chunk({"content": "ok"}, finish_reason="stop"))
+    )
+    keys = []
+    for project in ("proj-A", "proj-B"):
+        monkeypatch.setenv("OPENAI_PROJECT_ID", project)
+        root = tmp_path / project
+        root.mkdir()
+        built = _Built(root, config, reply)
+        keys.append(built.adapter.cache_route_key)
+        await _adapter_turn(built, ModelRequest(messages=[_user()]))
+        assert built.requests[0].headers["openai-project"] == project
+
+    assert keys[0] != keys[1]
+
+
+@pytest.mark.asyncio
+async def test_explicit_responses_breakpoint_does_not_prove_a_warm_conversation(tmp_path: Path) -> None:
+    built = _Built(
+        tmp_path,
+        {**_OPENAI_RESPONSES, "extra_kwargs": {"prompt_cache_options": {"mode": "explicit"}}},
+        _responses_reply(*_text_events("ok"), _completed()),
+    )
+    first = ModelRequest(messages=[Message(role="system", content="Be brief."), _user()])
+    answer = (await _adapter_turn(built, first)).message
+    stamp_request_identity(answer, built.adapter, first)
+    later = replace(first, messages=(*first.messages, answer, _user("Anything else?")))
+
+    assert built.body()["prompt_cache_options"] == {"mode": "explicit"}
+    assert assess_request_prompt_cache(built.adapter, later, now=time.time()).status is PromptCacheStatus.DISABLED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sdk_item", [False, True], ids=["raw", "sdk"])
+async def test_responses_mcp_credentials_reach_the_wire_but_not_run_metadata_or_request_log(
+    tmp_path: Path,
+    sdk_item: bool,
+) -> None:
+    tool = {"type": "mcp", "server_label": "lookup", "server_url": "https://lookup.test:8443"}
+    wire_tool = {**tool, "server_url": "https://u:p@lookup.test:8443/v1/path-secret/mcp?api_key=query-secret#fragment"}
+    top = {**wire_tool, "headers": {"X-Company-Login": "top-header-value"}, "authorization": "top-auth-value"}
+    extra = {**wire_tool, "headers": {"X-Company-Login": "body-header-value"}, "authorization": "body-auth-value"}
+    item = {"type": "tool_search_output", "call_id": "call_lookup"}
+    inputs = [{**item, "tools": [extra]}]
+    options = {
+        "request_params": {"tools": [top], "input": ({**item, "tools": [top]},)},
+        "extra_body": {"tools": [extra], **({} if sdk_item else {"input": inputs})},
+    }
+    built = _Built(
+        tmp_path,
+        {**_OPENAI_RESPONSES, "extra_kwargs": options},
+        _responses_reply(*_text_events("ok"), _completed()),
+    )
+    adapter = built.adapter
+    if sdk_item:
+        assert isinstance(adapter, ResponsesAdapter)
+        item.update(id="tso_lookup", execution="server", status="completed")
+        inputs = [{**item, "tools": [top]}]
+        sdk_input = ResponseToolSearchOutputItem.model_validate(inputs[0])
+        params = {"tools": [top], "input": (sdk_input,)}
+        adapter = replace(adapter, settings=replace(adapter.settings, request_params=params))
+    log_dir = tmp_path / "requests"
+    await complete(pipeline_provider(adapter, log_dir=log_dir), ModelRequest(messages=[_user()]))
+
+    assert built.body()["tools"] == [extra]
+    assert built.body()["input"] == inputs
+    params = adapter.model_params
+    assert params["request_params"]["tools"] == params["extra_body"]["tools"] == [tool]
+    assert params["request_params"]["input"] == [{**item, "tools": [tool]}]
+    if not sdk_item:
+        assert params["extra_body"]["input"] == params["request_params"]["input"]
+    (log_file,) = log_dir.glob("*.jsonl")
+    logged = log_file.read_text()
+    record = json.loads(logged.splitlines()[0])
+    assert record["body"]["tools"] == [tool]
+    assert record["body"]["input"] == [{**item, "tools": [tool]}]
+    assert record["model_params"] == params
+    assert all(
+        secret not in logged
+        for secret in ("top-header-value", "top-auth-value", "body-header-value", "body-auth-value")
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("config", "reply", "history"), _CACHE_WIRE_CASES)
+async def test_cache_identity_tracks_wire_overrides_not_decoding_or_credentials(
+    tmp_path: Path,
+    config: dict[str, Any],
+    reply: dict[str, Any],
+    history: str,
+) -> None:
+    """Different wire credentials, trace data, and decoding settings can reuse the same cache prefix."""
+
+    def build(name: str, *, changed: bool = False) -> _Built:
+        root = tmp_path / name
+        root.mkdir()
+        useful = {"reasoning_effort": "high"} if history == "messages" else {"instructions": "A different task."}
+        options = {
+            "default_headers": {"X-Api-Key": f"private-header-{name}", "X-Request-ID": name},
+            "default_query": {"token": f"private-query-{name}", "shard": f"shadowed-{name}"},
+            "request_params": {
+                "extra_query": {"shard": "effective"},
+                "extra_body": {
+                    "top_p": 0.8 if name == "base" else 0.9,
+                    "metadata": {"trace": name},
+                    **(useful if changed else {}),
+                },
+            },
+        }
+        return _Built(root, {**config, "api_key": f"private-key-{name}", "extra_kwargs": options}, reply)
+
+    base, rotated, rewritten = build("base"), build("rotated"), build("rewritten", changed=True)
+    request = ModelRequest(messages=[_user()])
+    for name, built in (("base", base), ("rotated", rotated), ("rewritten", rewritten)):
+        await _adapter_turn(built, request)
+        sent = built.requests[0]
+        assert sent.headers["authorization"] == f"Bearer private-key-{name}"
+        assert sent.headers["x-api-key"] == f"private-header-{name}"
+        assert sent.url.params["token"] == f"private-query-{name}"
+        assert sent.url.params["shard"] == "effective"
+        assert "private-" not in json.dumps(built.adapter.model_params)
+
+    assert base.body()["top_p"] != rotated.body()["top_p"]
+    assert base.body()["metadata"] != rotated.body()["metadata"]
+    assert base.adapter.cache_route_key == rotated.adapter.cache_route_key == rewritten.adapter.cache_route_key
+    key = base.adapter.context_key(request)
+    assert is_v2_stamp(key)
+    assert key == rotated.adapter.context_key(request) != rewritten.adapter.context_key(request)
+    field = "reasoning_effort" if history == "messages" else "instructions"
+    assert field not in rotated.body()
+    assert field in rewritten.body()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("config", "reply", "history"), _CACHE_WIRE_CASES)
+@pytest.mark.parametrize("raw_layer", ["extra_body", "request_params"])
+async def test_authored_wire_history_has_no_request_prefix_identity(
+    tmp_path: Path,
+    config: dict[str, Any],
+    reply: dict[str, Any],
+    history: str,
+    raw_layer: str,
+) -> None:
+    """The effective raw history is dispatched, but the typed history can't prove its prefix."""
+    raw = [{"role": "user", "content": text} for text in ("Authored history.", "Authored followup.")]
+    built = _Built(tmp_path, {**config, "extra_kwargs": {raw_layer: {history: raw}}}, reply)
+    request = ModelRequest(messages=[_user()])
+    assert built.adapter.context_key(request) is None
+    assert request_prefixes(built.adapter, request) == [None, None]
+    sizer = RequestSizer(built.adapter, configured_provider="openai")
+    size = sizer.size(request)
+    assert not size.reported
+    assert size.tokens == sizer.size(replace(request, messages=())).tokens > 0
+    await _adapter_turn(built, request)
+    assert built.body()[history] == raw
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw_layer", ["extra_body", "request_params"])
+async def test_responses_authored_continuation_has_no_identity_unless_portable(tmp_path: Path, raw_layer: str) -> None:
+    """A server-side prefix named by the config is unknowable; explicit portable replay removes the override."""
+    built = _Built(
+        tmp_path,
+        {**_OPENAI_RESPONSES, "extra_kwargs": {raw_layer: {"previous_response_id": "resp_external"}}},
+        _responses_reply(*_text_events("ok"), _completed()),
+    )
+    request = ModelRequest(messages=[_user()])
+    portable = replace(request, portable_replay=True)
+    assert request_prefixes(built.adapter, request) == [None, None]
+    assert is_v2_stamp(built.adapter.context_key(portable))
+    await _adapter_turn(built, request)
+    await _adapter_turn(built, portable)
+    assert built.body()["previous_response_id"] == "resp_external"
+    assert "previous_response_id" not in built.body(1)
+
+
+@pytest.mark.asyncio
+async def test_responses_authored_conversation_has_no_identity_even_when_portable(tmp_path: Path) -> None:
+    built = _Built(
+        tmp_path,
+        {**_OPENAI_RESPONSES, "extra_kwargs": {"request_params": {"conversation": "conv_external"}}},
+        _responses_reply(*_text_events("ok"), _completed()),
+    )
+    request = ModelRequest(messages=[_user()], portable_replay=True)
+    assert request_prefixes(built.adapter, request) == [None, None]
+    await _adapter_turn(built, request)
+    assert built.body()["conversation"] == "conv_external"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("config", "reply", "history"), _CACHE_WIRE_CASES)
+@pytest.mark.parametrize("name", ["OpenAI-Organization", "X-Tenant-ID", "x-portkey-config"])
+async def test_dynamic_cache_route_rejects_warm_changes_and_ignores_run_headers(
+    tmp_path: Path,
+    config: dict[str, Any],
+    reply: dict[str, Any],
+    history: str,
+    name: str,
+) -> None:
+    """A bound routing override preserves the next turn's prefix without proving a hit."""
+    portkey = name == "x-portkey-config"
+    defaults = {} if portkey else {name: "tenant-static"}
+    bound_value = "backend-a" if portkey else "tenant-live"
+    built = _Built(tmp_path, {**config, "extra_kwargs": {"default_headers": defaults}}, reply)
+    request = ModelRequest(messages=[_user()])
+    warm = replace(request, overrides=RequestOverrides(warm_cache_only=True))
+    injected = {"x-run": "run-42"}
+    calls = 0
+
+    def headers() -> dict[str, str]:
+        nonlocal calls
+        calls += 1
+        return injected
+
+    with bind_request_headers(headers):
+        static = built.adapter.cache_route_key
+        assert is_v2_stamp(built.adapter.context_key(warm))
+        assert calls == 0
+        unchanged = await _adapter_turn(built, warm)
+        assert unchanged.message.meta.cache_routing is None
+        injected[name.lower()] = bound_value
+        with pytest.raises(WarmCacheUnavailableError, match=r"^routing_key_mismatch$"):
+            await _adapter_turn(built, warm)
+        assert len(built.requests) == 1
+        changed = await _adapter_turn(built, request)
+        stamp = changed.message.meta.cache_routing
+        assert is_v2_stamp(stamp)
+        assert stamp != static
+
+    later = replace(request, messages=(*request.messages, changed.message, _user("Anything else?")))
+    now = time.time()
+    assert assess_request_prompt_cache(built.adapter, later, now=now).reason == "routing_mismatch"
+    with bind_request_headers(headers):
+        cache = assess_request_prompt_cache(built.adapter, later, now=now)
+        assert (cache.status, cache.reason) == (PromptCacheStatus.UNKNOWN, "prefix_unverified")
+        assert not cache.allows_prefix_mutation
+        assert not cache.is_cold
+        assert cache.policy is not None
+        expired = assess_request_prompt_cache(built.adapter, later, now=now + cache.policy.cold_ttl_seconds + 1)
+        assert (expired.status, expired.reason) == (PromptCacheStatus.COLD, "idle_expired")
+        assert calls == 3
+        assert (await _adapter_turn(built, later)).message.meta.cache_routing == stamp
+
+    assert calls == 4
+    assert all(sent.headers["x-run"] == "run-42" for sent in built.requests)
+    assert [sent.headers.get_list(name) for sent in built.requests] == [
+        [] if portkey else ["tenant-static"],
+        [bound_value],
+        [bound_value],
+    ]
+    assert history in built.body(1)
+
+
+@pytest.mark.asyncio
+async def test_callback_only_portkey_virtual_key_refuses_warmth_and_foreign_replay(tmp_path: Path) -> None:
+    built = _Built(tmp_path, _OPENAI_RESPONSES, _responses_reply(*_text_events("ok"), _completed()))
+    first = ModelRequest(messages=[_user()])
+    answer = (await _adapter_turn(built, first)).message
+    stamp_request_identity(answer, built.adapter, first)
+    history = replace(first, messages=(*first.messages, answer, _user("Anything else?")))
+    await _adapter_turn(built, history)
+    assert built.body(1)["previous_response_id"] == answer.provider_data["response_id"]
+
+    key = "private-virtual-key"
+    log_dir = tmp_path / "requests"
+    with bind_request_headers(lambda: {"X-Portkey-Virtual-Key": key}), capture_logs() as logs:
+        warm = replace(history, overrides=RequestOverrides(warm_cache_only=True))
+        with pytest.raises(WarmCacheUnavailableError, match=r"^routing_key_mismatch$"):
+            await _adapter_turn(built, warm)
+        assert len(built.requests) == 2
+        await complete(pipeline_provider(built.adapter, log_dir=log_dir), history)
+
+    assert built.requests[2].headers["x-portkey-virtual-key"] == key
+    assert "previous_response_id" not in built.body(2)
+    assert [item["role"] for item in built.body(2)["input"]] == ["user", "assistant", "user"]
+    (log_file,) = log_dir.glob("*.jsonl")
+    assert key not in log_file.read_text()
+    assert key not in repr(logs)
+
+
+@pytest.mark.asyncio
 async def test_a_client_params_key_needs_no_shared_key(tmp_path: Path) -> None:
     """The client sends ``client_params.api_key`` over every other key, so the shared one may be unset."""
     model_config = {
@@ -3970,6 +5740,22 @@ def _runtime(tmp_path: Path, **env: str) -> ProviderRuntime:
     return provider_runtime(paths)
 
 
+def test_openrouter_system_updates_ignore_replaced_routing_overrides(tmp_path: Path) -> None:
+    runtime = _runtime(tmp_path)
+    config = ModelConfig(
+        provider="openrouter",
+        id="anthropic/claude-opus-5.5",
+        api_key="test-key",
+        extra_kwargs={"extra_body": {"provider": {"order": ["other"]}}},
+    )
+    assert build_provider(config, runtime).capabilities.system_updates is None
+
+    replaced = config.model_copy(
+        update={"extra_kwargs": {**(config.extra_kwargs or {}), "request_params": {"extra_body": None}}},
+    )
+    assert build_provider(replaced, runtime).capabilities.system_updates is not None
+
+
 @pytest.mark.parametrize(
     ("config", "provider", "endpoint"),
     [
@@ -4037,6 +5823,24 @@ def test_openai_routes_pick_responses_only_where_it_is_selected_or_searchable(tm
     )
 
 
+@pytest.mark.asyncio
+async def test_implicit_openai_chat_route_ignores_model_override(tmp_path: Path) -> None:
+    config = {
+        **_OPENAI_CHAT,
+        "id": "gpt-4.1",
+        "api": None,
+        "extra_kwargs": {"max_completion_tokens": 2048, "request_params": {"model": "gpt-5.4"}},
+    }
+    check_extra_kwargs(ModelConfig(**config), _runtime(tmp_path).runtime_paths)
+    built = _Built(tmp_path, config, _chat_reply(_chunk({"content": "ok"}, finish_reason="stop")))
+    assert isinstance(built.adapter, ChatAdapter)
+    assert built.adapter.capabilities.provider_default_sampling is True
+
+    await _adapter_turn(built, ModelRequest(messages=[_user()]))
+    assert built.body()["model"] == "gpt-5.4"
+    assert built.body()["max_completion_tokens"] == 2048
+
+
 @pytest.mark.parametrize("api", [None, "chat_completions"])
 def test_openrouter_stays_on_chat_completions_without_responses_opt_in(tmp_path: Path, api: str | None) -> None:
     runtime = _runtime(tmp_path)
@@ -4072,29 +5876,76 @@ def test_openrouter_responses_custom_proxy_keeps_generic_responses_capabilities(
     assert adapter.capabilities.replay_reset_scope is None
 
 
-def test_responses_capabilities_follow_model_and_endpoint(tmp_path: Path) -> None:
+@pytest.mark.parametrize("model_id", ["gpt-6-astra", "gpt-7"])
+def test_responses_capabilities_follow_model_and_endpoint(tmp_path: Path, model_id: str) -> None:
     runtime = _runtime(tmp_path)
-    gpt6 = build_provider(ModelConfig(provider="openai", id="gpt-6-astra"), runtime).capabilities
+    recent = build_provider(ModelConfig(provider="openai", id=model_id), runtime)
     gpt5 = build_provider(ModelConfig(provider="openai", id="gpt-5", api="responses"), runtime).capabilities
     stored = build_provider(
-        ModelConfig(provider="openai", id="gpt-6-astra", extra_kwargs={"store": True}),
+        ModelConfig(provider="openai", id=model_id, extra_kwargs={"store": True}),
         runtime,
     ).capabilities
     proxied = build_provider(
         ModelConfig(
             provider="openai",
-            id="gpt-6-astra",
+            id=model_id,
             api="responses",
             extra_kwargs={"client_params": {"base_url": "http://localhost:4000/v1"}},
         ),
         runtime,
-    ).capabilities
+    )
 
-    assert (gpt6.native_tool_search, gpt6.native_compaction) == (True, True)
+    assert isinstance(recent, ResponsesAdapter)
+    assert isinstance(proxied, ResponsesAdapter)
+    assert recent.capabilities.native_tool_search
+    assert recent.capabilities.native_compaction
+    assert recent.wire.explicit_breakpoint
+    assert not proxied.wire.explicit_breakpoint
+    assert recent.capabilities.provider_default_sampling
+    assert proxied.capabilities.provider_default_sampling
     assert (gpt5.native_tool_search, gpt5.native_compaction) == (False, False)
     assert stored.native_compaction is False
-    assert (proxied.native_tool_search, proxied.native_compaction) == (False, False)
-    assert gpt6.omitted_media == frozenset({"audio", "video"})
+    assert (proxied.capabilities.native_tool_search, proxied.capabilities.native_compaction) == (False, False)
+    assert recent.capabilities.omitted_media == frozenset({"audio", "video"})
+
+
+@pytest.mark.asyncio
+async def test_implicit_openai_responses_route_ignores_model_override(tmp_path: Path) -> None:
+    config = {
+        **_OPENAI_RESPONSES,
+        "id": "gpt-6.2-sol",
+        "api": None,
+        "extra_kwargs": {"max_output_tokens": 2048, "request_params": {"model": "gpt-4.1"}},
+    }
+    check_extra_kwargs(ModelConfig(**config), _runtime(tmp_path).runtime_paths)
+    built = _Built(tmp_path, config, _responses_reply(*_text_events("ok"), _completed()))
+    adapter = built.adapter
+    assert isinstance(adapter, ResponsesAdapter)
+    native = adapter.native_compaction_settings(threshold=60_000, history_generation="gen1", allow_authored=False)
+    await _adapter_turn(
+        built,
+        ModelRequest(messages=[Message(role="system", content="Be brief."), _user()], native_compaction=native),
+    )
+
+    body = built.body()
+    assert body["model"] == "gpt-4.1"
+    assert body["max_output_tokens"] == 2048
+    assert body["input"][0]["content"] == "Be brief."
+    assert "context_management" not in body
+    assert native is None
+    assert not adapter.wire.explicit_breakpoint
+    assert not adapter.capabilities.native_tool_search
+    assert not adapter.capabilities.native_compaction
+    assert not adapter.capabilities.native_compaction_on_demand
+
+
+def test_responses_fine_tune_supports_tool_search_but_not_native_compaction(tmp_path: Path) -> None:
+    model = ModelConfig(provider="openai", id="ft:gpt-5.4-2026-01-01:org::abc")
+    adapter = build_provider(model, _runtime(tmp_path))
+
+    assert isinstance(adapter, ResponsesAdapter)
+    assert adapter.capabilities.native_tool_search
+    assert not adapter.capabilities.native_compaction
 
 
 def test_non_openai_family_provider_is_rejected(tmp_path: Path) -> None:
@@ -4104,6 +5955,214 @@ def test_non_openai_family_provider_is_rejected(tmp_path: Path) -> None:
 
 def _calls(*call_ids: str) -> list[dict[str, Any]]:
     return [{**_CALL, "id": call_id} for call_id in call_ids]
+
+
+def _context_meter() -> Message:
+    return runtime_enrichment_message(CONTEXT_GAUGE_KEY, "[meter] ctx ~2k | step 4", event="notice")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ("Rain.", f"Rain.\n\n{_context_meter().get_content_string()}"),
+        ("", _context_meter().get_content_string()),
+        (
+            [{"type": "text", "text": "Rain."}],
+            [{"type": "text", "text": "Rain."}, {"type": "text", "text": _context_meter().get_content_string()}],
+        ),
+    ],
+    ids=["text", "empty", "parts"],
+)
+async def test_chat_merges_a_context_meter_into_the_last_tool_result(
+    tmp_path: Path,
+    content: str | list[dict[str, Any]],
+    expected: str | list[dict[str, Any]],
+) -> None:
+    built = _Built(tmp_path, _OPENAI_CHAT, _chat_reply())
+    assistant = Message(role="assistant", tool_calls=_calls("call_1", "call_2"))
+    earlier = Message(role="tool", tool_call_id="call_1", content="Wind.")
+    result = Message(role="tool", tool_call_id="call_2", content=deepcopy(content))
+    meter = _context_meter()
+
+    await _adapter_turn(built, ModelRequest(messages=[_user(), assistant, earlier, result, meter]))
+
+    assert built.body()["messages"][2:] == [
+        {"role": "tool", "tool_call_id": "call_1", "content": "Wind."},
+        {"role": "tool", "tool_call_id": "call_2", "content": expected},
+    ]
+    assert result.content == content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "follow_up",
+    [
+        _user(_context_meter().get_content_string()),  # A real user can write the same text as a meter.
+        Message(role="user", content="Queued input.", meta=MessageMeta(queued_message_notice=True)),
+        continuation_notice_message("Keep going."),
+        runtime_enrichment_message(COMPACTION_STATUS_KEY, "Compaction failed.", event="notice"),
+        Message(role="user", content=MEDIA_FOLLOW_UP_TEXT, images=[Image(url="https://example.com/forecast.png")]),
+        replace(_context_meter(), images=[Image(url="https://example.com/forecast.png")]),
+    ],
+    ids=["user", "queued", "continuation", "compaction-status", "media-follow-up", "meter-with-media"],
+)
+async def test_chat_preserves_user_messages_after_a_tool_and_a_meter_after_a_user(
+    tmp_path: Path,
+    follow_up: Message,
+) -> None:
+    built = _Built(tmp_path, _OPENAI_CHAT, _chat_reply())
+    assistant = Message(role="assistant", tool_calls=_calls(_CALL_ID))
+    result = Message(role="tool", tool_call_id=_CALL_ID, content="Rain.")
+    meter = _context_meter()
+
+    await _adapter_turn(built, ModelRequest(messages=[_user(), assistant, result, follow_up, meter]))
+
+    content = follow_up.content
+    if follow_up.images:
+        content = [
+            {"type": "text", "text": content},
+            {"type": "image_url", "image_url": {"url": "https://example.com/forecast.png"}},
+        ]
+    assert built.body()["messages"][2:] == [
+        {"role": "tool", "tool_call_id": _CALL_ID, "content": "Rain."},
+        {"role": "user", "content": content},
+        {"role": "user", "content": meter.content},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_chat_keeps_the_metered_tool_prefix_on_later_steps(tmp_path: Path) -> None:
+    built = _Built(
+        tmp_path,
+        {"provider": "openrouter", "id": "deepseek/deepseek-v4.1-flash-1017", "api_key": "k"},
+        _chat_reply(),
+    )
+    assistant = Message(role="assistant", tool_calls=_calls(_CALL_ID))
+    result = Message(role="tool", tool_call_id=_CALL_ID, content="Rain.")
+    meter = _context_meter()
+    prefix = [_user(), assistant, result, meter]
+    answer = Message(
+        role="assistant",
+        tool_calls=_calls("call_2"),
+        provider_data={"reasoning_details": [{"type": "reasoning.encrypted", "data": "ZW5j"}]},
+        metrics=MessageMetrics(tokens=TokenCounts(reasoning_tokens=37)),
+    )
+    next_result = Message(role="tool", tool_call_id="call_2", content="Sun.")
+    later = ModelRequest(messages=[*prefix, answer, next_result])
+
+    await _adapter_turn(built, ModelRequest(messages=prefix))
+    await _adapter_turn(built, later)
+
+    first = built.body()["messages"]
+    assert first[-1] == {"role": "tool", "tool_call_id": _CALL_ID, "content": f"Rain.\n\n{meter.content}"}
+    assert json.dumps(built.body(1)["messages"][: len(first)]) == json.dumps(first)
+    # The same rendered text and encrypted reasoning cost must be counted, including after a merged meter.
+    merged = replace(result, content=first[-1]["content"])
+    equivalent = replace(later, messages=[prefix[0], assistant, merged, answer, next_result])
+    without_cost = replace(later, messages=[*prefix, replace(answer, metrics=MessageMetrics()), next_result])
+    for start in (0, 1):
+        tokens = built.adapter.request_tokens(later, start=start)
+        assert tokens == built.adapter.request_tokens(equivalent, start=start)
+        assert tokens - built.adapter.request_tokens(without_cost, start=start) == 37
+
+
+def _openrouter_tool_context(built: _Built, request: ModelRequest, *, wrapped: bool, folded: bool = False) -> str:
+    wrapping = ("openrouter_gemini_tool_results",) if wrapped else ()
+    folding = ("fold_tool_context_gauge",) if folded else ()
+    return wire_context_key(
+        cache_route_key=built.adapter.cache_route_key,
+        body={"model": built.body()["model"]},
+        request=request,
+        flags=(*wrapping, *folding, None),
+    )
+
+
+@pytest.mark.asyncio
+async def test_chat_meter_folding_retires_old_anchors_but_preserves_new_ones(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    built = _Built(tmp_path, _OPENAI_CHAT, _chat_reply())
+    assert isinstance(built.adapter, ChatAdapter)
+    adapter = built.adapter
+    before_meter = ModelRequest(
+        messages=[
+            _user(),
+            Message(role="assistant", tool_calls=[_CALL]),
+            Message(role="tool", content="Rain.", tool_call_id=_CALL_ID),
+        ],
+    )
+    request = replace(before_meter, messages=[*before_meter.messages, _context_meter()])
+    await _adapter_turn(built, request)
+    # Before folding, plain Chat requests stamped their key with only the cache-control flag.
+    old_key = wire_context_key(
+        cache_route_key=adapter.cache_route_key,
+        body={"model": built.body()["model"]},
+        request=request,
+        flags=(None,),
+    )
+    answer = Message(
+        role="assistant",
+        content="Bring a coat.",
+        metrics=MessageMetrics(tokens=TokenCounts(input_tokens=1_000, output_tokens=5)),
+        meta=MessageMeta(model=ModelProvenance(adapter.identity.id, adapter.identity.provider)),
+    )
+    old_answer = replace(answer)
+    with monkeypatch.context() as patch:
+        patch.setattr(ChatAdapter, "context_key", lambda _adapter, _request: old_key)
+        stamp_request_identity(old_answer, adapter, request)
+    stamp_request_identity(answer, adapter, request)
+
+    sizer = RequestSizer(adapter, None)
+    old_extension = replace(request, messages=[*request.messages, old_answer, _user("And tomorrow?")])
+    fresh_extension = replace(request, messages=[*request.messages, answer, _user("And tomorrow?")])
+    assert sizer.size_from_anchor(old_extension) is None
+    assert sizer.size(fresh_extension).anchor_index == len(request.messages)
+    assert adapter.context_key(before_meter) == adapter.context_key(request)
+    before = request_prefixes(adapter, before_meter)
+    assert request_prefixes(adapter, request)[: len(before)] == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_id", "extra_kwargs"),
+    [
+        ("@preset/forecast", {}),
+        ("openrouter/auto", {}),
+        ("openrouter/free", {}),
+        ("openrouter/auto-code", {}),
+        (
+            "deepseek/deepseek-v4.1-flash-1017",
+            {"models": ["deepseek/deepseek-v4.1-flash-1017", "google/gemini-4-neon"]},
+        ),
+        ("deepseek/deepseek-v4.1-flash-1017", {"extra_body": {"fallbacks": ["google/gemini-4-neon"]}}),
+        ("deepseek/deepseek-v4.1-flash-1017", {"request_params": {"route": "fallback"}}),
+        ("deepseek/deepseek-v4.1-flash-1017", {"extra_body": {"preset": "forecast"}}),
+    ],
+    ids=["preset-model", "auto", "free", "auto-code", "model-list", "fallbacks", "authored-route", "authored-preset"],
+)
+async def test_openrouter_unpinned_chat_keeps_a_meter_separate_from_json_tool_output(
+    tmp_path: Path,
+    model_id: str,
+    extra_kwargs: dict[str, Any],
+) -> None:
+    built = _Built(
+        tmp_path,
+        {"provider": "openrouter", "id": model_id, "api_key": "k", "extra_kwargs": extra_kwargs},
+        _chat_reply(),
+    )
+    json_result = '{"forecast":"rain"}'
+    assistant = Message(role="assistant", tool_calls=[_CALL])
+    result = Message(role="tool", tool_call_id=_CALL_ID, content=json_result)
+    meter = _context_meter()
+
+    await _adapter_turn(built, ModelRequest(messages=[_user(), assistant, result, meter]))
+
+    assert built.body()["messages"][2:] == [
+        {"role": "tool", "tool_call_id": _CALL_ID, "content": json_result},
+        {"role": "user", "content": meter.content},
+    ]
 
 
 @pytest.mark.asyncio
@@ -4130,13 +6189,15 @@ async def test_openrouter_gemini_wraps_tool_results_as_json_objects(tmp_path: Pa
         tool_call_error=True,
     )
     empty_err = Message(role="tool", content="", tool_call_id="call_3", tool_name="get_weather", tool_call_error=True)
+    meter = _context_meter()
 
-    await _turn(built, ModelRequest(messages=[_user(), assistant, ok_result, err_result, empty_err]))
+    await _turn(built, ModelRequest(messages=[_user(), assistant, ok_result, err_result, empty_err, meter]))
 
     sent = built.body()["messages"]
     assert json.loads(sent[2]["content"]) == {"result": text}
     assert json.loads(sent[3]["content"]) == {"error": "Failed with {code: 500}"}
     assert json.loads(sent[4]["content"]) == {"error": "The tool call failed without an error message."}
+    assert sent[5:] == [{"role": "user", "content": meter.content}]
     # Wrapping happens only on the wire; stored messages stay plain text for cross-provider replay.
     assert ok_result.content == text
 
@@ -4181,14 +6242,21 @@ async def test_openrouter_gemini_tool_wrapping_follows_authored_model_override(
     text = "Header\n{}\nFooter"
     assistant = Message(role="assistant", content="", tool_calls=[_CALL])
     result = Message(role="tool", content=text, tool_call_id="call_1", tool_name="get_weather")
+    request = ModelRequest(messages=[_user(), assistant, result])
 
-    await _turn(built, ModelRequest(messages=[_user(), assistant, result]))
+    await _turn(built, request)
 
     sent_content = built.body()["messages"][2]["content"]
     if expect_wrapped:
         assert json.loads(sent_content) == {"result": text}
     else:
         assert sent_content == text
+    assert built.adapter.context_key(request) == _openrouter_tool_context(
+        built,
+        request,
+        wrapped=expect_wrapped,
+        folded=not expect_wrapped,
+    )
 
 
 @pytest.mark.asyncio
@@ -4230,9 +6298,7 @@ async def test_openrouter_gemini_null_or_empty_extra_body_model_is_the_effective
     body = built.body()
     assert body["model"] == extra_body_model
     assert [message["content"] for message in body["messages"][2:]] == [quoted_text, compact_json]
-    parts = RequestParts(built.adapter.token_counter)
-    built.adapter._parts(replace(request, messages=()), 0, parts)
-    assert "openrouter_gemini_tool_results" not in parts.flags
+    assert built.adapter.context_key(request) == _openrouter_tool_context(built, request, wrapped=False)
     (log_file,) = log_dir.glob("llm-requests-*.jsonl")
     logged_text = log_file.read_text(encoding="utf-8")
     assert "synthetic-quoted-value" not in logged_text
@@ -4504,31 +6570,6 @@ async def test_request_log_does_not_parse_or_rewrite_non_gemini_tool_results(tmp
     logged_messages = request_record["body"]["messages"]
     assert logged_messages[2]["content"] == compact_json
     assert logged_messages[3]["content"] == deeply_nested
-
-
-def test_openrouter_gemini_context_key_records_wrapper_flag(tmp_path: Path) -> None:
-    """The OpenRouter Gemini route records its wrapper flag in ``RequestParts`` so pre-upgrade anchors miss."""
-    runtime = _runtime(tmp_path)
-    gemini = build_provider(
-        ModelConfig(provider="openrouter", id="google/gemini-4-neon", api_key="k"),
-        runtime,
-    )
-    glm = build_provider(
-        ModelConfig(provider="openrouter", id="z-ai/glm-5.3", api_key="k"),
-        runtime,
-    )
-    assert isinstance(gemini, ChatAdapter)
-    assert isinstance(glm, ChatAdapter)
-    request = ModelRequest(messages=[_user()])
-    gemini_parts = RequestParts(gemini.token_counter)
-    glm_parts = RequestParts(glm.token_counter)
-
-    gemini._parts(replace(request, messages=()), 0, gemini_parts)
-    glm._parts(replace(request, messages=()), 0, glm_parts)
-
-    assert "openrouter_gemini_tool_results" in gemini_parts.flags
-    assert "openrouter_gemini_tool_results" not in glm_parts.flags
-    assert gemini.context_key(request) != glm.context_key(request)
 
 
 @pytest.mark.asyncio

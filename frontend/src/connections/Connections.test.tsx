@@ -14,6 +14,7 @@ import {
   oauthStatus,
   pressInDialog,
 } from "@/test/egressServiceTestKit";
+import { mockOAuthBroadcast } from "@/test/oauthBroadcast";
 import { Connections } from "./Connections";
 import type {
   AgentConnections,
@@ -113,6 +114,217 @@ it("shows shared connection availability without account controls for agent user
       name: "Expose Mail for Personal assistant through MCP",
     }),
   ).toBeEnabled();
+});
+
+const mailPath = "/api/connections/agents/personal/mail";
+const issueDetail = "MindRoom could not verify access to the destination.";
+const clientSetupGuidance =
+  "This service needs its OAuth client saved in the MindRoom dashboard before it can connect.";
+const registrationRefusedGuidance =
+  "The authorization server refused automatic OAuth client registration. " +
+  "An administrator can configure a custom OAuth client in the MindRoom dashboard.";
+
+it.each([
+  [
+    "temporarily_unavailable",
+    "Check unavailable",
+    ["Retry check", "Disconnect for Mail"],
+  ],
+  ["reauth_required", "Reconnect required", ["Reconnect Mail"]],
+  [
+    "destination_mismatch",
+    "Destination unavailable",
+    ["Reconnect Mail", "Disconnect for Mail"],
+  ],
+])(
+  "shows the %s status and its actions to a manager",
+  async (issue, label, actions) => {
+    installApi({
+      [`${mailPath}/status`]: async () =>
+        json({ ...status, issue, issue_detail: issueDetail }),
+    });
+    render(<Connections />);
+    await expandAgent();
+    const statusLabel = await screen.findByText(label);
+    expect(statusLabel.previousElementSibling).toHaveClass("bg-amber-600");
+    expect(screen.getByText(issueDetail)).toBeVisible();
+    for (const name of [
+      "Retry check",
+      "Reconnect Mail",
+      "Disconnect for Mail",
+    ]) {
+      const button = screen.queryByRole("button", { name });
+      if (actions.includes(name)) expect(button).toBeEnabled();
+      else expect(button).not.toBeInTheDocument();
+    }
+    expect(
+      screen.queryByRole("button", { name: /Reset connection/ }),
+    ).not.toBeInTheDocument();
+  },
+);
+
+it("rechecks a temporary connection failure without reconnecting", async () => {
+  let checks = 0;
+  installApi({
+    [`${mailPath}/status`]: async () =>
+      json(
+        ++checks === 1
+          ? {
+              ...status,
+              issue: "temporarily_unavailable",
+              issue_detail: issueDetail,
+            }
+          : { ...status, connected: true },
+      ),
+  });
+  render(<Connections />);
+  await expandAgent();
+  fireEvent.click(await screen.findByRole("button", { name: "Retry check" }));
+  await waitFor(() =>
+    expect(
+      screen.getByText("Connected", { selector: "td span span" }),
+    ).toBeVisible(),
+  );
+  expect(screen.queryByText(issueDetail)).not.toBeInTheDocument();
+  expect(requests(`${mailPath}/status`)).toBe(2);
+  expect(requests(`${mailPath}/connect`)).toBe(0);
+});
+
+it.each(["destination_mismatch", "reauth_required"])(
+  "uses the normal confirmation to disconnect a saved grant with %s",
+  async (issue) => {
+    installApi({
+      [`${mailPath}/status`]: async () =>
+        json({ ...status, issue, has_saved_grant: true }),
+    });
+    render(<Connections />);
+    await expandAgent();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Disconnect for Mail" }),
+    );
+    expect(requests(`${mailPath}/disconnect`)).toBe(0);
+    await pressInDialog("Disconnect");
+    await waitFor(() => expect(requests(`${mailPath}/disconnect`)).toBe(1));
+  },
+);
+
+it("requires the shared-account confirmation before reconnecting", async () => {
+  const popup = {
+    closed: false,
+    close: vi.fn(),
+    location: { href: "about:blank" },
+    document: document.implementation.createHTMLDocument(),
+  };
+  const open = vi
+    .spyOn(window, "open")
+    .mockReturnValue(popup as unknown as Window);
+  installApi({
+    "/api/connections": async () =>
+      json(catalog([{ ...service, is_shared: true }])),
+    [`${mailPath}/status`]: async () =>
+      json({ ...status, issue: "reauth_required" }),
+    [`${mailPath}/connect`]: async () =>
+      json({
+        provider: service.provider,
+        auth_url: "https://auth.example.com/authorize",
+        completion_origin: window.location.origin,
+      }),
+  });
+  render(<Connections />);
+  await expandAgent();
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Reconnect Mail" }),
+  );
+  expect(
+    screen.getByRole("dialog", { name: "Connect a shared account?" }),
+  ).toBeVisible();
+  expect(open).not.toHaveBeenCalled();
+  await pressInDialog("Continue");
+  await waitFor(() =>
+    expect(popup.location.href).toBe("https://auth.example.com/authorize"),
+  );
+  expect(requests(`${mailPath}/connect`)).toBe(1);
+  expect(open).toHaveBeenCalledOnce();
+});
+
+it("waits for a reconnect popup to answer even if the saved grant recovers on focus return", async () => {
+  const broadcast = mockOAuthBroadcast();
+  const popup = {
+    closed: false,
+    close: vi.fn(),
+    location: { href: "about:blank" },
+    document: document.implementation.createHTMLDocument(),
+  };
+  vi.spyOn(window, "open").mockReturnValue(popup as unknown as Window);
+  let connected = false;
+  installApi({
+    [`${mailPath}/status`]: async () =>
+      json({
+        ...status,
+        connected,
+        issue: connected ? null : "reauth_required",
+        has_saved_grant: true,
+      }),
+    [`${mailPath}/connect`]: async () =>
+      json({
+        provider: "mail",
+        auth_url: "https://auth.example.com/start",
+        completion_origin: window.location.origin,
+        flow_id: "mail-reconnect",
+      }),
+  });
+  render(<Connections />);
+  await expandAgent();
+  const reconnect = await screen.findByRole("button", {
+    name: "Reconnect Mail",
+  });
+  fireEvent.click(reconnect);
+  await waitFor(() =>
+    expect(popup.location.href).toBe("https://auth.example.com/start"),
+  );
+
+  const statusReads = requests(`${mailPath}/status`);
+  connected = true;
+  await act(async () => window.dispatchEvent(new Event("focus")));
+  expect(requests(`${mailPath}/status`)).toBe(statusReads);
+  expect(popup.close).not.toHaveBeenCalled();
+  expect(reconnect).toBeDisabled();
+
+  act(() => broadcast.send("mail", "connected", "mail-reconnect"));
+  expect(
+    await screen.findByText("Connected", { selector: "td span span" }),
+  ).toBeVisible();
+  expect(requests(`${mailPath}/status`)).toBe(statusReads + 1);
+});
+
+it("does not show a shared connection's issue or disconnected account to a viewer", async () => {
+  installApi({
+    "/api/connections": async () =>
+      json(catalog([{ ...service, is_shared: true, can_manage: false }])),
+    [`${mailPath}/status`]: async () =>
+      json({
+        ...status,
+        can_connect: false,
+        issue: "destination_mismatch",
+        issue_detail: issueDetail,
+        account_label: "account@example.com",
+      }),
+  });
+  render(<Connections />);
+  await expandAgent();
+  expect(
+    await screen.findByText("Shared connection unavailable"),
+  ).toBeVisible();
+  expect(
+    screen.getByText("Ask a credential manager to check this connection."),
+  ).toBeVisible();
+  expect(screen.queryByText(issueDetail)).not.toBeInTheDocument();
+  expect(screen.queryByText("account@example.com")).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", {
+      name: /^(Reconnect|Disconnect|Retry check)/,
+    }),
+  ).not.toBeInTheDocument();
 });
 
 it("keeps account management available without offering MCP access to management-only agents", async () => {
@@ -367,6 +579,8 @@ function installApi(overrides: Record<string, () => Promise<Response>> = {}) {
     const path = String(input);
     if (path === "/api/connections") return fixtureRoute(await fixture());
     if (overrides[path]) return overrides[path]();
+    if (path === "/api/connections/model-accounts")
+      return json({ accounts: [] });
     const state = /^\/api\/connections\/agents\/([^/]+)\/state$/.exec(path);
     if (state)
       return fixtureRoute(await fixture(), decodeURIComponent(state[1]));
@@ -408,6 +622,7 @@ beforeEach(() => installApi());
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe("connections", () => {
@@ -509,6 +724,7 @@ describe("connections", () => {
         "/api/connections/mcp/clients",
         "/api/connections/mcp/selection",
         "/api/connections/me",
+        "/api/connections/model-accounts",
       ].sort(),
     );
   });
@@ -633,8 +849,9 @@ describe("connections", () => {
   });
 
   it.each([undefined, "account_required"])(
-    "completes service authorization with MCP availability %s",
+    "completes service authorization via broadcast with MCP availability %s",
     async (unavailableReason) => {
+      const broadcast = mockOAuthBroadcast();
       const popup = {
         closed: false,
         close: vi.fn(),
@@ -660,6 +877,7 @@ describe("connections", () => {
             provider: "mail",
             auth_url: "https://auth.example.com/start",
             completion_origin: window.location.origin,
+            flow_id: "mail-flow",
           });
         },
       });
@@ -673,22 +891,13 @@ describe("connections", () => {
         expect(popup.location.href).toBe("https://auth.example.com/start"),
       );
       connected = true;
-      act(() =>
-        window.dispatchEvent(
-          new MessageEvent("message", {
-            origin: window.location.origin,
-            source: popup as unknown as Window,
-            data: {
-              type: "mindroom-oauth",
-              provider: "mail",
-              status: "connected",
-            },
-          }),
-        ),
-      );
+      const statePath = "/api/connections/agents/personal/state";
+      const stateReads = requests(statePath);
+      act(() => broadcast.send("mail", "connected", "mail-flow"));
       expect(
         await screen.findByRole("button", { name: "Disconnect for Mail" }),
       ).toBeEnabled();
+      expect(requests(statePath)).toBe(stateReads + 1);
     },
   );
 
@@ -698,6 +907,8 @@ describe("connections", () => {
   ])(
     "reads the status once when the popup closes without answering, and treats connected=%s as the answer",
     async (connectedAfter, expectedButton) => {
+      const broadcast = mockOAuthBroadcast();
+      vi.spyOn(document, "hasFocus").mockReturnValue(true);
       const popup = {
         closed: false,
         close: vi.fn(),
@@ -717,6 +928,7 @@ describe("connections", () => {
             provider: "mail",
             auth_url: "https://auth.example.com/start",
             completion_origin: window.location.origin,
+            flow_id: "mail-flow",
           }),
       });
       render(<Connections />);
@@ -740,7 +952,15 @@ describe("connections", () => {
       // One read to decide; a connection also reloads the portal's own status.
       if (connectedAfter)
         expect(statusReads - readsBefore).toBeGreaterThanOrEqual(1);
-      else expect(statusReads - readsBefore).toBe(1);
+      else {
+        expect(statusReads - readsBefore).toBe(1);
+        // A COOP-severed popup can still finish after the watcher reported cancellation.
+        connected = true;
+        act(() => broadcast.send("mail", "connected", "mail-flow"));
+        expect(
+          await screen.findByRole("button", { name: "Disconnect for Mail" }),
+        ).toBeEnabled();
+      }
     },
   );
 
@@ -809,11 +1029,7 @@ describe("connections", () => {
     expect(
       await screen.findByRole("button", { name: "Connect Mail" }),
     ).toBeDisabled();
-    expect(
-      screen.getByText(
-        "This service needs its OAuth client saved in the MindRoom dashboard before it can connect.",
-      ),
-    ).toBeInTheDocument();
+    expect(screen.getByText(clientSetupGuidance)).toBeInTheDocument();
     cleanup();
 
     installApi({
@@ -828,6 +1044,44 @@ describe("connections", () => {
       ),
     ).toBeInTheDocument();
   });
+
+  it.each([
+    { detail: clientSetupGuidance, expected: clientSetupGuidance },
+    {
+      detail: registrationRefusedGuidance,
+      expected: registrationRefusedGuidance,
+    },
+    {
+      detail: "Could not start account connection",
+      expected: "Could not start account connection",
+    },
+    {
+      detail: undefined,
+      expected: "Could not complete the request. Try again.",
+    },
+  ])(
+    "shows '$expected' when Connect returns 503",
+    async ({ detail, expected }) => {
+      const popup = {
+        closed: false,
+        close: vi.fn(),
+        document: document.implementation.createHTMLDocument(),
+      };
+      vi.spyOn(window, "open").mockReturnValue(popup as unknown as Window);
+      installApi({
+        [`${mailPath}/connect`]: async () => json({ detail }, 503),
+      });
+
+      render(<Connections />);
+      await expandAgent();
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Connect Mail" }),
+      );
+
+      expect(await screen.findByRole("alert")).toHaveTextContent(expected);
+      expect(popup.close).toHaveBeenCalledOnce();
+    },
+  );
 
   it("closes an in-flight popup when the portal unmounts", async () => {
     const popup = {

@@ -4,13 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import inspect
 import json
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from functools import partial
 from threading import Event
 from typing import TYPE_CHECKING, Any, Protocol
 
+from pydantic import ConfigDict, ValidationError
+from pydantic.experimental.arguments_schema import generate_arguments_schema
+from pydantic_core import ArgsKwargs, SchemaValidator
+
+from mindroom.ai_policy import agent_ai_policy_scope
 from mindroom.approval.tool_approval import (
     BackgroundScriptToolOrigin,
     ToolApprovalDecision,
@@ -18,9 +25,11 @@ from mindroom.approval.tool_approval import (
     evaluate_tool_approval,
     toolkit_approval_alias,
 )
-from mindroom.background_tasks import create_background_task, run_coroutine_until_complete
+from mindroom.background_tasks import create_background_task, run_blocking_until_complete, run_coroutine_until_complete
+from mindroom.cancellation import request_task_cancel
 from mindroom.failure_text import failure_text
 from mindroom.runtime_resolution import resolve_agent_execution
+from mindroom.script_runs.faults import hold
 from mindroom.script_runs.launch_contract import digest_arguments
 from mindroom.script_runs.models import (
     ScriptCallClaim,
@@ -32,6 +41,7 @@ from mindroom.script_runs.models import (
     utc_timestamp,
 )
 from mindroom.script_runs.policy import resolve_current_script_tool
+from mindroom.script_runs.reasons import WORKFLOW_AUTO_RESUME_REASONS
 from mindroom.script_runs.store import (
     ScriptCallConflictError,
     ScriptCallNotFoundError,
@@ -42,7 +52,9 @@ from mindroom.script_runs.store import (
     script_capability_hash,
 )
 from mindroom.tool_jobs.resources import ExecutionResourceReference, current_response_resources
+from mindroom.tool_system.authoring import tool_mark
 from mindroom.tool_system.automation_approval import NEVER_PREAPPROVE_TOOLKITS, build_automation_approval_config
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.invocation import (
     DETACHED_SESSION_ID,
     CallResult,
@@ -53,19 +65,25 @@ from mindroom.tool_system.invocation import (
     run_tool_call,
 )
 from mindroom.tool_system.progress import structured_tool_result
-from mindroom.tool_system.runtime_context import (
-    DetachedToolRuntime,
-    tool_execution_scope,
-)
+from mindroom.tool_system.runtime_context import DetachedToolRuntime, tool_execution_scope
+from mindroom.tool_system.tool_access import InvalidToolArgumentsError, validate_tool_arguments
 from mindroom.tool_system.tool_calls import sanitize_failure_text
-from mindroom.tool_system.tool_function import ToolGate, ToolOutcome
+from mindroom.tool_system.tool_function import (
+    OUTPUT_PATH_ARGUMENT,
+    SERVICE_ARGUMENT,
+    ToolGate,
+    ToolOutcome,
+    check_turn_restrictions,
+    read_service,
+    turn_restrictions_refusal,
+)
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.toolkit_connections import (
     RetainedToolkitCleanups,
     run_toolkit_lifecycle,
     toolkit_call_lifetime,
 )
-from mindroom.tool_system.toolkits import requires_connect
+from mindroom.tool_system.toolkits import model_arguments, requires_connect
 from mindroom.tool_system.worker_proxy_client import to_json_compatible
 from mindroom.tool_system.worker_routing import (
     ResolvedWorkerTarget,
@@ -73,7 +91,6 @@ from mindroom.tool_system.worker_routing import (
     durable_conversation_scope,
     parse_tool_execution_identity_payload,
 )
-from mindroom.workflow_runs.faults import hold
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
@@ -94,6 +111,7 @@ __all__ = [
     "ScriptToolCallRequest",
     "WorkflowAttemptRevokedError",
     "drain_script_tool_cleanup",
+    "script_check_receipt_error_code",
 ]
 
 _CALL_UNAVAILABLE = "Background script call is unavailable."
@@ -114,15 +132,24 @@ _INDETERMINATE_ERROR = {
     "message": "The call was accepted, but its terminal result cannot be determined safely.",
     "retryable": False,
 }
+_REVOKED_GRANT_MESSAGE = "The requested tool is no longer available to this script run."
 _REVOKED_GRANT_ERROR = {
     "kind": "capability_revoked",
-    "message": "The requested tool is no longer available to this script run.",
+    "message": _REVOKED_GRANT_MESSAGE,
     "retryable": False,
 }
 _INVALID_RESULT_ERROR = {
     "kind": "invalid_tool_result",
     "message": "The tool returned a result that cannot be represented as strict JSON.",
     "retryable": False,
+}
+_INVALID_TOOL_ARGUMENTS_KIND = "invalid_tool_arguments"
+_SCRIPT_CHECK_RECEIPT_ERROR_CODES = {
+    _INVALID_TOOL_ARGUMENTS_KIND: "tool_call_invalid",
+    "approval_denied": "approval_required",
+    "approval_evaluation_failed": "approval_evaluation_failed",
+    "capability_revoked": "tool_denied",
+    "tool_denied": "tool_denied",
 }
 _RESULT_TOO_LARGE_ERROR = {
     "kind": "result_too_large",
@@ -243,7 +270,19 @@ class ScriptCheckTickSlot:
     state_changed: bool = False
     error: str | None = None
     approval_denied: bool = False
+    approval_evaluation_error: str | None = None
+    tool_error_code: str | None = None
     tool_denied: bool = False
+    denial_error: str | None = None
+
+
+def script_check_receipt_error_code(receipt: ScriptCallRecord) -> str | None:
+    """Classify the tool receipt whose error escaped the check."""
+    if receipt.state is ScriptCallState.FAILED and isinstance(receipt.error, dict):
+        kind = receipt.error.get("kind")
+        if isinstance(kind, str):
+            return _SCRIPT_CHECK_RECEIPT_ERROR_CODES.get(kind)
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -463,33 +502,52 @@ class ScriptToolBroker:
 
     async def cancel_run(self, run_id: str) -> None:
         """Cancel this broker's work for a run whose capability is already revoked."""
+        try:
+            run = await asyncio.to_thread(self.store.get_run, run_id)
+        except ScriptRunNotFoundError:
+            run = None
+        # Do not yield between preparation draining and cancelling the resulting execution tasks.
         while any(key[0] == run_id for key in self._preparing):
             self._preparation_changed.clear()
             await self._preparation_changed.wait()
-        active = [task for key, task in self._tasks.items() if key[0] == run_id and not task.done()]
-        for task in active:
-            task.cancel()
-        if active:
-            await asyncio.gather(*active, return_exceptions=True)
+        handoff = (
+            run is not None and run.run_kind == "workflow" and run.cancellation_reason in WORKFLOW_AUTO_RESUME_REASONS
+        )
+        await self._cancel_active_calls(run_id, handoff=handoff)
         pending = await asyncio.to_thread(self.store.pending_calls, run_id)
         for record in pending:
             await asyncio.to_thread(
-                self.store.publish_call_result,
+                self.store.settle_orphaned_call,
                 run_id=run_id,
                 call_id=record.call_id,
-                state=ScriptCallState.INDETERMINATE,
                 error=_INDETERMINATE_ERROR,
             )
-        is_script_check = False
-        try:
-            is_script_check = (await asyncio.to_thread(self.store.get_run, run_id)).run_kind == "script_check"
-        except ScriptRunNotFoundError:
-            is_script_check = False
-        if not is_script_check:
+        if run is None or run.run_kind != "script_check":
             await self.runtime_resolver.settle_run_approvals(
                 run_id,
                 reason="Background script ownership was cancelled.",
             )
+
+    async def _cancel_active_calls(self, run_id: str, *, handoff: bool) -> None:
+        """Drain cancelled calls, retaining unfinished work if this waiter is cancelled."""
+        active = [task for key, task in self._tasks.items() if key[0] == run_id and not task.done()]
+        if not active:
+            return
+        for task in active:
+            request_task_cancel(task, process_shutdown=handoff)
+        try:
+            # Unlike gather(), wait() lets a shutdown deadline stop waiting without cancelling its children again.
+            await asyncio.wait(active)
+        except asyncio.CancelledError:
+            for task in active:
+                if not task.done():
+                    self._cleanups.retain(task)
+                elif not task.cancelled():
+                    task.exception()
+            raise
+        for task in active:
+            if not task.cancelled():
+                task.exception()
 
     async def accept_authenticated(
         self,
@@ -541,8 +599,8 @@ class ScriptToolBroker:
             raise ScriptBrokerAuthenticationError(_CALL_UNAVAILABLE)
         try:
             return await self._execute_trusted_call(ScriptToolCallRequest(run.run_id, call_id, grant, arguments))
-        except (ScriptCapabilityError, ScriptBrokerAuthenticationError):
-            self._mark_script_check_tool_denied(run.run_id)
+        except (ScriptCapabilityError, ScriptBrokerAuthenticationError) as exc:
+            self._mark_script_check_tool_denied(run.run_id, reason=str(exc))
             raise
 
     async def _execute_trusted_call(self, request: ScriptToolCallRequest) -> ScriptCallRecord:
@@ -596,12 +654,14 @@ class ScriptToolBroker:
         """Return whether an active script_check tick runner currently owns *run_id*."""
         return run_id in self._check_ticks
 
-    def _mark_script_check_tool_denied(self, run_id: str, *, when: bool = True) -> None:
+    def _mark_script_check_tool_denied(self, run_id: str, *, when: bool = True, reason: str | None = None) -> None:
         if not when:
             return
         slot = self._check_ticks.get(run_id)
         if slot is not None and not slot.approval_denied:
             slot.tool_denied = True
+            if reason is not None and slot.denial_error is None:
+                slot.denial_error = reason
 
     def _authenticate_script_check(self, run_id: str, authorization: str | None) -> ScriptCheckTickSlot:
         run = self.authenticate(run_id, authorization)
@@ -629,13 +689,25 @@ class ScriptToolBroker:
         state: dict[str, object],
         state_changed: bool,
         error: str | None,
+        error_call_id: str | None = None,
     ) -> None:
         """Authenticate a script_check tick and record its final check result idempotently."""
         slot = await asyncio.to_thread(self._authenticate_script_check, run_id, authorization)
+        tool_error_code = None
+        if error is not None and error_call_id is not None:
+            with suppress(ScriptCallNotFoundError):
+                receipt = await asyncio.to_thread(self.store.get_call, run_id, error_call_id)
+                tool_error_code = script_check_receipt_error_code(receipt)
         if self._check_ticks.get(run_id) is not slot:
             raise ScriptBrokerAuthenticationError(_CALL_UNAVAILABLE)
         payload_digest = digest_arguments(
-            {"result": result, "state": state, "state_changed": state_changed, "error": error},
+            {
+                "result": result,
+                "state": state,
+                "state_changed": state_changed,
+                "error": error,
+                "error_call_id": error_call_id,
+            },
         )
         if slot.submitted:
             if slot.payload_digest != payload_digest:
@@ -648,6 +720,7 @@ class ScriptToolBroker:
         slot.state = state
         slot.state_changed = state_changed
         slot.error = error
+        slot.tool_error_code = tool_error_code
         slot.done.set()
 
     async def detach_runs(self, run_ids: set[str], *, timeout_seconds: float) -> None:
@@ -660,7 +733,7 @@ class ScriptToolBroker:
         finally:
             for task in tasks:
                 if not task.done():
-                    task.cancel()
+                    request_task_cancel(task, process_shutdown=True)
             cleanup = asyncio.create_task(self._settle_detached_runs(run_ids), name="script-detached-call-cleanup")
             self._cleanups.retain(cleanup)
         await asyncio.wait({cleanup}, timeout=max(0.0, deadline - asyncio.get_running_loop().time()))
@@ -683,7 +756,7 @@ class ScriptToolBroker:
                 try:
                     durable_run = await asyncio.to_thread(self.store.require_call_dispatch_allowed, call.run_id)
                 except ScriptCapabilityError:
-                    self._mark_script_check_tool_denied(call.run_id)
+                    self._mark_script_check_tool_denied(call.run_id, reason=_REVOKED_GRANT_MESSAGE)
                     return await self._publish_async(
                         call,
                         state=ScriptCallState.FAILED,
@@ -707,6 +780,7 @@ class ScriptToolBroker:
         )
         correlation_id = f"background-script:{run.run_id}:{call.call_id}"
         execution_started = False
+        metadata: dict[str, object] | None = None
         try:
             prepared = await asyncio.to_thread(
                 self._prepare_execution,
@@ -714,71 +788,64 @@ class ScriptToolBroker:
                 call,
                 correlation_id,
             )
-            # A failed connect raises before the call starts; the close finishes before its receipt is published.
-            async with toolkit_call_lifetime(prepared.toolkit, self._cleanups):
-                execution_started = True
-                # Workflows store whole results and their metadata; the shared shell SDK also needs the exit code.
-                structured = workflow or structured_shell
-                with structured_tool_result() if structured else nullcontext() as metadata:
-                    result = await self._run_prepared_execution(
-                        prepared,
-                        run=run,
-                        call=call,
-                        origin=origin,
-                        arguments=request.arguments,
-                    )
+            # The broker runs calls inline, and authored approval can happen before run_tool_call.
+            read_service(prepared.function, request.arguments, allow=False)
+            with agent_ai_policy_scope(prepared.context.current_config, run.agent_name):
+                # A failed connect raises before the call starts; the close finishes before its receipt is published.
+                async with toolkit_call_lifetime(prepared.toolkit, self._cleanups):
+                    execution_started = True
+                    # Workflows and the shared shell SDK use structured results.
+                    structured = workflow or structured_shell
+                    with structured_tool_result() if structured else nullcontext() as metadata:
+                        result = await self._run_prepared_execution(
+                            prepared,
+                            run=run,
+                            call=call,
+                            origin=origin,
+                            arguments=request.arguments,
+                        )
             if workflow:
                 # The tool's effect happened and its receipt is not saved yet: where a crash test stops MindRoom.
                 await hold("before_receipt")
             if not result.succeeded and not _shell_exit_completes(call, result, metadata, structured=structured):
-                tool_refused = (
-                    result.status in {"denied", "declined"}
-                    or isinstance(result.error, ToolApprovalScriptError)
-                    or (isinstance(result.value, ToolOutcome) and result.value.refused_by is not None)
-                )
-                self._mark_script_check_tool_denied(run.run_id, when=tool_refused)
-                error = {
-                    "kind": "approval_denied" if result.status == "denied" else "tool_failure",
-                    "message": sanitize_failure_text(result.failure_text),
-                    "retryable": False,
-                }
-                if metadata and metadata.get("not_started"):
-                    # The call's own word that it never left for its tool: all that makes a workflow run it again.
-                    error["not_started"] = True
-                return await self._publish_async(
-                    call,
-                    state=ScriptCallState.FAILED,
-                    error=error,
-                )
+                error = self._tool_call_error(run, result, prepared.function, request.arguments, metadata)
+                return await self._publish_async(call, state=ScriptCallState.FAILED, error=error, metadata=metadata)
             exit_code = (metadata or {}).get("exit_code") if structured_shell else None
-            value = _strict_json_result(result.value, exit_code=exit_code)
-            return await self._publish_async(
-                call,
-                state=ScriptCallState.COMPLETED,
-                result=value,
-                metadata=metadata or None,
-            )
+            value = _strict_json_result(result.value, structured=structured, exit_code=exit_code)
+            return await self._publish_async(call, state=ScriptCallState.COMPLETED, result=value, metadata=metadata)
         except asyncio.CancelledError:
             raise
         except _CurrentGrantRevokedError:
-            self._mark_script_check_tool_denied(run.run_id)
+            self._mark_script_check_tool_denied(run.run_id, reason=_REVOKED_GRANT_MESSAGE)
             return await self._publish_async(call, state=ScriptCallState.FAILED, error=_REVOKED_GRANT_ERROR)
         except _InvalidToolResultError:
-            return await self._publish_async(call, state=ScriptCallState.FAILED, error=_INVALID_RESULT_ERROR)
+            return await self._publish_async(
+                call,
+                state=ScriptCallState.FAILED,
+                error=_INVALID_RESULT_ERROR,
+                metadata=metadata,
+            )
         except (TypeError, ValueError) as exc:
-            self._mark_script_check_tool_denied(run.run_id, when=isinstance(exc, _AuthorityMismatchError))
+            message = sanitize_failure_text(failure_text(exc))
+            authority_mismatch = isinstance(exc, _AuthorityMismatchError)
+            self._mark_script_check_tool_denied(run.run_id, when=authority_mismatch, reason=message)
             return await self._publish_async(
                 call,
                 state=ScriptCallState.FAILED,
                 error={
                     "kind": "call_rejected",
-                    "message": sanitize_failure_text(failure_text(exc)),
+                    "message": message,
                     "retryable": False,
                 },
             )
         except BaseException as exc:
             if execution_started:
-                return await self._publish_async(call, state=ScriptCallState.INDETERMINATE, error=_INDETERMINATE_ERROR)
+                return await self._publish_async(
+                    call,
+                    state=ScriptCallState.INDETERMINATE,
+                    error=_INDETERMINATE_ERROR,
+                    metadata=metadata,
+                )
             return await self._publish_async(
                 call,
                 state=ScriptCallState.FAILED,
@@ -788,6 +855,46 @@ class ScriptToolBroker:
                     "retryable": True,
                 },
             )
+
+    def _tool_call_error(
+        self,
+        run: ScriptRunRecord,
+        result: CallResult,
+        function: ToolFunction,
+        arguments: dict[str, object],
+        metadata: dict[str, object] | None,
+    ) -> dict[str, object]:
+        script_check = run.run_kind == "script_check"
+        if script_check and isinstance(result.error, ToolApprovalScriptError):
+            message = sanitize_failure_text(result.failure_text)
+            if (slot := self._check_ticks.get(run.run_id)) is not None:
+                slot.approval_evaluation_error = message
+            return {"kind": "approval_evaluation_failed", "message": message, "retryable": False}
+        if script_check and result.error is not None:
+            detail = (
+                result.error
+                if isinstance(result.error, InvalidToolArgumentsError)
+                else InvalidToolArgumentsError.from_unexpected_keyword(function.parameters, arguments, result.error)
+            )
+            if detail is not None:
+                return {
+                    "kind": _INVALID_TOOL_ARGUMENTS_KIND,
+                    "message": sanitize_failure_text(f"{function.name}: {detail}"),
+                    "retryable": False,
+                }
+        refused_by = result.value.refused_by if isinstance(result.value, ToolOutcome) else None
+        tool_refused = result.status in {"denied", "declined"} or refused_by is not None
+        message = sanitize_failure_text(result.failure_text)
+        self._mark_script_check_tool_denied(run.run_id, when=tool_refused, reason=message)
+        approval_denied = result.status == "denied" and refused_by != "turn_restrictions"
+        kind = (
+            "approval_denied" if approval_denied else "tool_denied" if script_check and tool_refused else "tool_failure"
+        )
+        error: dict[str, object] = {"kind": kind, "message": message, "retryable": False}
+        if metadata is not None and metadata.get("not_started") is True:
+            # The call's own word that it never left for its tool: all that makes a workflow run it again.
+            error["not_started"] = True
+        return error
 
     async def _run_prepared_execution(
         self,
@@ -803,6 +910,19 @@ class ScriptToolBroker:
         function = prepared.function
         tick_slot = self._check_ticks.get(run.run_id) if run.run_kind == "script_check" else None
         with tool_execution_scope(context):
+            denial = check_turn_restrictions(
+                context.turn_restrictions,
+                function=function,
+                arguments=arguments,
+                runtime_context=get_tool_runtime_context(),
+            )
+            if denial is not None:
+                return CallResult("denied", turn_restrictions_refusal(function, denial))
+            if run.run_kind == "script_check":
+                try:
+                    _validate_script_check_tool_arguments(prepared, arguments)
+                except InvalidToolArgumentsError as exc:
+                    return CallResult("failed", error=exc)
             authored_decision = await _request_authored_confirmation(
                 runtime_resolver=self.runtime_resolver,
                 origin=origin,
@@ -824,12 +944,14 @@ class ScriptToolBroker:
                 execution_gate=lambda: self._current_execution_decision(prepared, run=run, call=call),
                 tick_slot=tick_slot,
             )
+            workflow_call = _WORKFLOW_CALL.get()
             policy = build_tool_hook_middleware(
                 context.hooks,
                 context.config,
                 context.runtime_paths,
                 origin=origin,
                 approval_gate=approval_gate,
+                record_activity=workflow_call is None or not workflow_call.gate_only,
             )
             # A script run is its own run: its calls share no conversation or session state.
             call_context = ToolCallContext(
@@ -839,7 +961,6 @@ class ScriptToolBroker:
                 call_id=call.call_id,
             )
 
-            workflow_call = _WORKFLOW_CALL.get()
             if workflow_call is None:
                 return await run_tool_call(function, arguments, call_context, middleware=(policy,))
 
@@ -907,12 +1028,13 @@ class ScriptToolBroker:
         source_config = context.current_config
         if not self._live_authorization(run, config=source_config) or not run.launch_allows(call.grant):
             raise _CurrentGrantRevokedError
-        resolved = resolve_current_script_tool(
-            context,
-            call.grant,
-            run_kind=run.run_kind,
-            rejected_toolkit_cleanup=self._close_rejected_toolkit,
-        )
+        with agent_ai_policy_scope(source_config, run.agent_name):
+            resolved = resolve_current_script_tool(
+                context,
+                call.grant,
+                run_kind=run.run_kind,
+                rejected_toolkit_cleanup=self._close_rejected_toolkit,
+            )
         if resolved is None:
             raise _CurrentGrantRevokedError
         worker_authority = self.runtime_resolver.resolve_worker_authority(run, context=context)
@@ -943,7 +1065,10 @@ class ScriptToolBroker:
         error: object | None = None,
         metadata: dict[str, object] | None = None,
     ) -> ScriptCallRecord:
-        return await asyncio.to_thread(self._publish, call, state=state, result=result, error=error, metadata=metadata)
+        # Finish an entered receipt write before cancellation can scan for orphaned calls.
+        return await run_blocking_until_complete(
+            partial(self._publish, call, state=state, result=result, error=error, metadata=metadata),
+        )
 
     def _publish(
         self,
@@ -961,7 +1086,7 @@ class ScriptToolBroker:
                 state=state,
                 result=result,
                 error=error,
-                metadata=metadata,
+                metadata=_json_safe_metadata(metadata),
             )
         except ScriptReceiptTooLargeError:
             return self._publish_or_indeterminate(call, state=ScriptCallState.FAILED, error=_RESULT_TOO_LARGE_ERROR)
@@ -1067,8 +1192,9 @@ async def _request_approval(runtime_resolver: ScriptRuntimeResolver, **request: 
 
 
 def _deny_script_check_approval(tick_slot: ScriptCheckTickSlot | None, reason: str) -> ToolApprovalDecision:
-    if tick_slot is not None:
+    if tick_slot is not None and not tick_slot.approval_denied:
         tick_slot.approval_denied = True
+        tick_slot.denial_error = reason
     return ToolApprovalDecision(approved=False, reason=reason)
 
 
@@ -1104,6 +1230,8 @@ def _build_background_approval_gate(
                     call.grant.toolkit_name,
                     call.grant.function_name,
                 ),
+                requester_id=origin.requester_id,
+                toolkit_name=call.grant.toolkit_name,
             )
             if policy_requires_approval:
                 if run.run_kind == "script_check":
@@ -1157,6 +1285,8 @@ async def _request_authored_confirmation(
         arguments,
         run.agent_name,
         None,
+        requester_id=origin.requester_id,
+        toolkit_name=call.grant.toolkit_name,
     )
     return await _request_approval(
         runtime_resolver,
@@ -1195,6 +1325,40 @@ def _launch_function_owners(run: ScriptRunRecord) -> dict[str, frozenset[str]]:
 _SHELL_COMMAND = ScriptToolGrant("shell", "run_shell_command")
 
 
+def _validate_script_check_tool_arguments(prepared: _PreparedExecution, arguments: dict[str, object]) -> None:
+    function = prepared.function
+    entrypoint = prepared.toolkit.functions.get(function.name)
+    if entrypoint is None:
+        return
+    signature = inspect.signature(entrypoint)
+    ignored = function.compat_parameters - signature.parameters.keys()
+    if function.output_file_policy is not None:
+        ignored = {*ignored, OUTPUT_PATH_ARGUMENT}
+    if function.offer_service:
+        ignored = {*ignored, SERVICE_ARGUMENT}
+    kwargs = {name: value for name, value in model_arguments(arguments, function).items() if name not in ignored}
+    mark = tool_mark(entrypoint)
+    if mark is not None and mark.parameters is not None:
+        # A passthrough's forwarding signature can be wider than its declared contract.
+        validate_tool_arguments(mark.parameters, kwargs)
+        try:
+            signature.bind(**kwargs)
+        except TypeError:
+            raise InvalidToolArgumentsError from None
+        return
+    # Match validate_call's native coercions without invoking the tool or changing what approval sees.
+    schema = generate_arguments_schema(
+        entrypoint,
+        schema_type="arguments",
+        config=ConfigDict(arbitrary_types_allowed=True),
+    )
+    try:
+        SchemaValidator(schema).validate_python(ArgsKwargs((), kwargs))
+    except ValidationError as exc:
+        detail = InvalidToolArgumentsError.from_unexpected_keyword(function.parameters, kwargs, exc)
+        raise (detail or InvalidToolArgumentsError()) from None
+
+
 def _shell_exit_completes(
     call: ScriptCallRecord,
     result: CallResult,
@@ -1210,8 +1374,8 @@ def _shell_exit_completes(
     return not structured or type(code) is int
 
 
-def _strict_json_result(result: object, *, exit_code: object = None) -> object:
-    normalized = to_json_compatible(client_tool_result(result))
+def _strict_json_result(result: object, *, structured: bool, exit_code: object = None) -> object:
+    normalized = to_json_compatible(client_tool_result(result, structured=structured))
     if type(exit_code) is int:
         normalized = {"output": normalized, "exit_code": exit_code}
     try:
@@ -1224,6 +1388,16 @@ def _strict_json_result(result: object, *, exit_code: object = None) -> object:
     except (TypeError, ValueError) as exc:
         raise _InvalidToolResultError from exc
     return normalized
+
+
+def _json_safe_metadata(metadata: dict[str, object] | None) -> dict[str, object] | None:
+    """Validate each fact with the store's JSON encoding so one bad fact cannot lose the receipt."""
+    safe: dict[str, object] = {}
+    for key, value in (metadata or {}).items():
+        with suppress(TypeError, ValueError, RecursionError):
+            json.dumps({key: value}, allow_nan=False)
+            safe[key] = value
+    return safe or None
 
 
 def _acquire_response_resource_ref() -> ExecutionResourceReference | None:

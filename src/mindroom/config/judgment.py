@@ -4,8 +4,35 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from mindroom.config.ai_policy import AITags
 from mindroom.config.schema_hints import dashboard_hint
 from mindroom.config.validation import CredentialServiceName
+
+__all__ = [
+    "DEFAULT_JUDGMENT",
+    "DISABLED_JUDGMENT",
+    "JudgmentAlias",
+    "JudgmentConfig",
+    "JudgmentThreshold",
+    "LLMJudgmentConfig",
+    "OpenAIDecisionsJudgmentConfig",
+    "ProbabilityJudgmentConfig",
+    "TypeSafeJudgmentConfig",
+    "reject_disabled_judgment",
+]
+
+DEFAULT_JUDGMENT = "default"
+DISABLED_JUDGMENT = "disabled"
+
+JudgmentAlias = Annotated[str, Field(min_length=1, pattern=r"\S")]
+JudgmentThreshold = Annotated[float, Field(ge=0.0, le=1.0, allow_inf_nan=False)]
+
+
+def reject_disabled_judgment(alias: str | None, *, message: str) -> str | None:
+    """Reject the opt-out sentinel at a site that requires a judgment."""
+    if alias == DISABLED_JUDGMENT:
+        raise ValueError(message)
+    return alias
 
 
 class LLMJudgmentConfig(BaseModel):
@@ -29,17 +56,11 @@ class LLMJudgmentConfig(BaseModel):
 
 
 class _ProbabilityBackendConfig(BaseModel):
-    """Accept a decision API's answer only at a task-specific probability."""
+    """Connection settings shared by probability backends."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    threshold: float = Field(
-        default=0.8,
-        ge=0.0,
-        le=1.0,
-        allow_inf_nan=False,
-        description="Minimum probability required to accept an answer",
-    )
+    tags: AITags = Field(default_factory=list, description="AI policy tags for this judgment backend")
     timeout_seconds: float = Field(
         default=1.5,
         gt=0.0,

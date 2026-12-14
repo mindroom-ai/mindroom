@@ -46,6 +46,7 @@ from mindroom.oauth.discovery import (
 )
 from mindroom.oauth.providers import (
     OAuthCallbackRefusedError,
+    OAuthClientRegistrationRefusedError,
     OAuthProvider,
     OAuthProviderError,
     OAuthRefreshRejectedError,
@@ -1067,19 +1068,19 @@ async def test_mcp_oauth_reports_a_refused_first_registration_without_naming_a_m
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """With no client yet there are no connections to keep, so a 400 stays the generic registration failure."""
+    """With no client yet, a 400 advises using a custom client without mentioning a callback move."""
     _serve_movable_discovery(monkeypatch)
     monkeypatch.setattr(_MovableAuthorizationServerDiscoveryClient, "refusal_status", 400)
     provider = mcp_oauth_provider("demo", _auto_oauth_mcp_server_config())
 
-    with pytest.raises(OAuthProviderError, match="dynamic client registration failed") as failed:
+    with pytest.raises(OAuthClientRegistrationRefusedError, match="configure a custom OAuth client") as failed:
         await provider.client_config_resolution_async(_runtime_paths(tmp_path))
 
     assert not isinstance(failed.value, OAuthCallbackRefusedError)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status_code", [429, 503], ids=["rate-limited", "unavailable"])
+@pytest.mark.parametrize("status_code", [408, 429, 503], ids=["timeout", "rate-limited", "unavailable"])
 async def test_mcp_oauth_reports_a_failed_moved_callback_registration_as_no_refusal(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1093,10 +1094,10 @@ async def test_mcp_oauth_reports_a_failed_moved_callback_registration_as_no_refu
     monkeypatch.setattr(_MovableAuthorizationServerDiscoveryClient, "refusal_status", status_code)
     moved_paths = _runtime_paths(tmp_path, MINDROOM_PUBLIC_URL="https://acme.mindroom.chat")
 
-    with pytest.raises(OAuthProviderError) as failed:
+    with pytest.raises(OAuthProviderError, match="dynamic client registration failed") as failed:
         await provider.client_config_resolution_async(moved_paths)
 
-    assert not isinstance(failed.value, OAuthCallbackRefusedError)
+    assert type(failed.value) is OAuthProviderError
     assert _stored_mcp_client(moved_paths) == registered
 
 

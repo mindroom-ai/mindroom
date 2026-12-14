@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import math
+import sqlite3
+import threading
 import time
 from contextlib import suppress
 from contextvars import ContextVar
@@ -15,18 +17,23 @@ from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
+from fastapi import FastAPI
+from nio import LocalProtocolError
 from structlog.testing import capture_logs
 
 from mindroom import runtime_shutdown
 from mindroom.api import main as api_main
+from mindroom.api.app_state import ensure_app_state
+from mindroom.approval.manager import get_approval_store, shutdown_approval_manager
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.bot import AgentBot
 from mindroom.bot_runtime_view import BotRuntimeState
 from mindroom.cancellation import (
-    SYNC_RESTART_CANCEL_MSG,
+    _SYNC_RESTART_CANCEL_MSG,
     USER_STOP_CANCEL_MSG,
+    _cancel_message_for_source,
     cancel_failure_reason,
-    cancel_message_for_source,
+    classify_cancel_source,
 )
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig
@@ -36,12 +43,13 @@ from mindroom.config.matrix import MatrixSyncConfig
 from mindroom.config.models import BackgroundToolJobsConfig, ModelConfig
 from mindroom.constants import ROUTER_AGENT_NAME, RuntimePaths
 from mindroom.email_invites import store as email_invite_store
-from mindroom.event_journal.matrix_delivery import RecoveryOutcome
-from mindroom.hooks import HookRegistry, HookRegistryState
+from mindroom.event_journal.matrix_delivery import RecoveryOutcome, StuckDelivery
+from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.integrations import bind_integrations
 from mindroom.journal_dispatch import JournalDispatcher
 from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.health import (
+    get_matrix_ingestion_progress,
     get_matrix_sync_health_snapshot,
     mark_matrix_ingestion_progress,
     mark_matrix_sync_loop_started,
@@ -55,18 +63,18 @@ from mindroom.orchestration import runtime as runtime_helpers
 from mindroom.orchestration.config_updates import ConfigUpdatePlan
 from mindroom.orchestration.entity_fleet import EntityFleet, EntityFleetHooks, EntityStartResults
 from mindroom.orchestration.runtime import (
+    _is_sync_restart_cancel,
+    _log_cancelled_response_source,
     _MatrixSyncStalledError,
     _SyncIteration,
-    classify_cancel_source,
-    is_sync_restart_cancel,
     log_cancelled_response,
-    log_cancelled_response_source,
     matrix_ingestion_grace_seconds,
     matrix_sync_startup_timeout_seconds,
     run_shutdown_step,
     sync_forever_with_restart,
 )
 from mindroom.orchestrator import _MultiAgentOrchestrator
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_turn.inbox import InboxResponses, _InboxResponseOwnership
 from mindroom.runtime_shutdown import (
     CONFIG_RELOAD_SHUTDOWN,
@@ -80,7 +88,9 @@ from mindroom.runtime_shutdown import (
     RuntimeShutdownIntent,
     ShutdownBudget,
 )
+from mindroom.slack.delivery import SlackRuntime
 from mindroom.slack.integration import bound_slack_runtime
+from mindroom.tool_jobs.instances import get_background_runtime
 from tests.bot_helpers import make_test_agent_bot
 from tests.reply_turn_helpers import runner_for
 
@@ -88,22 +98,19 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from mindroom.config.load_attempt import ConfigLoad
+    from mindroom.event_journal.store import EventJournalStore
 from mindroom.config.runtime import validate_config_with_runtime
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    TEST_PASSWORD,
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
-    install_bots,
-    install_personal_room_shutdown_mock,
-    install_runtime_journal_support,
     make_matrix_client_mock,
-    orchestrator_runtime_paths,
-    published_config_load,
     runtime_paths_for,
-    swap_fleet_bot,
     test_runtime_paths,
-    write_config_yaml,
 )
+from tests.support.common import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD
+from tests.support.config_reload import install_bots, orchestrator_runtime_paths, published_config_load, swap_fleet_bot
+from tests.support.plugins import write_config_yaml
+from tests.support.turn_deps import install_runtime_journal_support
+from tests.support.turn_mocks import install_personal_room_shutdown_mock
 
 
 async def _complete_frame(bot: AgentBot, index: int = 0) -> None:
@@ -153,6 +160,25 @@ def _configure_mock_access(
         agent.access = ResponderAccessConfig(members_of_rooms=grants.get(agent_name, []))
 
 
+def _mock_startup_config(*, members_of_rooms: dict[str, list[str]] | None = None) -> MagicMock:
+    """Keep storage selection real while mocking the rest of the startup config."""
+    defaults = Config()
+    config = MagicMock(
+        spec=Config,
+        source_fingerprint=None,
+        background_tool_jobs=BackgroundToolJobsConfig(enabled=False),
+        database=defaults.database,
+        session_storage=defaults.session_storage,
+        workflow_runs=defaults.workflow_runs,
+        agents={"general": MagicMock()},
+        teams={},
+        mcp_servers={},
+        event_journal=MagicMock(),
+    )
+    _configure_mock_access(config, members_of_rooms=members_of_rooms)
+    return config
+
+
 class _FakeBot:
     """Minimal bot stub for watchdog tests."""
 
@@ -163,6 +189,7 @@ class _FakeBot:
         self._last_sync_monotonic: float | None = None
         self._first_sync_done = False
         self.ingestion_quiesced = False
+        self.matrix_session_poisoned = False
         self._durable_ingestion_progress_generation: int | None = None
         self.sync_calls = 0
         self.first_call_cancelled = False
@@ -268,7 +295,7 @@ class _ResponseOwningBot(_FakeBot):
         shutdown_intent: RuntimeShutdownIntent = GENERIC_SHUTDOWN,
     ) -> None:
         await super().prepare_for_sync_shutdown(shutdown_intent=shutdown_intent)
-        cancel_message = cancel_message_for_source(shutdown_intent.cancel_source)
+        cancel_message = _cancel_message_for_source(shutdown_intent.cancel_source)
         active_responses = [task for task in self.response_tasks if not task.done()]
         for task in active_responses:
             if cancel_message is None:
@@ -297,7 +324,7 @@ def _install_deterministic_stalls(
             return
         remaining_stalls -= 1
         watchdog_cancelled_sync.set()
-        sync_task.cancel(msg=SYNC_RESTART_CANCEL_MSG)
+        sync_task.cancel(msg=_SYNC_RESTART_CANCEL_MSG)
         await asyncio.gather(sync_task, return_exceptions=True)
         msg = "Matrix sync loop stalled"
         raise _MatrixSyncStalledError(msg)
@@ -385,6 +412,86 @@ async def test_sync_supervisor_does_not_restart_quiesced_return(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["commit", "external_write", "backoff"])
+async def test_poisoned_sync_stops_retrying(failure: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A commit failure, even between iterations, hands the dead client back to its owner once."""
+    bot = _FakeBot()
+    during_backoff = failure == "backoff"
+    error = sqlite3.OperationalError("disk full") if failure == "commit" else LocalProtocolError("sync unavailable")
+
+    async def fail_sync() -> None:
+        bot.sync_calls += 1
+        bot.matrix_session_poisoned = not during_backoff
+        raise error
+
+    bot.sync_forever = fail_sync
+
+    def retry_delay(*_args: object, **_kwargs: object) -> float:
+        assert during_backoff, "an already poisoned session must not enter retry backoff"
+        asyncio.get_running_loop().call_soon(setattr, bot, "matrix_session_poisoned", True)
+        return 0.0
+
+    monkeypatch.setattr(runtime_helpers, "retry_delay_seconds", retry_delay)
+    notified = MagicMock()
+    with capture_logs() as logs:
+        await sync_forever_with_restart(bot, max_retries=2, on_session_poisoned=notified)
+
+    notified.assert_called_once_with(bot)
+    assert bot.sync_calls == 1
+    assert bot.prepare_for_sync_shutdown_calls == 0
+    assert bot.membership_invalidations == (["sync_failure"] if during_backoff else []) + ["session_poisoned"]
+    restart = next(log for log in logs if log.get("restart_reason_category") == "session_poisoned")
+    assert (restart["event"], restart["resulting_action"], restart["will_retry"], restart["retry_count"]) == (
+        "matrix_sync_transport_restart",
+        "stop_runtime",
+        False,
+        int(during_backoff),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shutdown", ["stop", "quiesce", "cancel"])
+async def test_shutdown_wins_over_poisoned_sync(shutdown: str) -> None:
+    """A simultaneous poisoned session cannot request a runtime failure during intentional shutdown."""
+    bot = _FakeBot()
+    notified = MagicMock()
+
+    async def finish_sync() -> None:
+        bot.matrix_session_poisoned = True
+        if shutdown == "cancel":
+            raise asyncio.CancelledError
+        bot.running = shutdown != "stop"
+        bot.ingestion_quiesced = shutdown == "quiesce"
+        msg = "disk full"
+        raise sqlite3.OperationalError(msg)
+
+    bot.sync_forever = finish_sync
+    await sync_forever_with_restart(bot, on_session_poisoned=notified)
+    notified.assert_not_called()
+    assert "session_poisoned" not in bot.membership_invalidations
+
+
+@pytest.mark.asyncio
+async def test_bot_stop_does_not_rethrow_a_completed_journal_lane_failure(tmp_path: Path) -> None:
+    """A stop retry can finish after the first stop reports a faulted journal lane."""
+    account = AgentMatrixUser("test_agent", "@test_agent:localhost", "Test Agent", password=TEST_PASSWORD)
+    bot = make_test_agent_bot(account, runtime_paths=test_runtime_paths(tmp_path), config=Config(), rooms=[])
+
+    async def disk_full() -> None:
+        msg = "disk full"
+        raise sqlite3.OperationalError(msg)
+
+    lane = asyncio.create_task(disk_full())
+    await asyncio.wait({lane})
+    worker = bot._journal_dispatcher._worker
+    worker._lanes["!room:localhost"] = lane
+    with pytest.raises(sqlite3.OperationalError, match="disk full"):
+        await bot.stop(shutdown_intent=SYNC_RESTART_SHUTDOWN)
+    assert not worker._lanes
+    await bot.stop(shutdown_intent=SYNC_RESTART_SHUTDOWN)
+
+
+@pytest.mark.asyncio
 async def test_sync_watchdog_waits_for_quiesced_source_commit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -411,7 +518,7 @@ async def test_sync_watchdog_waits_for_quiesced_source_commit(
             raise
         source_committed.set()
 
-    monkeypatch.setattr(runtime_helpers.asyncio, "sleep", request_quiesce_during_poll)
+    monkeypatch.setattr(asyncio, "sleep", request_quiesce_during_poll)
     bot.sync_forever = held_source_commit
     supervisor = asyncio.create_task(sync_forever_with_restart(bot, max_retries=1))
 
@@ -486,7 +593,7 @@ async def test_sync_forever_with_restart_restarts_stalled_sync(monkeypatch: pyte
     await sync_forever_with_restart(bot, max_retries=2)
 
     assert bot.first_call_cancelled is True
-    assert bot.first_call_cancel_args == (SYNC_RESTART_CANCEL_MSG,)
+    assert bot.first_call_cancel_args == (_SYNC_RESTART_CANCEL_MSG,)
     assert bot.sync_calls == 1  # sync_forever called once, then sync_then_stop stopped
     assert bot.prepare_for_sync_shutdown_calls == 1
     assert bot.prepare_for_sync_shutdown_cancel_messages == [None]
@@ -619,7 +726,7 @@ async def test_config_reload_cancellation_keeps_interruption_and_retry_semantics
 
     supervisor = asyncio.create_task(sync_forever_with_restart(bot))
     assert await bot.sync_starts.get() == 1
-    supervisor.cancel(msg=SYNC_RESTART_CANCEL_MSG)
+    supervisor.cancel(msg=_SYNC_RESTART_CANCEL_MSG)
     await supervisor
     assert bot.live_sync_count == 0
     assert bot.in_flight_response_count == 1
@@ -729,6 +836,8 @@ async def test_process_shutdown_fences_matrix_transport_before_response_drain() 
     session_closed = False
 
     class ProbeSession:
+        closed = False
+
         async def request(self, *_args: object, **_kwargs: object) -> object:
             nonlocal request_count
             request_count += 1
@@ -736,6 +845,7 @@ async def test_process_shutdown_fences_matrix_transport_before_response_drain() 
 
         async def close(self) -> None:
             nonlocal session_closed
+            self.closed = True
             session_closed = True
 
     client = MindRoomAsyncClient("https://example.org", "@mindroom_busy:example.org")
@@ -798,6 +908,8 @@ async def test_process_shutdown_preparation_does_not_wait_for_transport_close() 
     coalescing_drained = asyncio.Event()
 
     class BlockingSession:
+        closed = False
+
         async def request(self, *_args: object, **_kwargs: object) -> object:
             message = "fenced shutdown reached the HTTP session"
             raise AssertionError(message)
@@ -805,6 +917,7 @@ async def test_process_shutdown_preparation_does_not_wait_for_transport_close() 
         async def close(self) -> None:
             close_started.set()
             await release_close.wait()
+            self.closed = True
 
     client = MindRoomAsyncClient("https://example.org", "@mindroom_busy:example.org")
     client.client_session = BlockingSession()  # type: ignore[assignment]
@@ -870,12 +983,14 @@ async def test_router_process_shutdown_fences_transport_before_first_await() -> 
     release_router_cleanup = asyncio.Event()
 
     class ProbeSession:
+        closed = False
+
         async def request(self, *_args: object, **_kwargs: object) -> object:
             message = "router send reached the HTTP session before the shutdown fence"
             raise AssertionError(message)
 
         async def close(self) -> None:
-            return
+            self.closed = True
 
     client = MindRoomAsyncClient("https://example.org", "@mindroom_router:example.org")
     client.client_session = ProbeSession()  # type: ignore[assignment]
@@ -1127,7 +1242,7 @@ async def test_sync_forever_with_restart_retries_on_sync_restart_cancel(
             msg = "Matrix sync loop stalled for test_agent"
             await asyncio.sleep(0)
             watchdog_cancelled_sync.set()
-            sync_task.cancel(msg=SYNC_RESTART_CANCEL_MSG)
+            sync_task.cancel(msg=_SYNC_RESTART_CANCEL_MSG)
             with suppress(asyncio.CancelledError):
                 await sync_task
             await asyncio.sleep(0)
@@ -1144,7 +1259,7 @@ async def test_sync_forever_with_restart_retries_on_sync_restart_cancel(
 
     assert watch_calls == 2
     assert bot.first_call_cancelled is True
-    assert bot.first_call_cancel_args == (SYNC_RESTART_CANCEL_MSG,)
+    assert bot.first_call_cancel_args == (_SYNC_RESTART_CANCEL_MSG,)
     assert bot.sync_calls == 1
     assert bot.prepare_for_sync_shutdown_calls == 1
 
@@ -1181,8 +1296,8 @@ async def test_sync_iteration_wait_does_not_block_on_unrelated_sync_cancellation
 @pytest.mark.asyncio
 async def test_is_sync_restart_cancel_checks_cancel_message() -> None:
     """The restart helper should only match the dedicated cancel message."""
-    assert is_sync_restart_cancel(asyncio.CancelledError(SYNC_RESTART_CANCEL_MSG)) is True
-    assert is_sync_restart_cancel(asyncio.CancelledError()) is False
+    assert _is_sync_restart_cancel(asyncio.CancelledError(_SYNC_RESTART_CANCEL_MSG)) is True
+    assert _is_sync_restart_cancel(asyncio.CancelledError()) is False
 
 
 @pytest.mark.asyncio
@@ -1194,7 +1309,7 @@ async def test_classify_cancel_source_user_stop() -> None:
 @pytest.mark.asyncio
 async def test_classify_cancel_source_sync_restart() -> None:
     """Sync-restart cancellations should keep their dedicated provenance."""
-    assert classify_cancel_source(asyncio.CancelledError(SYNC_RESTART_CANCEL_MSG)) == "sync_restart"
+    assert classify_cancel_source(asyncio.CancelledError(_SYNC_RESTART_CANCEL_MSG)) == "sync_restart"
 
 
 @pytest.mark.asyncio
@@ -1213,9 +1328,9 @@ async def test_cancel_failure_reason_matches_cancel_source() -> None:
 
 def test_cancel_message_for_source() -> None:
     """Task-cancel sources should map to canonical asyncio cancel messages."""
-    assert cancel_message_for_source("sync_restart") == SYNC_RESTART_CANCEL_MSG
-    assert cancel_message_for_source("user_stop") == USER_STOP_CANCEL_MSG
-    assert cancel_message_for_source(None) is None
+    assert _cancel_message_for_source("sync_restart") == _SYNC_RESTART_CANCEL_MSG
+    assert _cancel_message_for_source("user_stop") == USER_STOP_CANCEL_MSG
+    assert _cancel_message_for_source(None) is None
 
 
 def test_restart_shutdown_carries_sync_restart_provenance() -> None:
@@ -1244,7 +1359,7 @@ def test_orderly_shutdown_preserves_public_stop_reason() -> None:
     ("cancel_error", "expected_method", "expected_message"),
     [
         (asyncio.CancelledError(USER_STOP_CANCEL_MSG), "info", "Response cancelled by user"),
-        (asyncio.CancelledError(SYNC_RESTART_CANCEL_MSG), "info", "Response interrupted by sync restart"),
+        (asyncio.CancelledError(_SYNC_RESTART_CANCEL_MSG), "info", "Response interrupted by sync restart"),
         (asyncio.CancelledError("other"), "warning", "Response interrupted — traceback for diagnosis"),
     ],
 )
@@ -1284,7 +1399,7 @@ def test_log_cancelled_response_source_logs_user_stop_without_traceback() -> Non
     """Resolved user-stop provenance should remain an expected info-level cancellation."""
     logger = MagicMock()
 
-    log_cancelled_response_source(
+    _log_cancelled_response_source(
         logger,
         cancel_source="user_stop",
         message_id="$event",
@@ -1304,7 +1419,7 @@ def test_log_cancelled_response_source_logs_interrupted_with_traceback() -> None
     cancel_error = asyncio.CancelledError("other")
     exc_info = (type(cancel_error), cancel_error, cancel_error.__traceback__)
 
-    log_cancelled_response_source(
+    _log_cancelled_response_source(
         logger,
         cancel_source="interrupted",
         message_id="$event",
@@ -1338,7 +1453,7 @@ async def test_sync_forever_with_restart_preserves_runtime_before_retry_backoff(
         call_count += 1
         if call_count == 1:
             msg = "sync failed once"
-            raise RuntimeError(msg)
+            raise LocalProtocolError(msg)
         bot.running = False
 
     async def prepare_for_sync_shutdown(**_kwargs: object) -> None:
@@ -1547,7 +1662,7 @@ async def test_watchdog_reports_sustained_stalls_during_startup_grace(
     reset_matrix_sync_health()
     try:
         await asyncio.sleep(0)
-        monkeypatch.setattr(runtime_helpers.asyncio, "sleep", advance_before_poll)
+        monkeypatch.setattr(asyncio, "sleep", advance_before_poll)
         with capture_logs(processors=[record_log]) as logs:
             await _SyncIteration._watch(bot, sync_task, watchdog_cancelled_sync)
         assert report_times == expected_report_times
@@ -1600,9 +1715,9 @@ async def test_watchdog_defers_while_owned_ingestion_commits_progress(
     watchdog_cancelled_sync = asyncio.Event()
     try:
         await asyncio.sleep(0)
-        monkeypatch.setattr(runtime_helpers.asyncio, "sleep", commit_before_watchdog_poll)
+        monkeypatch.setattr(asyncio, "sleep", commit_before_watchdog_poll)
         await _SyncIteration._watch(bot, sync_task, watchdog_cancelled_sync)
-        progress = runtime_helpers.get_matrix_ingestion_progress(bot.agent_name)
+        progress = get_matrix_ingestion_progress(bot.agent_name)
         assert progress is not None
         assert progress.started_monotonic == 100.01
         assert progress.advanced_monotonic == 100.10
@@ -1735,7 +1850,7 @@ async def test_sync_iteration_cancel_preserves_restart_shutdown_source() -> None
 
     await _SyncIteration(bot=bot, sync_task=task, watchdog_task=None).cancel(shutdown_intent=SYNC_RESTART_SHUTDOWN)
 
-    assert cancel_args == [(SYNC_RESTART_CANCEL_MSG,)]
+    assert cancel_args == [(_SYNC_RESTART_CANCEL_MSG,)]
 
 
 @pytest.mark.asyncio
@@ -1769,15 +1884,19 @@ async def test_delivery_recovery_asks_the_outbox_on_every_sync_response(
     """
     bot = _durable_response_bot(tmp_path)
     bot._first_sync_done = False
+    busy = StuckDelivery("busy", "$live", DeliveryStage.FINAL, "!room:localhost")
+    stuck = StuckDelivery("recovery_exception", "$answer", DeliveryStage.FINAL, "!room:localhost")
     outcomes = [
         RuntimeError("the first pass never reported"),
-        RecoveryOutcome(recovered=0, failed=1),
-        RecoveryOutcome(recovered=1, failed=0),
-        RecoveryOutcome(recovered=0, failed=0),
+        RecoveryOutcome(recovered=0, unsent=(busy,)),
+        RecoveryOutcome(recovered=0, unsent=(busy, stuck)),
+        RecoveryOutcome(recovered=1),
+        RecoveryOutcome(recovered=0),
     ]
     recover = AsyncMock(side_effect=outcomes)
 
     with (
+        capture_logs() as logs,
         patch.object(bot, "_delivery_gateway", new=SimpleNamespace(recover_deliveries=recover)),
         patch("mindroom.bot._DELIVERY_RECOVERY_RETRY_INITIAL_DELAY_SECONDS", 0.0),
         patch("mindroom.bot._DELIVERY_RECOVERY_RETRY_MAX_DELAY_SECONDS", 0.0),
@@ -1792,6 +1911,12 @@ async def test_delivery_recovery_asks_the_outbox_on_every_sync_response(
         assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=bot._runtime_view)
 
     assert recover.await_count == len(outcomes)
+    (warning,) = [log for log in logs if log["event"] == "Deliveries still unsent after recovery"]
+    assert warning["log_level"] == "warning"
+    assert warning["deliveries"] == 1
+    assert warning["stuck"] == [
+        {"delivery_id": "$answer", "stage": "final", "room_id": "!room:localhost", "reason": "recovery_exception"},
+    ]
 
 
 @pytest.mark.asyncio
@@ -1829,7 +1954,7 @@ async def test_delivery_recovery_drops_sync_request_context_before_transport(tmp
 
     async def recover_deliveries() -> RecoveryOutcome:
         observed.append(receive_generation.get())
-        return RecoveryOutcome(recovered=0, failed=0)
+        return RecoveryOutcome(recovered=0)
 
     token = receive_generation.set("retired-receive-generation")
     try:
@@ -1855,7 +1980,7 @@ async def test_sync_response_returns_while_delivery_recovery_waits_for_the_next_
     async def recover_deliveries() -> RecoveryOutcome:
         recovery_started.set()
         await next_response_started.wait()
-        return RecoveryOutcome(recovered=0, failed=0)
+        return RecoveryOutcome(recovered=0)
 
     async def drive_responses() -> None:
         await _complete_frame(bot)
@@ -1903,7 +2028,7 @@ async def test_delivery_recovery_coalesces_sync_wakes_without_overlapping_passes
                 await allow_first_pass_finish.wait()
             else:
                 second_pass_started.set()
-            return RecoveryOutcome(recovered=0, failed=0)
+            return RecoveryOutcome(recovered=0)
         finally:
             active_count -= 1
 
@@ -2236,7 +2361,8 @@ def fleet_sync(monkeypatch: pytest.MonkeyPatch) -> _FleetSyncLog:
     """Replace the fleet's Matrix sync loop with one that idles until cancelled and records its cancellation."""
     log = _FleetSyncLog()
 
-    async def idle_sync(bot: AgentBot) -> None:
+    async def idle_sync(bot: AgentBot, *, on_session_poisoned: object = None) -> None:
+        del on_session_poisoned
         log.events.append(f"sync:{bot.agent_name}")
         task = asyncio.current_task()
         assert task is not None
@@ -2376,18 +2502,12 @@ async def test_orchestrator_initialize_registers_router_and_agents_with_the_flee
 
 
 @pytest.mark.asyncio
-async def test_start_runtime_waits_for_shutdown_after_initial_sync_generation_exits(tmp_path: Path) -> None:
+async def test_start_runtime_waits_for_shutdown_after_initial_sync_generation_exits(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+) -> None:
     """A hot-reload restart of the first sync task generation must not end the service."""
-    config = MagicMock(
-        spec=Config,
-        source_fingerprint=None,
-        background_tool_jobs=BackgroundToolJobsConfig(enabled=False),
-    )
-    config.agents = {"general": MagicMock()}
-    _configure_mock_access(config)
-    config.teams = {}
-    config.mcp_servers = {}
-    config.event_journal = MagicMock()
+    config = _mock_startup_config()
     orchestrator = _MultiAgentOrchestrator(runtime_paths=orchestrator_runtime_paths(tmp_path), config=config)
 
     router_bot = _shutdown_bot_mock()
@@ -2407,13 +2527,14 @@ async def test_start_runtime_waits_for_shutdown_after_initial_sync_generation_ex
     general_bot.schedule_reply_authorized_call_revocation = MagicMock()
 
     install_bots(orchestrator, {"router": router_bot, "general": general_bot})
-    # The config is a mock, so no Matrix account names the principal that keeps the approval cards.
-    orchestrator._approval_cards = MagicMock(return_value=None)
+    # The mocked config cannot resolve the Matrix account that owns the approval cards.
+    orchestrator._approval_cards = MagicMock(return_value=journal_store.principal("router"))
 
     exited_sync_loops: set[str] = set()
     first_generation_exited = asyncio.Event()
 
-    async def completed_sync_supervisor(bot: AgentBot) -> None:
+    async def completed_sync_supervisor(bot: AgentBot, *, on_session_poisoned: object = None) -> None:
+        del on_session_poisoned
         exited_sync_loops.add(bot.agent_name)
         if exited_sync_loops == {"router", "general"}:
             first_generation_exited.set()
@@ -2427,6 +2548,7 @@ async def test_start_runtime_waits_for_shutdown_after_initial_sync_generation_ex
         ),
         patch.object(orchestrator._rooms, "setup", new=AsyncMock()),
         patch.object(orchestrator, "_sync_runtime_support_services", new=AsyncMock()),
+        patch.object(orchestrator._knowledge_source_watcher, "schedule_chroma_migrations", new=AsyncMock()),
         patch.object(entity_fleet, "sync_forever_with_restart", new=completed_sync_supervisor),
     ):
         runtime_task = asyncio.create_task(orchestrator._start_runtime())
@@ -2449,18 +2571,10 @@ async def test_start_runtime_waits_for_shutdown_after_initial_sync_generation_ex
 @pytest.mark.asyncio
 async def test_start_runtime_publishes_after_every_first_sync_without_waiting_for_room_setup(  # noqa: PLR0915
     tmp_path: Path,
+    journal_store: EventJournalStore,
 ) -> None:
     """Semantic work waits for every started bot's first sync and the grant refresh, not for startup room setup."""
-    config = MagicMock(
-        spec=Config,
-        source_fingerprint=None,
-        background_tool_jobs=BackgroundToolJobsConfig(enabled=False),
-    )
-    config.agents = {"general": MagicMock()}
-    _configure_mock_access(config, members_of_rooms={"general": ["grant"]})
-    config.teams = {}
-    config.mcp_servers = {}
-    config.event_journal = MagicMock()
+    config = _mock_startup_config(members_of_rooms={"general": ["grant"]})
     orchestrator = _MultiAgentOrchestrator(runtime_paths=orchestrator_runtime_paths(tmp_path), config=config)
 
     router_bot = _shutdown_bot_mock()
@@ -2486,8 +2600,8 @@ async def test_start_runtime_publishes_after_every_first_sync_without_waiting_fo
     general_bot.first_sync_complete = False
 
     install_bots(orchestrator, {"router": router_bot, "general": general_bot})
-    # The config is a mock, so no Matrix account names the principal that keeps the approval cards.
-    orchestrator._approval_cards = MagicMock(return_value=None)
+    # The mocked config cannot resolve the Matrix account that owns the approval cards.
+    orchestrator._approval_cards = MagicMock(return_value=journal_store.principal("router"))
 
     setup_started = asyncio.Event()
     setup_can_finish = asyncio.Event()
@@ -2520,6 +2634,7 @@ async def test_start_runtime_publishes_after_every_first_sync_without_waiting_fo
         ),
         patch.object(orchestrator._rooms, "setup", side_effect=blocked_setup),
         patch.object(orchestrator, "_sync_runtime_support_services", new=AsyncMock()),
+        patch.object(orchestrator._knowledge_source_watcher, "schedule_chroma_migrations", new=AsyncMock()),
         patch.object(orchestrator.fleet, "start_sync", side_effect=start_sync),
         patch("mindroom.orchestrator.set_runtime_ready", side_effect=runtime_ready.set),
     ):
@@ -2564,16 +2679,7 @@ def _orchestrator_with_membership_startup_bots(
 ) -> tuple[_MultiAgentOrchestrator, AsyncMock, AsyncMock]:
     """Build the narrow startup runtime used by publication-ordering tests."""
     monkeypatch.setattr("mindroom.orchestration.config_lifecycle._CONFIG_RELOAD_DEBOUNCE_SECONDS", 0.0)
-    config = MagicMock(
-        spec=Config,
-        source_fingerprint=None,
-        background_tool_jobs=BackgroundToolJobsConfig(enabled=False),
-    )
-    config.agents = {"general": MagicMock()}
-    _configure_mock_access(config, members_of_rooms={"general": ["grant"]})
-    config.teams = {}
-    config.mcp_servers = {}
-    config.event_journal = MagicMock()
+    config = _mock_startup_config(members_of_rooms={"general": ["grant"]})
     orchestrator = _MultiAgentOrchestrator(runtime_paths=orchestrator_runtime_paths(tmp_path), config=config)
     router_bot = _shutdown_bot_mock()
     router_bot.agent_name = "router"
@@ -2596,14 +2702,15 @@ def _orchestrator_with_membership_startup_bots(
 @pytest.mark.asyncio
 async def test_a_reload_during_startups_first_sync_wait_applies_without_reopening_admission(  # noqa: PLR0915
     tmp_path: Path,
+    journal_store: EventJournalStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Startup's wait holds no apply lock, so a reload applies during it; admission stays closed until startup publishes."""
     orchestrator, router_bot, general_bot = _orchestrator_with_membership_startup_bots(tmp_path, monkeypatch)
     router_bot.first_sync_complete = False
     general_bot.first_sync_complete = False
-    # The config is a mock, so no Matrix account names the principal that keeps the approval cards.
-    orchestrator._approval_cards = MagicMock(return_value=None)
+    # The mocked config cannot resolve the Matrix account that owns the approval cards.
+    orchestrator._approval_cards = MagicMock(return_value=journal_store.principal("router"))
     # Normal initialization completes the passive scan before runtime startup.
     await orchestrator._tool_job_runtime.initialize()
 
@@ -2611,8 +2718,9 @@ async def test_a_reload_during_startups_first_sync_wait_applies_without_reopenin
     setup_can_finish = asyncio.Event()
     router_sync_started = asyncio.Event()
     runtime_ready = asyncio.Event()
+    loop = asyncio.get_running_loop()
     reload_started = asyncio.Event()
-    reload_can_finish = asyncio.Event()
+    reload_can_finish = threading.Event()
 
     async def blocked_setup(_: list[object]) -> None:
         setup_started.set()
@@ -2622,9 +2730,9 @@ async def test_a_reload_during_startups_first_sync_wait_applies_without_reopenin
         if any(bot.agent_name == ROUTER_AGENT_NAME for bot in bots):
             router_sync_started.set()
 
-    async def blocked_config_load(*_args: object, **_kwargs: object) -> ConfigLoad:
-        reload_started.set()
-        await reload_can_finish.wait()
+    def blocked_config_load() -> ConfigLoad:
+        loop.call_soon_threadsafe(reload_started.set)
+        assert reload_can_finish.wait(timeout=SETTLE_TIMEOUT_SECONDS)
         return published_config_load(orchestrator.config)
 
     with (
@@ -2636,8 +2744,9 @@ async def test_a_reload_during_startups_first_sync_wait_applies_without_reopenin
         ),
         patch.object(orchestrator._rooms, "setup", side_effect=blocked_setup),
         patch.object(orchestrator, "_sync_runtime_support_services", new=AsyncMock()),
+        patch.object(orchestrator._knowledge_source_watcher, "schedule_chroma_migrations", new=AsyncMock()),
         patch.object(orchestrator.fleet, "start_sync", side_effect=start_sync),
-        patch("mindroom.orchestration.config_lifecycle.asyncio.to_thread", side_effect=blocked_config_load),
+        patch.object(orchestrator.config_reload, "load_config", new=blocked_config_load),
         patch("mindroom.orchestrator.set_runtime_ready", side_effect=runtime_ready.set),
     ):
         runtime_task = asyncio.create_task(orchestrator._start_runtime())
@@ -3030,7 +3139,12 @@ async def test_reload_replaces_restarted_entities_when_one_reply_outlives_the_dr
     await fleet_sync.wait_started(*old_bots)
     created_configs: dict[str, Config] = {}
 
-    def make_bot(entity_name: str, agent_user: AgentMatrixUser, owner: _MultiAgentOrchestrator) -> AsyncMock:
+    def make_bot(
+        entity_name: str,
+        agent_user: AgentMatrixUser,
+        owner: _MultiAgentOrchestrator,
+        **_kwargs: object,
+    ) -> AsyncMock:
         bot = _fleet_bot(entity_name)
         bot.matrix_id = agent_user.matrix_id
         # A new bot reads its config from the runtime, which must already hold the reload's config.
@@ -3071,7 +3185,7 @@ async def test_reload_replaces_restarted_entities_when_one_reply_outlives_the_dr
         assert fleet_sync.events.count(f"sync:{entity_name}") == 2
     assert orchestrator.agent_bots[ROUTER_AGENT_NAME] is old_bots[ROUTER_AGENT_NAME]
     assert fleet_sync.events.count(f"sync:{ROUTER_AGENT_NAME}") == 1
-    assert reload_cancellations == {"general": (SYNC_RESTART_CANCEL_MSG,), "coach": (SYNC_RESTART_CANCEL_MSG,)}
+    assert reload_cancellations == {"general": (_SYNC_RESTART_CANCEL_MSG,), "coach": (_SYNC_RESTART_CANCEL_MSG,)}
 
 
 @pytest.mark.asyncio
@@ -3176,6 +3290,59 @@ async def test_orchestrator_stop_cancels_all_tasks(tmp_path: Path, fleet_sync: _
 
 
 @pytest.mark.asyncio
+async def test_stop_fences_runtime_publication_from_late_startup_room_setup(tmp_path: Path) -> None:
+    """Detached startup cannot republish integrations, approvals, or job support during shutdown."""
+    app = FastAPI()
+    ensure_app_state(app)
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=orchestrator_runtime_paths(tmp_path), config=Config())
+    orchestrator.running = True
+    setup_entered = asyncio.Event()
+    finish_setup = asyncio.Event()
+    drained_slack_runtimes: list[SlackRuntime] = []
+    jobs_republished = False
+
+    async def hold_room_setup(_bots: list[AgentBot]) -> None:
+        setup_entered.set()
+        await finish_setup.wait()
+
+    async def drain(_timeout: float, *, owner: object, **_kwargs: object) -> None:
+        nonlocal jobs_republished
+        if isinstance(owner, SlackRuntime):
+            drained_slack_runtimes.append(owner)
+        if owner is orchestrator._mcp_catalog_change_task_owner:
+            # Approval shutdown and job quiescing are complete. Let any uncancelled startup resume now.
+            finish_setup.set()
+            await asyncio.wait_for(asyncio.gather(setup, return_exceptions=True), SETTLE_TIMEOUT_SECONDS)
+            jobs_republished = get_background_runtime(orchestrator.runtime_paths) is not None
+
+    with (
+        patch.object(api_main, "app", app),
+        patch.object(orchestrator._rooms, "setup", new=AsyncMock(side_effect=hold_room_setup)),
+        patch("mindroom.orchestrator.wait_for_background_tasks", new=drain),
+    ):
+        orchestrator._bind_integrations()
+        original_runtime = bound_slack_runtime(app)
+        assert original_runtime is not None
+        orchestrator._configure_approval_store_transport()
+        assert get_approval_store() is not None
+        bot = MagicMock(spec=AgentBot, running=True, first_sync_complete=True)
+        orchestrator._startup_maintenance.start([bot], orchestrator.config)
+        setup = orchestrator._startup_maintenance.task
+        assert setup is not None
+        try:
+            await asyncio.wait_for(setup_entered.wait(), SETTLE_TIMEOUT_SECONDS)
+            await orchestrator.stop()
+            assert bound_slack_runtime(app) is None
+            assert get_approval_store() is None
+            assert not jobs_republished
+            assert setup.cancelled()
+            assert drained_slack_runtimes == [original_runtime]
+        finally:
+            await orchestrator._startup_maintenance.cancel()
+            await shutdown_approval_manager()
+
+
+@pytest.mark.asyncio
 async def test_shutdown_step_logs_the_exact_incomplete_phase() -> None:
     """A stuck shutdown await leaves a non-sensitive exact phase boundary."""
     entered = asyncio.Event()
@@ -3227,7 +3394,8 @@ async def test_orchestrator_stop_prioritizes_quiesce_failure_after_cleanup_failu
     sync_started = asyncio.Event()
     sync_cancelled = asyncio.Event()
 
-    async def sync_failing_on_cancel(_bot: AgentBot) -> None:
+    async def sync_failing_on_cancel(_bot: AgentBot, *, on_session_poisoned: object = None) -> None:
+        del on_session_poisoned
         sync_started.set()
         try:
             await asyncio.Event().wait()

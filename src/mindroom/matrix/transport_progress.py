@@ -28,18 +28,20 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, cast
 
-from mindroom.constants import (
+from mindroom.event_journal.projection import replacement_target, visible_content
+from mindroom.matrix_content_keys import (
     STREAM_STATUS_KEY,
     STREAM_STATUS_PENDING,
     STREAM_STATUS_STREAMING,
     UNFINISHED_REPLY_STATUSES,
 )
-from mindroom.event_journal import replacement_target, visible_content
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from mindroom.event_journal import ProjectedEvent
+    from mindroom.event_journal.projection import ProjectedEvent
+
+__all__ = ["is_transport_progress_revision", "is_transport_progress_source", "is_unfinished_reply"]
 
 # The only two statuses that promise another revision is coming. Everything
 # else is the last thing this message will ever say, including the three ways a

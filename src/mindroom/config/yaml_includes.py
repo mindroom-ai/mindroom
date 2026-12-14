@@ -37,6 +37,17 @@ from yaml.tokens import DirectiveToken, DocumentStartToken, TagToken
 
 from mindroom.yaml_io import SafeLoader
 
+__all__ = [
+    "ConfigIncludeError",
+    "ConfigRootTypeError",
+    "attach_partial_source_files",
+    "load_yaml_config_source",
+    "load_yaml_config_source_with_digests",
+    "partial_source_files",
+    "partial_source_uses_includes",
+    "source_files_fingerprint",
+]
+
 _YAML_SUFFIXES = (".yaml", ".yml")
 
 
@@ -44,7 +55,15 @@ class ConfigIncludeError(yaml.YAMLError):
     """User-facing error raised when resolving config ``!include`` tags fails."""
 
 
-class _IncludeLoader(SafeLoader):  # ty: ignore[unsupported-base] - both safe loader variants have the same interface
+class ConfigRootTypeError(ConfigIncludeError):
+    """User-facing error when the top-level config YAML document is not a mapping."""
+
+    def __init__(self, message: str, *, tree_fingerprint: str) -> None:
+        super().__init__(message)
+        self.tree_fingerprint = tree_fingerprint
+
+
+class _IncludeLoader(SafeLoader):
     """SafeLoader that resolves include tags relative to the file being parsed."""
 
     def __init__(
@@ -451,7 +470,14 @@ def load_yaml_config_source_with_digests(
     except (yaml.YAMLError, OSError, UnicodeError) as exc:
         attach_partial_source_files(exc, frozenset(files_read))
         raise
-    return cast("dict[str, Any]", data or {}), files_read, uses_includes
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        msg = f"Configuration root in '{top.name}' must be a YAML mapping, got {type(data).__name__}"
+        exc = ConfigRootTypeError(msg, tree_fingerprint=source_files_fingerprint(top, files_read))
+        attach_partial_source_files(exc, frozenset(files_read), uses_includes=uses_includes)
+        raise exc
+    return data, files_read, uses_includes
 
 
 def load_yaml_config_source(path: Path) -> tuple[dict[str, Any], frozenset[Path]]:

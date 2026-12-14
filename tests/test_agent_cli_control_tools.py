@@ -36,7 +36,7 @@ from mindroom.llm.events import ReportedCall, ToolCallOrigin
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus
 from mindroom.mcp.manager import MCPServerManager
 from mindroom.mcp.toolkit import bind_mcp_server_manager
-from mindroom.memory import search_agent_memories
+from mindroom.memory.functions import search_agent_memories
 from mindroom.prompts import INTERACTIVE_QUESTION_PROMPT
 from mindroom.response_turn import (
     PausedAnswer,
@@ -60,11 +60,13 @@ from mindroom.tool_system.worker_routing import agent_workspace_root_path
 from mindroom.turn_continuation import continuation_decision_from_tools
 from tests.access_schema_support import with_responder_access
 from tests.approval_continuation_helpers import answered_calls, approval_continuation
-from tests.conftest import bind_runtime_paths, live_turn_tools_for_test, seed_session_row
 from tests.delegation_helpers import ScriptedAgents, _delegate_runtime_context, _runtime_paths, registered_report_tool
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
 from tests.minimal_agent_fixtures import cli_window, run_bash_batch, settled_receipt
+from tests.runtime_fixture_helpers import bind_runtime_paths
+from tests.support.sessions import seed_session_row
+from tests.support.turn_inputs import live_turn_tools_for_test
 from tests.test_agent_tool_calls import _catalog, _toolkit
 from tests.test_compact_context import _make_config
 from tests.turn_model_helpers import turn_model
@@ -310,9 +312,9 @@ async def test_hidden_delegation_uses_native_child_owner(
         delegation_depth=depth,
     )
     call_id = uuid4()
-    async with owner._window("bash-parent"):
+    async with owner._window("bash-parent") as window:
         await owner.operation(
-            window="bash-parent",
+            window=window,
             operation=ToolCallOperation(
                 operation="tools.call",
                 call_id=call_id,
@@ -326,7 +328,9 @@ async def test_hidden_delegation_uses_native_child_owner(
     assert receipt["status"] == ("completed" if allowed else "failed"), receipt
     assert len(children) == int(allowed)
     if allowed:
-        assert receipt["outcome"].startswith("child done\n\nDelegation")
+        delivery = json.loads(receipt["outcome"])
+        assert delivery["result"] == "child done"
+        assert delivery["receipt"].startswith("Delegation ")
         child = children[0]
         assert child.model_name == (model or "default")
         assert child.parent_tool_call_id == str(call_id)
@@ -339,9 +343,9 @@ async def test_hidden_delegation_uses_native_child_owner(
         assert saved is not None
         assert saved.requirements == []
         followup_id = uuid4()
-        async with owner._window("bash-followup"):
+        async with owner._window("bash-followup") as window:
             await owner.operation(
-                window="bash-followup",
+                window=window,
                 operation=ToolCallOperation(
                     operation="tools.call",
                     call_id=followup_id,
@@ -426,9 +430,9 @@ async def test_hidden_delegation_never_inherits_an_approval_under_a_reused_call_
         assert parent == "bash-parent"
 
     monkeypatch.setattr(owner.checkpoint, "persist_approval", checkpoint)
-    async with owner._window("bash-parent"):
+    async with owner._window("bash-parent") as window:
         await owner.operation(
-            window="bash-parent",
+            window=window,
             operation=ToolCallOperation(
                 operation="tools.call",
                 call_id=call_id,
@@ -506,10 +510,10 @@ async def test_a_cancel_while_a_delegation_awaits_approval_is_deferred(tmp_path,
         )
 
     first_id, second_id = uuid4(), uuid4()
-    async with asyncio.timeout(30), owner._window("bash-parent"):
-        await owner.operation(window="bash-parent", operation=delegation(first_id, "cancelled task"))
+    async with asyncio.timeout(30), owner._window("bash-parent") as window:
+        await owner.operation(window=window, operation=delegation(first_id, "cancelled task"))
         await asking.wait()
-        await owner.operation(window="bash-parent", operation=delegation(second_id, "sibling task"))
+        await owner.operation(window=window, operation=delegation(second_id, "sibling task"))
         deferred = await owner.cancel_call(str(first_id))
         assert deferred["status"] not in {"cancelled", "failed", "completed"}
         release.set()
@@ -556,9 +560,9 @@ async def test_a_delegated_child_never_reports_on_its_delegate_call_receipt(tmp_
         run_child=child_response,
     )
     call_id = uuid4()
-    async with owner._window("bash-parent"):
+    async with owner._window("bash-parent") as window:
         await owner.operation(
-            window="bash-parent",
+            window=window,
             operation=ToolCallOperation(
                 operation="tools.call",
                 call_id=call_id,
@@ -623,7 +627,7 @@ async def test_hidden_child_pause_reuses_native_resume(tmp_path, monkeypatch, mo
             approval_ids.extend(str(tool.tool_call_id) for tool in paused.tools)
             if mode == "control":
                 switched = await owner.operation(
-                    window="bash-parent",
+                    window=next(iter(owner._windows)),
                     operation=ToolCallOperation(
                         operation="tools.call",
                         call_id=uuid4(),
@@ -679,19 +683,24 @@ async def test_hidden_child_pause_reuses_native_resume(tmp_path, monkeypatch, mo
             events = [event async for event in execute_agent_tool_call(binding, str(call_id), arguments)]
             requirement = next(event.requirement for event in events if isinstance(event, AgentToolCallWaiting))
             with tool_runtime_context(catalog.runtime_context):
-                paused = await advance_cli_delegation(
-                    binding,
-                    requirement,
-                    parent_bash_call_id="bash-parent",
-                    delegation_depth=0,
-                    refresh_scheduler=None,
-                    approval_calls=None,
-                    on_event=lambda _event: None,
-                    run_child=child_response,
-                )
+                for _ in range(2):
+                    paused = await advance_cli_delegation(
+                        binding,
+                        requirement,
+                        parent_bash_call_id="bash-parent",
+                        delegation_depth=0,
+                        refresh_scheduler=None,
+                        approval_calls=None,
+                        on_event=lambda _event: None,
+                        run_child=child_response,
+                    )
             assert isinstance(paused, PausedAttempt)
             assert paused.cli_call is not None
+            assert paused.toolkit_owners == {("code", "write_report"): "report"}
             assert paused.runtime_model_name == "parent-model"
+            pause_id = requirement.tool_execution.pause_id
+            assert pause_id is not None
+            assert CliApprovalCall.from_dict(paused.cli_call).delegation_pause_id == pause_id
             approved = [
                 RunRequirement(replace(waiting.tool_execution, confirmed=True)) for waiting in paused.requirements
             ]
@@ -750,7 +759,6 @@ async def test_hidden_child_pause_reuses_native_resume(tmp_path, monkeypatch, mo
                     ),
                     runtime_context=runtime,
                     tool_trace_collector=[],
-                    refresh_scheduler=None,
                     authorize=authorize_binding,
                     run_child=child_response,
                     progress=None,
@@ -781,9 +789,9 @@ async def test_hidden_child_pause_reuses_native_resume(tmp_path, monkeypatch, mo
         else:
 
             async def run_window():
-                async with owner._window("bash-parent"):
+                async with owner._window("bash-parent") as window:
                     await owner.operation(
-                        window="bash-parent",
+                        window=window,
                         operation=ToolCallOperation(
                             operation="tools.call",
                             call_id=call_id,
@@ -901,9 +909,9 @@ async def test_hidden_unsupported_requirement_never_runs_body(tmp_path) -> None:
     catalog = await _catalog(tmp_path, [_flagged("tools", unsupported, gate=ToolGate.DELEGATION)])
     owner = _owner(catalog)
     with pytest.raises(ExceptionGroup) as error:
-        async with owner._window("bash-parent"):
+        async with owner._window("bash-parent") as window:
             await owner.operation(
-                window="bash-parent",
+                window=window,
                 operation=ToolCallOperation(
                     operation="tools.call",
                     call_id=uuid4(),
@@ -958,8 +966,8 @@ async def test_generated_skills_and_deferred_upstream_mcp_keep_live_catalog(tmp_
     skill = Skill(
         name="local-guide",
         description="Local guide",
-        instructions="Use the original session.",
-        source_path=skill_dir / "SKILL.md",
+        content="Use the original session.",
+        source_path=skill_dir,
     )
     skills = adapt_toolkit(SkillsToolkit({skill.name: skill}, workspace_roots={}))
     catalog = await _catalog(tmp_path, [skills], owners={})
@@ -969,7 +977,7 @@ async def test_generated_skills_and_deferred_upstream_mcp_keep_live_catalog(tmp_
         async for event in execute_agent_tool_call(
             binding,
             "skill-read",
-            {"action": "instructions", "name": "local-guide"},
+            {"name": "local-guide"},
         )
     ]
     assert "Use the original session." in events[-1].call.result
@@ -1011,10 +1019,11 @@ async def test_interactive_context_renders_native_question(tmp_path) -> None:
     """The interactive guidance minimal mode reads through the CLI produces questions the reply renders natively."""
     catalog = await _catalog(tmp_path, [])
     owner = _owner(catalog, context={"interactive": INTERACTIVE_QUESTION_PROMPT})
-    guidance = await owner.operation(
-        window=None,
-        operation=ContextReadOperation(operation="context.read", name="interactive"),
-    )
+    async with owner._window("interactive") as window:
+        guidance = await owner.operation(
+            window=window,
+            operation=ContextReadOperation(operation="context.read", name="interactive"),
+        )
     question = "```interactive" + guidance["text"].split("```interactive", 1)[1].split("```", 1)[0] + "```"
     rendered = parse_and_format_interactive(question, extract_mapping=True)
     assert "Fast and automated" in rendered.formatted_text
@@ -1046,9 +1055,9 @@ async def test_control_fences_deferred_materialization_waiting_for_catalog(tmp_p
 
     catalog.add_deferred(DeferredAgentToolkit("late", "Deferred", materialize))
     owner = _owner(catalog)
-    async with owner._window("bash-parent"):
+    async with owner._window("bash-parent") as window:
         switch_call = await owner.operation(
-            window="bash-parent",
+            window=window,
             operation=ToolCallOperation(
                 operation="tools.call",
                 call_id=uuid4(),
@@ -1059,12 +1068,12 @@ async def test_control_fences_deferred_materialization_waiting_for_catalog(tmp_p
         await entered.wait()
         describe = asyncio.create_task(
             owner.operation(
-                window="bash-parent",
+                window=window,
                 operation=ToolDescribeOperation(operation="tools.describe", toolkit="late", function="late"),
             ),
         )
         await owner.operation(
-            window="bash-parent",
+            window=window,
             operation=ToolCallOperation(operation="tools.call", call_id=uuid4(), toolkit="late", function="late"),
         )
         await asyncio.sleep(0)
@@ -1073,7 +1082,7 @@ async def test_control_fences_deferred_materialization_waiting_for_catalog(tmp_p
         # The fence rejects calls from every window, even one whose command is still running.
         with pytest.raises(CliBashWindowRequiredError, match="continuation requires a rebuilt tool catalog"):
             await owner.operation(
-                window="bash-parent",
+                window=window,
                 operation=ToolCallOperation(operation="tools.call", call_id=uuid4(), toolkit="late", function="late"),
             )
     with pytest.raises(ValueError, match="continuation"):

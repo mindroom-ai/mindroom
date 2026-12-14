@@ -17,6 +17,8 @@ from mindroom.tool_system.registration import register_tool_with_metadata
 if TYPE_CHECKING:
     from mindroom.custom_tools.e2b import MindRoomE2BTools
 
+__all__ = ["e2b_tools"]
+
 
 @register_tool_with_metadata(
     name="e2b",

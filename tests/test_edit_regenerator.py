@@ -12,6 +12,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom import reply_lifecycle as rl
+from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.coalescing.batch import tagged_coalesced_prompt
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
@@ -22,24 +23,37 @@ from mindroom.edit_regenerator import EditRegenerator, EditRegeneratorDeps
 from mindroom.entity_resolution import persisted_bot_user_ids
 from mindroom.history.types import HistoryScope
 from mindroom.hooks.ingress import HookIngressPolicy, IngressHookRunner
+from mindroom.matrix.client_visible_messages import RawRoomEventResponse
 from mindroom.matrix.event_info import EventInfo
 from mindroom.message_target import MessageTarget
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.response_sources import Owned, Unclaimed, UnclaimedReason
+from mindroom.run_metadata_keys import ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY
 from mindroom.teams.formation import TeamIntent, TeamMemberStatus, TeamOutcome, TeamResolution, TeamResolutionMember
 from mindroom.teams.spec import TeamMode
+from mindroom.thread_utils import analyze_message_mentions
 from mindroom.timestamp_formatting import format_timestamp_ms
 from mindroom.turn_policy import ResponseAction
-from mindroom.turn_record import SourceEventMetadata, TurnRecord, canonicalize_turn_record
+from mindroom.turn_record import (
+    FixedReply,
+    SourceDisposition,
+    SourceEventMetadata,
+    TurnRecord,
+    canonicalize_turn_record,
+)
 from mindroom.turn_store import TurnStore
-from tests.conftest import make_ingress_facts, make_visible_message, request_envelope
 from tests.identity_helpers import entity_ids
+from tests.response_runner_helpers import _bot
+from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_inputs import make_ingress_facts, request_envelope
+from tests.support.turn_mocks import make_visible_message
 
 if TYPE_CHECKING:
     from collections.abc import Coroutine
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
+    from mindroom.matrix.identity import MatrixID
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.response_runner import ResponseRunner
     from mindroom.response_sources import SourceFate
@@ -59,10 +73,11 @@ RUN_METADATA = {"matrix_event_id": ORIGINAL_EVENT_ID}
 
 @dataclass(frozen=True)
 class _RuntimeStub:
-    """Typed SupportsClientConfig stand-in for direct EditRegenerator tests."""
+    """Typed SupportsClientConfigMemberships stand-in for direct EditRegenerator tests."""
 
     client: nio.AsyncClient | None
     config: Config
+    agent_reply_memberships: AgentReplyMembershipIndex
 
 
 @dataclass
@@ -103,8 +118,8 @@ class _Runner:
     async def generate_response_for_empty_prompt(self, request: ResponseRequest, **kwargs: object) -> SourceFate:
         return await self._claimed(self.empty_prompt_entry, request, **kwargs)
 
-    async def deliver_team_rejection(self, request: ResponseRequest, **kwargs: object) -> SourceFate:
-        return await self._claimed(self.rejection_entry, request, **kwargs)
+    async def deliver_fixed_reply(self, request: ResponseRequest, reply: object) -> SourceFate:
+        return await self._claimed(self.rejection_entry, request, reply=reply)
 
     @property
     def inbox(self) -> _Runner:
@@ -314,7 +329,11 @@ def _harness(
 
     regenerator = EditRegenerator(
         EditRegeneratorDeps(
-            runtime=_RuntimeStub(client=AsyncMock(spec=nio.AsyncClient), config=config),
+            runtime=_RuntimeStub(
+                client=AsyncMock(spec=nio.AsyncClient),
+                config=config,
+                agent_reply_memberships=AgentReplyMembershipIndex(),
+            ),
             runtime_paths=runtime_paths,
             agent_name=AGENT_NAME,
             resolver=resolver,
@@ -405,6 +424,81 @@ async def test_simple_edit_regenerates_and_records_new_response(tmp_path: Path) 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("before", "prior", "after", "expected"),
+    [
+        ("inspect", None, "/goal inspect", SourceDisposition.GOAL),
+        ("/goal", SourceDisposition.GOAL_USAGE, "!goal inspect", SourceDisposition.GOAL),
+        ("/goal", SourceDisposition.GOAL_USAGE, "inspect", None),
+        ("/goal inspect", SourceDisposition.GOAL, "inspect normally", None),
+        ("inspect", None, "/goal", SourceDisposition.GOAL_USAGE),
+    ],
+)
+async def test_edit_of_a_lone_routed_source_replaces_its_disposition(
+    tmp_path: Path,
+    before: str,
+    prior: SourceDisposition | None,
+    after: str,
+    expected: SourceDisposition | None,
+) -> None:
+    """Regeneration uses the human's current revision, not the original routed disposition."""
+    route = "$route:example.org"
+    record = _turn_record(
+        source_event_ids=(route,),
+        discovery_event_ids=(ORIGINAL_EVENT_ID,),
+        source_event_prompts={route: before},
+        source_event_metadata={route: SourceEventMetadata(sender=USER_ID, discovery_event_id=ORIGINAL_EVENT_ID)},
+    )
+    record = replace(record, source_dispositions={route: prior} if prior is not None else None)
+    harness = _harness(tmp_path, turn_record=record)
+    event, event_info = _edit_event(new_body=after)
+    facts = replace(
+        make_ingress_facts(event.sender, source_kind=EDIT_SOURCE_KIND, requester_user_id=USER_ID),
+        physical_sender_is_human=True,
+    )
+
+    await harness.regenerator.handle_message_edit(harness.room, event, event_info, facts)
+    await asyncio.gather(*harness.regenerations)
+
+    call = harness.generate_response.await_args
+    assert call is not None
+    request = call.args[0]
+    assert request.disposition is expected
+    assert request.prompt == after
+    assert harness.turn_store.record_edit.call_args.kwargs["prompt"] == after
+    assert harness.turn_store.record_edit.call_args.kwargs["disposition"] is expected
+
+
+_ABSENT_RESEARCH_NOTE = "Research was mentioned but is not in this room and cannot see this message."
+
+
+def _register_absent_research(harness: _Harness) -> MatrixID:
+    harness.config.agents["research"] = AgentConfig(display_name="Research")
+    harness.room.members_synced = True
+    return entity_ids(harness.config, harness.runtime_paths)["research"]
+
+
+@pytest.mark.asyncio
+async def test_edit_regeneration_keeps_current_absent_mention_context(tmp_path: Path) -> None:
+    """An edited mention contributes a transient model note to the regenerated answer."""
+    harness = _harness(tmp_path, turn_record=_turn_record())
+    research = _register_absent_research(harness)
+    event, event_info = _edit_event(new_body="Would @research have an answer?")
+    analysis = analyze_message_mentions(event.source, None, harness.config, harness.runtime_paths, room=harness.room)
+    assert analysis.unjoined_mentioned_agents == [research]
+    harness.context.unjoined_mentioned_agents = analysis.unjoined_mentioned_agents
+
+    await _handle_edit(harness, event, event_info)
+
+    call = harness.generate_response.await_args
+    assert call is not None
+    [note] = call.args[0].transient_enrichment_items
+    assert note.key == ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY
+    assert note.text == _ABSENT_RESEARCH_NOTE
+    assert not note.persist
+
+
+@pytest.mark.asyncio
 async def test_an_edit_prunes_the_history_it_replaces_only_once_its_reply_is_claimed(tmp_path: Path) -> None:
     """Source gates prune nothing; the claim of the reply does, once, so a refused claim leaves history whole."""
     record = _turn_record()
@@ -489,6 +583,65 @@ async def test_coalesced_edit_rebuilds_combined_prompt(tmp_path: Path) -> None:
         first_event_id: "edited first message",
         second_event_id: "second message",
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["thread-history", "room-event", "missing-event"])
+async def test_coalesced_edit_keeps_an_unedited_siblings_absent_mention(
+    tmp_path: Path,
+    source: str,
+) -> None:
+    """Use mentions from readable siblings, not guesses based on their recorded text."""
+    first, last = "$first", "$last"
+    sibling_body = "@research compare the figures" if source == "missing-event" else "Ask Build Engineer"
+    record = _turn_record(
+        source_event_ids=(first, last),
+        source_event_prompts={first: sibling_body, last: "Use June"},
+        source_event_metadata=_source_metadata(first, last),
+        thread_id=THREAD_ID if source == "thread-history" else None,
+    )
+    harness = _harness(tmp_path, turn_record=record)
+    research = _register_absent_research(harness)
+    mention_content: dict[str, object] = {
+        "body": sibling_body,
+        "msgtype": "m.text",
+        "m.mentions": {"user_ids": [research.full_id]},
+    }
+    if source == "thread-history":
+        harness.context.thread_history = (
+            make_visible_message(
+                event_id=first,
+                body=sibling_body,
+                content=mention_content,
+            ),
+        )
+    else:
+        harness.context.thread_history = ()
+        client = harness.regenerator.deps.runtime.client
+        assert isinstance(client, AsyncMock)
+        client.access_token = "test-token"  # noqa: S105
+        client._send.return_value = (
+            RawRoomEventResponse.from_dict(
+                {
+                    "type": "m.room.message",
+                    "event_id": first,
+                    "sender": USER_ID,
+                    "origin_server_ts": 1_000_000,
+                    "content": mention_content,
+                },
+                harness.room.room_id,
+            )
+            if source == "room-event"
+            else nio.RoomGetEventError("Deleted", "M_NOT_FOUND")
+        )
+    event, info = _edit_event(original_event_id=last, new_body="Use July instead")
+
+    await _handle_edit(harness, event, info)
+
+    call = harness.generate_response.await_args
+    assert call is not None
+    expected = [] if source == "missing-event" else [_ABSENT_RESEARCH_NOTE]
+    assert [note.text for note in call.args[0].transient_enrichment_items] == expected
 
 
 @pytest.mark.asyncio
@@ -750,6 +903,33 @@ async def test_an_edit_does_not_hold_the_rooms_lane_while_another_reply_holds_th
     harness.generate_response.assert_awaited_once()
     harness.turn_store.record_edit.assert_called_once()
     harness.settle_sources.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_queued_edit_regeneration_shows_the_original_event(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The replacement queues for the response lock, but the badge belongs to the message it edits."""
+    record = _turn_record()
+    harness = _harness(tmp_path, turn_record=record)
+    runner = unwrap_extracted_collaborator(_bot(tmp_path / "runner")._response_runner)
+    monkeypatch.setattr(runner, "_run_locked_turn", AsyncMock(return_value=Owned()))
+    monkeypatch.setattr(harness.runner, "generate_response", runner.generate_response)
+    assert record.conversation_target is not None
+    queue = runner.lifecycle_coordinator._conversation_for(record.conversation_target)
+    event, info = _edit_event()
+
+    queue.begin_response_turn()
+    edit = asyncio.create_task(_handle_edit(harness, event, info))
+    try:
+        async with queue.lock, asyncio.timeout(5):
+            await queue.wait()
+            assert [message.event_id for message in queue.pending_message_snapshot()] == [EDIT_EVENT_ID]
+            assert queue.pending_mid_turn_snapshot() == ({"event_id": ORIGINAL_EVENT_ID, "state": "queued"},)
+    finally:
+        queue.finish_response_turn()
+        await edit
 
 
 @pytest.mark.asyncio
@@ -1307,9 +1487,7 @@ async def test_a_rejected_team_regeneration_shows_why_in_the_reply_it_regenerate
     request = harness.runner.rejection_entry.await_args.args[0]
     assert request.existing_event_id == RESPONSE_EVENT_ID
     assert harness.runner.rejection_entry.await_args.kwargs == {
-        "member_names": [MEMBER_NAME],
-        "team_mode": "coordinate",
-        "rejection_message": "Team 'assistant' cannot answer: member is unavailable.",
+        "reply": FixedReply("Team 'assistant' cannot answer: member is unavailable."),
     }
     # The claimed reply answers the edited text from then on.
     harness.turn_store.record_edit.assert_called_once()
@@ -1334,3 +1512,21 @@ async def test_an_empty_edit_finalizes_its_reply_before_any_team_decision(tmp_pa
     harness.runner.rejection_entry.assert_not_awaited()
     harness.runner.team_entry.assert_not_awaited()
     harness.generate_response.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_direct_edit_preserves_verified_goal_address(tmp_path: Path) -> None:
+    """The same verified pill must be stripped at ingress and when admitting the regenerated request."""
+    body = "@Agent /goal inspect"
+    harness = _harness(tmp_path, turn_record=_turn_record())
+    event, info = _edit_event(new_body=body)
+    facts = replace(
+        make_ingress_facts(USER_ID, source_kind=EDIT_SOURCE_KIND),
+        physical_sender_is_human=True,
+        mention_names=("Agent",),
+    )
+    assert await harness.regenerator.handle_message_edit(harness.room, event, info, facts)
+    await asyncio.gather(*harness.regenerations)
+    request = harness.generate_response.await_args.args[0]
+    assert request.mention_names == ("Agent",)
+    assert request.disposition is SourceDisposition.GOAL

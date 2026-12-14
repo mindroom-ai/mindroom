@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from typing import Literal
 
-from mindroom.llm.messages import Message, MessageMeta
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
 from tests.storage_oracle.notice_rewrites import finalize, recover
 

@@ -9,8 +9,8 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 from googleapiclient.errors import HttpError
 
-from mindroom.config.legacy_fields import RETIRED_CONSOLIDATED_FUNCTIONS
 from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contract introspection
+from mindroom.config.retired_tool_renames import RETIRED_CONSOLIDATED_FUNCTIONS
 from mindroom.credentials.manager import CredentialsManager  # noqa: TC001  # resolved by tool contract introspection
 from mindroom.custom_tools.google_service import GoogleApiToolkit, filter_google_tools, google_http_error_result
 from mindroom.oauth.google import google_oauth_provider
@@ -20,6 +20,8 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
+
+__all__ = ["GoogleTasksTools"]
 
 _SERVICE_NAME = "Google Tasks"
 _DEFAULT_TASK_LIST_ID = "@default"

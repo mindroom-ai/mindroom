@@ -35,6 +35,8 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
 
+__all__ = ["GatewayAccessToken", "GatewayOAuthProvider", "gateway_public_origin"]
+
 _SCOPES = ["mcp:tools"]
 _CONSENT_TTL = 600
 _CODE_TTL = 300

@@ -14,8 +14,9 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom.event_journal import EventJournalStore, approval_signals
+from mindroom.event_journal import approval_signals
 from mindroom.event_journal.approval_signals import PausedReply
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.message_target import MessageTarget
 from mindroom.response_lifecycle import ResponseLifecycleCoordinator
 

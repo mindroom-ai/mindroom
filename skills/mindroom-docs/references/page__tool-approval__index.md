@@ -1,8 +1,7 @@
 # Tool Approval
 
-<video controls playsinline preload="metadata" aria-label="An agent pauses for approval before it books a meeting" style="width: 100%" poster="https://github.com/user-attachments/assets/72632152-a056-40de-961e-2435119812d6" data-poster-light="https://github.com/user-attachments/assets/72632152-a056-40de-961e-2435119812d6" data-poster-dark="https://github.com/user-attachments/assets/44197f0e-da33-4076-b859-ac4e2ca39513">
-  <source src="https://github.com/user-attachments/assets/502962b4-4dc6-4819-ae5a-eef572a41422" type="video/mp4" media="(prefers-color-scheme: dark)">
-  <source src="https://github.com/user-attachments/assets/cd2e754b-dbb7-4af7-a050-c29514ab712e" type="video/mp4">
+<video controls playsinline preload="metadata" aria-label="A shell command waits for approval with its full arguments, then runs once" style="width: 100%" poster="https://github.com/user-attachments/assets/8ef91e00-ae48-4f84-a81e-2c0da32244f7">
+  <source src="https://github.com/user-attachments/assets/aa309851-09c7-4953-9285-94589b2dbe4c" type="video/mp4">
 </video>
 
 Use the top-level `tool_approval` block to make chosen tool calls wait for a person to approve them in the Matrix conversation.
@@ -37,6 +36,7 @@ tool_approval:
 | `rules[].match` | string or non-empty list of strings | Required | Case-sensitive glob (or list of globs) over exposed function names, not toolkit identifiers, so the same function name in another toolkit also matches |
 | `rules[].agents` | string or non-empty list of strings | Unset | Optional case-sensitive glob (or list of globs) over configured agent names (for personal agents, the generated instance name rather than the template name); unset matches every agent |
 | `rules[].arguments` | mapping | Unset | Optional mapping of supplied top-level argument names to scalar matchers or non-empty lists of matchers; every listed key must match |
+| `rules[].mcp_read_only` | boolean | Unset | `true` matches an MCP tool whose trusted, current catalog declares `readOnlyHint: true`; `false` matches everything else, including non-MCP tools |
 | `rules[].action` | `auto_approve` or `require_approval` | — | Fixed decision; set exactly one of `action` or `script` |
 | `rules[].script` | string | — | Config-relative Python file defining `check(tool_name, arguments, agent_name) -> bool`, which may be `async`; approval is required only when it returns `True` |
 | `rules[].timeout_days` | number, greater than 0 and at most 36500 | `tool_approval.timeout_days` | Expiry window for this rule |
@@ -53,11 +53,37 @@ Avoid glob allowlists on shell commands or free-text arguments (for example, `co
 A tool can declare that its calls do what calls of another function do, such as a plugin function that types command lines into a shell; that function's rules then judge them too, so a `run_shell_command` rule also asks before such a tool runs a line it matches.
 [Approval aliases](https://docs.mindroom.chat/plugins/#approval-aliases) explains how its own rules and that function's rules combine.
 
+### MCP Read-Only Hints
+
+Only use the hint to skip approval for [MCP servers](https://docs.mindroom.chat/mcp/) you trust: it is a declaration by the server, not a guarantee that the tool cannot write.
+MindRoom requires a verified MCP toolkit owner; a matching function name alone does not establish ownership.
+It checks the current catalog for the call's credential scope without reconnecting or refreshing credentials.
+For `<prefix>_call_tool`, it checks the remote tool named in `tool_name`, not hints in the call arguments.
+Missing or false hints, stale or unavailable catalogs, and OAuth credentials that have changed or are due for refresh count as not read-only.
+The rule still has to match the function, agent, and arguments.
+
+The `inventory_*` glob matches exposed function names starting with `inventory_` across MCP toolkits, not a particular server.
+For example, these rules auto-approve matching MCP calls with `readOnlyHint: true`, including those from another trusted server, and require approval for all other calls with that prefix:
+
+```yaml
+tool_approval:
+  rules:
+    - match: "inventory_*"
+      mcp_read_only: true
+      action: auto_approve
+    - match: "inventory_*"
+      action: require_approval
+```
+
+Use a narrow `match` with `mcp_read_only: false` if you only want to gate calls not known to be read-only; a broad glob also matches non-MCP functions.
+The MCP gateway cannot pause for approval, so it still hides or rejects functions for which the rule chain could require it.
+
 ## Approving and Denying
 
 - React to the approval card with `✅` to approve the tool call.
 - Reply to the card to deny the call; the start of the reply is recorded as the denial reason.
 - Only the original human requester can approve or deny their pending call.
+  A plugin can let them answer elsewhere, such as from a chat message; see [Deciding approvals from a plugin](https://docs.mindroom.chat/plugins/#deciding-approvals-from-a-plugin).
   When an agent acts on a request relayed by another agent's reply, the original human is asked.
 - Tool calls requested by agents, the system, or configured bridge bots are denied instead of waiting for approval.
 - An unanswered card expires after its `timeout_days` and the call is denied.

@@ -1,5 +1,77 @@
 {
   "$defs": {
+    "AIPolicyConfig": {
+      "additionalProperties": false,
+      "description": "Instance-wide allowlists and operator attestations for AI destinations.",
+      "properties": {
+        "default": {
+          "anyOf": [
+            {
+              "const": "any",
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          ],
+          "description": "Default allowed AI destination tags ('any' = unrestricted, [] = deny all)",
+          "title": "Default"
+        },
+        "purposes": {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "const": "any",
+                "type": "string"
+              },
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            ]
+          },
+          "default": {},
+          "description": "Per-purpose allowlists, each replacing the default",
+          "propertyNames": {
+            "enum": [
+              "chat",
+              "routing",
+              "judgment",
+              "summary",
+              "memory",
+              "embedding",
+              "rerank",
+              "speech",
+              "ai_tool"
+            ]
+          },
+          "title": "Purposes",
+          "type": "object"
+        },
+        "tool_tags": {
+          "additionalProperties": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "default": {},
+          "description": "Trust tags for AI-service toolkits by name",
+          "title": "Tool Tags",
+          "type": "object"
+        }
+      },
+      "required": [
+        "default"
+      ],
+      "title": "AIPolicyConfig",
+      "type": "object"
+    },
     "AgentConfig": {
       "additionalProperties": false,
       "description": "Configuration for a single agent.",
@@ -98,7 +170,7 @@
             }
           ],
           "default": null,
-          "description": "Opt-in adaptive participation in existing multi-human threads across all rooms"
+          "description": "Adaptive participation in existing multi-human threads across all rooms; inherits defaults.participation, or set enabled: false to opt out"
         },
         "listen": {
           "anyOf": [
@@ -134,7 +206,7 @@
             }
           ],
           "default": null,
-          "description": "Opt-in judgments for messages queued during this agent's response across all rooms"
+          "description": "Judgments for messages queued during this agent's response across all rooms; inherits defaults.mid_turn, or set enabled: false to opt out"
         },
         "cold_cache": {
           "anyOf": [
@@ -146,7 +218,7 @@
             }
           ],
           "default": null,
-          "description": "Opt-in switch of an idle thread to cheap_model for the rest of the thread"
+          "description": "Switch an idle thread to cheap_model for the rest of the thread; inherits defaults.cold_cache, or set enabled: false to opt out"
         },
         "room_activity": {
           "anyOf": [
@@ -179,6 +251,16 @@
             "type": "string"
           },
           "title": "Credential Managers",
+          "type": "array"
+        },
+        "desktop_pairing_users": {
+          "default": [],
+          "description": "Same-server human Matrix IDs allowed new Desktop pairings with this linked agent on mindroom.chat",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 32,
+          "title": "Desktop Pairing Users",
           "type": "array"
         },
         "mcp_gateway_shared_credentials": {
@@ -251,6 +333,29 @@
             "reference": "model"
           }
         },
+        "allow_ai_tags": {
+          "anyOf": [
+            {
+              "const": "any",
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Further restrict AI destinations by tag (null or 'any' inherits; [] denies all)",
+          "title": "Allow Ai Tags",
+          "x-mindroom": {
+            "explicit_empty": true
+          }
+        },
         "cheap_model": {
           "anyOf": [
             {
@@ -263,6 +368,41 @@
           "default": null,
           "description": "Cheaper model alias this agent may switch to, used by cold_cache",
           "title": "Cheap Model",
+          "x-mindroom": {
+            "reference": "model"
+          }
+        },
+        "default_subagent_model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Model alias for new self-copies when neither the call nor its profile specifies a model",
+          "title": "Default Subagent Model",
+          "x-mindroom": {
+            "reference": "model"
+          }
+        },
+        "allowed_subagent_models": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional allowlist of configured model aliases (without @<level>) for subagents and workflow agent() calls started by this agent; null allows all configured models",
+          "title": "Allowed Subagent Models",
           "x-mindroom": {
             "reference": "model"
           }
@@ -291,11 +431,18 @@
               "type": "string"
             },
             {
+              "not": {
+                "const": "plugin:__headless__"
+              },
+              "pattern": "^plugin:[a-z0-9_-]+$",
+              "type": "string"
+            },
+            {
               "type": "null"
             }
           ],
           "default": null,
-          "description": "Memory backend override for this agent ('mem0', 'file', or 'none'); inherits memory.backend when omitted",
+          "description": "Memory backend override for this agent ('mem0', 'file', 'none', or 'plugin:<name>'); inherits memory.backend when omitted",
           "title": "Memory Backend"
         },
         "memory_search": {
@@ -446,6 +593,20 @@
           "description": "Maximum tool calls one turn may execute (per-agent override)",
           "title": "Max Tool Calls Per Turn"
         },
+        "max_model_calls_per_turn": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Maximum logical model requests started per turn (per-agent override)",
+          "title": "Max Model Calls Per Turn"
+        },
         "show_tool_calls": {
           "anyOf": [
             {
@@ -595,7 +756,11 @@
             "enabled": false,
             "model": null,
             "review_interval": 10,
-            "timeout_seconds": 120,
+            "cooldown_seconds": 1800,
+            "triage_model": null,
+            "max_input_tokens": 100000,
+            "max_tool_calls": 6,
+            "timeout_seconds": 90,
             "notify": true,
             "archive_after_days": 30
           },
@@ -745,7 +910,7 @@
             }
           ],
           "default": null,
-          "description": "Private root path relative to the canonical private-instance state root; defaults to <agent_name>_data",
+          "description": "Workspace path relative to the private-instance agent directory under private_instances/; defaults to <agent_name>_data",
           "title": "Root"
         },
         "template_dir": {
@@ -987,6 +1152,19 @@
           "default": null,
           "description": "Optional mapping of top-level argument names to scalar matchers or non-empty lists of matchers; every listed key must match",
           "title": "Arguments"
+        },
+        "mcp_read_only": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "True matches only MCP tools whose trusted, current catalog declares readOnlyHint: true. False matches everything else, including non-MCP tools and tools with false, missing, stale, or uncached hints. Tool, agent, and argument filters still apply.",
+          "title": "Mcp Read Only"
         },
         "action": {
           "anyOf": [
@@ -1331,6 +1509,12 @@
       "additionalProperties": false,
       "description": "Let a judge move a thread to the agent's cheap model once its prompt cache went cold.",
       "properties": {
+        "enabled": {
+          "default": true,
+          "description": "Whether to consider switching cold threads to the cheap model",
+          "title": "Enabled",
+          "type": "boolean"
+        },
         "idle_seconds": {
           "anyOf": [
             {
@@ -1343,19 +1527,37 @@
           ],
           "default": null,
           "description": "Idle seconds before a thread counts as cold; unset uses the route's cache lifetime, or 3600 without one",
-          "title": "Idle Seconds"
+          "title": "Idle Seconds",
+          "x-mindroom": {
+            "explicit_null": true
+          }
         },
         "judgment": {
           "anyOf": [
             {
-              "$ref": "#/$defs/JudgmentConfig"
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
             },
             {
               "type": "null"
             }
           ],
           "default": null,
-          "description": "LLM model alias, TypeSafe, or OpenAI Decisions backend; unset asks the cheap model itself"
+          "description": "Judgment alias. Omit on an agent to inherit defaults.cold_cache.judgment if defined, or judgments.default otherwise. Explicit null clears the inherited alias and uses judgments.default. Use the agent's cheap model if no backend resolves or the alias is 'disabled'.",
+          "title": "Judgment",
+          "x-mindroom": {
+            "explicit_null": true,
+            "reference": "judgment_or_disabled"
+          }
+        },
+        "threshold": {
+          "default": 0.8,
+          "description": "Minimum probability to switch to the cheap model (ignored by LLM judgments)",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Threshold",
+          "type": "number"
         }
       },
       "title": "ColdCacheConfig",
@@ -1367,7 +1569,7 @@
       "properties": {
         "enabled": {
           "default": true,
-          "description": "Whether to allow automatic pre-reply text compaction for this history scope",
+          "description": "Whether to allow automatic text compaction for this history scope",
           "title": "Enabled",
           "type": "boolean"
         },
@@ -1437,28 +1639,29 @@
             "reference": "model"
           }
         },
-        "fallback_model": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Optional model config name retried once when the summary model refuses for safeguards; summary input is rebuilt under the fallback model's context budget when needed",
-          "title": "Fallback Model",
-          "x-mindroom": {
-            "reference": "model"
-          }
-        },
         "timeout_seconds": {
           "default": 600.0,
           "description": "Maximum seconds allowed for each compaction summary request",
           "exclusiveMinimum": 0,
           "title": "Timeout Seconds",
           "type": "number"
+        },
+        "idle": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IdleCompactionConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": {
+            "enabled": true,
+            "idle_seconds": null,
+            "threshold_tokens": null,
+            "threshold_percent": null
+          },
+          "description": "Idle compaction settings; null disables idle compaction by default"
         }
       },
       "title": "CompactionConfig",
@@ -1478,7 +1681,7 @@
             }
           ],
           "default": null,
-          "description": "Whether to allow automatic pre-reply text compaction for this history scope",
+          "description": "Whether to allow automatic text compaction for this history scope",
           "title": "Enabled"
         },
         "threshold_tokens": {
@@ -1554,22 +1757,6 @@
             "reference": "model"
           }
         },
-        "fallback_model": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Optional model config name retried once when the summary model refuses for safeguards; summary input is rebuilt under the fallback model's context budget when needed",
-          "title": "Fallback Model",
-          "x-mindroom": {
-            "reference": "model"
-          }
-        },
         "timeout_seconds": {
           "anyOf": [
             {
@@ -1583,6 +1770,18 @@
           "default": null,
           "description": "Maximum seconds allowed for each compaction summary request",
           "title": "Timeout Seconds"
+        },
+        "idle": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IdleCompactionOverrideConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Idle compaction overrides for this scope; explicit null disables idle compaction"
         }
       },
       "title": "CompactionOverrideConfig",
@@ -1616,14 +1815,28 @@
         "judgment": {
           "anyOf": [
             {
-              "$ref": "#/$defs/JudgmentConfig"
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
             },
             {
               "type": "null"
             }
           ],
           "default": null,
-          "description": "Judgment backend that checks each message against the rules; unset runs no judge"
+          "description": "Judgment alias for checking messages against the rules; unset inherits judgments.default",
+          "title": "Judgment",
+          "x-mindroom": {
+            "reference": "judgment_or_disabled"
+          }
+        },
+        "threshold": {
+          "default": 0.8,
+          "description": "Minimum probability that a message passes the rules (ignored by LLM judgments)",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Threshold",
+          "type": "number"
         },
         "remote_agents": {
           "default": [],
@@ -1636,6 +1849,47 @@
         }
       },
       "title": "ContactsConfig",
+      "type": "object"
+    },
+    "DatabaseDefaultsConfig": {
+      "additionalProperties": false,
+      "description": "PostgreSQL defaults for session storage and workflow runs, not the event journal.",
+      "properties": {
+        "database_url_env": {
+          "default": "MINDROOM_DATABASE_URL",
+          "description": "Name of the runtime variable containing the shared PostgreSQL connection URL.",
+          "title": "Database Url Env",
+          "type": "string"
+        },
+        "postgres_schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Default explicit PostgreSQL schema; omit to use the connection's default schema.",
+          "title": "Postgres Schema"
+        },
+        "pool": {
+          "$ref": "#/$defs/PostgresPoolConfig",
+          "default": {
+            "min_size": 0,
+            "max_size": 8,
+            "connect_timeout_seconds": 10.0,
+            "acquire_timeout_seconds": 15.0,
+            "max_idle_seconds": 300.0,
+            "max_lifetime_seconds": 3600.0,
+            "statement_timeout_ms": 30000,
+            "prepared_statements": true
+          },
+          "description": "Shared connection pool defaults."
+        }
+      },
+      "title": "DatabaseDefaultsConfig",
       "type": "object"
     },
     "DebugConfig": {
@@ -1660,6 +1914,13 @@
           "default": null,
           "description": "Directory for LLM request logs; defaults to mindroom_data/logs/llm_requests",
           "title": "Llm Request Log Dir"
+        },
+        "llm_request_log_retention_days": {
+          "default": 14,
+          "description": "Days of closed daily LLM request logs to keep; past days are zstd-compressed (.jsonl.zst) and files older than this many days are deleted (0 keeps compressed closed days indefinitely)",
+          "minimum": 0,
+          "title": "Llm Request Log Retention Days",
+          "type": "integer"
         }
       },
       "title": "DebugConfig",
@@ -1746,6 +2007,42 @@
           "title": "Knowledge Graph Edits",
           "type": "boolean"
         },
+        "participation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ParticipationConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Default adaptive participation settings for all agents"
+        },
+        "mid_turn": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MidTurnConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Default judgments for messages queued during any agent response"
+        },
+        "cold_cache": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ColdCacheConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Default cold-cache switches for agents with a compatible cheap model"
+        },
         "cheap_model": {
           "anyOf": [
             {
@@ -1778,10 +2075,15 @@
             "replay_window_tokens": null,
             "reserve_tokens": 16384,
             "model": null,
-            "fallback_model": null,
-            "timeout_seconds": 600.0
+            "timeout_seconds": 600.0,
+            "idle": {
+              "enabled": true,
+              "idle_seconds": null,
+              "threshold_percent": null,
+              "threshold_tokens": null
+            }
           },
-          "description": "Default text compaction policy (set to null or enabled=false to disable automatic pre-reply compaction)"
+          "description": "Default text compaction policy; null or enabled=false disables automatic compaction"
         },
         "num_history_runs": {
           "anyOf": [
@@ -1831,6 +2133,27 @@
           "minimum": 1,
           "title": "Max Tool Calls Per Turn",
           "type": "integer"
+        },
+        "max_automatic_wakes": {
+          "default": 10,
+          "description": "Automatic goal wakes allowed per explicit start or resume",
+          "minimum": 0,
+          "title": "Max Automatic Wakes",
+          "type": "integer"
+        },
+        "max_model_calls_per_turn": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Maximum logical model requests started by one agent or team leader per turn (None = unlimited)",
+          "title": "Max Model Calls Per Turn"
         },
         "show_tool_calls": {
           "default": true,
@@ -1990,6 +2313,12 @@
           },
           "description": "Streaming response timing parameters"
         },
+        "thread_summary_passive": {
+          "default": false,
+          "description": "Automatically title Matrix threads (m.thread) in joined rooms even when no agent responds, handled by the room steward.",
+          "title": "Thread Summary Passive",
+          "type": "boolean"
+        },
         "thread_summary_model": {
           "anyOf": [
             {
@@ -2006,6 +2335,22 @@
             "reference": "model"
           }
         },
+        "composer_edit_model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Model alias for in-composer AI text fixes and quick rewrites (falls back to 'default')",
+          "title": "Composer Edit Model",
+          "x-mindroom": {
+            "reference": "model"
+          }
+        },
         "thread_summary_temperature": {
           "anyOf": [
             {
@@ -2016,7 +2361,7 @@
             }
           ],
           "default": 0.2,
-          "description": "Temperature override for automatic thread summaries. Set to null to omit temperature and use provider defaults. MindRoom always uses provider temperature defaults for OpenAI GPT-5 and GPT-6 models, Vertex Claude, Claude Opus 4.7, Opus 4.8, Mythos Preview, Claude 5 and 5.x models, and direct Google Gemini 4 Neon, Carbon, Argon, and Hydrogen, Gemini 3.8 Flash, Gemini 3.6 Flash, and Gemini 3.5 Flash-Lite thread summaries.",
+          "description": "Temperature override for automatic thread summaries. Set to null to omit temperature and use provider defaults. MindRoom always uses provider temperature defaults for OpenAI GPT-5 and later, Vertex Claude, Claude Opus 4.7 and later, Mythos Preview, Claude 5 and later, and direct Gemini 3.6 and later, plus Gemini 3.5 Flash-Lite.",
           "title": "Thread Summary Temperature"
         },
         "thread_summary_first_threshold": {
@@ -2753,6 +3098,7 @@
             "issue_comment",
             "check_run",
             "check_suite",
+            "workflow_run",
             "release",
             "issues",
             "push"
@@ -2927,6 +3273,127 @@
         }
       },
       "title": "HookOverrideConfig",
+      "type": "object"
+    },
+    "IdleCompactionConfig": {
+      "additionalProperties": false,
+      "description": "Warm-cache idle compaction settings.",
+      "properties": {
+        "enabled": {
+          "default": true,
+          "description": "Whether to compact large idle conversations while their prompt cache is still warm",
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "idle_seconds": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Quiet time in seconds; null schedules before expiry only on routes with a fixed prompt-cache TTL",
+          "title": "Idle Seconds"
+        },
+        "threshold_tokens": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Idle compaction threshold in tokens",
+          "title": "Threshold Tokens"
+        },
+        "threshold_percent": {
+          "anyOf": [
+            {
+              "exclusiveMaximum": 1,
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Idle threshold as a replay fraction",
+          "title": "Threshold Percent"
+        }
+      },
+      "title": "IdleCompactionConfig",
+      "type": "object"
+    },
+    "IdleCompactionOverrideConfig": {
+      "additionalProperties": false,
+      "description": "Optional per-scope overrides for idle compaction.",
+      "properties": {
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Override for idle compaction; explicit null disables it",
+          "title": "Enabled"
+        },
+        "idle_seconds": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Quiet time override in seconds; explicit null schedules before expiry only on routes with a fixed prompt-cache TTL",
+          "title": "Idle Seconds"
+        },
+        "threshold_tokens": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Idle compaction threshold in tokens",
+          "title": "Threshold Tokens"
+        },
+        "threshold_percent": {
+          "anyOf": [
+            {
+              "exclusiveMaximum": 1,
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Idle threshold as a replay fraction",
+          "title": "Threshold Percent"
+        }
+      },
+      "title": "IdleCompactionOverrideConfig",
       "type": "object"
     },
     "JudgmentConfig": {
@@ -3317,6 +3784,15 @@
       "additionalProperties": false,
       "description": "Reranker that reorders search results by how well each one answers the query.",
       "properties": {
+        "tags": {
+          "default": [],
+          "description": "AI policy tags for this reranker",
+          "items": {
+            "type": "string"
+          },
+          "title": "Tags",
+          "type": "array"
+        },
         "provider": {
           "description": "'cohere' calls a Cohere-compatible rerank API (Cohere, Jina, vLLM, Infinity); 'sentence_transformers' runs a cross-encoder locally; 'vertex_ai' calls Google's Vertex AI ranking API with Application Default Credentials",
           "enum": [
@@ -3328,7 +3804,7 @@
           "type": "string"
         },
         "model": {
-          "description": "Rerank model, such as 'rerank-v3.5', 'BAAI/bge-reranker-v2-m3' or 'semantic-ranker-default@latest'",
+          "description": "Rerank model, such as 'rerank-v5.0-pro', 'BAAI/bge-reranker-v2-m3' or 'semantic-ranker-default@latest'",
           "title": "Model",
           "type": "string"
         },
@@ -3507,6 +3983,15 @@
       "additionalProperties": false,
       "description": "One OpenAI Live voice session delegating tasks to a normal agent.",
       "properties": {
+        "tags": {
+          "default": [],
+          "description": "AI policy tags for this live call backend",
+          "items": {
+            "type": "string"
+          },
+          "title": "Tags",
+          "type": "array"
+        },
         "backend": {
           "const": "live",
           "description": "OpenAI Live voice session that delegates tasks to the agent",
@@ -3709,6 +4194,17 @@
           "description": "Whether a client may be obtained automatically, by dynamic registration or client ID metadata document",
           "title": "Dynamic Client Registration",
           "type": "boolean"
+        },
+        "client_registration": {
+          "default": "auto",
+          "description": "Automatic client setup: auto prefers dynamic client registration (DCR) and uses a client ID metadata document (CIMD) only without a registration endpoint; dcr or cimd requires that method. An operator-configured client takes precedence.",
+          "enum": [
+            "auto",
+            "dcr",
+            "cimd"
+          ],
+          "title": "Client Registration",
+          "type": "string"
         },
         "token_endpoint_auth_method": {
           "default": "none",
@@ -3934,6 +4430,12 @@
           "title": "Allow Private Network",
           "type": "boolean"
         },
+        "allow_loopback": {
+          "default": false,
+          "description": "Let a remote server's URL reach loopback (localhost, *.localhost, 127.0.0.0/8, ::1), such as a local sidecar; private networks require a separate opt-in, and link-local and cloud metadata stay blocked",
+          "title": "Allow Loopback",
+          "type": "boolean"
+        },
         "headers": {
           "additionalProperties": {
             "type": "string"
@@ -3997,10 +4499,17 @@
           "type": "number"
         },
         "call_timeout_seconds": {
-          "default": 120.0,
+          "default": 300.0,
           "description": "Default call timeout",
           "exclusiveMinimum": 0,
           "title": "Call Timeout Seconds",
+          "type": "number"
+        },
+        "close_timeout_seconds": {
+          "default": 5.0,
+          "description": "Close timeout",
+          "exclusiveMinimum": 0,
+          "title": "Close Timeout Seconds",
           "type": "number"
         },
         "max_concurrent_calls": {
@@ -4038,6 +4547,12 @@
           "description": "Display name for the root Matrix Space when enabled",
           "title": "Name",
           "type": "string"
+        },
+        "include_personal_rooms": {
+          "default": false,
+          "description": "Show eligible personal rooms in the root Space. Space members can see room IDs but gain no access to messages.",
+          "title": "Include Personal Rooms",
+          "type": "boolean"
         }
       },
       "title": "MatrixSpaceConfig",
@@ -4159,19 +4674,31 @@
       "description": "Memory system configuration.",
       "properties": {
         "backend": {
-          "default": "mem0",
-          "description": "Memory backend: 'mem0' (vector memory), 'file' (markdown memory files), or 'none' (disabled memory)",
-          "enum": [
-            "mem0",
-            "file",
-            "none"
+          "anyOf": [
+            {
+              "enum": [
+                "mem0",
+                "file",
+                "none"
+              ],
+              "type": "string"
+            },
+            {
+              "not": {
+                "const": "plugin:__headless__"
+              },
+              "pattern": "^plugin:[a-z0-9_-]+$",
+              "type": "string"
+            }
           ],
-          "title": "Backend",
-          "type": "string"
+          "default": "mem0",
+          "description": "Memory backend: 'mem0' (vector memory), 'file' (markdown memory files), 'none' (disabled memory), or 'plugin:<name>' (enabled memory plugin)",
+          "title": "Backend"
         },
         "embedder": {
           "$ref": "#/$defs/_MemoryEmbedderConfig",
           "default": {
+            "tags": [],
             "provider": "openai",
             "config": {
               "api_key": null,
@@ -4302,9 +4829,38 @@
       "additionalProperties": false,
       "description": "Choose whether an agent's active turn may finish before handling queued messages.",
       "properties": {
+        "enabled": {
+          "default": true,
+          "description": "Whether to judge queued messages during an active response",
+          "title": "Enabled",
+          "type": "boolean"
+        },
         "judgment": {
-          "$ref": "#/$defs/JudgmentConfig",
-          "description": "LLM model alias, TypeSafe, or OpenAI Decisions backend that makes the decision"
+          "anyOf": [
+            {
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Judgment alias. Omit on an agent to inherit defaults.mid_turn.judgment if defined, or judgments.default otherwise. Explicit null clears the inherited alias and uses judgments.default. A configured backend is required when enabled; 'disabled' is not accepted.",
+          "title": "Judgment",
+          "x-mindroom": {
+            "explicit_null": true,
+            "reference": "judgment"
+          }
+        },
+        "threshold": {
+          "default": 0.8,
+          "description": "Minimum probability of deferring a queued message (ignored by LLM judgments)",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Threshold",
+          "type": "number"
         },
         "instructions": {
           "default": "",
@@ -4312,6 +4868,7 @@
           "title": "Instructions",
           "type": "string",
           "x-mindroom": {
+            "explicit_empty": true,
             "multiline": true
           }
         },
@@ -4329,12 +4886,12 @@
           ],
           "default": null,
           "description": "Reaction such as \ud83d\udc40 added when a queued message can wait; the message remains queued",
-          "title": "Defer Reaction"
+          "title": "Defer Reaction",
+          "x-mindroom": {
+            "explicit_null": true
+          }
         }
       },
-      "required": [
-        "judgment"
-      ],
       "title": "MidTurnConfig",
       "type": "object"
     },
@@ -4362,6 +4919,15 @@
       "additionalProperties": false,
       "description": "Configuration for an AI model.",
       "properties": {
+        "tags": {
+          "default": [],
+          "description": "AI policy tags for this model destination",
+          "items": {
+            "type": "string"
+          },
+          "title": "Tags",
+          "type": "array"
+        },
         "provider": {
           "description": "Model provider (openai, anthropic, vertexai_claude, ollama, etc)",
           "title": "Provider",
@@ -4472,7 +5038,7 @@
             }
           ],
           "default": null,
-          "description": "Actual provider context window size in tokens. MindRoom uses it for compaction summary input and as the default replay-planning window unless compaction.replay_window_tokens sets a smaller replay cap. An explicit compaction.model or compaction.fallback_model also needs its own context_window for summary generation. With compaction enabled, every model request of a reply is also checked against it, and the reply compacts when its next request would not fit",
+          "description": "Actual provider context window size in tokens. MindRoom uses it for compaction summary input and as the default replay-planning window unless compaction.replay_window_tokens sets a smaller replay cap. An explicit compaction.model also needs its own context_window for summary generation. With compaction enabled, every model request of a reply is also checked against it, and the reply compacts when its next request would not fit",
           "title": "Context Window"
         },
         "stream_idle_timeout_seconds": {
@@ -4515,7 +5081,7 @@
         },
         "fallbacks": {
           "default": [],
-          "description": "Names of other configured models to answer with, in order, when this model's provider cannot serve a request: a quota or usage limit, an outage after automatic retries, or missing or rejected credentials",
+          "description": "Names of other configured models to answer with, in order, when this model's provider cannot serve a request: a safeguard refusal, a quota or usage limit, an outage after automatic retries, or missing or rejected credentials",
           "items": {
             "type": "string"
           },
@@ -4573,6 +5139,15 @@
           "default": null,
           "description": "USD per million cache-write input tokens; unset uses the input price",
           "title": "Cache Write"
+        },
+        "tiers": {
+          "default": [],
+          "description": "Optional whole-request long-context prices",
+          "items": {
+            "$ref": "#/$defs/ModelPricingTier"
+          },
+          "title": "Tiers",
+          "type": "array"
         }
       },
       "required": [
@@ -4582,17 +5157,77 @@
       "title": "ModelPricing",
       "type": "object"
     },
+    "ModelPricingTier": {
+      "additionalProperties": false,
+      "description": "Whole-request rates above an exclusive prompt token threshold.",
+      "properties": {
+        "input": {
+          "description": "USD per million uncached input tokens",
+          "minimum": 0,
+          "title": "Input",
+          "type": "number"
+        },
+        "output": {
+          "description": "USD per million output tokens, including reasoning tokens",
+          "minimum": 0,
+          "title": "Output",
+          "type": "number"
+        },
+        "cache_read": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "USD per million cache-read input tokens; unset uses the input price",
+          "title": "Cache Read"
+        },
+        "cache_write": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "USD per million cache-write input tokens; unset uses the input price",
+          "title": "Cache Write"
+        },
+        "above_input_tokens": {
+          "description": "Apply above this many prompt tokens, including cached input",
+          "exclusiveMinimum": 0,
+          "title": "Above Input Tokens",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "input",
+        "output",
+        "above_input_tokens"
+      ],
+      "title": "ModelPricingTier",
+      "type": "object"
+    },
     "OpenAIDecisionsJudgmentConfig": {
       "additionalProperties": false,
       "description": "Use OpenAI Decisions API probabilities.",
       "properties": {
-        "threshold": {
-          "default": 0.8,
-          "description": "Minimum probability required to accept an answer",
-          "maximum": 1.0,
-          "minimum": 0.0,
-          "title": "Threshold",
-          "type": "number"
+        "tags": {
+          "default": [],
+          "description": "AI policy tags for this judgment backend",
+          "items": {
+            "type": "string"
+          },
+          "title": "Tags",
+          "type": "array"
         },
         "timeout_seconds": {
           "default": 1.5,
@@ -4632,6 +5267,12 @@
       "additionalProperties": false,
       "description": "Pause and judgment settings for an agent's existing threads in any room.",
       "properties": {
+        "enabled": {
+          "default": true,
+          "description": "Whether to decide when to join existing multi-human threads",
+          "title": "Enabled",
+          "type": "boolean"
+        },
         "debounce_seconds": {
           "default": 3.0,
           "description": "Quiet window in seconds for eligible text before deciding whether to participate",
@@ -4646,6 +5287,7 @@
           "title": "Instructions",
           "type": "string",
           "x-mindroom": {
+            "explicit_empty": true,
             "multiline": true
           }
         },
@@ -4663,19 +5305,37 @@
           ],
           "default": null,
           "description": "Reaction such as \ud83d\udc4d added to a deliberately declined message; unset keeps declines invisible",
-          "title": "Decline Reaction"
+          "title": "Decline Reaction",
+          "x-mindroom": {
+            "explicit_null": true
+          }
         },
         "judgment": {
           "anyOf": [
             {
-              "$ref": "#/$defs/JudgmentConfig"
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
             },
             {
               "type": "null"
             }
           ],
           "default": null,
-          "description": "Separate judgment backend for the decision; unset uses the agent's reply model"
+          "description": "Judgment alias. Omit on an agent to inherit defaults.participation.judgment if defined, or judgments.default otherwise. Explicit null clears the inherited alias and uses judgments.default. Use the agent's reply model if no backend resolves or the alias is 'disabled'.",
+          "title": "Judgment",
+          "x-mindroom": {
+            "explicit_null": true,
+            "reference": "judgment_or_disabled"
+          }
+        },
+        "threshold": {
+          "default": 0.5,
+          "description": "Minimum probability to participate (probability backends only; ignored by LLM judgments)",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Threshold",
+          "type": "number"
         }
       },
       "title": "ParticipationConfig",
@@ -4990,6 +5650,69 @@
       "title": "PluginEntryConfig",
       "type": "object"
     },
+    "PostgresPoolConfig": {
+      "additionalProperties": false,
+      "description": "Connection pool sizing and timeouts for PostgreSQL stores.",
+      "properties": {
+        "min_size": {
+          "default": 0,
+          "description": "Minimum number of connections to keep open.",
+          "minimum": 0,
+          "title": "Min Size",
+          "type": "integer"
+        },
+        "max_size": {
+          "default": 8,
+          "description": "Maximum number of connections in the shared pool.",
+          "minimum": 1,
+          "title": "Max Size",
+          "type": "integer"
+        },
+        "connect_timeout_seconds": {
+          "default": 10.0,
+          "description": "Time limit for establishing a connection, rounded up to whole seconds.",
+          "exclusiveMinimum": 0,
+          "title": "Connect Timeout Seconds",
+          "type": "number"
+        },
+        "acquire_timeout_seconds": {
+          "default": 15.0,
+          "description": "Time limit for borrowing a connection from the pool.",
+          "exclusiveMinimum": 0,
+          "title": "Acquire Timeout Seconds",
+          "type": "number"
+        },
+        "max_idle_seconds": {
+          "default": 300.0,
+          "description": "How long surplus connections may remain idle.",
+          "exclusiveMinimum": 0,
+          "title": "Max Idle Seconds",
+          "type": "number"
+        },
+        "max_lifetime_seconds": {
+          "default": 3600.0,
+          "description": "How long a pooled connection may live before being replaced.",
+          "exclusiveMinimum": 0,
+          "title": "Max Lifetime Seconds",
+          "type": "number"
+        },
+        "statement_timeout_ms": {
+          "default": 30000,
+          "description": "Session statement time limit in milliseconds; zero leaves the server default in effect. For PgBouncer in transaction mode, set this to zero and configure the timeout on the PostgreSQL role.",
+          "minimum": 0,
+          "title": "Statement Timeout Ms",
+          "type": "integer"
+        },
+        "prepared_statements": {
+          "default": true,
+          "description": "Use automatic prepared statements; disable for poolers that do not support them.",
+          "title": "Prepared Statements",
+          "type": "boolean"
+        }
+      },
+      "title": "PostgresPoolConfig",
+      "type": "object"
+    },
     "PromptCurationAutomation": {
       "additionalProperties": false,
       "description": "Daily check that asks the agent to condense its always-loaded prompt files once they grow too large.",
@@ -5078,6 +5801,15 @@
       "additionalProperties": false,
       "description": "One OpenAI realtime speech-to-speech call profile.",
       "properties": {
+        "tags": {
+          "default": [],
+          "description": "AI policy tags for this realtime call backend",
+          "items": {
+            "type": "string"
+          },
+          "title": "Tags",
+          "type": "array"
+        },
         "backend": {
           "const": "realtime",
           "description": "OpenAI realtime speech-to-speech session",
@@ -5421,7 +6153,7 @@
         },
         "admins": {
           "default": [],
-          "description": "Matrix users granted administrator power in every managed room",
+          "description": "Matrix users granted administrator power in every managed room, the root Space, and the server emoji room",
           "items": {
             "type": "string"
           },
@@ -5448,14 +6180,28 @@
         "judgment": {
           "anyOf": [
             {
-              "$ref": "#/$defs/JudgmentConfig"
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
             },
             {
               "type": "null"
             }
           ],
           "default": null,
-          "description": "Optional System One, OpenAI Decisions, or tool-free LLM judgment for responder and team-mode selection"
+          "description": "Judgment alias for responder and team-mode selection; unset inherits judgments.default",
+          "title": "Judgment",
+          "x-mindroom": {
+            "reference": "judgment_or_disabled"
+          }
+        },
+        "threshold": {
+          "default": 0.65,
+          "description": "Minimum probability to accept the routing judgment (ignored by LLM judgments)",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Threshold",
+          "type": "number"
         },
         "accept_invites": {
           "anyOf": [
@@ -5520,7 +6266,7 @@
     },
     "SkillLearningConfig": {
       "additionalProperties": false,
-      "description": "Periodically review standalone agent conversations and maintain learned workspace skills.",
+      "description": "Review standalone agent conversations for durable improvements to learned workspace skills.",
       "properties": {
         "enabled": {
           "default": false,
@@ -5538,7 +6284,7 @@
             }
           ],
           "default": null,
-          "description": "Review model alias; defaults to the model of the reviewed response",
+          "description": "Editor model alias; defaults to the agent's resolved room or thread model",
           "title": "Model",
           "x-mindroom": {
             "reference": "model"
@@ -5546,14 +6292,55 @@
         },
         "review_interval": {
           "default": 10,
-          "description": "Model replies, counting each tool-calling step, between reviews of one conversation",
+          "deprecated": true,
+          "description": "Deprecated compatibility field; evidence-based skill learning ignores this value",
           "maximum": 1000,
           "minimum": 1,
           "title": "Review Interval",
           "type": "integer"
         },
+        "cooldown_seconds": {
+          "default": 1800,
+          "description": "Minimum seconds between review attempts in one conversation",
+          "maximum": 86400,
+          "minimum": 0,
+          "title": "Cooldown Seconds",
+          "type": "integer"
+        },
+        "triage_model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional candidate-filter model alias; omit to review in one stage",
+          "title": "Triage Model",
+          "x-mindroom": {
+            "reference": "model"
+          }
+        },
+        "max_input_tokens": {
+          "default": 100000,
+          "description": "Aggregate input token budget for the editor",
+          "maximum": 600000,
+          "minimum": 4000,
+          "title": "Max Input Tokens",
+          "type": "integer"
+        },
+        "max_tool_calls": {
+          "default": 6,
+          "description": "Maximum tool calls per review",
+          "maximum": 32,
+          "minimum": 1,
+          "title": "Max Tool Calls",
+          "type": "integer"
+        },
         "timeout_seconds": {
-          "default": 120,
+          "default": 90,
           "description": "Maximum seconds per review",
           "maximum": 900,
           "minimum": 10,
@@ -5568,7 +6355,7 @@
         },
         "archive_after_days": {
           "default": 30,
-          "description": "Archive learned skills with no use, creation, or skill_manage edit for this many days; 0 keeps them indefinitely",
+          "description": "Archive learned skills this many days after creation or last use; 0 keeps them indefinitely",
           "maximum": 3650,
           "minimum": 0,
           "title": "Archive After Days",
@@ -5616,6 +6403,15 @@
       "additionalProperties": false,
       "description": "Configuration for one OpenAI-compatible speech service.",
       "properties": {
+        "tags": {
+          "default": [],
+          "description": "AI policy tags for this speech backend",
+          "items": {
+            "type": "string"
+          },
+          "title": "Tags",
+          "type": "array"
+        },
         "provider": {
           "default": "openai",
           "description": "Speech provider adapter (OpenAI or an OpenAI-compatible endpoint)",
@@ -5688,6 +6484,76 @@
         "model"
       ],
       "title": "SpeechServiceConfig",
+      "type": "object"
+    },
+    "StoreDatabaseConfig": {
+      "additionalProperties": false,
+      "description": "Backend selection and optional overrides for one store.",
+      "properties": {
+        "backend": {
+          "default": "sqlite",
+          "description": "Storage backend for this store.",
+          "enum": [
+            "sqlite",
+            "postgres"
+          ],
+          "title": "Backend",
+          "type": "string"
+        },
+        "database_url_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Override the shared runtime variable name for the PostgreSQL connection URL.",
+          "title": "Database Url Env"
+        },
+        "postgres_schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Override the shared PostgreSQL schema for this store.",
+          "title": "Postgres Schema"
+        },
+        "pool": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PostgresPoolConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Replace the shared connection pool settings for this store."
+        },
+        "expected_generation": {
+          "anyOf": [
+            {
+              "format": "uuid",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Expected generation UUID for this PostgreSQL store.",
+          "title": "Expected Generation"
+        }
+      },
+      "title": "StoreDatabaseConfig",
       "type": "object"
     },
     "StreamingConfig": {
@@ -5922,6 +6788,20 @@
           "default": null,
           "description": "Maximum tool calls the team coordinator may execute in one turn, delegations included (per-team override)",
           "title": "Max Tool Calls Per Turn"
+        },
+        "max_model_calls_per_turn": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Maximum logical model requests started by the team leader per turn (per-team override)",
+          "title": "Max Model Calls Per Turn"
         }
       },
       "required": [
@@ -5990,14 +6870,22 @@
           "type": "object"
         },
         "defer": {
+          "anyOf": [
+            {
+              "const": "code_mode",
+              "type": "string"
+            },
+            {
+              "type": "boolean"
+            }
+          ],
           "default": false,
-          "description": "Keep the tool's function definitions out of the model's context until the agent searches for them",
-          "title": "Defer",
-          "type": "boolean"
+          "description": "Use true for tool search, or \"code_mode\" to offer the tool only through Code Mode or mindroom-agent",
+          "title": "Defer"
         },
         "initial": {
           "default": false,
-          "description": "Send a deferred tool as an ordinary tool on every request; requires defer",
+          "description": "Send a deferred tool as an ordinary tool on every request; requires defer=true",
           "title": "Initial",
           "type": "boolean"
         }
@@ -6090,6 +6978,14 @@
           "title": "Max Triggers Per Owner",
           "type": "integer"
         },
+        "callback_ttl_seconds": {
+          "default": 86400,
+          "description": "Default lifetime in seconds for single-use agent callbacks",
+          "maximum": 2592000,
+          "minimum": 60,
+          "title": "Callback Ttl Seconds",
+          "type": "integer"
+        },
         "admin_users": {
           "default": [],
           "description": "Matrix users allowed to manage external triggers for other owners",
@@ -6107,7 +7003,7 @@
         },
         "max_reactive_triggers_per_owner": {
           "default": 50,
-          "description": "Maximum reactive trigger records one owner may create",
+          "description": "Maximum active (enabled, unexpired) reactive triggers per owner; terminal and expired rules are pruned automatically",
           "maximum": 1000,
           "minimum": 1,
           "title": "Max Reactive Triggers Per Owner",
@@ -6238,13 +7134,14 @@
       "additionalProperties": false,
       "description": "Use System One probabilities.",
       "properties": {
-        "threshold": {
-          "default": 0.8,
-          "description": "Minimum probability required to accept an answer",
-          "maximum": 1.0,
-          "minimum": 0.0,
-          "title": "Threshold",
-          "type": "number"
+        "tags": {
+          "default": [],
+          "description": "AI policy tags for this judgment backend",
+          "items": {
+            "type": "string"
+          },
+          "title": "Tags",
+          "type": "array"
         },
         "timeout_seconds": {
           "default": 1.5,
@@ -6299,6 +7196,7 @@
         "stt": {
           "$ref": "#/$defs/VoiceSTTConfig",
           "default": {
+            "tags": [],
             "provider": "openai",
             "model": "gpt-transcribe",
             "api_key": null,
@@ -6323,6 +7221,15 @@
       "additionalProperties": false,
       "description": "Voice-message STT configuration with its historical model default.",
       "properties": {
+        "tags": {
+          "default": [],
+          "description": "AI policy tags for this speech backend",
+          "items": {
+            "type": "string"
+          },
+          "title": "Tags",
+          "type": "array"
+        },
         "provider": {
           "default": "openai",
           "description": "Speech provider adapter (OpenAI or an OpenAI-compatible endpoint)",
@@ -6501,6 +7408,15 @@
       "additionalProperties": false,
       "description": "Memory embedder configuration.",
       "properties": {
+        "tags": {
+          "default": [],
+          "description": "AI policy tags for this embedding backend",
+          "items": {
+            "type": "string"
+          },
+          "title": "Tags",
+          "type": "array"
+        },
         "provider": {
           "default": "openai",
           "description": "Embedder provider (openai, ollama, huggingface, sentence_transformers, vertex_ai, etc)",
@@ -6528,6 +7444,15 @@
       "additionalProperties": false,
       "description": "Memory LLM configuration.",
       "properties": {
+        "tags": {
+          "default": [],
+          "description": "AI policy tags for this memory extraction model",
+          "items": {
+            "type": "string"
+          },
+          "title": "Tags",
+          "type": "array"
+        },
         "provider": {
           "default": "ollama",
           "description": "LLM provider (ollama, openai, openrouter, anthropic)",
@@ -6552,13 +7477,14 @@
       "additionalProperties": false,
       "description": "OpenAI Decisions as the reranker: one probability per candidate, and recall keeps those at its threshold.",
       "properties": {
-        "threshold": {
-          "default": 0.3,
-          "description": "Minimum probability, from 0 to 1, of a memory recalled without being asked for; 0.3 is the value the recall benchmark picked",
-          "maximum": 1.0,
-          "minimum": 0.0,
-          "title": "Threshold",
-          "type": "number"
+        "tags": {
+          "default": [],
+          "description": "AI policy tags for this judgment backend",
+          "items": {
+            "type": "string"
+          },
+          "title": "Tags",
+          "type": "array"
         },
         "timeout_seconds": {
           "default": 1.5,
@@ -6586,6 +7512,14 @@
           "default": null,
           "description": "Credential service holding the OpenAI API key; defaults to the OpenAI provider credential, which may hold a proxy key that api.openai.com rejects",
           "title": "Credentials Service"
+        },
+        "threshold": {
+          "default": 0.3,
+          "description": "Minimum probability, from 0 to 1, of a memory recalled without being asked for; 0.3 is the value the recall benchmark picked",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Threshold",
+          "type": "number"
         }
       },
       "required": [
@@ -6598,13 +7532,14 @@
       "additionalProperties": false,
       "description": "System One as the reranker: one probability per candidate, and recall keeps those at its threshold.",
       "properties": {
-        "threshold": {
-          "default": 0.3,
-          "description": "Minimum probability, from 0 to 1, of a memory recalled without being asked for; 0.3 is the value the recall benchmark picked",
-          "maximum": 1.0,
-          "minimum": 0.0,
-          "title": "Threshold",
-          "type": "number"
+        "tags": {
+          "default": [],
+          "description": "AI policy tags for this judgment backend",
+          "items": {
+            "type": "string"
+          },
+          "title": "Tags",
+          "type": "array"
         },
         "timeout_seconds": {
           "default": 1.5,
@@ -6619,6 +7554,14 @@
           "description": "Judge with System One; requires TYPESAFE_API_KEY",
           "title": "Provider",
           "type": "string"
+        },
+        "threshold": {
+          "default": 0.3,
+          "description": "Minimum probability, from 0 to 1, of a memory recalled without being asked for; 0.3 is the value the recall benchmark picked",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Threshold",
+          "type": "number"
         }
       },
       "required": [
@@ -6743,7 +7686,8 @@
       "$ref": "#/$defs/DebugConfig",
       "default": {
         "log_llm_requests": false,
-        "llm_request_log_dir": null
+        "llm_request_log_dir": null,
+        "llm_request_log_retention_days": 14
       },
       "description": "Debug and diagnostic settings"
     },
@@ -6780,10 +7724,18 @@
         "max_consecutive_agent_replies": 50,
         "knowledge_graph": false,
         "knowledge_graph_edits": true,
+        "participation": null,
+        "mid_turn": null,
+        "cold_cache": null,
         "cheap_model": null,
         "compaction": {
           "enabled": true,
-          "fallback_model": null,
+          "idle": {
+            "enabled": true,
+            "idle_seconds": null,
+            "threshold_percent": null,
+            "threshold_tokens": null
+          },
           "model": null,
           "replay_window_tokens": null,
           "reserve_tokens": 16384,
@@ -6795,6 +7747,8 @@
         "num_history_messages": null,
         "max_tool_calls_from_history": null,
         "max_tool_calls_per_turn": 1000,
+        "max_automatic_wakes": 10,
+        "max_model_calls_per_turn": null,
         "show_tool_calls": true,
         "tool_trace_preview": {
           "max_arg_value_chars": 2000,
@@ -6819,7 +7773,9 @@
           "min_update_interval": 0.5,
           "update_interval": 5.0
         },
+        "thread_summary_passive": false,
         "thread_summary_model": null,
+        "composer_edit_model": null,
         "thread_summary_temperature": 0.2,
         "thread_summary_first_threshold": 1,
         "thread_summary_subsequent_interval": 4
@@ -6840,7 +7796,8 @@
             "model": "text-embedding-3-small",
             "query_prefix": null
           },
-          "provider": "openai"
+          "provider": "openai",
+          "tags": []
         },
         "llm": null,
         "search": {
@@ -6905,6 +7862,18 @@
       "title": "Knowledge Bases",
       "type": "object"
     },
+    "ai_policy": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AIPolicyConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Allowed destinations for outbound AI requests"
+    },
     "reranker": {
       "anyOf": [
         {
@@ -6935,6 +7904,7 @@
         "default_max_body_bytes": 65536,
         "max_body_bytes": 262144,
         "max_triggers_per_owner": 20,
+        "callback_ttl_seconds": 86400,
         "admin_users": [],
         "reactive_enabled": true,
         "max_reactive_triggers_per_owner": 50,
@@ -6980,11 +7950,24 @@
       },
       "description": "Invites to a room by email through the email_invite tool"
     },
+    "judgments": {
+      "additionalProperties": {
+        "$ref": "#/$defs/JudgmentConfig"
+      },
+      "default": {},
+      "description": "Named judgment backends (optional 'default' is inherited by active judgment sites)",
+      "title": "Judgments",
+      "type": "object",
+      "x-mindroom": {
+        "key_placeholder": "default"
+      }
+    },
     "router": {
       "$ref": "#/$defs/RouterConfig",
       "default": {
         "model": "default",
         "judgment": null,
+        "threshold": 0.65,
         "accept_invites": null,
         "access": null
       },
@@ -7038,7 +8021,8 @@
           "extra_kwargs": {},
           "host": null,
           "model": "gpt-transcribe",
-          "provider": "openai"
+          "provider": "openai",
+          "tags": []
         },
         "intelligence": {
           "model": "default"
@@ -7078,6 +8062,46 @@
         "database_url_env": "MINDROOM_EVENT_CACHE_DATABASE_URL"
       },
       "description": "Durable Matrix event-journal store"
+    },
+    "database": {
+      "$ref": "#/$defs/DatabaseDefaultsConfig",
+      "default": {
+        "database_url_env": "MINDROOM_DATABASE_URL",
+        "postgres_schema": null,
+        "pool": {
+          "acquire_timeout_seconds": 15.0,
+          "connect_timeout_seconds": 10.0,
+          "max_idle_seconds": 300.0,
+          "max_lifetime_seconds": 3600.0,
+          "max_size": 8,
+          "min_size": 0,
+          "prepared_statements": true,
+          "statement_timeout_ms": 30000
+        }
+      },
+      "description": "Shared PostgreSQL defaults for session storage and workflow runs (not the event journal)"
+    },
+    "session_storage": {
+      "$ref": "#/$defs/StoreDatabaseConfig",
+      "default": {
+        "backend": "sqlite",
+        "database_url_env": null,
+        "postgres_schema": null,
+        "pool": null,
+        "expected_generation": null
+      },
+      "description": "Session storage database settings, pinned at startup"
+    },
+    "workflow_runs": {
+      "$ref": "#/$defs/StoreDatabaseConfig",
+      "default": {
+        "backend": "sqlite",
+        "database_url_env": null,
+        "postgres_schema": null,
+        "pool": null,
+        "expected_generation": null
+      },
+      "description": "Workflow run database settings, pinned at startup"
     },
     "matrix_sync": {
       "$ref": "#/$defs/MatrixSyncConfig",
@@ -7134,7 +8158,8 @@
       "$ref": "#/$defs/MatrixSpaceConfig",
       "default": {
         "enabled": true,
-        "name": "MindRoom"
+        "name": "MindRoom",
+        "include_personal_rooms": false
       },
       "description": "Optional root Matrix Space for grouping managed rooms"
     },

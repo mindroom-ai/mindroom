@@ -17,19 +17,25 @@ from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.main import Config
 from mindroom.config.reload_status import ConfigReloadStatus
 from mindroom.config.runtime import validate_config_with_runtime
-from mindroom.matrix.personal_room_store import PersonalRoomRecord, personal_room_record_path, write_personal_room
+from mindroom.matrix.personal_room_store import (
+    PersonalRoomRecord,
+    personal_room_record_path,
+    read_personal_room,
+    write_personal_room,
+)
 from mindroom.matrix.personal_rooms import (
     PersonalRoomRosterMismatchError,
     PersonalRoomService,
     PersonalRoomValidationError,
 )
 from mindroom.matrix.room_member_joins import RoomMemberJoin
-from mindroom.matrix.state import MatrixState
+from mindroom.matrix.state import MatrixState, resolve_room_aliases
 from mindroom.personal_agents import _append_personal_agent_roster_entry
 from mindroom.personal_room_lifecycle import PersonalRoomLifecycle, PersonalRoomTarget
 from tests.access_schema_support import joined_members_response
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, test_runtime_paths
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_personal_agents_config import BASE as PERSONAL_AGENTS_BASE
 from tests.test_personal_agents_config import _entry as personal_agent_entry
 
@@ -84,6 +90,8 @@ def coordination(tmp_path: Path) -> Coordination:
         lambda _room_id: True,
         lambda _room_id, _device_id: runtime.client,
         lambda: runtime.client,
+        lambda _room_id: lifecycle,
+        accepting_work=lambda: True,
     )
     return Coordination(lifecycle, owner, local, lookup)
 
@@ -141,6 +149,8 @@ def template_coordination(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Te
         lambda _room_id: True,
         lambda _room_id, _device_id: runtime.client,
         lambda: runtime.client,
+        lambda _room_id: lifecycle,
+        accepting_work=lambda: True,
     )
     return TemplateCoordination(lifecycle, target, lookup, provision, config_reload)
 
@@ -264,7 +274,7 @@ async def test_an_ordinary_message_resolves_no_onboarding_room(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Only a configured command reads the onboarding rooms; every other message is refused without that read."""
-    resolve = Mock(wraps=personal_room_lifecycle.resolve_room_aliases)
+    resolve = Mock(wraps=resolve_room_aliases)
     monkeypatch.setattr(personal_room_lifecycle, "resolve_room_aliases", resolve)
 
     assert not await coordination.lifecycle.handle_command(LOBBY, command("hello there"), "@alice:localhost")
@@ -1549,7 +1559,7 @@ async def test_slow_record_storage_does_not_block_event_loop(
     """The event loop progresses while durable room records are being read."""
     lifecycle = coordination.lifecycle
     record_intent(lifecycle, "alice")
-    read = personal_room_lifecycle.read_personal_room
+    read = read_personal_room
     entered = threading.Event()
     release = threading.Event()
     timed_out = threading.Event()

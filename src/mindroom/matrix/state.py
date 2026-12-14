@@ -15,6 +15,19 @@ from mindroom.atomic_file import atomic_write_bytes_at
 from mindroom.matrix.legacy_state import normalize_legacy_matrix_state
 from mindroom.matrix_identifiers import extract_server_name_from_homeserver
 
+__all__ = [
+    "MatrixAccount",
+    "MatrixRoom",
+    "MatrixState",
+    "get_room_alias_from_id",
+    "get_room_id",
+    "load_rooms",
+    "matrix_state_for_runtime",
+    "resolve_room_aliases",
+    "resolve_room_id",
+    "update_matrix_state",
+]
+
 _MATRIX_STATE_STAT_TTL_SECONDS = 1.0
 _matrix_state_write_generation = 0
 # Serializes every write of the file across threads, including the legacy
@@ -141,17 +154,20 @@ def update_matrix_state(runtime_paths: constants.RuntimePaths, mutate: Callable[
         _write_matrix_state_file(state_file, state.model_dump(mode="json"))
 
 
-def matrix_state_for_runtime(runtime_paths: constants.RuntimePaths) -> MatrixState:
+def matrix_state_for_runtime(
+    runtime_paths: constants.RuntimePaths,
+    *,
+    current_domain: str | None = None,
+) -> MatrixState:
     """Return persisted Matrix state cached by write generation and file signature.
 
     The returned object is shared across callers and must not be mutated;
-    ``update_matrix_state`` changes the file.
+    ``update_matrix_state`` changes the file. Callers that already resolved the domain can pass it in.
     """
+    if current_domain is None:
+        current_domain = _current_runtime_domain(runtime_paths)
     state_file = constants.matrix_state_file(runtime_paths=runtime_paths)
-    return _load_matrix_state_file_cached(
-        *_matrix_state_cache_key(state_file),
-        current_domain=_current_runtime_domain(runtime_paths),
-    )
+    return _load_matrix_state_file_cached(*_matrix_state_cache_key(state_file), current_domain=current_domain)
 
 
 def load_rooms(runtime_paths: constants.RuntimePaths) -> dict[str, MatrixRoom]:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import secrets
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from html import escape
@@ -16,6 +17,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 from mindroom.api import config_lifecycle
+from mindroom.api.app_state import app_state
 from mindroom.api.auth import (
     allow_connections_session_for_oauth_flow,
     authenticate_user,
@@ -29,7 +31,7 @@ from mindroom.api.config_lifecycle import snapshot_oauth_providers
 from mindroom.api.credentials_oauth_flows import (
     consume_pending_oauth_request,
     issue_pending_oauth_state,
-    pending_oauth_opener_origin,
+    pending_oauth_opener_notice,
     pending_oauth_state_browser_auth_source,
 )
 from mindroom.api.credentials_target import (
@@ -44,16 +46,9 @@ from mindroom.api.dashboard_credential_scope import (
 )
 from mindroom.authorization import is_sender_allowed_for_agent_oauth_connection
 from mindroom.background_tasks import run_coroutine_until_complete
+from mindroom.config.resolution import authored_tool_entries
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.logging_config import get_logger
-from mindroom.oauth import (
-    OAuthClaimValidationError,
-    OAuthClientConfigResolution,
-    OAuthProvider,
-    OAuthProviderError,
-    is_oauth_loopback_hostname,
-    is_valid_hosted_oauth_callback_for_request,
-)
 from mindroom.oauth.credential_binding import (
     OAuthCredentialBinding,
     OAuthCredentialBindingParseError,
@@ -64,20 +59,38 @@ from mindroom.oauth.credential_binding import (
 from mindroom.oauth.credential_lifecycle import (
     OAuthCredentialConflictError,
     OAuthCredentialContext,
+    OAuthCredentialsStatus,
     OAuthGroupMember,
     exchange_and_store_oauth_credentials,
     exchange_and_store_oauth_group_credentials,
     load_oauth_credentials_snapshot,
     load_oauth_credentials_status,
     oauth_account_label,
+    oauth_credentials_have_scopes,
     oauth_credentials_usable,
     oauth_verified_claim,
     refresh_oauth_credentials,
     resolve_oauth_credential_context,
+    verify_oauth_access,
 )
+from mindroom.oauth.credential_store import OAuthCredentialUnreadableError
 from mindroom.oauth.discovery import client_id_metadata_document
 from mindroom.oauth.google import with_google_account_picker
-from mindroom.oauth.providers import OAuthUserFacingError, oauth_consent_group_provider
+from mindroom.oauth.providers import (
+    OAuthAccessVerificationResult,
+    OAuthClaimValidationError,
+    OAuthClientConfigResolution,
+    OAuthClientSetupUnavailableError,
+    OAuthConnectionIssue,
+    OAuthProvider,
+    OAuthProviderError,
+    OAuthRefreshRejectedError,
+    OAuthRuntimeBootstrapper,
+    OAuthUserFacingError,
+    is_oauth_loopback_hostname,
+    is_valid_hosted_oauth_callback_for_request,
+    oauth_consent_group_provider,
+)
 from mindroom.oauth.reset import (
     BrowserOAuthResetIntent,
     OAuthResetTargetError,
@@ -96,6 +109,14 @@ from mindroom.oauth.service import (
 )
 from mindroom.origins import dashboard_origin
 from mindroom.runtime_resolution import resolve_agent_execution
+from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.registry import builtin_tool_registry
+from mindroom.tool_system.settings import (
+    ToolConfigOverrideError,
+    ToolInitOverrideError,
+    offered_functions,
+    resolve_tool_settings,
+)
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 
 if TYPE_CHECKING:
@@ -106,12 +127,37 @@ if TYPE_CHECKING:
     from mindroom.oauth.credential_lifecycle import OAuthGroupConnectResult, OAuthGroupSkipReason
     from mindroom.tool_system.worker_routing import WorkerScope
 
+__all__ = [
+    "OAuthClientSetupRequiredError",
+    "OAuthConnectResponse",
+    "OAuthStatusResponse",
+    "PersonalConnectionView",
+    "authorize",
+    "callback",
+    "client_metadata",
+    "confirm_reset",
+    "connect",
+    "connection_status",
+    "dashboard_oauth_context",
+    "disconnect",
+    "personal_connection_view",
+    "reset_and_authorize",
+    "reset_connection",
+    "router",
+    "start_connect",
+    "start_group_connect",
+    "status",
+    "success",
+]
+
 router = APIRouter(prefix="/api/oauth", tags=["oauth"])
 logger = get_logger(__name__)
 # What a popup's OAuth page posts to the page that opened it, which then stops waiting.
 _OAUTH_OPENER_MESSAGE_TYPE = "mindroom-oauth"
 _OAUTH_POPUP_CLOSE_DELAY_MS = 1500
+_OAUTH_FLOW_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _OAUTH_CANCELLED_MESSAGE = "You cancelled. Nothing was connected."
+_INVALID_ATLASSIAN_TOOL_SETTINGS = "The Atlassian tool settings are invalid."
 _OAUTH_STALE_CONNECTION_MESSAGE = (
     "This OAuth connection changed before the request completed. Start the connection again from the dashboard "
     "or request a fresh connection link from the conversation."
@@ -132,6 +178,7 @@ class OAuthConnectResponse(BaseModel):
     provider: str
     auth_url: str
     completion_origin: str
+    flow_id: str | None = None
 
 
 class OAuthStatusResponse(BaseModel):
@@ -142,21 +189,38 @@ class OAuthStatusResponse(BaseModel):
     credential_service: str
     tool_config_service: str | None = None
     client_config_service: str | None = None
+    client_config_secret_required: bool = True
     client_config_redirect_uri_supported: bool = False
     default_redirect_uri: str
     connected: bool
     has_client_config: bool
+    # Connect can attempt client setup even when no suitable client is stored.
+    can_provision_client: bool = False
     has_custom_client_config: bool = False
     has_service_account_config: bool = False
+    # A grant can still be removed even when refresh or destination verification says it cannot be used.
+    has_saved_grant: bool = False
     reset_required: bool = False
+    issue: OAuthConnectionIssue | None = None
+    issue_detail: str | None = None
     email: str | None = None
     account_label: str | None = None
     hosted_domain: str | None = None
     capabilities: list[str] = Field(default_factory=list)
+    # Capabilities the connected grant lacks until the account reconnects, from the provider's optional scopes.
+    reconnect_to_enable: list[str] = Field(default_factory=list)
 
 
 class _UnknownOAuthProviderError(HTTPException):
     """The provider in the URL is not registered; its detail repeats the URL text, which browser pages never show."""
+
+
+class OAuthClientSetupRequiredError(HTTPException):
+    """Connection needs a saved OAuth client; portal guidance omits dashboard-only details."""
+
+    def __init__(self, public_detail: str, *, dashboard_detail: str | None = None) -> None:
+        super().__init__(status_code=503, detail=dashboard_detail or public_detail)
+        self.public_detail = public_detail
 
 
 def _load_provider(
@@ -222,15 +286,24 @@ def _client_returns_to_request(
     resolution: OAuthClientConfigResolution,
 ) -> bool:
     """Return whether an OAuth client can return to the requesting browser host."""
-    if resolution.custom or is_oauth_loopback_hostname(request.url.hostname):
+    if resolution.custom or resolution.platform_relayed or is_oauth_loopback_hostname(request.url.hostname):
         return True
     hostname = oauth_callback_hostname(request)
-    if resolution.platform_relayed:
-        return bool(runtime_paths.env_value("MINDROOM_PUBLIC_URL")) and is_valid_hosted_oauth_callback_for_request(
-            provider.default_redirect_uri(runtime_paths),
-            hostname,
-        )
     return _dynamic_client_matches_hosted_callback(resolution, provider, runtime_paths, hostname)
+
+
+def _can_attempt_client_setup(request: Request, provider: OAuthProvider, runtime_paths: RuntimePaths) -> bool:
+    """Offer offline setup only where a bootstrapped client can return to the browser."""
+    bootstrapper = provider.runtime_bootstrapper
+    if not provider.client_config_services or not isinstance(bootstrapper, OAuthRuntimeBootstrapper):
+        return False
+    on_loopback = is_oauth_loopback_hostname(request.url.hostname)
+    if not on_loopback and not is_valid_hosted_oauth_callback_for_request(
+        provider.default_redirect_uri(runtime_paths),
+        oauth_callback_hostname(request),
+    ):
+        return False
+    return bootstrapper.can_attempt_client_setup(runtime_paths, on_loopback)
 
 
 async def _client_config_resolution_for_request(
@@ -243,6 +316,8 @@ async def _client_config_resolution_for_request(
     """Resolve an OAuth client that can return to the requesting browser host."""
     try:
         resolution = await provider.client_config_resolution_async(runtime_paths)
+    except OAuthClientSetupUnavailableError as exc:
+        raise OAuthClientSetupRequiredError(exc.public_detail, dashboard_detail=str(exc)) from exc
     except OAuthUserFacingError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except OAuthProviderError as exc:
@@ -252,13 +327,24 @@ async def _client_config_resolution_for_request(
             error_type=type(exc).__name__,
         )
         raise HTTPException(status_code=503, detail="OAuth client configuration could not be resolved") from exc
-    if resolution is None or _client_returns_to_request(request, provider, runtime_paths, resolution):
+    if resolution is None:
+        return resolution
+    if resolution.platform_relayed:
+        # Unlike Google, the relay returns to the tenant's canonical host. Check the browser before issuing state.
+        if is_oauth_loopback_hostname(request.url.hostname) or is_valid_hosted_oauth_callback_for_request(
+            provider.default_redirect_uri(runtime_paths),
+            oauth_callback_hostname(request),
+        ):
+            return resolution
+        if reject_remote_provisioned:
+            detail = "Open MindRoom at its configured MINDROOM_PUBLIC_URL to connect Google through the platform relay."
+            raise HTTPException(status_code=503, detail=detail)
+        return None
+    if _client_returns_to_request(request, provider, runtime_paths, resolution):
         return resolution
     if reject_remote_provisioned:
         detail = (
-            "Open MindRoom at its configured MINDROOM_PUBLIC_URL to connect Google through the platform relay."
-            if resolution.platform_relayed
-            else "The provisioned OAuth client is available only when MindRoom is opened on localhost. "
+            "The provisioned OAuth client is available only when MindRoom is opened on localhost. "
             "Set MINDROOM_PUBLIC_URL and configure a custom OAuth client for remote access."
         )
         raise HTTPException(status_code=503, detail=detail)
@@ -316,6 +402,9 @@ async def _issue_authorization_url(
     agent_name: str | None,
     connect_target: OAuthConnectTarget | None = None,
     credential_service: str | None = None,
+    include_optional_scopes: bool = False,
+    record_opener_origin: bool = False,
+    egress_flow: bool = False,
 ) -> OAuthConnectResponse:
     conversation_context = None
     if connect_target is not None:
@@ -342,6 +431,9 @@ async def _issue_authorization_url(
             payload=payload,
             browser_user_required=connect_target is None or connect_target.binding.worker_scope != "shared",
             credential_service=credential_service,
+            include_optional_scopes=include_optional_scopes,
+            record_opener_origin=record_opener_origin,
+            egress_flow=egress_flow,
         )
 
 
@@ -369,10 +461,11 @@ async def _connect_context(
         target = _resolve_oauth_credentials_target(request, provider, agent_name=agent_name)
         context = _credential_context(provider, target)
     if resolution is None:
-        detail = (
+        public_detail = "This service needs its OAuth client saved in the MindRoom dashboard before it can connect."
+        dashboard_detail = (
             f"{provider.display_name} needs its OAuth client saved in the MindRoom dashboard before it can connect."
         )
-        raise HTTPException(status_code=503, detail=detail)
+        raise OAuthClientSetupRequiredError(public_detail, dashboard_detail=dashboard_detail)
     return context
 
 
@@ -381,6 +474,8 @@ def _authorization_start_errors(provider: OAuthProvider) -> Iterator[None]:
     """Refuse a connect whose provider cannot start the authorization, naming only what the user can act on."""
     try:
         yield
+    except OAuthClientSetupUnavailableError as exc:
+        raise OAuthClientSetupRequiredError(exc.public_detail, dashboard_detail=str(exc)) from exc
     except OAuthUserFacingError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except OAuthProviderError as exc:
@@ -402,10 +497,19 @@ async def _authorization_response(
     browser_user_required: bool = True,
     credential_service: str | None = None,
     group_members: Sequence[Mapping[str, str]] = (),
+    include_optional_scopes: bool = False,
+    record_opener_origin: bool = False,
+    egress_flow: bool = False,
 ) -> OAuthConnectResponse:
     """Issue the pending state of one authorization request and return the provider URL that carries it."""
     endpoints = await provider.runtime_endpoints(runtime_paths)
     code_verifier = provider.issue_pkce_code_verifier()
+    opener_origin = (
+        _validated_opener_origin(request.headers.get("origin"), provider, runtime_paths)
+        if record_opener_origin
+        else None
+    )
+    flow_id = secrets.token_urlsafe(12) if record_opener_origin else None
     state = issue_pending_oauth_state(
         request,
         provider.id,
@@ -414,19 +518,27 @@ async def _authorization_response(
         code_verifier=code_verifier,
         token_url=endpoints.token_url,
         browser_user_required=browser_user_required,
-        # The page that started the flow, so the popup's last page can tell it how the flow ended.
-        opener_origin=_validated_opener_origin(request.headers.get("origin"), provider, runtime_paths),
+        opener_origin=opener_origin,
+        flow_id=flow_id,
         credential_service=credential_service,
         group_members=group_members,
+        include_optional_scopes=include_optional_scopes,
+        egress_flow=egress_flow,
     )
     auth_url = await provider.authorization_uri_async(
         runtime_paths,
         endpoints,
         state=state,
         code_verifier=code_verifier,
+        include_optional_scopes=include_optional_scopes,
     )
     completion_origin = _oauth_success_origin(provider, runtime_paths)
-    return OAuthConnectResponse(provider=provider.id, auth_url=auth_url, completion_origin=completion_origin)
+    return OAuthConnectResponse(
+        provider=provider.id,
+        auth_url=auth_url,
+        completion_origin=completion_origin,
+        flow_id=flow_id,
+    )
 
 
 async def _credential_context_binding_payload(context: OAuthCredentialContext) -> dict[str, str]:
@@ -473,7 +585,7 @@ def _conversation_connect_context(
         agent_name,
         config,
         runtime_paths,
-        config_lifecycle.app_state(request.app).runtime.agent_reply_memberships,
+        app_state(request.app).runtime.agent_reply_memberships,
         requester_owned=binding.requester_owned,
     ):
         raise HTTPException(status_code=403, detail="The link requester cannot manage this agent's credentials")
@@ -596,7 +708,7 @@ def _verify_browser_reset_intent(
             config=config,
             runtime_paths=runtime_paths,
             execution_identity=identity,
-            membership_index=config_lifecycle.app_state(request.app).runtime.agent_reply_memberships,
+            membership_index=app_state(request.app).runtime.agent_reply_memberships,
         )
     except OAuthResetTargetError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -606,11 +718,10 @@ def _verify_browser_reset_intent(
 
 
 async def _verify_pending_target_binding(
-    provider: OAuthProvider,
     pending_payload: dict[str, str] | None,
-    target: RequestCredentialsTarget,
+    context: OAuthCredentialContext,
 ) -> None:
-    if pending_payload != await _credential_context_binding_payload(_credential_context(provider, target)):
+    if pending_payload != await _credential_context_binding_payload(context):
         raise HTTPException(status_code=409, detail=_OAUTH_STALE_CONNECTION_MESSAGE)
 
 
@@ -748,6 +859,7 @@ class _OpenerNotice:
 
     provider_id: str
     opener_origin: str | None = None
+    flow_id: str | None = None
 
 
 def _opener_notice_script(
@@ -756,18 +868,38 @@ def _opener_notice_script(
     *,
     auto_close: bool = True,
 ) -> str:
-    """Return page script that tells the popup's opener how the flow ended, then closes the popup after a moment.
+    """Notify the opener at its recorded origin, or a same-origin opener if none was recorded, never `*`.
 
-    The message goes to the opener origin the flow recorded, else to the page's own origin, never to `*`, so only a
-    MindRoom page that opened the popup (the Connections page or the dashboard) can read it. On its own origin the
-    page posts only to a same-origin opener: one opened from a chat link, or from no page, stays open so its text can
-    be read. A recorded origin of another MindRoom host cannot be checked that way, as the opener is cross-origin.
-    Without `auto_close`, the popup stays open after telling its opener, for a page whose text the opener cannot show.
+    When COOP severs the opener, a same-origin UI flow can still notify its page by broadcast. A successful UI popup
+    can close even without notifying the opener, which can check its status. Otherwise, leave an unreported outcome
+    or a result with details the opener cannot show (`auto_close=False`) open so the text can be read.
     """
     message = {"type": _OAUTH_OPENER_MESSAGE_TYPE, "status": status, "provider": notice.provider_id}
-    close = f"\n        window.setTimeout(() => window.close(), {_OAUTH_POPUP_CLOSE_DELAY_MS});" if auto_close else ""
+    if notice.flow_id is not None:
+        message["flow_id"] = notice.flow_id
+    has_ui_flow = notice.opener_origin is not None and notice.flow_id is not None
+    broadcast = (
+        """ else if (mindroomTarget === window.location.origin && typeof BroadcastChannel === "function") {
+        try {
+          const mindroomChannel = new BroadcastChannel("mindroom-oauth");
+          mindroomChannel.postMessage(mindroomMessage);
+          mindroomChannel.close();
+          mindroomNotified = true;
+        } catch (error) {}
+      }"""
+        if has_ui_flow
+        else ""
+    )
+    close = ""
+    if auto_close:
+        schedule_close = f"window.setTimeout(() => window.close(), {_OAUTH_POPUP_CLOSE_DELAY_MS});"
+        if status == "connected" and has_ui_flow:
+            close = f"\n      {schedule_close}"
+        else:
+            close = f"\n      if (mindroomNotified) {{\n        {schedule_close}\n      }}"
     return f"""
       const mindroomTarget = {_script_json(notice.opener_origin)} || window.location.origin;
+      const mindroomMessage = {_script_json(message)};
       let mindroomOpener = null;
       try {{
         if (
@@ -780,9 +912,11 @@ def _opener_notice_script(
       }} catch (error) {{
         // Another site opened this window; it can neither read the message nor show the outcome.
       }}
+      let mindroomNotified = false;
       if (mindroomOpener) {{
-        mindroomOpener.postMessage({_script_json(message)}, mindroomTarget);{close}
-      }}"""
+        mindroomOpener.postMessage(mindroomMessage, mindroomTarget);
+        mindroomNotified = true;
+      }}{broadcast}{close}"""
 
 
 def _oauth_browser_error_response(
@@ -792,6 +926,7 @@ def _oauth_browser_error_response(
     title: str | None = None,
     notice: _OpenerNotice | None = None,
     outcome: Literal["cancelled", "error"] = "error",
+    auto_close: bool = True,
 ) -> HTMLResponse:
     """Render a browser-readable OAuth error without exposing a raw API payload.
 
@@ -800,7 +935,7 @@ def _oauth_browser_error_response(
     """
     if title is None:
         title = "OAuth connection changed" if status_code == 409 else "OAuth reset unavailable"
-    script = "" if notice is None else _opener_notice_script(notice, outcome)
+    script = "" if notice is None else _opener_notice_script(notice, outcome, auto_close=auto_close)
     return _oauth_browser_page(title, message, tone="error", status_code=status_code, script=script)
 
 
@@ -820,20 +955,19 @@ def _validated_opener_origin(origin: str | None, provider: OAuthProvider, runtim
 def _opener_notice(request: Request, provider_id: str, *, from_state: bool = False) -> _OpenerNotice | None:
     """Return the notice for a page answering `request`: a registered provider, at a validated opener origin.
 
-    The origin is the request's own Origin header, or with `from_state` the one the callback's pending state recorded.
-    That state is read, never consumed, so this works before the callback is handled and for a refusal of it.
+    Only a callback reads the origin and flow ID from pending state, without consuming it. A refused chat link is
+    not a UI popup, even if the browser sent an Origin header.
     An unknown provider gets none, so a page names only a real provider, never other URL text.
     """
     try:
         provider, runtime_paths = _load_provider(request, provider_id)
     except _UnknownOAuthProviderError:
         return None
-    origin = (
-        pending_oauth_opener_origin(request, provider.id, request.query_params.get("state"))
-        if from_state
-        else request.headers.get("origin")
-    )
-    return _OpenerNotice(provider.id, _validated_opener_origin(origin, provider, runtime_paths))
+    if not from_state:
+        return _OpenerNotice(provider.id)
+    state = request.query_params.get("state")
+    origin, flow_id = pending_oauth_opener_notice(request, provider.id, state)
+    return _OpenerNotice(provider.id, _validated_opener_origin(origin, provider, runtime_paths), flow_id)
 
 
 def _oauth_browser_error_message(exc: HTTPException) -> str:
@@ -888,9 +1022,15 @@ async def connect(
     request: Request,
     _user: Annotated[AuthUser, Depends(verify_user)],
     agent_name: str | None = None,
+    include_optional_scopes: bool = False,
 ) -> OAuthConnectResponse:
     """Start a provider OAuth flow and return the external authorization URL."""
-    return await start_connect(request, provider_id, agent_name=agent_name)
+    return await start_connect(
+        request,
+        provider_id,
+        agent_name=agent_name,
+        include_optional_scopes=include_optional_scopes,
+    )
 
 
 async def start_connect(
@@ -899,10 +1039,13 @@ async def start_connect(
     *,
     agent_name: str | None,
     credential_service: str | None = None,
+    include_optional_scopes: bool = False,
+    egress_flow: bool = False,
 ) -> OAuthConnectResponse:
     """Start the flow of the provider's connection for an authorized request, bound to its login.
 
     The connection is stored under `credential_service` when given (Agent Keys).
+    An `egress_flow` does not apply toolkit settings even when it stores the grant under the provider's own name.
     """
     provider, runtime_paths = _load_provider(request, provider_id, credential_service)
     return await _issue_authorization_url(
@@ -911,6 +1054,9 @@ async def start_connect(
         runtime_paths,
         agent_name=agent_name,
         credential_service=credential_service,
+        include_optional_scopes=include_optional_scopes,
+        record_opener_origin=True,
+        egress_flow=egress_flow,
     )
 
 
@@ -922,7 +1068,7 @@ async def start_group_connect(
 ) -> OAuthConnectResponse:
     """Start one sign-in for consent group members of an authorized request, bound to its login.
 
-    The first member leads the request for every member's scopes, and its callback stores the account for each member.
+    The first member leads the request for every member's required scopes, and its callback stores the account for each member.
     """
     lead = oauth_consent_group_provider(members)
     runtime_paths = config_lifecycle.bind_current_request_snapshot(request).runtime_paths
@@ -936,6 +1082,7 @@ async def start_group_connect(
             agent_name=agent_name,
             payload=None,
             group_members=group_members,
+            record_opener_origin=True,
         )
 
 
@@ -945,6 +1092,7 @@ async def authorize(
     request: Request,
     agent_name: str | None = None,
     connect_token: str | None = None,
+    include_optional_scopes: bool = False,
 ) -> Response:
     """Start a provider OAuth flow from a browser-openable MindRoom URL.
 
@@ -952,7 +1100,13 @@ async def authorize(
     with the same status as the JSON error would have had.
     """
     try:
-        return await _authorize(provider_id, request, agent_name=agent_name, connect_token=connect_token)
+        return await _authorize(
+            provider_id,
+            request,
+            agent_name=agent_name,
+            connect_token=connect_token,
+            include_optional_scopes=include_optional_scopes,
+        )
     except HTTPException as exc:
         return _oauth_flow_error_response(exc, notice=_opener_notice(request, provider_id))
 
@@ -963,6 +1117,7 @@ async def _authorize(
     *,
     agent_name: str | None,
     connect_token: str | None,
+    include_optional_scopes: bool = False,
 ) -> Response:
     provider, runtime_paths = _load_provider(request, provider_id)
     connect_target = None
@@ -971,6 +1126,8 @@ async def _authorize(
             connect_target = lookup_oauth_connect_token(provider, runtime_paths, connect_token)
         except OAuthProviderError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if include_optional_scopes != connect_target.include_optional_scopes:
+            raise HTTPException(status_code=400, detail="OAuth link scope selection does not match this request")
     if connect_target is None or connect_target.binding.worker_scope != "shared":
         login_redirect = await _require_oauth_browser_user(request, link=connect_target is not None)
         if login_redirect is not None:
@@ -981,6 +1138,8 @@ async def _authorize(
         runtime_paths,
         agent_name=agent_name,
         connect_target=connect_target,
+        include_optional_scopes=include_optional_scopes,
+        egress_flow=connect_target.egress_flow if connect_target is not None else False,
     )
     if connect_token and connect_target is not None:
         try:
@@ -1134,20 +1293,49 @@ async def success(
     request: Request,
     _user: Annotated[AuthUser, Depends(verify_user)],
     opener_origin: str | None = None,
+    flow_id: str | None = None,
 ) -> HTMLResponse:
     """Signal OAuth completion to the dashboard popup opener, at `opener_origin` when it is an allowed origin."""
     provider, runtime_paths = _load_provider(request, provider_id)
-    return _oauth_success_response(provider, _validated_opener_origin(opener_origin, provider, runtime_paths))
+    notice = _OpenerNotice(
+        provider.id,
+        _validated_opener_origin(opener_origin, provider, runtime_paths),
+        flow_id if flow_id is not None and _OAUTH_FLOW_ID_PATTERN.fullmatch(flow_id) else None,
+    )
+    return _oauth_success_response(provider, notice)
 
 
-def _oauth_success_response(provider: OAuthProvider, opener_origin: str | None) -> HTMLResponse:
-    """Render a browser-readable OAuth completion response that also tells the popup's opener."""
+def _oauth_success_response(
+    provider: OAuthProvider,
+    notice: _OpenerNotice,
+    *,
+    missing_capabilities: tuple[str, ...] = (),
+) -> HTMLResponse:
+    """Render the OAuth outcome, leaving the page open when optional capabilities are missing."""
+    message = f"{provider.display_name} is connected. You can close this window."
+    if missing_capabilities:
+        message = (
+            f"{provider.display_name} is connected, but {', '.join(missing_capabilities)} access was not granted. "
+            "You can close this window and retry to grant it."
+        )
     return _oauth_browser_page(
         f"{provider.display_name} connected",
-        f"{provider.display_name} is connected. You can close this window.",
+        message,
         tone="success",
-        script=_opener_notice_script(_OpenerNotice(provider.id, opener_origin), "connected"),
+        script=_opener_notice_script(
+            notice,
+            "connected",
+            auto_close=not missing_capabilities,
+        ),
     )
+
+
+@dataclass(frozen=True)
+class _SingleCallbackOutcome:
+    """What a single-provider sign-in stored and how it started."""
+
+    dashboard_flow: bool
+    missing_capabilities: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1163,6 +1351,7 @@ _GROUP_SKIP_REASONS: dict[OAuthGroupSkipReason, str] = {
     "changed": "changed while you were signing in",
     "account_not_allowed": "this account is not allowed",
     "scopes_not_granted": "access was not granted",
+    "access_not_verified": "could not verify access for this connection",
 }
 
 
@@ -1198,10 +1387,13 @@ def _group_callback_response(outcome: _GroupCallbackOutcome, notice: _OpenerNoti
     )
 
 
-def _success_redirect_url(provider: OAuthProvider, runtime_paths: RuntimePaths, opener_origin: str | None) -> str:
-    """Return the success page URL, carrying the flow's opener origin for the page to post to."""
+def _success_redirect_url(provider: OAuthProvider, runtime_paths: RuntimePaths, notice: _OpenerNotice) -> str:
+    """Return the success page URL, carrying the flow's notice details when available."""
     url = oauth_success_redirect_url(provider, runtime_paths)
-    return url if opener_origin is None else f"{url}?{urlencode({'opener_origin': opener_origin})}"
+    query = {
+        key: value for key, value in {"opener_origin": notice.opener_origin, "flow_id": notice.flow_id}.items() if value
+    }
+    return f"{url}?{urlencode(query)}" if query else url
 
 
 async def _store_callback_credentials(
@@ -1211,11 +1403,8 @@ async def _store_callback_credentials(
     *,
     code: str,
     state: str,
-) -> bool | _GroupCallbackOutcome:
-    """Resolve and store one callback's exact credential target, or each member's for a consent group sign-in.
-
-    Returns a consent group's outcome, else whether the flow started on the dashboard rather than from a chat link.
-    """
+) -> _SingleCallbackOutcome | _GroupCallbackOutcome:
+    """Resolve and store one callback's exact credential target, or each member's for a consent group sign-in."""
     pending = consume_pending_oauth_request(request, provider.id, state)
     if pending.credential_service is not None:
         provider = replace(provider, credential_service=pending.credential_service)
@@ -1252,22 +1441,45 @@ async def _store_callback_credentials(
         )
         context = _credential_context(provider, target)
     else:
-        target = None
-        context = _conversation_context_from_pending_payload(request, provider, runtime_paths, pending.payload)
+        context = _conversation_context_from_pending_payload(
+            request,
+            provider,
+            runtime_paths,
+            pending.payload,
+        )
 
-    async def verify_and_store() -> None:
-        if target is not None:
-            await _verify_pending_target_binding(provider, pending.payload, target)
-        await exchange_and_store_oauth_credentials(
+    async def verify_and_store() -> dict[str, object]:
+        if not conversation_flow:
+            await _verify_pending_target_binding(pending.payload, context)
+        egress_flow = pending.egress_flow or pending.credential_service is not None
+        try:
+            tool_settings = (
+                None
+                if egress_flow
+                else await _atlassian_verification_tool_settings(request, context, pending.agent_name)
+            )
+        except (ToolConfigOverrideError, ToolInitOverrideError) as exc:
+            raise OAuthUserFacingError(_INVALID_ATLASSIAN_TOOL_SETTINGS) from exc
+        return await exchange_and_store_oauth_credentials(
             context,
             code,
             pending.code_verifier,
             token_url=token_url,
             expected_connection_generation=_pending_connection_generation(pending.payload),
+            include_optional_scopes=pending.include_optional_scopes,
+            tool_settings=tool_settings,
+            egress_flow=egress_flow,
         )
 
-    await run_coroutine_until_complete(verify_and_store())
-    return not conversation_flow
+    published = await run_coroutine_until_complete(verify_and_store())
+    missing_capabilities: tuple[str, ...] = ()
+    if pending.include_optional_scopes:
+        missing_capabilities = tuple(
+            capability
+            for scope, capability in provider.optional_scopes.items()
+            if not oauth_credentials_have_scopes(published, (scope,))
+        )
+    return _SingleCallbackOutcome(dashboard_flow=not conversation_flow, missing_capabilities=missing_capabilities)
 
 
 async def _store_group_credentials(
@@ -1298,7 +1510,7 @@ async def _complete_oauth_callback(
     *,
     code: str,
     state: str,
-) -> bool | _GroupCallbackOutcome:
+) -> _SingleCallbackOutcome | _GroupCallbackOutcome:
     """Store callback credentials and map failures to the public OAuth boundary."""
     try:
         return await _store_callback_credentials(
@@ -1312,7 +1524,7 @@ async def _complete_oauth_callback(
         if exc.status_code == 409:
             raise OAuthCredentialConflictError(str(exc.detail)) from exc
         raise
-    except OAuthCredentialConflictError:
+    except (OAuthCredentialConflictError, OAuthUserFacingError):
         raise
     except OAuthClaimValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1339,13 +1551,21 @@ async def callback(provider_id: str, request: Request) -> Response:
     The provider sends the browser here, so every refusal, a cancelled authorization included, is a page the popup
     can show, with the same status as the JSON error would have had.
     """
-    # Read before handling, which consumes the state that recorded the opener's origin.
+    # Read before handling, which consumes the state that recorded the notice details.
     notice = _opener_notice(request, provider_id, from_state=True)
     error = request.query_params.get("error")
     if error:
         return _oauth_provider_error_response(error, notice=notice)
     try:
         return await _handle_callback(provider_id, request, notice)
+    except OAuthUserFacingError as exc:
+        return _oauth_browser_error_response(
+            str(exc),
+            status_code=400,
+            title="Account connection failed",
+            notice=notice,
+            auto_close=False,
+        )
     except HTTPException as exc:
         return _oauth_flow_error_response(exc, notice=notice)
 
@@ -1378,13 +1598,12 @@ async def _handle_callback(provider_id: str, request: Request, notice: _OpenerNo
     except OAuthCredentialConflictError:
         return _oauth_browser_error_response(_OAUTH_STALE_CONNECTION_MESSAGE, status_code=409, notice=notice)
 
-    opener_origin = notice.opener_origin if notice is not None else None
+    notice = notice or _OpenerNotice(provider.id)
     if isinstance(completed, _GroupCallbackOutcome):
-        return _group_callback_response(completed, _OpenerNotice(provider.id, opener_origin))
-    dashboard_flow = completed
-    if not dashboard_flow:
-        return _oauth_success_response(provider, opener_origin)
-    return RedirectResponse(url=_success_redirect_url(provider, runtime_paths, opener_origin))
+        return _group_callback_response(completed, notice)
+    if not completed.dashboard_flow or completed.missing_capabilities:
+        return _oauth_success_response(provider, notice, missing_capabilities=completed.missing_capabilities)
+    return RedirectResponse(url=_success_redirect_url(provider, runtime_paths, notice))
 
 
 @router.get("/{provider_id}/client-metadata.json")
@@ -1406,7 +1625,8 @@ async def status(
     agent_name: str | None = None,
 ) -> OAuthStatusResponse:
     """Return scoped connection status for one provider."""
-    return await connection_status(request, dashboard_oauth_context(request, provider_id, agent_name=agent_name))
+    context = dashboard_oauth_context(request, provider_id, agent_name=agent_name)
+    return await connection_status(request, context, offer_client_setup=True, agent_name=agent_name)
 
 
 def dashboard_oauth_context(
@@ -1425,6 +1645,66 @@ def dashboard_oauth_context(
     return _credential_context(provider, target)
 
 
+async def _atlassian_verification_tool_settings(
+    request: Request,
+    context: OAuthCredentialContext,
+    agent_name: str | None,
+) -> Mapping[str, object] | None:
+    """Resolve built-in and named Atlassian tools' settings in their actual execution scope, not the token's scope."""
+    provider = context.provider
+    tool_name = provider.id
+    if (
+        provider.access_verifier is None
+        or provider.tool_config_service != tool_name
+        or not (tool_name == "atlassian" or tool_name.endswith("_atlassian"))
+    ):
+        return None
+    config = config_lifecycle.last_good_runtime_config(request)
+    tools = config_plugins(config, context.runtime_paths).tools if config is not None else builtin_tool_registry()
+    metadata = tools.entries.get(tool_name)
+    if metadata is None:
+        return None
+    worker_target = None
+    overrides = None
+    shared_services = None
+    if agent_name is not None:
+        if config is None or agent_name not in config.agents:
+            return None
+        entry = next((entry for entry in authored_tool_entries(config, agent_name) if entry.name == tool_name), None)
+        # Requester-scoped tokens can span agents. Resolve settings for this agent using the requester's identity.
+        identity = context.worker_target.execution_identity if context.worker_target is not None else None
+        worker_target = resolve_agent_execution(
+            agent_name,
+            config,
+            context.runtime_paths,
+            execution_identity=identity,
+        ).worker_target
+        # Dashboard Tools can save settings before the toolkit has an authored entry.
+        overrides = entry.tool_config_overrides if entry is not None else None
+        if worker_target.worker_scope is not None:
+            shared_services = config.get_worker_grantable_credentials()
+    settings = await asyncio.to_thread(
+        resolve_tool_settings,
+        tool_name,
+        context.runtime_paths,
+        tools=tools,
+        worker_target=worker_target,
+        credentials_manager=context.credentials_manager,
+        allowed_shared_services=shared_services,
+        tool_config_overrides=overrides,
+    )
+    # The toolkit's declared functions, write flag, and space limits predict its constructor's surface.
+    try:
+        functions, _ = offered_functions(metadata, settings.values, validate_filters=True)
+    except (TypeError, ValueError) as exc:
+        raise ToolConfigOverrideError(str(exc)) from exc
+    return {
+        "site_url": settings.values.get("site_url"),
+        "cloud_id": settings.values.get("cloud_id"),
+        "offered_functions": functions,
+    }
+
+
 @dataclass(frozen=True)
 class PersonalConnectionView:
     """What one viewer may see and do with a provider's connection."""
@@ -1433,6 +1713,9 @@ class PersonalConnectionView:
     can_connect: bool
     reset_required: bool
     account_label: str | None
+    issue: OAuthConnectionIssue | None = None
+    issue_detail: str | None = None
+    has_saved_grant: bool = False
 
 
 def personal_connection_view(result: OAuthStatusResponse, *, can_manage: bool) -> PersonalConnectionView:
@@ -1444,11 +1727,16 @@ def personal_connection_view(result: OAuthStatusResponse, *, can_manage: bool) -
     own connection, and the broker refuses it on shared agents.
     """
     personal = not result.has_service_account_config
+    connected = result.connected and (personal or not can_manage)
+    show_issue = personal and can_manage and not result.reset_required
     return PersonalConnectionView(
-        connected=result.connected and (personal or not can_manage),
-        can_connect=result.has_client_config and personal and can_manage,
+        connected=connected,
+        can_connect=(result.has_client_config or result.can_provision_client) and personal and can_manage,
         reset_required=result.reset_required,
-        account_label=result.account_label if personal else None,
+        account_label=result.account_label if personal and (can_manage or connected) else None,
+        issue=result.issue if show_issue else None,
+        issue_detail=result.issue_detail if show_issue else None,
+        has_saved_grant=show_issue and result.has_saved_grant,
     )
 
 
@@ -1464,55 +1752,95 @@ async def _credentials_usable(
     return await asyncio.to_thread(oauth_credentials_usable, provider, runtime_paths, credentials)
 
 
+async def _refresh_connection_status(
+    context: OAuthCredentialContext,
+    previous: OAuthCredentialsStatus,
+) -> tuple[OAuthCredentialsStatus, OAuthAccessVerificationResult]:
+    """Classify refresh health without verifying access or changing the refresh lifecycle's storage policy."""
+    try:
+        credentials = await refresh_oauth_credentials(context)
+    except OAuthCredentialUnreadableError:
+        return OAuthCredentialsStatus(None, reset_required=True), OAuthAccessVerificationResult("ok")
+    except OAuthRefreshRejectedError:
+        return OAuthCredentialsStatus(None, reset_required=False), OAuthAccessVerificationResult(
+            "reauth_required",
+            "The provider rejected the saved authorization. Reconnect to restore access.",
+        )
+    except OAuthProviderError:
+        return previous, OAuthAccessVerificationResult(
+            "temporarily_unavailable",
+            "MindRoom could not refresh this connection. Try again shortly.",
+        )
+    return OAuthCredentialsStatus(credentials, reset_required=False), OAuthAccessVerificationResult("ok")
+
+
+async def _verify_connection_access(
+    request: Request,
+    context: OAuthCredentialContext,
+    credentials: Mapping[str, object],
+    agent_name: str | None,
+) -> OAuthAccessVerificationResult:
+    """Verify live access, ignoring toolkit settings for separately stored Agent Keys accounts."""
+    provider = context.provider
+    snapshot = config_lifecycle.bind_current_request_snapshot(request)
+    default_provider = snapshot_oauth_providers(snapshot).get(provider.id)
+    egress_flow = default_provider is not None and provider.credential_service != default_provider.credential_service
+    try:
+        tool_settings = (
+            None if egress_flow else await _atlassian_verification_tool_settings(request, context, agent_name)
+        )
+    except (ToolConfigOverrideError, ToolInitOverrideError):
+        return OAuthAccessVerificationResult("destination_mismatch", _INVALID_ATLASSIAN_TOOL_SETTINGS)
+    return await verify_oauth_access(provider, credentials, tool_settings, egress_flow=egress_flow)
+
+
 async def connection_status(
     request: Request,
     context: OAuthCredentialContext,
     *,
     refresh: bool = True,
-    bootstrap_client: bool = True,
+    bootstrap_client: bool = False,
+    offer_client_setup: bool = False,
+    agent_name: str | None = None,
 ) -> OAuthStatusResponse:
     """Load connection state after the caller has authorized the credential target.
 
-    `refresh=False` skips the token refresh, so a listing never waits on the provider's token endpoint, and reads a
-    scope that never stored anything as not connected without creating its store.
-    `bootstrap_client=False` reads only the stored OAuth client and never bootstraps one over the network: `connected`
-    is the same (it uses the stored client either way), and `has_client_config` stays false until a client is stored.
+    `refresh=False` skips token refresh and access verification and does not create a credential store.
+    Only an explicit Connect may bootstrap a client, including consent-group Connect with `bootstrap_client=True`.
+    `offer_client_setup` lets views offer Connect without provisioning a client during a status read.
     """
     provider, runtime_paths = context.provider, context.runtime_paths
     credential_status = await load_oauth_credentials_status(context, create_store=refresh)
     credentials = credential_status.credentials or {}
     has_service_account_config = oauth_provider_service_account_configured(provider, runtime_paths)
-    client_config_resolution = (
-        await asyncio.to_thread(provider.client_config_resolution, runtime_paths)
-        if has_service_account_config or not bootstrap_client
-        else await _client_config_resolution_for_request(
+    if bootstrap_client and not has_service_account_config:
+        client_config_resolution = await _client_config_resolution_for_request(
             request,
             provider,
             runtime_paths,
             reject_remote_provisioned=False,
         )
-    )
-    # A stored client counts, as a bootstrapped one does, only where it can return to this browser host.
-    if not (
-        has_service_account_config or bootstrap_client or client_config_resolution is None
-    ) and not _client_returns_to_request(request, provider, runtime_paths, client_config_resolution):
-        client_config_resolution = None
+    else:
+        client_config_resolution = await asyncio.to_thread(provider.client_config_resolution, runtime_paths)
+        if (
+            not has_service_account_config
+            and client_config_resolution is not None
+            and not _client_returns_to_request(request, provider, runtime_paths, client_config_resolution)
+        ):
+            client_config_resolution = None
     has_client_config = client_config_resolution is not None
     credentials_usable = await _credentials_usable(provider, runtime_paths, credentials)
-    if refresh and credentials_usable and has_client_config and not has_service_account_config:
-        try:
-            refreshed_credentials = await refresh_oauth_credentials(context)
-        except OAuthProviderError as exc:
-            logger.warning(
-                "oauth_token_refresh_failed",
-                provider_id=provider.id,
-                error_type=type(exc).__name__,
-            )
-            credentials = (await load_oauth_credentials_snapshot(context)).credentials or {}
-        else:
-            credentials = refreshed_credentials or {}
+    verification = OAuthAccessVerificationResult("ok")
+    if refresh and credentials_usable and not has_service_account_config:
+        credential_status, verification = await _refresh_connection_status(context, credential_status)
+        credentials = credential_status.credentials or {}
         credentials_usable = await _credentials_usable(provider, runtime_paths, credentials)
-    connected = has_service_account_config or credentials_usable
+        if verification.status == "ok" and credentials_usable and provider.access_verifier is not None:
+            # Refresh has committed and released the write lock; verification cannot roll back token rotation.
+            verification = await _verify_connection_access(request, context, credentials, agent_name)
+    connected = has_service_account_config or (
+        not credential_status.reset_required and verification.status == "ok" and credentials_usable
+    )
     if client_config_resolution is not None:
         client_config_service = client_config_resolution.service
     elif provider.all_client_config_services:
@@ -1528,17 +1856,32 @@ async def connection_status(
         credential_service=provider.credential_service,
         tool_config_service=provider.tool_config_service,
         client_config_service=client_config_service,
+        client_config_secret_required=provider.client_config_secret_required,
         client_config_redirect_uri_supported=client_config_redirect_uri_supported,
         default_redirect_uri=provider.default_redirect_uri(runtime_paths),
         connected=connected,
         has_client_config=has_client_config,
+        can_provision_client=(
+            offer_client_setup
+            and not has_client_config
+            and not has_service_account_config
+            and await asyncio.to_thread(_can_attempt_client_setup, request, provider, runtime_paths)
+        ),
         has_custom_client_config=(client_config_resolution is not None and client_config_resolution.custom),
         has_service_account_config=has_service_account_config,
+        has_saved_grant=bool(credentials),
         reset_required=credential_status.reset_required,
+        issue=None if verification.status == "ok" else verification.status,
+        issue_detail=None if verification.status == "ok" else verification.detail,
         email=oauth_verified_claim(credentials, "email"),
         account_label=oauth_account_label(credentials),
         hosted_domain=oauth_verified_claim(credentials, "hd"),
         capabilities=list(provider.status_capabilities),
+        reconnect_to_enable=[
+            capability
+            for scope, capability in provider.optional_scopes.items()
+            if connected and not has_service_account_config and not oauth_credentials_have_scopes(credentials, (scope,))
+        ],
     )
 
 

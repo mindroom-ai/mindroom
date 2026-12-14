@@ -10,6 +10,14 @@ models:
     provider: openrouter
     id: anthropic/claude-haiku-5.5
     context_window: 1000000
+  # Optional: select codex_personal as the personal agent's model.
+  # Users sign in under Connections → Model accounts.
+  # codex_personal:
+  #   provider: codex
+  #   id: gpt-6.2-sol
+  #   context_window: 258000
+  #   fallbacks: [default]
+  #   extra_kwargs: {auth_scope: user}
 
 router: {model: fast}
 knowledge_graph: {model: fast}
@@ -25,6 +33,9 @@ rooms:
     # (setting join_policy: public gives every user who joins a personal agent billed to your model key).
     invite_users:
       - "@alice:example.com"
+
+judgments:
+  fast: {provider: llm, model: fast}
 
 personal_agents:
   mind:
@@ -49,13 +60,13 @@ personal_agents:
         rules:
           - Never share passwords, keys, or other credentials.
           - From my calendar, share only when I am free or busy, never event details.
-        judgment: {provider: llm, model: fast}
+        judgment: fast
       participation:
         debounce_seconds: 0
-        judgment: {provider: llm, model: fast}
+        judgment: fast
         instructions: Join multi-human threads only when directly helpful or asked; stay quiet during human-to-human side conversation.
       mid_turn:
-        judgment: {provider: llm, model: fast}
+        judgment: fast
         defer_reaction: "👀"
         instructions: Finish the active turn unless the new message cancels, corrects, or redirects the current work.
       delegate_to: [mind]

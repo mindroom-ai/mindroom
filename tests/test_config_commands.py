@@ -39,22 +39,21 @@ from mindroom.config.main import Config
 from mindroom.config.runtime import load_config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.delivery_gateway import SendTextRequest
-from mindroom.event_journal.opening import record_opened_event_journal
+from mindroom.event_journal.opening import _record_opened_event_journal
+from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.state import MatrixState
 from mindroom.message_target import MessageTarget
 from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_background_tool_jobs
 from mindroom.tool_system.plugin_imports import SkippedPlugin
 from mindroom.tool_system.plugins import PluginReloadResult
+from mindroom.turn_restrictions import UNRESTRICTED
 from tests.authorization_helpers import (
     make_test_command_handler_context,
 )
-from tests.conftest import (
-    assert_refused_for_concurrent_edit,
-    make_matrix_client_mock,
-    write_concurrent_edit_while_validating,
-    write_config_yaml,
-)
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import make_matrix_client_mock
+from tests.support.config_reload import assert_refused_for_concurrent_edit, write_concurrent_edit_while_validating
+from tests.support.plugins import write_config_yaml
 
 
 def _runtime_paths_for_config(config_path: Path) -> constants_mod.RuntimePaths:
@@ -628,9 +627,7 @@ async def test_handle_command_reload_plugins_requires_admin_and_uses_callback(tm
     reload_plugins.assert_awaited_once()
     assert "demo-plugin" in admin_context.send_response.await_args.args[0]
 
-    user_context = make_test_command_handler_context(
-        **{**admin_context.__dict__, "config": Config(administrators=[])},
-    )
+    user_context = replace(admin_context, config=Config(administrators=[]))
     await handle_command(
         context=user_context,
         room=room,
@@ -925,6 +922,7 @@ async def test_handle_confirmation_reaction_respects_disabled_config_command(tmp
     mock_apply.assert_not_awaited()
     bot._delivery_gateway.send_text.assert_awaited_once_with(
         SendTextRequest(
+            provenance=TurnOutput(UNRESTRICTED),
             target=target,
             response_text="❌ Config command disabled.",
             skip_mentions=True,
@@ -972,6 +970,7 @@ async def test_handle_confirmation_reaction_requires_current_admin(tmp_path: Pat
     mock_apply.assert_not_awaited()
     bot._delivery_gateway.send_text.assert_awaited_once_with(
         SendTextRequest(
+            provenance=TurnOutput(UNRESTRICTED),
             target=target,
             response_text="❌ Admin only.",
             skip_mentions=True,
@@ -1053,6 +1052,7 @@ async def test_handle_confirmation_reaction_accepts_alias_backed_requester(tmp_p
     )
     bot._delivery_gateway.send_text.assert_awaited_once_with(
         SendTextRequest(
+            provenance=TurnOutput(UNRESTRICTED),
             target=target,
             response_text="✅ Configuration updated successfully.",
             skip_mentions=True,
@@ -2313,7 +2313,7 @@ async def test_apply_config_change_reports_all_pending_restart_conditions(
     )
     runtime_paths = _runtime_paths_for_config(config_path)
     startup = load_config(runtime_paths)
-    record_opened_event_journal(startup.event_journal, runtime_paths=runtime_paths)
+    _record_opened_event_journal(startup.event_journal, runtime_paths=runtime_paths)
     instance = pin_background_tool_jobs(startup, runtime_paths)
     try:
         if jobs_pending:
@@ -2365,7 +2365,7 @@ async def test_a_saved_journal_edit_survives_a_later_unrelated_write(tmp_path: P
         encoding="utf-8",
     )
     runtime_paths = _runtime_paths_for_config(config_path)
-    record_opened_event_journal(load_config(runtime_paths).event_journal, runtime_paths=runtime_paths)
+    _record_opened_event_journal(load_config(runtime_paths).event_journal, runtime_paths=runtime_paths)
     await apply_config_change("event_journal.database_url", "postgresql://journal.invalid/moved", runtime_paths)
     await apply_config_change("event_journal.backend", "postgres", runtime_paths)
     after_journal_edit = yaml.safe_load(config_path.read_text(encoding="utf-8"))["event_journal"]

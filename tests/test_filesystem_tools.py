@@ -7,12 +7,14 @@ import fcntl
 import json
 import multiprocessing
 import os
+import pwd
 import re
 import shutil
 import subprocess
 import threading
 import time
 import tracemalloc
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -29,11 +31,14 @@ from mindroom.custom_tools.filesystem import (
     _truncate_head,
     _truncate_line,
 )
+from mindroom.path_confinement import read_regular_file_within_root
 from mindroom.path_safety import (
     _blocked_base_dir_message,
     format_path_for_output,
+    read_resolved_file,
     resolve_base_dir_path,
     split_search_pattern,
+    write_resolved_file,
 )
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -763,7 +768,7 @@ def _edit_after_both_read(
     results: Any,  # noqa: ANN401 - a multiprocessing queue.
 ) -> None:
     """Run in a child process as a sandbox request: edit ``path``, waiting after the read until the other has read."""
-    read = filesystem_module.read_resolved_file
+    read = read_resolved_file
 
     def read_then_wait(base: Path, resolved: Path) -> bytes:
         content = read(base, resolved)
@@ -778,7 +783,7 @@ def _edit_after_both_read(
 
 def _write_while_holding(base_dir: str, held: Any, release: Any) -> None:  # noqa: ANN401 - multiprocessing events.
     """Run in a child process as a sandbox request: write ``a.txt``, pausing inside the directory lock."""
-    write = filesystem_module.write_resolved_file
+    write = write_resolved_file
 
     def write_after_release(base: Path, resolved: Path, payload: bytes) -> None:
         held.set()
@@ -880,7 +885,7 @@ class TestEditFileConcurrency:
         file_access = "workspace" if where == "inside" else "unrestricted"
         first_read, contended = threading.Event(), threading.Event()
         free_mutexes: list[Path] = []
-        read, lock = filesystem_module.read_resolved_file, filesystem_module._primary_file_lock
+        read, lock = read_resolved_file, filesystem_module._primary_file_lock
 
         def read_then_wait(base: Path, resolved: Path) -> bytes:
             content = read(base, resolved)
@@ -983,7 +988,7 @@ class TestEditFileConcurrency:
         target.write_text("old\n")
         tools = FilesystemTools(base_dir=str(tmp_path))
         edit_read, write_waits = threading.Event(), threading.Event()
-        read, lock = filesystem_module.read_resolved_file, filesystem_module._primary_file_lock
+        read, lock = read_resolved_file, filesystem_module._primary_file_lock
 
         def read_then_wait(base: Path, resolved: Path) -> bytes:
             content = read(base, resolved)
@@ -1043,7 +1048,7 @@ class TestEditFileConcurrency:
             (tmp_path / name / "f.txt").write_text(f"{name}\n")
         tools = FilesystemTools(base_dir=str(tmp_path), in_sandbox_request=True)
         barrier = threading.Barrier(2)
-        read = filesystem_module.read_resolved_file
+        read = read_resolved_file
 
         def read_then_wait(base: Path, resolved: Path) -> bytes:
             content = read(base, resolved)
@@ -1090,7 +1095,7 @@ class TestWriteFile:
 def _use_ripgrep(monkeypatch: pytest.MonkeyPatch, ripgrep: bool) -> None:
     """Search with the installed ripgrep, skipping where there is none, or as if none were installed."""
     if not ripgrep:
-        monkeypatch.setattr(filesystem_module.shutil, "which", lambda _name: None)
+        monkeypatch.setattr(shutil, "which", lambda _name: None)
     elif shutil.which("rg") is None:
         pytest.skip("ripgrep is not installed")
 
@@ -1242,7 +1247,7 @@ class TestGrep:
         for index in range(16):
             (tmp_path / f"big{index:02}.txt").write_text("needle " + "x" * size)
         reads: list[str] = []
-        real_read = path_safety_module.read_regular_file_within_root
+        real_read = read_regular_file_within_root
 
         def counting_read(root: Path, relative: Path, **kwargs: Any) -> bytes:  # noqa: ANN401
             reads.append(str(relative))
@@ -1602,7 +1607,7 @@ class TestGrep:
             f"printf '%s\\n' '{json.dumps({'type': 'match', 'data': match})}'\n",
         )
         fake_ripgrep.chmod(0o755)
-        monkeypatch.setattr(filesystem_module.shutil, "which", lambda _name: str(fake_ripgrep))
+        monkeypatch.setattr(shutil, "which", lambda _name: str(fake_ripgrep))
         monkeypatch.setattr(filesystem_module, "_GREP_TIMEOUT_SECONDS", 1.0)
 
         started = time.monotonic()
@@ -2222,7 +2227,7 @@ class TestFindFiles:
         fake_rg = tmp_path / "rg"
         fake_rg.write_text("#!/bin/sh\nprintf 'shared/deep/match.txt\\0'\nexit 2\n")
         fake_rg.chmod(0o755)
-        monkeypatch.setattr(filesystem_module.shutil, "which", lambda _name: str(fake_rg))
+        monkeypatch.setattr(shutil, "which", lambda _name: str(fake_rg))
         assert tools.find_files("**/*.txt") == "shared/deep/match.txt"
         fake_rg.write_text("#!/bin/sh\nexit 3\n")
         assert tools.find_files("**/*.txt") == "shared/deep/match.txt"
@@ -2237,7 +2242,7 @@ class TestFindFiles:
         planted_rg.chmod(0o755)
         with monkeypatch.context() as rel_patch:
             rel_patch.chdir(primary_cwd)
-            rel_patch.setattr(filesystem_module.shutil, "which", lambda _name: "relbin/rg")
+            rel_patch.setattr(shutil, "which", lambda _name: "relbin/rg")
             assert tools.find_files("**/*.txt") == "shared/deep/match.txt"
 
         # Workspace replaced by symlink during rg execution is rejected by post-flight confinement; pre-call returns Error.
@@ -2261,7 +2266,7 @@ class TestFindFiles:
         fake_rg = tmp_path / "rg"
         fake_rg.write_text(f"#!/bin/sh\necho $$ > '{pid_file}'\nexec sleep 60\n")
         fake_rg.chmod(0o755)
-        monkeypatch.setattr(filesystem_module.shutil, "which", lambda _name: str(fake_rg))
+        monkeypatch.setattr(shutil, "which", lambda _name: str(fake_rg))
         monkeypatch.setattr(filesystem_module, "_GREP_TIMEOUT_SECONDS", 1.0)
 
         started = time.monotonic()
@@ -2398,8 +2403,15 @@ class TestPathSafetyHelpers:
         base_file.parent.mkdir(parents=True)
         outside_dir.mkdir()
 
+        tilde_file = base_dir / "~" / "notes.txt"
+        tilde_draft = base_dir / "~draft.md"
+
         assert format_path_for_output(base_file, base_dir) == "src/app.py"
+        assert format_path_for_output(base_file, base_dir, escape_leading_tilde=True) == "src/app.py"
         assert format_path_for_output(outside_file, base_dir) == str(outside_file)
+        assert format_path_for_output(tilde_file, base_dir) == "~/notes.txt"
+        assert format_path_for_output(tilde_file, base_dir, escape_leading_tilde=True) == "./~/notes.txt"
+        assert format_path_for_output(tilde_draft, base_dir, escape_leading_tilde=True) == "./~draft.md"
 
     def test_split_search_pattern_preserves_absolute_and_parent_traversal_patterns(self, tmp_path: Path) -> None:
         """Glob-root splitting should preserve existing absolute and ../ behavior."""
@@ -2415,6 +2427,71 @@ class TestPathSafetyHelpers:
         assert absolute_pattern == "*.txt"
         assert parent_root == outside_dir.resolve()
         assert parent_pattern == "*.txt"
+
+    def test_resolve_base_dir_path_expands_tilde_only_when_unrestricted(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Tilde expansion applies only when unrestricted; restricted mode stays confined to base_dir."""
+        base_dir = tmp_path / "base"
+        tmp_home = tmp_path / "home"
+        alice_home = tmp_path / "alice"
+        base_dir.mkdir()
+        tmp_home.mkdir()
+        alice_home.mkdir()
+        (tmp_home / "secret.txt").write_text("secret\n")
+        monkeypatch.setenv("HOME", str(tmp_home))
+        real_getpwnam = pwd.getpwnam
+        monkeypatch.setattr(
+            pwd,
+            "getpwnam",
+            lambda name: SimpleNamespace(pw_dir=str(alice_home)) if name == "alice" else real_getpwnam(name),
+        )
+
+        assert resolve_base_dir_path(base_dir, "~", restrict_to_base_dir=False) == tmp_home.resolve()
+        assert (
+            resolve_base_dir_path(base_dir, "~/secret.txt", restrict_to_base_dir=False)
+            == (tmp_home / "secret.txt").resolve()
+        )
+        assert (
+            resolve_base_dir_path(base_dir, "~alice/notes.txt", restrict_to_base_dir=False)
+            == (alice_home / "notes.txt").resolve()
+        )
+        assert (
+            resolve_base_dir_path(base_dir, "~mindroom-no-such-user.md", restrict_to_base_dir=False)
+            == (base_dir / "~mindroom-no-such-user.md").resolve()
+        )
+        assert (
+            resolve_base_dir_path(base_dir, "./~/literal.txt", restrict_to_base_dir=False)
+            == (base_dir / "~" / "literal.txt").resolve()
+        )
+
+        assert (
+            resolve_base_dir_path(base_dir, "~/secret.txt", restrict_to_base_dir=True)
+            == (base_dir / "~" / "secret.txt").resolve()
+        )
+        assert (
+            resolve_base_dir_path(base_dir, "~alice/notes.txt", restrict_to_base_dir=True)
+            == (base_dir / "~alice" / "notes.txt").resolve()
+        )
+
+    def test_split_search_pattern_expands_tilde_patterns(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Glob-root splitting expands leading ~ without misparsing glob characters in HOME."""
+        base_dir = tmp_path / "base"
+        tmp_home = tmp_path / "home[1]"
+        (tmp_home / "sub").mkdir(parents=True)
+        base_dir.mkdir()
+        monkeypatch.setenv("HOME", str(tmp_home))
+
+        assert split_search_pattern(base_dir, "~/sub/*.txt") == ((tmp_home / "sub").resolve(), "*.txt")
+        assert split_search_pattern(base_dir, "~/*.txt") == (tmp_home.resolve(), "*.txt")
+        assert split_search_pattern(base_dir, "./~/sub/*.txt") == ((base_dir / "~" / "sub").resolve(), "*.txt")
+        assert split_search_pattern(base_dir, "~*.txt") == (base_dir.resolve(), "~*.txt")
 
 
 class TestFilesystemToolsFileAccess:
@@ -2556,6 +2633,189 @@ class TestFilesystemToolsFileAccess:
 
         assert str(outside_file) in find_result
         assert f"{outside_file}:1:needle" in grep_result
+
+    @pytest.mark.parametrize("ripgrep", [True, False], ids=["ripgrep", "python"])
+    def test_unrestricted_expands_tilde_across_file_operations(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        ripgrep: bool,
+    ) -> None:
+        """Unrestricted file tools expand ~/... consistently across read, write, edit, delete, ls, find, and grep."""
+        _use_ripgrep(monkeypatch, ripgrep)
+        base_dir = tmp_path / "base"
+        tmp_home = tmp_path / "home"
+        base_dir.mkdir()
+        (tmp_home / "sub").mkdir(parents=True)
+        notes = tmp_home / "notes.txt"
+        notes.write_text("hello home\n")
+        match_file = tmp_home / "sub" / "match.py"
+        match_file.write_text("needle = 1\n")
+        obsolete = tmp_home / "obsolete.txt"
+        obsolete.write_text("bye\n")
+        monkeypatch.setenv("HOME", str(tmp_home))
+
+        tools = FilesystemTools(base_dir=str(base_dir), file_access="unrestricted", enable_delete_file=True)
+
+        assert "hello home" in tools.read_file("~/notes.txt")
+        assert "Wrote" in tools.write_file("~/created/out.txt", "created\n")
+        assert (tmp_home / "created" / "out.txt").read_text() == "created\n"
+        assert tools.edit_file("~/notes.txt", _one("hello home", "updated home")).startswith("Applied 1 edit")
+        assert notes.read_text() == "updated home\n"
+        assert tools.delete_file("~/obsolete.txt") == "Deleted ~/obsolete.txt"
+        assert not obsolete.exists()
+        assert "notes.txt" in tools.ls("~")
+        assert "match.py" in tools.ls("~/sub")
+        assert str(match_file) in tools.find_files("*.py", path="~/sub")
+        assert str(match_file) in tools.find_files("~/sub/*.py")
+        assert str(match_file) in tools.find_files("~/sub/**/*.py")
+        assert f"{match_file}:1:needle = 1" in tools.grep("needle", path="~/sub")
+        assert f"{match_file}:1:needle = 1" in tools.grep("needle", path="~/sub/match.py")
+        assert f"{match_file}:1:needle = 1" in tools.grep("needle", glob="~/sub/*.py")
+
+    @pytest.mark.parametrize("ripgrep", [True, False], ids=["ripgrep", "python"])
+    def test_unrestricted_missing_home_glob_parent_does_not_fallback_to_workspace_tilde(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        ripgrep: bool,
+    ) -> None:
+        """A ~/nonexistent/*.txt glob reports no matches instead of searching a literal workspace ~/... directory."""
+        _use_ripgrep(monkeypatch, ripgrep)
+        base_dir = tmp_path / "base"
+        tmp_home = tmp_path / "home"
+        (base_dir / "~" / "nonexistent").mkdir(parents=True)
+        (base_dir / "~" / "nonexistent" / "trap.txt").write_text("needle\n")
+        tmp_home.mkdir()
+        monkeypatch.setenv("HOME", str(tmp_home))
+
+        tools = FilesystemTools(base_dir=str(base_dir), file_access="unrestricted")
+
+        assert tools.find_files("~/nonexistent/*.txt") == "No files matching '~/nonexistent/*.txt' found."
+        assert tools.grep("needle", glob="~/nonexistent/*.txt") == "No matches found."
+
+    @pytest.mark.parametrize("ripgrep", [True, False], ids=["ripgrep", "python"])
+    def test_unrestricted_search_results_round_trip_literal_tilde_paths(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        ripgrep: bool,
+    ) -> None:
+        """Unrestricted find_files and grep prefix ./ on workspace ~/... paths so edits hit the workspace file."""
+        _use_ripgrep(monkeypatch, ripgrep)
+        base_dir = tmp_path / "base"
+        tmp_home = tmp_path / "home"
+        (base_dir / "~").mkdir(parents=True)
+        tmp_home.mkdir()
+        workspace_file = base_dir / "~" / "notes.txt"
+        workspace_file.write_text("workspace needle\n")
+        home_file = tmp_home / "notes.txt"
+        home_file.write_text("home content\n")
+        monkeypatch.setenv("HOME", str(tmp_home))
+
+        tools = FilesystemTools(base_dir=str(base_dir), file_access="unrestricted", enable_delete_file=True)
+
+        found_path = tools.find_files("**/*.txt")
+        assert found_path == "./~/notes.txt"
+        grep_result = tools.grep("workspace needle")
+        assert grep_result == "./~/notes.txt:1:workspace needle"
+
+        assert "workspace needle" in tools.read_file(found_path)
+        assert tools.edit_file(found_path, _one("workspace needle", "edited literal")).startswith("Applied 1 edit")
+        assert workspace_file.read_text() == "edited literal\n"
+        assert home_file.read_text() == "home content\n"
+
+        assert tools.delete_file(found_path) == "Deleted ./~/notes.txt"
+        assert not workspace_file.exists()
+        assert home_file.read_text() == "home content\n"
+
+    def test_unrestricted_ls_escapes_leading_tilde_entries_in_base_dir(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Unrestricted ls() prefixes ./ onto ~ entries in base_dir so follow-up calls stay in base_dir."""
+        base_dir = tmp_path / "base"
+        tmp_home = tmp_path / "home"
+        (base_dir / "~").mkdir(parents=True)
+        (base_dir / "sub").mkdir()
+        tmp_home.mkdir()
+        (base_dir / "~" / "workspace_only.txt").write_text("workspace tilde\n")
+        (base_dir / "~draft.txt").write_text("draft body\n")
+        (base_dir / "readme.md").write_text("readme\n")
+        (base_dir / "sub" / "~child.txt").write_text("child\n")
+        (tmp_home / "home_only.txt").write_text("real home\n")
+        monkeypatch.setenv("HOME", str(tmp_home))
+
+        unrestricted = FilesystemTools(base_dir=str(base_dir), file_access="unrestricted")
+        root_listing = unrestricted.ls().splitlines()
+        assert root_listing == ["readme.md", "sub/", "./~/", "./~draft.txt"]
+        assert unrestricted.ls(".") == "\n".join(root_listing)
+        assert unrestricted.ls("sub") == "~child.txt"
+        assert unrestricted.ls("./~/") == "workspace_only.txt"
+        assert "workspace tilde" in unrestricted.read_file("./~/workspace_only.txt")
+        assert "draft body" in unrestricted.read_file("./~draft.txt")
+
+        workspace_tools = FilesystemTools(base_dir=str(base_dir), file_access="workspace")
+        assert workspace_tools.ls().splitlines() == ["readme.md", "sub/", "~/", "~draft.txt"]
+
+    @pytest.mark.parametrize("ripgrep", [True, False], ids=["ripgrep", "python"])
+    def test_workspace_mode_does_not_escape_via_tilde(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        ripgrep: bool,
+    ) -> None:
+        """Workspace mode never expands ~/... to host HOME even when files exist there."""
+        _use_ripgrep(monkeypatch, ripgrep)
+        base_dir = tmp_path / "base"
+        tmp_home = tmp_path / "home"
+        base_dir.mkdir()
+        (tmp_home / "sub").mkdir(parents=True)
+        secret = tmp_home / "secret.txt"
+        secret.write_text("top-secret\n")
+        nested_secret = tmp_home / "sub" / "secret.py"
+        nested_secret.write_text("top-secret\n")
+        monkeypatch.setenv("HOME", str(tmp_home))
+
+        tools = FilesystemTools(base_dir=str(base_dir), file_access="workspace", enable_delete_file=True)
+
+        read_result = tools.read_file("~/secret.txt")
+        assert read_result.startswith("Error:")
+        assert "top-secret" not in read_result
+
+        assert tools.edit_file("~/secret.txt", _one("top-secret", "hacked")).startswith("Error:")
+        assert secret.read_text() == "top-secret\n"
+
+        assert tools.delete_file("~/secret.txt").startswith("Error")
+        assert secret.exists()
+
+        assert tools.ls("~").startswith("Error:")
+        assert tools.ls("~/sub").startswith("Error:")
+        assert str(nested_secret) not in tools.find_files("*.py", path="~/sub")
+        assert str(nested_secret) not in tools.find_files("~/sub/*.py")
+        assert "top-secret" not in tools.grep("top-secret", path="~/sub")
+        assert "top-secret" not in tools.grep("top-secret", path="~/secret.txt")
+        assert "top-secret" not in tools.grep("top-secret", glob="~/sub/*.py")
+
+        tools.write_file("~/secret.txt", "confined\n")
+        assert secret.read_text() == "top-secret\n"
+        assert (base_dir / "~" / "secret.txt").read_text() == "confined\n"
+
+    @pytest.mark.parametrize("file_access", ["workspace", "unrestricted"])
+    def test_literal_tilde_filename_in_workspace_is_readable(
+        self,
+        tmp_path: Path,
+        file_access: FileAccess,
+    ) -> None:
+        """A workspace filename like ~draft.md (not an OS user) does not fail with RuntimeError."""
+        base_dir = tmp_path / "base"
+        base_dir.mkdir()
+        (base_dir / "~draft.md").write_text("draft body\n")
+
+        tools = FilesystemTools(base_dir=str(base_dir), file_access=file_access)
+
+        assert "draft body" in tools.read_file("~draft.md")
 
 
 class TestDeleteFile:

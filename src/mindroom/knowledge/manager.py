@@ -61,6 +61,8 @@ if TYPE_CHECKING:
     from mindroom.knowledge.corpus_signature import FileSignature
     from mindroom.knowledge.vector_store import KnowledgeCollection
 
+__all__ = ["KnowledgeManager"]
+
 logger = get_logger(__name__)
 
 #: Reconciliation passes before a refresh gives up for now. A source that keeps

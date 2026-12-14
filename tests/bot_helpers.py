@@ -27,7 +27,7 @@ from mindroom.dispatch_source import (
     MESSAGE_SOURCE_KIND,
     VOICE_SOURCE_KIND,
 )
-from mindroom.event_journal import EventClass, EventKind
+from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.final_delivery import (
     AwaitingApproval,
     FinalDeliveryOutcome,
@@ -35,10 +35,7 @@ from mindroom.final_delivery import (
     Suppressed,
 )
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import (
-    EnrichmentItem,
-    MessageEnvelope,
-)
+from mindroom.hooks.context import MessageEnvelope
 from mindroom.knowledge.utils import _KnowledgeResolution
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.users import AgentMatrixUser
@@ -48,39 +45,57 @@ from mindroom.response_sources import ResponseSources
 from mindroom.turn_policy import PreparedDispatch, TurnPolicy
 from mindroom.turn_record import SourceEventMetadata, TurnRecord, canonicalize_turn_record
 from tests.access_schema_support import with_current_room_member_access
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    drain_coalescing,
-    make_matrix_client_mock,
-    message_origin,
-    replace_turn_deps,
-    runtime_paths_for,
-    test_runtime_paths,
-    unwrap_extracted_collaborator,
-    wrap_extracted_collaborators,
-)
-from tests.conftest import replace_turn_policy_deps as shared_replace_turn_policy_deps
 from tests.identity_helpers import entity_ids
 from tests.journal_helpers import admit_dispatch_event
 from tests.runtime_fakes import ReadyRuntime, ready_runtime
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_matrix_client_mock,
+    runtime_paths_for,
+    test_runtime_paths,
+)
+from tests.support.common import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD
+from tests.support.turn_deps import replace_turn_deps, unwrap_extracted_collaborator, wrap_extracted_collaborators
+from tests.support.turn_deps import replace_turn_policy_deps as shared_replace_turn_policy_deps
+from tests.support.turn_inputs import drain_coalescing, message_origin
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Sequence
+    from collections.abc import AsyncGenerator, Callable, Sequence
 
     from mindroom.bot import AgentBot
-    from mindroom.coalescing.gate import ReadyPendingEvent
+    from mindroom.coalescing.cleanup import ReadyPendingEvent
     from mindroom.config.knowledge import KnowledgeBaseConfig
     from mindroom.conversation_resolver import MessageContext
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
+    from mindroom.hooks.types import EnrichmentItem
     from mindroom.inbound_turn_normalizer import DispatchPayload
     from mindroom.knowledge.read_protocol import SearchHit
     from mindroom.media_inputs import MediaInputs
     from mindroom.orchestrator import (
         _MultiAgentOrchestrator,
     )
+    from mindroom.turn_policy import ResponseAction
     from mindroom.turn_store import TurnStore
+
+
+async def resolve_response_action_for_test(
+    policy: TurnPolicy,
+    dispatch: PreparedDispatch,
+    room: nio.MatrixRoom,
+    *,
+    has_active_response_for_target: Callable[[MessageTarget], bool],
+) -> ResponseAction:
+    """Exercise only response planning, with the same mention analysis as the full turn planner."""
+    return await policy._resolve_response_action(
+        dispatch,
+        room,
+        explicit_members=policy._context_team_mentions(
+            dispatch.context,
+            dispatch.requester_user_id,
+            room_id=room.room_id,
+        ),
+        has_active_response_for_target=has_active_response_for_target,
+    )
 
 
 def make_test_agent_bot(
@@ -365,6 +380,7 @@ def _agent_response_handled_turn(
     thread_id: str | None = None,
     requester_id: str | None = None,
     source_event_prompts: dict[str, str] | None = None,
+    has_media: bool | None = None,
 ) -> TurnRecord:
     """Return the handled-turn state persisted for one direct agent response."""
     return replace(
@@ -373,6 +389,7 @@ def _agent_response_handled_turn(
             response_event_id=response_event_id,
             requester_id=requester_id,
             source_event_prompts=source_event_prompts,
+            has_media=has_media,
         ),
         response_owner=agent_name,
         history_scope=HistoryScope(kind="agent", scope_id=agent_name),

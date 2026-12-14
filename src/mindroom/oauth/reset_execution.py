@@ -15,6 +15,8 @@ if TYPE_CHECKING:
     from mindroom.mcp.config import MCPServerConfig
     from mindroom.oauth.credential_lifecycle import OAuthCredentialContext
 
+__all__ = ["OAuthResetPreparationError", "retire_and_reset_oauth_credentials"]
+
 
 class OAuthResetPreparationError(RuntimeError):
     """Signal a reset failure before any durable reset intent could be published."""

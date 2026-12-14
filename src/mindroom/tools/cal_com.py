@@ -31,6 +31,8 @@ from mindroom.tools.native_helpers import (
 if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
 
+__all__ = ["cal_com_tools"]
+
 _ReadAction = Literal["available_slots", "upcoming_bookings"]
 _WriteAction = Literal["create_booking", "reschedule_booking", "cancel_booking"]
 _READ_ACTION_FIELDS: dict[str, str] = {

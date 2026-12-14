@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.api.config_lifecycle import require_api_state
 from mindroom.config.main import Config
+from mindroom.config.reload_status import ConfigReloadStatus
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.orchestration.config_updates import configured_entity_names
 from mindroom.orchestrator import _MultiAgentOrchestrator
@@ -17,7 +18,7 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
     from mindroom.constants import RuntimePaths
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
 
 
 @dataclass
@@ -41,6 +42,7 @@ class ReadyRuntime(_MultiAgentOrchestrator):
         super().__post_init__()
         self.running = True
         self._runtime_ready_event.set()
+        self.config_reload.status = ConfigReloadStatus(status="applied", fingerprint=self.config.source_fingerprint)
 
     def running_entity_names(self) -> frozenset[str]:
         """Return every configured entity the test did not mark unavailable."""
@@ -77,6 +79,9 @@ class RecordingRouter:
     def schedule_pending_invite_reconciliation(self) -> None:
         """Record an invite recheck."""
         self.follow_ups.append("invites")
+
+    def personal_room_reply_memberships_published(self, live_join: tuple[str, str] | None = None) -> None:
+        """Ignore personal-room onboarding in this fake."""
 
     async def revoke_reply_authorized_calls(self) -> None:
         """Record a call revocation."""

@@ -12,6 +12,16 @@ from mindroom.background_tasks import run_coroutine_until_complete
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 
+__all__ = [
+    "ExecutionResourceReference",
+    "ExecutionResources",
+    "bind_execution_resources",
+    "current_execution_resources",
+    "current_response_resources",
+    "defer_execution_cleanup",
+    "execution_resources",
+]
+
 _RESOURCES: ContextVar[ExecutionResources | None] = ContextVar("tool_job_resources", default=None)
 _RESPONSE_RESOURCES: ContextVar[ExecutionResources | None] = ContextVar("response_resources", default=None)
 

@@ -39,22 +39,32 @@ def desktop_journal_path(storage_root: Path) -> Path:
 
 
 def controller_journal_key(controller: PinnedMatrixDevice) -> str:
-    """Return the canonical controller identity stored in the command journal."""
+    """Encode the pinned device key shared by the journal and the native protocol."""
+    # Preserve the original JSON whitespace and ASCII escaping; these keys are persisted.
     return json.dumps([controller.user_id, controller.device_id, controller.ed25519])
 
 
-def check_controller_binding(storage_root: Path, controller: PinnedMatrixDevice) -> None:
-    """Verify that any existing command journal is readable with a supported schema, without modifying it."""
-    del controller
+def retire_offline_controller(storage_root: Path, controller_key: str) -> None:
+    """Retire a removed controller's work when no bridge owns the journal."""
     path = desktop_journal_path(storage_root)
-    try:
-        mode = path.lstat().st_mode
-    except FileNotFoundError:
+    if not _existing_private_journal(path):
         return
-    if not stat.S_ISREG(mode):
-        msg = "Desktop journal must be a regular file."
-        raise DesktopCommandJournalError(msg)
-    _require_private(path)
+    # Do not create a journal or import unbound legacy receipts under the removed pin.
+    try:
+        with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=rw", uri=True)) as database:
+            journal = DesktopCommandJournal(database)
+            journal._initialize()
+            journal.retire_controller(controller_key, settle_started=True)
+    except sqlite3.DatabaseError as exc:
+        msg = "Desktop journal could not retire the controller's work."
+        raise DesktopCommandJournalError(msg) from exc
+
+
+def check_controller_binding(storage_root: Path) -> None:
+    """Verify that any existing command journal is readable with a supported schema, without modifying it."""
+    path = desktop_journal_path(storage_root)
+    if not _existing_private_journal(path):
+        return
     try:
         with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as database:
             version_row = database.execute("PRAGMA user_version").fetchone()
@@ -88,7 +98,6 @@ class DesktopCommandJournal:
     command bodies are never reconstructed; exact replay can only record an outcome.
     """
 
-    path: Path | None
     _database: sqlite3.Connection
     _max_entries: int = _MAX_ENTRIES
     _default_controller_key: str = ""
@@ -110,11 +119,11 @@ class DesktopCommandJournal:
             path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             if os.name != "nt":
                 path.parent.chmod(0o700)
-            _require_private(path)
+            _existing_private_journal(path)
             descriptor = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
             os.close(descriptor)
         database = sqlite3.connect(str(path) if path is not None else ":memory:")
-        journal = cls(path, database, max_entries, controller_key)
+        journal = cls(database, max_entries, controller_key)
         try:
             journal._initialize()
             if legacy_path is not None:
@@ -261,6 +270,7 @@ class DesktopCommandJournal:
         *,
         controller_key: str | None = None,
         all_controllers: bool = False,
+        exclude_controllers: frozenset[str] = frozenset(),
     ) -> list[DesktopCommandJournalEntry]:
         if all_controllers and controller_key is not None:
             msg = "Cannot combine controller_key with all_controllers=True."
@@ -280,25 +290,37 @@ class DesktopCommandJournal:
                 "WHERE c.controller_key=? AND c.state=? AND c.command IS NOT NULL ORDER BY c.ordinal",
                 (key, state),
             )
-        return [_entry_from_row(row) for row in rows]
+        return [_entry_from_row(row) for row in rows if row[0] not in exclude_controllers]
 
     def queued(
         self,
         controller_key: str | None = None,
         *,
         all_controllers: bool = False,
+        exclude_controllers: frozenset[str] = frozenset(),
     ) -> list[DesktopCommandJournalEntry]:
         """Read admitted commands in admission order."""
-        return self._commands_in_state("queued", controller_key=controller_key, all_controllers=all_controllers)
+        return self._commands_in_state(
+            "queued",
+            controller_key=controller_key,
+            all_controllers=all_controllers,
+            exclude_controllers=exclude_controllers,
+        )
 
     def started(
         self,
         controller_key: str | None = None,
         *,
         all_controllers: bool = False,
+        exclude_controllers: frozenset[str] = frozenset(),
     ) -> list[DesktopCommandJournalEntry]:
         """Read started commands with bodies available for recovery."""
-        return self._commands_in_state("started", controller_key=controller_key, all_controllers=all_controllers)
+        return self._commands_in_state(
+            "started",
+            controller_key=controller_key,
+            all_controllers=all_controllers,
+            exclude_controllers=exclude_controllers,
+        )
 
     def sequence_error(self, command: DesktopCommand, controller_key: str | None = None) -> str | None:
         """Reject non-increasing sequences for new work."""
@@ -373,8 +395,10 @@ class DesktopCommandJournal:
         command_fingerprint: str,
         response: DesktopResponse,
         controller_key: str | None = None,
+        *,
+        delivered: bool = False,
     ) -> None:
-        """Commit the immutable outcome and pending response together."""
+        """Commit the immutable outcome and its pending or retired receipt together."""
         if response.request_id != command.request_id or response.session_id != command.session_id:
             msg = "Desktop response does not identify its command."
             raise DesktopCommandJournalError(msg)
@@ -393,19 +417,22 @@ class DesktopCommandJournal:
             ):
                 msg = "Desktop command already has a different outcome."
                 raise DesktopCommandJournalError(msg)
-            delivery_id = self._queue_response(response, key)
-            self._database.execute(
-                "UPDATE commands SET state='completed',delivery_id=? WHERE controller_key=? AND request_id=?",
-                (delivery_id, key, command.request_id),
-            )
+            self._complete_command(key, response, delivered=delivered)
 
-    def _queue_response(self, response: DesktopResponse, controller_key: str) -> str:
+    def _complete_command(self, key: str, response: DesktopResponse, *, delivered: bool) -> None:
+        delivery_id = self._queue_response(response, key, delivered=delivered)
+        self._database.execute(
+            "UPDATE commands SET state='completed',delivery_id=? WHERE controller_key=? AND request_id=?",
+            (delivery_id, key, response.request_id),
+        )
+
+    def _queue_response(self, response: DesktopResponse, controller_key: str, *, delivered: bool = False) -> str:
         encoded = _encode(response.to_content())
         delivery_id = _delivery_id(controller_key, encoded)
         self._database.execute(
-            "INSERT INTO responses(delivery_id,controller_key,response) VALUES(?,?,?) "
-            "ON CONFLICT(delivery_id) DO UPDATE SET delivered=0",
-            (delivery_id, controller_key, encoded),
+            "INSERT INTO responses(delivery_id,controller_key,response,delivered) VALUES(?,?,?,?) "
+            "ON CONFLICT(delivery_id) DO UPDATE SET delivered=excluded.delivered",
+            (delivery_id, controller_key, encoded, delivered),
         )
         return delivery_id
 
@@ -424,7 +451,7 @@ class DesktopCommandJournal:
                 raise DesktopCommandJournalFullError(msg)
             self._queue_response(response, key)
 
-    def pending_responses(self, controller_key: str | None = None) -> list[tuple[str, DesktopResponse]]:
+    def _pending_responses(self, controller_key: str | None = None) -> list[tuple[str, DesktopResponse]]:
         """Read pending outcomes for one controller even after their command deadlines."""
         key = self._resolve_controller_key(controller_key)
         return [
@@ -435,27 +462,53 @@ class DesktopCommandJournal:
             )
         ]
 
-    def pending_responses_with_controller(
-        self,
-        controller_key: str | None = None,
-    ) -> list[tuple[str, str, DesktopResponse]]:
-        """Read pending outcomes with their owning controller_key (all controllers when omitted)."""
-        if controller_key is None:
-            rows = self._database.execute(
-                "SELECT delivery_id,controller_key,response FROM responses WHERE delivered=0 ORDER BY rowid",
-            )
-        else:
-            rows = self._database.execute(
-                "SELECT delivery_id,controller_key,response FROM responses "
-                "WHERE controller_key=? AND delivered=0 ORDER BY rowid",
-                (controller_key,),
-            )
+    def pending_responses_with_controller(self) -> list[tuple[str, str, DesktopResponse]]:
+        """Read pending outcomes with their owning controller key."""
+        rows = self._database.execute(
+            "SELECT delivery_id,controller_key,response FROM responses WHERE delivered=0 ORDER BY rowid",
+        )
         return [(row[0], row[1], DesktopResponse.from_content(json.loads(row[2]))) for row in rows]
 
     def mark_delivered(self, delivery_id: str) -> None:
-        """Record successful transport while retaining the action receipt."""
+        """Finish delivery or retire the outbox row while retaining the action receipt."""
         with self._database:
             self._database.execute("UPDATE responses SET delivered=1 WHERE delivery_id=?", (delivery_id,))
+            self._prune_delivered_responses()
+
+    def response_is_pending(self, delivery_id: str) -> bool:
+        """Check that a response in a delivery snapshot has not been retired."""
+        query = "SELECT 1 FROM responses WHERE delivery_id=? AND delivered=0"
+        return self._database.execute(query, (delivery_id,)).fetchone() is not None
+
+    def has_pending_responses(self, *, exclude_controllers: frozenset[str] = frozenset()) -> bool:
+        """Check whether the delivery worker has more work, without loading receipts."""
+        # In SQLite, NOT IN () is true for every row. Controller keys are always bound parameters.
+        placeholders = ",".join("?" for _ in exclude_controllers)
+        query = f"SELECT 1 FROM responses WHERE delivered=0 AND controller_key NOT IN ({placeholders}) LIMIT 1"  # noqa: S608
+        return self._database.execute(query, tuple(exclude_controllers)).fetchone() is not None
+
+    def retire_controller(self, controller_key: str, *, settle_started: bool = False) -> None:
+        """Retire delivery and settle unsent work (and interrupted work if no executor owns it)."""
+        with self._database:
+            self._database.execute("UPDATE responses SET delivered=1 WHERE controller_key=?", (controller_key,))
+            unfinished = self.queued(controller_key)
+            if settle_started:
+                unfinished.extend(self.started(controller_key))
+            for entry in unfinished:
+                command = entry.command
+                assert command is not None
+                if entry.state == "started":
+                    outcome, error = "unknown", "Desktop command was interrupted before its outcome was recorded."
+                else:
+                    outcome, error = "not_sent", "Desktop controller was removed before the command was sent."
+                response = DesktopResponse(
+                    command.request_id,
+                    command.session_id,
+                    False,
+                    {"action_outcome": outcome},
+                    error,
+                )
+                self._complete_command(controller_key, response, delivered=True)
             self._prune_delivered_responses()
 
     def _prune_delivered_responses(self) -> None:
@@ -505,8 +558,7 @@ class DesktopCommandJournal:
     def _import_legacy(self, path: Path) -> None:
         if self._database.execute("SELECT 1 FROM metadata WHERE key='legacy_imported'").fetchone():
             return
-        _require_private(path)
-        if not path.exists():
+        if not _existing_private_journal(path, allow_dangling_symlink=True):
             return
         try:
             entries, sequences = parse_legacy_records(json.loads(path.read_text(encoding="utf-8")))
@@ -522,9 +574,7 @@ class DesktopCommandJournal:
                         msg = "Desktop legacy receipt has a different command identity."
                         raise DesktopCommandJournalError(msg)
                     continue
-                delivery_id = self._queue_response(response, key) if response is not None else None
-                if delivery_id is not None:
-                    self._database.execute("UPDATE responses SET delivered=1 WHERE delivery_id=?", (delivery_id,))
+                delivery_id = self._queue_response(response, key, delivered=True) if response is not None else None
                 self._database.execute(
                     "INSERT INTO commands(controller_key,request_id,fingerprint,state,delivery_id) VALUES(?,?,?,?,?)",
                     (key, request_id, fingerprint, "completed" if response is not None else "started", delivery_id),
@@ -577,14 +627,23 @@ def _delivery_id(controller_key: str, encoded_response: str) -> str:
     ).hexdigest()
 
 
-def _require_private(path: Path) -> None:
+def _existing_private_journal(path: Path, *, allow_dangling_symlink: bool = False) -> bool:
     try:
-        mode = path.stat().st_mode
+        mode = path.lstat().st_mode
+        if allow_dangling_symlink and stat.S_ISLNK(mode):
+            path.stat()  # Skip a missing legacy target, but reject a live link below.
     except FileNotFoundError:
-        return
+        return False
+    except OSError as exc:
+        msg = "Desktop journal path could not be inspected."
+        raise DesktopCommandJournalError(msg) from exc
+    if not stat.S_ISREG(mode):
+        msg = "Desktop journal must be a regular file."
+        raise DesktopCommandJournalError(msg)
     if os.name != "nt" and stat.S_IMODE(mode) & 0o077:
         msg = "Desktop command journal must not grant permissions to group or other users."
         raise DesktopCommandJournalError(msg)
+    return True
 
 
 __all__ = [
@@ -595,4 +654,5 @@ __all__ = [
     "check_controller_binding",
     "controller_journal_key",
     "desktop_journal_path",
+    "retire_offline_controller",
 ]

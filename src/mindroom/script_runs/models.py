@@ -9,7 +9,26 @@ from enum import StrEnum
 from typing import Literal
 from uuid import UUID
 
+from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.workers.models import process_worker_key
+
+__all__ = [
+    "TERMINAL_SCRIPT_RUN_STATES",
+    "RunKind",
+    "ScriptCallClaim",
+    "ScriptCallRecord",
+    "ScriptCallState",
+    "ScriptRunRecord",
+    "ScriptRunState",
+    "ScriptToolGrant",
+    "script_run_id_from_worker_key",
+    "script_run_kind",
+    "script_worker_key_belongs_to_run",
+    "script_worker_key_for_run",
+    "supervisor_handle_for_run",
+    "utc_timestamp",
+    "validated_script_run_id",
+]
 
 RunKind = Literal["script", "workflow", "script_check"]
 
@@ -101,6 +120,7 @@ class ScriptRunRecord:
     output: str = ""
     cancel_requested_at: str | None = None
     cancellation_reason: str | None = None
+    turn_restrictions: TurnRestrictions = field(default_factory=TurnRestrictions)
 
     def __post_init__(self) -> None:
         """Validate the run kind and that Monty runs do not claim process ownership."""

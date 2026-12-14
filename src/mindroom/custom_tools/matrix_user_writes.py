@@ -16,10 +16,13 @@ from collections import defaultdict, deque
 from dataclasses import dataclass
 from http import HTTPStatus
 from threading import Lock
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import quote, urlencode
 from uuid import uuid4
 
+import nio
+
+from mindroom.agent_activity.recorder import ActivityContext, current_tool_activity_key, record_activity
 from mindroom.attachments.storage import filter_attachments_for_context, load_attachment
 from mindroom.constants import AGENT_AUTHORED_KEY
 from mindroom.custom_tools.attachments import resolve_context_attachment_record
@@ -38,26 +41,28 @@ from mindroom.custom_tools.matrix_user_reads import (
     room_needed,
 )
 from mindroom.custom_tools.react import reaction_key_error
+from mindroom.entity_resolution import entity_identity_registry
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import (
     DeliveredMatrixEvent,
     MatrixDeliveryFailureKind,
     build_edit_event_content,
+    cached_room,
     send_file_message_outcome,
     send_message_outcome,
 )
 from mindroom.matrix.mentions import format_message_with_mentions
 from mindroom.matrix.message_builder import build_reaction_content
+from mindroom.matrix.provenance import TurnOutput
+from mindroom.matrix.room_membership import joined_mention_entity_names, room_membership_is_complete
 
 if TYPE_CHECKING:
-    import nio
-
     from mindroom.attachments.storage import AttachmentRecord
     from mindroom.custom_tools.matrix_user_authority import MatrixUserActor
     from mindroom.matrix.client_delivery import MatrixSendOutcome
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
-__all__ = ["MatrixUserWrite", "mark_read", "write_as_person"]
+__all__ = ["MatrixUserWrite", "write_as_person"]
 
 logger = get_logger(__name__)
 
@@ -178,16 +183,42 @@ async def write_as_person(
     failure's type alone, and raised again.
     """
     written = _Written(room_id=write.room_id)
+    status: Literal["completed", "failed"] = "failed"
+    raw_status = None
     try:
         fields = await _write(client, actor, turn, write, written)
     except REQUEST_FAILURES as error:
         _audit(actor, write, written, "error", request_failure(error))
         raise
     except BaseException as error:
+        raw_status = "interrupted"
         _audit(actor, write, written, "interrupted", type(error).__name__)
         raise
-    _audit(actor, write, written, "ok")
-    return fields
+    else:
+        status = "completed"
+        _audit(actor, write, written, "ok")
+        return fields
+    finally:
+        key = current_tool_activity_key()
+        record_activity(
+            turn.config,
+            turn.runtime_paths,
+            ActivityContext(
+                actor.agent_name,
+                actor.person_user_id,
+                written.room_id,
+                write.thread_id if write.action == "send" else None,
+                written.event_id or write.event_id,
+                (turn.transport_agent_name,) if turn.transport_agent_name else (),
+            ),
+            "matrix_user_write" if key is None else "tool",
+            key or (written.room_id or "", written.event_id or uuid4().hex),
+            status,
+            "Matrix user write",
+            tool_name="matrix_user_write",
+            canonical_tool_name="matrix_user_write",
+            raw_status=raw_status,
+        )
 
 
 def _audit(
@@ -251,7 +282,7 @@ async def _write(  # noqa: PLR0911 - one return per action
         await matrix_json(client, "POST", f"/rooms/{room}/leave", {})
         return {"room_id": room_id}
     if write.action == "mark_read":
-        return await mark_read(client, room_id, event_id=write.event_id)
+        return await _mark_read(client, room_id, event_id=write.event_id)
     # The only action left: invite.
     await matrix_json(client, "POST", f"/rooms/{room}/invite", {"user_id": write.user_id})
     return {"room_id": room_id}
@@ -352,6 +383,33 @@ async def _send(
     return await _send_into(client, turn, write, written, file, marker, room_id)
 
 
+async def _allowed_mention_entity_names(
+    client: nio.AsyncClient,
+    turn: ToolRuntimeContext,
+    room_id: str,
+    text: str,
+) -> frozenset[str]:
+    """Scope pills to the destination roster, reading it as the owner when the bot has no complete view."""
+    if "@" not in text:
+        return frozenset()
+    if turn.client is not None:
+        room = cached_room(turn.client, room_id)
+        if isinstance(room, nio.MatrixRoom) and room_membership_is_complete(room):
+            return joined_mention_entity_names(turn.client, room_id, turn.config, turn.runtime_paths) or frozenset()
+    try:
+        joined = (await matrix_json(client, "GET", f"/rooms/{quote(room_id, safe='')}/joined_members")).get("joined")
+    except REQUEST_FAILURES:
+        return frozenset()
+    if not isinstance(joined, dict) or not all(isinstance(profile, dict) for profile in joined.values()):
+        return frozenset()
+    registry = entity_identity_registry(turn.config, turn.runtime_paths)
+    return frozenset(
+        name
+        for user_id in joined
+        if (name := registry.current_entity_name_for_user_id(user_id, include_router=False)) is not None
+    )
+
+
 async def _send_into(
     client: nio.AsyncClient,
     turn: ToolRuntimeContext,
@@ -372,6 +430,7 @@ async def _send_into(
             client,
             room_id,
             file.local_path,
+            provenance=TurnOutput(turn.turn_restrictions),
             thread_id=write.thread_id,
             latest_thread_event_id=latest,
             filename=file.filename,
@@ -383,10 +442,12 @@ async def _send_into(
             raise MatrixRequestError(msg)
         written.event_id = _delivered(outcome)
         return {"room_id": room_id, "event_id": written.event_id}
+    text = str(write.message).strip()
     content = format_message_with_mentions(
         turn.config,
         turn.runtime_paths,
-        str(write.message).strip(),
+        text,
+        allowed_entity_names=await _allowed_mention_entity_names(client, turn, room_id, text),
         thread_event_id=write.thread_id,
         reply_to_event_id=write.event_id if write.thread_id is not None else None,
         latest_thread_event_id=latest,
@@ -400,6 +461,7 @@ async def _send_into(
         client,
         room_id,
         content,
+        provenance=TurnOutput(turn.turn_restrictions),
         operation="matrix_user_send",
         sidecar_required=True,
     )
@@ -435,12 +497,18 @@ async def _event_write(
             client,
             room_id,
             {**build_reaction_content(event_id, str(write.emoji).strip()), **marker},
+            provenance=TurnOutput(turn.turn_restrictions),
             message_type="m.reaction",
             operation="matrix_user_react",
         )
     else:
         text = str(write.message).strip()
-        new_content = format_message_with_mentions(turn.config, turn.runtime_paths, text)
+        new_content = format_message_with_mentions(
+            turn.config,
+            turn.runtime_paths,
+            text,
+            allowed_entity_names=await _allowed_mention_entity_names(client, turn, room_id, text),
+        )
         # ``extra_content`` puts the marker on both layers, as history keeps the edit's replacement content.
         content = build_edit_event_content(
             event_id=event_id,
@@ -452,6 +520,7 @@ async def _event_write(
             client,
             room_id,
             content,
+            provenance=TurnOutput(turn.turn_restrictions),
             operation="matrix_user_edit",
             sidecar_required=True,
         )
@@ -581,7 +650,7 @@ async def _only_the_two(client: nio.AsyncClient, room_id: str, person: str, them
     return memberships.get(person) == "join" and present == {person, them}
 
 
-async def mark_read(client: nio.AsyncClient, room_id: str, *, event_id: str | None) -> dict[str, object]:
+async def _mark_read(client: nio.AsyncClient, room_id: str, *, event_id: str | None) -> dict[str, object]:
     """Mark a room read up to ``event_id``, by default its newest event, and clear the person's marked-unread flag.
 
     It moves the read marker and a private read receipt, which only the person sees. An event the room does not hold

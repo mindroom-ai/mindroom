@@ -11,22 +11,23 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from mindroom import reply_lifecycle as rl
-from mindroom.approval.receipt import build_approval_receipt
-from mindroom.event_journal import EventClass, EventKind, InboundEvent
+from mindroom.approval.receipt import _build_approval_receipt
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision
 from mindroom.event_journal.approval_continuations import ApprovalAdvance, ApprovalContinuation
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.replies import PreparedReplyRow, ReplyRowRequest
 from mindroom.reply_presentation import Presentation, Segment, encode_presentation
 from mindroom.response_sources import ResponseSources
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-from tests.conftest import message_origin, unwrap_extracted_collaborator
+from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_inputs import message_origin
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 
     from mindroom.approval.continuation_runner import ApprovalContinuationRunner
     from mindroom.bot import AgentBot
-    from mindroom.event_journal import PrincipalStore
+    from mindroom.event_journal.store import PrincipalStore
     from mindroom.llm.provider import ModelRequest
     from mindroom.message_target import MessageTarget
 
@@ -41,7 +42,7 @@ RECEIPT_CALLS = (
         human_approval_required=True,
     ),
 )
-RECEIPT_TEXT = build_approval_receipt(RECEIPT_CALLS)
+RECEIPT_TEXT = _build_approval_receipt(RECEIPT_CALLS)
 # Every receipt opens with this line; the model sees it as a message of its own.
 _RECEIPT_HEADER = RECEIPT_TEXT.splitlines()[0]
 
@@ -227,6 +228,8 @@ async def advance_continuation(
     delegation_storage_bindings: dict[str, dict[str, object]] | None = None,
     cli_call: dict[str, object] | None = None,
     continuation_count: int | None = None,
+    runtime_attachment_ids: tuple[str, ...] = (),
+    memory_exposures: tuple[tuple[str, str], ...] = (),
 ) -> ApprovalContinuation | None:
     """Advance one claimed generation to its run's next pause on ``calls``, pausing the resume that ran it."""
     current = await principal.approvals.approval_continuation(approval_id)
@@ -248,6 +251,8 @@ async def advance_continuation(
             delegation_storage_bindings=delegation_storage_bindings,
             cli_call=cli_call,
             continuation_count=continuation_count,
+            runtime_attachment_ids=runtime_attachment_ids,
+            memory_exposures=memory_exposures,
         ),
         ReplyRowRequest(
             reply_id=reply.reply_id,

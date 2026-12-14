@@ -4,30 +4,33 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 import weakref
-from dataclasses import dataclass
+from collections import OrderedDict
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from nio import AuthenticatedToDeviceEvent
 
+from mindroom.desktop.browser_contract import PARALLEL_EXPLICIT_TARGETS, parallel_browser_target
 from mindroom.desktop.protocol import (
+    DESKTOP_APP_ACTIONS,
     DESKTOP_BROWSER_ACTIONS,
     DESKTOP_COMMAND_EVENT_TYPE,
     DESKTOP_CONTROL_ACTIONS,
+    DESKTOP_FILE_ACTIONS,
     DESKTOP_RESPONSE_EVENT_TYPE,
     DesktopCommand,
     DesktopProtocolError,
     DesktopResponse,
     event_content,
 )
-from mindroom.matrix.olm_to_device import (
-    OlmToDeviceError,
-    PinnedMatrixDevice,
-    authenticated_sender_matches,
-    send_encrypted_to_device,
-)
+from mindroom.matrix.device_identity import PinnedMatrixDevice
+from mindroom.matrix.olm_to_device import OlmToDeviceError, authenticated_sender_matches, send_encrypted_to_device
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
     import nio
 
 
@@ -42,19 +45,10 @@ class DesktopRequestError(RuntimeError):
 
 _HANDLE_ACTIONS = frozenset({"check_shell", "kill_shell"})
 _SHELL_CONCURRENT_ACTIONS = frozenset({"status", "request_status", "check_shell", "kill_shell"})
-_READ_ONLY_ACTIONS = frozenset(
-    {
-        "status",
-        "request_status",
-        "list_apps",
-        "get_app_state",
-        "wait_for",
-        "screenshot",
-        "browser_observe",
-        "list_folders",
-        "list_directory",
-        "read_file",
-    },
+_READ_ONLY_ACTIONS = (
+    frozenset({"status", "request_status", "list_apps"})
+    | ((DESKTOP_APP_ACTIONS | DESKTOP_BROWSER_ACTIONS) - DESKTOP_CONTROL_ACTIONS)
+    | DESKTOP_FILE_ACTIONS
 )
 
 
@@ -88,6 +82,124 @@ def _actions_conflict(
     return not (in_flight_action in _READ_ONLY_ACTIONS and new_action in _READ_ONLY_ACTIONS)
 
 
+_BROWSER_STABLE_NEGATIVE_TTL_SECONDS = 30.0
+_DEFAULT_CAPABILITY_TTL_SECONDS = 300.0
+_MAX_CACHED_CAPABILITY_DEVICES = 256
+
+
+@dataclass(frozen=True, slots=True)
+class DeviceCapabilities:
+    """Observed or inferred optimization capabilities for one paired desktop helper."""
+
+    observation_modes: frozenset[str] | None = None
+    max_settle_ms: int | None = None
+    unsupported_parameters: frozenset[str] = frozenset()
+    version: str | None = None
+    recorded_at: float = 0.0
+
+
+class _DeviceCapabilitiesCache:
+    """Bounded per-device capability cache refreshed on status replies and skew rejections."""
+
+    def __init__(
+        self,
+        *,
+        ttl_seconds: float = _DEFAULT_CAPABILITY_TTL_SECONDS,
+        max_entries: int = _MAX_CACHED_CAPABILITY_DEVICES,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._ttl_seconds = ttl_seconds
+        self._max_entries = max_entries
+        self._clock = clock
+        self._entries: OrderedDict[PinnedMatrixDevice, DeviceCapabilities] = OrderedDict()
+
+    def get(self, target: PinnedMatrixDevice) -> DeviceCapabilities | None:
+        """Return non-expired capabilities for ``target``, or ``None`` when uncached/expired."""
+        entry = self._entries.get(target)
+        if entry is None:
+            return None
+        if self._clock() - entry.recorded_at > self._ttl_seconds:
+            self._entries.pop(target, None)
+            return None
+        self._entries.move_to_end(target)
+        return entry
+
+    def set(self, target: PinnedMatrixDevice, capabilities: DeviceCapabilities) -> DeviceCapabilities:
+        """Store ``capabilities`` for ``target`` with a fresh timestamp, evicting oldest on overflow."""
+        now = self._clock()
+        stamped = replace(capabilities, recorded_at=now)
+        if target not in self._entries:
+            for key in [k for k, v in self._entries.items() if now - v.recorded_at > self._ttl_seconds]:
+                self._entries.pop(key, None)
+            while len(self._entries) >= self._max_entries:
+                self._entries.popitem(last=False)
+        self._entries[target] = stamped
+        self._entries.move_to_end(target)
+        return stamped
+
+    def _update_from_status(
+        self,
+        target: PinnedMatrixDevice,
+        status_result: Mapping[str, object],
+    ) -> DeviceCapabilities | None:
+        """Parse and cache helper capabilities from a successful ``status`` reply."""
+        bridge = status_result.get("bridge")
+        if not isinstance(bridge, dict):
+            return None
+        raw_modes = bridge.get("observation_modes")
+        raw_settle = bridge.get("max_settle_ms")
+        raw_version = bridge.get("version")
+        return self.set(
+            target,
+            DeviceCapabilities(
+                observation_modes=(
+                    frozenset(m for m in raw_modes if isinstance(m, str))
+                    if isinstance(raw_modes, list)
+                    else frozenset({"both"})
+                ),
+                max_settle_ms=(
+                    raw_settle
+                    if isinstance(raw_settle, int) and not isinstance(raw_settle, bool) and raw_settle >= 0
+                    else 0
+                ),
+                version=raw_version if isinstance(raw_version, str) and raw_version else None,
+            ),
+        )
+
+    def record_unsupported(
+        self,
+        target: PinnedMatrixDevice,
+        *,
+        observation_modes: frozenset[str] | None = None,
+        max_settle_ms: int | None = None,
+        unsupported_parameters: frozenset[str] | None = None,
+    ) -> DeviceCapabilities:
+        """Merge newly discovered optimization limits into ``target``'s cached capabilities."""
+        existing = self.get(target)
+        prev_modes = existing.observation_modes if existing is not None else None
+        prev_settle = existing.max_settle_ms if existing is not None else None
+        prev_unsupported = existing.unsupported_parameters if existing is not None else frozenset()
+        return self.set(
+            target,
+            DeviceCapabilities(
+                observation_modes=(
+                    prev_modes
+                    if observation_modes is None
+                    else (observation_modes if prev_modes is None else prev_modes & observation_modes)
+                ),
+                max_settle_ms=(
+                    prev_settle
+                    if max_settle_ms is None
+                    else (max_settle_ms if prev_settle is None else min(prev_settle, max_settle_ms))
+                ),
+                unsupported_parameters=(
+                    prev_unsupported if unsupported_parameters is None else prev_unsupported | unsupported_parameters
+                ),
+                version=existing.version if existing is not None else None,
+            ),
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class _PendingDesktopResponse:
     target: PinnedMatrixDevice
@@ -95,6 +207,23 @@ class _PendingDesktopResponse:
     action: str
     future: asyncio.Future[DesktopResponse]
     handle: str | None = None
+    browser_target: str | None = None
+
+    def conflicts(self, action: str, handle: str | None, browser_target: str | None, *, parallel: bool) -> bool:
+        actions = {self.action, action}
+        if parallel and actions & DESKTOP_BROWSER_ACTIONS:
+            if "request_status" in actions:
+                return False
+            if not actions & _HANDLE_ACTIONS:
+                return not (
+                    self.browser_target is not None
+                    and browser_target is not None
+                    and (self.browser_target != browser_target or actions == {"browser_observe"})
+                )
+        return _actions_conflict(self.action, self.handle, action, handle)
+
+
+type _BrowserCaller = tuple[PinnedMatrixDevice, tuple[str, str]]
 
 
 class DesktopResponseRouter:
@@ -104,7 +233,82 @@ class DesktopResponseRouter:
         self._client_ref = weakref.ref(client)
         self._pending: dict[str, _PendingDesktopResponse] = {}
         self._send_locks: dict[PinnedMatrixDevice, asyncio.Lock] = {}
+        self.capabilities = _DeviceCapabilitiesCache()
+        self._browser_parallel: OrderedDict[PinnedMatrixDevice, float] = OrderedDict()
+        self._browser_stable: OrderedDict[_BrowserCaller, tuple[bool, float]] = OrderedDict()
+        self._browser_probes: weakref.WeakValueDictionary[_BrowserCaller, asyncio.Lock] = weakref.WeakValueDictionary()
         client.add_to_device_callback(self.on_to_device_event, AuthenticatedToDeviceEvent)
+
+    def browser_probe_lock(self, target: PinnedMatrixDevice, scope: tuple[str, str]) -> asyncio.Lock:
+        """Coalesce stable-target preflights only within the same authorized caller's scope."""
+        return self._browser_probes.setdefault((target, scope), asyncio.Lock())
+
+    def browser_stable_targeting(self, target: PinnedMatrixDevice, scope: tuple[str, str]) -> bool | None:
+        """Return a caller's own recent stable-targeting observation."""
+        key = (target, scope)
+        if (entry := self._browser_stable.get(key)) is None:
+            return None
+        stable, observed_at = entry
+        ttl = _DEFAULT_CAPABILITY_TTL_SECONDS if stable else _BROWSER_STABLE_NEGATIVE_TTL_SECONDS
+        if time.monotonic() - observed_at >= ttl:
+            self._browser_stable.pop(key)
+            return None
+        self._browser_stable.move_to_end(key)
+        return stable
+
+    def _learn_capabilities(
+        self,
+        target: PinnedMatrixDevice,
+        command: DesktopCommand,
+        response: DesktopResponse,
+    ) -> None:
+        if response.ok and response.result.get("action_outcome") == "unknown":
+            return  # A journal receipt is not a capability observation.
+        if command.action == "status" and response.ok:
+            self.capabilities._update_from_status(target, response.result)
+            bridge = response.result.get("bridge")
+            self._record_browser_parallel(target, bridge.get("browser") if isinstance(bridge, dict) else None)
+            return
+        if command.action not in DESKTOP_BROWSER_ACTIONS:
+            return
+        key = (target, (command.requester_id, command.agent_name))
+        if not response.ok:
+            if "stable page identity is unavailable" in (response.error or ""):
+                self._browser_stable.pop(key, None)
+            return
+        action = command.parameters.get("browser_action")
+        self._record_browser_parallel(target, response.result, stopped=action == "stop")
+        if action == "stop":
+            return
+        stable = response.result.get("stable_targeting")
+        if not isinstance(stable, bool):
+            if action != "status":
+                return
+            stable = False  # An authorized legacy status without stable targeting.
+        self._browser_stable[key] = (stable, time.monotonic())
+        self._browser_stable.move_to_end(key)
+        if len(self._browser_stable) > _MAX_CACHED_CAPABILITY_DEVICES:
+            self._browser_stable.popitem(last=False)
+
+    def _record_browser_parallel(
+        self,
+        target: PinnedMatrixDevice,
+        browser: object,
+        *,
+        stopped: bool = False,
+    ) -> None:
+        if not stopped and isinstance(browser, dict) and browser.get(PARALLEL_EXPLICIT_TARGETS) is True:
+            self._browser_parallel[target] = time.monotonic() + _DEFAULT_CAPABILITY_TTL_SECONDS
+            self._browser_parallel.move_to_end(target)
+            if len(self._browser_parallel) > _MAX_CACHED_CAPABILITY_DEVICES:
+                self._browser_parallel.popitem(last=False)
+        elif self._browser_parallel.pop(target, None) is not None or stopped:
+            for key in [key for key in self._browser_stable if key[0] == target]:
+                del self._browser_stable[key]
+
+    def _parallel_browser_enabled(self, target: PinnedMatrixDevice) -> bool:
+        expires_at = self._browser_parallel.get(target)
+        return expires_at is not None and time.monotonic() <= expires_at
 
     async def request(
         self,
@@ -123,8 +327,10 @@ class DesktopResponseRouter:
             msg = f"Desktop request ID is already pending: {command.request_id}."
             raise DesktopRequestError(msg)
         handle = _command_handle(command)
+        browser_target = parallel_browser_target(command)
+        parallel = self._parallel_browser_enabled(target)
         if any(
-            entry.target == target and _actions_conflict(entry.action, entry.handle, command.action, handle)
+            entry.target == target and entry.conflicts(command.action, handle, browser_target, parallel=parallel)
             for entry in self._pending.values()
         ):
             msg = "A desktop request is already in progress for this device; inspect its result before the next action."
@@ -137,6 +343,7 @@ class DesktopResponseRouter:
             action=command.action,
             future=future,
             handle=handle,
+            browser_target=browser_target,
         )
         send_lock = self._send_locks.setdefault(target, asyncio.Lock())
         try:
@@ -153,14 +360,16 @@ class DesktopResponseRouter:
                             event_type=DESKTOP_COMMAND_EVENT_TYPE,
                             content=command.to_content(),
                         )
-                    return await future
+                    response = await future
+                    self._learn_capabilities(target, command, response)
+                    return response
             except TimeoutError as exc:
                 msg = _timeout_message(command, timeout_seconds=timeout_seconds)
                 raise DesktopRequestError(msg, request_id=command.request_id) from exc
             except OlmToDeviceError as exc:
                 msg = (
                     f"Desktop delivery failed: {exc}. The action outcome is unknown; do not repeat automatically. "
-                    f"Query request_status with request_id={command.request_id!r}."
+                    "Follow the recovery instructions for the selected computer."
                 )
                 raise DesktopRequestError(msg, request_id=command.request_id) from exc
         finally:
@@ -193,7 +402,6 @@ def _timeout_message(command: DesktopCommand, *, timeout_seconds: float) -> str:
     message = (
         f"Desktop device did not answer within {timeout_seconds:g} seconds. "
         "Ensure the local `mindroom desktop run` process is running; do not guess another command name or flags."
-        f" Query request_status with request_id={command.request_id!r} to recover the recorded outcome."
     )
     if command.action == "run_shell":
         return (
@@ -203,21 +411,13 @@ def _timeout_message(command: DesktopCommand, *, timeout_seconds: float) -> str:
     if command.action == "check_shell":
         return (
             f"{message} A finished handle's output is handed over only once, so do not call check_shell again "
-            "for this handle; call it again only if request_status reports not_found."
+            "for this handle unless its recorded outcome shows it was not found."
         )
     if command.action == "kill_shell":
-        return f"{message} The kill outcome is unknown; query request_status before deciding the next step."
+        return f"{message} The kill outcome is unknown."
     if command.action not in DESKTOP_CONTROL_ACTIONS:
         return message
-    recovery_action = (
-        "browser_read(action='tabs' or 'snapshot', target='desktop')"
-        if command.action in DESKTOP_BROWSER_ACTIONS
-        else "get_app_state"
-    )
-    return (
-        f"{message} The action outcome is unknown and it may have completed; do not repeat it automatically. "
-        f"Request {recovery_action} before deciding the next step."
-    )
+    return f"{message} The action outcome is unknown and it may have completed; do not repeat it automatically."
 
 
 _ROUTERS: weakref.WeakKeyDictionary[nio.AsyncClient, DesktopResponseRouter] = weakref.WeakKeyDictionary()
@@ -234,4 +434,9 @@ def desktop_response_router(client: nio.AsyncClient) -> DesktopResponseRouter:
         return router
 
 
-__all__ = ["DesktopRequestError", "DesktopResponseRouter", "desktop_response_router"]
+__all__ = [
+    "DesktopRequestError",
+    "DesktopResponseRouter",
+    "DeviceCapabilities",
+    "desktop_response_router",
+]

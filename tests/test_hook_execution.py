@@ -18,7 +18,26 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import HOOK_MESSAGE_RECEIVED_DEPTH_KEY, ORIGINAL_SENDER_KEY, ROUTER_AGENT_NAME
-from mindroom.hooks import (
+from mindroom.hooks.context import (
+    AgentLifecycleContext,
+    BeforeResponseContext,
+    CustomEventContext,
+    FinalResponseDraft,
+    FinalResponseTransformContext,
+    HookBindings,
+    MessageEnrichContext,
+    MessageEnvelope,
+    MessageReceivedContext,
+    ReactionReceivedContext,
+    ResponseDraft,
+    SystemEnrichContext,
+)
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.execution import emit, emit_collect, emit_final_response_transform, emit_transform
+from mindroom.hooks.matrix_admin import build_hook_matrix_admin
+from mindroom.hooks.registry import HookRegistry, HookRegistryState
+from mindroom.hooks.state import build_hook_room_state_putter, build_hook_room_state_querier
+from mindroom.hooks.types import (
     EVENT_BOT_READY,
     EVENT_MESSAGE_BEFORE_RESPONSE,
     EVENT_MESSAGE_ENRICH,
@@ -26,49 +45,30 @@ from mindroom.hooks import (
     EVENT_MESSAGE_RECEIVED,
     EVENT_REACTION_RECEIVED,
     EVENT_SYSTEM_ENRICH,
-    AgentLifecycleContext,
-    BeforeResponseContext,
-    CustomEventContext,
     EnrichmentItem,
-    FinalResponseDraft,
-    FinalResponseTransformContext,
-    HookBindings,
-    HookRegistry,
-    HookRegistryState,
-    MessageEnrichContext,
-    MessageEnvelope,
-    MessageReceivedContext,
-    ReactionReceivedContext,
-    ResponseDraft,
-    SystemEnrichContext,
-    build_hook_matrix_admin,
-    build_hook_room_state_putter,
-    build_hook_room_state_querier,
-    hook,
 )
-from mindroom.hooks.execution import emit, emit_collect, emit_final_response_transform, emit_transform
 from mindroom.logging_config import get_logger
 from mindroom.message_target import MessageTarget
 from mindroom.room_steward import room_steward
 from mindroom.session_ids import create_session_id
 from mindroom.steward_duties import runs_room_hooks
-from mindroom.tool_system.runtime_context import emit_custom_event, tool_runtime_context
+from mindroom.tool_system.runtime_context import custom_event_scope, emit_custom_event, tool_runtime_context
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
-from tests.conftest import (
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
     make_relation_lookup,
-    message_origin,
     runtime_paths_for,
     test_runtime_paths,
 )
+from tests.support.turn_inputs import message_origin
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
 
 
 def _config(tmp_path: Path) -> Config:
@@ -756,7 +756,7 @@ async def test_emit_custom_event_uses_runtime_context_and_plugin_state_root(tmp_
         correlation_id="corr-tool",
     )
 
-    with tool_runtime_context(tool_context):
+    with tool_runtime_context(tool_context), custom_event_scope():
         await emit_custom_event("todo", "todo:item_added", {"item_id": "123"})
 
     expected_root = runtime_paths.storage_root / "plugins" / "todo-plugin"

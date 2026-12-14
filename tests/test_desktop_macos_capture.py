@@ -2,15 +2,31 @@
 
 from __future__ import annotations
 
+import platform
 import sys
+import weakref
 from contextlib import nullcontext
+from functools import partial
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from unittest.mock import Mock
 
 import pytest
+from PIL import Image
 
-from mindroom.desktop import macos_capture
-from mindroom.desktop.accessibility import DesktopRect
+from mindroom.desktop import macos_capture, macos_skylight
+from mindroom.desktop.accessibility import (
+    PRIMARY_SCREEN_APP_ID,
+    AccessibilityError,
+    AttachedSheetCapture,
+    DesktopRect,
+    desktop_app_scope,
+    require_app_observation_access,
+)
+from mindroom.desktop.provider import _capture_macos_primary_screen_cgimage, _capture_macos_window_cgimage
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 REGION = DesktopRect(-1800, 100, 800, 600)
 
@@ -70,7 +86,8 @@ def framework(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             CGImageGetHeight=lambda _image: 1200,
         ),
     )
-    monkeypatch.setattr(macos_capture.platform, "mac_ver", lambda: ("14.0", ("", "", ""), ""))
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(platform, "mac_ver", lambda: ("14.0", ("", "", ""), ""))
     return SimpleNamespace(
         api=api,
         config=config,
@@ -84,6 +101,48 @@ def framework(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     )
 
 
+@pytest.mark.asyncio
+async def test_direct_capture_check_discards_content_without_accessing_metadata_or_capturing(
+    framework: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even a retained completion block must not keep the window list alive."""
+
+    class OpaqueContent:
+        __slots__ = ("__weakref__",)
+
+    payloads: list[weakref.ReferenceType[OpaqueContent]] = []
+
+    def enumerate_content(_exclude: bool, _on_screen: bool, complete: Callable[[object, None], None]) -> None:
+        content = OpaqueContent()
+        payloads.append(weakref.ref(content))
+        complete(content, None)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "ScreenCaptureKit",
+        SimpleNamespace(SCShareableContent=framework.api.SCShareableContent),
+    )
+    framework.shared.side_effect = enumerate_content
+    assert await macos_capture.check_direct_capture(lambda: True) is None
+    assert framework.shared.call_args[0][:2] == (True, True)
+    framework.shared.assert_called_once()
+    assert [payload() for payload in payloads] == [None]
+
+
+@pytest.mark.asyncio
+async def test_direct_capture_check_times_out_with_no_callback(
+    framework: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A lost OS reply gives the caller a deadline and doesn't cause a retry."""
+    monkeypatch.setattr(macos_capture, "_CAPTURE_TIMEOUT_SECONDS", 0.2)
+    framework.shared.side_effect = lambda *_args: None
+    with pytest.raises(TimeoutError):
+        await macos_capture.check_direct_capture(lambda: True)
+    framework.shared.assert_called_once()
+
+
 def test_window_capture_uses_exact_content_and_retina_size(framework: SimpleNamespace) -> None:
     """Another window cannot be captured by broadening the filter, and off-Space inventory is queried."""
     assert macos_capture.capture_window(3, 42, REGION) == "image"
@@ -95,6 +154,87 @@ def test_window_capture_uses_exact_content_and_retina_size(framework: SimpleName
     framework.config.setShowsCursor_.assert_called_once_with(False)
     framework.config.setIgnoreShadowsSingleWindow_.assert_called_once_with(True)
     framework.config.setIncludeChildWindows_.assert_called_once_with(False)
+
+
+@pytest.mark.parametrize("target", ["display", "window", "off-space-window"])
+def test_capture_stopped_during_shareable_content_discovery_never_acquires_pixels(
+    framework: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    target: str,
+) -> None:
+    """Use the provider's native path so the test also covers forwarding the live guard."""
+    quartz = sys.modules["Quartz"]
+    monkeypatch.setattr(quartz, "CGPreflightScreenCaptureAccess", lambda: True, raising=False)
+    monkeypatch.setattr(quartz, "CGMainDisplayID", lambda: 7, raising=False)
+    monkeypatch.setattr("mindroom.desktop.provider._macos_window_id", lambda *_args, **_kwargs: 3)
+    hw_capture = Mock(return_value="image")
+    monkeypatch.setattr(macos_skylight, "hw_capture_window", hw_capture)
+    framework.window.isOnScreen = lambda: target != "off-space-window"
+    app_id = PRIMARY_SCREEN_APP_ID if target == "display" else "com.example.Editor"
+    guard = partial(require_app_observation_access, app_id, frozenset({app_id}))
+    stopped = False
+
+    def stop_during_discovery(_exclude: bool, _on_screen: bool, complete: Callable[[object, None], None]) -> None:
+        nonlocal stopped
+        stopped = True
+        complete(framework.content, None)
+
+    framework.shared.side_effect = stop_during_discovery
+    capture = (
+        _capture_macos_primary_screen_cgimage
+        if target == "display"
+        else partial(_capture_macos_window_cgimage, 42, REGION, 3)
+    )
+    with (
+        desktop_app_scope(lambda: "stopped" if stopped else "saved_apps"),
+        pytest.raises(AccessibilityError, match="Desktop access stopped") as exc,
+    ):
+        capture(before_capture=guard)
+
+    assert exc.value.refusal is not None
+    assert exc.value.refusal.reason == "desktop_stopped"
+    framework.shared.assert_called_once()
+    framework.screenshot.assert_not_called()
+    hw_capture.assert_not_called()
+
+
+@pytest.mark.parametrize("on_screen", [True, False], ids=["on-screen-sheet", "off-space-sheet"])
+def test_scope_rechecked_before_each_attached_sheet_capture(
+    framework: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    on_screen: bool,
+) -> None:
+    """Completing the parent capture does not authorize another native request for a sheet."""
+    sheet_window = SimpleNamespace(**vars(framework.window))
+    sheet_window.windowID = lambda: 4
+    sheet_window.isOnScreen = lambda: on_screen
+    framework.content.windows = lambda: [framework.window, sheet_window]
+    hw_capture = Mock(return_value="image")
+    monkeypatch.setattr(macos_skylight, "hw_capture_window", hw_capture)
+    stopped = False
+
+    def stop_during_parent_capture(_filter: object, _config: object, complete: Callable[[object, None], None]) -> None:
+        nonlocal stopped
+        stopped = True
+        complete("image", None)
+
+    framework.screenshot.side_effect = stop_during_parent_capture
+    app_id = "com.example.Editor"
+    with (
+        desktop_app_scope(lambda: "stopped" if stopped else "saved_apps"),
+        pytest.raises(AccessibilityError, match="Desktop access stopped"),
+    ):
+        macos_capture.capture_window(
+            3,
+            42,
+            REGION,
+            attached_sheets=(AttachedSheetCapture(window_id=4, rect=REGION),),
+            before_capture=partial(require_app_observation_access, app_id, frozenset({app_id})),
+        )
+
+    framework.screenshot.assert_called_once()
+    hw_capture.assert_not_called()
 
 
 @pytest.mark.parametrize("change", ["pid", "id", "frame", "hidden", "duplicate"])
@@ -145,12 +285,14 @@ def test_primary_display_is_selected_by_id(framework: SimpleNamespace) -> None:
         macos_capture.capture_display(8)
 
 
-def test_old_macos_is_rejected_before_framework_calls(
+@pytest.mark.parametrize("version", ["13.6", "unknown"])
+def test_unsupported_macos_is_rejected_before_framework_calls(
     framework: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
+    version: str,
 ) -> None:
-    """Missing screenshot selectors on older macOS have an actionable error."""
-    monkeypatch.setattr(macos_capture.platform, "mac_ver", lambda: ("13.6", ("", "", ""), ""))
+    """An old or unknown version fails before the framework is used."""
+    monkeypatch.setattr(platform, "mac_ver", lambda: (version, ("", "", ""), ""))
     with pytest.raises(macos_capture.MacOSCaptureError, match="macOS 14"):
         macos_capture.capture_window(3, 42, REGION)
     framework.shared.assert_not_called()
@@ -216,7 +358,7 @@ def test_off_space_window_falls_back_to_hw_capture_and_validates_geometry(
     framework.window.isOnScreen = lambda: False
     hw_calls: list[int] = []
     monkeypatch.setattr(
-        macos_capture.macos_skylight,
+        macos_skylight,
         "hw_capture_window",
         lambda wid: hw_calls.append(wid) or "hw-image",
     )
@@ -242,20 +384,115 @@ def test_off_space_window_falls_back_to_hw_capture_and_validates_geometry(
 def test_window_capture_enables_child_windows_only_when_attached_sheet_fits_parent_bounds(
     framework: SimpleNamespace,
 ) -> None:
-    """Child windows are included only when every attached sheet fits inside the parent rect, keeping 0-1000 bounds exact."""
-    fitted_sheet = DesktopRect(-1750, 120, 600, 400)
-    assert macos_capture.capture_window(3, 42, REGION, attached_sheet_rects=(fitted_sheet,)) == "image"
+    """Child-window flag is used only as a fallback when contained sheets lack window_id; overhanging sheets never set it."""
+    fitted_sheet = AttachedSheetCapture(window_id=None, rect=DesktopRect(-1750, 120, 600, 400))
+    assert macos_capture.capture_window(3, 42, REGION, attached_sheets=(fitted_sheet,)) == "image"
     framework.config.setIncludeChildWindows_.assert_called_once_with(True)
 
     # An overhanging sheet keeps includeChildWindows=False so captured pixels match parent bounds without clipping/scaling.
     framework.config.setIncludeChildWindows_.reset_mock()
-    overhanging_sheet = DesktopRect(-1820, 100, 850, 620)
-    assert macos_capture.capture_window(3, 42, REGION, attached_sheet_rects=(overhanging_sheet,)) == "image"
+    overhanging_sheet = AttachedSheetCapture(window_id=None, rect=DesktopRect(-1820, 100, 850, 620))
+    assert macos_capture.capture_window(3, 42, REGION, attached_sheets=(overhanging_sheet,)) == "image"
     framework.config.setIncludeChildWindows_.assert_called_once_with(False)
 
     framework.filter_object.contentRect = lambda: _frame(DesktopRect(-1800, 100, 820, 620))
     with pytest.raises(macos_capture.MacOSCaptureError, match="bounds changed"):
-        macos_capture.capture_window(3, 42, REGION, attached_sheet_rects=(fitted_sheet,))
+        macos_capture.capture_window(3, 42, REGION, attached_sheets=(fitted_sheet,))
+
+
+def test_window_capture_composites_verified_attached_sheets_and_rejects_foreign_owners(
+    framework: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verified attached sheet SCWindows are explicitly composited in bottom-left CG coords with strict ownership."""
+    sheet_rect = DesktopRect(-1700, 130, 400, 200)
+    sheet_window = SimpleNamespace(
+        windowID=lambda: 36477,
+        owningApplication=lambda: SimpleNamespace(processID=lambda: 42),
+        frame=lambda: _frame(sheet_rect),
+        isOnScreen=lambda: True,
+    )
+    framework.content.windows = lambda: [framework.window, sheet_window]
+
+    parent_img = Image.new("RGBA", (1600, 1200), (0, 0, 255, 255))
+    sheet_img = Image.new("RGBA", (800, 400), (255, 0, 0, 255))
+
+    def make_filter(win: SimpleNamespace) -> SimpleNamespace:
+        return SimpleNamespace(window=win, pointPixelScale=lambda: 2.0, contentRect=win.frame)
+
+    def capture_image(content_filter: SimpleNamespace, _config: object, callback: object) -> None:
+        img = sheet_img if content_filter.window is sheet_window else parent_img
+        callback(img, None)  # type: ignore[operator]
+
+    framework.filters.initWithDesktopIndependentWindow_.side_effect = make_filter
+    framework.screenshot.side_effect = capture_image
+
+    def draw_image(ctx: Image.Image, rect: tuple[int, int, int, int], img: Image.Image) -> None:
+        x, y, width, height = rect
+        top = ctx.height - y - height
+        resized = img if img.size == (width, height) else img.resize((width, height))
+        ctx.alpha_composite(resized, dest=(x, top))
+
+    quartz = SimpleNamespace(
+        CGImageGetWidth=lambda img: img.width,
+        CGImageGetHeight=lambda img: img.height,
+        CGImageGetColorSpace=lambda _img: "sRGB",
+        CGColorSpaceCreateDeviceRGB=lambda: "DeviceRGB",
+        kCGBitmapByteOrder32Little=0x2000,
+        kCGImageAlphaPremultipliedFirst=2,
+        CGBitmapContextCreate=lambda _data, w, h, _bpc, _bpr, _cs, _info: Image.new("RGBA", (w, h), (0, 0, 0, 0)),
+        CGRectMake=lambda x, y, w, h: (int(x), int(y), int(w), int(h)),
+        CGContextDrawImage=draw_image,
+        CGBitmapContextCreateImage=lambda ctx: ctx.copy(),
+    )
+    monkeypatch.setitem(sys.modules, "Quartz", quartz)
+
+    sheet = AttachedSheetCapture(window_id=36477, rect=sheet_rect)
+    composited = macos_capture.capture_window(3, 42, REGION, attached_sheets=(sheet,))
+    assert isinstance(composited, Image.Image)
+    assert composited.size == (1600, 1200)
+    # Sheet occupies logical x in [100, 500) -> px [200, 1000), logical y in [30, 230) -> px [60, 460).
+    assert composited.getpixel((210, 70)) == (255, 0, 0, 255)
+    assert composited.getpixel((210, 50)) == (0, 0, 255, 255)
+    assert composited.getpixel((210, 470)) == (0, 0, 255, 255)
+    assert framework.config.setIncludeChildWindows_.call_args_list[0].args == (False,)
+
+    # Same window_id as parent is skipped without double-capture or compositing.
+    same_id_sheet = AttachedSheetCapture(window_id=3, rect=sheet_rect)
+    assert macos_capture.capture_window(3, 42, REGION, attached_sheets=(same_id_sheet,)) is parent_img
+
+    # Off-screen sheet falls back to hardware capture and still composites cleanly.
+    sheet_window.isOnScreen = lambda: False
+    hw_calls: list[int] = []
+    monkeypatch.setattr(
+        macos_skylight,
+        "hw_capture_window",
+        lambda wid: hw_calls.append(wid) or sheet_img,
+    )
+    offscreen_composited = macos_capture.capture_window(3, 42, REGION, attached_sheets=(sheet,))
+    assert hw_calls == [36477]
+    assert isinstance(offscreen_composited, Image.Image)
+    assert offscreen_composited.getpixel((210, 70)) == (255, 0, 0, 255)
+
+    # XPC panel sheet requires allow_xpc_panel=True; foreign PIDs fail closed.
+    sheet_window.isOnScreen = lambda: True
+    sheet_window.owningApplication = lambda: SimpleNamespace(
+        processID=lambda: 777,
+        bundleIdentifier=lambda: macos_capture.XPC_PANEL_SERVICE_BUNDLE_ID,
+    )
+    with pytest.raises(macos_capture.MacOSCaptureError, match="attached sheet"):
+        macos_capture.capture_window(3, 42, REGION, attached_sheets=(sheet,))
+    assert isinstance(
+        macos_capture.capture_window(3, 42, REGION, attached_sheets=(sheet,), allow_xpc_panel=True),
+        Image.Image,
+    )
+
+    sheet_window.owningApplication = lambda: SimpleNamespace(
+        processID=lambda: 999,
+        bundleIdentifier=lambda: "com.evil.ForeignApp",
+    )
+    with pytest.raises(macos_capture.MacOSCaptureError, match="attached sheet"):
+        macos_capture.capture_window(3, 42, REGION, attached_sheets=(sheet,), allow_xpc_panel=True)
 
 
 def test_xpc_open_and_save_panel_owner_requires_bundle_id_opt_in_and_rejects_foreign_pids(

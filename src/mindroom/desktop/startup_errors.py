@@ -9,6 +9,8 @@ import aiohttp
 from mindroom.desktop.native_protocol import NativeProtocolError
 from mindroom.desktop.session import DesktopSessionNotFoundError
 
+__all__ = ["desktop_startup_error"]
+
 
 def desktop_startup_error(error: Exception) -> NativeProtocolError:
     """Keep transport failures distinct from saved-session repair, including wrapped NIO errors."""

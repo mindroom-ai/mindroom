@@ -10,6 +10,8 @@ from mindroom.tool_system.registration import register_tool_with_metadata
 if TYPE_CHECKING:
     from mindroom.custom_tools.invite_router import InviteRouterTools
 
+__all__ = ["invite_router_tools"]
+
 
 @register_tool_with_metadata(
     name="invite_router",

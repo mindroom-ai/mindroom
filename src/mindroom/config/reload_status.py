@@ -6,6 +6,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+__all__ = ["ConfigReloadStatus"]
+
 
 class ConfigReloadStatus(BaseModel):
     """Latest reload result, identified by the source bytes read by its loader.

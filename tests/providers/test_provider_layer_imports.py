@@ -14,6 +14,8 @@ OWNED_PROVIDER_MODULES = (
     "mindroom.providers.cache_ladder",
     "mindroom.providers.errors",
     "mindroom.providers.extra_kwargs",
+    "mindroom.providers.prompt_cache_policy",
+    "mindroom.providers.wire_options",
     "mindroom.providers.media_files",
     "mindroom.providers.pipeline.compose",
     "mindroom.providers.pipeline.guidance_retry",
@@ -36,11 +38,13 @@ OWNED_PROVIDER_MODULES = (
     "mindroom.providers.gemini.files",
     "mindroom.providers.ollama.adapter",
     "mindroom.providers.claude_code.adapter",
+    "mindroom.providers.github_copilot.adapter",
+    "mindroom.providers.session_prompt",
     "mindroom.providers.synthetic_adapter",
     "mindroom.providers.registry",
 )
 # The provider SDKs, which load only when a model of their family is built.
-_PROVIDER_SDKS = ("anthropic", "claude_agent_sdk", "google.genai", "ollama", "openai")
+_PROVIDER_SDKS = ("anthropic", "claude_agent_sdk", "copilot", "google.genai", "ollama", "openai")
 
 # Imports each module in turn and reports the first one after which an Agno module is loaded.
 _PROBE = """
@@ -76,6 +80,13 @@ def test_importing_the_registry_loads_no_provider_sdk() -> None:
     assert json.loads(completed.stdout.strip().splitlines()[-1]) == []
 
 
+@pytest.mark.parametrize("module", ["mindroom.providers.prompt_cache_policy", "mindroom.providers.wire_options"])
+def test_config_cache_modules_do_not_load_any_sdk(module: str) -> None:
+    """Cache policy is imported in config/idle-sweep paths that are independent of dispatch."""
+    probe = f"import sys; import {module}; assert not (set({(*_PROVIDER_SDKS, 'google')!r}) & set(sys.modules))"
+    subprocess.run([sys.executable, "-c", probe], check=True, capture_output=True, text=True)
+
+
 # Reports whether the family's SDK is loaded before and after the registry builds one model of that family.
 _BUILD_PROBE = """
 import json, sys, tempfile
@@ -103,6 +114,7 @@ with tempfile.TemporaryDirectory() as root:
     [
         ("anthropic", "anthropic"),
         ("claude_code", "claude_agent_sdk"),
+        ("github_copilot", "copilot"),
         ("google", "google.genai"),
         ("ollama", "ollama"),
         ("openai", "openai"),
@@ -137,6 +149,7 @@ with tempfile.TemporaryDirectory() as root:
     families = ("openai", "codex", "anthropic", "vertexai_claude", "google", "ollama")
     models = {name: {"provider": name, "id": "m", "extra_kwargs": {"timeout": 5}} for name in families}
     models["claude_code"] = {"provider": "claude_code", "id": "m", "extra_kwargs": {"effort": "high"}}
+    models["github_copilot"] = {"provider": "github_copilot", "id": "m", "extra_kwargs": {"reasoning_effort": "high"}}
     validate_config_with_runtime({"models": {**models, "synthetic": {"provider": "synthetic", "id": "m"}}}, paths)
     print(json.dumps(sorted(set(sys.argv[1:]) & set(sys.modules))))
 """

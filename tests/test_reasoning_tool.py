@@ -10,7 +10,7 @@ import pytest
 from mindroom.custom_tools.reasoning import ReasoningTools
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
-from mindroom.tool_system.toolkits import FunctionScopedInstructions, adapt_toolkit, with_offered_instructions
+from mindroom.tool_system.toolkits import _FunctionScopedInstructions, adapt_toolkit, with_offered_instructions
 from mindroom.tools.reasoning import reasoning_tools
 
 
@@ -31,7 +31,7 @@ def test_reasoning_toolkit_is_native_and_respects_enable_switches() -> None:
 def test_reasoning_instructions_scope_to_offered_functions_and_few_shot_options() -> None:
     """Default instructions require both think and analyze; custom instructions show for any offered function."""
     full = ReasoningTools()
-    assert isinstance(full, FunctionScopedInstructions)
+    assert isinstance(full, _FunctionScopedInstructions)
     assert full.instructions.startswith("<reasoning_instructions>\n")
     assert full.instructions.endswith("\n</reasoning_instructions>\n")
     assert full.instructions_for(["think", "analyze"]) == full.instructions

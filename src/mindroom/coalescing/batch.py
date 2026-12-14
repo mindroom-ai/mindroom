@@ -8,7 +8,6 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, NamedTuple
 
 from mindroom.attachments.ids import merge_attachment_ids
-from mindroom.constants import DURABLE_DELIVERY_ID_KEY
 from mindroom.dispatch_handoff import (
     DispatchPayloadMetadata,
     MediaDispatchEvent,
@@ -25,12 +24,14 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.member_display_names import room_member_display_names
 from mindroom.matrix.segmented_messages import SEGMENT_COUNT_KEY
+from mindroom.matrix_content_keys import DURABLE_DELIVERY_ID_KEY, ROUTE_DISPOSITION_KEY, ROUTE_REVISION_KEY
 from mindroom.mid_turn import MidTurnMode, coalesced_mid_turn_mode, mid_turn_mode
 from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY, parse_thread_model_choice
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.timestamp_formatting import normalize_timestamp_ms
-from mindroom.turn_record import SourceEventMetadata, TurnRecord
-from mindroom.turns.facts import command_for
+from mindroom.turn_record import SourceDisposition, SourceEventMetadata, TurnRecord
+from mindroom.turn_restrictions import TurnRestrictions
+from mindroom.turns.facts import command_for, source_disposition_for
 
 if TYPE_CHECKING:
     import nio
@@ -42,6 +43,23 @@ if TYPE_CHECKING:
     from mindroom.turns.facts import IngressFacts, RunIdentity
     from mindroom.turns.interactive_selection import InteractiveSelectionDispatch
 
+__all__ = [
+    "CoalescingKey",
+    "CoalescingOwner",
+    "PendingEvent",
+    "PreparedTurn",
+    "RequesterCoalescingOwner",
+    "TimestampFormatter",
+    "active_follow_up_coalescing_key",
+    "build_prepared_turn",
+    "coalesced_prompt",
+    "coalescing_owner_log_label",
+    "is_active_follow_up_coalescing_key",
+    "pending_event_addressing",
+    "requester_coalescing_key",
+    "split_reply_segment",
+    "tagged_coalesced_prompt",
+]
 
 logger = get_logger(__name__)
 
@@ -147,7 +165,7 @@ class PreparedTurn:
     notices: tuple[QueuedHumanNoticeReservation, ...]
     selection: InteractiveSelectionDispatch | None
     # The queued notices of follow-ups still waiting behind this batch when it flushed, which dispatch
-    # releases immediately when this batch starts dispatch so edits cannot re-arm them against this turn.
+    # disarms when this batch starts dispatch so they never signal this turn.
     # Only a batch of an active response's follow-ups has any.
     queued_follow_up_notices: tuple[QueuedHumanNoticeReservation, ...]
     # Whether this turn's queue still holds a run other than the given run identity's own messages for this
@@ -326,11 +344,12 @@ def _batch_payload_metadata(pending_events: list[PendingEvent]) -> DispatchPaylo
         payload_metadata_from_source(
             pending_event.event.source,
             trust_internal_metadata=pending_event.event.payload_trusted or pending_event.facts.sender_is_managed,
+            media_caption=(
+                dispatch_prompt_for_event(pending_event.event) if pending_event.event.raw_event is not None else None
+            ),
         )
         for pending_event in pending_events
     ]
-    mention_metadata = [metadata for metadata in event_metadata if metadata.skip_mentions is not True]
-    inspected_content = any(metadata.mentioned_user_ids is not None for metadata in event_metadata)
     return DispatchPayloadMetadata(
         attachment_ids=tuple(
             merge_attachment_ids(*(list(metadata.attachment_ids or ()) for metadata in event_metadata)),
@@ -341,21 +360,7 @@ def _batch_payload_metadata(pending_events: list[PendingEvent]) -> DispatchPaylo
         ),
         raw_audio_fallback=any(metadata.raw_audio_fallback is True for metadata in event_metadata),
         voice_transcript=any(metadata.voice_transcript is True for metadata in event_metadata),
-        mentioned_user_ids=(
-            tuple(
-                dict.fromkeys(
-                    user_id for metadata in mention_metadata for user_id in metadata.mentioned_user_ids or ()
-                ),
-            )
-            if inspected_content
-            else None
-        ),
-        formatted_bodies=(
-            tuple(body for metadata in mention_metadata for body in metadata.formatted_bodies or ())
-            if inspected_content
-            else None
-        ),
-        skip_mentions=not mention_metadata if inspected_content else None,
+        mention_sources=tuple(content for metadata in event_metadata for content in metadata.mention_sources or ()),
     )
 
 
@@ -404,8 +409,9 @@ def _batch_facts(ordered_pending_events: list[PendingEvent]) -> IngressFacts:
 
     Sender, requester evidence, and target come from the latest event; the source
     kind is the highest-priority modality (voice, then image, then media); the
-    first relayed original sender applies; the deepest hook chain counts. A batch
-    runs as one requester and one hook, so a mix of either is a gate bug.
+    first relayed original sender applies; the deepest hook chain counts. Every
+    event contributes its restrictions. A batch runs as one requester and one
+    hook, so a mix of either is a gate bug.
     """
     latest = ordered_pending_events[-1].facts
     if len({pending_event.facts.run_identity for pending_event in ordered_pending_events}) != 1:
@@ -430,6 +436,7 @@ def _batch_facts(ordered_pending_events: list[PendingEvent]) -> IngressFacts:
             None,
         ),
         message_received_depth=max(event.facts.message_received_depth for event in ordered_pending_events),
+        restrictions=TurnRestrictions.combine(event.facts.restrictions for event in ordered_pending_events),
     )
 
 
@@ -438,6 +445,12 @@ def _batch_source_event_prompts(ordered_pending_events: list[PendingEvent]) -> d
         pending_event.event.event_id: dispatch_prompt_for_event(pending_event.event)
         for pending_event in ordered_pending_events
     }
+
+
+def _source_disposition(pending: PendingEvent, prompt: str) -> SourceDisposition | None:
+    if pending.facts.human_route:
+        return SourceDisposition.from_value(pending.event.source["content"].get(ROUTE_DISPOSITION_KEY))
+    return source_disposition_for(pending.facts, prompt)
 
 
 def _batch_source_event_metadata(ordered_pending_events: list[PendingEvent]) -> dict[str, SourceEventMetadata]:
@@ -528,6 +541,17 @@ def build_prepared_turn(
             source_event_ids,
             discovery_event_ids=routed_aliases,
             source_event_prompts=source_event_prompts,
+            source_event_revisions={
+                pending.event.event_id: pending.event.source["content"][ROUTE_REVISION_KEY]
+                for pending in ordered_pending_events
+                if ROUTE_REVISION_KEY in pending.event.source.get("content", {})
+            },
+            source_dispositions={
+                pending.event.event_id: disposition
+                for pending in ordered_pending_events
+                if (disposition := _source_disposition(pending, source_event_prompts[pending.event.event_id]))
+                is not None
+            },
             source_event_metadata=(
                 source_event_metadata
                 if len(source_event_ids) > 1 or routed_aliases or facts.acts_for_requester

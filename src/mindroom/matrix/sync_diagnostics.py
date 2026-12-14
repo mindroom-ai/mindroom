@@ -13,6 +13,8 @@ from mindroom.logging_config import get_logger
 if TYPE_CHECKING:
     from typing import Any
 
+__all__ = ["SyncStallDiagnostics"]
+
 logger = get_logger(__name__)
 
 _STALL_REPORT_INTERVAL_SECONDS = 90.0

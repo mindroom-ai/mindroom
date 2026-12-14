@@ -11,6 +11,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Self
 from urllib.parse import unquote, urlsplit
 
+import httpx
 import pytest
 
 import mindroom.egress_broker
@@ -30,7 +31,7 @@ from mindroom.tool_system.worker_routing import (
 )
 from mindroom.workers.backends.static_runner import StaticSandboxRunnerBackend
 from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION, WorkerRoute
-from tests.conftest import call_proxy_sync_for_test
+from tests.support.turn_inputs import call_proxy_sync_for_test
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -166,7 +167,7 @@ def payloads(monkeypatch: pytest.MonkeyPatch, current_static_runner: None) -> li
 
     monkeypatch.setattr(sandbox_proxy_module, "lease_primary_worker_manager", lease)
     monkeypatch.setattr(_RecordingClient, "payloads", recorded, raising=False)
-    monkeypatch.setattr(sandbox_proxy_module.httpx, "Client", _RecordingClient)
+    monkeypatch.setattr(httpx, "Client", _RecordingClient)
     return recorded
 
 

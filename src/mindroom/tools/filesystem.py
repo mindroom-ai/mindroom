@@ -25,6 +25,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.invocation import ToolCall, ToolNext
     from mindroom.tool_system.tool_function import AdaptedToolkit
 
+__all__ = ["filesystem_tools", "with_view_file_hint"]
+
 
 @register_tool_with_metadata(
     name="filesystem",
@@ -80,6 +82,7 @@ def with_view_file_hint(
     if views is None or not any(
         function.name == "view_file" and function.registered_toolkit == "attachments"
         for toolkit in toolkits
+        if toolkit.model_visible
         for function in toolkit.functions
     ):
         return list(toolkits)

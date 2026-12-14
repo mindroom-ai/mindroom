@@ -8,14 +8,34 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import sys
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, LiteralString, cast
+from typing import TYPE_CHECKING, Any, LiteralString, cast
 
-_AI_RUN_KEY = "io.mindroom.ai_run"
+if sys.version_info >= (3, 14):
+    from compression import zstd
+else:
+    from backports import zstd
+
+from mindroom.constants import (
+    AGENT_STATE_MIGRATION_RECEIPT,
+    AGENT_STATE_MIGRATION_STAGING,
+    agent_session_namespace_for_roots,
+)
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
+from mindroom.storage_format import inspect_primary_storage_format
+
+if TYPE_CHECKING:
+    from typing import TextIO
+
+    from mindroom.config.database import ResolvedStoreDatabase
+
+__all__ = ["DebugReportSources", "build_debug_report", "collect_ids"]
+
 _JOURNAL_SOURCES = ("turns", "event_redactions", "journal_events", "delivery_outbox")
 _MAX_JSONL_RECORDS = 1000
 _MAX_RUNS = 100
@@ -24,10 +44,10 @@ _RUN_JSON_COLUMNS = frozenset({"record", "requirements", "metadata", "data"})
 _MAX_LOG_LINES = 2000
 _MAX_LOG_LINE_CHARS = 4000
 _TOOL_CALL_ROTATIONS = 5
-# Where the runtime keeps the state roots of its conversation databases under the session root: shared agents, teams,
-# private instances (`<worker>/<agent>`), and system usage. Agent workspaces are never walked, so a planted sessions/
-# folder is not read.
-_STATE_ROOT_GLOBS = ("agents/*", "teams/*", "private_instances/*/*", "system")
+# Agent SQLite stores use the relocated namespace on the primary volume. Team and system stores do not move.
+# These patterns do not descend into workspace contents.
+_AGENT_STATE_ROOT_GLOBS = ("agents/*", "private_instances/*/*")
+_OTHER_STATE_ROOT_GLOBS = ("teams/*", "system")
 
 _Query = Callable[[str, Sequence[object]], list[dict[str, Any]]]
 
@@ -61,7 +81,7 @@ def _ai_runs(value: object) -> Iterator[Mapping[str, Any]]:
     """Yield every AI run block nested anywhere in an event; streaming edits carry it in m.new_content."""
     if isinstance(value, Mapping):
         for key, child in cast("Mapping[str, object]", value).items():
-            if key == _AI_RUN_KEY and isinstance(child, Mapping):
+            if key == AI_RUN_METADATA_KEY and isinstance(child, Mapping):
                 yield cast("Mapping[str, Any]", child)
             yield from _ai_runs(child)
     elif isinstance(value, list):
@@ -251,18 +271,33 @@ def _read_journal(query: _Query, ids: _DebugReportIds, location: str) -> dict[st
     return results
 
 
-def _session_databases(session_root: Path) -> list[Path]:
-    """Return every conversation database in the state roots under `session_root`, whatever its storage name."""
+def _session_databases_in(root: Path, patterns: tuple[str, ...]) -> set[Path]:
     # The schema module loads the history package, which the CLI's import path keeps out (tests/test_cli_config.py).
     from mindroom.session_storage.schema import TableNames  # noqa: PLC0415
 
     # A wildcard storage name matches the database of every storage name.
     wildcard = TableNames("*")
-    patterns = (str(wildcard.database_path(Path(state_root))) for state_root in _STATE_ROOT_GLOBS)
-    return sorted({database for pattern in patterns for database in session_root.glob(pattern)})
+    return {database for pattern in patterns for database in root.glob(str(wildcard.database_path(Path(pattern))))}
 
 
-def _read_runs(session_root: Path, ids: _DebugReportIds) -> _SourceResult:
+def _session_databases(
+    session_root: Path,
+    *,
+    agent_root: Path | None,
+) -> list[Path]:
+    """Find team and system databases, plus agent databases if their namespace is safe to read."""
+    databases = _session_databases_in(session_root, _OTHER_STATE_ROOT_GLOBS)
+    if agent_root is not None:
+        databases.update(_session_databases_in(agent_root, _AGENT_STATE_ROOT_GLOBS))
+    return sorted(databases)
+
+
+def _read_runs(
+    session_root: Path,
+    ids: _DebugReportIds,
+    *,
+    agent_root: Path | None,
+) -> _SourceResult:
     """Read stored runs by run ID or session ID from every conversation database under the session root.
 
     Databases are found by the runtime's path layouts rather than from the config so deleted agents' history is
@@ -273,7 +308,7 @@ def _read_runs(session_root: Path, ids: _DebugReportIds) -> _SourceResult:
     the failure is recorded as `<path>: <error>` in `error`. The status is "error" only when every database
     failed, and a database that fails part-way contributes none of its rows.
     """
-    databases = _session_databases(session_root)
+    databases = _session_databases(session_root, agent_root=agent_root)
     if not databases:
         return _SourceResult("missing", [str(session_root)])
     result = _SourceResult("ok", [str(database) for database in databases])
@@ -379,6 +414,57 @@ def _record_matches(record: Mapping[str, Any], ids: _DebugReportIds) -> bool:
     )
 
 
+def _llm_request_log_paths(log_dir: Path) -> list[Path]:
+    """List the daily logs oldest first, reading an archive before any same-day late appends."""
+    try:
+        return sorted(
+            (
+                path
+                for path in log_dir.iterdir()
+                if path.name.startswith("llm-requests-") and path.name.endswith((".jsonl", ".jsonl.zst"))
+            ),
+            key=lambda path: (path.name.removesuffix(".zst"), path.suffix != ".zst"),
+        )
+    except (FileNotFoundError, NotADirectoryError):
+        if log_dir.exists():
+            raise
+        return []
+
+
+def _open_jsonl(path: Path) -> TextIO:
+    if path.suffix == ".zst":
+        return zstd.open(path, "rt", encoding="utf-8", errors="replace")
+    return path.open(encoding="utf-8", errors="replace")
+
+
+def _open_jsonl_with_rotation_fallback(path: Path, existing: set[Path]) -> tuple[Path, TextIO]:
+    try:
+        return path, _open_jsonl(path)
+    except FileNotFoundError:
+        if path.suffix == ".jsonl":
+            archive = path.with_suffix(".jsonl.zst")
+            if archive not in existing and archive.is_file():
+                return archive, _open_jsonl(archive)
+        raise
+
+
+def _matching_jsonl_records(
+    lines: Iterable[str],
+    ids: _DebugReportIds,
+    needles: tuple[str, ...],
+) -> Iterator[dict[str, Any]]:
+    for line in lines:
+        # Cheap prefilter: request logs embed whole prompts, so parse only candidate lines.
+        if not any(needle in line for needle in needles):
+            continue
+        try:
+            record = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(record, dict) and _record_matches(record, ids):
+            yield record
+
+
 def _read_jsonl_records(paths: Sequence[Path], ids: _DebugReportIds, *, location: Path) -> _SourceResult:
     """Read JSONL records whose correlation, reply target, or session matches, keeping the newest.
 
@@ -389,22 +475,26 @@ def _read_jsonl_records(paths: Sequence[Path], ids: _DebugReportIds, *, location
         return _SourceResult("missing", [str(location)])
     result = _SourceResult("ok", [str(path) for path in existing])
     needles = tuple(ids.event_ids | ids.session_ids)
+    if not needles:
+        return result
+    failures: list[str] = []
     kept: deque[dict[str, Any]] = deque(maxlen=_MAX_JSONL_RECORDS)
     matches = 0
-    for path in existing:
-        with path.open(encoding="utf-8", errors="replace") as handle:
-            for line in handle:
-                # Cheap prefilter: request logs embed whole prompts, so parse only candidate lines.
-                if not any(needle in line for needle in needles):
-                    continue
-                try:
-                    record = json.loads(line)
-                except (ValueError, RecursionError):
-                    continue
-                if not isinstance(record, dict) or not _record_matches(record, ids):
-                    continue
-                matches += 1
-                kept.append(record)
+    known_paths = set(existing)
+    for index, path in enumerate(existing):
+        try:
+            opened_path, handle = _open_jsonl_with_rotation_fallback(path, known_paths)
+            with handle:
+                result.paths[index] = str(opened_path)
+                for record in _matching_jsonl_records(handle, ids, needles):
+                    matches += 1
+                    kept.append(record)
+        except (OSError, EOFError, zstd.ZstdError) as error:
+            failures.append(f"{result.paths[index]}: {_describe_error(error)}")
+    if failures:
+        result.error = "; ".join(failures)
+        if len(failures) == len(existing):
+            result.status = "error"
     result.items = list(kept)
     result.dropped = matches - len(kept)
     return result
@@ -452,6 +542,8 @@ class DebugReportSources:
     # environment).
     # It is reported instead of falling back to the SQLite path, which would read the wrong database.
     journal_error: str | None = None
+    session_storage: ResolvedStoreDatabase | None = None
+    session_error: str | None = None
 
 
 def _read_postgres_journal(database_url: str, ids: _DebugReportIds) -> dict[str, _SourceResult]:
@@ -487,6 +579,85 @@ def _read_journal_source(sources: DebugReportSources, path: Path, ids: _DebugRep
         return _journal_results("error", str(path), _describe_error(error))
 
 
+def _read_session_source(sources: DebugReportSources, ids: _DebugReportIds) -> _SourceResult:
+    if sources.session_error is not None:
+        return _SourceResult("error", ["session storage"], error=sources.session_error)
+    settings = sources.session_storage
+    if settings is None or settings.backend == "sqlite":
+        return _read_guarded(lambda: _read_sqlite_session_source(sources, ids), sources.session_root)
+    return _read_postgres_sessions(settings, ids)
+
+
+def _read_sqlite_session_source(sources: DebugReportSources, ids: _DebugReportIds) -> _SourceResult:
+    agent_root = agent_session_namespace_for_roots(sources.storage_root, sources.session_root)
+    if (
+        sources.session_root == sources.storage_root
+        and not (sources.storage_root / AGENT_STATE_MIGRATION_RECEIPT).exists()
+        and (
+            (sources.storage_root / AGENT_STATE_MIGRATION_STAGING).is_dir()
+            or _session_databases_in(sources.storage_root, _AGENT_STATE_ROOT_GLOBS)
+        )
+        and inspect_primary_storage_format(sources.storage_root).status != "current"
+    ):
+        result = _read_runs(sources.session_root, ids, agent_root=None)
+        pending = f"{agent_root}: Agent state v2 relocation is pending; start MindRoom to migrate storage."
+        if result.status == "missing":
+            return _SourceResult("error", [str(agent_root)], error=pending)
+        if result.status == "error":
+            result.paths.insert(0, str(agent_root))
+        result.error = f"{pending}; {result.error}" if result.error else pending
+        return result
+    return _read_runs(sources.session_root, ids, agent_root=agent_root)
+
+
+def _read_postgres_sessions(settings: ResolvedStoreDatabase, ids: _DebugReportIds) -> _SourceResult:
+    from mindroom.postgres_utils import describe_postgres_connection, qualify_identifier  # noqa: PLC0415
+    from mindroom.session_storage.postgres_backend import get_postgres_backend  # noqa: PLC0415
+
+    assert settings.database_url is not None
+    location = describe_postgres_connection(settings.database_url)
+    try:
+        from psycopg.rows import dict_row  # noqa: PLC0415 - optional postgres extra
+
+        backend = get_postgres_backend(settings, initialize=False)
+        if backend is None:
+            return _SourceResult("missing", [location])
+        runs, stores, messages, tools = (
+            qualify_identifier(backend.schema, name) for name in ("ss_runs", "ss_stores", "ss_messages", "ss_tools")
+        )
+        statement = (
+            f"SELECT r.*, c.store_key, COUNT(*) OVER () AS matches, "  # noqa: S608
+            f"ARRAY(SELECT jsonb_build_object('folded_by', m.folded_by, 'data', m.data) FROM {messages} AS m "
+            "WHERE m.store_id = r.store_id AND m.run_id = r.run_id "
+            "ORDER BY m.folded_by IS NOT NULL, m.folded_by, m.ord) AS messages, "
+            f"ARRAY(SELECT t.data FROM {tools} AS t WHERE t.store_id = r.store_id AND t.run_id = r.run_id ORDER BY t.ord) AS tools "
+            f"FROM {runs} AS r JOIN {stores} AS c USING (store_id) "
+            "WHERE r.run_id = ANY(%s::text[]) OR r.session_id = ANY(%s::text[]) "
+            "ORDER BY r.created_at DESC, r.store_id DESC, r.seq DESC LIMIT %s"
+        )
+        with backend.read_transaction() as db, db.cursor(row_factory=dict_row) as cursor:
+            rows = cursor.execute(
+                cast("LiteralString", statement),
+                (sorted(ids.run_ids), sorted(ids.session_ids), _MAX_RUNS),
+            ).fetchall()
+    except Exception as error:
+        # Neither a driver exception nor a config parse error may disclose the connection string.
+        return _SourceResult("error", [location], error=type(error).__name__)
+    matches = rows[0]["matches"] if rows else 0
+    items = []
+    for row in reversed(rows):
+        row.pop("matches")
+        row.pop("data_hash")
+        messages = [_decode_json_columns(message) for message in row.pop("messages")]
+        tools = [_decode_json_columns({"data": raw})["data"] for raw in row.pop("tools")]
+        saved = _decode_json_columns(row)
+        has_tools = saved.pop("has_tools", False)
+        items.append(
+            {"database": location, "table": runs, **saved, "messages": messages, "tools": tools if has_tools else None},
+        )
+    return _SourceResult("ok", [location], items=items, dropped=matches - len(items))
+
+
 def _read_guarded(read: Callable[[], _SourceResult], location: Path) -> _SourceResult:
     """Run one file or SQLite source read; a locked or corrupt store must not abort the other sources."""
     try:
@@ -502,14 +673,14 @@ def build_debug_report(sources: DebugReportSources, ids: _DebugReportIds, *, gen
     tool_call_logs.append(tracking / "tool_calls.jsonl")
     logs_dir = sources.storage_root / "logs"
     results = _read_journal_source(sources, tracking / "event_journal.db", ids)
-    results["runs"] = _read_guarded(lambda: _read_runs(sources.session_root, ids), sources.session_root)
+    results["runs"] = _read_session_source(sources, ids)
     results["tool_calls"] = _read_guarded(
         lambda: _read_jsonl_records(tool_call_logs, ids, location=tracking / "tool_calls.jsonl"),
         tracking / "tool_calls.jsonl",
     )
     results["llm_requests"] = _read_guarded(
         lambda: _read_jsonl_records(
-            sorted(sources.llm_request_log_dir.glob("llm-requests-*.jsonl")),
+            _llm_request_log_paths(sources.llm_request_log_dir),
             ids,
             location=sources.llm_request_log_dir,
         ),

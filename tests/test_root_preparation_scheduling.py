@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import nio
 import pytest
 
 from mindroom.coalescing.batch import CoalescingKey, PreparedTurn, RequesterCoalescingOwner
-from mindroom.coalescing.gate import _MAX_ROOT_PREPARATIONS, CoalescingGate, ReadyPendingEvent
-from tests.conftest import live_turn_claim, make_pending_event, turn_claim_is_live
-from tests.test_turns_focused import _build_harness, _room_with_members, _single_agent_config, _text_event
+from mindroom.coalescing.cleanup import ReadyPendingEvent
+from mindroom.coalescing.gate import _MAX_ROOT_PREPARATIONS, CoalescingGate
+from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
+from tests.support.turn_inputs import live_turn_claim, make_pending_event, turn_claim_is_live
+from tests.test_turns_focused import _build_harness, _image_event, _room_with_members, _single_agent_config, _text_event
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -31,6 +34,8 @@ async def _admit_root(
     *,
     key: CoalescingKey = _KEY,
     claim: TurnClaim | None = None,
+    body: str | None = None,
+    silent: bool = False,
 ) -> None:
     event = nio.RoomMessageText.from_dict(
         {
@@ -38,10 +43,13 @@ async def _admit_root(
             "event_id": event_id,
             "sender": "@user:localhost",
             "origin_server_ts": 1_000_000,
-            "content": {"msgtype": "m.text", "body": event_id},
+            "content": {"msgtype": "m.text", "body": body or event_id},
         },
     )
-    pending = make_pending_event(event, nio.MatrixRoom(key.room_id, "@mindroom:localhost"), source_kind="message")
+    source_kind = SILENT_SCHEDULE_SOURCE_KIND if silent else MESSAGE_SOURCE_KIND
+    pending = make_pending_event(event, nio.MatrixRoom(key.room_id, "@mindroom:localhost"), source_kind=source_kind)
+    if silent:
+        pending.facts = replace(pending.facts, silent=True)
     pending.claim = claim
     await gate.admit(
         key,
@@ -119,7 +127,8 @@ async def test_ninth_root_waits_for_one_of_eight_active_preparations(separate_ro
 
 
 @pytest.mark.asyncio
-async def test_drain_waits_for_detached_root_preparation() -> None:
+@pytest.mark.parametrize("body", [None, "/goal wait for release"], ids=["normal", "bypass"])
+async def test_drain_waits_for_detached_root_preparation(body: str | None) -> None:
     """Shutdown cannot report completion while a detached root owns its source."""
     started = asyncio.Event()
     release = asyncio.Event()
@@ -131,7 +140,7 @@ async def test_drain_waits_for_detached_root_preparation() -> None:
         finished.set()
 
     gate = CoalescingGate(dispatch_turn=dispatch, debounce_seconds=lambda: 0.0, is_shutting_down=lambda: False)
-    await _admit_root(gate, "$a")
+    await _admit_root(gate, "$a", body=body)
     await asyncio.wait_for(started.wait(), timeout=1)
     drain = asyncio.create_task(gate.drain_all())
     try:
@@ -147,7 +156,8 @@ async def test_drain_waits_for_detached_root_preparation() -> None:
 
 
 @pytest.mark.asyncio
-async def test_drain_started_before_root_dispatch_registration_waits_for_child() -> None:
+@pytest.mark.parametrize("waiting_body", [None, "/goal wait for capacity"], ids=["normal", "bypass"])
+async def test_drain_started_before_root_dispatch_registration_waits_for_child(waiting_body: str | None) -> None:
     """A queue drain may create children after shutdown took its first task snapshot.
 
     Every root preparation slot is taken, so the next root registers only once one of them ends, after the drain began.
@@ -170,6 +180,7 @@ async def test_drain_started_before_root_dispatch_registration_waits_for_child()
             gate,
             event_id,
             key=CoalescingKey("!room:localhost", None, RequesterCoalescingOwner(f"@user{index}:localhost")),
+            body=waiting_body if event_id == roots[-1] else None,
         )
     *preparing, waiting = roots
     await asyncio.wait_for(asyncio.gather(*(started[event_id].wait() for event_id in preparing)), timeout=1)
@@ -208,7 +219,7 @@ async def test_bounded_drain_cancels_detached_roots_and_closes_their_events() ->
     gate = CoalescingGate(dispatch_turn=dispatch, debounce_seconds=lambda: 0.0, is_shutting_down=lambda: False)
     try:
         await _admit_root(gate, "$0", claim=claims["$0"])
-        await _admit_root(gate, "$1", claim=claims["$1"])
+        await _admit_root(gate, "$1", claim=claims["$1"], body="/goal run next to a normal root")
         await asyncio.wait_for(asyncio.gather(*(event.wait() for event in started)), timeout=1)
         result = await asyncio.wait_for(gate.drain_all(ready_timeout_seconds=0.01), timeout=1)
         assert not result.completed
@@ -221,25 +232,27 @@ async def test_bounded_drain_cancels_detached_roots_and_closes_their_events() ->
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("thread_id", "single_conversation"), [("$thread", False), (None, True)])
-async def test_shared_conversation_preparation_keeps_fifo_order(
+@pytest.mark.parametrize(("thread_id", "single_conversation"), [("$thread", False), (None, True), (None, False)])
+async def test_bypass_is_a_dispatch_barrier_only_within_a_single_conversation(
     thread_id: str | None,
     single_conversation: bool,
 ) -> None:
-    """Explicit threads and configured room conversations remain sequential."""
+    """Room roots can prepare independently on both sides of a BYPASS event; shared conversations stay FIFO."""
     key = CoalescingKey(_KEY.room_id, thread_id, _KEY.owner)
     started: list[str] = []
-    first_started = asyncio.Event()
-    second_started = asyncio.Event()
-    release = asyncio.Event()
+    first_started, bypass_started, last_started = (asyncio.Event() for _ in range(3))
+    release_first, release_bypass = asyncio.Event(), asyncio.Event()
 
     async def dispatch(turn: PreparedTurn) -> None:
         started.append(turn.event.event_id)
         if turn.event.event_id == "$a":
             first_started.set()
-            await release.wait()
+            await release_first.wait()
+        elif turn.event.event_id == "$bypass":
+            bypass_started.set()
+            await release_bypass.wait()
         else:
-            second_started.set()
+            last_started.set()
 
     gate = CoalescingGate(
         dispatch_turn=dispatch,
@@ -250,14 +263,53 @@ async def test_shared_conversation_preparation_keeps_fifo_order(
     try:
         await _admit_root(gate, "$a", key=key)
         await asyncio.wait_for(first_started.wait(), timeout=1)
-        await _admit_root(gate, "$b", key=key)
+        await _admit_root(gate, "$bypass", key=key, body="/goal start an independent turn")
+        await _admit_root(gate, "$c", key=key)
+        if thread_id is not None or single_conversation:
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(bypass_started.wait(), timeout=0.02)
+            assert not last_started.is_set()
+            release_first.set()
+            await asyncio.wait_for(bypass_started.wait(), timeout=1)
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(last_started.wait(), timeout=0.02)
+        else:
+            await asyncio.wait_for(bypass_started.wait(), timeout=1)
+            await asyncio.wait_for(last_started.wait(), timeout=1)
+            assert gate.has_pending_source_event("$a")
+            assert gate.has_pending_source_event("$bypass")
+    finally:
+        release_first.set()
+        release_bypass.set()
+        await gate.drain_all()
+    assert started == ["$a", "$bypass", "$c"]
+
+
+@pytest.mark.asyncio
+async def test_room_level_silent_wakes_keep_fifo_order_in_a_threaded_room() -> None:
+    """Silent wakes without a thread share the room timeline, even when other BYPASS roots are independent."""
+    first_started, second_started, release_first = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def dispatch(turn: PreparedTurn) -> None:
+        if turn.event.event_id == "$first":
+            first_started.set()
+            await release_first.wait()
+        else:
+            second_started.set()
+
+    gate = CoalescingGate(dispatch_turn=dispatch, debounce_seconds=lambda: 0.0, is_shutting_down=lambda: False)
+    try:
+        await _admit_root(gate, "$first", silent=True)
+        await asyncio.wait_for(first_started.wait(), timeout=1)
+        await _admit_root(gate, "$second", silent=True)
         with pytest.raises(TimeoutError):
             await asyncio.wait_for(second_started.wait(), timeout=0.02)
-        assert gate.has_pending_source_event("$b")
+        assert gate.has_pending_source_event("$second")
+        release_first.set()
+        await asyncio.wait_for(second_started.wait(), timeout=1)
     finally:
-        release.set()
+        release_first.set()
         await gate.drain_all()
-    assert started == ["$a", "$b"]
 
 
 @pytest.mark.asyncio
@@ -316,7 +368,8 @@ async def test_failed_root_releases_ownership_and_requests_retry_once() -> None:
 
 
 @pytest.mark.asyncio
-async def test_caption_joins_room_media_while_an_earlier_root_prepares() -> None:
+@pytest.mark.parametrize("bypass", [False, True])
+async def test_caption_joins_room_media_while_an_earlier_root_prepares(*, bypass: bool) -> None:
     """Independent preparation does not split a later attachment from its caption."""
     first_started = asyncio.Event()
     media_started = asyncio.Event()
@@ -328,32 +381,36 @@ async def test_caption_joins_room_media_while_an_earlier_root_prepares() -> None
         if turn.event.event_id == "$a":
             first_started.set()
             await release.wait()
-        else:
+        elif "$caption" in turn.handled_turn.source_event_ids:
             media_started.set()
 
     gate = CoalescingGate(dispatch_turn=dispatch, debounce_seconds=lambda: 60.0, is_shutting_down=lambda: False)
-    image = nio.RoomMessageImage.from_dict(
-        {
-            "type": "m.room.message",
-            "event_id": "$image",
-            "sender": "@user:localhost",
-            "origin_server_ts": 1_000_000,
-            "content": {"msgtype": "m.image", "body": "photo.jpg", "url": "mxc://localhost/photo"},
-        },
-    )
-    pending = make_pending_event(image, nio.MatrixRoom(_KEY.room_id, "@mindroom:localhost"), source_kind="image")
+
+    async def admit_image(event_id: str) -> None:
+        pending = make_pending_event(
+            _image_event(event_id=event_id),
+            nio.MatrixRoom(_KEY.room_id, "@mindroom:localhost"),
+            source_kind="image",
+        )
+        await gate.admit(
+            _KEY,
+            source_event_id=event_id,
+            ready_result=ReadyPendingEvent(pending_event=pending),
+        )
+
     try:
         await _admit_root(gate, "$a")
         await asyncio.wait_for(first_started.wait(), timeout=1)
-        await gate.admit(
-            _KEY,
-            source_event_id="$image",
-            ready_result=ReadyPendingEvent(pending_event=pending),
-        )
+        expected = [("$a",)]
+        if bypass:
+            await admit_image("$uncaptioned")
+            await _admit_root(gate, "$bypass", body="/goal keep images on each side separate")
+            expected.extend([("$uncaptioned",), ("$bypass",)])
+        await admit_image("$image")
         await _admit_root(gate, "$caption")
         await asyncio.wait_for(media_started.wait(), timeout=1)
-        assert [batch.handled_turn.source_event_ids for batch in batches] == [("$a",), ("$image", "$caption")]
-        assert [event.event_id for event in batches[1].media_events] == ["$image"]
+        assert [batch.handled_turn.source_event_ids for batch in batches] == [*expected, ("$image", "$caption")]
+        assert [event.event_id for event in batches[-1].media_events] == ["$image"]
     finally:
         release.set()
         await gate.drain_all()

@@ -8,12 +8,14 @@ import os
 import time
 from contextlib import suppress
 from typing import TYPE_CHECKING
+from unittest.mock import ANY
 
 import pytest
 import pytest_asyncio
 
 from mindroom.desktop.shell import DesktopShell, DesktopShellError, DesktopShellRequest, DesktopShellResult
 from mindroom.desktop.shell_prompt import (
+    _approval_id,
     _describe_pending_request,
     _escape_terminal_text,
     _parse_shell_approval,
@@ -40,15 +42,15 @@ class _ShellControl:
 
     def decide_local_shell(
         self,
-        command_id: str,
+        approval_id: str,
         *,
         approved: bool,
         auto_approve_seconds: int,
         auto_approve_until_revoked: bool = False,
     ) -> dict[str, object]:
-        self.decisions.append((command_id, approved, auto_approve_seconds, auto_approve_until_revoked))
+        self.decisions.append((approval_id, approved, auto_approve_seconds, auto_approve_until_revoked))
         self.shell.decide(
-            command_id,
+            approval_id,
             approved=approved,
             auto_approve_seconds=auto_approve_seconds,
             auto_approve_until_revoked=auto_approve_until_revoked,
@@ -62,6 +64,7 @@ def _request(
     *,
     command: str = "printf ran > marker",
     requester_id: str = "@alice:example.org",
+    controller_key: str = "",
 ) -> DesktopShellRequest:
     return DesktopShellRequest(
         request_id=request_id,
@@ -70,6 +73,7 @@ def _request(
         command=command,
         cwd=str(tmp_path),
         expires_at_ms=round(time.time() * 1000) + 60_000,
+        controller_key=controller_key,
     )
 
 
@@ -114,6 +118,11 @@ async def _stop(task: asyncio.Task[None]) -> None:
 
 def _release(result: DesktopShellResult) -> None:
     result.output.close()
+
+
+def test_whitespace_only_approval_id_cannot_be_prompted() -> None:
+    """The terminal ignores unusable approval IDs instead of asking for a decision."""
+    assert _approval_id({"approval_id": " \t\n"}) is None
 
 
 @pytest.mark.parametrize(
@@ -162,11 +171,12 @@ def test_request_text_escapes_every_space_except_the_ascii_space() -> None:
 def test_request_text_flags_non_ascii_look_alikes_and_shows_each_such_field_escaped() -> None:
     """Look-alike letters and punctuation read as ASCII, so non-ASCII request text adds a warning and escaped copies."""
 
-    def describe(command: str, agent: str = "assistant", cwd: str = "/Users/test") -> str:
+    def describe(command: str, agent: str = "assistant", cwd: str = "/Users/test", controller: str = "") -> str:
         pending = {
             "request_id": "request-1",
             "requester_id": "@person:example.org",
             "agent_name": agent,
+            "controller_key": controller,
             "cwd": cwd,
             "command": command,
             "expires_at_ms": 0,
@@ -185,6 +195,10 @@ def test_request_text_flags_non_ascii_look_alikes_and_shows_each_such_field_esca
     assert "  Command: ls\n" in look_alike_agent
     assert "  ls\n" not in look_alike_agent
     assert "  Working directory: /Users/test/Caf\\xe9\n" in describe("ls", cwd="/Users/test/Caf\u00e9")
+    assert "Controller:" not in describe("ls")
+    controller = describe("ls", controller="contr\u043eller\x1b")
+    assert "non-ASCII characters that can look like ASCII" in controller
+    assert "  Controller: contr\\u043eller\\x1b\n" in controller
 
 
 @pytest.mark.asyncio
@@ -206,7 +220,7 @@ async def test_noninteractive_input_rejects_pending_commands_with_guidance(
             await asyncio.wait_for(shell.execute(_request(tmp_path)), 5)
     finally:
         await _stop(approvals)
-    assert control.decisions == [("request-1", False, 0, False)]
+    assert control.decisions == [(ANY, False, 0, False)]
     assert not (tmp_path / "marker").exists()
     assert "not an interactive terminal" in output.getvalue()
     assert "mindroom desktop access --no-shell" in output.getvalue()
@@ -232,6 +246,7 @@ async def test_terminal_shows_escaped_request_and_runs_only_after_approval(
     )
     try:
         await _wait_for_text(output, CHOICES)
+        approval_id = shell.status()["pending"]["approval_id"]
         shown = output.getvalue()
         assert "Requester: @alice:example.org\\u2066" in shown
         assert "Agent: computer" in shown
@@ -253,7 +268,7 @@ async def test_terminal_shows_escaped_request_and_runs_only_after_approval(
     _release(result)
     assert result.exit_code == 0
     assert (tmp_path / "marker").read_text() == "ran"
-    assert control.decisions == [("request-1", True, 0, False)]
+    assert control.decisions == [(approval_id, True, 0, False)]
     assert "Approved once" in output.getvalue()
 
 
@@ -272,6 +287,7 @@ async def test_text_waiting_before_the_prompt_is_never_an_answer(
     execution = asyncio.create_task(shell.execute(_request(tmp_path)))
     try:
         await _wait_for_text(output, CHOICES)
+        approval_id = shell.status()["pending"]["approval_id"]
         os.write(master, b"maybe\n")
         await _wait_for_text(output, "Answer a, r, 5, 15, 60, or u.")
         os.write(master, b"r\n")
@@ -279,7 +295,7 @@ async def test_text_waiting_before_the_prompt_is_never_an_answer(
             await asyncio.wait_for(execution, 5)
     finally:
         await _stop(approvals)
-    assert control.decisions == [("request-1", False, 0, False)]
+    assert control.decisions == [(approval_id, False, 0, False)]
     assert not (tmp_path / "marker").exists()
     assert "Rejected" in output.getvalue()
 
@@ -288,8 +304,8 @@ async def test_text_waiting_before_the_prompt_is_never_an_answer(
 @pytest.mark.parametrize(
     ("answer", "decision", "scope"),
     [
-        (b"15\n", ("request-1", True, 900, False), "for 15 minutes, until it expires, is revoked, or the bridge stops"),
-        (b"u\n", ("request-1", True, 0, True), "until it is revoked or the bridge stops"),
+        (b"15\n", (True, 900, False), "for 15 minutes, until it expires, is revoked, or the bridge stops"),
+        (b"u\n", (True, 0, True), "until it is revoked or the bridge stops"),
     ],
 )
 async def test_auto_approval_choices_cover_every_allowed_caller_and_say_so(
@@ -297,7 +313,7 @@ async def test_auto_approval_choices_cover_every_allowed_caller_and_say_so(
     terminal: tuple[int, int],
     tmp_path: Path,
     answer: bytes,
-    decision: tuple[str, bool, int, bool],
+    decision: tuple[bool, int, bool],
     scope: str,
 ) -> None:
     """A timed or until-stopped choice approves later commands too, and the confirmation names that scope."""
@@ -308,6 +324,7 @@ async def test_auto_approval_choices_cover_every_allowed_caller_and_say_so(
     execution = asyncio.create_task(shell.execute(_request(tmp_path)))
     try:
         await _wait_for_text(output, CHOICES)
+        approval_id = shell.status()["pending"]["approval_id"]
         assert "every allowed requester and agent" in output.getvalue()
         os.write(master, answer)
         _release(await asyncio.wait_for(execution, 5))
@@ -319,7 +336,7 @@ async def test_auto_approval_choices_cover_every_allowed_caller_and_say_so(
         await _stop(approvals)
     _release(later)
     assert (tmp_path / "later").read_text() == "later"
-    assert control.decisions == [decision]
+    assert control.decisions == [(approval_id, *decision)]
     shown = output.getvalue()
     assert "every locally allowed requester and agent" in shown
     assert scope in shown
@@ -355,6 +372,46 @@ async def test_request_that_stops_pending_releases_the_terminal(
 
 
 @pytest.mark.asyncio
+async def test_reused_request_id_requires_a_fresh_terminal_answer(
+    shell: DesktopShell,
+    terminal: tuple[int, int],
+    tmp_path: Path,
+) -> None:
+    """A replacement with the same request ID dismisses the old prompt and flushes its unfinished answer."""
+    master, slave = terminal
+    control = _ShellControl(shell)
+    output = io.StringIO()
+    approvals = await _serve(control, input_fd=slave, output=output)
+    first = asyncio.create_task(shell.execute(_request(tmp_path, controller_key="ctrl-a")))
+    try:
+        await _wait_for_text(output, CHOICES)
+        assert "Controller: ctrl-a" in output.getvalue()
+        os.write(master, b"15")  # Start answering the first prompt without submitting a line.
+        assert (
+            shell.cancel_request("@alice:example.org", "computer", "request-1", controller_key="ctrl-a") == "cancelled"
+        )
+        with pytest.raises(DesktopShellError, match="cancelled before approval"):
+            await asyncio.wait_for(first, 5)
+        second = asyncio.create_task(
+            shell.execute(_request(tmp_path, controller_key="ctrl-b", command="printf second > marker")),
+        )
+        await _wait_for_text(output, CHOICES, occurrences=2)
+        await _wait_for_text(output, "The shell request is no longer pending.")
+        assert "Controller: ctrl-b" in output.getvalue()
+        approval_id = shell.status()["pending"]["approval_id"]
+        os.write(master, b"\n")  # The old answer cannot finish against the replacement prompt.
+        await _wait_for_text(output, "Answer a, r, 5, 15, 60, or u.")
+        assert control.decisions == []
+        os.write(master, b"r\n")
+        with pytest.raises(DesktopShellError, match="denied locally"):
+            await asyncio.wait_for(second, 5)
+    finally:
+        await _stop(approvals)
+    assert control.decisions == [(approval_id, False, 0, False)]
+    assert not (tmp_path / "marker").exists()
+
+
+@pytest.mark.asyncio
 async def test_closed_terminal_input_rejects_now_and_later(
     shell: DesktopShell,
     terminal: tuple[int, int],
@@ -375,7 +432,7 @@ async def test_closed_terminal_input_rejects_now_and_later(
             await asyncio.wait_for(shell.execute(_request(tmp_path, "request-2")), 5)
     finally:
         await _stop(approvals)
-    assert control.decisions == [("request-1", False, 0, False), ("request-2", False, 0, False)]
+    assert control.decisions == [(ANY, False, 0, False), (ANY, False, 0, False)]
     assert "input closed" in output.getvalue()
     assert not (tmp_path / "marker").exists()
 
@@ -399,7 +456,7 @@ async def test_background_job_rejects_without_touching_the_terminal(
             await asyncio.wait_for(shell.execute(_request(tmp_path)), 5)
     finally:
         await _stop(approvals)
-    assert control.decisions == [("request-1", False, 0, False)]
+    assert control.decisions == [(ANY, False, 0, False)]
     assert "runs in the background" in output.getvalue()
     assert os.read(slave, 16) == b"a\n"
     assert not (tmp_path / "marker").exists()

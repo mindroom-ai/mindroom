@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import os
 import stat
@@ -18,38 +19,33 @@ from structlog.testing import capture_logs
 
 import mindroom.tool_system.output_files as output_files_module
 from mindroom.config.plugin import PluginEntryConfig
-from mindroom.constants import resolve_runtime_paths
+from mindroom.constants import DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES, resolve_runtime_paths
 from mindroom.custom_tools.filesystem import FilesystemTools
-from mindroom.hooks import (
-    EVENT_TOOL_AFTER_CALL,
-    EVENT_TOOL_BEFORE_CALL,
-    HookRegistry,
-    ToolAfterCallContext,
-    ToolBeforeCallContext,
-    hook,
-)
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_TOOL_AFTER_CALL, EVENT_TOOL_BEFORE_CALL
 from mindroom.llm.media import Image
 from mindroom.providers.openai.responses_wire import _tool_dicts
 from mindroom.tool_system.authoring import Toolkit, passthrough_tool, tool
 from mindroom.tool_system.events import format_tool_combined
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.output_files import (
-    DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES,
-    OUTPUT_PATH_ARGUMENT,
     ToolOutputFileHandled,
     ToolOutputFilePolicy,
-    _with_optional_output_path,
     saved_tool_output_receipt,
     validate_output_path_syntax,
+    with_optional_output_path,
     write_bytes_to_output_path,
 )
 from mindroom.tool_system.progress import structured_tool_result
-from mindroom.tool_system.tool_function import ToolFunction, ToolOutcome, ToolValue
+from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, ToolFunction, ToolOutcome, ToolValue
 from mindroom.tool_system.toolkits import adapt_toolkit, configure_toolkit_functions
 from tests.agent_tool_helpers import detached_policy
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
+
+    from mindroom.hooks.context import ToolAfterCallContext, ToolBeforeCallContext
 
 
 def _policy(tmp_path: Path, *, max_bytes: int = 1024 * 1024) -> ToolOutputFilePolicy:
@@ -145,7 +141,7 @@ def _receipt(result: object) -> dict[str, object]:
 
 
 def test_an_optional_output_path_preserves_a_custom_schema_shape() -> None:
-    parameters = _with_optional_output_path(
+    parameters = with_optional_output_path(
         {
             "type": "object",
             "properties": {"attachment_id": {"type": "string", "description": "Context attachment."}},
@@ -997,7 +993,12 @@ def test_large_text_result_auto_saved_without_output_path(tmp_path: Path) -> Non
     assert receipt["threshold_bytes"] == 100
     assert receipt["format"] == "text"
     assert marker in str(receipt["preview"])
-    assert "line range" in str(receipt["hint"])
+    hint = str(receipt["hint"])
+    assert "Do not read this whole file into the conversation." in hint
+    assert "If you have file or shell tools" in hint
+    assert "inspect only the lines or fields you need" in hint
+    assert "sandboxed code execution cannot open host files directly" in hint
+    assert all(name not in hint for name in ("read_file", "grep", "sed", "read_tool_output"))
     assert raw_output not in str(result.result)
     saved_path = tmp_path / cast("str", receipt["path"])
     assert raw_output == saved_path.read_text(encoding="utf-8")
@@ -1018,6 +1019,30 @@ def test_large_json_result_auto_saved_without_output_path(tmp_path: Path) -> Non
     assert "z" * 30 in saved_text
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed", [False, True], ids=["receipt", "error-outcome"])
+async def test_wait_result_does_not_auto_save_a_shell_receipt_again(tmp_path: Path, failed: bool) -> None:
+    """A preview plus metadata can exceed the job's budget but must still point to the shell artifact."""
+    policy = ToolOutputFilePolicy(tmp_path, auto_save_threshold_bytes=4096)
+    policy.saved_output_dir.mkdir()
+    original = policy.saved_output_dir / "run_shell_command-auto-0123456789abcdef0123456789abcdef.txt"
+    original.write_text("x" * 8000)
+    saved = saved_tool_output_receipt(
+        path=original.relative_to(tmp_path).as_posix(),
+        byte_count=8000,
+        output_format="text",
+    )
+    saved.update(auto_saved=True, preview="x" * 4096, preview_position="tail")
+    receipt: dict[str, object] = {"mindroom_tool_output": saved}
+    expected = ToolOutcome(content=str(receipt), is_error=True, saved_output=receipt) if failed else receipt
+
+    async def job() -> object:
+        return expected
+
+    assert await _with_output_files(job, policy).entrypoint() is expected
+    assert list(policy.saved_output_dir.iterdir()) == [original]
+
+
 def test_explicit_output_path_takes_precedence_over_auto_save_threshold(tmp_path: Path) -> None:
     policy = ToolOutputFilePolicy(workspace_root=tmp_path, max_bytes=10_000, auto_save_threshold_bytes=10)
     toolkit = _EchoToolkit(result="x" * 200)
@@ -1029,6 +1054,36 @@ def test_explicit_output_path_takes_precedence_over_auto_save_threshold(tmp_path
     assert receipt["path"] == "explicit.txt"
     assert "auto_saved" not in receipt
     assert (tmp_path / "explicit.txt").read_text(encoding="utf-8") == "x" * 200
+
+
+def test_only_generated_publication_can_claim_names_subject_to_sweeping(tmp_path: Path) -> None:
+    """Explicit redirects do not sweep and cannot select an auto-save filename."""
+    policy = ToolOutputFilePolicy(tmp_path, auto_save_threshold_bytes=10, tools_use_workdir=True)
+    toolkit = _EchoToolkit(result="long output")
+    configure_toolkit_functions(toolkit, output_files=policy)
+    function = _first_function(toolkit)
+    output_dir = policy.saved_output_dir
+    output_dir.mkdir()
+    old_file = output_dir / f"shell-spill-{0:032x}.txt"
+    ambiguous = output_dir / f"report-{0:032x}.json"
+    ambiguous.write_text("existing explicit artifact")
+    os.utime(ambiguous, (1, 1))
+    old_file.write_text("old spill")
+    os.utime(old_file, (1, 1))
+
+    manual = _execute(function, {"text": "hi", OUTPUT_PATH_ARGUMENT: "manual.txt"})
+    assert _receipt(manual.result)["status"] == "saved_to_file"
+    assert old_file.read_text() == "old spill"
+    rejected = _execute(function, {"text": "hi", OUTPUT_PATH_ARGUMENT: old_file.name})
+    assert "reserved auto-save filename" in str(_receipt(rejected.result)["error"])
+    reserved = f"jobs/build/mindroom_tool_outputs/report-auto-{0:032x}.json"
+    rejected = _execute(function, {"text": "hi", OUTPUT_PATH_ARGUMENT: reserved})
+    assert "reserved auto-save filename" in str(_receipt(rejected.result)["error"])
+    saved = _execute(function, {"text": "hi"})
+    assert _receipt(saved.result)["status"] == "saved_to_file"
+    assert ambiguous.read_text() == "existing explicit artifact"
+    assert not old_file.exists()
+    assert (output_dir / "manual.txt").read_text() == "long output"
 
 
 def test_large_result_over_auto_save_limit_returns_compact_error(tmp_path: Path) -> None:
@@ -1069,7 +1124,7 @@ def test_auto_save_write_failure_preserves_original_result(tmp_path: Path) -> No
     toolkit = _EchoToolkit(result=raw_result)
     configure_toolkit_functions(toolkit, output_files=policy)
 
-    with patch("mindroom.tool_system.output_files._write_auto_saved_result", side_effect=RuntimeError("boom")):
+    with patch("mindroom.tool_system.output_files.publish_output_stream", side_effect=RuntimeError("boom")):
         result = _execute(_first_function(toolkit), {"text": "hi"})
 
     assert result.result == raw_result
@@ -1139,7 +1194,7 @@ async def test_before_hook_decline_blocks_tool_execution_and_file_creation(tmp_p
 
 
 def test_workdir_output_path_schema_keeps_description_without_default() -> None:
-    parameters = _with_optional_output_path(
+    parameters = with_optional_output_path(
         {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
         tools_use_workdir=True,
     )
@@ -1222,8 +1277,8 @@ async def test_async_tool_large_result_auto_saves_off_event_loop_thread(
     atomic_threads: list[int] = []
     monkeypatch.setattr(
         output_files_module,
-        "_write_auto_saved_result",
-        _track_thread(output_files_module._write_auto_saved_result, write_threads),
+        "publish_output_stream",
+        _track_thread(output_files_module.publish_output_stream, write_threads),
     )
     monkeypatch.setattr(
         output_files_module,
@@ -1244,7 +1299,7 @@ async def test_async_tool_large_result_auto_saves_off_event_loop_thread(
     assert all(thread_id != loop_thread_id for thread_id in atomic_threads)
 
     with (
-        patch("mindroom.tool_system.output_files._write_auto_saved_result", side_effect=RuntimeError("boom")),
+        patch("mindroom.tool_system.output_files.publish_output_stream", side_effect=RuntimeError("boom")),
         capture_logs() as logs,
     ):
         fallback = await function.entrypoint()
@@ -1267,7 +1322,7 @@ async def test_async_tool_small_result_without_output_path_has_zero_thread_hops(
     async def fail_to_thread(*_args: object, **_kwargs: object) -> object:
         pytest.fail("asyncio.to_thread must not be called on the async fast path")
 
-    monkeypatch.setattr(output_files_module.asyncio, "to_thread", fail_to_thread)
+    monkeypatch.setattr(asyncio, "to_thread", fail_to_thread)
 
     assert await function.entrypoint("small") == "small"
     assert await function.entrypoint("small", mindroom_output_path="   ") == "small"
@@ -1300,8 +1355,8 @@ async def test_async_tool_explicit_output_path_prepares_and_redirects_off_event_
     )
     monkeypatch.setattr(
         output_files_module,
-        "_redirect_result_to_file",
-        _track_thread(output_files_module._redirect_result_to_file, redirect_threads),
+        "_serialize_tool_output",
+        _track_thread(output_files_module._serialize_tool_output, redirect_threads),
     )
     monkeypatch.setattr(
         output_files_module,
@@ -1339,6 +1394,51 @@ async def test_async_tool_explicit_output_path_prepares_and_redirects_off_event_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(("oversized", "existing"), [(False, False), (False, True), (True, True)])
+async def test_tool_failure_skips_explicit_output_path(
+    tmp_path: Path,
+    asynchronous: bool,
+    oversized: bool,
+    existing: bool,
+) -> None:
+    policy = ToolOutputFilePolicy(workspace_root=tmp_path, max_bytes=10_000, auto_save_threshold_bytes=50)
+    payload = "Tool failed." + (" Detail." * policy.auto_save_threshold_bytes if oversized else "")
+    failure = ToolOutcome(content=payload, is_error=True, counts_as_tool_failure=True, stop_after_call=True)
+
+    def fail() -> ToolOutcome:
+        return failure
+
+    async def fail_async() -> ToolOutcome:
+        return failure
+
+    target = tmp_path / "report.txt"
+    if existing:
+        target.write_text("original artifact")
+    function = _with_output_files(fail_async if asynchronous else fail, policy)
+    value = function.entrypoint(mindroom_output_path="report.txt")
+    result = await value if asynchronous else value
+    if oversized:
+        assert isinstance(result, ToolOutcome)
+        assert result.is_error
+        assert result.counts_as_tool_failure
+        assert result.stop_after_call
+        receipt = _receipt(result.saved_output)
+        assert receipt["status"] == "saved_to_file"
+        assert receipt["auto_saved"] is True
+        assert "Tool failed." in str(receipt["preview"])
+        path = cast("str", receipt["path"])
+        assert path.startswith("mindroom_tool_outputs/")
+        assert (tmp_path / path).read_text() == payload
+    else:
+        assert result is failure
+    if existing:
+        assert target.read_text() == "original artifact"
+    else:
+        assert not target.exists()
+
+
+@pytest.mark.asyncio
 async def test_async_tool_error_outcome_saves_off_loop_and_preserves_tool_outcome(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -1363,13 +1463,13 @@ async def test_async_tool_error_outcome_saves_off_loop_and_preserves_tool_outcom
     atomic_threads: list[int] = []
     monkeypatch.setattr(
         output_files_module,
-        "_write_auto_saved_result",
-        _track_thread(output_files_module._write_auto_saved_result, write_threads),
+        "publish_output_stream",
+        _track_thread(output_files_module.publish_output_stream, write_threads),
     )
     monkeypatch.setattr(
         output_files_module,
-        "_redirect_result_to_file",
-        _track_thread(output_files_module._redirect_result_to_file, redirect_threads),
+        "_serialize_tool_output",
+        _track_thread(output_files_module._serialize_tool_output, redirect_threads),
     )
     monkeypatch.setattr(
         output_files_module,
@@ -1403,7 +1503,6 @@ async def test_async_tool_error_outcome_saves_off_loop_and_preserves_tool_outcom
     assert redirected.saved_output is not None
     assert _receipt(redirected.saved_output)["path"] == "err.txt"
     assert (tmp_path / "err.txt").read_text(encoding="utf-8") == payload
-    assert redirect_threads
-    assert all(thread_id != loop_thread_id for thread_id in redirect_threads)
+    assert redirect_threads == [loop_thread_id, atomic_threads[-1]]
     assert len(atomic_threads) == 2
     assert all(thread_id != loop_thread_id for thread_id in atomic_threads)

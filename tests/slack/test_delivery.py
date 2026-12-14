@@ -27,12 +27,8 @@ from mindroom.logging_config import get_logger
 from mindroom.message_target import MessageTarget
 from mindroom.slack.app import load_slack_app
 from mindroom.slack.delivery import retry_slack_event
-from tests.conftest import (
-    bind_runtime_paths,
-    make_conversation_reader_mock,
-    make_relation_lookup,
-)
 from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import bind_runtime_paths, make_conversation_reader_mock, make_relation_lookup
 from tests.slack.delivery_fakes import (
     ADA,
     ALICE,
@@ -972,6 +968,7 @@ async def test_slack_turn_reaches_the_agent_with_its_hook_source_and_requester(h
             matrix_id=matrix_id,
             conversation_reader=make_conversation_reader_mock(),
             relations=make_relation_lookup(),
+            claimed_command_events=AsyncMock(return_value=frozenset()),
         ),
     )
 

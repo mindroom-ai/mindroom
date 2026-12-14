@@ -23,18 +23,15 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.llm.runs import ToolExecution
 from mindroom.tool_system.authoring import Toolkit, tool
-from mindroom.tool_system.catalog import export_tools_metadata, get_tool_by_name
 from mindroom.tool_system.declarations import ApprovalAlias, ToolCategory, ToolFileAccess, ToolMetadata
+from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import candidate_tool_registry
 from mindroom.tool_system.registry import ToolMetadataValidationError, builtin_tool_registry
+from mindroom.tool_system.settings import export_tools_metadata
 from mindroom.tool_system.tool_function import POLICY_CONFIRMATION_APPROVAL_TYPE
-from tests.conftest import (
-    bind_runtime_paths,
-    loop_runs_while_blocked,
-    publish_test_plugins,
-    register_test_tool,
-    test_runtime_paths,
-)
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
+from tests.support.common import loop_runs_while_blocked
+from tests.support.plugins import publish_test_plugins, register_test_tool
 from tests.tool_approval_helpers import timed_out_judge
 
 if TYPE_CHECKING:
@@ -581,6 +578,9 @@ async def test_desktop_approval_rules_gate_run_desktop_shell_and_fail_closed_on_
     )
     assert asks_ls is False
 
+    assert alias.judge({"args": "pwd", "computer": " pair:office "}) == [
+        {"action": "run_shell", "command": "pwd", "computer": "pair:office"},
+    ]
     # 3. Missing/unparseable args or non-string cwd returns None from the judge and fails closed.
     for invalid_arguments in (
         {},
@@ -590,6 +590,8 @@ async def test_desktop_approval_rules_gate_run_desktop_shell_and_fail_closed_on_
         {"args": [""]},
         {"args": 123},
         {"args": ["echo", 1]},
+        {"args": "ls", "computer": 123},
+        {"args": "ls", "computer": " "},
         {"args": "ls", "cwd": 123},
         {"args": "ls", "mindroom_output_path": 123},
     ):

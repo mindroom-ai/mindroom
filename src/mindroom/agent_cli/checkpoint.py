@@ -121,23 +121,16 @@ class BatchCheckpoint:
             run = deepcopy(record)
             # The batch snapshot is already private; later results only append to it.
             run.messages = list(batch.messages)
-            # A call this batch has not finished is pending, even when an earlier batch reused its id.
-            observed = {
-                observed_id: deepcopy(batch.executions[observed_id])
-                if observed_id in batch.executions
-                else ToolExecution(
-                    tool_call_id=observed_id,
-                    tool_name=call.function.name,
-                    tool_args=deepcopy(call.execution.tool_args),
-                )
-                for observed_id, call in batch.calls.items()
-            }
             # Each observed call takes its own entry's place, the latest under its id since a provider may reuse one,
             # so the record keeps the batch's call order, refused calls included; a call the record does not hold yet
             # follows.
             tools = list(run.tools or ())
             latest = {tool.tool_call_id: index for index, tool in enumerate(tools)}
-            for observed_id, execution in observed.items():
+            for observed_id, call in batch.calls.items():
+                bash_execution = batch.executions.get(observed_id)
+                execution = deepcopy(bash_execution if bash_execution is not None else call.execution)
+                if bash_execution is None and call.answer is not None:
+                    run.messages.append(deepcopy(call.answer))
                 if observed_id in latest:
                     tools[latest[observed_id]] = execution
                 else:

@@ -33,6 +33,14 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import ModelProvider
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 
+__all__ = [
+    "GeneratedSummary",
+    "generate_summary",
+    "resolve_thread_summary_model_name",
+    "room_title_settings",
+    "title_error",
+]
+
 _MAX_INITIAL_TAGS = 3
 _MAX_MESSAGES_BEFORE_TRUNCATION = 50
 _TRUNCATION_EDGE_COUNT = 5
@@ -165,7 +173,7 @@ def _summary_provider(config: Config, runtime_paths: RuntimePaths, model_name: s
             {**config.models, base_name: model_config.model_copy(update={"extra_kwargs": extra_kwargs})},
         )
         config = config.model_copy(update={"models": models})
-    return provider_registry.build_model_provider(config, runtime_paths, model_name)
+    return provider_registry.build_model_provider(config, runtime_paths, model_name, purpose="summary")
 
 
 def resolve_thread_summary_model_name(
@@ -280,7 +288,7 @@ async def generate_summary(
     ``current_title`` is shown after the thread, and the system rules let the model keep it unless the topic changed.
     ``allow_fallback`` keeps the shortest intact ``<= 80``-char candidate if every attempt exceeds the word limit.
     """
-    provider = _summary_provider(config, runtime_paths, model_name)
+    provider = await asyncio.to_thread(_summary_provider, config, runtime_paths, model_name)
     prompt = config.render_prompt(
         "THREAD_SUMMARY_USER_PROMPT_TEMPLATE",
         conversation=escape(_conversation_text(messages)),
@@ -317,7 +325,7 @@ async def generate_summary(
             request,
             instructions=instructions,
             schema=schema,
-            overrides=RequestOverrides(temperature=config.defaults.thread_summary_temperature),
+            overrides=RequestOverrides(temperature=config.defaults.thread_summary_temperature, prompt_cache_ttl="5m"),
         )
         await record_system_usage(response.usage, runtime_paths=runtime_paths, kind="thread_summary")
         content = response.content

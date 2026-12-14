@@ -20,6 +20,8 @@ from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT, OPENAI_DECISIONS_MO
 if TYPE_CHECKING:
     from mindroom.judgment.answers import TokenUsage
 
+__all__ = ["OPENAI_DECISIONS"]
+
 _ENDPOINT = f"{OPENAI_BASE_URL_DEFAULT}/decisions"
 # The alias may resolve to a dated snapshot of the same model.
 _MODEL_ID = re.compile(rf"{re.escape(OPENAI_DECISIONS_MODEL)}(?:-\d{{4}}-\d{{2}}-\d{{2}})?")

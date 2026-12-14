@@ -13,7 +13,7 @@ import pytest
 
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.constants import SKIP_MENTIONS_KEY
+from mindroom.constants import ROUTER_AGENT_NAME, SKIP_MENTIONS_KEY
 from mindroom.delivery_gateway import (
     DeliveryGateway,
     DeliveryGatewayDeps,
@@ -24,26 +24,23 @@ from mindroom.delivery_gateway import (
     StreamingDeliveryRequest,
 )
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
-from mindroom.hooks import MessageEnvelope, ResponseDraft
+from mindroom.hooks.context import MessageEnvelope, ResponseDraft
 from mindroom.logging_config import get_logger, setup_logging
+from mindroom.matrix.client_delivery import DeliveredMatrixEvent
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
 from mindroom.response_sources import ResponseSources
-from mindroom.thread_utils import history_mentioned_user_ids, should_skip_mentions
+from mindroom.thread_utils import analyze_message_mentions, history_mentioned_user_ids
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import (
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    delivered_matrix_side_effect,
-    ignore_final_delivery_handoff,
-    make_outbox_mock,
-    message_origin,
-    runtime_paths_for,
-    sync_bot_runtime_state,
-    test_runtime_paths,
-)
 from tests.identity_helpers import entity_ids
 from tests.reply_span_helpers import reply_span
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.support.common import TEST_PASSWORD
+from tests.support.delivery import delivered_matrix_side_effect
+from tests.support.outbox import ignore_final_delivery_handoff, make_outbox_mock
+from tests.support.turn_deps import sync_bot_runtime_state
+from tests.support.turn_inputs import message_origin
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -51,7 +48,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.bot import AgentBot
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.reply_scope import SpanHandle
 
 
@@ -62,15 +59,23 @@ if TYPE_CHECKING:
         pytest.param({"body": "Regular message @email_agent"}, False, id="unmarked"),
         pytest.param({"body": "Explicit false @email_agent", SKIP_MENTIONS_KEY: False}, False, id="explicit_false"),
         pytest.param(
-            {"body": "* ✅ Scheduled task. @email_agent", "m.new_content": {"body": "✅", SKIP_MENTIONS_KEY: True}},
+            {
+                "body": "* ✅ Scheduled task. @email_agent",
+                "m.new_content": {"body": "✅ @email_agent", SKIP_MENTIONS_KEY: True},
+            },
             True,
             id="edit_marked_in_new_content",
         ),
     ],
 )
-def test_should_skip_mentions(content: dict[str, object], *, expected: bool) -> None:
+def test_should_skip_mentions(tmp_path: Path, content: dict[str, object], *, expected: bool) -> None:
     """Mentions are skipped when the content, or an edit's replacement content, carries the metadata."""
-    assert should_skip_mentions(content) is expected
+    paths = test_runtime_paths(tmp_path)
+    config = bind_runtime_paths(Config(agents={"email_agent": AgentConfig(display_name="Email")}), paths)
+    agent = entity_ids(config, paths)["email_agent"]
+    room = nio.MatrixRoom("!room:localhost", agent.full_id)
+    analysis = analyze_message_mentions({"content": content}, agent, config, paths, room=room, trust_skip_mentions=True)
+    assert analysis.raw_mentioned_agents == ([] if expected else [agent])
 
 
 def test_skip_marked_message_does_not_count_its_agents_as_mentioned_earlier(tmp_path: Path) -> None:
@@ -125,120 +130,57 @@ async def test_send_response_with_skip_mentions(tmp_path: Path) -> None:
     """Test that the delivery gateway's send_text adds metadata when skip_mentions is True."""
     bot = _context_bot(tmp_path)
 
-    # Mock the format_message_with_mentions to return a dict we can check
-    mock_content = {"body": "test", "msgtype": "m.text"}
+    target = MessageTarget.resolve("!test:server", None, "$event123")
+    with patch(
+        "mindroom.delivery_gateway.send_message_outcome",
+        new=AsyncMock(side_effect=delivered_matrix_side_effect("$response123")),
+    ) as mock_send:
+        await bot._delivery_gateway.send_text(
+            SendTextRequest(
+                target=target,
+                response_text="✅ Scheduled. Will notify @email_agent",
+                skip_mentions=True,
+                provenance=SYSTEM_OUTPUT,
+            ),
+        )
 
-    # Create a test room and event
-    room = nio.MatrixRoom(room_id="!test:server", own_user_id="@bot:server")
-    event = nio.RoomMessageText.from_dict(
-        {
-            "content": {
-                "body": "!schedule in 5 minutes check email",
-                "msgtype": "m.text",
-            },
-            "sender": "@user:server",
-            "event_id": "$event123",
-            "room_id": "!test:server",
-            "origin_server_ts": 123456789,
-        },
-    )
-
-    # Patch the function to capture what was passed
-
-    with patch("mindroom.delivery_gateway.format_message_with_mentions") as mock_create:
-        mock_create.return_value = mock_content.copy()
-        with patch(
-            "mindroom.delivery_gateway.send_message_outcome",
-            new=AsyncMock(side_effect=delivered_matrix_side_effect("$response123")),
-        ) as mock_send:
-            # Call the actual delivery gateway send_text with skip_mentions=True
-            target = bot._conversation_resolver.build_message_target(
-                room_id=room.room_id,
-                thread_id=None,
-                reply_to_event_id=event.event_id,
-                event_source=event.source,
-            )
-            await bot._delivery_gateway.send_text(
-                SendTextRequest(
-                    target=target,
-                    response_text="✅ Scheduled. Will notify @email_agent",
-                    skip_mentions=True,
-                ),
-            )
-
-            # Check that send_message was called with content that has skip_mentions
-            mock_send.assert_called_once()
-            sent_content = mock_send.call_args[0][2]  # Third argument is content
-            assert sent_content.get(SKIP_MENTIONS_KEY) is True
+    mock_send.assert_awaited_once()
+    assert mock_send.call_args.args[2][SKIP_MENTIONS_KEY] is True
 
 
 @pytest.mark.asyncio
-async def test_extract_context_with_skip_mentions(tmp_path: Path) -> None:
-    """Test that context extraction ignores mentions when skip_mentions is set."""
+@pytest.mark.parametrize("trusted", [True, False])
+async def test_extract_context_with_skip_mentions(tmp_path: Path, *, trusted: bool) -> None:
+    """Only a managed sender can suppress targeting in a command naming an absent agent."""
     bot = _context_bot(tmp_path)
 
-    # Create room
-    room = nio.MatrixRoom(room_id="!test:server", own_user_id="@bot:server")
-
-    # Event with skip_mentions metadata and a mention
-    event_with_skip = nio.RoomMessageText.from_dict(
+    paths = runtime_paths_for(bot.config)
+    router = entity_ids(bot.config, paths)[ROUTER_AGENT_NAME].full_id
+    room = nio.MatrixRoom("!test:server", "@general:server")
+    room.members_synced = True
+    event = nio.RoomMessageText.from_dict(
         {
             "content": {
-                "body": "✅ Scheduled task. @email_agent will handle it",
+                "body": "@email_agent !model",
                 "msgtype": "m.text",
                 SKIP_MENTIONS_KEY: True,
-                "m.mentions": {
-                    "user_ids": ["@mindroom_email_agent:localhost"],
-                },
+                "m.mentions": {"user_ids": [bot.matrix_id.full_id]},
             },
-            "sender": "@router:server",
+            "sender": router if trusted else "@user:server",
             "event_id": "$event123",
-            "room_id": "!test:server",
+            "room_id": room.room_id,
             "origin_server_ts": 123456789,
         },
     )
+    assert analyze_message_mentions(event.source, None, bot.config, paths, room=room).raw_mentioned_agents == [
+        bot.matrix_id,
+    ]
 
-    # Extract context - should not detect mentions
-    context = await bot._conversation_resolver.extract_message_context(
-        room,
-        event_with_skip,
-        thread_id=None,
-    )
+    context = await bot._conversation_resolver.extract_message_context(room, event, thread_id=None)
 
-    # Verify mentions were ignored
-    assert context.am_i_mentioned is False
+    assert context.am_i_mentioned is not trusted
     assert context.mentioned_agents == []
-
-    # Now test without skip_mentions - should detect mentions
-    event_without_skip = nio.RoomMessageText.from_dict(
-        {
-            "content": {
-                "body": "Hey @email_agent can you help?",
-                "msgtype": "m.text",
-                "m.mentions": {
-                    "user_ids": ["@mindroom_email_agent:localhost"],
-                },
-            },
-            "sender": "@user:server",
-            "event_id": "$event456",
-            "room_id": "!test:server",
-            "origin_server_ts": 123456789,
-        },
-    )
-
-    # Mock check_agent_mentioned to return that we're mentioned
-    with patch("mindroom.conversation_resolver.check_agent_mentioned") as mock_check:
-        mock_check.return_value = (["email_agent"], True, False)
-
-        context = await bot._conversation_resolver.extract_message_context(
-            room,
-            event_without_skip,
-            thread_id=None,
-        )
-
-        # Verify mentions were detected
-        assert context.am_i_mentioned is True
-        assert "email_agent" in context.mentioned_agents
+    assert context.all_mentioned_agents == ([] if trusted else [bot.matrix_id])
 
 
 @pytest.mark.asyncio
@@ -366,6 +308,7 @@ async def test_delivery_gateway_send_text_logs_target_thread_context(
     ):
         event_id = await gateway.send_text(
             SendTextRequest(
+                provenance=SYSTEM_OUTPUT,
                 target=target,
                 response_text="formatted response",
             ),
@@ -400,6 +343,7 @@ async def test_delivery_gateway_send_text_builds_threaded_relation_from_the_reso
     ) as send:
         event_id = await gateway.send_text(
             SendTextRequest(
+                provenance=SYSTEM_OUTPUT,
                 target=target,
                 response_text="formatted response",
             ),
@@ -431,6 +375,7 @@ async def test_delivery_gateway_edit_text_sends_a_relation_free_replacement(tmp_
     ) as edit:
         edited = await gateway.edit_text(
             EditTextRequest(
+                provenance=SYSTEM_OUTPUT,
                 target=target,
                 event_id="$original",
                 new_text="updated response",
@@ -521,6 +466,7 @@ async def test_delivery_gateway_edit_text_skips_dead_room_mode_relation(tmp_path
     ):
         edited = await gateway.edit_text(
             EditTextRequest(
+                provenance=SYSTEM_OUTPUT,
                 target=target,
                 event_id="$original",
                 new_text="updated response",
@@ -537,10 +483,10 @@ async def test_delivery_gateway_edit_text_skips_dead_room_mode_relation(tmp_path
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("existing_event_id", "gateway_helper", "helper_result", "expected_event_id", "expected_delivery_kind"),
+    ("existing_event_id", "gateway_helper", "expected_event_id", "expected_delivery_kind"),
     [
-        pytest.param(None, "send_text", "$response", "$response", "sent", id="new_message"),
-        pytest.param("$existing", "edit_text", True, "$existing", "edited", id="existing_message"),
+        pytest.param(None, "_send_content", "$response", "sent", id="new_message"),
+        pytest.param("$existing", "_edit_content", "$existing", "edited", id="existing_message"),
     ],
 )
 async def test_delivery_gateway_deliver_final_routes_through_the_gateway_helper(
@@ -548,11 +494,10 @@ async def test_delivery_gateway_deliver_final_routes_through_the_gateway_helper(
     journal_store: EventJournalStore,
     existing_event_id: str | None,
     gateway_helper: str,
-    helper_result: object,
     expected_event_id: str,
     expected_delivery_kind: str,
 ) -> None:
-    """Final delivery should route a fresh send through `send_text` and an edit through `edit_text` only."""
+    """Final delivery chooses the appropriate transport and reports the event the reply is shown on."""
     gateway, before_hooks = _gateway_with_mocks(tmp_path)
     envelope = _delivery_envelope()
     before_hooks.return_value = ResponseDraft(
@@ -566,9 +511,10 @@ async def test_delivery_gateway_deliver_final_routes_through_the_gateway_helper(
     parsed = MagicMock()
     parsed.formatted_text = "formatted response"
     parsed.interactive_metadata = None
+    send = AsyncMock(return_value=DeliveredMatrixEvent("$response", {}))
 
     with (
-        patch.object(DeliveryGateway, gateway_helper, new=AsyncMock(return_value=helper_result)) as helper,
+        patch.object(DeliveryGateway, gateway_helper, new=send),
         patch("mindroom.delivery_gateway.interactive.parse_and_format_interactive", return_value=parsed),
     ):
         async with _reply_span(journal_store, placeholder_event_id=existing_event_id):
@@ -589,6 +535,7 @@ async def test_delivery_gateway_deliver_final_routes_through_the_gateway_helper(
                 ),
             )
 
-    helper.assert_awaited_once()
+    send.assert_awaited_once()
+    assert send.await_args.args[2]["body"] == "formatted response"
     assert result.event_id == expected_event_id
     assert result.delivery_kind == expected_delivery_kind

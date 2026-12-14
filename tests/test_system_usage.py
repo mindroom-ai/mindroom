@@ -20,7 +20,7 @@ from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.usage.stats import collect_admin_usage, collect_private_usage, collect_self_usage
 from mindroom.usage.stats_storage import discover_admin_usage_sources
 from mindroom.usage.storage import SYSTEM_USAGE_ENTITY
-from tests.conftest import persist_session, seed_session_metrics
+from tests.support.sessions import persist_session, seed_session_metrics
 
 if TYPE_CHECKING:
     from pathlib import Path

@@ -28,6 +28,23 @@ if TYPE_CHECKING:
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.thread_export.models import ThreadExportRoom
 
+__all__ = [
+    "FileIdentity",
+    "WrittenIndexEntry",
+    "canonicalize_output_dir",
+    "clear_thread_export_root",
+    "exported_content",
+    "prepare_export_root",
+    "reconcile_room_directories",
+    "remove_room_export",
+    "remove_stale_thread_exports",
+    "room_has_thread_exports",
+    "thread_file_identities",
+    "thread_payload",
+    "write_room_index",
+    "write_thread_payload",
+]
+
 _EXPORT_SCHEMA_VERSION = 1
 _ROOM_INDEX_FILENAME = "index.json"
 _ROOT_MARKER_FILENAME = ".mindroom-thread-exports"
@@ -606,7 +623,7 @@ def _written_index_entry(room_fd: int, filename: str, payload: dict[str, object]
         return None
     # A rebuild indexes a file past the read cap, or one the bounded loader refuses whole, from its header.
     # Of that loader's limits only the node count can refuse a built payload's dump, and libyaml gives every value back.
-    whole = status.st_size <= MAX_READ_BYTES and _yaml_node_count(payload) <= yaml_io._MAX_UNTRUSTED_NODES
+    whole = status.st_size <= MAX_READ_BYTES and _yaml_node_count(payload) <= yaml_io.MAX_UNTRUSTED_NODES
     pair = _payload_index_entry(filename, payload if whole else {**payload, "messages": []})
     return None if pair is None else WrittenIndexEntry(filename, _file_identity(status), pair)
 

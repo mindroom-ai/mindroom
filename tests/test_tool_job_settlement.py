@@ -13,7 +13,7 @@ from mindroom.agent_loop.model_loop import LoopState
 from mindroom.agent_loop.spec import RunContext
 from mindroom.agent_loop.tools import PreparedTools
 from mindroom.config.main import Config
-from mindroom.event_journal import ToolJobStore
+from mindroom.event_journal.store import ToolJobStore
 from mindroom.history.run_checkpoint import checkpoint_hooks
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest
@@ -27,7 +27,7 @@ from mindroom.tool_jobs.consumption import ConsumptionOwner, acknowledge_saved_r
 from mindroom.tool_jobs.resources import current_execution_resources
 from mindroom.tool_jobs.runtime import BackgroundOutcome, JobClaim, JobRecoveryBlockedError
 from tests.bot_helpers import _runtime_bound_config
-from tests.conftest import runtime_paths_for
+from tests.runtime_fixture_helpers import runtime_paths_for
 from tests.tool_job_helpers import (
     JOB_TEST_TIMEOUT,
     cancel_settled,
@@ -41,10 +41,10 @@ from tests.tool_job_helpers import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
     from pathlib import Path
 
-    from mindroom.event_journal import ToolJobSnapshotUpdate
+    from mindroom.event_journal.tool_jobs import ToolJobSnapshotUpdate
     from mindroom.tool_jobs import runtime as runtime_module
 
 
@@ -222,11 +222,13 @@ async def test_returned_result_survives_cancel_admission_lock(tmp_path: Path, mo
         entry: runtime_module._Entry,
         job: runtime_module.BackgroundJob,
         payload: runtime_module.EncodedResultPayload | None = None,
+        *,
+        adapter_patch: Mapping[str, object] | None = None,
     ) -> None:
         if job.status == "cancel_requested":
             saving.set()
             await release.wait()
-        await publish(entry, job, payload)
+        await publish(entry, job, payload, adapter_patch=adapter_patch)
 
     stopping = None
     try:

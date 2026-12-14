@@ -28,11 +28,12 @@ import nio
 import pytest
 
 from mindroom.config.models import ModelConfig
-from mindroom.event_journal import DeliveryStage
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT
-from tests.conftest import install_model_providers, unwrap_extracted_collaborator
 from tests.fakes.scripted_model import ScriptedModel, ScriptStep, answer, calls, tool_call
 from tests.response_runner_helpers import _bot, _plain_request, _target
+from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -40,15 +41,15 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
     from mindroom.delivery_gateway import DeliveryGateway
-    from mindroom.event_journal import (
+    from mindroom.event_journal.models import (
         DeliveryAcknowledgement,
         FinalAnswerEnqueue,
         MatrixDelivery,
-        MatrixDeliveryView,
         PermanentDeliveryFailure,
-        ProjectedEvent,
     )
+    from mindroom.event_journal.projection import ProjectedEvent
     from mindroom.event_journal.replies import PreparedReplyRow, ReplyRowEnqueue, ReplyRowRequest, ReplyStore
+    from mindroom.event_journal.views import MatrixDeliveryView
     from mindroom.llm.provider import ModelRequest, StreamEvent
     from mindroom.response_runner import ResponseRunner
 
@@ -88,6 +89,9 @@ class _WatchedOutbox:
     inner: MatrixDeliveryView
     timeline: list[str]
 
+    def __getattr__(self, name: str) -> Any:  # noqa: ANN401
+        return getattr(self.inner, name)
+
     @property
     def principal_id(self) -> str:
         """Return the wrapped delivery principal."""
@@ -126,7 +130,8 @@ class _WatchedOutbox:
         event_type: str = "m.room.message",
         room_id: str,
         thread_id: str | None,
-        payload: Mapping[str, object],
+        payload: Mapping[str, object] | None = None,
+        response_intent: Mapping[str, object] | None = None,
         result: Mapping[str, object] | None = None,
         edits_event_id: str | None = None,
         permanent_failure_reason: str | None = None,
@@ -140,6 +145,7 @@ class _WatchedOutbox:
             room_id=room_id,
             thread_id=thread_id,
             payload=payload,
+            response_intent=response_intent,
             result=result,
             edits_event_id=edits_event_id,
             permanent_failure_reason=permanent_failure_reason,
@@ -151,7 +157,8 @@ class _WatchedOutbox:
         delivery_id: str,
         room_id: str,
         thread_id: str | None,
-        payload: Mapping[str, object],
+        payload: Mapping[str, object] | None = None,
+        response_intent: Mapping[str, object] | None = None,
         turn_key: str | None,
         result: Mapping[str, object] | None = None,
         event_type: str = "m.room.message",
@@ -165,6 +172,7 @@ class _WatchedOutbox:
             room_id=room_id,
             thread_id=thread_id,
             payload=payload,
+            response_intent=response_intent,
             turn_key=turn_key,
             result=result,
             event_type=event_type,
@@ -218,12 +226,14 @@ class _WatchedOutbox:
         delivery_id: str,
         stage: DeliveryStage,
         reason: str,
+        expected_response_intent: Mapping[str, object] | None = None,
     ) -> PermanentDeliveryFailure:
         """Stop retrying one definitively refused immutable payload, or report its ACK."""
         return await self.inner.record_permanent_matrix_delivery_failure(
             delivery_id=delivery_id,
             stage=stage,
             reason=reason,
+            expected_response_intent=expected_response_intent,
         )
 
     async def retire_matrix_delivery(

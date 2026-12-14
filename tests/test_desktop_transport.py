@@ -62,7 +62,7 @@ async def test_desktop_batch_ack_follows_durable_admission(tmp_path: Path) -> No
 
     source = FakeSource(admit)
     batch = _batch()
-    await DesktopTransport(source).consume_batch(batch)
+    await DesktopTransport(source)._consume_batch(batch)
     journal.close()
     restored = DesktopCommandJournal.load(path)
     assert restored.queued()[0].command == COMMAND
@@ -80,7 +80,7 @@ async def test_desktop_batch_failure_is_never_acknowledged(error: Exception) -> 
 
     source = FakeSource(reject)
     with pytest.raises(type(error), match=str(error)):
-        await DesktopTransport(source).consume_batch(_batch())
+        await DesktopTransport(source)._consume_batch(_batch())
     assert source.acknowledged == []
 
 
@@ -102,12 +102,12 @@ async def test_desktop_batch_waits_for_inbox_capacity(tmp_path: Path) -> None:
     source = FakeSource(admit)
     second = replace(COMMAND, request_id="two", sequence=2)
     batch = _batch(second)
-    task = asyncio.create_task(DesktopTransport(source, wait_for_capacity=wait_for_capacity).consume_batch(batch))
+    task = asyncio.create_task(DesktopTransport(source, wait_for_capacity=wait_for_capacity)._consume_batch(batch))
     try:
         await waiting.wait()
         assert source.acknowledged == []
         journal.remember_response(COMMAND, "a" * 64, DesktopResponse("one", "session", True))
-        journal.mark_delivered(journal.pending_responses()[0][0])
+        journal.mark_delivered(journal._pending_responses()[0][0])
         release.set()
         await task
         assert journal.queued()[0].command == second
@@ -165,7 +165,7 @@ async def test_pairing_batch_cannot_consume_commands_or_accept_early() -> None:
         ),
     )
     with pytest.raises(DesktopSessionError, match=r"drain.*before pairing"):
-        await DesktopTransport(source, reject_commands=True).consume_batch(batch)
+        await DesktopTransport(source, reject_commands=True)._consume_batch(batch)
     assert dispatched == []
     assert source.acknowledged == []
 

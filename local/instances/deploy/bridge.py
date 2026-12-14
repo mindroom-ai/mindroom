@@ -383,7 +383,8 @@ def _generate_bridge_config(bridge: BridgeConfig, credentials: dict[str, Any], a
 def _register_with_tuwunel(bridge: BridgeConfig, registration_yaml: str) -> bool:
     """Register bridge with Tuwunel/Conduit via admin room API."""
     console.print("[yellow]i[/yellow] Tuwunel registration requires manual steps:")
-    console.print(f"1. Join the admin room as an authorized admin: #admins:{bridge.matrix_domain}")
+    console.print("For Compose, see README.md#tuwunel-server-admins to grant your own Matrix account server admin.")
+    console.print(f"1. Open the admin room as an authorized admin: #admins:{bridge.matrix_domain}")
     console.print("2. Send this command and fenced YAML together as one message:")
     message = "!admin appservices register\n```\n" + registration_yaml.rstrip("\n") + "\n```"
     console.print(message, markup=False, highlight=False, soft_wrap=True)

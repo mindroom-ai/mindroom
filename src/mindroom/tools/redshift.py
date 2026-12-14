@@ -20,6 +20,8 @@ from mindroom.tools.native_helpers import UNSET, quote_sql_identifier, require_n
 if TYPE_CHECKING:
     from mindroom.tool_system.authoring import Toolkit
 
+__all__ = ["redshift_tools"]
+
 
 class _RedshiftTools(SqlCursorToolkit):
     """Inspect, query, and export Amazon Redshift data warehouse tables."""

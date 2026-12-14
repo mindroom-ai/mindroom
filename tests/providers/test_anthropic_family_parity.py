@@ -47,7 +47,7 @@ def _turn_without_blocks(message: dict[str, Any]) -> dict[str, Any]:
 def _earlier_turns_stored_anew() -> list[tuple[Path, int, Path]]:
     """Pair each history turn stored in an earlier shape with a golden whose reply this release stores as that turn."""
     replies = {path: load_golden(path)["parsed"]["message"] for path in _FIXTURES}
-    pairs = []
+    pairs: list[tuple[Path, int, Path]] = []
     for path in _FIXTURES:
         for index, message in enumerate(load_golden(path)["input"]["messages"]):
             if message["role"] != "assistant" or "content_blocks" not in (message.get("provider_data") or {}):
@@ -102,7 +102,9 @@ def test_every_reshaped_reply_replays_in_place_of_its_earlier_shape() -> None:
     for family in FAMILIES:
         assert {(family, "claude_citations"), (family, "reasoning"), (family, "reasoning_tool_call")} <= paired
     for family in ("anthropic", "vertexai_claude"):
-        assert {(family, "claude_server_tool_blocks"), (family, "native_compaction")} <= paired
+        assert (family, "claude_server_tool_blocks") in paired
+    # Vertex still returns an inline threshold checkpoint; direct Anthropic attaches a separate signed checkpoint.
+    assert ("vertexai_claude", "native_compaction") in paired
 
 
 @pytest.mark.asyncio

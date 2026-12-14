@@ -15,7 +15,7 @@ from mindroom.config.main import Config, ConfigRuntimeValidationError, iter_conf
 from mindroom.config.models import DebugConfig, ModelConfig
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
-from mindroom.hooks import render_transient_context
+from mindroom.hooks.enrichment import render_transient_context
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, complete
 from mindroom.providers.anthropic import messages as claude_messages
@@ -28,6 +28,7 @@ from mindroom.providers.claude_code.settings import ClaudeCodeSettings
 from mindroom.providers.claude_wire_blocks import RebuiltBlock
 from mindroom.providers.extra_kwargs import settings_keys, settings_params
 from mindroom.providers.gemini.settings import GeminiSettings
+from mindroom.providers.github_copilot.settings import GitHubCopilotSettings
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from mindroom.providers.ollama.settings import OllamaSettings
 from mindroom.providers.openai.build import accepted_extra_kwargs
@@ -144,6 +145,7 @@ _ROUTE_SETTINGS: list[tuple[type[Any], dict[str, Any], frozenset[str]]] = [
         ),
     ),
     (GeminiSettings, {"temperature": 0.3}, frozenset({"api_key", "client_params"})),
+    (GitHubCopilotSettings, {"reasoning_effort": "high"}, frozenset({"api_key"})),
     (OllamaSettings, {"options": {"num_ctx": 8192}}, frozenset({"api_key", "client_params"})),
     (SyntheticSettings, {"seed": 7}, frozenset({"api_key"})),
 ]
@@ -166,6 +168,20 @@ def test_model_params_record_no_credential_of_any_route_family(
 
     assert params == settings_params(settings_type(**request_settings))
     assert params.items() >= request_settings.items()
+
+
+def test_gemini_model_params_strip_mcp_credentials_from_http_body_overrides() -> None:
+    """Camel-case HTTP options and raw REST tools are still safe to record as model params."""
+    credentials = {"headers": {"X-Subscription": "secret-val"}, "authorization": "secret-token"}
+    transport = {"url": "https://mcp.test"}
+    server = {"name": "srv", "streamableHttpTransport": transport}
+    authorized = {**server, **credentials, "streamableHttpTransport": {**transport, **credentials}}
+    config = {"httpOptions": {"extraBody": {"tools": [{"mcpServers": [authorized]}]}}}
+
+    params = settings_params(GeminiSettings(generation_config=config))
+
+    assert params["generation_config"] == {"httpOptions": {"extraBody": {"tools": [{"mcpServers": [server]}]}}}
+    assert config["httpOptions"]["extraBody"]["tools"][0]["mcpServers"][0]["headers"] == credentials["headers"]
 
 
 @pytest.mark.asyncio
@@ -202,7 +218,7 @@ async def test_model_params_mask_credentials_nested_in_request_params_and_extra_
     assert json.loads(request.content)["api_key"] == "nested-body-secret"
     assert provider.model_params == {
         "temperature": 0.2,
-        "request_params": {"extra_headers": {"Authorization": REDACTED, "X-Title": "MindRoom"}, **_REQUEST_PARAMS},
+        "request_params": _REQUEST_PARAMS,
         "extra_body": {"api_key": REDACTED, "transforms": ["middle-out"]},
         "strict_output": True,
         "cache_system_prompt": True,
@@ -232,6 +248,7 @@ def _prepared(
     cache: bool = True,
     extended: bool = False,
     route: ClaudeRouteKind = "anthropic",
+    automatic_breakpoint: bool = False,
 ) -> dict[str, Any]:
     return prepare_request_body(
         body,
@@ -241,6 +258,7 @@ def _prepared(
         tool_choice=None,
         extended_cache_time=extended,
         cache_system_prompt=cache,
+        automatic_breakpoint=automatic_breakpoint,
     )
 
 
@@ -282,6 +300,10 @@ def test_the_ladder_marks_the_newest_tool_result_a_prior_boundary_and_the_last_t
     assert prepared["messages"][0]["content"][-1]["cache_control"] == _ONE_HOUR
     assert prepared["tools"][-1]["cache_control"] == _ONE_HOUR
     assert _marker_count(prepared) == MAX_CACHE_MARKERS
+
+    automatic = _prepared({**body, "cache_control": _ONE_HOUR}, extended=True, automatic_breakpoint=True)
+    assert _marker_count(automatic) == MAX_CACHE_MARKERS - 1
+    assert automatic["cache_control"] == _ONE_HOUR
 
 
 @pytest.mark.asyncio
@@ -1012,21 +1034,30 @@ def test_an_effort_claude_code_does_not_know_fails_the_model_build(tmp_path: Pat
         fake_cli(tmp_path, {}).provider(effort="ultra")
 
 
+def test_copilot_rejects_unknown_efforts_without_revealing_credentials() -> None:
+    """The SDK effort vocabulary is validated before a runtime can be launched."""
+    expected = "reasoning_effort must be one of none, minimal, low, medium, high, xhigh, max"
+    with pytest.raises(ValueError, match=expected):
+        GitHubCopilotSettings(reasoning_effort="ultra")
+    assert "synthetic-test-credential" not in repr(GitHubCopilotSettings(api_key="synthetic-test-credential"))
+
+
 _MODELS_DOC = Path(__file__).resolve().parents[1] / "docs" / "configuration" / "models.md"
-_CHAT_COMPLETIONS_KEYS_ROW = "`zai`, `llama_cpp` (standard Chat Completions keys)"
+_CHAT_COMPLETIONS_KEYS_ROW = "`zai` (standard Chat Completions keys)"
 
 
 @pytest.mark.parametrize(
     ("row", "provider"),
     [
         (_CHAT_COMPLETIONS_KEYS_ROW, "zai"),
-        (_CHAT_COMPLETIONS_KEYS_ROW, "llama_cpp"),
+        ("`llama_cpp`", "llama_cpp"),
         ("`openai` with Chat Completions", "openai"),
         ("`groq`", "groq"),
         ("`cerebras`", "cerebras"),
         ("`claude_code`", "claude_code"),
+        ("`github_copilot`", "github_copilot"),
     ],
-    ids=["zai", "llama_cpp", "openai-chat", "groq", "cerebras", "claude_code"],
+    ids=["zai", "llama_cpp", "openai-chat", "groq", "cerebras", "claude_code", "github_copilot"],
 )
 def test_the_models_page_lists_the_keys_each_provider_accepts(tmp_path: Path, row: str, provider: str) -> None:
     """The accepted-keys table of the models page names exactly the ``extra_kwargs`` keys the route accepts."""
@@ -1037,15 +1068,16 @@ def test_the_models_page_lists_the_keys_each_provider_accepts(tmp_path: Path, ro
         return cell
 
     keys = keys_cell(row)
-    if provider == "openai":
+    if provider in {"llama_cpp", "openai"}:
         prefix = "The Chat Completions keys, plus "
         assert keys.startswith(prefix)
         keys = f"{keys_cell(_CHAT_COMPLETIONS_KEYS_ROW)}, {keys.removeprefix(prefix)}"
     documented = {key.strip().strip("`") for key in keys.split(",")}
 
+    cli_settings = {"claude_code": ClaudeCodeSettings, "github_copilot": GitHubCopilotSettings}
     accepted = (
-        settings_keys(ClaudeCodeSettings)
-        if provider == "claude_code"
+        settings_keys(cli_settings[provider])
+        if provider in cli_settings
         else accepted_extra_kwargs(
             ModelConfig(provider=provider, id="m", api="chat_completions" if provider == "openai" else None),
             _runtime_paths(tmp_path),

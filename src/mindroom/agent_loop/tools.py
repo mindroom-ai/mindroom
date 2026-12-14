@@ -4,30 +4,42 @@
 from __future__ import annotations
 
 import asyncio
-import math
-import threading
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from time import monotonic
 from typing import TYPE_CHECKING, Any, cast
 
+from mindroom.goal_mode import goal_start_error, is_goal_action, is_goal_start
 from mindroom.llm.events import ToolProgress
 from mindroom.llm.messages import MEDIA_FOLLOW_UP_TEXT, Message
 from mindroom.llm.runs import FailingTool, ToolExecution
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.context_bound_streams import callback_event_stream, closing_async_stream
+from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 from mindroom.tool_system.invocation import (
     MISSING_TOOL_ERROR_TEXT,
     ToolArgumentError,
     execute_tool_call,
     parse_tool_arguments,
 )
-from mindroom.tool_system.progress import shown_progress, tool_progress_reporter, track_tool_output_writes
+from mindroom.tool_system.progress import display_progress, tool_progress_reporter, track_tool_output_writes
+from mindroom.tool_system.tool_access import InvalidToolArgumentsError, validate_tool_arguments
+from mindroom.tool_system.tool_function import (
+    SERVICE_ARGUMENT,
+    SERVICE_REQUIRES_MANAGED_CALL,
+    ToolOutcome,
+    check_turn_restrictions,
+    read_service,
+    turn_restrictions_refusal,
+)
+from mindroom.turn_restrictions import TurnRestrictions
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 
     from mindroom.agent_loop.spec import RunContext
     from mindroom.llm.provider import ToolSpec
+    from mindroom.llm.runs import AnyRunRecord
     from mindroom.tool_system.invocation import ToolMiddleware
     from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction, ToolValue
 
@@ -43,7 +55,7 @@ _FAILING_TOOL_ERROR_TEXT = (
 # A success without text is stored with this, since providers show an empty result in their own way: Anthropic adds a
 # note, OpenRouter's Claude route shows ``...``, and most others show nothing. Storing it, rather than adding it when a
 # request is built, leaves earlier results, and the thinking and caches built on them, as they were sent.
-NO_OUTPUT_TEXT = "The tool call succeeded with no text output."
+_NO_OUTPUT_TEXT = "The tool call succeeded with no text output."
 # The user reads this at the end of a reply whose run the loop ended because the model kept calling a failing tool.
 _FAILING_TOOL_STOP_TEXT = (
     "Stopped: tool {name} failed in {failures} requests with no success in between. Its last error: {error}"
@@ -71,6 +83,76 @@ class PreparedTools:
     def specs(self) -> tuple[ToolSpec, ...]:
         """Return the model-facing definitions in the order a request sends them (``sorted_specs``)."""
         return sorted_specs(function.definition() for function in self.functions.values())
+
+
+@dataclass(frozen=True, slots=True)
+class _NestedOutcome:
+    tool_name: str
+    is_error: bool
+    counts_as_tool_failure: bool
+    result: str | None
+
+
+@dataclass(slots=True)
+class NestedToolHost:
+    """The native run's tools, live facts, shared call budget, and batch-local breaker inputs."""
+
+    run: RunContext
+    toolkits: tuple[AdaptedToolkit, ...]
+    middleware: Sequence[ToolMiddleware]
+    _record: AnyRunRecord
+    _max_tool_calls_per_turn: int | None
+    _started_monotonic: float
+    _outcomes: list[_NestedOutcome] = field(default_factory=list, init=False, repr=False)
+    _refusals: set[str] = field(default_factory=set, init=False, repr=False)
+
+    @property
+    def live_record(self) -> AnyRunRecord:
+        """Return the running record for native tools to read, including the settled usage of the current request."""
+        return self._record
+
+    def elapsed_seconds(self) -> float:
+        """Return elapsed time on the same clock as the run's final duration."""
+        return monotonic() - self._started_monotonic
+
+    @property
+    def failing_tools(self) -> Mapping[str, FailingTool]:
+        """Return the run's current breaker streaks for inspection."""
+        return self._record.failing_tools
+
+    def reserve_calls(self, count: int) -> bool:
+        """Charge all ``count`` calls or none against the budget shared with native calls."""
+        limit = self._max_tool_calls_per_turn
+        if count and limit is not None and self._record.counted_tool_calls + count > limit:
+            return False
+        self._record.nested_tool_calls += count
+        return True
+
+    def record_outcome(
+        self,
+        tool_name: str,
+        *,
+        is_error: bool,
+        counts_as_tool_failure: bool = True,
+        error: str | None = None,
+    ) -> None:
+        """Record one completed nested call for the breaker, without its payload."""
+        self._outcomes.append(_NestedOutcome(tool_name, is_error, counts_as_tool_failure, error))
+
+    def record_refusal(self, tool_name: str) -> None:
+        """Record a breaker refusal, counted once for this tool in this batch."""
+        self._refusals.add(tool_name)
+
+    def drain_failures(self) -> tuple[list[_NestedOutcome], set[str]]:
+        """Take this batch's outcomes and distinct breaker refusals."""
+        outcomes, self._outcomes = self._outcomes, []
+        refusals, self._refusals = self._refusals, set()
+        return outcomes, refusals
+
+    def clear(self) -> None:
+        """Discard any remaining breaker inputs at shutdown."""
+        self._outcomes.clear()
+        self._refusals.clear()
 
 
 def sorted_specs(definitions: Iterable[ToolSpec]) -> tuple[ToolSpec, ...]:
@@ -107,7 +189,7 @@ def toolkit_instructions(toolkits: Iterable[AdaptedToolkit]) -> tuple[str, ...]:
     return tuple(toolkit.instructions for toolkit in toolkits if toolkit.functions and toolkit.instructions is not None)
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(slots=True, kw_only=True)
 class PlannedCall:
     """One tool call the loop admitted: it runs now unless its ``execution`` is paused for a decision.
 
@@ -117,6 +199,9 @@ class PlannedCall:
 
     function: ToolFunction
     execution: ToolExecution
+    index: int = 0
+    stage: int = 0
+    answer: Message | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -162,7 +247,10 @@ class ToolBatch:
         ]
 
 
-def count_tool_failures(failing_tools: dict[str, FailingTool], executions: Iterable[ToolExecution]) -> None:
+def count_tool_failures(
+    failing_tools: dict[str, FailingTool],
+    executions: Iterable[ToolExecution | _NestedOutcome],
+) -> None:
     """Fold one batch's calls that ran into ``failing_tools``, the run's failing tools by name.
 
     A tool with a call of the batch that succeeded leaves ``failing_tools``. A tool with only failed calls in the batch
@@ -191,10 +279,11 @@ def count_tool_failures(failing_tools: dict[str, FailingTool], executions: Itera
             tool.last_error = None if error is None else redact_sensitive_text(error, max_length=_MAX_QUOTED_ERROR)
 
 
-def count_tool_refusals(failing_tools: dict[str, FailingTool], batch: ToolBatch) -> None:
-    """Count a refusal for each tool ``batch`` refused for failing; several of one tool in a batch count once."""
-    for name in batch.refused_for_failures:
-        failing_tools[name].refusals += 1
+def count_tool_refusals(failing_tools: dict[str, FailingTool], names: Iterable[str]) -> None:
+    """Count each distinct breaker refusal unless a success in this batch cleared the streak."""
+    for name in set(names):
+        if (tool := failing_tools.get(name)) is not None:
+            tool.refusals += 1
 
 
 def ignored_refusal(failing_tools: Mapping[str, FailingTool]) -> str | None:
@@ -207,6 +296,24 @@ def failing_tool_stop_text(name: str, tool: FailingTool) -> str:
     return _FAILING_TOOL_STOP_TEXT.format(name=name, failures=tool.failures, error=tool.last_error or "unknown")
 
 
+def _service_refusal(
+    function: ToolFunction,
+    arguments: dict[str, Any] | None,
+    definitions: Sequence[ToolSpec],
+) -> str | None:
+    """Refuse unsupported service calls before planning a paused approval, which runs before call middleware."""
+    try:
+        service = read_service(function, arguments)
+    except ValueError as error:
+        return str(error)
+    if service and not any(
+        definition.name == function.name and SERVICE_ARGUMENT in definition.parameters.get("properties", {})
+        for definition in definitions
+    ):
+        return SERVICE_REQUIRES_MANAGED_CALL
+    return None
+
+
 def plan_tool_batch(
     tool_calls: Sequence[Mapping[str, Any]],
     functions: Mapping[str, ToolFunction],
@@ -215,6 +322,7 @@ def plan_tool_batch(
     max_tool_calls_per_turn: int | None,
     entity: str | None,
     failing_tools: Mapping[str, FailingTool],
+    definitions: Sequence[ToolSpec] = (),
 ) -> ToolBatch:
     """Resolve an assistant message's tool calls in order, apply the limits, and classify the admitted ones.
 
@@ -228,7 +336,10 @@ def plan_tool_batch(
     refused_for_failures: dict[str, None] = {}
     calls: list[PlannedCall | RefusedCall] = []
     count = calls_so_far
-    for tool_call in tool_calls:
+    context = get_tool_runtime_context()
+    authority = context or get_detached_requester_context()
+    restrictions = authority.turn_restrictions if authority is not None else TurnRestrictions()
+    for index, tool_call in enumerate(tool_calls):
         call_id = tool_call["id"]
         function_data = tool_call.get("function") or {}
         name = function_data.get("name")
@@ -241,6 +352,9 @@ def plan_tool_batch(
         if isinstance(arguments, ToolArgumentError):
             logger.warning("invalid_tool_arguments", entity=entity, tool_name=name, reason=arguments.reason)
             calls.append(_refused(call_id, function.name, arguments.error_text, None, counts=False))
+            continue
+        if service_error := _service_refusal(function, arguments, definitions):
+            calls.append(_refused(call_id, function.name, service_error, arguments, counts=False))
             continue
         count += 1
         # A tool refused for failing is refused so past the call limit too, so calling it again still ends the run.
@@ -259,7 +373,25 @@ def plan_tool_batch(
             limit_text = _LIMIT_ERROR_TEXT.format(name=function.name)
             calls.append(_refused(call_id, function.name, limit_text, arguments, counts=True))
             continue
-        calls.append(PlannedCall(function=function, execution=function.planned_execution(call_id, arguments)))
+        denial = check_turn_restrictions(
+            restrictions,
+            function=function,
+            arguments=arguments or {},
+            runtime_context=context,
+        )
+        if denial is not None:
+            outcome = turn_restrictions_refusal(function, denial)
+            calls.append(_refused(call_id, function.name, outcome.content, arguments, counts=True))
+            continue
+        if is_goal_action(function) and function.name == "wait_goal" and len(tool_calls) != 1:
+            calls.append(_refused(call_id, function.name, "Call wait_goal alone.", arguments, counts=True))
+            continue
+        if is_goal_start(function) and (refusal := _goal_start_refusal(function, arguments or {}, len(tool_calls))):
+            calls.append(_refused(call_id, function.name, refusal, arguments, counts=True))
+            continue
+        calls.append(
+            PlannedCall(function=function, execution=function.planned_execution(call_id, arguments), index=index),
+        )
     return ToolBatch(calls=tuple(calls), refused_for_failures=tuple(refused_for_failures))
 
 
@@ -286,6 +418,16 @@ def answered_tool_batch(answers: Sequence[Message]) -> ToolBatch:
     )
 
 
+def _goal_start_refusal(function: ToolFunction, arguments: dict[str, Any], batch_size: int) -> str | None:
+    try:
+        validate_tool_arguments(function, arguments)
+    except InvalidToolArgumentsError as exc:
+        return str(exc)
+    if error := goal_start_error(arguments["goal"]):
+        return f"Invalid tool arguments: {error}"
+    return "Call start_goal alone." if batch_size != 1 else None
+
+
 def _refused(call_id: str, name: str, text: str, arguments: dict[str, Any] | None, *, counts: bool) -> RefusedCall:
     execution = ToolExecution(tool_call_id=call_id, tool_name=name, tool_args=arguments, is_error=True, result=text)
     return RefusedCall(
@@ -293,6 +435,25 @@ def _refused(call_id: str, name: str, text: str, arguments: dict[str, Any] | Non
         answer=failed_answer(call_id, name, text, tool_args=arguments),
         counts=counts,
     )
+
+
+def decline_planned_call(call: PlannedCall, reason: str) -> RefusedCall:
+    """Refuse an admitted call without dispatching it or leaving a decision to resume."""
+    execution = call.execution
+    return _refused(execution.tool_call_id, execution.tool_name, reason, execution.tool_args, counts=True)
+
+
+def skip_later_stages(planned: Sequence[PlannedCall], stage: int, reason: str) -> list[ToolExecution]:
+    """Mark strictly later calls as never dispatched and return their executions in call order."""
+    skipped = [call.execution for call in planned if call.stage > stage]
+    for execution in skipped:
+        execution.is_error = True
+        execution.counts_as_tool_failure = False
+        execution.requires_confirmation = False
+        execution.external_execution_required = False
+        execution.approval_type = None
+        execution.result = reason
+    return skipped
 
 
 def failed_answer(
@@ -360,60 +521,31 @@ async def _run_call(
 ) -> None:
     """Run one call, hand over its progress while it runs, record its outcome, and hand it over with its result."""
     execution = call.execution
-    context = run.call_context(execution.tool_call_id)
-    loop = asyncio.get_running_loop()
-    lock = threading.Lock()
-    latest: str | None = None
-    flush_scheduled = False
-    returned = False
-    last_flush = -math.inf
-
-    def flush() -> None:
-        nonlocal latest, flush_scheduled, last_flush
-        with lock:
-            text, latest, flush_scheduled = latest, None, False
-        last_flush = loop.time()
-        if text is not None:
-            # Output can print credentials; mask them as the call's result preview does.
-            emit(ToolProgress(execution.tool_call_id, shown_progress(text)))
-
-    def schedule_flush() -> None:
-        loop.call_later(max(0.0, last_flush + _PROGRESS_FLUSH_SECONDS - loop.time()), flush)
-
-    def report(text: str) -> None:
-        # Any thread may report, and a tool, such as untrusted worker code, may report far faster than anyone can
-        # watch: keep only the newest report and flush it at most as often as live frames go out.
-        nonlocal latest, flush_scheduled
-        with lock:
-            if returned:
-                return  # A thread that outlives the call cannot report for it.
-            latest = text
-            if flush_scheduled:
-                return
-            flush_scheduled = True
-        loop.call_soon_threadsafe(schedule_flush)
-
+    context = run.call_context(execution.tool_call_id, human_approved=execution.human_approved)
     read_only = call.function.is_read_only_call(execution.tool_args)
-    try:
+    async with display_progress(
+        lambda text: emit(ToolProgress(execution.tool_call_id, text)),
+        interval=_PROGRESS_FLUSH_SECONDS,
+    ) as report:
         with tool_progress_reporter(report), track_tool_output_writes(enabled=read_only) as output_writes:
             outcome = await execute_tool_call(call.function, execution.tool_args, context, middleware=middleware)
-    finally:
-        with lock:
-            returned = True
-        flush()  # The latest report lands before the result.
-    execution.read_only = read_only and not (
-        outcome.is_error or output_writes.started or outcome.saved_output is not None
-    )
-    execution.result = outcome.content
-    execution.is_error = outcome.is_error
-    execution.counts_as_tool_failure = outcome.counts_as_tool_failure
-    execution.stop_after_call = outcome.stop_after_call
-    emit((call, tool_result_message(execution, media=outcome)))
+        # Once execution returns, cancellation of the final display scan must not erase its outcome.
+        execution.read_only = read_only and not (
+            outcome.is_error or output_writes.started or outcome.saved_output is not None
+        )
+        execution.result = outcome.content
+        execution.is_error = outcome.is_error
+        if call.function.direct_only and is_goal_action(call.function) and not outcome.is_error:
+            execution.owner_run_option = call.function.owner_run_option
+        execution.counts_as_tool_failure = outcome.counts_as_tool_failure
+        execution.stop_after_call = outcome.stop_after_call
+        call.answer = tool_result_message(execution, media=outcome)
+    emit((call, call.answer))
 
 
 def tool_result_content(result: str | None, *, is_error: bool | None) -> str | None:
     """Return the content a tool message stores for a call's result: a success without text says so."""
-    return result if result or is_error else NO_OUTPUT_TEXT
+    return result if result or is_error else _NO_OUTPUT_TEXT
 
 
 def tool_result_message(execution: ToolExecution, media: ToolValue | None = None) -> Message:
@@ -436,6 +568,7 @@ def tool_result_message(execution: ToolExecution, media: ToolValue | None = None
         tool_args=execution.tool_args,
         tool_call_error=execution.is_error,
         stop_after_tool_call=execution.stop_after_call,
+        saved_tool_output=media.saved_output if isinstance(media, ToolOutcome) else None,
         images=images,
         audio=audio,
         videos=videos,
@@ -465,7 +598,7 @@ def media_follow_up(results: Sequence[Message]) -> Message | None:
 
 __all__ = [
     "MAX_CONSECUTIVE_TOOL_FAILURES",
-    "NO_OUTPUT_TEXT",
+    "NestedToolHost",
     "PlannedCall",
     "PreparedTools",
     "RefusedCall",
@@ -473,6 +606,7 @@ __all__ = [
     "answered_tool_batch",
     "count_tool_failures",
     "count_tool_refusals",
+    "decline_planned_call",
     "dispatch_tool_calls",
     "failed_answer",
     "failing_tool_stop_text",
@@ -480,6 +614,7 @@ __all__ = [
     "media_follow_up",
     "offered_toolkits",
     "plan_tool_batch",
+    "skip_later_stages",
     "sorted_specs",
     "tool_result_content",
     "tool_result_message",

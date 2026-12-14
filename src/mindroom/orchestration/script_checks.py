@@ -14,8 +14,6 @@ from typing import TYPE_CHECKING, Any, cast
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_agent_reply_in_room
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.logging_config import get_logger
-from mindroom.matrix.room_reconciliation import read_room_state
-from mindroom.message_target import MessageTarget
 from mindroom.reactive_triggers.models import ReactiveTriggerRecord, ScriptCheckCheckpoint, ScriptCheckSourceSpec
 from mindroom.reactive_triggers.monty_check import (
     MontyScriptCheckError,
@@ -25,10 +23,17 @@ from mindroom.reactive_triggers.monty_check import (
 from mindroom.reactive_triggers.script_check import (
     SCRIPT_CHECK_BOOTSTRAP_SOURCE,
     check_script_check_access,
-    is_owner_joined_in_state,
+    read_owner_joined,
+    sanitize_script_check_output_excerpt,
 )
+from mindroom.reactive_triggers.script_check_health import classify_script_check_error_code
 from mindroom.reactive_triggers.script_check_poller import ScriptCheckTickOutcome, ScriptCheckTickRunner
-from mindroom.script_runs.manager import ScriptRunManager, ScriptRunManagerError, ScriptRuntimeNotReadyError
+from mindroom.script_runs.manager import (
+    ScriptRunManager,
+    ScriptRunManagerError,
+    ScriptRuntimeNotReadyError,
+    workflow_placement,
+)
 from mindroom.script_runs.models import TERMINAL_SCRIPT_RUN_STATES, ScriptRunRecord, ScriptRunState
 from mindroom.script_runs.reasons import (
     MAX_RUNTIME_EXCEEDED,
@@ -37,19 +42,26 @@ from mindroom.script_runs.reasons import (
     RUNTIME_SHUTDOWN,
 )
 from mindroom.script_runs.store import ScriptRunNotFoundError, ScriptRunStoreError, mint_script_capability
+from mindroom.tool_system.runtime_context import with_derived_turn_restrictions
 from mindroom.tool_system.worker_routing import (
     ToolExecutionIdentity,
     parse_tool_execution_identity_payload,
     serialize_tool_execution_identity,
 )
+from mindroom.turn_restrictions import UNATTENDED_TURN_RESTRICTIONS
+from mindroom.workers.backend import WorkerStartTimeoutError, worker_startup_timeout_seconds
 
 if TYPE_CHECKING:
+    from typing import Literal
+
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.script_runs.broker import ScriptCheckTickSlot, ScriptToolBroker
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
+
+__all__ = ["build_script_check_tick_runner", "script_check_launch_timeout_seconds"]
 
 logger = get_logger(__name__)
 
@@ -60,6 +72,11 @@ _EXIT_GRACE_SECONDS = 2.0
 _EXIT_GRACE_POLL_SECONDS = 0.05
 _CLEANUP_TASK_TIMEOUT_SECONDS = 30.0
 _STOP_DRAIN_TIMEOUT_SECONDS = 5.0
+
+
+def script_check_launch_timeout_seconds(backend: object) -> float:
+    """Return the launch watchdog budget, including startup when placed on a worker backend."""
+    return _LAUNCH_TIMEOUT_SECONDS + (worker_startup_timeout_seconds(backend) or 0.0)
 
 
 def _is_clean_exit(final: ScriptRunRecord | None) -> bool:
@@ -84,6 +101,12 @@ async def _wait_for_launch_task(launch_task: asyncio.Task[ScriptRunRecord]) -> N
         logger.debug("script_check launch failed during cleanup", exc_info=True)
 
 
+def _consume_detached_launch_exception(task: asyncio.Task[ScriptRunRecord]) -> None:
+    if not task.cancelled() and (exc := task.exception()) is not None:
+        run_id = task.get_name().removeprefix("script_check_launch_")
+        logger.warning("script_check detached launch failed", run_id=run_id, exc_info=exc)
+
+
 async def _retire_and_prune(
     manager: ScriptRunManager,
     run_id: str,
@@ -91,9 +114,13 @@ async def _retire_and_prune(
     reason: str | None,
     launch_task: asyncio.Task[ScriptRunRecord] | None = None,
 ) -> None:
+    launch_consumed = False
+
     async def _run() -> None:
+        nonlocal launch_consumed
         if launch_task is not None:
             await _wait_for_launch_task(launch_task)
+            launch_consumed = True
         try:
             if reason is not None:
                 with contextlib.suppress(ScriptRunNotFoundError):
@@ -116,6 +143,23 @@ async def _retire_and_prune(
         if launch_task is not None:
             launch_task.cancel()
         raise
+    finally:
+        # A cancelled cleanup wait can leave the shielded launch running.
+        if launch_task is not None and not launch_consumed:
+            if launch_task.done():
+                _consume_detached_launch_exception(launch_task)
+            else:
+                launch_task.add_done_callback(_consume_detached_launch_exception)
+
+
+def _failed_tick(
+    code: str,
+    message: str | None,
+    *,
+    run_id: str,
+    status: Literal["error", "unauthorized"] = "error",
+) -> ScriptCheckTickOutcome:
+    return ScriptCheckTickOutcome(status=status, run_id=run_id, error_code=code, error_message=message)
 
 
 def _evaluate_outcome(
@@ -125,23 +169,37 @@ def _evaluate_outcome(
     *,
     timed_out: bool,
 ) -> ScriptCheckTickOutcome:
+    # Approval evaluation failures outrank guest errors; ordinary denials still veto a successful check.
     error_code = (
-        "approval_required"
-        if slot.approval_denied
-        else "tool_denied"
-        if slot.tool_denied
-        else "timeout"
+        "timeout"
         if timed_out or (final is not None and final.cancellation_reason == MAX_RUNTIME_EXCEEDED)
         else "process_exited_without_result"
         if not slot.submitted
-        else "script_error"
+        else "approval_evaluation_failed"
+        if slot.approval_evaluation_error is not None
+        else (slot.tool_error_code or classify_script_check_error_code(slot.error))
         if slot.error is not None
+        else "approval_required"
+        if slot.approval_denied
+        else "tool_denied"
+        if slot.tool_denied
         else None
         if _is_clean_exit(final)
         else "nonzero_exit"
     )
     if error_code is not None:
-        return ScriptCheckTickOutcome(status="error", run_id=run_id, error_code=error_code)
+        raw_error = slot.error
+        if error_code in {"approval_required", "tool_denied"}:
+            raw_error = raw_error or slot.denial_error
+        elif error_code == "approval_evaluation_failed":
+            raw_error = slot.approval_evaluation_error
+        elif error_code == "timeout":
+            raw_error = raw_error or "Script check exceeded its time limit."
+        elif error_code in {"process_exited_without_result", "nonzero_exit"} and final is not None:
+            # Nonzero exits may record an exact copy of the worker output as the error.
+            distinct_error = final.error if final.error and final.error != final.output else None
+            raw_error = raw_error or distinct_error or sanitize_script_check_output_excerpt(final.output)
+        return _failed_tick(error_code, raw_error, run_id=run_id)
     return ScriptCheckTickOutcome(
         status="ok",
         run_id=run_id,
@@ -257,26 +315,15 @@ class _ScriptCheckRunner:
         agent_bot: AgentBot,
         run_id: str,
     ) -> ToolRuntimeContext | ScriptCheckTickOutcome:
-        assert identity.room_id is not None
-        assert identity.session_id is not None
-        target = MessageTarget(
-            room_id=identity.room_id,
-            source_thread_id=identity.thread_id,
-            resolved_thread_id=identity.resolved_thread_id,
-            reply_to_event_id=None,
-            session_id=identity.session_id,
-        )
-        context = agent_bot.tool_runtime_support.build_context(
-            target,
-            user_id=identity.requester_id,
-            agent_name=identity.agent_name,
+        context = agent_bot.tool_runtime_support.context_for_identity(
+            identity,
             correlation_id=f"script-check:{rule.trigger_id}:{run_id}",
         )
         if context is None:
             return ScriptCheckTickOutcome(status="deferred", error_code="runtime_unavailable")
         if context.execution_identity.resolved_thread_id != identity.resolved_thread_id:
             return ScriptCheckTickOutcome(status="unauthorized", error_code="identity_mismatch")
-        return context
+        return with_derived_turn_restrictions(context, UNATTENDED_TURN_RESTRICTIONS)
 
     async def _check_room_access(
         self,
@@ -285,21 +332,21 @@ class _ScriptCheckRunner:
         agent_bot: AgentBot,
         config: Config,
     ) -> ScriptCheckTickOutcome | None:
-        rooms = getattr(agent_bot.client, "rooms", None) if agent_bot.client is not None else None
+        client = agent_bot.client
+        rooms = getattr(client, "rooms", None) if client is not None else None
         observed_room = rooms.get(source_spec.room_id) if isinstance(rooms, Mapping) else None
-        room_state = (
-            None
-            if observed_room is None or agent_bot.client is None
-            else await read_room_state(agent_bot.client, source_spec.room_id)
-        )
-        if room_state is None:
+        if observed_room is None or client is None:
             return ScriptCheckTickOutcome(status="deferred", error_code="source_room_state_unreadable")
-        if not is_owner_joined_in_state(
-            room_state,
+        joined = await read_owner_joined(
+            client,
+            source_spec.room_id,
             owner_user_id=rule.owner_user_id,
             config=config,
             runtime_paths=self.runtime_paths,
-        ):
+        )
+        if joined is None:
+            return ScriptCheckTickOutcome(status="deferred", error_code="source_room_state_unreadable")
+        if not joined:
             return ScriptCheckTickOutcome(status="unauthorized", error_code="source_room_not_joined")
         try:
             allowed = is_sender_allowed_for_agent_reply_in_room(
@@ -336,7 +383,7 @@ class _ScriptCheckRunner:
             owner_user_id=rule.owner_user_id,
             require_placement=source_spec.requires_placement,
         ):
-            return ScriptCheckTickOutcome(status="unauthorized", error_code=failure.code)
+            return _failed_tick(failure.code, failure.message, run_id=run_id, status="unauthorized")
         manager, agent_bot = self.manager_provider(), self.bots().get(source_spec.agent)
         if manager is None or not (agent_bot and agent_bot.running and agent_bot.client):
             return ScriptCheckTickOutcome(status="deferred", error_code="runtime_unavailable")
@@ -353,15 +400,16 @@ class _ScriptCheckRunner:
     ) -> ScriptCheckTickOutcome:
         run_id = run.run_id
         if hashlib.sha256(slot.source.encode("utf-8")).hexdigest() != run.source_digest:
-            return ScriptCheckTickOutcome(status="error", run_id=run_id, error_code="script_error")
+            return _failed_tick("script_error", "script_check source digest mismatch.", run_id=run_id)
         try:
             await run_coroutine_until_complete(asyncio.to_thread(manager.store.create_run, run))
             try:
                 output = await run_monty_script_check(run, slot.source, slot.initial_state, self.broker)
-            except MontyScriptCheckUnavailableError:
-                return ScriptCheckTickOutcome(status="error", run_id=run_id, error_code="monty_unavailable")
+            except MontyScriptCheckUnavailableError as exc:
+                return _failed_tick("monty_unavailable", str(exc), run_id=run_id)
             except MontyScriptCheckError as exc:
                 slot.error = str(exc)
+                slot.tool_error_code = exc.tool_error_code
             else:
                 slot.result = output["result"]
                 slot.state = cast("dict[str, object]", output["state"])
@@ -392,6 +440,11 @@ class _ScriptCheckRunner:
         *,
         timeout_seconds: int,
     ) -> ScriptCheckTickOutcome | None:
+        backend = manager.worker_backend
+        if backend is not None and workflow_placement(context.config, context.runtime_paths) != "worker":
+            backend = None
+        launch_timeout = script_check_launch_timeout_seconds(backend)
+        # The process manager persists the rebuilt context's derived restrictions.
         launch_task: asyncio.Task[ScriptRunRecord] = asyncio.create_task(
             manager.run(
                 context,
@@ -403,21 +456,21 @@ class _ScriptCheckRunner:
             name=f"script_check_launch_{run_id}",
         )
         try:
-            done, _ = await asyncio.wait({launch_task}, timeout=_LAUNCH_TIMEOUT_SECONDS)
+            done, _ = await asyncio.wait({launch_task}, timeout=launch_timeout)
         except asyncio.CancelledError:
             await self._revoke_and_cleanup(manager, run_id, reason=RUNTIME_SHUTDOWN, launch_task=launch_task)
             raise
         if not done:
             await self._revoke_and_cleanup(manager, run_id, reason=MAX_RUNTIME_EXCEEDED, launch_task=launch_task)
-            return ScriptCheckTickOutcome(status="error", run_id=run_id, error_code="launch_timeout")
+            return _failed_tick("launch_timeout", "Script check worker launch timed out.", run_id=run_id)
         try:
             await launch_task
         except ScriptRuntimeNotReadyError:
             return ScriptCheckTickOutcome(status="deferred", run_id=run_id, error_code="runtime_unavailable")
         except ScriptRunManagerError as exc:
-            logger.warning("script_check launch failed", trigger_id=rule.trigger_id, run_id=run_id, error=str(exc))
             await self._revoke_and_cleanup(manager, run_id, reason=OWNER_CANCELLATION)
-            return ScriptCheckTickOutcome(status="error", run_id=run_id, error_code="launch_failed")
+            code = "launch_timeout" if isinstance(exc.__cause__, WorkerStartTimeoutError) else "launch_failed"
+            return _failed_tick(code, str(exc), run_id=run_id)
         return None
 
     async def _wait_for_tick(
@@ -453,13 +506,25 @@ class _ScriptCheckRunner:
     ) -> ScriptCheckTickOutcome:
         run_id = f"script-{uuid.uuid4().hex}"
         timeout_seconds = config.triggers.script_check_timeout_seconds
+        prepare_timeout_seconds = min(_PREPARE_TIMEOUT_SECONDS, float(timeout_seconds))
         try:
             prepared = await asyncio.wait_for(
                 self._prepare(rule, checkpoint, config, run_id),
-                timeout=min(_PREPARE_TIMEOUT_SECONDS, float(timeout_seconds)),
+                timeout=prepare_timeout_seconds,
             )
         except TimeoutError:
-            return ScriptCheckTickOutcome(status="error", run_id=run_id, error_code="timeout")
+            logger.warning(
+                "script_check preparation timed out",
+                trigger_id=rule.trigger_id,
+                run_id=run_id,
+                timeout_seconds=prepare_timeout_seconds,
+            )
+            return ScriptCheckTickOutcome(
+                status="deferred",
+                run_id=run_id,
+                error_code="prepare_timeout",
+                error_message="Script check preparation timed out.",
+            )
         if isinstance(prepared, ScriptCheckTickOutcome):
             return prepared
         manager, context, source_spec = prepared
@@ -485,6 +550,7 @@ class _ScriptCheckRunner:
                         script_check_rule_uid=rule.rule_uid,
                         max_runtime_seconds=timeout_seconds,
                         runtime="monty",
+                        turn_restrictions=context.turn_restrictions,
                     ),
                     slot,
                 )

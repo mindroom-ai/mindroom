@@ -18,13 +18,9 @@ from mindroom.background_tasks import create_background_task
 from mindroom.bot_runtime_view import RunPhase
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.entity_resolution import prepared_entity_names_by_user_id
-from mindroom.hooks import (
-    EVENT_ROOM_MEMBER_JOINED,
-    EVENT_ROOM_MEMBER_LEFT,
-    RoomMemberJoinedContext,
-    RoomMemberLeftContext,
-    emit,
-)
+from mindroom.hooks.context import RoomMemberJoinedContext, RoomMemberLeftContext
+from mindroom.hooks.execution import emit
+from mindroom.hooks.types import EVENT_ROOM_MEMBER_JOINED, EVENT_ROOM_MEMBER_LEFT
 from mindroom.matrix.event_types import MINDROOM_ACCOUNTS_EVENT_TYPE
 from mindroom.matrix.room_accounts import reconcile_room_accounts, reconcile_room_router_binding
 from mindroom.matrix.room_member_joins import (
@@ -46,10 +42,23 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.bot_room_lifecycle import BotRoomLifecycle
     from mindroom.bot_runtime_view import BotRuntimeView
-    from mindroom.event_journal import PrincipalStore
-    from mindroom.hooks import HookContextSupport
+    from mindroom.event_journal.store import PrincipalStore
+    from mindroom.hooks.context import HookContextSupport
     from mindroom.personal_room_lifecycle import PersonalRoomLifecycle
     from mindroom.runtime_protocols import OrchestratorRuntime
+
+__all__ = [
+    "StewardDuties",
+    "StewardDutiesDeps",
+    "moderator_rights_message",
+    "put_room_state_as_steward",
+    "reconcile_held_room_states",
+    "republish_thread_mode_as_steward",
+    "room_state_response_as_steward",
+    "runs_room_hooks",
+    "setting_write_failure_message",
+    "steward_may_write_state",
+]
 
 
 def moderator_rights_message(feature: str) -> str:

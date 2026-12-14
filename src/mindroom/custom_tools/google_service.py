@@ -27,6 +27,15 @@ if TYPE_CHECKING:
     from mindroom.credentials.manager import CredentialsManager
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
+__all__ = [
+    "GoogleApiToolkit",
+    "GoogleCloudToolkit",
+    "filter_google_tools",
+    "google_http_error_result",
+    "matches_google_function",
+    "visible_google_function_map",
+]
+
 logger = get_logger(__name__)
 
 _ClientT = TypeVar("_ClientT")
@@ -242,6 +251,8 @@ class _GoogleOAuthToolkit(ScopedOAuthClientMixin, _ThreadLocalGoogleServiceMixin
     """Google toolkit with scoped OAuth credentials and optional service-account fallback."""
 
     _require_delegated_user_for_service_account: ClassVar[bool] = False
+    # These entrypoints call _ensure_structured_auth themselves after validating arguments.
+    _oauth_validate_before_auth: ClassVar[tuple[str, ...]] = ()
 
     def __init__(
         self,
@@ -286,7 +297,10 @@ class _GoogleOAuthToolkit(ScopedOAuthClientMixin, _ThreadLocalGoogleServiceMixin
     def _wrap_oauth_function_entrypoints(self) -> None:
         """Route each of the toolkit's functions, and a direct call of its method, through the OAuth call policy."""
         for name, function in tuple(self.functions.items()):
-            self.functions[name] = self._oauth_entrypoint(function)
+            self.functions[name] = self._oauth_entrypoint(
+                function,
+                authenticate=name not in self._oauth_validate_before_auth,
+            )
             setattr(self, name, self.functions[name])
 
     def _service_account_scopes(self) -> tuple[str, ...]:

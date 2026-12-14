@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.agent_loop.helper import complete_prompt
 from mindroom.helper_usage import record_system_usage
+from mindroom.llm.provider import RequestOverrides
 from mindroom.providers import registry as provider_registry
 
 if TYPE_CHECKING:
@@ -15,6 +16,8 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+
+__all__ = ["chunk_contexts"]
 
 #: Model calls one file keeps in flight.
 _CONCURRENCY = 8
@@ -52,7 +55,7 @@ async def chunk_contexts(
     chunks: Sequence[str],
 ) -> list[str]:
     """Return one short context per chunk of one document, in order; the first failed model call raises."""
-    provider = provider_registry.build_model_provider(config, runtime_paths, model_name)
+    provider = await provider_registry.abuild_model_provider(config, runtime_paths, model_name, purpose="memory")
     document = "\n".join(chunks)
     starts = [0, *accumulate(len(chunk) + 1 for chunk in chunks[:-1])]
     slots = asyncio.Semaphore(_CONCURRENCY)
@@ -66,6 +69,7 @@ async def chunk_contexts(
                 provider,
                 _PROMPT.format(chunk=chunk),
                 instructions=(_DOCUMENT.format(document=window),),
+                overrides=RequestOverrides(prompt_cache_ttl="5m"),
             )
         await record_system_usage(response.usage, runtime_paths=runtime_paths, kind="knowledge_chunk_context")
         return str(response.content).strip()

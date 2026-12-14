@@ -19,6 +19,8 @@ from mindroom.tool_system.declarations import (
 from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tools.native_helpers import reject_unexpected_args
 
+__all__ = ["oxylabs_tools"]
+
 logger = get_logger(__name__)
 
 _MAX_DOMAIN_CODE_LEN = 10

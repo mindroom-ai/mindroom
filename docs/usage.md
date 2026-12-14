@@ -49,14 +49,16 @@ Helper work adds tokens without adding runs, including retries and rejected outp
 | `memory_auto_flush` | Background memory auto-flush extraction |
 | `memory_extraction` | Mem0 memory extraction from conversations, the `memory` tool, and voice-call transcripts, when its LLM provider reports tokens; a team's conversation memory is reported under `system:internal` |
 | `claude_agent` | Each Claude Code turn run by the `claude_agent` tool, for its main conversation's responses but not the subagents it starts or requests Claude Code makes for itself, such as compaction summaries and session titles; it appears in totals but not in request rows |
-| `skill_learning` | Automatic [skill reviews](skills.md) |
+| `skill_learning` | Automatic [skill reviews](skills.md#automatic-skill-learning) and [skill compaction](skills.md#compacting-learned-skills); CLI skill compaction, including dry runs, is reported under `system:internal` |
 | `knowledge_graph` | Fact extraction for the [knowledge graph](knowledge-graph.md) |
 | `listening` | Silent turns of a [listening agent](configuration/agents.md#listening), which no requester asked for |
 | `realtime_voice` | Speech-model tokens of a realtime voice call, one request per response |
-| `routing`, `room_topic`, `team_mode`, `thread_summary`, `voice_dictation`, `voice_normalization`, `voice_transcription`, `call_transcript` | Internal AI work, reported under the entity `system:internal`; `voice_dictation` is streaming composer dictation, and `call_transcript` is the speech-to-text and notes of transcribed calls between people |
+| `composer_edit` | In-composer text editing, reported under `system:internal` and attributed to the signed-in requester |
+| `routing`, `room_topic`, `team_mode`, `thread_summary`, `voice_dictation`, `voice_normalization`, `voice_transcription`, `call_transcript` | Internal AI work, reported under `system:internal` without a human requester; `voice_dictation` is streaming composer dictation, and `call_transcript` is the speech-to-text and notes of transcribed calls between people |
 
 Helpers are attributed to the conversation and requester that triggered them, and stay unattributed when no requester is known.
-`system:internal` usage has no human requester, appears only in organization reports, and transcription is counted only when the provider reports tokens.
+`system:internal` usage appears only in organization reports and normally has no human requester; `composer_edit` is attributed to the signed-in requester.
+Transcription is counted only when the provider reports tokens.
 Embedding calls and calls to separately configured judgment backends, such as participation or mid-turn judges, are not counted.
 
 **Requesters.** Usage is grouped by canonical Matrix user ID, with known aliases combined; `user_id: null` holds unattributed usage.
@@ -73,6 +75,10 @@ Because of these gaps, model, user, and daily rows do not necessarily sum to the
 Totals support cost estimates, but provider-specific charging rules and calls outside retained storage are not captured.
 
 ## Reply Cost
+
+<video controls playsinline preload="metadata" aria-label="The Reply details panel shows a reply's model, tokens, and cost, then the thread's model is switched" style="width: 100%" poster="https://github.com/user-attachments/assets/5aeea956-92af-4bb6-aa9a-9cd8da1820d6">
+  <source src="https://github.com/user-attachments/assets/f0eb0ba5-78cc-46c8-a3b6-c2534fdcbb9d" type="video/mp4">
+</video>
 
 With [prices](configuration/models.md#model-config-fields) set on a model, each agent or team reply that uses it records its cost in USD, priced the same way as [budget spend](budgets.md#how-spend-is-counted).
 In MindRoom Chat, open **Reply details** from a reply's ⓘ button or message menu to see its cost and the conversation's cost up to that reply.

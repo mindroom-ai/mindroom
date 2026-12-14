@@ -37,6 +37,16 @@ from mindroom.workers.protocol import WorkerFailure, WorkerRoute
 if TYPE_CHECKING:
     from collections.abc import Collection
 
+__all__ = [
+    "RunningService",
+    "close_worker_services",
+    "ensure_service",
+    "router",
+    "running_service",
+    "stop_service",
+    "worker_services",
+]
+
 logger = get_logger(__name__)
 router = APIRouter(
     prefix="/api/sandbox-runner/plugin-services",
@@ -203,7 +213,8 @@ async def close_worker_services(app: FastAPI) -> None:
 def _free_loopback_port(reserved: Collection[int] = ()) -> int:
     """Return a free, unreserved loopback port, preferring ports outside the kernel's local port range."""
     low, high = map(int, _LOCAL_PORT_RANGE.read_text().split())
-    candidates = [port for port in _SERVICE_PORTS if not low <= port <= high and port not in reserved]
+    ports = _SERVICE_PORTS
+    candidates = [port for port in ports if not low <= port <= high and port not in reserved]
     # Spread choices across independent runners that share a network namespace.
     for port in random.sample(candidates, len(candidates)):
         with socket.socket() as probe, suppress(OSError):
@@ -212,7 +223,7 @@ def _free_loopback_port(reserved: Collection[int] = ()) -> int:
     logger.warning(
         "No worker service port is free outside the kernel's local port range, so the kernel picks one,"
         " which another socket can take before the service binds it",
-        service_ports=f"{_SERVICE_PORTS.start}-{_SERVICE_PORTS.stop - 1}",
+        service_ports=f"{ports.start}-{ports.stop - 1}" if isinstance(ports, range) else str(list(ports)),
         local_port_range=f"{low}-{high}",
     )
     # Keep rejected probes bound so the kernel cannot return the same reserved port twice.

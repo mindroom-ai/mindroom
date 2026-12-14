@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -10,13 +11,15 @@ import jwt
 import pytest
 from fastapi.testclient import TestClient
 
-from mindroom.api import config_lifecycle, main
+from mindroom.api import main
+from mindroom.api.app_state import app_state
 from mindroom.config.main import Config
 from mindroom.config.personal_agents import PersonalAgentRoster, personal_agent_roster_path
 from mindroom.contacts import flow
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, read_contacts, update_contacts
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.personal_room_store import PersonalRoomRecord, personal_room_record_path, write_personal_room
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from tests.api.conftest import (
     publish_api_payload,
     trusted_upstream_env,
@@ -25,8 +28,9 @@ from tests.api.conftest import (
     trusted_upstream_jwt_key,
 )
 from tests.api.test_oauth_api import _runtime_paths
-from tests.conftest import make_conversation_reader_mock, make_latest_thread_event_id_mock, make_matrix_client_mock
 from tests.runtime_fakes import bind_test_embedded_runtime, ready_runtime
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_matrix_client_mock
+from tests.support.delivery import make_latest_thread_event_id_mock
 from tests.test_generated_agents import _personal
 
 if TYPE_CHECKING:
@@ -172,6 +176,19 @@ def test_listing_shows_only_the_viewers_contacts_and_their_side(portal: dict[str
     assert (agent["configured_rules"], agent["judged"]) == (["Never share keys."], False)
 
 
+@pytest.mark.parametrize(("alias", "judged"), [(None, True), ("contact-review", True), ("disabled", False)])
+def test_listing_reports_resolved_contact_judgment(portal: dict[str, Any], alias: str | None, *, judged: bool) -> None:
+    """The flag includes an inherited default backend and excludes an explicit disable."""
+    payload = deepcopy(PAYLOAD)
+    payload["judgments"] = {name: {"provider": "typesafe"} for name in ("default", "contact-review")}
+    payload["personal_agents"]["mind"]["agent"]["contacts"]["judgment"] = alias
+    publish_api_payload(main.app, payload)
+
+    [agent] = _get(portal, "alice")["agents"]
+    assert agent["agent_name"] == "mind_alice"
+    assert agent["judged"] is judged
+
+
 def test_a_bridge_alias_sees_its_canonical_owners_contacts(portal: dict[str, Any]) -> None:
     """Signed in through a bridge alias, Bob sees his contacts and the Contacts link, and acts on them as himself."""
     _seed(portal["paths"], _contact("ab", _agent("mind_alice", ALICE), _agent("mind_bob", BOB), status="active"))
@@ -307,7 +324,7 @@ def test_another_owners_contact_is_not_found(portal: dict[str, Any]) -> None:
 def test_changes_that_move_agents_are_refused_while_agents_restart(portal: dict[str, Any], action: str) -> None:
     """While a reload swaps the agents, accepting, declining, and removing are refused and nothing changes."""
     _seed(portal["paths"], _contact("ab", _agent("mind_alice", ALICE), _agent("mind_bob", BOB)))
-    gate = config_lifecycle.app_state(main.app).runtime.response_admission_gate
+    gate = app_state(main.app).runtime.response_admission_gate
     gate.close()
     try:
         response = _post(portal, "bob", f"ab/{action}")
@@ -321,7 +338,7 @@ def test_changes_that_move_agents_are_refused_while_agents_restart(portal: dict[
 def test_updating_needs_no_agents_so_it_works_while_they_restart(portal: dict[str, Any]) -> None:
     """Changing rules only writes the store, so a reload in progress does not refuse it."""
     _seed(portal["paths"], _contact("ab", _agent("mind_alice", ALICE), _agent("mind_bob", BOB), status="active"))
-    gate = config_lifecycle.app_state(main.app).runtime.response_admission_gate
+    gate = app_state(main.app).runtime.response_admission_gate
     gate.close()
     try:
         response = _post(portal, "bob", "ab/update", {"rules": "Only dinner."})
@@ -337,7 +354,7 @@ def test_changes_give_back_their_response_slot_whether_they_succeed_or_are_refus
         _contact("ab", _agent("mind_alice", ALICE), _agent("mind_bob", BOB)),
         _contact("bc", _agent("mind_bob", BOB), _agent("mind_carol", CAROL)),
     )
-    gate = config_lifecycle.app_state(main.app).runtime.response_admission_gate
+    gate = app_state(main.app).runtime.response_admission_gate
     with patch("mindroom.contacts.flow.send_message_result", new=AsyncMock(return_value=None)):
         assert _post(portal, "bob", "ab/decline").status_code == 200
     assert gate.in_flight_response_count == 0
@@ -366,7 +383,7 @@ def test_accepting_acts_as_the_signed_in_owner_with_the_runtimes_bots(portal: di
         BOB,
         None,
         "ab",
-        {"rules": "Be brief.", "tools": ["calculator"]},
+        {"rules": "Be brief.", "tools": ["calculator"], "provenance": SYSTEM_OUTPUT},
     )
     assert actor.agent_bot("mind_bob") is portal["bots"]["mind_bob"]
 

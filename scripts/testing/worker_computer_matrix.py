@@ -42,6 +42,8 @@ def create_matrix_fixture(output: Path, image: str) -> dict[str, Any]:
             "TUWUNEL_YES_I_AM_VERY_VERY_SURE_I_WANT_AN_OPEN_REGISTRATION_SERVER_PRONE_TO_ABUSE=true",
             "--env",
             "TUWUNEL_CREATE_ADMIN_ROOM=true",
+            "--env",
+            "TUWUNEL_MINDROOM_OPENID_AUDIENCE=true",
             image_id,
         ],
         text=True,

@@ -10,6 +10,7 @@ from rich.markup import escape
 
 from mindroom import constants
 from mindroom.cli.env_file import format_env_assignment
+from mindroom.matrix_identifiers import valid_matrix_server_name
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -17,6 +18,18 @@ if TYPE_CHECKING:
 
     from mindroom.cli.setup_wizard import WizardIO
     from mindroom.constants import RuntimePaths
+
+__all__ = [
+    "MatrixServerPreset",
+    "StarterMatrixSelection",
+    "custom_matrix_env_updates",
+    "ensure_kept_env_compatible",
+    "hosted_matrix_selection",
+    "is_self_hosted_placeholder",
+    "render_matrix_env_block",
+    "resolve_interactive_matrix_server",
+    "unconfigured_self_hosted_matrix_selection",
+]
 
 MatrixServerPreset = Literal["self-hosted", "mindroom.chat"]
 _MatrixAuthMethod = Literal["token", "shared_secret", "open", "provisioning"]
@@ -131,8 +144,6 @@ def _homeserver_host(homeserver_url: str) -> str:
 
 def _parse_matrix_server_input(raw: str) -> _ParsedMatrixServerInput | None:
     """Normalize a bare server name (`example.com` or `example.org:8448`) or explicit `http(s)://` URL."""
-    from mindroom.matrix.identity import valid_matrix_server_name  # noqa: PLC0415  # lazy: keeps CLI startup slim
-
     cleaned = raw.strip()
     is_bare, domain = "://" not in cleaned, cleaned.rstrip("/")
     bad_chars = any(c.isspace() for c in cleaned) or any(b in cleaned for b in ("${", "@", "\\"))
@@ -261,8 +272,6 @@ def _prompt_matrix_url(message: str, *, default: str = "", io: WizardIO) -> _Par
 
 
 def _prompt_server_name(default_name: str, *, io: WizardIO) -> str:
-    from mindroom.matrix.identity import valid_matrix_server_name  # noqa: PLC0415  # lazy: keeps CLI startup slim
-
     while True:
         candidate = io.text("Matrix server name (domain in @user:domain)", default=default_name).strip() or default_name
         if "${" not in candidate and valid_matrix_server_name(candidate):
@@ -336,8 +345,6 @@ def _resolve_server_name(
 ) -> str:
     if probe.discovered_via_well_known and parsed.server_name != _homeserver_host(probe.homeserver):
         return parsed.server_name
-    from mindroom.matrix.identity import valid_matrix_server_name  # noqa: PLC0415  # lazy: keeps CLI startup slim
-
     existing_sn = (runtime_paths.env_value("MATRIX_SERVER_NAME") or "").strip()
     reuse = existing_parsed is not None and parsed.url == existing_parsed.url and valid_matrix_server_name(existing_sn)
     return _prompt_server_name(existing_sn if reuse else parsed.server_name, io=io)

@@ -38,6 +38,25 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.identity import MatrixID
 
+__all__ = [
+    "ReplyMembershipPendingError",
+    "ResponderCandidatePermissions",
+    "accessed_entities",
+    "addressable_responder_names",
+    "administrators_pass_access",
+    "classify_responder_candidates_from_cached_room",
+    "configured_responder_entities_for_room",
+    "filter_responders_by_sender_permissions",
+    "get_available_responders_in_room",
+    "is_requester_joined_to_room",
+    "is_sender_allowed_for_agent_credential_management",
+    "is_sender_allowed_for_agent_oauth_connection",
+    "is_sender_allowed_for_agent_reply_in_room",
+    "is_sender_allowed_for_entity_replies_in_room",
+    "is_sender_allowed_for_responder",
+    "responder_candidate_entities_from_cached_room",
+    "responder_candidate_entities_with_membership_refresh",
+]
 
 logger = get_logger(__name__)
 
@@ -156,6 +175,18 @@ def administrators_pass_access(config: Config, entity_name: str) -> bool:
     """
     members = config.teams[entity_name].agents if entity_name in config.teams else [entity_name]
     return all(config.generated_agent(member) is None for member in members)
+
+
+def accessed_entities(config: Config, recipient: str, actor: str) -> set[str]:
+    """Return the entities the requester must still reach: a configured team's access grants its exact members.
+
+    *recipient* is the bot that answers, and *actor* the agent that acts through it. An ordinary agent's bot is
+    no grant for another agent, so both are asked for.
+    """
+    team = config.teams.get(recipient)
+    if team is not None and actor in team.agents:
+        return {recipient}
+    return {recipient, actor}
 
 
 def is_sender_allowed_for_agent_reply_in_room(
@@ -349,41 +380,6 @@ def get_available_responders_in_room(
     return _available_responders_from_member_ids(cached_joined_member_ids(room), config, runtime_paths)
 
 
-def _get_available_responders_for_sender(
-    room: nio.MatrixRoom,
-    sender_id: str,
-    config: Config,
-    runtime_paths: RuntimePaths,
-    membership_index: AgentReplyMembershipIndex,
-) -> list[MatrixID]:
-    """Return room responders that may reply to *sender_id*."""
-    return filter_responders_by_sender_permissions(
-        get_available_responders_in_room(room, config, runtime_paths),
-        sender_id,
-        config,
-        runtime_paths,
-        membership_index,
-        room.room_id,
-    )
-
-
-async def _get_available_responders_for_sender_authoritative(
-    client: nio.AsyncClient,
-    room: nio.MatrixRoom,
-    sender_id: str,
-    config: Config,
-    runtime_paths: RuntimePaths,
-    membership_index: AgentReplyMembershipIndex,
-) -> list[MatrixID]:
-    """Return sender-visible room responders, refreshing membership while the cache is unsynced.
-
-    A failed refresh leaves the cached members untouched, so the same
-    cache-backed resolution serves both outcomes.
-    """
-    await ensure_room_membership_synced(client, room, sender_id=sender_id)
-    return _get_available_responders_for_sender(room, sender_id, config, runtime_paths, membership_index)
-
-
 async def is_requester_joined_to_room(
     client: nio.AsyncClient,
     room: nio.MatrixRoom,
@@ -422,9 +418,13 @@ def classify_responder_candidates_from_cached_room(
     A proven grant remains usable when an ad-hoc member snapshot is partial.
     """
     responders = configured_responder_entities_for_room(room, config, runtime_paths)
-    discovery_complete = responders is not None or room_membership_is_complete(room)
+    complete = room_membership_is_complete(room)
+    discovery_complete = responders is not None or complete
     if responders is None:
         responders = get_available_responders_in_room(room, config, runtime_paths)
+    elif complete:
+        joined = cached_joined_member_ids(room)
+        responders = [responder for responder in responders if responder.full_id in joined]
     registry = entity_identity_registry(config, runtime_paths)
     allowed: list[MatrixID] = []
     pending: list[MatrixID] = []
@@ -439,6 +439,7 @@ def classify_responder_candidates_from_cached_room(
             config,
             runtime_paths,
             membership_index,
+            observed_room=room,
         )
         if decision is _ReplyAuthorizationDecision.ALLOWED:
             allowed.append(responder)
@@ -494,21 +495,6 @@ async def responder_candidate_entities_with_membership_refresh(
     membership_index: AgentReplyMembershipIndex,
 ) -> list[MatrixID]:
     """Return candidates, refreshing unsynced ad-hoc room membership when possible."""
-    configured_entities = configured_responder_entities_for_room(room, config, runtime_paths)
-    if configured_entities is not None:
-        return filter_responders_by_sender_permissions(
-            configured_entities,
-            sender_id,
-            config,
-            runtime_paths,
-            membership_index,
-            room.room_id,
-        )
-    return await _get_available_responders_for_sender_authoritative(
-        client,
-        room,
-        sender_id,
-        config,
-        runtime_paths,
-        membership_index,
-    )
+    if configured_responder_entities_for_room(room, config, runtime_paths) is None:
+        await ensure_room_membership_synced(client, room, sender_id=sender_id)
+    return responder_candidate_entities_from_cached_room(room, sender_id, config, runtime_paths, membership_index)

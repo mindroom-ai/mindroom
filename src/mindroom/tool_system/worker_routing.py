@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 from urllib.parse import quote
 
+from mindroom.constants import AGENT_NAME_PATTERN, DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX, normalize_worker_dir_part
 from mindroom.workers.models import SCRIPT_RESOURCE_PROFILE_NAMES, WorkerSandboxConfig
 from mindroom.workers.placements import DedicatedWorkerPlacement
 
@@ -20,9 +21,65 @@ if TYPE_CHECKING:
     from mindroom.agent_policy import ResolvedAgentPolicy
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "SHARED_DIRECTORIES_DIRNAME",
+    "WORKER_CREDENTIALS_DIRNAME",
+    "WORKER_SHARED_CREDENTIALS_DIRNAME",
+    "ExecutionChannel",
+    "ResolvedWorkerKeyScope",
+    "ResolvedWorkerTarget",
+    "SerializedToolExecutionIdentity",
+    "ToolExecutionIdentity",
+    "WorkerScope",
+    "agent_scope_root_path",
+    "agent_workspace_relative_path",
+    "agent_workspace_root_path",
+    "bind_detached_execution_identity",
+    "build_agent_toolkit_worker_target",
+    "build_requester_execution_identity",
+    "build_tool_execution_identity",
+    "build_worker_target_from_runtime_env",
+    "detached_execution_identity",
+    "dump_worker_target",
+    "durable_conversation_scope",
+    "execution_channel",
+    "is_headless_session_id",
+    "load_worker_target",
+    "named_worker_key",
+    "normal_worker_key",
+    "normalize_worker_key_part",
+    "parse_tool_execution_identity_payload",
+    "pinned_worker_kind",
+    "pinned_worker_state_scope_key",
+    "private_instance_scope_root_path",
+    "private_instances_root_path",
+    "private_root_name",
+    "requires_explicit_private_agent_visibility",
+    "resolve_agent_owned_path",
+    "resolve_unscoped_worker_key",
+    "resolve_worker_key",
+    "resolve_worker_target",
+    "resolved_worker_key_scope",
+    "runtime_tenant_id",
+    "serialize_tool_execution_identity",
+    "shared_storage_root",
+    "subagent_worker_key",
+    "supports_tool_name_for_worker_scope",
+    "unsupported_shared_only_integration_message",
+    "unsupported_shared_only_integration_names",
+    "visible_workspace_roots",
+    "worker_dir_name",
+    "worker_id_for_key",
+    "worker_key_agent_name",
+    "worker_log_id",
+    "worker_root_path",
+    "worker_scope_allows_shared_only_integrations",
+    "written_by_other_workers",
+]
+
 WorkerScope = Literal["shared", "user", "user_agent"]
 ResolvedWorkerKeyScope = Literal["shared", "user", "user_agent", "unscoped"]
-_ExecutionChannel = Literal["matrix", "openai_compat", "headless", "mcp"]
+ExecutionChannel = Literal["matrix", "openai_compat", "headless", "mcp"]
 
 _WORKER_DIRNAME_MAX_PREFIX_LENGTH = 80
 _DEFAULT_WORKER_NAME_PREFIX = "mindroom-worker"
@@ -47,7 +104,7 @@ _PIN_PATTERN = re.compile(rf"(?P<kind>{'|'.join(get_args(_PinnedWorkerKind))})=[
 class ToolExecutionIdentity:
     """Serializable execution identity used for worker resolution."""
 
-    channel: _ExecutionChannel
+    channel: ExecutionChannel
     agent_name: str
     requester_id: str | None
     room_id: str | None
@@ -64,6 +121,16 @@ class ToolExecutionIdentity:
         return self.transport_agent_name or self.agent_name
 
 
+def execution_channel(identity: ToolExecutionIdentity | None) -> ExecutionChannel:
+    """Return the channel, using the Matrix defaults for a build without an identity."""
+    return identity.channel if identity is not None else "matrix"
+
+
+def is_headless_session_id(value: object) -> bool:
+    """Whether this is a durable headless conversation identifier."""
+    return isinstance(value, str) and re.fullmatch(r"headless:[0-9a-f]{32}", value) is not None
+
+
 def durable_conversation_scope(identity: ToolExecutionIdentity) -> str:
     """Key for the legacy durable owner column, never a room capability for a detached owner."""
     if identity.room_id is not None:
@@ -74,9 +141,16 @@ def durable_conversation_scope(identity: ToolExecutionIdentity) -> str:
         and identity.thread_id is None
         and identity.resolved_thread_id is None
         and identity.session_id is not None
-        and re.fullmatch(r"headless:[0-9a-f]{32}", identity.session_id)
     ):
-        return identity.session_id
+        if is_headless_session_id(identity.session_id):
+            return identity.session_id
+        child = re.fullmatch(r"delegate:([^:]+):([^:]+):([0-9a-f]{32})", identity.session_id)
+        if (
+            child is not None
+            and child[2] == identity.agent_name
+            and all(AGENT_NAME_PATTERN.fullmatch(name) for name in child.group(1, 2))
+        ):
+            return f"headless:delegate:{child[3]}"
     msg = "Durable execution requires a conversation or a verified headless session."
     raise ValueError(msg)
 
@@ -113,7 +187,7 @@ def parse_tool_execution_identity_payload(
 
     raw_payload = cast("dict[str, object]", payload)
     channel = raw_payload.get("channel")
-    if channel not in get_args(_ExecutionChannel):
+    if channel not in get_args(ExecutionChannel):
         msg = f"{error_prefix}.channel must be matrix, openai_compat, headless, or mcp"
         raise TypeError(msg)
 
@@ -130,7 +204,7 @@ def parse_tool_execution_identity_payload(
             raise TypeError(msg)
         optional_values[field_name] = value
 
-    return ToolExecutionIdentity(channel=cast("_ExecutionChannel", channel), agent_name=agent_name, **optional_values)
+    return ToolExecutionIdentity(channel=cast("ExecutionChannel", channel), agent_name=agent_name, **optional_values)
 
 
 @dataclass(frozen=True)
@@ -360,11 +434,6 @@ def _encode_worker_requester_part(value: str) -> str:
     return "~" + quote(value, safe="._:@+-")
 
 
-def _normalize_worker_dir_part(value: str) -> str:
-    normalized = re.sub(r"[^a-zA-Z0-9._@+-]+", "_", value.strip()).strip("_")
-    return normalized or "worker"
-
-
 def runtime_tenant_id(runtime_paths: RuntimePaths) -> str | None:
     """Return the deployment's tenant ID at the runtime ingress boundary."""
     return runtime_paths.env_value("CUSTOMER_ID")
@@ -372,7 +441,7 @@ def runtime_tenant_id(runtime_paths: RuntimePaths) -> str | None:
 
 def build_tool_execution_identity(
     *,
-    channel: _ExecutionChannel,
+    channel: ExecutionChannel,
     agent_name: str,
     transport_agent_name: str | None = None,
     runtime_paths: RuntimePaths,
@@ -726,7 +795,7 @@ def worker_log_id(worker_key: str) -> str:
 
 def worker_dir_name(worker_key: str) -> str:
     """Return a stable filesystem-safe dirname for a worker key."""
-    prefix = _normalize_worker_dir_part(worker_key)
+    prefix = normalize_worker_dir_part(worker_key)
     prefix = prefix[:_WORKER_DIRNAME_MAX_PREFIX_LENGTH].rstrip("._-")
     if not prefix:
         prefix = "worker"
@@ -735,10 +804,7 @@ def worker_dir_name(worker_key: str) -> str:
 
 def worker_root_path(base_storage_path: Path, worker_key: str) -> Path:
     """Return the persistent runtime root path for a worker key."""
-    resolved_base_path = shared_storage_root(base_storage_path)
-    if _is_resolved_worker_root(resolved_base_path, worker_key):
-        return resolved_base_path
-    return resolved_base_path / "workers" / worker_dir_name(worker_key)
+    return _scoped_root(base_storage_path, DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX, worker_dir_name(worker_key))
 
 
 def shared_storage_root(base_storage_path: Path) -> Path:
@@ -751,16 +817,16 @@ def shared_storage_root(base_storage_path: Path) -> Path:
     return base_storage_path.expanduser().resolve()
 
 
-def agent_state_root_path(base_storage_path: Path, agent_name: str) -> Path:
-    """Return the canonical shared state root for one agent.
-
-    Agent-state resolution accepts the shared storage root or a pre-resolved
-    canonical agent root.
-    """
+def _scoped_root(base_storage_path: Path, parent_dirname: str, dir_name: str) -> Path:
     resolved_base_path = shared_storage_root(base_storage_path)
-    if _is_resolved_agent_state_root(resolved_base_path, agent_name):
+    if resolved_base_path.parent.name == parent_dirname and resolved_base_path.name == dir_name:
         return resolved_base_path
-    return resolved_base_path / "agents" / _normalize_worker_dir_part(agent_name)
+    return resolved_base_path / parent_dirname / dir_name
+
+
+def agent_scope_root_path(base_storage_path: Path, agent_name: str) -> Path:
+    """Return the shared agent scope path (the workspace parent, not primary state)."""
+    return _scoped_root(base_storage_path, "agents", normalize_worker_dir_part(agent_name))
 
 
 def private_instances_root_path(base_storage_path: Path) -> Path:
@@ -770,30 +836,13 @@ def private_instances_root_path(base_storage_path: Path) -> Path:
 
 def private_instance_scope_root_path(base_storage_path: Path, worker_key: str) -> Path:
     """Return the canonical shared root for one worker-scoped private-instance namespace."""
-    resolved_base_path = shared_storage_root(base_storage_path)
-    if _is_resolved_private_instance_scope_root(resolved_base_path, worker_key):
-        return resolved_base_path
-    return resolved_base_path / _PRIVATE_INSTANCE_ROOT_DIRNAME / worker_dir_name(worker_key)
+    return _scoped_root(base_storage_path, _PRIVATE_INSTANCE_ROOT_DIRNAME, worker_dir_name(worker_key))
 
 
-def _is_resolved_agent_state_root(path: Path, agent_name: str) -> bool:
-    resolved_path = path.expanduser().resolve()
-    return resolved_path.parent.name == "agents" and resolved_path.name == _normalize_worker_dir_part(agent_name)
-
-
-def _is_resolved_private_instance_scope_root(path: Path, worker_key: str) -> bool:
-    resolved_path = path.expanduser().resolve()
-    return resolved_path.parent.name == _PRIVATE_INSTANCE_ROOT_DIRNAME and resolved_path.name == worker_dir_name(
-        worker_key,
-    )
-
-
-def _is_resolved_worker_root(path: Path, worker_key: str) -> bool:
-    resolved_path = path.expanduser().resolve()
-    return resolved_path.parent.name == "workers" and resolved_path.name == worker_dir_name(worker_key)
-
-
-def written_by_other_workers(relative_path: Path, worker_roots: Path = Path("workers")) -> bool:
+def written_by_other_workers(
+    relative_path: Path,
+    worker_roots: Path = Path(DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX),
+) -> bool:
     """Return whether sandbox workers can write below this storage-relative path."""
     parts = relative_path.parts
     return (
@@ -804,7 +853,7 @@ def written_by_other_workers(relative_path: Path, worker_roots: Path = Path("wor
 
 
 def private_root_name(agent_name: str, authored_root: str | None) -> str:
-    """Return the private workspace path below one private state root."""
+    """Return the private workspace path below the private instance's agent directory."""
     return authored_root or f"{agent_name}_data"
 
 
@@ -851,7 +900,7 @@ def visible_workspace_roots(
 
 def agent_workspace_root_path(base_storage_path: Path, agent_name: str) -> Path:
     """Return the canonical workspace root for one agent."""
-    return agent_state_root_path(base_storage_path, agent_name) / _AGENT_WORKSPACE_DIRNAME
+    return agent_scope_root_path(base_storage_path, agent_name) / _AGENT_WORKSPACE_DIRNAME
 
 
 def agent_workspace_relative_path(path_text: str) -> Path:
@@ -907,16 +956,3 @@ def resolve_agent_owned_path(
         msg = f"Agent workspace must not be reached through a link: {lexical_workspace_root}"
         raise ValueError(msg)
     return _resolve_agent_workspace_target(relative_target, agent_root=agent_workspace_root)
-
-
-def resolve_agent_state_storage_path(
-    *,
-    agent_name: str,
-    base_storage_path: Path,
-) -> Path:
-    """Return the canonical durable state root for one agent.
-
-    Requester-scoped worker runtimes do not partition file-backed memory, mem0 state,
-    or sessions. All durable agent state lives under one root per agent.
-    """
-    return agent_state_root_path(base_storage_path, agent_name)

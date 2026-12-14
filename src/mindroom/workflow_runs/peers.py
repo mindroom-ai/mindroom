@@ -7,17 +7,50 @@ import json
 import math
 import re
 from collections import Counter
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.redaction import redact_sensitive_text
 from mindroom.workflow_runs.models import LIVE_NODE_STATES, WorkflowNode
-from mindroom.workflow_runs.store import WorkflowRunStore, WorkflowRunStoreError, redact_json_text
+from mindroom.workflow_runs.postgres_backend import PostgresConnection
+from mindroom.workflow_runs.store import (
+    WorkflowRunStore,
+    WorkflowRunStoreError,
+    is_sandboxed_workflow_request,
+    redact_json_text,
+)
 
 if TYPE_CHECKING:
-    import sqlite3
-    from collections.abc import Callable, Collection, Iterable, Mapping
+    from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
+
+    from mindroom.workflow_runs.store import WorkflowConnection, WorkflowRow
+
+__all__ = [
+    "MAX_PEER_BYTES",
+    "NodeRef",
+    "PeerTooLargeError",
+    "PeerUnreachableError",
+    "ack_unread",
+    "all_messages",
+    "all_state",
+    "get_state",
+    "is_sandboxed_workflow_request",
+    "list_peers",
+    "message_edges",
+    "peek_unread",
+    "peer_op_id",
+    "read_call",
+    "script_op",
+    "send",
+    "session_turn_message",
+    "set_state",
+    "valid_wait_seconds",
+    "visible_messages",
+    "visible_messages_with_omitted",
+    "withdraw_unread",
+]
 
 MAX_PEER_BYTES = 1024 * 1024
 _NAME_CHARS = 80
@@ -66,10 +99,10 @@ def _once(
     store: WorkflowRunStore,
     run_id: str,
     op_id: str,
-    effect: Callable[[sqlite3.Connection], object],
+    effect: Callable[[WorkflowConnection], object],
     changed: str | None = None,
 ) -> object:
-    with store.write_transaction(changed) as conn:
+    def record(conn: WorkflowConnection) -> object:
         q = "SELECT result_json FROM workflow_peer_calls WHERE run_id = ? AND op_id = ?"
         if (row := conn.execute(q, (run_id, op_id)).fetchone()) is not None:
             return json.loads(row["result_json"])
@@ -79,36 +112,64 @@ def _once(
         conn.execute("INSERT INTO workflow_peer_calls VALUES (?, ?, ?)", (run_id, op_id, encoded))
         return result
 
-
-def _self_keys(conn: sqlite3.Connection, run_id: str, ref: NodeRef) -> set[str]:
-    keys = {ref.key}
-    if ref.session_key is not None:
-        q = "SELECT key FROM workflow_nodes WHERE run_id = ? AND session_key = ?"
-        keys.update([ref.session_key, *(r["key"] for r in conn.execute(q, (run_id, ref.session_key)).fetchall())])
-    return keys
+    return store.write(record, run_id=run_id, changed=changed)
 
 
-def _unread_rows(conn: sqlite3.Connection, run_id: str, reader: NodeRef, names: Collection[str]) -> list[sqlite3.Row]:
-    cur_q = "SELECT seq FROM workflow_cursors WHERE run_id = ? AND reader_key = ? AND reader_generation = ?"
-    row = conn.execute(cur_q, (run_id, reader.key, reader.generation)).fetchone()
-    cursor, self_keys, name_set = (0 if row is None else int(row["seq"])), _self_keys(conn, run_id, reader), set(names)
-    target = reader.session_key or reader.key
-    msg_q = (
-        "SELECT seq, sender_key, sender_name, recipient_name, recipient_keys_json, text, created_at "
-        "FROM workflow_messages WHERE run_id = ? AND seq > ? AND withdrawn = 0 ORDER BY seq ASC"
+def _unread_query(
+    conn: WorkflowConnection,
+    run_id: str,
+    reader: NodeRef,
+    names: Collection[str],
+) -> tuple[str, tuple[object, ...]]:
+    pg = isinstance(conn, PostgresConnection)
+    in_names = "= ANY(?::text[])" if pg else "IN (SELECT value FROM json_each(?))"
+    frozen_keys = (
+        "SELECT json_array_elements_text(recipient_keys_json::json)"
+        if pg
+        else "SELECT value FROM json_each(recipient_keys_json)"
     )
-    return [
-        r
-        for r in conn.execute(msg_q, (run_id, cursor)).fetchall()
-        if r["recipient_name"] in name_set
-        and r["sender_key"] not in self_keys
-        and (
-            r["recipient_name"] != "*" or not r["recipient_keys_json"] or target in json.loads(r["recipient_keys_json"])
-        )
-    ]
+    q = (
+        "SELECT seq, sender_name, text, created_at FROM workflow_messages m "  # noqa: S608 - fixed dialect fragments
+        "WHERE run_id = ? AND withdrawn = 0 AND seq > COALESCE(("
+        "  SELECT seq FROM workflow_cursors WHERE run_id = ? AND reader_key = ? AND reader_generation = ?"
+        f"), 0) AND recipient_name {in_names} "
+        "AND sender_key != ? AND sender_key != ? "
+        "AND NOT EXISTS (SELECT 1 FROM workflow_nodes n WHERE n.run_id = m.run_id "
+        "  AND n.session_key = ? AND n.key = m.sender_key) "
+        "AND (recipient_name != '*' OR recipient_keys_json IS NULL "
+        f"  OR ? IN ({frozen_keys})) "
+        "ORDER BY seq"
+    )
+    reader_key = reader.session_key or reader.key
+    return q, (
+        run_id,
+        run_id,
+        reader.key,
+        reader.generation,
+        list(names) if pg else json.dumps(list(names)),
+        reader.key,
+        reader.key if reader.session_key is None else reader.session_key,
+        reader.session_key,
+        reader_key,
+    )
 
 
-def _all_state_rows(conn: sqlite3.Connection, run_id: str) -> dict[str, object]:
+@contextmanager
+def peek_unread(
+    store: WorkflowRunStore,
+    run_id: str,
+    reader: NodeRef,
+    names: Collection[str],
+) -> Iterator[Iterator[tuple[int, dict[str, str]]]]:
+    """Stream the inbox in sequence order without moving its cursor, stopping when the caller has enough."""
+    with store.read_connection() as conn:
+        sql, params = _unread_query(conn, run_id, reader, names)
+        query = conn.stream(sql, params) if isinstance(conn, PostgresConnection) else closing(conn.execute(sql, params))
+        with query as rows:
+            yield ((int(row["seq"]), _message_payload(row)) for row in rows)
+
+
+def _all_state_rows(conn: WorkflowConnection, run_id: str) -> dict[str, object]:
     q = "SELECT key, value_json FROM workflow_state WHERE run_id = ? ORDER BY key ASC"
     return {r["key"]: json.loads(r["value_json"]) for r in conn.execute(q, (run_id,)).fetchall()}
 
@@ -118,13 +179,17 @@ def send(store: WorkflowRunStore, run_id: str, *, op_id: str, sender: NodeRef, t
     if not to:
         msg = "Recipient 'to' must be a non-empty peer name, '*', or 'script'."
         raise WorkflowRunStoreError(msg)
-    _check_size(text.encode("utf-8"))
+    raw_text = text.encode("utf-8")
+    _check_size(raw_text)
 
-    def _effect(conn: sqlite3.Connection) -> dict[str, object]:
-        self_keys, frozen, delivered = _self_keys(conn, run_id, sender), None, 1
+    def _effect(conn: WorkflowConnection) -> dict[str, object]:
+        pg = isinstance(conn, PostgresConnection)
+        frozen, delivered = None, 1
         if to != "script":
+            projection = "sandboxed" if pg else "request_json"
+            peer_membership = "JOIN workflow_peer_names p USING (run_id, key)" if pg else ""
             q = (
-                "SELECT key, kind, name, state, request_json FROM workflow_nodes "
+                f"SELECT key, kind, name, state, session_key, {projection} FROM workflow_nodes n {peer_membership} "  # noqa: S608
                 "WHERE run_id = ? AND stale = 0 "
                 "AND attempt = (SELECT attempt FROM workflow_runs WHERE run_id = ?) "
                 "AND kind IN ('agent', 'session')"
@@ -132,26 +197,84 @@ def send(store: WorkflowRunStore, run_id: str, *, op_id: str, sender: NodeRef, t
             rows = conn.execute(q, (run_id, run_id)).fetchall()
             matching = rows if to == "*" else [r for r in rows if r["name"] == to]
             live = [r for r in matching if r["kind"] == "session" or r["state"] in _LIVE]
-            deliverable = [r["key"] for r in live if not is_sandboxed_workflow_request(json.loads(r["request_json"]))]
+            deliverable = [
+                r
+                for r in live
+                if not (r["sandboxed"] if pg else is_sandboxed_workflow_request(json.loads(r["request_json"])))
+            ]
             if to != "*" and matching and not deliverable:
                 msg = f"'{to}' is sandboxed and will not read this." if live else _UNREACHABLE.format(name=to)
                 raise PeerUnreachableError(msg)
-            recipients = [key for key in deliverable if key not in self_keys]
+            recipients = [
+                r["key"]
+                for r in deliverable
+                if r["key"] not in (sender.key, sender.session_key)
+                and (sender.session_key is None or r["session_key"] != sender.session_key)
+            ]
             delivered = len(recipients)
             if to == "*":
                 frozen = json.dumps(recipients, separators=(",", ":"))
-        seq_q = "SELECT COALESCE(MAX(seq), 0) + 1 FROM workflow_messages WHERE run_id = ?"
-        seq = int(conn.execute(seq_q, (run_id,)).fetchone()[0])
+        seq_q = "SELECT COALESCE(MAX(seq), 0) + 1 AS seq FROM workflow_messages WHERE run_id = ?"
+        next_row = conn.execute(seq_q, (run_id,)).fetchone()
+        assert next_row is not None
+        seq = int(next_row["seq"])
         ins = (
             "INSERT INTO workflow_messages "
             "(run_id, seq, sender_key, sender_generation, sender_name, recipient_name, recipient_keys_json, text, withdrawn, created_at) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)"
         )
         now = datetime.now(UTC).isoformat()
-        conn.execute(ins, (run_id, seq, sender.key, sender.generation, sender.name, to, frozen, text, now))
+        conn.execute(
+            ins,
+            (run_id, seq, sender.key, sender.generation, sender.name, to, frozen, raw_text if pg else text, now),
+        )
         return {"delivered": delivered, "held": to != "script" and delivered == 0}
 
     return cast("dict[str, object]", _once(store, run_id, op_id, _effect, changed=run_id))
+
+
+def _message_payload(row: WorkflowRow) -> dict[str, str]:
+    return {"from": row["sender_name"], "text": _message_text(row), "sent_at": row["created_at"]}
+
+
+def _message_text(row: WorkflowRow, *, truncated: bool = False) -> str:
+    text = row["text"]
+    if isinstance(text, bytes):
+        if truncated:
+            # The SQL prefix is at most four bytes per requested character. Match SQLite substr on text,
+            # which counts characters, stops at NUL, and never hands off partial UTF-8 characters.
+            return text.decode("utf-8", errors="ignore").partition("\0")[0][:_PREVIEW_READ_CHARS]
+        return text.decode("utf-8")
+    return text
+
+
+def _ack_unread(conn: WorkflowConnection, run_id: str, reader: NodeRef, seqs: Sequence[int]) -> None:
+    if not seqs:
+        return
+    if isinstance(conn, PostgresConnection):
+        conn.execute(
+            "WITH cursor_write AS ("
+            "  INSERT INTO workflow_cursors AS c VALUES (?, ?, ?, ?) "
+            "  ON CONFLICT (run_id, reader_key, reader_generation) DO UPDATE SET seq = GREATEST(c.seq, excluded.seq)"
+            ") UPDATE workflow_messages SET was_read = 1 WHERE run_id = ? AND seq = ANY(?::bigint[])",
+            (run_id, reader.key, reader.generation, seqs[-1], run_id, list(seqs)),
+        )
+        return
+    q = (
+        "INSERT INTO workflow_cursors VALUES (?, ?, ?, ?) "
+        "ON CONFLICT(run_id, reader_key, reader_generation) DO UPDATE SET seq = MAX(seq, excluded.seq)"
+    )
+    conn.execute(q, (run_id, reader.key, reader.generation, seqs[-1]))
+    conn.executemany(
+        "UPDATE workflow_messages SET was_read = 1 WHERE run_id = ? AND seq = ?",
+        ((run_id, s) for s in seqs),
+    )
+
+
+def ack_unread(store: WorkflowRunStore, run_id: str, reader: NodeRef, seqs: Sequence[int]) -> None:
+    """Acknowledge the delivered prefix (ordered sequence IDs), without rewinding the reader's cursor."""
+    if seqs:
+        store.write(lambda conn: _ack_unread(conn, run_id, reader, seqs), run_id=run_id)
 
 
 def read_call(
@@ -165,37 +288,46 @@ def read_call(
     empty_note: str | None = None,
 ) -> dict[str, object] | None:
     """Read unread messages for *reader* in one transaction keyed by *op_id*, or None if empty and `not record_empty`."""
-
-    def _effect(conn: sqlite3.Connection) -> object:
-        matched = _unread_rows(conn, run_id, reader, names)
-        if not matched and not record_empty:
-            return _SKIP
-        if matched:
-            q = (
-                "INSERT INTO workflow_cursors VALUES (?, ?, ?, ?) "
-                "ON CONFLICT(run_id, reader_key, reader_generation) DO UPDATE SET seq = excluded.seq"
-            )
-            conn.execute(q, (run_id, reader.key, reader.generation, int(matched[-1]["seq"])))
-            conn.executemany(
-                "UPDATE workflow_messages SET was_read = 1 WHERE run_id = ? AND seq = ?",
-                [(run_id, int(r["seq"])) for r in matched],
-            )
-        msgs = [{"from": r["sender_name"], "text": r["text"], "sent_at": r["created_at"]} for r in matched]
-        return {"messages": msgs, **({"note": empty_note} if not msgs and empty_note else {})}
-
-    saved = _once(store, run_id, op_id, _effect)
+    saved = _once(
+        store,
+        run_id,
+        op_id,
+        lambda conn: _read_reply(conn, run_id, reader, names, record_empty=record_empty, empty_note=empty_note),
+    )
     return None if saved is _SKIP else cast("dict[str, object]", saved)
 
 
-def get_state(store: WorkflowRunStore, run_id: str, *, op_id: str, key: str | None = None) -> dict[str, object]:
-    """Read one key (`{found, value}`) or all shared-state keys (`{k: v}`) in one transaction keyed by *op_id*."""
+def _read_reply(
+    conn: WorkflowConnection,
+    run_id: str,
+    reader: NodeRef,
+    names: Collection[str],
+    *,
+    record_empty: bool = True,
+    empty_note: str | None = None,
+) -> object:
+    query, params = _unread_query(conn, run_id, reader, names)
+    matched = conn.execute(query, params).fetchall()
+    if not matched and not record_empty:
+        return _SKIP
+    _ack_unread(conn, run_id, reader, [int(row["seq"]) for row in matched])
+    return {
+        "messages": [_message_payload(row) for row in matched],
+        **({"note": empty_note} if not matched and empty_note else {}),
+    }
 
-    def _effect(conn: sqlite3.Connection) -> dict[str, object]:
+
+def get_state(store: WorkflowRunStore, run_id: str, *, op_id: str, key: str | None = None) -> dict[str, object]:
+    """Read one key (`{found, value, version}`) or all keys (`{k: v}`) in a transaction keyed by *op_id*."""
+
+    def _effect(conn: WorkflowConnection) -> dict[str, object]:
         if key is None:
             return _all_state_rows(conn, run_id)
-        q = "SELECT value_json FROM workflow_state WHERE run_id = ? AND key = ?"
+        q = "SELECT version, value_json FROM workflow_state WHERE run_id = ? AND key = ?"
         row = conn.execute(q, (run_id, key)).fetchone()
-        return {"found": row is not None, "value": None if row is None else json.loads(row["value_json"])}
+        if row is None:
+            return {"found": False, "value": None, "version": 0}
+        return {"found": True, "value": json.loads(row["value_json"]), "version": row["version"]}
 
     return cast("dict[str, object]", _once(store, run_id, op_id, _effect))
 
@@ -207,18 +339,33 @@ def set_state(
     op_id: str,
     key: str,
     value: object,
+    expected_version: int | None = None,
 ) -> dict[str, object]:
-    """Write one shared-state key in one transaction keyed by *op_id*; last write wins."""
+    """Write one key if its version matches (0 for absent, None for unconditional), or return the conflict."""
+    if expected_version is not None and (
+        isinstance(expected_version, bool) or not isinstance(expected_version, int) or expected_version < 0
+    ):
+        msg = "expected_version must be a non-negative integer or None."
+        raise WorkflowRunStoreError(msg)
     encoded = json.dumps(value, allow_nan=False, separators=(",", ":"))
     _check_size(encoded.encode("utf-8"))
 
-    def _effect(conn: sqlite3.Connection) -> dict[str, object]:
+    def _effect(conn: WorkflowConnection) -> dict[str, object]:
+        # _once serializes the comparison, write, and recording of the outcome.
+        if expected_version is not None:
+            # A child can be allowed to write without being allowed to read the value.
+            q = "SELECT version FROM workflow_state WHERE run_id = ? AND key = ?"
+            row = conn.execute(q, (run_id, key)).fetchone()
+            version = 0 if row is None else row["version"]
+            if expected_version != version:
+                return {"key": key, "saved": False, "conflict": True, "version": version}
         q = (
-            "INSERT INTO workflow_state VALUES (?, ?, ?) ON CONFLICT(run_id, key) "
-            "DO UPDATE SET value_json = excluded.value_json"
+            "INSERT INTO workflow_state (run_id, key, value_json) VALUES (?, ?, ?) ON CONFLICT(run_id, key) "
+            "DO UPDATE SET value_json = excluded.value_json, version = workflow_state.version + 1 RETURNING version"
         )
-        conn.execute(q, (run_id, key, encoded))
-        return {"key": key, "saved": True}
+        row = conn.execute(q, (run_id, key, encoded)).fetchone()
+        assert row is not None
+        return {"key": key, "saved": True, "version": row["version"]}
 
     return cast("dict[str, object]", _once(store, run_id, op_id, _effect))
 
@@ -236,37 +383,45 @@ def valid_wait_seconds(value: object) -> float:
     return wait
 
 
-def script_op(
-    store: WorkflowRunStore,
-    run_id: str,
-    key: str,
-    gen: int,
-    kind: str,
-    args: dict[str, object],
-) -> tuple[bool, object]:
+def script_op(store: WorkflowRunStore, node: WorkflowNode) -> tuple[bool, object]:
     """Run one script `send`, `state`, or immediate `inbox` node; return `(completed, result)`."""
-    op_id = f"{key}:{gen}"
-    if kind == "send":
+    # LEGACY_COMPAT: Replay original script peer calls after an upgrade.
+    # Legacy format: Receipts keyed by node key and generation can outlive a crash before the node is saved.
+    # Last legacy release: v2026.12.223; schema v6 adds version-aware calls.
+    # Handling: Keep IDs for original calls; suffix new calls with their request digest to avoid collisions.
+    # Coverage: tests/test_workflow_peers.py::test_resume_after_migration_separates_versioned_calls_from_orphaned_receipts.
+    run_id, args = node.run_id, node.request
+    op_id = f"{node.key}:{node.generation}"
+    if node.kind == "send":
         to, text = str(args.get("to") or ""), str(args.get("text") or "")
-        return True, send(store, run_id, op_id=op_id, sender=NodeRef(key, gen, "script"), to=to, text=text)
-    if kind == "inbox":
+        sender = NodeRef(node.key, node.generation, "script")
+        return True, send(store, run_id, op_id=op_id, sender=sender, to=to, text=text)
+    if node.kind == "inbox":
         raw = args.get("wait_seconds")
         wait = 0.0 if raw is None else valid_wait_seconds(raw)
         reader = NodeRef("script", 1, "script")
         got = read_call(store, run_id, op_id=op_id, reader=reader, names=("script",), record_empty=wait <= 0)
         return (True, got) if got is not None else (False, wait)
     op, state_key = args.get("op"), str(args.get("key") or "")
-    if op == "get":
+    expected_version = cast("int | None", args.get("expected_version"))
+    if op in ("get_versioned", "set_versioned") or (op == "set" and expected_version is not None):
+        op_id = f"{op_id}:{node.digest}"
+    if op in ("get", "get_versioned"):
         return True, get_state(store, run_id, op_id=op_id, key=state_key)
-    if op == "set":
-        return True, set_state(store, run_id, op_id=op_id, key=state_key, value=args.get("value"))
+    if op in ("set", "set_versioned"):
+        if op == "set_versioned" and expected_version is None:
+            msg = "expected_version is required for set_versioned."
+            raise WorkflowRunStoreError(msg)
+        return True, set_state(
+            store,
+            run_id,
+            op_id=op_id,
+            key=state_key,
+            value=args.get("value"),
+            expected_version=expected_version,
+        )
     msg = f"Unknown state operation '{op}'."
     raise WorkflowRunStoreError(msg)
-
-
-def is_sandboxed_workflow_request(request: Mapping[str, object]) -> bool:
-    """Return whether a workflow `agent`/`session` request runs in a sandbox (no peer inbox or tools)."""
-    return request.get("sandbox") is True or request.get("mount_dir") is not None
 
 
 def session_turn_message(
@@ -282,23 +437,31 @@ def session_turn_message(
     """Seed `(turn_key, turn_gen)` from *prev_turn*'s ending cursor, drain between-turn mail, and format."""
     if is_sandboxed_workflow_request(session.request):
         return message
-    with store.write_transaction() as conn:
-        seed = 0
+
+    def seed(conn: WorkflowConnection) -> None:
+        start = 0
         if prev_turn is not None:
             q = "SELECT seq FROM workflow_cursors WHERE run_id = ? AND reader_key = ? AND reader_generation = ?"
             row = conn.execute(q, (run_id, prev_turn.key, prev_turn.generation)).fetchone()
-            seed = 0 if row is None else int(row["seq"])
+            start = 0 if row is None else int(row["seq"])
         conn.execute(
-            "INSERT OR IGNORE INTO workflow_cursors VALUES (?, ?, ?, ?)",
-            (run_id, turn_key, turn_gen, seed),
+            "INSERT INTO workflow_cursors VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
+            (run_id, turn_key, turn_gen, start),
         )
+
     if prev_turn is None:
+        store.write(seed, run_id=run_id)
         return message
     name = session.name or str(session.request.get("name") or "")
     reader = NodeRef(turn_key, turn_gen, name or f"n{session.seq}", session.key)
     names = (name, "*") if name else ("*",)
-    res = read_call(store, run_id, op_id=f"session_inbox:{turn_key}:{turn_gen}", reader=reader, names=names)
-    msgs = cast("list[dict[str, object]]", res["messages"]) if res is not None else ()
+
+    def drain(conn: WorkflowConnection) -> object:
+        seed(conn)
+        return _read_reply(conn, run_id, reader, names)
+
+    reply = cast("dict[str, list[dict[str, str]]]", _once(store, run_id, f"session_inbox:{turn_key}:{turn_gen}", drain))
+    msgs = reply["messages"]
     if not msgs:
         return message
     lines = "\n".join(f"{m['from']}: {m['text']}" for m in msgs)
@@ -311,8 +474,11 @@ def withdraw_unread(store: WorkflowRunStore, run_id: str, sender_key: str, old_g
         "UPDATE workflow_messages SET withdrawn = 1 "
         "WHERE run_id = ? AND sender_key = ? AND sender_generation = ? AND withdrawn = 0 AND was_read = 0"
     )
-    with store.write_transaction(run_id) as conn:
-        return int(conn.execute(sql, (run_id, sender_key, old_generation)).rowcount)
+    return store.write(
+        lambda conn: conn.execute(sql, (run_id, sender_key, old_generation)).rowcount,
+        run_id=run_id,
+        changed=run_id,
+    )
 
 
 def list_peers(store: WorkflowRunStore, run_id: str) -> list[dict[str, object]]:
@@ -345,7 +511,7 @@ def _message_index(
 
 
 def _resolved_recipients(
-    row: sqlite3.Row,
+    row: WorkflowRow,
     from_id: str,
     ids: dict[str, str],
     sess_of: dict[str, str],
@@ -396,34 +562,46 @@ def visible_messages_with_omitted(
     limit: int = 50,
 ) -> tuple[list[dict[str, Any]], int]:
     """Return `(messages, omitted)` for the newest *limit* redacted current-generation peer messages, oldest first."""
-    count_q = f"SELECT COUNT(*) {_VISIBLE_FROM}"
+    count_q = f"SELECT COUNT(*) AS total {_VISIBLE_FROM}"
     if limit <= 0:
         with store.read_connection() as conn:
-            return [], int(conn.execute(count_q, (run_id,)).fetchone()[0])
+            row = conn.execute(count_q, (run_id,)).fetchone()
+            assert row is not None
+            return [], int(row["total"])
     ids, gens, sess_of, by_name = _message_index(nodes)
     q = (
-        "SELECT m.seq, m.sender_key, m.sender_generation, m.sender_name, m.recipient_name, m.recipient_keys_json, "
+        # Keep the window and sort narrow: fetch message bodies only after limiting to the newest IDs.
+        f"WITH newest AS (SELECT m.run_id, m.seq, COUNT(*) OVER () AS total {_VISIBLE_FROM} "  # noqa: S608 - fixed visibility clause
+        "ORDER BY m.seq DESC LIMIT ?) "
+        "SELECT newest.total, "
+        "m.seq, m.sender_key, m.sender_generation, m.sender_name, m.recipient_name, m.recipient_keys_json, "
         "CASE WHEN octet_length(m.text) <= ? THEN m.text ELSE substr(m.text, 1, ?) END AS text, "
-        f"octet_length(m.text) > ? AS truncated_text, m.created_at {_VISIBLE_FROM} "
-        "ORDER BY m.seq DESC LIMIT ?"
+        "octet_length(m.text) > ? AS truncated_text, m.created_at "
+        "FROM newest JOIN workflow_messages m ON m.run_id = newest.run_id AND m.seq = newest.seq "
+        "ORDER BY newest.seq DESC"
     )
     with store.read_connection() as conn:
         rows = conn.execute(
             q,
-            (_MAX_FULL_PREVIEW_BYTES, _PREVIEW_READ_CHARS, _MAX_FULL_PREVIEW_BYTES, run_id, limit),
+            (
+                run_id,
+                limit,
+                _MAX_FULL_PREVIEW_BYTES,
+                _PREVIEW_READ_CHARS * (4 if store.is_postgres else 1),
+                _MAX_FULL_PREVIEW_BYTES,
+            ),
         ).fetchall()
-        omitted = max(0, int(conn.execute(count_q, (run_id,)).fetchone()[0]) - len(rows)) if len(rows) == limit else 0
+    omitted = int(rows[0]["total"]) - len(rows) if rows else 0
     out: list[dict[str, Any]] = []
     for r in reversed(rows):
         sender_key = r["sender_key"]
         if (from_id := ids.get(sender_key)) is None or int(r["sender_generation"]) != gens[sender_key]:
             continue
+        raw_text = _message_text(r, truncated=bool(r["truncated_text"]))
         if r["truncated_text"]:
             raw_text = (
-                "[truncated]" if r["text"].lstrip().startswith(("{", "[")) else _TRAILING_TOKEN_RE.sub("", r["text"])
+                "[truncated]" if raw_text.lstrip().startswith(("{", "[")) else _TRAILING_TOKEN_RE.sub("", raw_text)
             )
-        else:
-            raw_text = r["text"]
         targets = _resolved_recipients(r, from_id, ids, sess_of, by_name)
         out.append(
             {
@@ -461,7 +639,7 @@ def all_messages(store: WorkflowRunStore, run_id: str) -> list[dict[str, Any]]:
             "from": r["sender_name"],
             "sender_key": r["sender_key"],
             "to": r["recipient_name"],
-            "text": r["text"],
+            "text": _message_text(r),
             "withdrawn": bool(r["withdrawn"]),
             "sent_at": r["created_at"],
         }

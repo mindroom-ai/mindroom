@@ -9,21 +9,48 @@ from typing import TYPE_CHECKING, Any, Literal
 from mindroom.ai_run_metadata import reply_cost_usd
 from mindroom.approval.failure import cancelled_failure
 from mindroom.cancellation import cancel_failure_reason
-from mindroom.constants import AI_RUN_METADATA_KEY
-from mindroom.event_journal import ApprovalFailure
+from mindroom.event_journal.approval_continuations import ApprovalFailure
 from mindroom.reply_lifecycle import ApprovalFailureKind
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from mindroom.cancellation import CancelSource
+    from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.hooks.types import TurnOutcome
     from mindroom.interactive import InteractiveMetadata
+    from mindroom.providers.login_notices import FallbackLoginNotice
     from mindroom.run_telemetry import RunTelemetry
     from mindroom.tool_system.events import ToolTraceEntry
 
-_VisibleBodyState = Literal["none", "placeholder_only", "visible_body"]
+__all__ = [
+    "AwaitingApproval",
+    "Cancelled",
+    "Completed",
+    "Failed",
+    "FailureCause",
+    "FinalDeliveryOutcome",
+    "Owed",
+    "Suppressed",
+    "Suppression",
+    "TurnEnd",
+    "TurnEnding",
+    "TurnProgress",
+    "approval_failure",
+    "hook_failure_reason",
+    "model_call_limit_notice",
+    "outcome_label",
+]
+
 _VisibleDeliveryKind = Literal["sent", "edited"]
+
+
+def model_call_limit_notice(recorder: TurnRecorder | None, *, quiet: bool) -> str:
+    """Fallback for a visible reply whose model-call limit left it with no answer."""
+    if not quiet and recorder is not None and recorder.model_call_limit_reached:
+        return "Stopped after reaching the model-call limit."
+    return ""
 
 
 class Suppression(StrEnum):
@@ -104,6 +131,7 @@ class TurnEnd:
 
     outcome: TurnOutcome
     run: RunTelemetry | None = None
+    routing_metadata: dict[str, object] | None = None
 
 
 def approval_failure(ending: Cancelled | Failed | Suppressed) -> ApprovalFailure:
@@ -136,31 +164,6 @@ def hook_failure_reason(ending: TurnEnding) -> str | None:
 
 
 @dataclass(frozen=True)
-class StreamTransportOutcome:
-    """What a stream that ran to its end left in Matrix; a cancelled or failed stream leaves its span exit the ending."""
-
-    last_physical_stream_event_id: str | None
-    rendered_body: str | None
-    visible_body_state: _VisibleBodyState
-    canonical_final_body_candidate: str | None = None
-    # The terminal update did not land.
-    failed: bool = False
-    interactive_metadata: InteractiveMetadata | None = None
-
-    @property
-    def visible_event_id(self) -> str | None:
-        """Return the streamed event id only when the stream showed real visible body text."""
-        if self.visible_body_state != "visible_body":
-            return None
-        return self.last_physical_stream_event_id
-
-    @property
-    def visible_body_text(self) -> str:
-        """Return the current streamed body snapshot used for hook and outcome decisions."""
-        return self.rendered_body or ""
-
-
-@dataclass(frozen=True)
 class FinalDeliveryOutcome:
     """How a turn ended, with what its reply shows in Matrix."""
 
@@ -172,6 +175,8 @@ class FinalDeliveryOutcome:
     tool_trace: tuple[ToolTraceEntry, ...] = ()
     extra_content: dict[str, Any] | None = None
     interactive_metadata: InteractiveMetadata | None = None
+    # Best-effort follow-up for a live reply; never part of its Matrix payload or durable delivery.
+    login_fallback: FallbackLoginNotice | None = None
 
     def __post_init__(self) -> None:  # noqa: D105
         object.__setattr__(self, "tool_trace", tuple(self.tool_trace or ()))

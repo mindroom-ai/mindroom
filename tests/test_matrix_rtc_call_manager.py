@@ -6,12 +6,15 @@ import asyncio
 import base64
 import gc
 import importlib.util
+import json
 import os
 import sys
 import threading
 import time
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
+from functools import partial
 from types import MethodType, ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -20,15 +23,25 @@ import aiohttp
 import httpx
 import nio
 import pytest
+from fastapi import FastAPI
 from nio import AuthenticatedDevice, AuthenticatedToDeviceEvent
 from nio.crypto import DeviceStore, OlmDevice
 from pydantic import ValidationError
+from starlette.websockets import WebSocket
 from structlog.testing import capture_logs
 
+from mindroom import voice_calls
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.agent_reply_membership_sync import AgentReplyMembershipSync
+from mindroom.ai_policy import AIPolicyError
+from mindroom.api import client_sessions, config_lifecycle
+from mindroom.api.app_state import ensure_app_state
+from mindroom.authorization import is_sender_allowed_for_agent_reply_in_room
+from mindroom.bot import AgentBot
+from mindroom.bot_runtime_view import BotRuntimeState
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.calls import (
     CallsConfig,
     CascadedCallProfile,
@@ -37,17 +50,24 @@ from mindroom.config.calls import (
     RealtimeCallProfile,
 )
 from mindroom.config.main import Config
-from mindroom.config.memory import MemoryConfig
+from mindroom.config.memory import MemoryConfig, MemorySearchConfig
 from mindroom.config.models import ModelConfig
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.config.voice import SpeechServiceConfig
 from mindroom.constants import resolve_runtime_paths
-from mindroom.event_journal import IngestionRecordAdmission, IngestionRecordDisposition
+from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
+from mindroom.event_journal.models import ConversationPage, IngestionRecordAdmission, IngestionRecordDisposition
 from mindroom.helper_usage import HelperUsageOwner, get_helper_usage_owner
 from mindroom.llm.usage import TokenCounts
+from mindroom.matrix.event_types import (
+    CALL_ENCRYPTION_KEYS_EVENT_TYPE,
+    CALL_MEMBER_EVENT_TYPE,
+    RTC_NOTIFICATION_EVENT_TYPE,
+)
 from mindroom.matrix.personal_room_store import PersonalRoomRecord, personal_room_record_path, write_personal_room
 from mindroom.matrix.room_membership import ensure_room_membership_synced
 from mindroom.matrix.state import MatrixState
+from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix_rtc.call_backends import (
     _resolve_speech_service,
     fetch_sfu_grant,
@@ -59,7 +79,11 @@ from mindroom.matrix_rtc.call_manager import (
     _MAX_PENDING_KEYS_PER_ROOM,
     _PENDING_KEY_TTL_MS,
     _VOICE_STYLE_ADDENDUM,
+    CallBusyError,
     CallManager,
+    CallUnauthorizedError,
+    CallUnavailableError,
+    WsCallEnd,
     _build_call_instructions,
     _build_live_instructions,
     _LogicalCallState,
@@ -75,14 +99,12 @@ from mindroom.matrix_rtc.call_origin import (
     CallOrigin,
     CallOriginContext,
     _CallBriefMessage,
+    resolve_direct_call_origin_context,
 )
 from mindroom.matrix_rtc.call_session import CallJoinError, CallSession, CallSessionDeps, CallStartRevokedError
 from mindroom.matrix_rtc.call_tools import CallAgentTooling
 from mindroom.matrix_rtc.events import (
-    CALL_ENCRYPTION_KEYS_EVENT_TYPE,
-    CALL_MEMBER_EVENT_TYPE,
     DEFAULT_MEMBERSHIP_EXPIRES_MS,
-    RTC_NOTIFICATION_EVENT_TYPE,
     CallMember,
     ReceivedFrameKey,
     build_key_to_device_content,
@@ -105,24 +127,36 @@ from mindroom.matrix_rtc.voice_agent import (
     VoiceAgentOptions,
     _RealtimeResponseUsage,
 )
+from mindroom.matrix_rtc.ws_bridge import WebSocketVoiceBridge
 from mindroom.model_defaults import LOCAL_OPENAI_API_KEY_DEFAULT
 from mindroom.orchestration.call_transcripts_runtime import CallTranscriptsRuntimeCoordinator
+from mindroom.orchestration.config_updates import ConfigUpdatePlan
+from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.providers.registry import build_model_provider
 from mindroom.response_admission import ResponseAdmissionGate, admitted_response_decision
 from mindroom.token_counting.counts import count
 from mindroom.token_counting.families import openai_model_counter
+from mindroom.tool_system.plugins import PluginGeneration, dispose_plugins, publish_plugins
+from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, build_tool_execution_identity
+from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.usage.stats import collect_admin_usage
-from tests.access_schema_support import refresh_memberships
-from tests.conftest import test_runtime_paths
+from tests.access_schema_support import joined_members_response, refresh_memberships
 from tests.fakes.token_counter import fake_token_counter
+from tests.identity_helpers import entity_ids
 from tests.matrix_state_helpers import save_matrix_state
+from tests.memory_plugin_support import memory_provider, memory_turn, note_state
 from tests.providers.bare_adapter import bare_adapter
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.common import TEST_PASSWORD
+from tests.support.delivery import delivered_matrix_event
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Coroutine
     from pathlib import Path
+
+    from starlette.types import Message
 
     from mindroom.constants import RuntimePaths
 
@@ -385,6 +419,7 @@ async def _grant_room_memberships(
     tmp_path: Path,
     *,
     unqueryable_room: bool = False,
+    memberships: AgentReplyMembershipIndex | None = None,
 ) -> AgentReplyMembershipIndex:
     """Authorize the helper's callers through Alice's membership in a separate grant room.
 
@@ -404,7 +439,7 @@ async def _grant_room_memberships(
         members=[nio.RoomMember("@alice:example.org", None, None)],
         room_id=GRANT_ROOM_ID,
     )
-    memberships = AgentReplyMembershipIndex()
+    memberships = memberships or AgentReplyMembershipIndex()
     await refresh_memberships(memberships, config, runtime_paths, client)
     return memberships
 
@@ -512,8 +547,11 @@ def _manager(
     agent_reply_memberships: AgentReplyMembershipIndex | None = None,
     response_admission_gate: ResponseAdmissionGate | None = None,
     wait_for_admission_or_shutdown: Callable[[], Awaitable[bool]] | None = None,
+    is_accepting_work: Callable[[], bool] = lambda: True,
     bridge_factory: Callable[[str, bool], FakeBridge] | None = None,
     agent_name: str = "helper",
+    policy_config_provider: Callable[[], Config] | None = None,
+    retitle_thread: Callable[[str, str, str, str], None] | None = None,
 ) -> CallManager:
     admission_gate = response_admission_gate or ResponseAdmissionGate()
 
@@ -532,6 +570,9 @@ def _manager(
         get_invited_rooms_by_agent=get_invited_rooms_by_agent or (lambda: invited_rooms_by_agent or {}),
         clock_ms=clock_ms,
         agent_reply_memberships=agent_reply_memberships or AgentReplyMembershipIndex(),
+        is_accepting_work=is_accepting_work,
+        policy_config_provider=policy_config_provider,
+        retitle_thread=retitle_thread,
         **_admission(admission_gate, wait_for_admission_or_shutdown or wait_for_admission),
     )
 
@@ -691,7 +732,7 @@ def _immediate_reconcile_reruns(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture(autouse=True)
 def _stub_join_externals(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        "mindroom.matrix_rtc.call_backends.get_api_key_for_service",
+        "mindroom.credentials.sync.get_api_key_for_service",
         lambda _service, _paths: "sk-test",
     )
 
@@ -1254,7 +1295,7 @@ async def test_manager_selects_live_backend_with_normal_agent_delegate(  # noqa:
         return {"openai_live": "sk-live", "openai": "sk-other"}.get(service)
 
     monkeypatch.setattr("mindroom.matrix_rtc.call_manager.build_call_tools", fake_tools)
-    monkeypatch.setattr("mindroom.matrix_rtc.call_backends.get_api_key_for_service", get_key)
+    monkeypatch.setattr("mindroom.credentials.sync.get_api_key_for_service", get_key)
     client = _client()
     client.room_get_state.return_value = _state_response(_remote_member_event())
     bridge = FakeBridge()
@@ -1330,7 +1371,7 @@ def test_live_backend_requires_its_named_credential(
         services.append(service)
         return "sk-other" if service == "openai" else None
 
-    monkeypatch.setattr("mindroom.matrix_rtc.call_backends.get_api_key_for_service", get_key)
+    monkeypatch.setattr("mindroom.credentials.sync.get_api_key_for_service", get_key)
     manager = _manager(_client(), FakeBridge(), tmp_path, _live_config())
 
     assert manager.voice_backend_available is False
@@ -1389,10 +1430,16 @@ def test_fully_local_speech_services_never_resolve_cloud_credentials(
         msg = "cloud credential lookup is forbidden"
         raise AssertionError(msg)
 
-    monkeypatch.setattr("mindroom.matrix_rtc.call_backends.get_api_key_for_service", reject_cloud_lookup)
+    monkeypatch.setattr("mindroom.credentials.sync.get_api_key_for_service", reject_cloud_lookup)
     manager = _manager(_client(), FakeBridge(), tmp_path, _cascaded_config(local=True))
 
-    backend = resolve_voice_backend(manager._call_config, manager._runtime_paths, agent_name="helper", room_id=ROOM_ID)
+    backend = resolve_voice_backend(
+        manager._call_config,
+        manager._runtime_paths,
+        ai_policy=None,
+        agent_name="helper",
+        room_id=ROOM_ID,
+    )
     model = bare_adapter(build_model_provider(manager._config, manager._runtime_paths))
     assert isinstance(model, ChatAdapter)
 
@@ -1426,7 +1473,7 @@ def test_each_speech_service_selects_its_own_credential(
 ) -> None:
     """Each cascaded speech leg resolves only its explicitly selected credential, with or without a custom host."""
     lookup = MagicMock(return_value="speech-key")
-    monkeypatch.setattr("mindroom.matrix_rtc.call_backends.get_api_key_for_service", lookup)
+    monkeypatch.setattr("mindroom.credentials.sync.get_api_key_for_service", lookup)
     runtime_paths = test_runtime_paths(tmp_path)
 
     service = _resolve_speech_service(
@@ -1450,7 +1497,7 @@ def test_missing_speech_credential_does_not_fall_back(
 ) -> None:
     """A missing named speech credential cannot silently use another service."""
     service_lookup = MagicMock(return_value=None)
-    monkeypatch.setattr("mindroom.matrix_rtc.call_backends.get_api_key_for_service", service_lookup)
+    monkeypatch.setattr("mindroom.credentials.sync.get_api_key_for_service", service_lookup)
     runtime_paths = test_runtime_paths(tmp_path)
 
     service = _resolve_speech_service(
@@ -1513,11 +1560,17 @@ def test_call_manager_uses_assigned_realtime_profile(
         ),
     )
     key_lookup = MagicMock(return_value="sk-global")
-    monkeypatch.setattr("mindroom.matrix_rtc.call_backends.get_api_key_for_service", key_lookup)
+    monkeypatch.setattr("mindroom.credentials.sync.get_api_key_for_service", key_lookup)
 
     manager = _manager(_client(), FakeBridge(), tmp_path, config)
 
-    backend = resolve_voice_backend(manager._call_config, manager._runtime_paths, agent_name="helper", room_id=ROOM_ID)
+    backend = resolve_voice_backend(
+        manager._call_config,
+        manager._runtime_paths,
+        ai_policy=None,
+        agent_name="helper",
+        room_id=ROOM_ID,
+    )
 
     assert manager._call_config.backend == "realtime"
     assert manager._call_config.model == "gpt-realtime-global"
@@ -1800,6 +1853,24 @@ async def test_manager_rejects_members_denied_by_agent_access(tmp_path: Path) ->
     await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
 
     assert bridge.connected_grant is None
+
+
+@pytest.mark.usefixtures("enforce_turn_authorization")
+def test_manager_rejects_retired_bot_call_member(tmp_path: Path) -> None:
+    """A persisted bot cannot join a call after its agent is removed, even with a reply grant."""
+    user_id = "@retired:example.org"
+    runtime_paths = test_runtime_paths(tmp_path)
+    state = MatrixState.load(runtime_paths=runtime_paths)
+    state.add_account("agent_retired", "retired", None, domain="example.org")
+    save_matrix_state(state, runtime_paths)
+    config = _config()
+    _set_helper_access(config, users=[user_id])
+    client = _client()
+    room = client.rooms[ROOM_ID] = _room()
+    room.add_member(user_id, "Retired", None)
+    manager = _manager(client, FakeBridge(), tmp_path, config)
+
+    assert not manager.is_authorized_call_member(user_id, ROOM_ID)
 
 
 @pytest.mark.asyncio
@@ -2549,6 +2620,9 @@ class _ManagerBot:
     def schedule_pending_invite_reconciliation(self) -> None:
         return None
 
+    def personal_room_reply_memberships_published(self, live_join: tuple[str, str] | None = None) -> None:
+        """Ignore personal-room onboarding in this fake."""
+
     async def revoke_reply_authorized_calls(self) -> None:
         await self.manager.revoke_reply_authorization()
 
@@ -2706,7 +2780,7 @@ async def test_manager_uses_reloaded_call_profile_on_next_call(
 
     monkeypatch.setattr("mindroom.matrix_rtc.call_manager.build_call_tools", fake_tools)
     monkeypatch.setattr(
-        "mindroom.matrix_rtc.call_backends.get_api_key_for_service",
+        "mindroom.credentials.sync.get_api_key_for_service",
         lambda service, _paths: "sk-live" if service == "openai_live" else None,
     )
     client = _client()
@@ -2734,7 +2808,7 @@ async def test_update_config_retries_waiting_caller_after_missing_credential_is_
 ) -> None:
     """Fixing a broken call credential retries a waiting caller blocked by the earlier config failure."""
     monkeypatch.setattr(
-        "mindroom.matrix_rtc.call_backends.get_api_key_for_service",
+        "mindroom.credentials.sync.get_api_key_for_service",
         lambda service, _paths: "sk-openai" if service == "openai" else None,
     )
     room = _room()
@@ -3156,7 +3230,7 @@ async def test_scoped_reconciliation_does_not_join_after_room_leave(tmp_path: Pa
 @pytest.mark.asyncio
 async def test_manager_skips_join_without_openai_key(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Manager skips join without openai key."""
-    monkeypatch.setattr("mindroom.matrix_rtc.call_backends.get_api_key_for_service", lambda _service, _paths: None)
+    monkeypatch.setattr("mindroom.credentials.sync.get_api_key_for_service", lambda _service, _paths: None)
     client = _client()
     client.room_get_state.return_value = _state_response(_remote_member_event())
     bridge = FakeBridge()
@@ -3181,7 +3255,7 @@ async def test_manager_reads_key_from_configured_credentials_service(
         requested_services.append(service)
         return "sk-dashboard"
 
-    monkeypatch.setattr("mindroom.matrix_rtc.call_backends.get_api_key_for_service", fake_api_key)
+    monkeypatch.setattr("mindroom.credentials.sync.get_api_key_for_service", fake_api_key)
     client = _client()
     client.room_get_state.return_value = _state_response(_remote_member_event())
     bridge = FakeBridge()
@@ -3225,6 +3299,42 @@ async def test_manager_shutdown_stops_sessions(tmp_path: Path) -> None:
     # Events after shutdown must not start new sessions.
     await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
     assert bridge.frame_keys == []
+
+
+@pytest.mark.asyncio
+async def test_generation_shutdown_refuses_new_call_joins_but_allows_teardown(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """An open replacement gate lets a call end and post its transcript, but not start another."""
+    post, _ = _patch_call_writeback(monkeypatch)
+    config = _config()
+    generation = BotRuntimeState(_MultiAgentOrchestrator(test_runtime_paths(tmp_path), config=config))
+    client = _client()
+    bridge = FakeBridge()
+    manager = _manager(
+        client,
+        bridge,
+        tmp_path,
+        config,
+        tool_support=_origin_tool_support(),
+        response_admission_gate=generation.response_admission_gate,
+        wait_for_admission_or_shutdown=generation.wait_for_admission_or_shutdown,
+        is_accepting_work=lambda: generation.accepting_work,
+    )
+    await _reconcile_roster(manager, client, _room(), _remote_member_event(), _agent_call_state_event())
+    assert bridge.connected_grant is GRANT
+
+    generation.begin_process_shutdown()
+    assert not generation.response_admission_gate.closed
+    await _talk_then_hang_up(manager, client, bridge)
+    assert bridge.closed
+    post.assert_awaited_once()
+
+    await _reconcile_roster(manager, client, _room(), _remote_member_event())
+    assert _call_state(manager).session is None
+    assert _call_state(manager).retry_task is None
+    await manager.shutdown()
 
 
 @pytest.mark.asyncio
@@ -3420,7 +3530,7 @@ def test_voice_backend_availability_requires_runtime_credentials(
 ) -> None:
     """Presence readiness is false when the realtime backend cannot authenticate."""
     monkeypatch.setattr(
-        "mindroom.matrix_rtc.call_backends.get_api_key_for_service",
+        "mindroom.credentials.sync.get_api_key_for_service",
         lambda _service, _paths: None,
     )
     manager = _manager(_client(), FakeBridge(), tmp_path, _config(credentials_service="openai-realtime"))
@@ -3430,7 +3540,13 @@ def test_voice_backend_availability_requires_runtime_credentials(
         warning.assert_not_called()
 
         assert (
-            resolve_voice_backend(manager._call_config, manager._runtime_paths, agent_name="helper", room_id=ROOM_ID)
+            resolve_voice_backend(
+                manager._call_config,
+                manager._runtime_paths,
+                ai_policy=None,
+                agent_name="helper",
+                room_id=ROOM_ID,
+            )
             is None
         )
         warning.assert_called_once_with(
@@ -3452,11 +3568,17 @@ def test_realtime_backend_uses_configured_credential_service(
         selected_services.append(service)
         return "sk-realtime"
 
-    monkeypatch.setattr("mindroom.matrix_rtc.call_backends.get_api_key_for_service", lookup)
+    monkeypatch.setattr("mindroom.credentials.sync.get_api_key_for_service", lookup)
     config = _config(credentials_service="openai-realtime")
     manager = _manager(_client(), FakeBridge(), tmp_path, config)
 
-    backend = resolve_voice_backend(manager._call_config, manager._runtime_paths, agent_name="helper", room_id=ROOM_ID)
+    backend = resolve_voice_backend(
+        manager._call_config,
+        manager._runtime_paths,
+        ai_policy=None,
+        agent_name="helper",
+        room_id=ROOM_ID,
+    )
 
     assert backend is not None
     assert backend.realtime_api_key == "sk-realtime"
@@ -3469,12 +3591,18 @@ def test_realtime_backend_defaults_to_openai_credential_service(
 ) -> None:
     """Existing installs keep using the shared OpenAI credential by default."""
     monkeypatch.setattr(
-        "mindroom.matrix_rtc.call_backends.get_api_key_for_service",
+        "mindroom.credentials.sync.get_api_key_for_service",
         lambda service, _paths: "sk-shared" if service == "openai" else None,
     )
     manager = _manager(_client(), FakeBridge(), tmp_path)
 
-    backend = resolve_voice_backend(manager._call_config, manager._runtime_paths, agent_name="helper", room_id=ROOM_ID)
+    backend = resolve_voice_backend(
+        manager._call_config,
+        manager._runtime_paths,
+        ai_policy=None,
+        agent_name="helper",
+        room_id=ROOM_ID,
+    )
 
     assert backend is not None
     assert backend.realtime_api_key == "sk-shared"
@@ -3575,16 +3703,24 @@ async def test_realtime_agent_with_matrix_message_learns_to_start_work_in_the_or
     tmp_path: Path,
 ) -> None:
     """An agent that can message is told to start longer work in the origin thread, after the brief."""
+
+    async def fake_tools(**kwargs: object) -> CallAgentTooling:
+        return CallAgentTooling(
+            tools=(),
+            instructions="You are Helper.",
+            execution_identity=_call_execution_identity_from_tool_kwargs(kwargs),
+            matrix_message_available=True,
+        )
+
+    monkeypatch.setattr("mindroom.matrix_rtc.call_manager.build_call_tools", fake_tools)
     monkeypatch.setattr(
         "mindroom.matrix_rtc.call_manager.resolve_call_origin_context",
         AsyncMock(return_value=_ORIGIN_CONTEXT),
     )
-    config = _config()
-    config.agents["helper"].tools = ["matrix_message"]
     client = _client()
     client.room_get_state.return_value = _state_response(_remote_member_event(), _agent_call_state_event())
     bridge = FakeBridge()
-    manager = _manager(client, bridge, tmp_path, config, tool_support=_origin_tool_support())
+    manager = _manager(client, bridge, tmp_path, tool_support=_origin_tool_support())
 
     await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
 
@@ -3602,7 +3738,7 @@ async def test_cascaded_call_without_origin_asks_the_caller_where_to_start_work(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Without an origin, an agent that can message asks which room to use instead of the call room."""
+    """Without an origin, the responder can tell an agent that can message to ask which room to use."""
     tooling_kwargs: dict[str, object] = {}
 
     async def fake_tools(**kwargs: object) -> CallAgentTooling:
@@ -3615,17 +3751,16 @@ async def test_cascaded_call_without_origin_asks_the_caller_where_to_start_work(
         )
 
     monkeypatch.setattr("mindroom.matrix_rtc.call_manager.build_call_tools", fake_tools)
-    config = _cascaded_config()
-    config.agents["helper"].tools = ["matrix_message"]
     client = _client()
     client.room_get_state.return_value = _state_response(_remote_member_event())
     bridge = FakeBridge()
-    manager = _manager(client, bridge, tmp_path, config, tool_support=_origin_tool_support())
+    manager = _manager(client, bridge, tmp_path, _cascaded_config(), tool_support=_origin_tool_support())
 
     await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
 
     assert isinstance(bridge.agent_options, CascadedVoiceAgentOptions)
-    note = tooling_kwargs["origin_brief"](fake_token_counter())
+    note = tooling_kwargs["handoff_note"]
+    assert isinstance(note, str)
     assert note.startswith("## Starting work from this call")
     assert "ask which one" in note
     await manager.shutdown()
@@ -3787,6 +3922,7 @@ async def test_cascaded_delegate_receives_origin_brief(
 
     assert isinstance(bridge.agent_options, CascadedVoiceAgentOptions)
     assert "Book the 9am train" in tooling_kwargs["origin_brief"](fake_token_counter())
+    assert 'thread_id "$root"' in str(tooling_kwargs["handoff_note"])
     await manager.shutdown()
 
 
@@ -3827,6 +3963,7 @@ async def test_live_call_instructions_and_delegate_include_origin_brief(
     assert "Book the 9am train" in live_instructions
     assert live_instructions.endswith(_LIVE_VOICE_INSTRUCTIONS)
     assert "Book the 9am train" in tooling_kwargs["origin_brief"](fake_token_counter())
+    assert 'thread_id "$root"' in str(tooling_kwargs["handoff_note"])
     await manager.shutdown()
 
 
@@ -3891,20 +4028,21 @@ def _patch_call_writeback(
     *,
     access_allowed: bool = True,
     post: AsyncMock | None = None,
+    origin_context: CallOriginContext = _ORIGIN_CONTEXT,
 ) -> tuple[AsyncMock, AsyncMock]:
     """Stub origin resolution, the hang-up access check, and posting; return ``(post, access)``."""
     monkeypatch.setattr(
         "mindroom.matrix_rtc.call_manager.resolve_call_origin_context",
-        AsyncMock(return_value=_ORIGIN_CONTEXT),
+        AsyncMock(return_value=origin_context),
     )
     access = AsyncMock(return_value=access_allowed)
     monkeypatch.setattr("mindroom.matrix_rtc.call_manager.room_access_allowed", access)
-    post = post or AsyncMock()
+    post = post or AsyncMock(return_value="$posted")
     monkeypatch.setattr("mindroom.matrix_rtc.call_manager.post_call_writeback", post)
     return post, access
 
 
-def _record_two_minute_exchange(bridge: FakeBridge) -> None:
+def _record_two_minute_exchange(bridge: FakeBridge) -> CallTranscript:
     """Record one spoken exchange in the live call and backdate its start by two minutes."""
     assert bridge.agent_options is not None
     on_turn = bridge.agent_options.on_conversation_turn
@@ -3915,6 +4053,7 @@ def _record_two_minute_exchange(bridge: FakeBridge) -> None:
     started = transcript.started_at.timestamp()
     on_turn("user", "Book the train", started + 5.5)
     on_turn("assistant", "Booked", started + 11.5)
+    return transcript
 
 
 class _SlowStartBridge(FakeBridge):
@@ -3986,33 +4125,128 @@ async def _talk_then_hang_up(manager: CallManager, client: AsyncMock, bridge: Fa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    ["threaded", "room-level", "room-mode", "send-failed", "shutdown", "not-accepting-work"],
+)
 async def test_call_stop_posts_transcript_to_validated_origin(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    case: str,
 ) -> None:
-    """Hanging up posts what was said into the conversation the call was started from."""
-    post, _ = _patch_call_writeback(monkeypatch)
+    """Hanging up posts to the origin and only titles newly delivered roots in threaded rooms."""
+    thread_id = "$root" if case == "threaded" else None
+    origin = replace(_ORIGIN_CONTEXT.origin, thread_id=thread_id)
+    post, _ = _patch_call_writeback(
+        monkeypatch,
+        post=AsyncMock(return_value=None if case == "send-failed" else "$posted"),
+        origin_context=replace(_ORIGIN_CONTEXT, origin=origin),
+    )
+    call_event = _agent_call_state_event()
+    call_event["content"]["origin"]["thread_id"] = thread_id
     client = _client()
-    client.room_get_state.return_value = _state_response(_remote_member_event(), _agent_call_state_event())
-    origin_room = _room(room_id=_ORIGIN_CONTEXT.origin.room_id)
+    client.room_get_state.return_value = _state_response(_remote_member_event(), call_event)
+    origin_room = _room(room_id=origin.room_id)
     origin_room.add_member("@alice:example.org", "Alice", None)
     client.rooms = {origin_room.room_id: origin_room}
+    config = _config()
+    if case == "room-mode":
+        config.agents["helper"].room_thread_modes[origin.room_id] = "room"
     bridge = FakeBridge()
-    manager = _manager(client, bridge, tmp_path, tool_support=_origin_tool_support())
+    retitle_thread = MagicMock()
+    accepting_work = True
+    manager = _manager(
+        client,
+        bridge,
+        tmp_path,
+        config=config,
+        tool_support=_origin_tool_support(),
+        is_accepting_work=lambda: accepting_work,
+        retitle_thread=retitle_thread,
+    )
     await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
 
-    await _talk_then_hang_up(manager, client, bridge)
+    if case == "not-accepting-work":
+
+        async def finish_send_during_drain(**_: object) -> str:
+            nonlocal accepting_work
+            accepting_work = False
+            return "$posted"
+
+        post.side_effect = finish_send_during_drain
+
+    if case == "shutdown":
+
+        async def already_committed_send(**_: object) -> str:
+            # Shutdown can cancel a writeback after Matrix has accepted the send.
+            with suppress(asyncio.CancelledError):
+                await asyncio.Future[None]()
+            return "$posted"
+
+        post.side_effect = already_committed_send
+        _record_two_minute_exchange(bridge)
+        await _reconcile_roster(manager, client, _room())
+        post.assert_awaited_once()
+        await manager.shutdown()
+    else:
+        await _talk_then_hang_up(manager, client, bridge)
 
     assert bridge.closed is True
     post.assert_awaited_once()
-    assert post.await_args.kwargs["origin"] == _ORIGIN_CONTEXT.origin
+    assert post.await_args is not None
+    assert post.await_args.kwargs["origin"] == origin
     body = post.await_args.kwargs["writeback"].body
     assert body.startswith("📞 Voice call · 2 min")
     assert "[0:05] @alice:example.org (Alice): Book the train" in body
     assert "[0:11] Helper: Booked" in body
     turns = post.await_args.kwargs["writeback"].transcript["turns"]
     assert [(turn["sender"], turn["offset_seconds"]) for turn in turns] == [("@alice:example.org", 5), (BOT_USER, 11)]
+    if case == "room-level":
+        retitle_thread.assert_called_once_with(origin.room_id, "$posted", "$posted", body)
+    else:
+        retitle_thread.assert_not_called()
     await manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_plugin_call_memory_pins_before_origin_resolution_and_preserves_writeback(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Setup can straddle a publication; a refused reference must not suppress voice writeback."""
+    post, _ = _patch_call_writeback(monkeypatch)
+    async with memory_turn(tmp_path) as turn:
+        config = _config()
+        config.plugins = turn.config.plugins
+        config.agents["helper"].memory_backend = "plugin:notes"
+        publish_plugins(turn.plugins.generation)
+        client, bridge = _client(), FakeBridge()
+        client.room_get_state.return_value = _state_response(_remote_member_event(), _agent_call_state_event())
+        manager = _manager(client, bridge, tmp_path, config=config, tool_support=_origin_tool_support())
+
+        async def replace_config(*_args: object, **_kwargs: object) -> CallOriginContext:
+            manager._config = _config()
+            publish_plugins(PluginGeneration())
+            return _ORIGIN_CONTEXT
+
+        monkeypatch.setattr("mindroom.matrix_rtc.call_manager.resolve_call_origin_context", replace_config)
+        provider = memory_provider(turn.plugins)
+        provider.failure = RuntimeError("private detail")
+        with tool_runtime_context(None), capture_logs() as logs:
+            await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
+            await _talk_then_hang_up(manager, client, bridge)
+        await manager.shutdown()
+        post.assert_awaited_once()
+        [(action, ctx, _, _)] = provider.calls
+        assert action == "add"
+        assert ctx.config is config
+        client.room_get_state.return_value = note_state("at hangup")
+        state = await ctx.query_room_state_events(ctx.room_id, "notes")
+        assert state[""].content["note"] == "at hangup"
+        assert "private detail" not in str(logs)
+        [failure] = [entry for entry in logs if entry["event"] == "call_memory_reference_failed"]
+        assert failure["selector"] == "plugin:notes"
+        assert failure["operation"] == "add"
 
 
 @pytest.mark.asyncio
@@ -4045,25 +4279,317 @@ async def test_call_transcript_memory_is_charged_to_the_callers_call(
     await manager.shutdown()
 
 
+def _install_call_bot(runtime: _MultiAgentOrchestrator) -> AgentBot:
+    """Register the call agent with its real bot and no running sync loop."""
+    user = AgentMatrixUser(agent_name="helper", display_name="Helper", user_id=BOT_USER, password=TEST_PASSWORD)
+    bot = AgentBot(user, rooms=[ROOM_ID], orchestrator=runtime)
+    runtime.fleet.add(bot.agent_name, bot)
+    return bot
+
+
+def _incoming_mem0_call_config(config: Config, reload: str) -> Config | None:
+    if reload == "none":
+        return None
+    if reload == "deny-all":
+        return config.model_copy(update={"ai_policy": AIPolicyConfig(default=[])})
+    config.ai_policy = AIPolicyConfig(default="any", purposes={"memory": ["trusted"], "embedding": ["trusted"]})
+    config.memory = MemoryConfig.model_validate(
+        {
+            "embedder": {"tags": ["trusted"], "config": {"host": "https://old-embedder.example.test"}},
+            "llm": {"provider": "ollama", "tags": ["trusted"]},
+        },
+    )
+    incoming = config.model_copy(deep=True)
+    if reload == "replace-embedder":
+        incoming.memory.embedder.config.host = "https://new-embedder.example.test"
+    elif reload == "replace-llm":
+        assert incoming.memory.llm is not None
+        incoming.memory.llm.config["host"] = "https://new-llm.example.test"
+    return incoming
+
+
 @pytest.mark.asyncio
-async def test_call_ended_by_shutdown_posts_nothing(
+@pytest.mark.parametrize("reload", ["deny-speech", "disable-calls", "unassign-agent"])
+async def test_bot_reconciles_call_manager_before_registering_callbacks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reload: str,
+) -> None:
+    """A manager built before a reload is exposed only if still configured, and only with live speech policy."""
+    config = _config()
+    incoming = config.model_copy(deep=True)
+    if reload == "deny-speech":
+        incoming.ai_policy = AIPolicyConfig(default="any", purposes={"speech": []})
+    elif reload == "disable-calls":
+        incoming.calls.enabled = False
+    else:
+        incoming.calls.agents.clear()
+    runtime = _MultiAgentOrchestrator(test_runtime_paths(tmp_path), config=config)
+    bot = _install_call_bot(runtime)
+    client = _client()
+    manager = _manager(client, FakeBridge(), tmp_path, config=config)
+    assert manager.voice_backend_available
+
+    async def build_while_reloading(**kwargs: object) -> CallManager:
+        assert kwargs["config"] is config
+        runtime._publish_config(ConfigUpdatePlan(new_config=incoming), staged=None)
+        return manager
+
+    update_config = manager.update_config
+
+    def reconcile_before_install(config: Config) -> None:
+        assert bot.call_manager is None
+        assert config is incoming
+        update_config(config)
+
+    monkeypatch.setattr("mindroom.bot.maybe_build_call_manager", build_while_reloading)
+    monkeypatch.setattr(manager, "update_config", reconcile_before_install)
+    with patch.object(manager, "shutdown", wraps=manager.shutdown) as shutdown:
+        await bot._register_call_manager_callbacks(client)
+
+    if reload == "deny-speech":
+        shutdown.assert_not_awaited()
+        assert bot.call_manager is manager
+        assert not manager.voice_backend_available
+        client.add_to_device_callback.assert_called_once()
+        await manager.shutdown()
+    else:
+        shutdown.assert_awaited_once_with()
+        assert bot.call_manager is None
+        client.add_to_device_callback.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("reload", ["none", "deny-all", "replace-embedder", "replace-llm", "unchanged-trust"])
+async def test_mem0_call_ended_by_shutdown_flushes_transcript_and_honors_policy(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    reload: str,
 ) -> None:
-    """A call that ends because MindRoom shuts down posts no transcript."""
+    """Shutdown saves the transcript, but incoming trust cannot authorize extraction at a replaced endpoint."""
+    allow_mem0 = reload in {"none", "unchanged-trust"}
     post, _ = _patch_call_writeback(monkeypatch)
+    add_memory = AsyncMock()
+    monkeypatch.setattr("mindroom.matrix_rtc.transcript.add_agent_memory", add_memory)
+    config = _config()
+    config.agents["helper"].memory_backend = "mem0"
     client = _client()
     client.room_get_state.return_value = _state_response(_remote_member_event(), _agent_call_state_event())
     bridge = FakeBridge()
-    manager = _manager(client, bridge, tmp_path, tool_support=_origin_tool_support())
+    runtime = _MultiAgentOrchestrator(test_runtime_paths(tmp_path), config=config)
+    if reload != "none":
+        await _grant_room_memberships(config, client, tmp_path, memberships=runtime.agent_reply_memberships)
+    incoming = _incoming_mem0_call_config(config, reload)
+    bot = _install_call_bot(runtime)
+    bot.client = client
+    monkeypatch.setattr("mindroom.matrix_rtc.call_manager._default_bridge_factory", lambda *_: bridge)
+    await bot._register_call_manager_callbacks(client)
+    manager = bot.call_manager
+    assert manager is not None
     await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
-    _record_two_minute_exchange(bridge)
+    transcript = _record_two_minute_exchange(bridge)
 
-    await manager.shutdown()
+    if incoming is None:
+        await manager.shutdown()
+    else:
+
+        async def quiesce_and_revoke_grant() -> None:
+            await AgentBot.quiesce_matrix_ingestion(bot)
+            _leave_grant_room(runtime.agent_reply_memberships, config)
+            await bot.revoke_reply_authorized_calls()
+            assert bridge.closed  # Teardown happened before AgentBot.stop().
+
+        monkeypatch.setattr(bot, "quiesce_matrix_ingestion", quiesce_and_revoke_grant)
+        monkeypatch.setattr("mindroom.orchestrator.prepare_managed_accounts", AsyncMock())
+        monkeypatch.setattr(runtime.fleet, "create", AsyncMock())
+        monkeypatch.setattr(runtime, "_sync_runtime_support_services", AsyncMock())
+        plan = ConfigUpdatePlan(new_config=incoming, restart=frozenset({bot.agent_name}))
+        assert runtime.response_admission_gate.close_if_idle()
+        try:
+            await runtime._apply_config_update_plan(config, plan)
+        finally:
+            runtime.response_admission_gate.reopen()
     await _drain_background_tasks(manager)
 
     assert bridge.closed is True
     post.assert_not_awaited()
+    assert add_memory.await_count == int(allow_mem0)
+    if allow_mem0:
+        assert "Book the train" in add_memory.await_args.args[0]
+    text = transcript.path.read_text(encoding="utf-8")
+    assert "Book the train\n" in text
+    assert text.endswith("Booked\n")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["remove", "stop"])
+async def test_failed_reload_clears_incoming_policy_for_surviving_call_manager(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+) -> None:
+    """An uncommitted denial must not affect the still-running call manager, even when reload is cancelled."""
+    config = _config()
+    config.agents["helper"].memory_backend = "mem0"
+    runtime = _MultiAgentOrchestrator(test_runtime_paths(tmp_path), config=config)
+    bot = _install_call_bot(runtime)
+    client = _client()
+    client.room_get_state.return_value = _state_response(_remote_member_event())
+    bridge = FakeBridge()
+    manager = _manager(
+        client,
+        bridge,
+        tmp_path,
+        config=config,
+        policy_config_provider=runtime.effective_policy_config,
+    )
+    bot._call_manager = manager
+    await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
+    _record_two_minute_exchange(bridge)
+    add_memory = AsyncMock()
+    monkeypatch.setattr("mindroom.matrix_rtc.transcript.add_agent_memory", add_memory)
+    incoming = config.model_copy(update={"ai_policy": AIPolicyConfig(default=[])})
+    plan = ConfigUpdatePlan(new_config=incoming, stop=frozenset({bot.agent_name}), plugin_changes=("demo",))
+    staged = PluginGeneration()
+    monkeypatch.setattr("mindroom.orchestrator.prepare_plugins", lambda *_args: staged)
+    dispose = MagicMock(wraps=dispose_plugins)
+    monkeypatch.setattr("mindroom.orchestrator.dispose_plugins", dispose)
+    phase_started = asyncio.Event()
+
+    async def block_teardown(*_args: object, **_kwargs: object) -> None:
+        phase_started.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr(runtime.fleet, phase, block_teardown)
+    reload_task = asyncio.create_task(runtime._apply_config_update_plan(config, plan))
+    try:
+        await asyncio.wait_for(phase_started.wait(), timeout=1)
+        assert runtime.effective_policy_config() is incoming
+    finally:
+        reload_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await reload_task
+
+    dispose.assert_called_once_with(staged)
+    assert runtime.config is config
+    assert runtime.effective_policy_config() is config
+    assert runtime.fleet.bots[bot.agent_name] is bot
+    assert bot.call_manager is manager
+    assert not bridge.closed
+    add_memory.assert_not_awaited()
+    await manager.shutdown()
+    assert bridge.closed
+    add_memory.assert_awaited_once()
+    assert "Book the train" in add_memory.await_args.args[0]
+
+
+def test_incoming_reload_config_is_runtime_local(tmp_path: Path) -> None:
+    """One runtime's uncommitted policy never overrides a second runtime's published policy."""
+    first = _MultiAgentOrchestrator(test_runtime_paths(tmp_path / "first"), config=_config())
+    second = _MultiAgentOrchestrator(test_runtime_paths(tmp_path / "second"), config=_config())
+    incoming = first.config.model_copy(update={"ai_policy": AIPolicyConfig(default=[])})
+
+    with first._use_incoming_reload_config(incoming):
+        assert first.effective_policy_config() is incoming
+        assert second.effective_policy_config() is second.config
+
+    assert first.effective_policy_config() is first.config
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reload", ["unchanged-trust", "replace-embedder"])
+async def test_late_call_finalization_uses_pinned_config_and_published_policy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reload: str,
+) -> None:
+    """A late finalizer neither adopts a different backend nor trusts a replaced Mem0 destination."""
+    config = _config()
+    config.agents["helper"].memory_backend = "mem0"
+    incoming = _incoming_mem0_call_config(config, reload)
+    assert incoming is not None
+    if reload == "unchanged-trust":
+        incoming.agents["helper"].memory_backend = "none"
+    add_memory = AsyncMock()
+    monkeypatch.setattr("mindroom.matrix_rtc.transcript.add_agent_memory", add_memory)
+    client = _client()
+    client.room_get_state.return_value = _state_response(_remote_member_event())
+    bridge = FakeBridge()
+    manager = _manager(client, bridge, tmp_path, config=config)
+    await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
+    transcript = _record_two_minute_exchange(bridge)
+
+    manager.update_config(incoming)
+    await manager.shutdown()
+
+    if reload == "unchanged-trust":
+        add_memory.assert_awaited_once()
+        assert add_memory.await_args.args[2] is config
+    else:
+        add_memory.assert_not_awaited()
+    assert transcript.path.read_text(encoding="utf-8").endswith("Booked\n")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reload", ["none", "deny-all", "chat-model-change"])
+async def test_shutdown_keeps_the_real_file_memory_reference(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reload: str,
+) -> None:
+    """Local call memory is always saved, but its semantic refresh must honor an incoming denial."""
+    config = _config()
+    config.agents["helper"].memory_backend = "file"
+    config.ai_policy = AIPolicyConfig(default=["trusted"], purposes={"speech": "any"})
+    config.memory.embedder.tags = ["trusted"]
+    config.memory.search = MemorySearchConfig(mode="semantic", include=["calls/*.md"], include_entrypoint=True)
+    config.models["chat"] = ModelConfig(provider="openai", id="chat-before")
+    refresh = AsyncMock()
+    monkeypatch.setattr("mindroom.knowledge.refresh_runner.refresh_knowledge_binding_in_subprocess", refresh)
+    client = _client()
+    client.room_get_state.return_value = _state_response(_remote_member_event())
+    bridge = FakeBridge()
+    runtime = _MultiAgentOrchestrator(test_runtime_paths(tmp_path), config=config)
+    manager = _manager(
+        client,
+        bridge,
+        tmp_path,
+        config=config,
+        policy_config_provider=runtime.effective_policy_config,
+    )
+    await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
+    transcript = _record_two_minute_exchange(bridge)
+
+    incoming = None
+    if reload == "deny-all":
+        incoming = config.model_copy(update={"ai_policy": AIPolicyConfig(default=[])})
+    elif reload == "chat-model-change":
+        incoming = config.model_copy(update={"models": {"chat": ModelConfig(provider="openai", id="chat-after")}})
+    scheduler = runtime._knowledge_refresh_scheduler
+    try:
+        with (
+            capture_logs() as logs,
+            runtime._use_incoming_reload_config(incoming) if incoming is not None else nullcontext(),
+        ):
+            await manager.shutdown()
+            await asyncio.gather(*scheduler._tasks.values(), return_exceptions=True)
+    finally:
+        await scheduler.shutdown()
+
+    assert transcript.path.read_text(encoding="utf-8").endswith("Booked\n")
+    memory = (transcript.reference_root / "MEMORY.md").read_text(encoding="utf-8")
+    assert f"Transcript: calls/{transcript.path.name}" in memory
+    assert "Book the train" not in memory
+    if reload == "deny-all":
+        refresh.assert_not_awaited()
+        assert any(
+            log["event"] == "Background knowledge refresh failed" and isinstance(log.get("exc_info"), AIPolicyError)
+            for log in logs
+        )
+    else:
+        refresh.assert_awaited_once()
+        assert refresh.await_args.kwargs["config"].models["chat"].id == "chat-before"
 
 
 @pytest.mark.asyncio
@@ -4127,7 +4653,7 @@ async def test_writeback_failure_does_not_break_teardown(
     assert bridge.closed is True
     assert _call_state(manager).session is None
     failures = [log for log in logs if log["event"] == "call_writeback_failed"]
-    assert [failure["error"] for failure in failures] == ["homeserver exploded"]
+    assert [failure["error_type"] for failure in failures] == ["RuntimeError"]
     assert not any(log["event"] == "call_session_stop_failed" for log in logs)
     await manager.shutdown()
 
@@ -7731,7 +8257,7 @@ async def test_manager_wires_profile_speed_custom_voice_and_speaking_rate_callba
 
     monkeypatch.setattr("mindroom.matrix_rtc.call_manager.build_call_tools", fake_tools)
     monkeypatch.setattr(
-        "mindroom.matrix_rtc.call_backends.get_api_key_for_service",
+        "mindroom.credentials.sync.get_api_key_for_service",
         lambda _service, _runtime_paths: "sk-test",
     )
     config = _config()
@@ -7825,7 +8351,7 @@ async def test_manager_reconnect_preserves_mid_call_speaking_rate(
 
     monkeypatch.setattr("mindroom.matrix_rtc.call_manager.build_call_tools", fake_tools)
     monkeypatch.setattr(
-        "mindroom.matrix_rtc.call_backends.get_api_key_for_service",
+        "mindroom.credentials.sync.get_api_key_for_service",
         lambda _service, _runtime_paths: "sk-test",
     )
     config = _config()
@@ -7869,3 +8395,460 @@ async def test_manager_reconnect_preserves_mid_call_speaking_rate(
     assert bridges[1].agent_options.speed == 0.8
     assert tool_calls[1]["initial_speaking_rate"] == 0.8
     await manager.shutdown()
+
+
+@pytest.fixture
+def direct_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[CallManager, nio.MatrixRoom, AsyncMock]:
+    """Reuse real call admission, transcript and options against the fake Matrix transport."""
+    caller = "@alice:example.org"
+    room = _room()
+    room.add_member(caller, "Alice", None)
+    client = _client()
+    client.rooms[room.room_id] = room
+    client.joined_members.return_value = joined_members_response(room.room_id, caller, BOT_USER)
+    conversation = SimpleNamespace(
+        client=client,
+        conversation_reader=SimpleNamespace(latest_thread_event_id=AsyncMock(return_value="$root")),
+        turn_restrictions=TurnRestrictions(),
+    )
+
+    async def snapshot(origin: CallOrigin, *, context: object) -> CallOriginContext:
+        assert context is conversation
+        return CallOriginContext(origin, caller, "Lobby", None, ())
+
+    monkeypatch.setattr("mindroom.matrix_rtc.call_manager.resolve_direct_call_origin_context", snapshot)
+    support = SimpleNamespace(build_context=MagicMock(return_value=conversation))
+    return _manager(client, FakeBridge(), tmp_path, tool_support=support), room, client
+
+
+def _record_contact_room(paths: RuntimePaths, room_id: str, owner: str) -> None:
+    record = ContactRecord(
+        id="contact-room",
+        status="active",
+        requester=ContactParty(kind="agent", id="mind_alice", owner=owner),
+        target=ContactParty(kind="person", id="@bob:example.org", owner="@bob:example.org"),
+        reason="Plan the trip",
+        requester_side=ContactSide(),
+        target_side=ContactSide(),
+        origin_room_id="!personal:example.org",
+        origin_thread_id=None,
+        room_id=room_id,
+    )
+    update_contacts(paths, lambda book: book.contacts.append(record))
+
+
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revoke", ["leave", "policy", "reload", "shutdown"])
+async def test_direct_call_reserves_slot_and_releases_it_on_revocation(
+    direct_call: tuple[CallManager, nio.MatrixRoom, AsyncMock],
+    revoke: str,
+) -> None:
+    """Room departure, policy loss, profile reload and shutdown share one teardown."""
+    manager, room, _ = direct_call
+    caller = "@alice:example.org"
+    bridge = AsyncMock(spec=WebSocketVoiceBridge)
+    end = WsCallEnd()
+    call = partial(
+        manager.open_ws_call,
+        room_id=room.room_id,
+        requester_id=caller,
+        thread_id=None,
+        bridge=bridge,
+        end=end,
+    )
+    async with call() as active:
+        assert manager.active_call_requesters == (caller,)
+        live = manager.live_call(room.room_id)
+        assert live is not None
+        assert live.id == active.call_id
+        with pytest.raises(CallBusyError):
+            async with call():
+                pytest.fail("A second call started")
+        if revoke == "leave":
+            await manager.on_sync_room_membership(joined_room_ids=set(), left_room_ids={room.room_id})
+        elif revoke == "policy":
+            _set_helper_access(manager._config, users=["@other:example.org"])
+            await manager.revoke_reply_authorization()
+        elif revoke == "reload":
+            manager.update_config(_live_config())
+            await _drain_background_tasks(manager)
+        else:
+            await manager.shutdown()
+        assert end.reason == ("shutdown" if revoke == "shutdown" else "revoked")
+        assert manager.live_call(room.room_id) is None
+        assert not manager.active_call_requesters
+    bridge.aclose.assert_awaited_once()
+
+
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.asyncio
+async def test_direct_and_rtc_conflicts_span_agent_managers(
+    direct_call: tuple[CallManager, nio.MatrixRoom, AsyncMock],
+    tmp_path: Path,
+) -> None:
+    """A room or requester reserved on one transport cannot start on the other, even on a peer bot."""
+    manager, room, _ = direct_call
+    caller = "@alice:example.org"
+    rtc_client = _client()
+    rtc_room = _room(room_id="!rtc:example.org")
+    rtc_config = _config()
+    rtc_config.agents["helper"].rooms = [rtc_room.room_id]
+    rtc = _manager(
+        rtc_client,
+        FakeBridge(),
+        tmp_path,
+        rtc_config,
+        response_admission_gate=manager._response_admission_gate,
+    )
+    rtc_client.room_get_state.return_value = _state_response(_remote_member_event())
+    call = partial(
+        manager.open_ws_call,
+        room_id=room.room_id,
+        requester_id=caller,
+        thread_id=None,
+        bridge=AsyncMock(spec=WebSocketVoiceBridge),
+        end=WsCallEnd(),
+    )
+    async with call():
+        await rtc._reconcile(rtc_room)
+        assert not rtc.active_call_requesters
+        assert rtc.is_busy_for("@other:example.org", room.room_id)
+        assert rtc.is_busy_for(caller, rtc_room.room_id)
+    await rtc._reconcile(rtc_room, retrying=True)
+    assert rtc.active_call_requesters == (caller,)
+    with pytest.raises(CallBusyError):
+        async with call():
+            pytest.fail("Direct call displaced an RTC call")
+    await rtc.shutdown()
+
+
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "refusal",
+    ["gate", "shutdown", "paused", "authorization", "bot_account", "departed", "contact", "backend"],
+)
+async def test_direct_admission_does_not_start_a_rejected_provider(
+    direct_call: tuple[CallManager, nio.MatrixRoom, AsyncMock],
+    refusal: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Recheck runtime and agent policy before materializing or opening the voice provider."""
+    manager, room, matrix = direct_call
+    caller = "@alice:example.org"
+    bridge = AsyncMock(spec=WebSocketVoiceBridge)
+    if refusal == "gate":
+        manager._response_admission_gate.close()
+    elif refusal == "shutdown":
+        await manager.shutdown()
+    elif refusal == "paused":
+        manager._is_accepting_work = lambda: False
+    elif refusal == "authorization":
+        _set_helper_access(manager._config, users=["@other:example.org"])
+    elif refusal == "bot_account":
+        manager._config.bot_accounts = [caller]
+        assert is_sender_allowed_for_agent_reply_in_room(
+            caller,
+            "helper",
+            manager._config,
+            room.room_id,
+            manager._runtime_paths,
+            manager._agent_reply_memberships,
+        )
+    elif refusal == "departed":
+        # The caller was admitted at the handshake but left before sending start; the bot's sync still has them.
+        matrix.joined_members.return_value = joined_members_response(room.room_id, BOT_USER)
+    elif refusal == "contact":
+        _record_contact_room(manager._runtime_paths, room.room_id, caller)
+    else:
+        monkeypatch.setattr("mindroom.matrix_rtc.call_manager.resolve_voice_backend", lambda *_, **__: None)
+    denied = {"authorization", "bot_account", "departed", "contact"}
+    with pytest.raises(CallUnauthorizedError if refusal in denied else CallUnavailableError):
+        async with manager.open_ws_call(
+            room_id=room.room_id,
+            requester_id=caller,
+            thread_id=None,
+            bridge=bridge,
+            end=WsCallEnd(),
+        ):
+            pytest.fail("An unavailable call started")
+    bridge.start_agent.assert_not_awaited()
+    assert not manager.active_call_requesters
+
+
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["none", "left_roster", "policy_changed", "became_contact", "signed_out"])
+async def test_direct_thread_writeback_checks_same_room_membership_at_send(
+    direct_call: tuple[CallManager, nio.MatrixRoom, AsyncMock],
+    change: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finalize locally, but recheck access and the terminal reason before publishing."""
+    manager, room, matrix = direct_call
+    caller = "@alice:example.org"
+    end = WsCallEnd()
+    send = AsyncMock(return_value=delivered_matrix_event("$posted"))
+    monkeypatch.setattr("mindroom.matrix_rtc.call_writeback.send_message_result", send)
+
+    async def record_contact(_: str) -> nio.JoinedMembersResponse:
+        _record_contact_room(manager._runtime_paths, room.room_id, caller)
+        return joined_members_response(room.room_id, caller, BOT_USER)
+
+    async def revoke_session(_: str) -> nio.JoinedMembersResponse:
+        end.finish("revoked")
+        return joined_members_response(room.room_id, caller, BOT_USER)
+
+    async with manager.open_ws_call(
+        room_id=room.room_id,
+        requester_id=caller,
+        thread_id="$root",
+        bridge=AsyncMock(spec=WebSocketVoiceBridge),
+        end=end,
+    ) as active:
+        active.transcript._started_monotonic -= 11
+        active.transcript.record("user", "Book the train", active.transcript.started_at.timestamp())
+        if change == "left_roster":
+            # Local sync is stale, but the authoritative membership read no longer has the caller.
+            matrix.joined_members.return_value = joined_members_response(room.room_id, BOT_USER)
+        elif change == "policy_changed":
+            _set_helper_access(manager._config, users=["@other:example.org"])
+        elif change == "became_contact":
+            # The change arrives after teardown scheduled the write and during the last membership lookup.
+            matrix.joined_members.side_effect = record_contact
+        elif change == "signed_out":
+            # The terminal reason must still veto the send after a write was already scheduled.
+            matrix.joined_members.side_effect = revoke_session
+    await _drain_background_tasks(manager)
+    assert "Book the train" in active.transcript.path.read_text()
+    if change == "none":
+        assert active.will_writeback
+        send.assert_awaited_once()
+        assert send.await_args is not None
+        _, posted_room, content = send.await_args.args
+        assert posted_room == room.room_id
+        assert content["body"].startswith("📞 Voice call · 1 min")
+        assert content["m.relates_to"]["event_id"] == "$root"
+    else:
+        if change in {"became_contact", "signed_out"}:
+            assert active.will_writeback
+        send.assert_not_awaited()
+
+
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.asyncio
+async def test_direct_call_uses_joined_roster_instead_of_lazy_sliding_sync_members(
+    direct_call: tuple[CallManager, nio.MatrixRoom, AsyncMock],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A caller absent from the bot's projection can still start, read context, and write back."""
+    manager, room, matrix = direct_call
+    retitle_thread = MagicMock()
+    monkeypatch.setattr(manager, "_retitle_thread", retitle_thread)
+    caller = "@alice:example.org"
+    room.remove_member(caller)
+    assert caller not in room.users
+    entity_ids(manager._config, manager._runtime_paths)
+    history = AsyncMock(return_value=ConversationPage(messages=(), refresh_pending=(), next_cursor=None))
+    reader = SimpleNamespace(read_strict=history, latest_thread_event_id=AsyncMock(return_value=None))
+    matrix.room_get_state.return_value = _state_response({"type": "m.room.create", "state_key": "", "content": {}})
+    context = SimpleNamespace(
+        client=matrix,
+        room_id=room.room_id,
+        requester_id=caller,
+        config=manager._config,
+        runtime_paths=manager._runtime_paths,
+        conversation_reader=reader,
+        turn_restrictions=TurnRestrictions(),
+    )
+    monkeypatch.setattr(manager._tool_support, "build_context", MagicMock(return_value=context))
+    monkeypatch.setattr(
+        "mindroom.matrix_rtc.call_manager.resolve_direct_call_origin_context",
+        resolve_direct_call_origin_context,
+    )
+    send = AsyncMock(return_value=delivered_matrix_event("$posted"))
+    monkeypatch.setattr("mindroom.matrix_rtc.call_writeback.send_message_result", send)
+    async with manager.open_ws_call(
+        room_id=room.room_id,
+        requester_id=caller,
+        thread_id=None,
+        bridge=AsyncMock(spec=WebSocketVoiceBridge),
+        end=WsCallEnd(),
+    ) as active:
+        history.assert_awaited_once()
+        active.transcript._started_monotonic -= 11
+        active.transcript.record("user", "Book the train", active.transcript.started_at.timestamp())
+    await _drain_background_tasks(manager)
+    send.assert_awaited_once()
+    assert send.await_args is not None
+    _, room_id, content = send.await_args.args
+    assert room_id == room.room_id
+    assert "m.relates_to" not in content
+    retitle_thread.assert_called_once_with(room.room_id, "$posted", "$posted", content["body"])
+    assert caller not in room.users
+
+
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close_code", [1000, 1012, 4401])
+async def test_direct_call_only_writes_back_on_normal_disconnect(
+    direct_call: tuple[CallManager, nio.MatrixRoom, AsyncMock],
+    monkeypatch: pytest.MonkeyPatch,
+    close_code: int,
+) -> None:
+    """Sign-out and Uvicorn restarting must close media without writing the transcript back."""
+    manager, room, matrix = direct_call
+    caller = "@alice:example.org"
+    config, paths = manager._config, manager._runtime_paths
+    agent_user_id = entity_ids(config, paths)["helper"].full_id
+    app = FastAPI()
+    state = ensure_app_state(app)
+    state.api_state = config_lifecycle.ApiState(
+        threading.Lock(),
+        config_lifecycle.ApiSnapshot(1, paths, runtime_config=config),
+    )
+    read_roster = AsyncMock(return_value={caller: "Alice", agent_user_id: "Helper"})
+    state.room_members = read_roster
+    monkeypatch.setattr(
+        state,
+        "room_bots",
+        {"helper": SimpleNamespace(running=True, config=config, call_manager=manager)},
+    )
+    monkeypatch.setattr(
+        state,
+        "embedded",
+        SimpleNamespace(
+            agent_reply_memberships=manager._agent_reply_memberships,
+            refresh_agent_reply_memberships_when_needed=AsyncMock(),
+        ),
+    )
+    sessions = client_sessions.client_session_store(app)
+    token = sessions.create(caller).token
+    bridge = AsyncMock(spec=WebSocketVoiceBridge)
+    monkeypatch.setattr(voice_calls, "WebSocketVoiceBridge", lambda **_: bridge)
+    writeback = AsyncMock(return_value=delivered_matrix_event("$posted"))
+    monkeypatch.setattr("mindroom.matrix_rtc.call_writeback.send_message_result", writeback)
+    frames: asyncio.Queue[Message] = asyncio.Queue()
+    frames.put_nowait({"type": "websocket.connect"})
+    start = {"type": "start", "version": 1, "sample_rate": 16_000, "channels": 1, "frame_ms": 20}
+    frames.put_nowait({"type": "websocket.receive", "text": json.dumps(start)})
+    transcripts: list[CallTranscript] = []
+    server_closes: list[int] = []
+
+    async def send(message: Message) -> None:
+        if message["type"] == "websocket.send" and json.loads(message["text"])["type"] == "ready":
+            _, transcript = manager._live_transcripts[room.room_id]
+            transcript._started_monotonic -= 11
+            transcript.record("user", "Book the train", transcript.started_at.timestamp())
+            transcripts.append(transcript)
+            if close_code == 4401:
+                sessions.revoke(token)
+            else:
+                frames.put_nowait({"type": "websocket.disconnect", "code": close_code})
+        elif message["type"] == "websocket.close":
+            server_closes.append(message["code"])
+
+    socket = WebSocket(
+        {
+            "type": "websocket",
+            "app": app,
+            "headers": [(b"authorization", f"Bearer {token}".encode())],
+            "query_string": b"",
+        },
+        frames.get,
+        send,
+    )
+    async with asyncio.timeout(5):
+        await voice_calls.stream_voice_call(socket, room.room_id, agent_user_id)
+        await _drain_background_tasks(manager)
+    assert server_closes == ([4401] if close_code == 4401 else [])
+    bridge.aclose.assert_awaited_once()
+    assert not manager.active_call_requesters
+    assert len(transcripts) == 1
+    assert "Book the train" in transcripts[0].path.read_text()
+    assert writeback.await_count == (close_code == 1000)
+    read_roster.assert_awaited_once_with(room.room_id)
+    # The handshake roster does not replace the checks immediately before history and writeback.
+    assert matrix.joined_members.await_count == (2 if close_code == 1000 else 1)
+
+
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["shutdown", "revocation"])
+async def test_direct_teardown_failure_does_not_abort_rtc_cleanup(
+    direct_call: tuple[CallManager, nio.MatrixRoom, AsyncMock],
+    monkeypatch: pytest.MonkeyPatch,
+    stop: str,
+) -> None:
+    """Shared lifecycle operations still drain RTC calls when a direct call cannot finish its transcript."""
+    manager, room, matrix = direct_call
+    rtc_bridge = FakeBridge()
+    session = _plain_session(matrix, rtc_bridge)
+    session.room_id = "!other:example.org"
+    session.requester_id = "@bob:example.org"
+    manager._rooms[session.room_id] = _RoomCall(_room(room_id=session.room_id), session=session)
+    monkeypatch.setattr(manager, "_finish_call", AsyncMock(side_effect=OSError("disk full")))
+
+    async def stop_calls() -> None:
+        async with manager.open_ws_call(
+            room_id=room.room_id,
+            requester_id="@alice:example.org",
+            thread_id=None,
+            bridge=AsyncMock(spec=WebSocketVoiceBridge),
+            end=WsCallEnd(),
+        ):
+            if stop == "shutdown":
+                await manager.shutdown()
+            else:
+                _set_helper_access(manager._config, users=["@other:example.org"])
+                await manager.revoke_reply_authorization()
+            assert rtc_bridge.closed
+            assert not manager._ws_calls
+
+    with capture_logs() as logs, pytest.raises(OSError, match="disk full"):
+        await stop_calls()  # The owning context also observes the direct call teardown failure.
+    event = "call_ws_shutdown_failed" if stop == "shutdown" else "call_reply_revocation_failed"
+    assert any(log["event"] == event for log in logs)
+
+
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.asyncio
+async def test_direct_startup_is_cancelled_before_the_slot_is_released(
+    direct_call: tuple[CallManager, nio.MatrixRoom, AsyncMock],
+) -> None:
+    """Revoking a call during provider startup can't publish a live call or leave work running."""
+    manager, room, _ = direct_call
+    bridge = AsyncMock(spec=WebSocketVoiceBridge)
+    starting, released = asyncio.Event(), asyncio.Event()
+    end = WsCallEnd()
+
+    async def start(_: CallVoiceAgentOptions) -> None:
+        starting.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            released.set()
+
+    async def call() -> None:
+        async with manager.open_ws_call(
+            room_id=room.room_id,
+            requester_id="@alice:example.org",
+            thread_id=None,
+            bridge=bridge,
+            end=end,
+        ):
+            pytest.fail("A revoked call started")
+
+    bridge.start_agent.side_effect = start
+    opening = asyncio.create_task(call())
+    await starting.wait()
+    assert manager.is_busy_for("@alice:example.org", room.room_id)
+    await manager.shutdown()
+    with pytest.raises(CallUnavailableError):
+        await opening
+    assert released.is_set()
+    assert end.reason == "shutdown"
+    assert manager.live_call(room.room_id) is None
+    assert not manager.active_call_requesters
+    bridge.aclose.assert_awaited_once()

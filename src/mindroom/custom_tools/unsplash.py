@@ -11,6 +11,8 @@ import httpx
 from mindroom.logging_config import get_logger
 from mindroom.tool_system.authoring import Toolkit
 
+__all__ = ["UnsplashTools"]
+
 logger = get_logger(__name__)
 
 _UnsplashAction = Literal["search", "get", "random", "download"]

@@ -7,7 +7,7 @@ import json
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, cast
 
-from mindroom.ai_run_metadata import ReplyUsage, turn_usage
+from mindroom.ai_run_metadata import ReplyUsage
 from mindroom.delegation.records import (
     DelegationEvent,
     DelegationMetadata,
@@ -16,9 +16,11 @@ from mindroom.delegation.records import (
     DelegationRecordOwner,
 )
 from mindroom.delegation.state import TERMINAL_CHILD_STATUSES, child_execution_identity
-from mindroom.llm.events import RunFinished, TextDelta, ToolCompleted, ToolStarted
+from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
+from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.logging_config import get_logger
+from mindroom.usage.turn import attempt_metrics, turn_metrics
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -27,11 +29,24 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.state import DelegationChild, DelegationTerminalStatus
     from mindroom.delegation.steering import SteeringNote
-    from mindroom.event_journal import ApprovalCall
+    from mindroom.event_journal.approval_calls import ApprovalCall
     from mindroom.llm.events import ReportedCall
     from mindroom.llm.usage import RunMetrics
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = [
+    "ChildAudit",
+    "child_record_receipt",
+    "child_response_usage",
+    "finish_child_record",
+    "flush_child_audit",
+    "open_child_audit",
+    "record_child_event",
+    "record_child_response",
+    "record_child_steering",
+    "record_undelivered_child_steering",
+    "start_child_record",
+]
 
 logger = get_logger(__name__)
 
@@ -273,7 +288,7 @@ async def _append_response_events(
                 data={"content": content},
             ),
         )
-    usage = child_response_usage(response)
+    usage = _usage_wire(response, attempt_metrics(response))
     if usage:
         await owner.append_event(
             handle,
@@ -286,9 +301,12 @@ async def _append_response_events(
     return pending_approval
 
 
-def child_response_usage(response: RunRecord, prior_usage: Sequence[RunMetrics] = ()) -> dict[str, object] | None:
-    """Return the usage of a child's run and ``prior_usage``, its turn's earlier runs', in the shape a reply publishes it."""
-    metrics = turn_usage(prior_usage, response.metrics)
+def child_response_usage(response: RunRecord) -> dict[str, object] | None:
+    """Return the child's own turn usage in the shape a reply publishes it."""
+    return _usage_wire(response, turn_metrics(response))
+
+
+def _usage_wire(response: RunRecord, metrics: RunMetrics | None) -> dict[str, object] | None:
     if metrics is None:
         return None
     # The child's configured model is not at hand here; its run names the provider of each model it called.
@@ -298,6 +316,18 @@ def child_response_usage(response: RunRecord, prior_usage: Sequence[RunMetrics] 
         configured_provider=None,
         model_id=response.model,
     ).to_wire()
+
+
+async def child_record_receipt(child: DelegationChild, *, config: Config, runtime_paths: RuntimePaths) -> str:
+    """Recreate a receipt for a retained child without writing to its record."""
+    if not child.record_locator:
+        return f"Subagent ID: {child.subagent_id}"
+    _, handle = await _open_record(child, config=config, runtime_paths=runtime_paths)
+    return _format_receipt(child, handle)
+
+
+def _format_receipt(child: DelegationChild, handle: DelegationRecordHandle) -> str:
+    return f"{handle.to_receipt()}\nSubagent ID: {child.subagent_id}"
 
 
 async def finish_child_record(
@@ -321,8 +351,7 @@ async def finish_child_record(
         error=result if status != "completed" else None,
         usage=usage,
     )
-    receipt = handle.to_receipt()
-    return f"{receipt}\nSubagent ID: {child.subagent_id}"
+    return _format_receipt(child, handle)
 
 
 def _record_locator(child: DelegationChild) -> DelegationRecordLocator:

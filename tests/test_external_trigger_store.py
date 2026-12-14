@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -21,6 +22,7 @@ from mindroom.config.personal_agents import (
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
 from mindroom.delivery_replay import DeliveryEventClaim
+from mindroom.external_triggers import store as trigger_store
 from mindroom.external_triggers.auth import mint_trigger_capability
 from mindroom.external_triggers.store import (
     ExternalTriggerRecord,
@@ -30,6 +32,7 @@ from mindroom.external_triggers.store import (
     external_trigger_replay_store,
     heartbeat_activity_anchor,
     last_heartbeat_or_delivery_at,
+    list_active_external_triggers_readonly,
     public_key_fingerprint,
 )
 from mindroom.matrix.identity import managed_account_key
@@ -154,10 +157,74 @@ def test_create_single_use_capability_stores_only_token_hash(tmp_path: Path) -> 
 
     assert record.auth == "capability"
     assert record.delivery_mode == "single_use"
+    assert record.expires_at == record.created_at + 86400
     assert record.key_id is None
     assert record.public_key is None
     assert record.capability_token_hash == hashlib.sha256(token.encode()).hexdigest()
     assert token not in store.store_path.read_text(encoding="utf-8")
+
+
+def test_expired_callbacks_are_absent_from_reads_delivery_and_owner_actions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The boundary is inclusive and does not depend on a cleanup pass."""
+    store = ExternalTriggerStore(_runtime_paths(tmp_path))
+    config = _config(callback_ttl_seconds=60)
+    record, _ = _create_capability(store, config)
+    trigger_id, expires_at = record.trigger_id, record.created_at + 60
+    snapshot = store.delivery_snapshot(trigger_id, config=config, config_generation=1)
+    assert snapshot is not None
+    assert store.get_record(trigger_id, now=expires_at - 1) == record
+    assert store.list_records(owner_user_id=_OWNER, now=expires_at - 1) == [record]
+
+    monkeypatch.setattr(trigger_store, "time", SimpleNamespace(time=lambda: expires_at))
+    assert store.get_record(trigger_id) is None
+    assert store.list_records(owner_user_id=_OWNER) == []
+    assert store.delivery_snapshot(trigger_id, config=config, config_generation=1) is None
+    assert not store.is_current_replay_scope(trigger_id, snapshot.replay_scope)
+    with pytest.raises(ExternalTriggerStoreError, match="not found"):
+        store.set_enabled(trigger_id, enabled=False, actor_user_id=_OWNER, config=config)
+    with pytest.raises(ExternalTriggerStoreError, match="not found"):
+        store.delete_record(trigger_id, actor_user_id=_OWNER, config=config)
+    assert store.get_record(trigger_id, now=expires_at - 1) == record
+    assert store.prune_expired_single_use_and_list(now=expires_at) == []
+    assert store.get_record(trigger_id, now=expires_at - 1) is None
+
+
+def test_readonly_active_triggers_do_not_create_lock_file(tmp_path: Path) -> None:
+    """Read an existing atomic snapshot without taking a lock or pruning expired callbacks."""
+    paths = _runtime_paths(tmp_path)
+    store = ExternalTriggerStore(paths)
+    config = _config()
+    reusable = _create(store, config)
+    callback, _ = _create_capability(store, config)
+    assert callback.expires_at is not None
+    lock_path = store.store_path.with_suffix(".json.lock")
+    lock_path.unlink()
+    original = store.store_path.read_bytes()
+
+    active = list_active_external_triggers_readonly(paths, now=callback.expires_at - 1)
+    assert {record.trigger_id for record in active} == {reusable.trigger_id, callback.trigger_id}
+    assert list_active_external_triggers_readonly(paths, now=callback.expires_at) == [reusable]
+    assert not lock_path.exists()
+    assert store.store_path.read_bytes() == original
+
+
+def test_insert_prunes_expired_callbacks_before_collision_and_quota_checks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Expired callbacks free both their ID and quota slot without a monitor tick."""
+    store = ExternalTriggerStore(_runtime_paths(tmp_path))
+    config = _config(max_triggers_per_owner=1, callback_ttl_seconds=60)
+    record, _ = _create_capability(store, config)
+    monkeypatch.setattr(trigger_store, "time", SimpleNamespace(time=lambda: record.created_at + 60))
+
+    replacement = _create(store, config, trigger_id=record.trigger_id)
+
+    assert store.list_records() == [replacement]
+    assert replacement.uid != record.uid
 
 
 def test_consume_single_use_deletes_only_matching_record(tmp_path: Path) -> None:
@@ -189,6 +256,9 @@ def test_consumed_single_use_trigger_keeps_its_delivered_event_record(tmp_path: 
     replay_store.mark_event_delivered(snapshot.replay_scope, record.uid, now=1_000, ttl_seconds=300)
     store.consume_single_use(record.trigger_id, expected_uid=record.uid)
 
+    inode = store.store_path.stat().st_ino
+    assert store.prune_expired_single_use_and_list() == []
+    assert store.store_path.stat().st_ino == inode
     duplicate_claim = replay_store.claim_event_id(snapshot.replay_scope, record.uid, now=1_001, ttl_seconds=300)
     assert duplicate_claim is DeliveryEventClaim.DELIVERED
 
@@ -594,20 +664,23 @@ def test_record_store_invalid_allowed_kinds_type_fails_closed(tmp_path: Path, al
 
 
 def test_record_store_read_oserror_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Store path stat failures should map to the store-unavailable boundary."""
-    store = ExternalTriggerStore(_runtime_paths(tmp_path))
-    original_exists = type(store.store_path).exists
+    """Snapshot read failures map to the same store error with or without a lock."""
+    paths = _runtime_paths(tmp_path)
+    store = ExternalTriggerStore(paths)
+    original_read_text = type(store.store_path).read_text
 
-    def raise_for_store_path(path: Path) -> bool:
+    def raise_for_store_path(path: Path, **kwargs: str) -> str:
         if path == store.store_path:
             msg = "permission denied"
             raise OSError(msg)
-        return original_exists(path)
+        return original_read_text(path, **kwargs)
 
-    monkeypatch.setattr(type(store.store_path), "exists", raise_for_store_path)
+    monkeypatch.setattr(type(store.store_path), "read_text", raise_for_store_path)
 
     with pytest.raises(ExternalTriggerStoreError, match="invalid"):
         store.list_records()
+    with pytest.raises(ExternalTriggerStoreError, match="invalid"):
+        list_active_external_triggers_readonly(paths, now=1)
 
 
 def test_non_owner_cannot_modify_trigger_but_admin_can(tmp_path: Path) -> None:
@@ -875,13 +948,18 @@ def test_legacy_record_without_activity_fields_loads(tmp_path: Path) -> None:
     runtime_paths = _runtime_paths(tmp_path)
     store = ExternalTriggerStore(runtime_paths)
     record = _create(store, _config(), trigger_id="deploy")
+    callback, _ = _create_capability(store, _config())
     raw = json.loads(store.store_path.read_text(encoding="utf-8"))
+    del raw["triggers"][callback.trigger_id]["expires_at"]
     for field in ("last_fired_at", "heartbeat_interval_seconds", "last_heartbeat_at", "heartbeat_alerted_at"):
         raw["triggers"]["deploy"].pop(field)
     store.store_path.write_text(json.dumps(raw), encoding="utf-8")
 
     loaded = store.get_record("deploy")
     assert loaded is not None
+    legacy_callback = store.get_record(callback.trigger_id, now=callback.created_at + 86401)
+    assert legacy_callback is not None
+    assert legacy_callback.expires_at is None
     assert loaded.heartbeat_interval_seconds is None
     assert loaded.heartbeat_alerted_at is None
     assert last_heartbeat_or_delivery_at(loaded) is None
@@ -960,10 +1038,10 @@ def test_heartbeat_management_resets_alert(tmp_path: Path) -> None:
     still_enabled = store.set_enabled(trigger_id, enabled=True, actor_user_id=_OWNER, config=config)
     assert still_enabled.heartbeat_alerted_at == alerted_at
     assert still_enabled.version == rotated.version + 1
-    reapplied = store.update_heartbeat(trigger_id, heartbeat_interval_seconds=60, actor_user_id=alias, config=config)
+    reapplied = store.update_settings(trigger_id, heartbeat_interval_seconds=60, actor_user_id=alias, config=config)
     assert reapplied.heartbeat_alerted_at == alerted_at
     assert reapplied.version == still_enabled.version + 1
-    updated = store.update_heartbeat(trigger_id, heartbeat_interval_seconds=120, actor_user_id=alias, config=config)
+    updated = store.update_settings(trigger_id, heartbeat_interval_seconds=120, actor_user_id=alias, config=config)
     assert updated.heartbeat_alerted_at == alerted_at
     assert updated.heartbeat_interval_seconds == 120
     assert updated.version == reapplied.version + 1
@@ -976,7 +1054,7 @@ def test_heartbeat_management_resets_alert(tmp_path: Path) -> None:
     enabled = store.set_enabled(trigger_id, enabled=True, actor_user_id=_OWNER, config=config)
     assert enabled.heartbeat_alerted_at is None
     mark(enabled)
-    disarmed = store.update_heartbeat(trigger_id, heartbeat_interval_seconds=None, actor_user_id=alias, config=config)
+    disarmed = store.update_settings(trigger_id, heartbeat_interval_seconds=None, actor_user_id=alias, config=config)
     assert disarmed.heartbeat_interval_seconds is None
     assert disarmed.heartbeat_alerted_at is None
     assert store.get_record(trigger_id) == disarmed
@@ -989,7 +1067,7 @@ def test_store_validates_heartbeat_interval_on_update(tmp_path: Path, interval: 
     config = _config()
     record = _create(store, config)
     with pytest.raises(ValidationError, match="heartbeat_interval_seconds"):
-        store.update_heartbeat(
+        store.update_settings(
             record.trigger_id,
             heartbeat_interval_seconds=interval,
             actor_user_id=_OWNER,

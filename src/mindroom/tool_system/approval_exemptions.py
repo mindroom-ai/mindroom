@@ -15,6 +15,8 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
 
+__all__ = ["register_tool_approval_exemption", "tool_call_is_approval_exempt"]
+
 _EXEMPTION_PREDICATES: dict[str, Callable[[Mapping[str, object], RuntimePaths], bool]] = {}
 
 

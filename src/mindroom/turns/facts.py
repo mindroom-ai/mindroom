@@ -2,23 +2,38 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from mindroom.commands.parsing import command_parser
+from mindroom.commands.parsing import CommandType, command_input, command_parser, parse_goal_text
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.dispatch_source import (
+    EDIT_SOURCE_KIND,
+    IMAGE_SOURCE_KIND,
+    MEDIA_SOURCE_KIND,
     MESSAGE_SOURCE_KIND,
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
     VOICE_SOURCE_KIND,
     is_visible_router_voice_echo_content,
 )
-from mindroom.turn_origin import TurnOrigin, classify_turn_origin
+from mindroom.turn_origin import TurnIntent, TurnOrigin, classify_turn_origin
+from mindroom.turn_record import SourceDisposition
+from mindroom.turn_restrictions import TurnRestrictions
 
 if TYPE_CHECKING:
     from mindroom.commands.parsing import Command
+    from mindroom.tool_system.plugins import ConfigPlugins
+
+__all__ = ["IngressFacts", "RunIdentity", "command_for", "is_voice_echo", "source_disposition_for"]
 
 _USER_RELAY_SOURCE_KINDS: frozenset[str] = frozenset({TRUSTED_INTERNAL_RELAY_SOURCE_KIND, VOICE_SOURCE_KIND})
+_AUTHORED_SOURCE_KINDS = {
+    MESSAGE_SOURCE_KIND,
+    EDIT_SOURCE_KIND,
+    VOICE_SOURCE_KIND,
+    IMAGE_SOURCE_KIND,
+    MEDIA_SOURCE_KIND,
+}
 
 # Who a turn runs as, plus the sender that stays its speaker when it wrote for that requester.
 type RunIdentity = tuple[str, str | None]
@@ -59,9 +74,16 @@ class IngressFacts:
     mention_names: tuple[str, ...] = ()
     # Whether this event's mentions name the owner account and no agent or team: it is aimed at nobody who answers.
     aimed_at_owner: bool = False
-    # Whether this is a contact room of the responder that refuses the sender: only the counterparty and the
-    # responder's owner start an active contact's turns, and a removed contact's room starts none.
+    # Whether contact admission refused the event; only an active contact's agents can take turns in its room.
     contact_refused: bool = False
+    # The contact room assigned its local owner as requester, not an authenticated managed reply delegating to them.
+    contact_owner_substituted: bool = False
+    physical_sender_is_human: bool = False
+    restrictions: TurnRestrictions = field(default_factory=TurnRestrictions)
+    silent: bool = False
+    # Keep the command resolver and its handlers on the same generation through async dispatch.
+    command_plugins: ConfigPlugins | None = field(default=None, compare=False, repr=False)
+    recovering_command: bool = False
 
     @property
     def routed_event_id(self) -> str | None:
@@ -75,7 +97,7 @@ class IngressFacts:
 
     @property
     def run_requester_id(self) -> str:
-        """Return who the turn runs as: the acting requester when an entity wrote it for one, else the lane requester."""
+        """Return who the turn runs as, including a delegate's requester or the contact room's owner."""
         return self.acting_requester_id or self.lane_requester_id
 
     @property
@@ -116,6 +138,18 @@ class IngressFacts:
         return bool(self.routed_event_ids) or self.sender_entity_name == ROUTER_AGENT_NAME
 
     @property
+    def human_route(self) -> bool:
+        """Only a journal-authenticated hidden handoff can carry authored proof."""
+        return (
+            bool(self.routed_event_ids)
+            and self.sender_is_managed
+            and self.original_sender_is_human
+            and not self.acts_for_requester
+            and self.automation_origin is None
+            and self.origin.intent is TurnIntent.ROUTER_HANDOFF
+        )
+
+    @property
     def router_relay(self) -> bool:
         """Return whether a route relays a human's or a configured bot account's message."""
         return (
@@ -138,6 +172,8 @@ class IngressFacts:
             acts_for_requester=self.acts_for_requester,
             routed=self._routed,
             automation_origin=self.automation_origin,
+            restrictions=self.restrictions,
+            silent=self.silent,
         )
 
 
@@ -168,4 +204,36 @@ def command_for(facts: IngressFacts, command_text: str, source_count: int = 1) -
     """
     if source_count != 1 or facts.source_kind != MESSAGE_SOURCE_KIND or facts.aimed_at_owner:
         return None
-    return command_parser.parse(command_text, facts.mention_names)
+    resolver = facts.command_plugins.commands.canonical_plugin_name if facts.command_plugins is not None else None
+    parsed = command_parser.parse(
+        command_text,
+        facts.mention_names,
+        # The journal has a command claim even if reload removed the spelling. Never route it to a model on replay.
+        resolve_plugin_name=(lambda token: token.lower()) if facts.recovering_command else resolver,
+    )
+    if (
+        parsed
+        and parsed.type is CommandType.GOAL
+        and (not facts.physical_sender_is_human or facts.sender_is_managed or facts.acts_for_requester)
+    ):
+        return None
+    return parsed
+
+
+def source_disposition_for(facts: IngressFacts, text: str) -> SourceDisposition | None:
+    """Classify only a conversational revision the physical human sender authored."""
+    if (
+        not facts.physical_sender_is_human
+        or facts.sender_is_managed
+        or facts.acts_for_requester
+        or facts.aimed_at_owner
+        or facts.source_kind not in _AUTHORED_SOURCE_KINDS
+        or facts.origin.intent is not TurnIntent.USER_MESSAGE
+    ):
+        return None
+    if goal := parse_goal_text(command_input(text, facts.mention_names)):
+        return {
+            "resume": SourceDisposition.GOAL_RESUME,
+            "start": SourceDisposition.GOAL,
+        }.get(goal[0], SourceDisposition.GOAL_USAGE)
+    return None

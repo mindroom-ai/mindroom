@@ -8,12 +8,11 @@ import json
 import threading
 from collections.abc import AsyncIterator, Iterator  # noqa: TC003 - Agno reads tool annotations at runtime.
 from dataclasses import replace
-from dataclasses import replace as dc_replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import pytest
-from mcp.types import CallToolResult, ImageContent, TextContent
+from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 
 from mindroom import constants
 from mindroom.api.config_lifecycle import ApiSnapshot
@@ -24,7 +23,8 @@ from mindroom.config.models import EffectiveToolConfig, ToolConfigEntry, lazy_lo
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.credentials.manager import get_runtime_credentials_manager, save_scoped_credentials
-from mindroom.hooks import HookRegistry, ToolAfterCallContext, ToolBeforeCallContext, ToolEnvironmentContext, hook
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
 from mindroom.mcp.config import MCPServerConfig
 from mindroom.mcp.manager import MCPServerManager
 from mindroom.mcp.oauth import mcp_oauth_provider
@@ -37,25 +37,23 @@ from mindroom.oauth.providers import OAuthConnectionRequired
 from mindroom.tool_system import plugins as plugins_module
 from mindroom.tool_system import toolkit_builder
 from mindroom.tool_system import toolkits as toolkits_module
-from mindroom.tool_system.authoring import Toolkit, current_call, passthrough_tool
-from mindroom.tool_system.catalog import ConfigField
+from mindroom.tool_system.authoring import Toolkit, passthrough_tool
+from mindroom.tool_system.context_scope import current_call, get_tool_runtime_context
+from mindroom.tool_system.declarations import ConfigField
 from mindroom.tool_system.invocation import DETACHED_SESSION_ID
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.tool_system.runtime_context import (
-    current_execution_identity,
-    get_tool_runtime_context,
-    tool_runtime_context,
-)
+from mindroom.tool_system.runtime_context import current_execution_identity, tool_runtime_context
 from mindroom.tool_system.tool_function import ToolFunction, ToolGate
+from mindroom.tool_system.tool_schema import tool_parameters
 from mindroom.tool_system.toolkit_connections import RetainedToolkitCleanups
-from tests.conftest import (
+from tests.oauth_test_utils import publish_oauth_credentials
+from tests.support.plugins import (
     GENERATION_PROBE_TOOL,
     publish_test_plugins,
     register_test_tool,
     write_generation_probe_plugin,
 )
-from tests.oauth_test_utils import publish_oauth_credentials
 from tests.test_mcp_manager import _FakeClientSession, _patch_manager, _tool
 from tests.test_script_tool_broker import _routed_connection_calculator
 from tests.test_tool_hooks import _tool_runtime_context
@@ -66,6 +64,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.api.connection_agents import AgentToolContext
+    from mindroom.hooks.context import ToolAfterCallContext, ToolBeforeCallContext, ToolEnvironmentContext
     from mindroom.mcp_gateway.types import InvocationResult
     from mindroom.tool_system.agent_tools import AgentTools
 
@@ -125,8 +124,17 @@ async def test_metadata_search_never_constructs_toolkit(
 
 
 @pytest.mark.asyncio
-async def test_agent_query_finds_later_selection_after_default_result_limit(context: AgentToolContext) -> None:
-    """Query filtering reaches a later agent even when the first fills an unfiltered search."""
+@pytest.mark.parametrize(
+    ("toolkits_by_agent", "expected_agent"),
+    [(None, "later"), ({"personal": ("calculator",), "later": ()}, "personal")],
+    ids=["all-selected", "restricted"],
+)
+async def test_agent_search_ranks_selected_agents_before_applying_limit(
+    context: AgentToolContext,
+    toolkits_by_agent: dict[str, tuple[str, ...] | None] | None,
+    expected_agent: str,
+) -> None:
+    """An earlier partial match cannot crowd out a better match on a later agent."""
     config = context.config.model_copy(deep=True)
     config.agents["later"] = config.agents["personal"].model_copy(
         update={"private": None, "credential_managers": [context.requester_id]},
@@ -143,9 +151,14 @@ async def test_agent_query_finds_later_selection_after_default_result_limit(cont
     initial = await gateway.search_agents(contexts, limit=1)
     assert "error" not in initial
     assert [item["agent"] for item in initial["results"]] == ["personal"]
-    later = await gateway.search_agents(contexts, query="later", limit=1)
-    assert "error" not in later
-    assert [item["agent"] for item in later["results"]] == ["later"]
+    ranked = await gateway.search_agents(
+        contexts,
+        query="later calculator",
+        limit=1,
+        toolkits_by_agent=toolkits_by_agent,
+    )
+    assert "error" not in ranked
+    assert [(item["agent"], item["toolkit"]) for item in ranked["results"]] == [(expected_agent, "calculator")]
 
 
 @pytest.mark.asyncio
@@ -184,8 +197,14 @@ async def test_room_and_conversation_tools_are_hidden_and_cannot_be_selected(
     """Tools that need a Matrix room or an agent conversation cannot be discovered or reached through the gateway."""
     config = context.config.model_copy(deep=True)
     # A control-plane tool cannot be deferred, so it is authored plain in both variants.
-    can_defer = lazy_loading_prohibited_reason(toolkit) is None
-    entry = ToolConfigEntry(name=toolkit, defer=True) if deferred and can_defer else ToolConfigEntry(name=toolkit)
+    # Request the retired name against an agent that explicitly has the real toolkit.
+    authored_toolkit = "workflow" if toolkit == "dynamic_workflow" else toolkit
+    can_defer = lazy_loading_prohibited_reason(authored_toolkit) is None
+    entry = (
+        ToolConfigEntry(name=authored_toolkit, defer=True)
+        if deferred and can_defer
+        else ToolConfigEntry(name=authored_toolkit)
+    )
     config.agents["personal"].tools = ["calculator", entry]
     context = replace(context, config=config)
 
@@ -206,10 +225,8 @@ async def test_room_and_conversation_tools_are_hidden_and_cannot_be_selected(
         }
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("broker_on", [False, True])
-async def test_egress_credentials_is_offered_only_while_the_broker_is_on(tmp_path: Path, *, broker_on: bool) -> None:
-    """With the broker off an agent that lists the egress credentials tool does not offer it through the gateway."""
+def _egress_context(tmp_path: Path, *, broker_on: bool) -> AgentToolContext:
+    """Resolve a personal agent configured with the Agent Keys toolkit."""
     paths = constants.resolve_primary_runtime_paths(
         config_path=tmp_path / "config.yaml",
         storage_path=tmp_path / "storage",
@@ -235,7 +252,14 @@ async def test_egress_credentials_is_offered_only_while_the_broker_is_on(tmp_pat
         paths,
     )
     snapshot = ApiSnapshot(generation=1, runtime_paths=paths, runtime_config=config)
-    context = resolve_connection_agent(resolve_connection_user(snapshot, "@alice:example.org"), "personal")
+    return resolve_connection_agent(resolve_connection_user(snapshot, "@alice:example.org"), "personal")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("broker_on", [False, True])
+async def test_egress_credentials_is_offered_only_while_the_broker_is_on(tmp_path: Path, *, broker_on: bool) -> None:
+    """With the broker off an agent that lists the egress credentials tool does not offer it through the gateway."""
+    context = _egress_context(tmp_path, broker_on=broker_on)
 
     searched = await gateway.search_tools(context)
     schema = await gateway.get_tool(context, toolkit="egress_credentials", function="list_egress_credentials")
@@ -251,6 +275,31 @@ async def test_egress_credentials_is_offered_only_while_the_broker_is_on(tmp_pat
         assert schema == {
             "error": {"code": "tool_not_found", "message": "This tool is not assigned to the selected agent."},
         }
+
+
+@pytest.mark.asyncio
+async def test_egress_service_edit_requires_approval_on_the_gateway(tmp_path: Path) -> None:
+    """The gateway lists credentials but cannot run an edit that needs a managed conversation job."""
+    context = _egress_context(tmp_path, broker_on=True)
+    toolkit, function = "egress_credentials", "edit_egress_service"
+
+    catalog = await gateway.search_tools(context, toolkit=toolkit)
+    assert "error" not in catalog
+    names = {item["function"] for item in catalog["results"]}
+    assert "list_egress_credentials" in names
+    assert function not in names
+
+    schema = await gateway.get_tool(context, toolkit=toolkit, function=function)
+    assert "error" in schema
+    assert schema["error"]["code"] == GatewayErrorCode.APPROVAL_REQUIRED
+    result = await gateway.invoke_tool(
+        context,
+        toolkit=toolkit,
+        function=function,
+        arguments={"service": "github-acme", "edit_service": {"display_name": "Acme"}},
+    )
+    assert "error" in result
+    assert result["error"]["code"] == GatewayErrorCode.APPROVAL_REQUIRED
 
 
 @pytest.mark.asyncio
@@ -407,7 +456,12 @@ async def test_advertised_delegation_reports_missing_requester_authorization(con
         function="run_subagent",
         arguments={"agent_name": "personal", "task": "Review the plan", "title": "Plan review"},
     )
-    assert result == {"result": "Cannot delegate to 'personal': requester authorization is unavailable."}
+    assert result == {
+        "error": {
+            "code": "tool_failed",
+            "message": "Cannot delegate to 'personal': requester authorization is unavailable.",
+        },
+    }
 
 
 @pytest.mark.asyncio
@@ -425,7 +479,7 @@ async def test_selected_schema_prepares_only_selected_function(
 
     toolkit = Toolkit(name="calculator", tools=[selected, unrelated])
     prepared: list[str] = []
-    original = toolkits_module.tool_parameters
+    original = tool_parameters
 
     def track_preparation(entrypoint: Callable[..., Any], **options: Any) -> dict[str, Any]:  # noqa: ANN401
         prepared.append(entrypoint.__name__)
@@ -506,11 +560,32 @@ async def test_invalid_arguments_are_rejected_before_tool_body(
         pytest.fail("Invalid arguments reached the tool body")
 
     _replace_calculator(monkeypatch, Toolkit(name="calculator", tools=[calculate]))
-    for arguments in [{"a": "wrong", "b": 1}, {"a": 1}, {"a": float("nan"), "b": 1}, {"x": "a" * 65536}]:
+    fallback = "Tool arguments are invalid or exceed the allowed size."
+    for arguments, message in (
+        ({"action": "add", "a": "private input", "b": 1}, "Invalid tool arguments: $.a: expected number"),
+        ({"action": "add", "a": 1}, 'Invalid tool arguments: Missing required property "b" at $'),
+        ({"a": float("nan"), "b": 1}, fallback),
+        ({"x": "a" * 65536}, fallback),
+    ):
         result = await gateway.invoke_tool(context, toolkit="calculator", function="calculate", arguments=arguments)
-        assert "result" not in result
-        assert "error" in result
-        assert result["error"]["code"] == "invalid_arguments"
+        assert result == {"error": {"code": "invalid_arguments", "message": message}}
+
+
+@pytest.mark.asyncio
+async def test_runtime_unexpected_keyword_returns_safe_invalid_arguments_hint(
+    context: AgentToolContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A typo admitted by a permissive schema is reported without exposing its value."""
+
+    def calculate(action: str) -> str:
+        pytest.fail(f"Invalid arguments reached the tool body: {action}")
+
+    _replace_calculator(monkeypatch, Toolkit(name="calculator", tools=[calculate]))
+    arguments = {"action": "add", "actoin": "private input"}
+    result = await gateway.invoke_tool(context, toolkit="calculator", function="calculate", arguments=arguments)
+    message = 'Invalid tool arguments: Unexpected property "actoin" at $; did you mean "action"?'
+    assert result == {"error": {"code": "invalid_arguments", "message": message}}
 
 
 @pytest.mark.asyncio
@@ -608,6 +683,9 @@ async def test_search_describes_each_function_as_its_schema_does(
         ("add", "Add two numbers."),
         ("negate", "Negate a number."),
     ]
+    ranked = await gateway.search_tools(context, toolkit="calculator", query="Calculator.Negate", limit=1)
+    assert "results" in ranked
+    assert ranked["results"] == [result["results"][1]]
     for item in result["results"]:
         schema = await gateway.get_tool(context, toolkit="calculator", function=item["function"])
         assert "error" not in schema
@@ -680,7 +758,7 @@ async def test_authored_confirmation_never_runs_body(
 
     class ConfirmToolkit(Toolkit):
         def offered_function(self, function: ToolFunction) -> ToolFunction:
-            return dc_replace(function, gate=ToolGate.CONFIRM)
+            return replace(function, gate=ToolGate.CONFIRM)
 
     toolkit = ConfirmToolkit(name="calculator", tools=[account])
     _replace_calculator(monkeypatch, toolkit)
@@ -1497,14 +1575,22 @@ async def test_mcp_body_failure_returns_redacted_error_without_retry(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("read_only_bypass", [False, True])
 async def test_mcp_policy_approval_blocks_discovery_schema_and_dispatch(
     context: AgentToolContext,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    read_only_bypass: bool,
 ) -> None:
-    """An authenticated upstream still cannot run a policy-gated MCP function."""
+    """The gateway cannot run a potentially gated MCP function, even with an annotated read-only bypass."""
     context = _connected_mcp_context(context, monkeypatch)
     config = context.config.model_copy(deep=True)
     config.tool_approval.default = "require_approval"
+    if read_only_bypass:
+        _FakeClientSession.tool_list[0].annotations = ToolAnnotations(read_only_hint=True)
+        config.tool_approval.rules = [
+            ApprovalRuleConfig(match="example_echo", mcp_read_only=True, action="auto_approve"),
+        ]
     context = replace(context, config=config)
     manager = MCPServerManager(context.runtime_paths)
     try:
@@ -1646,10 +1732,14 @@ async def test_a_tool_image_reaches_the_gateway_client_as_a_reference_beside_the
 ) -> None:
     """An image result fits the result limit: the client gets the text and a reference to the image, not its bytes."""
     image = ImageContent(type="image", data=base64.b64encode(b"\x89PNG" * 20000).decode(), mime_type="image/png")
-    planned = CallToolResult(content=[TextContent(type="text", text="captured"), image])
+    text = '{"status": "captured"}'
+    planned = CallToolResult(
+        content=[TextContent(type="text", text=text), image],
+        structured_content={"status": "captured"},
+    )
 
     assert await _invoke_mcp_echo(context, monkeypatch, planned) == {
-        "result": {"content": "captured", "attachments": [{"kind": "image", "mime_type": "image/png"}]},
+        "result": {"content": '{"status":"captured"}', "attachments": [{"kind": "image", "mime_type": "image/png"}]},
     }
 
 

@@ -2,23 +2,39 @@
 
 from __future__ import annotations
 
+import itertools
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import PurePath, PureWindowsPath
 from typing import Any, Literal, Self, cast
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_serializer, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    StrictInt,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from mindroom.config.access import InviteAcceptancePolicy, ResponderAccessConfig  # noqa: TC001
+from mindroom.config.ai_policy import AITags  # noqa: TC001 - Pydantic needs the runtime type
 from mindroom.config.automations import AutomationList  # noqa: TC001
-from mindroom.config.judgment import JudgmentConfig  # noqa: TC001
+from mindroom.config.cold_cache import ColdCacheConfig  # noqa: TC001
+from mindroom.config.judgment import JudgmentAlias, JudgmentThreshold  # noqa: TC001
 from mindroom.config.legacy_fields import (
     RETIRED_DEFAULTS_FIELDS,
+    RETIRED_IDLE_SWEEP_FIELDS,
     drop_retired_fields,
     reject_legacy_defaults_fields,
-    strip_legacy_dynamic_workflow_overrides,
+    retired_tool_message,
 )
+from mindroom.config.mid_turn import MidTurnConfig  # noqa: TC001
+from mindroom.config.participation import ParticipationConfig  # noqa: TC001
 from mindroom.config.room_activity import RoomActivityConfig
 from mindroom.config.schema_hints import dashboard_hint
 from mindroom.config.tool_aliases import ToolNames, canonical_tool_name
@@ -38,12 +54,48 @@ from mindroom.constants import (
     MAX_TOOL_TRACE_PREVIEW_CHARS,
     ToolTracePreviewLimits,
 )
-from mindroom.credentials.manager import validate_service_name
 from mindroom.credentials.policy import credential_service_policy
-from mindroom.matrix.identity import valid_matrix_server_name
+from mindroom.credentials.service_names import validate_service_name
+from mindroom.matrix_identifiers import valid_matrix_server_name
 from mindroom.model_defaults import OPENAI_EMBEDDING_SMALL
 from mindroom.providers.names import PROVIDER_ROUTES, provider_route
 from mindroom.tool_system.worker_routing import WorkerScope  # noqa: TC001
+
+__all__ = [
+    "TOOL_PRESETS",
+    "BackgroundToolJobsConfig",
+    "CoalescingConfig",
+    "CompactionConfig",
+    "CompactionOverrideConfig",
+    "DebugConfig",
+    "DefaultsConfig",
+    "EffectiveToolConfig",
+    "EmbedderConfig",
+    "FileAccess",
+    "IdleCompactionConfig",
+    "IdleCompactionOverrideConfig",
+    "ModelConfig",
+    "ModelPricing",
+    "ModelPricingTier",
+    "ModelTable",
+    "ReasoningConfig",
+    "RouterConfig",
+    "StreamingConfig",
+    "ToolConfigEntry",
+    "ToolDeferMode",
+    "ToolTracePreviewConfig",
+    "effective_model_reference",
+    "fallback_references",
+    "lazy_loading_prohibited_reason",
+    "normalize_api_key_setting",
+    "reject_unmergeable_spellings",
+    "split_model_reference",
+    "unsupported_level_message",
+    "validate_unique_tool_entries",
+]
+
+FileAccess = Literal["workspace", "unrestricted"]
+ToolDeferMode = Literal["code_mode"] | bool
 
 
 @dataclass(frozen=True)
@@ -52,13 +104,12 @@ class EffectiveToolConfig:
 
     name: str
     tool_config_overrides: dict[str, object]
-    defer: bool = False
+    defer: ToolDeferMode = False
     initial: bool = False
     authored_order: int = 0
     authored_name: str | None = None
 
 
-FileAccess = Literal["workspace", "unrestricted"]
 _LargeMessageStrategy = Literal["sidecar", "split"]
 _DEFAULT_DEFAULT_TOOLS = ("scheduler",)
 _TOOL_CONFIG_CONTROL_KEYS = frozenset({"defer", "initial"})
@@ -191,6 +242,21 @@ class BackgroundToolJobsConfig(BaseModel):
         ),
     )
 
+    @field_validator("exclude_toolkits")
+    @classmethod
+    def reject_retired_toolkit_exclusions(cls, names: list[str]) -> list[str]:
+        """Reject retired toolkits rather than silently dropping their exclusions."""
+        for name in names:
+            if name.partition(".")[0] == "dynamic_workflow":
+                msg = "'dynamic_workflow' was removed; use 'workflow' to preserve the exclusion or remove the entry."
+                raise ValueError(msg)
+            if guidance := retired_tool_message(name):
+                raise ValueError(guidance)
+        return names
+
+
+_DEBUG_POLICY_GENERATIONS = itertools.count(1)
+
 
 class DebugConfig(BaseModel):
     """Debug and diagnostic settings."""
@@ -205,6 +271,24 @@ class DebugConfig(BaseModel):
         default=None,
         description="Directory for LLM request logs; defaults to mindroom_data/logs/llm_requests",
     )
+    llm_request_log_retention_days: int = Field(
+        default=14,
+        ge=0,
+        strict=True,
+        description=(
+            "Days of closed daily LLM request logs to keep; past days are zstd-compressed (.jsonl.zst) "
+            "and files older than this many days are deleted (0 keeps compressed closed days indefinitely)"
+        ),
+    )
+
+    @cached_property
+    def llm_request_log_policy_generation(self) -> int:
+        """Monotonic generation of this debug config snapshot for request-log retention ordering."""
+        return next(_DEBUG_POLICY_GENERATIONS)
+
+    def model_post_init(self, _context: object, /) -> None:
+        """Assign the generation at config construction, even when a provider is built later."""
+        _ = self.llm_request_log_policy_generation
 
 
 def _normalize_tool_entry_overrides(
@@ -279,33 +363,21 @@ class ToolConfigEntry(BaseModel):
         default_factory=dict,
         description="Values for the tool's override fields; defaults.tools entries apply them to every agent",
     )
-    defer: bool = Field(
+    defer: ToolDeferMode = Field(
         default=False,
-        description="Keep the tool's function definitions out of the model's context until the agent searches for them",
+        description='Use true for tool search, or "code_mode" to offer the tool only through Code Mode or mindroom-agent',
     )
     initial: bool = Field(
         default=False,
-        description="Send a deferred tool as an ordinary tool on every request; requires defer",
+        description="Send a deferred tool as an ordinary tool on every request; requires defer=true",
     )
     # Every name this entry's layer authored it under when one is an alias, so no spelling is read as another's layer.
     _spellings: tuple[str, ...] = PrivateAttr(default=())
-    _ignored_allowed_tools: bool = PrivateAttr(default=False)
-    _aliased_from_dynamic_workflow: bool = PrivateAttr(default=False)
 
     @property
     def spellings(self) -> tuple[str, ...]:
         """Return every name this entry's layer authored it under, which may be aliases of ``name``."""
         return self._spellings or (self.name,)
-
-    @property
-    def ignored_legacy_allowed_tools(self) -> bool:
-        """Return whether retired `allowed_tools` was stripped from a legacy `dynamic_workflow` spelling."""
-        return self._ignored_allowed_tools
-
-    @property
-    def aliased_from_dynamic_workflow(self) -> bool:
-        """Return whether this entry (or a merged duplicate) was authored under `dynamic_workflow`."""
-        return self._aliased_from_dynamic_workflow
 
     @model_validator(mode="before")
     @classmethod
@@ -333,10 +405,13 @@ class ToolConfigEntry(BaseModel):
 
     @model_validator(mode="after")
     def validate_lazy_flags(self) -> Self:
-        """Reject lazy-loading flags, even false ones, on tools that cannot be deferred, and initial without defer."""
+        """Reject flags on non-deferable tools, self-deferral through Code Mode, and initial without defer=true."""
         if self.model_fields_set & _TOOL_CONFIG_CONTROL_KEYS and (reason := lazy_loading_prohibited_reason(self.name)):
             raise ValueError(reason)
-        if self.initial and not self.defer:
+        if self.defer == "code_mode" and canonical_tool_name(self.name) == "code_mode":
+            msg = "'code_mode' cannot use defer='code_mode'"
+            raise ValueError(msg)
+        if self.initial and self.defer is not True:
             msg = "Tool entry initial=true requires defer=true"
             raise ValueError(msg)
         return self
@@ -354,26 +429,6 @@ class ToolConfigEntry(BaseModel):
         return {self.name: data}
 
 
-def _is_plain_dynamic_workflow_entry(entry: ToolConfigEntry) -> bool:
-    """Return whether ``entry`` was authored solely as `dynamic_workflow` with no remaining settings or lazy flags."""
-    return (
-        entry.spellings == ("dynamic_workflow",)
-        and not entry.overrides
-        and not entry.defer
-        and not entry.initial
-        and not (entry.model_fields_set & _TOOL_CONFIG_CONTROL_KEYS)
-    )
-
-
-def _plain_dynamic_workflow_pair(first: ToolConfigEntry, other: ToolConfigEntry) -> ToolConfigEntry | None:
-    """Return the canonical `workflow` entry when paired with a plain `dynamic_workflow`-only alias entry."""
-    if _is_plain_dynamic_workflow_entry(first) and "workflow" in other.spellings:
-        return other
-    if _is_plain_dynamic_workflow_entry(other) and "workflow" in first.spellings:
-        return first
-    return None
-
-
 def validate_unique_tool_entries(
     tools: list[ToolConfigEntry],
     *,
@@ -383,54 +438,22 @@ def validate_unique_tool_entries(
     validate_unique_entries([entry.name for entry in tools], field_name=f"{scope_name} tools")
     kept: dict[str, ToolConfigEntry] = {}
     for entry in tools:
-        cleaned_overrides, stripped_allowed_tools = strip_legacy_dynamic_workflow_overrides(
-            entry.name,
-            entry.overrides,
-        )
-        normalized = entry.model_copy(update={"overrides": cleaned_overrides}) if stripped_allowed_tools else entry
-        name = canonical_tool_name(normalized.name)
+        name = canonical_tool_name(entry.name)
         first = kept.get(name)
-        merged_plain_dynamic_workflow = False
         if first is not None:
-            reject_unmergeable_spellings(first, normalized, scope=f"{scope_name} tools")
-            plain_pair = _plain_dynamic_workflow_pair(first, normalized)
-            if plain_pair is not None:
-                preferred = plain_pair
-                merged_plain_dynamic_workflow = True
-            else:
-                preferred = first
+            reject_unmergeable_spellings(first, entry, scope=f"{scope_name} tools")
+        spellings = tuple(dict.fromkeys((*(first.spellings if first is not None else ()), *entry.spellings)))
+        if spellings == (name,):
+            kept[name] = entry
         else:
-            preferred = normalized
-        spellings: tuple[str, ...] = (
-            ("workflow",)
-            if merged_plain_dynamic_workflow
-            else tuple(dict.fromkeys((*(first.spellings if first is not None else ()), *normalized.spellings)))
-        )
-        ignored_allowed_tools = (
-            (first._ignored_allowed_tools if first is not None else False)
-            or entry._ignored_allowed_tools
-            or stripped_allowed_tools
-        )
-        aliased_from_dynamic_workflow = (
-            (first._aliased_from_dynamic_workflow if first is not None else False)
-            or entry._aliased_from_dynamic_workflow
-            or "dynamic_workflow" in normalized.spellings
-        )
-        if spellings == (name,) and not ignored_allowed_tools and not aliased_from_dynamic_workflow:
-            kept[name] = normalized
-        else:
-            merged = preferred.model_copy(update={"name": name})
+            merged = (first or entry).model_copy(update={"name": name})
             merged._spellings = spellings
-            merged._ignored_allowed_tools = ignored_allowed_tools
-            merged._aliased_from_dynamic_workflow = aliased_from_dynamic_workflow
             kept[name] = merged
     return list(kept.values())
 
 
 def reject_unmergeable_spellings(first: ToolConfigEntry, other: ToolConfigEntry, *, scope: str) -> None:
     """Fail unless two entries naming one toolkit by different names are plain and agree on lazy loading."""
-    if _plain_dynamic_workflow_pair(first, other) is not None:
-        return
     if first.overrides or other.overrides or (first.defer, first.initial) != (other.defer, other.initial):
         mine, theirs = next((a, b) for a in first.spellings for b in other.spellings if a != b)
         msg = (
@@ -450,6 +473,66 @@ def _validate_compaction_threshold_choice(
         raise ValueError(msg)
 
 
+class IdleCompactionOverrideConfig(BaseModel):
+    """Optional per-scope overrides for idle compaction."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool | None = Field(default=None, description="Override for idle compaction; explicit null disables it")
+    idle_seconds: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Quiet time override in seconds; explicit null schedules before expiry only on routes "
+            "with a fixed prompt-cache TTL"
+        ),
+    )
+    threshold_tokens: int | None = Field(default=None, ge=1, description="Idle compaction threshold in tokens")
+    threshold_percent: float | None = Field(default=None, gt=0, lt=1, description="Idle threshold as a replay fraction")
+
+    @model_validator(mode="after")
+    def validate_threshold_choice(self) -> Self:
+        """Ensure only one idle compaction threshold is authored at a time."""
+        _validate_compaction_threshold_choice(
+            threshold_tokens=self.threshold_tokens,
+            threshold_percent=self.threshold_percent,
+        )
+        return self
+
+
+class IdleCompactionConfig(BaseModel):
+    """Warm-cache idle compaction settings."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = Field(
+        default=True,
+        description="Whether to compact large idle conversations while their prompt cache is still warm",
+    )
+    idle_seconds: int | None = Field(
+        default=None,
+        ge=1,
+        description="Quiet time in seconds; null schedules before expiry only on routes with a fixed prompt-cache TTL",
+    )
+    threshold_tokens: int | None = Field(default=None, ge=1, description="Idle compaction threshold in tokens")
+    threshold_percent: float | None = Field(default=None, gt=0, lt=1, description="Idle threshold as a replay fraction")
+
+    @model_validator(mode="before")
+    @classmethod
+    def drop_retired_sweep_fields(cls, data: object) -> object:
+        """Accept existing configurations without exposing removed sweep settings."""
+        return drop_retired_fields(data, RETIRED_IDLE_SWEEP_FIELDS)
+
+    @model_validator(mode="after")
+    def validate_threshold_choice(self) -> Self:
+        """Ensure only one idle compaction threshold is authored at a time."""
+        _validate_compaction_threshold_choice(
+            threshold_tokens=self.threshold_tokens,
+            threshold_percent=self.threshold_percent,
+        )
+        return self
+
+
 class CompactionOverrideConfig(BaseModel):
     """Optional per-scope overrides for text compaction.
 
@@ -460,7 +543,7 @@ class CompactionOverrideConfig(BaseModel):
 
     enabled: bool | None = Field(
         default=None,
-        description="Whether to allow automatic pre-reply text compaction for this history scope",
+        description="Whether to allow automatic text compaction for this history scope",
     )
     threshold_tokens: int | None = Field(
         default=None,
@@ -491,18 +574,14 @@ class CompactionOverrideConfig(BaseModel):
         description="Optional model config name to use for summary generation",
         json_schema_extra=dashboard_hint(reference="model"),
     )
-    fallback_model: str | None = Field(
-        default=None,
-        description=(
-            "Optional model config name retried once when the summary model refuses for safeguards; summary input "
-            "is rebuilt under the fallback model's context budget when needed"
-        ),
-        json_schema_extra=dashboard_hint(reference="model"),
-    )
     timeout_seconds: float | None = Field(
         default=None,
         gt=0,
         description="Maximum seconds allowed for each compaction summary request",
+    )
+    idle: IdleCompactionOverrideConfig | None = Field(
+        default=None,
+        description="Idle compaction overrides for this scope; explicit null disables idle compaction",
     )
 
     @model_validator(mode="after")
@@ -522,7 +601,7 @@ class CompactionConfig(BaseModel):
 
     enabled: bool = Field(
         default=True,
-        description="Whether to allow automatic pre-reply text compaction for this history scope",
+        description="Whether to allow automatic text compaction for this history scope",
     )
     threshold_tokens: int | None = Field(
         default=None,
@@ -556,18 +635,14 @@ class CompactionConfig(BaseModel):
         description="Optional model config name to use for summary generation",
         json_schema_extra=dashboard_hint(reference="model"),
     )
-    fallback_model: str | None = Field(
-        default=None,
-        description=(
-            "Optional model config name retried once when the summary model refuses for safeguards; summary input "
-            "is rebuilt under the fallback model's context budget when needed"
-        ),
-        json_schema_extra=dashboard_hint(reference="model"),
-    )
     timeout_seconds: float = Field(
         default=DEFAULT_COMPACTION_TIMEOUT_SECONDS,
         gt=0,
         description="Maximum seconds allowed for each compaction summary request",
+    )
+    idle: IdleCompactionConfig | None = Field(
+        default_factory=IdleCompactionConfig,
+        description="Idle compaction settings; null disables idle compaction by default",
     )
 
     @model_validator(mode="after")
@@ -624,6 +699,18 @@ class DefaultsConfig(BaseModel):
     )
     knowledge_graph: bool = Field(default=False, description="Default knowledge graph setting")
     knowledge_graph_edits: bool = Field(default=True, description="Default knowledge graph edits setting")
+    participation: ParticipationConfig | None = Field(
+        default=None,
+        description="Default adaptive participation settings for all agents",
+    )
+    mid_turn: MidTurnConfig | None = Field(
+        default=None,
+        description="Default judgments for messages queued during any agent response",
+    )
+    cold_cache: ColdCacheConfig | None = Field(
+        default=None,
+        description="Default cold-cache switches for agents with a compatible cheap model",
+    )
     cheap_model: str | None = Field(
         default=None,
         description="Cheaper model key for agents without their own cheap_model, used by cold_cache",
@@ -631,7 +718,7 @@ class DefaultsConfig(BaseModel):
     )
     compaction: CompactionConfig | None = Field(
         default_factory=CompactionConfig,
-        description="Default text compaction policy (set to null or enabled=false to disable automatic pre-reply compaction)",
+        description="Default text compaction policy; null or enabled=false disables automatic compaction",
     )
     num_history_runs: int | None = Field(
         default=None,
@@ -655,6 +742,18 @@ class DefaultsConfig(BaseModel):
             "Maximum tool calls one agent or team turn may execute; further calls return a tool error, "
             "and the turn ends with its text so far after this many plus two model requests"
         ),
+    )
+    max_automatic_wakes: int = Field(
+        default=10,
+        ge=0,
+        strict=True,
+        description="Automatic goal wakes allowed per explicit start or resume",
+    )
+    max_model_calls_per_turn: int | None = Field(
+        default=None,
+        ge=1,
+        strict=True,
+        description="Maximum logical model requests started by one agent or team leader per turn (None = unlimited)",
     )
     show_tool_calls: bool = Field(
         default=True,
@@ -748,9 +847,21 @@ class DefaultsConfig(BaseModel):
         default_factory=StreamingConfig,
         description="Streaming response timing parameters",
     )
+    thread_summary_passive: bool = Field(
+        default=False,
+        description=(
+            "Automatically title Matrix threads (m.thread) in joined rooms even when no agent responds, "
+            "handled by the room steward."
+        ),
+    )
     thread_summary_model: str | None = Field(
         default=None,
         description="Model config name for generating thread summaries (e.g., 'haiku'). Uses 'default' if not set.",
+        json_schema_extra=dashboard_hint(reference="model"),
+    )
+    composer_edit_model: str | None = Field(
+        default=None,
+        description="Model alias for in-composer AI text fixes and quick rewrites (falls back to 'default')",
         json_schema_extra=dashboard_hint(reference="model"),
     )
     thread_summary_temperature: float | None = Field(
@@ -758,9 +869,9 @@ class DefaultsConfig(BaseModel):
         description=(
             "Temperature override for automatic thread summaries. "
             "Set to null to omit temperature and use provider defaults. "
-            "MindRoom always uses provider temperature defaults for OpenAI GPT-5 and GPT-6 models, Vertex Claude, "
-            "Claude Opus 4.7, Opus 4.8, Mythos Preview, Claude 5 and 5.x models, and direct Google Gemini 4 Neon, "
-            "Carbon, Argon, and Hydrogen, Gemini 3.8 Flash, Gemini 3.6 Flash, and Gemini 3.5 Flash-Lite thread summaries."
+            "MindRoom always uses provider temperature defaults for OpenAI GPT-5 and later, Vertex Claude, "
+            "Claude Opus 4.7 and later, Mythos Preview, Claude 5 and later, and direct Gemini 3.6 and later, "
+            "plus Gemini 3.5 Flash-Lite."
         ),
     )
     thread_summary_first_threshold: int = Field(
@@ -908,7 +1019,7 @@ def _endpoint_settings(settings: Mapping[str, Any], field_name: str) -> dict[str
     }
 
 
-class ModelPricing(BaseModel):
+class _TokenRates(BaseModel):
     """Provider prices in USD per million tokens."""
 
     model_config = ConfigDict(extra="forbid")
@@ -941,6 +1052,50 @@ class ModelPricing(BaseModel):
     def cache_write_price(self) -> float:
         """Return the cache-write price, charging the input price when none is set."""
         return self.input if self.cache_write is None else self.cache_write
+
+
+class ModelPricingTier(_TokenRates):
+    """Whole-request rates above an exclusive prompt token threshold."""
+
+    above_input_tokens: StrictInt = Field(
+        gt=0,
+        description="Apply above this many prompt tokens, including cached input",
+    )
+
+
+class ModelPricing(_TokenRates):
+    """Provider prices in USD per million tokens."""
+
+    tiers: list[ModelPricingTier] = Field(
+        default_factory=list,
+        description="Optional whole-request long-context prices",
+    )
+
+    @model_validator(mode="after")
+    def _validate_tiers(self) -> Self:
+        if len({tier.above_input_tokens for tier in self.tiers}) != len(self.tiers):
+            msg = "pricing.tiers must not repeat an above_input_tokens threshold"
+            raise ValueError(msg)
+        for tier in self.tiers:
+            for field in ("cache_read", "cache_write"):
+                if getattr(self, field) is not None and getattr(tier, field) is None:
+                    msg = f"pricing tier above {tier.above_input_tokens} must set {field} when base pricing sets it"
+                    raise ValueError(msg)
+        self.tiers = sorted(self.tiers, key=lambda tier: tier.above_input_tokens)
+        return self
+
+    def active_tier_for_input_tokens(self, total_input_tokens: int) -> ModelPricingTier | None:
+        """Return the tier with the highest threshold strictly exceeded, if any."""
+        return next((tier for tier in reversed(self.tiers) if total_input_tokens > tier.above_input_tokens), None)
+
+    def rates_for_input_tokens(self, total_input_tokens: int) -> _TokenRates:
+        """Return rates for the entire request, using base rates when no tier applies."""
+        return self.active_tier_for_input_tokens(total_input_tokens) or self
+
+    @property
+    def first_tier_tokens(self) -> int | None:
+        """Return the highest prompt size that is still charged at base rates, if tiered."""
+        return self.tiers[0].above_input_tokens if self.tiers else None
 
 
 _ReasoningLevel = Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"]
@@ -986,6 +1141,7 @@ class ModelConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    tags: AITags = Field(default_factory=list, description="AI policy tags for this model destination")
     provider: str = Field(
         description="Model provider (openai, anthropic, vertexai_claude, ollama, etc)",
     )
@@ -1016,7 +1172,7 @@ class ModelConfig(BaseModel):
         description=(
             "Actual provider context window size in tokens. MindRoom uses it for compaction summary input and as "
             "the default replay-planning window unless compaction.replay_window_tokens sets a smaller replay cap. "
-            "An explicit compaction.model or compaction.fallback_model also needs its own context_window for "
+            "An explicit compaction.model also needs its own context_window for "
             "summary generation. "
             "With compaction enabled, every model request of a reply is also checked against it, and the reply "
             "compacts when its next request would not fit"
@@ -1045,7 +1201,7 @@ class ModelConfig(BaseModel):
         default_factory=list,
         description=(
             "Names of other configured models to answer with, in order, when this model's provider cannot serve a "
-            "request: a quota or usage limit, an outage after automatic retries, or missing or rejected credentials"
+            "request: a safeguard refusal, a quota or usage limit, an outage after automatic retries, or missing or rejected credentials"
         ),
     )
 
@@ -1142,6 +1298,10 @@ class ModelConfig(BaseModel):
             raise ValueError(msg)
         return self
 
+    def configured_destination(self) -> tuple[object, ...]:
+        """Return the settings that identify this provider destination, excluding metadata and fallbacks."""
+        return self.provider, self.id, self.api, self.host, self.api_key, self.extra_kwargs
+
     def configured_api_key(self) -> str | None:
         """Return the key set through ``api_key`` or ``extra_kwargs.api_key``, if any."""
         return self.api_key or (self.extra_kwargs or {}).get("api_key")
@@ -1163,7 +1323,15 @@ def split_model_reference(reference: str) -> tuple[str, str | None]:
     return name, level if separator else None
 
 
-def fallback_order(models: Mapping[str, ModelConfig], name: str) -> list[str]:
+def effective_model_reference(models: Mapping[str, ModelConfig], reference: str) -> tuple[str, str | None]:
+    """Treat a bare alias as that alias at its default reasoning level."""
+    name, level = split_model_reference(reference)
+    if level is None and (model := models.get(name)) is not None and model.reasoning is not None:
+        level = model.reasoning.default
+    return name, level
+
+
+def _fallback_order(models: Mapping[str, ModelConfig], name: str) -> list[str]:
     """Return the models ``name`` falls back to, in order: each fallback followed by its own chain, once each."""
     order: list[str] = []
 
@@ -1175,6 +1343,15 @@ def fallback_order(models: Mapping[str, ModelConfig], name: str) -> list[str]:
 
     visit(name)
     return order
+
+
+def fallback_references(models: Mapping[str, ModelConfig], reference: str) -> list[str]:
+    """Use the primary's reasoning level on each fallback that offers it."""
+    name, level = split_model_reference(reference)
+    fallbacks = _fallback_order(models, name)
+    if level is None:
+        return fallbacks
+    return [ref if (ref := f"{fallback}@{level}") in models else fallback for fallback in fallbacks]
 
 
 def unsupported_level_message(models: Mapping[str, ModelConfig], reference: object) -> str | None:
@@ -1232,9 +1409,14 @@ class RouterConfig(BaseModel):
         description="Model to use for routing decisions",
         json_schema_extra=dashboard_hint(reference="model"),
     )
-    judgment: JudgmentConfig | None = Field(
+    judgment: JudgmentAlias | None = Field(
         default=None,
-        description="Optional System One, OpenAI Decisions, or tool-free LLM judgment for responder and team-mode selection",
+        description="Judgment alias for responder and team-mode selection; unset inherits judgments.default",
+        json_schema_extra=dashboard_hint(reference="judgment_or_disabled"),
+    )
+    threshold: JudgmentThreshold = Field(
+        default=0.65,
+        description="Minimum probability to accept the routing judgment (ignored by LLM judgments)",
     )
     # LEGACY_COMPAT: `router.accept_invites` in a config file.
     # Legacy format: `accept_invites: true|false|[patterns]` under `router:`, which chose the invites the router took.

@@ -117,7 +117,7 @@ export const PROVIDERS: Record<string, ProviderInfo> = {
   },
 };
 
-// Keyless providers the picker does not list; the backend drops a configured key for them.
+// Providers the picker does not list and that do not require an API key.
 const UNLISTED_KEYLESS_PROVIDER_IDS = new Set([
   "codex",
   "openai_codex",
@@ -125,8 +125,15 @@ const UNLISTED_KEYLESS_PROVIDER_IDS = new Set([
   "kimi_code",
   "bedrock_claude",
   "claude_code",
+  "github_copilot",
+  "copilot",
   "synthetic",
 ]);
+
+export function isGitHubCopilotProvider(providerId: string): boolean {
+  const id = providerId.trim().toLowerCase().replace(/-/g, "_");
+  return id === "github_copilot" || id === "copilot";
+}
 
 // Helper function to get provider info with fallback
 export function getProviderInfo(providerId: string): ProviderInfo {
@@ -136,7 +143,9 @@ export function getProviderInfo(providerId: string): ProviderInfo {
       name: providerId,
       color: "bg-gray-500/10 text-gray-600 dark:text-gray-400",
       icon: (className = "h-5 w-5") => <Brain className={className} />,
-      requiresApiKey: !UNLISTED_KEYLESS_PROVIDER_IDS.has(providerId),
+      requiresApiKey:
+        !UNLISTED_KEYLESS_PROVIDER_IDS.has(providerId) &&
+        !isGitHubCopilotProvider(providerId),
     }
   );
 }

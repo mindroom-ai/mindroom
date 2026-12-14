@@ -36,9 +36,9 @@ from mindroom.tool_system.output_files import ToolOutputFilePolicy
 from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.toolkits import adapt_toolkit
-from tests.conftest import live_turn_tools_for_test
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.minimal_agent_fixtures import cli_window
+from tests.support.turn_inputs import live_turn_tools_for_test
 from tests.test_agent_tool_calls import _catalog, _toolkit
 
 
@@ -55,7 +55,7 @@ async def _run(tmp_path, result, *, policy=None):  # noqa: C901
         hooks.append((call.function.name, "after"))
         return value
 
-    async def run_shell_command(args: str, timeout: int = 30, tail: int = 100) -> str:  # noqa: ASYNC109
+    async def run_shell_command(args: str, kill_after: int = 30, tail: int = 100) -> str:
         # HTTP arrives in a separate task without the provider stream's context.
         receipts.append(
             await asyncio.create_task(
@@ -298,24 +298,24 @@ async def test_single_oversized_schema_is_retrievable_through_scoped_context(tmp
         output_file_policy=ToolOutputFilePolicy(tmp_path / "workspace"),
     )
     try:
-        async with owner._window("outer"):
+        async with owner._window("outer") as window:
             response = await owner.operation(
-                window="outer",
+                window=window,
                 operation=ToolDescribeOperation(operation="tools.describe", toolkit="big", function="huge"),
             )
-        assert len(json.dumps(response).encode()) < 32768
-        name = response["context"]["name"]
-        parts = []
-        offset = 0
-        while offset is not None:
-            page = await owner.operation(
-                window=None,
-                operation=ContextReadOperation(operation="context.read", name=name, offset=offset),
-            )
-            parts.append(page["text"])
-            offset = page["next_offset"]
-        descriptor = json.loads("".join(parts))
-        assert descriptor["input_schema"]["properties"]["property_399"] == properties["property_399"]
+            assert len(json.dumps(response).encode()) < 32768
+            name = response["context"]["name"]
+            parts = []
+            offset = 0
+            while offset is not None:
+                page = await owner.operation(
+                    window=window,
+                    operation=ContextReadOperation(operation="context.read", name=name, offset=offset),
+                )
+                parts.append(page["text"])
+                offset = page["next_offset"]
+            descriptor = json.loads("".join(parts))
+            assert descriptor["input_schema"]["properties"]["property_399"] == properties["property_399"]
     finally:
         await owner.close()
 
@@ -386,8 +386,8 @@ async def test_admission_uses_current_window_context_after_rebuild(tmp_path) -> 
                 owner.bind_catalog(await catalog_for_window())
             token = tag.set(label)
             try:
-                async with owner._window(label):
-                    admitted = await submit(label)
+                async with owner._window(label) as window:
+                    admitted = await submit(window)
             finally:
                 tag.reset(token)
             assert (await owner.get_call(admitted["call_id"]))["outcome"] == label

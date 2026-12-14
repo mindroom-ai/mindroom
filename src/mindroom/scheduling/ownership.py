@@ -16,6 +16,8 @@ if TYPE_CHECKING:
 
     from mindroom.scheduling.tasks import ScheduledWorkflow
 
+__all__ = ["legacy_router_task_owner", "room_from_state"]
+
 
 def room_from_state(room_id: str, own_user_id: str, events: Iterable[dict[str, object]]) -> nio.MatrixRoom:
     """Build the membership and power view of a room from its full state, as Matrix sync would."""
@@ -54,5 +56,5 @@ def legacy_router_task_owner(
 def _may_send_trigger(room: nio.MatrixRoom, user_id: str, workflow: ScheduledWorkflow) -> bool:
     if user_id not in room.users or user_id in room.invited_users:
         return False
-    trigger_type = "m.room.encrypted" if room.encrypted else scheduled_trigger_message_type(workflow)
+    trigger_type = "m.room.encrypted" if room.encrypted else scheduled_trigger_message_type(workflow.silent)
     return room.power_levels.can_user_send_message(user_id, trigger_type)

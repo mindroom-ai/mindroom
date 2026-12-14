@@ -12,16 +12,22 @@ from dataclasses import asdict, dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
-from mindroom import constants
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.event_journal import turn_rows
 from mindroom.event_journal.legacy_ledger import import_legacy_ledger_file, legacy_summary_sources
 from mindroom.history.session_context import load_scope_session_from_storage, load_scrubbed_scope_session
 from mindroom.history.storage import remove_runs_answering
 from mindroom.logging_config import get_logger
+from mindroom.run_metadata_keys import (
+    MATRIX_SOURCE_EVENT_IDS_METADATA_KEY,
+    MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY,
+    MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY,
+    MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY,
+)
 from mindroom.turn_record import (
     PreparedVoiceSource,
     RevisionSnapshotChangedError,
+    SourceDisposition,
     SourceEventRevision,
     TurnRecord,
     canonicalize_turn_record,
@@ -40,6 +46,8 @@ if TYPE_CHECKING:
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.runtime_context import ToolRuntimeSupport
     from mindroom.turn_policy import ResponseAction
+
+__all__ = ["ClaimContended", "ClaimRefused", "SourcePreparation", "TurnClaim", "TurnStore", "TurnStoreDeps"]
 
 logger = get_logger(__name__)
 # Retention keeps a turn this long, and at most this many, unless it still owns unfinished work.
@@ -290,9 +298,18 @@ class TurnStore:
         """Return the event ID of the visible echo tracked for one source event."""
         return await self.deps.turn_records.read(turn_rows.visible_echo, source_event_id)
 
-    async def turn_record_for_response_event_id(self, response_event_id: str) -> TurnRecord | None:
+    async def turn_record_for_response_event_id(
+        self,
+        response_event_id: str,
+        *,
+        principal_id: str | None = None,
+    ) -> TurnRecord | None:
         """Return the durable turn that owns one visible response event."""
-        return await self.deps.turn_records.read(turn_rows.turn_for_response_event, response_event_id)
+        return await self.deps.turn_records.read(
+            turn_rows.turn_for_response_event,
+            response_event_id,
+            principal_id=principal_id,
+        )
 
     async def redacted_event_ids(self, room_id: str, event_ids: tuple[str, ...]) -> frozenset[str]:
         """Return which of a room's events are redacted, for readers of stored conversations outside a reply."""
@@ -420,8 +437,9 @@ class TurnStore:
         edited_event_id: str,
         prompt: str,
         revision: SourceEventRevision,
+        disposition: SourceDisposition | None = None,
     ) -> None:
-        """Commit an edit's text and revision to the turn it loaded as its regeneration claims the reply.
+        """Commit an edit's selected revision, text, and disposition when its regeneration claims the reply.
 
         Whether the turn was answered stays as it was: the regeneration's answer records that.
         """
@@ -433,6 +451,7 @@ class TurnStore:
             edited_event_id=edited_event_id,
             prompt=prompt,
             revision=revision,
+            disposition=disposition,
         )
 
     async def record_visible_echo(self, room_id: str, source_event_id: str, echo_event_id: str) -> None:
@@ -646,6 +665,7 @@ class TurnStore:
         *,
         history_scope: HistoryScope | None,
         conversation_target: MessageTarget,
+        has_media: bool | None = None,
     ) -> TurnRecord:
         """Attach the persisted regeneration context for one response."""
         return canonicalize_turn_record(
@@ -653,6 +673,7 @@ class TurnStore:
             response_owner=self.deps.turn_records.agent_name,
             history_scope=history_scope,
             conversation_target=conversation_target,
+            has_media=has_media if has_media is not None else turn_record.has_media,
         )
 
     def build_run_metadata(self, turn_record: TurnRecord) -> dict[str, Any] | None:
@@ -660,14 +681,14 @@ class TurnStore:
         if not turn_record.source_event_ids:
             return None
         metadata: dict[str, Any] = {
-            constants.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: list(turn_record.source_event_ids),
+            MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: list(turn_record.source_event_ids),
         }
         if turn_record.discovery_event_ids:
-            metadata[constants.MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY] = list(turn_record.discovery_event_ids)
+            metadata[MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY] = list(turn_record.discovery_event_ids)
         if turn_record.source_event_prompts is not None:
-            metadata[constants.MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY] = dict(turn_record.source_event_prompts)
+            metadata[MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY] = dict(turn_record.source_event_prompts)
         if turn_record.source_event_revisions is not None:
-            metadata[constants.MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY] = {
+            metadata[MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY] = {
                 event_id: list(revision) for event_id, revision in turn_record.source_event_revisions.items()
             }
         if turn_record.requester_id is not None:

@@ -6,21 +6,31 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from mindroom.ai import run_delegated_child_response
-from mindroom.ai_run_metadata import prior_usage_by_run
-from mindroom.delegation.background import carried_job_receipts, delegation_child
-from mindroom.delegation.cost import SubagentCost, merge_by_key
+from mindroom.budgets.limits import remaining_cost_usd
+from mindroom.delegation.background import carried_job_cost, delegation_child, reconcile_delegation
+from mindroom.delegation.cost import SubagentCost
 from mindroom.delegation.execution import delegation_call_job
 from mindroom.delegation.lifecycle import (
+    DelegationPendingError,
+    NodeAdmissionRefusal,
     authorize_delegation,
-    child_own_usage,
     delegation_grant,
     original_prompt,
     prepare_child_turn,
+    retained_child_own_usage,
     workflow_call_prompt,
+    workflow_node_admission,
+    workflow_work_left,
 )
 from mindroom.delegation.parent_updates import PARENT_CHANNEL_KEY
 from mindroom.delegation.personas import follow_up_refusal
-from mindroom.delegation.recovery import paused_for_approval, read_child_run, settled_subagent
+from mindroom.delegation.recovery import (
+    confirmation_call_ids,
+    interrupt_child,
+    paused_for_approval,
+    read_child_run,
+    settled_subagent,
+)
 from mindroom.delegation.sessions import SubagentSessionError
 from mindroom.delegation.state import (
     APPROVAL_TOOLKITS_KEY,
@@ -31,21 +41,25 @@ from mindroom.delegation.state import (
 from mindroom.delegation.workers import validate_sandbox_child
 from mindroom.history.interrupted_replay import render_stopped_attempt
 from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT, is_recovered_run
-from mindroom.tool_jobs.runtime import waited_for_approval, waited_for_user
+from mindroom.run_metadata_keys import RECEIVED_DELEGATIONS_KEY
+from mindroom.session_storage.checkpoint import retry_checkpoint_read
+from mindroom.tool_jobs.runtime import JobRecoveryBlockedError, waited_for_approval, waited_for_user
 from mindroom.tool_system.events import format_tool_completed_event
-from mindroom.tool_system.output_files import OUTPUT_PATH_ARGUMENT
-from mindroom.tool_system.plugins import config_plugins
-from mindroom.tool_system.runtime_context import require_tool_runtime_context
+from mindroom.tool_system.runtime_context import live_plugins, require_tool_runtime_context
+from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT
+from mindroom.usage.turn import predecessor_run_ids
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Awaitable, Callable, Sequence
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.state import DelegationChild
     from mindroom.llm.runs import RunRecord
-    from mindroom.tool_jobs.runtime import BackgroundJob, JobSpec, ToolJobRuntime
+    from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, JobSpec, ToolJobRuntime
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+
+__all__ = ["continued_subagent_job"]
 
 # How many of a job's continuations its saved adapter counts, so the count survives further restarts.
 _CONTINUATIONS_KEY = "restart_continuations"
@@ -61,7 +75,12 @@ _RESTART_CONTINUATION_LIMIT = 2
 _MAX_TASK_CHARACTERS = 8_000
 
 
-async def continued_subagent_job(job: BackgroundJob, runtime: ToolJobRuntime) -> JobSpec | str:
+async def continued_subagent_job(  # noqa: C901, PLR0911, PLR0912 - one restart decision from recovery through job creation
+    job: BackgroundJob,
+    runtime: ToolJobRuntime,
+    *,
+    reconcile_run: Callable[[DelegationChild, RunRecord], Awaitable[None]] | None = None,
+) -> JobSpec | BackgroundOutcome | str:
     """Return what subagent job ``job`` runs on as after a restart cut its child's turn short, or why it ends instead.
 
     Called in the tool context of the job's conversation, as a reply's ``continue_subagent`` call is. The child's
@@ -85,13 +104,23 @@ async def continued_subagent_job(job: BackgroundJob, runtime: ToolJobRuntime) ->
     for_user = waited_for_user(job)
     if continuations >= _RESTART_CONTINUATION_LIMIT and not (for_user or waited_for_approval(job)):
         return f"restarts already cut it short {continuations + 1} times"
-    child = await _stopped_turn(job, config, runtime_paths)
-    if isinstance(child, str):
-        return child
-    sent = await _sent_or_resumed(job, child, config, runtime_paths)
+    with retry_checkpoint_read(DelegationPendingError):
+        child = await _stopped_turn(job, config, runtime_paths)
+        if isinstance(child, str):
+            return child
+        sent = await _sent_or_resumed(job, child, config, runtime_paths)
+        admission = await workflow_node_admission(child, job.job_id) if child.workflow_run_id is not None else None
+    run = sent[2] if not isinstance(sent, str) else None
+    # Refusing new work must not discard a saved peer acknowledgement.
+    if run is not None and reconcile_run is not None:
+        await reconcile_run(child, run)
+    if isinstance(admission, NodeAdmissionRefusal):
+        if child.status == "paused":
+            return await _refuse_paused(job, admission, run, config, runtime_paths)
+        return admission.reason
     if isinstance(sent, str):
         return sent
-    prompt, paused, run = sent
+    prompt, paused, _ = sent
     authorized = _authorize_continuation(
         child,
         prompt,
@@ -102,10 +131,14 @@ async def continued_subagent_job(job: BackgroundJob, runtime: ToolJobRuntime) ->
     )
     if isinstance(authorized, str):
         return authorized
-    follow_up = (
-        child
-        if paused
-        else prepare_child_turn(
+    carried_cost = await _continued_cost(job, child, run, config, runtime_paths, runtime)
+    if paused is not None:
+        follow_up = child
+    else:
+        cap = _remaining_restart_cap(job, child, carried_cost)
+        if cap == 0:
+            return "its child already reached max_cost_usd before the restart"
+        follow_up = prepare_child_turn(
             owner.agent_name,
             child.child_agent_name,
             child.task,
@@ -119,17 +152,18 @@ async def continued_subagent_job(job: BackgroundJob, runtime: ToolJobRuntime) ->
             previous=child,
             persona=child.persona,
             parent_tool_call_id=child.parent_tool_call_id,
+            max_cost_usd=cap,
         )
-    )
-    # The continuation is a turn of the same call of a workflow run, which no other follow-up of its agent is.
-    follow_up.workflow_run_id, follow_up.workflow_node_key, follow_up.workflow_generation = (
-        child.workflow_run_id,
-        child.workflow_node_key,
-        child.workflow_generation,
-    )
-    receipts = await _continued_receipts(job, child, run, config, runtime)
-    if receipts is not None:
-        follow_up.cost_usd = follow_up.subagents_cost_usd = SubagentCost(receipts).usd
+        # The continuation is a turn of the same call of a workflow run, which no other follow-up of its agent is.
+        follow_up.workflow_run_id = child.workflow_run_id
+        follow_up.workflow_node_key = child.workflow_node_key
+        follow_up.workflow_generation = child.workflow_generation
+    if child.workflow_run_id is not None:
+        with retry_checkpoint_read(DelegationPendingError):
+            follow_up.node_timeout_seconds = await workflow_work_left(child, job.job_id)
+    if carried_cost is not None:
+        follow_up.cost_usd = follow_up.subagents_cost_usd = carried_cost.usd
+        follow_up.subagents_cost_unknown = carried_cost.unknown
     arguments = {"subagent_id": child.subagent_id, "message": child.task}
     if OUTPUT_PATH_ARGUMENT in job.adapter:
         arguments[OUTPUT_PATH_ARGUMENT] = job.adapter[OUTPUT_PATH_ARGUMENT]
@@ -148,19 +182,63 @@ async def continued_subagent_job(job: BackgroundJob, runtime: ToolJobRuntime) ->
         runtime_paths=runtime_paths,
         refresh_scheduler=None if orchestrator is None else orchestrator.knowledge_refresh_scheduler,
         paused=paused,
-        receipts=receipts,
+        carried_cost=carried_cost,
     )
     if not isinstance(spec, str):
-        _record_continuation_adapter(
+        await _record_continuation_adapter(
             spec,
             job,
             child,
             prompt=prompt,
             continuations=continuations + (not for_user),
             paused=paused is not None,
-            receipts=receipts,
+            carried_cost=carried_cost,
         )
     return spec
+
+
+async def _refuse_paused(
+    job: BackgroundJob,
+    refusal: NodeAdmissionRefusal,
+    run: RunRecord | None,
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> BackgroundOutcome | str:
+    async def settle(child: DelegationChild) -> None:
+        await interrupt_child(
+            child,
+            config=config,
+            runtime_paths=runtime_paths,
+            reason=refusal.reason,
+            status=refusal.status,
+            budget_stop=refusal.limit,
+            workflow_budget_stop=refusal.workflow_scope,
+            undispatched_call_ids=confirmation_call_ids(run),
+        )
+
+    try:
+        with retry_checkpoint_read(DelegationPendingError):
+            outcome = await reconcile_delegation(job, config=config, runtime_paths=runtime_paths, cleanup=settle)
+    except JobRecoveryBlockedError as exc:
+        raise DelegationPendingError(str(exc)) from exc
+    return outcome if outcome is not None else refusal.reason
+
+
+def _remaining_restart_cap(
+    job: BackgroundJob,
+    child: DelegationChild,
+    carried_cost: SubagentCost | None,
+) -> float | None:
+    """Deduct only the work since this job last saved its remaining cap."""
+    saved = delegation_child(job)
+    cap = saved.max_cost_usd
+    if cap is None or saved.delegation_id != child.delegation_id:
+        # A continuation saved but never reserved its turn still has its full saved remainder.
+        return cap
+    previous = _retained_restart_cost(job).usd or 0.0
+    recovered = carried_cost.usd if carried_cost is not None else None
+    spent = max(0.0, max(child.cost_usd or 0.0, recovered or 0.0) - previous)
+    return remaining_cost_usd(spent, cap)
 
 
 def _authorize_continuation(
@@ -172,7 +250,7 @@ def _authorize_continuation(
     runtime_paths: RuntimePaths,
     depth: int,
 ) -> Config | str:
-    tools = config_plugins(config, runtime_paths).tools
+    tools = live_plugins(config, runtime_paths).tools
     refusal = follow_up_refusal(child.persona, owner.agent_name, config, tools, delegation_depth=depth)
     if refusal is not None:
         return refusal
@@ -184,6 +262,7 @@ def _authorize_continuation(
         runtime_paths=runtime_paths,
         execution_identity=owner,
         depth=depth,
+        saved_model=child.requested_model_name,
         grant=delegation_grant(child),
     )
     if isinstance(authorized, str):
@@ -192,7 +271,7 @@ def _authorize_continuation(
     return sandbox_refusal if sandbox_refusal is not None else authorized
 
 
-def _record_continuation_adapter(
+async def _record_continuation_adapter(
     spec: JobSpec,
     job: BackgroundJob,
     child: DelegationChild,
@@ -200,7 +279,7 @@ def _record_continuation_adapter(
     prompt: str,
     continuations: int,
     paused: bool,
-    receipts: dict[str, float] | None,
+    carried_cost: SubagentCost | None,
 ) -> None:
     """Populate ``spec.adapter`` with the state a continuation job carries across further restarts."""
     if paused:
@@ -210,34 +289,52 @@ def _record_continuation_adapter(
     spec.adapter.update({_CONTINUATIONS_KEY: continuations, _PROMPT_KEY: prompt})
     if PARENT_CHANNEL_KEY in job.adapter:
         spec.adapter[PARENT_CHANNEL_KEY] = job.adapter[PARENT_CHANNEL_KEY]
-    if child.workflow_run_id is not None:
+    if carried_cost is None:
         # The job stays the call of its workflow run, which reads what each run of the call used and did.
         spec.adapter[SPENT_RUNS_KEY] = [*dict.fromkeys([*job.adapter.get(SPENT_RUNS_KEY, ()), child.run_id])]
         # The run keeps the call's prompt, so the job, whose every snapshot repeats its adapter, keeps a mark
         # in its place.
-        asked = workflow_call_prompt(child) or _CALL_PROMPT_MARK
+        asked = await workflow_call_prompt(child) or _CALL_PROMPT_MARK
         spec.adapter[_PROMPT_KEY] = prompt.replace(asked, _CALL_PROMPT_MARK)
-    elif receipts is not None:
-        spec.adapter[_RECEIPTS_KEY] = receipts
+    else:
+        spec.adapter[_RECEIPTS_KEY] = carried_cost.receipts.copy()
+        if carried_cost.received:
+            spec.adapter[RECEIVED_DELEGATIONS_KEY] = sorted(carried_cost.received)
 
 
-async def _continued_receipts(
+async def _continued_cost(
     job: BackgroundJob,
     child: DelegationChild,
     run: RunRecord | None,
     config: Config,
+    runtime_paths: RuntimePaths,
     runtime: ToolJobRuntime,
-) -> dict[str, float] | None:
-    """Return what a non-workflow continuation starts from having received; workflow calls track spent runs by attempt."""
+) -> SubagentCost | None:
+    """Return what a non-workflow continuation carries; workflow calls track spent runs by attempt."""
     if child.workflow_run_id is not None:
         return None
-    receipts: dict[str, float] = job.adapter.get(_RECEIPTS_KEY) or {}
-    if run is None:
-        return receipts
-    own_usd = child_own_usage(run, config)[1]
-    ran = {**dict.fromkeys(prior_usage_by_run(run.metadata)), run.run_id: run.metadata}
-    received = await carried_job_receipts(ran, runtime.delegation_jobs)
-    return merge_by_key((receipts, received, {} if own_usd is None else {child.delegation_id: own_usd}), float)
+    cost = _retained_restart_cost(job)
+    # A reserved turn cut short by restart may have dispatched work before its first checkpoint.
+    own_unknown = child.own_cost_unknown or (run is None and interrupted_by_restart(child))
+    if run is not None:
+        _, own_usd, usage_unknown = await retained_child_own_usage(child, run, config, runtime_paths)
+        own_unknown |= usage_unknown
+        ran = {**dict.fromkeys(predecessor_run_ids(run.metadata)), run.run_id: run.metadata}
+        received = await carried_job_cost(ran, runtime.receipt_jobs)
+        cost.add(received.receipts)
+        cost.received.update(received.received)
+        if own_usd is not None:
+            cost.add({child.delegation_id: own_usd})
+    if own_unknown:
+        cost.received.add(child.delegation_id)
+    cost.unknown |= bool(cost.received)
+    return cost
+
+
+def _retained_restart_cost(job: BackgroundJob) -> SubagentCost:
+    cost = SubagentCost(dict(job.adapter.get(_RECEIPTS_KEY) or {}))
+    cost.add_stored(job.adapter)
+    return cost
 
 
 async def _sent_or_resumed(
@@ -256,7 +353,9 @@ async def _sent_or_resumed(
             "its paused turn cannot be resumed" if owners is None or run is None else (child.task, (run, owners), run)
         )
     run = await read_child_run(child, config, runtime_paths)
-    prompt = _continuation_prompt(job, child, run, config)
+    if run is not None and run.child_budget_stop is not None:
+        return run.unfinished_handoff("Restart interrupted the cost-limited child.")
+    prompt = await _continuation_prompt(job, child, run, config)
     if prompt is None:
         return "its turn's run holds calls recovery could not finish, as a run paused for a decision or a subagent does"
     return prompt, None, run
@@ -282,14 +381,15 @@ async def _stopped_turn(job: BackgroundJob, config: Config, runtime_paths: Runti
     if child.delegation_id not in (saved.delegation_id, saved.previous_delegation_id if continued else None):
         return "its subagent is on another turn than the one the job ran"
     # Only the call of a workflow run waits here from a wait for approvals, with the turn that asked still paused.
+    if child.workflow_run_id is not None and child.status == "running":
+        msg = "Waiting for the workflow agent's retained turn to settle."
+        raise DelegationPendingError(msg)
     if not interrupted_by_restart(child) and not (child.status == "paused" and waited_for_approval(job)):
         return f"its turn ended {child.status} before the restart settled it"
-    if child.workflow_run_id is not None and workflow_call_prompt(child) is None:
-        return "the call of its workflow run has an outcome already, or its run is gone"
     return child
 
 
-def _continuation_prompt(
+async def _continuation_prompt(
     job: BackgroundJob,
     child: DelegationChild,
     run: RunRecord | None,
@@ -303,9 +403,10 @@ def _continuation_prompt(
     continuation note, what it was sent, and an account of its run's calls: the child's history limits apply to the
     recovered run as to any turn, and may leave out both.
     """
-    sent = job.adapter.get(_PROMPT_KEY) or original_prompt(child)
+    original = await original_prompt(child)
+    sent = job.adapter.get(_PROMPT_KEY) or original
     if child.workflow_run_id is not None:
-        sent = sent.replace(_CALL_PROMPT_MARK, original_prompt(child))
+        sent = sent.replace(_CALL_PROMPT_MARK, original)
     if child.delegation_id != delegation_child(job).delegation_id:
         return sent
     if run is None:

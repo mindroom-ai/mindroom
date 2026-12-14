@@ -5,12 +5,16 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING
 
-from mindroom.constants import DURABLE_DELIVERY_ID_KEY
-from mindroom.event_journal import ApprovalCardView, CallKey, DeliveryStage, RecordedApprovalDecision
+from mindroom.event_journal.approval_calls import CallKey
+from mindroom.event_journal.approval_cards import ApprovalCardView, RecordedApprovalDecision
+from mindroom.matrix_content_keys import DURABLE_DELIVERY_ID_KEY
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
 if TYPE_CHECKING:
-    from mindroom.event_journal import ApprovalDecisionMetadata, DecisionStatus, PrincipalStore
+    from mindroom.event_journal.approval_calls import DecisionStatus
+    from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
     from mindroom.event_journal.approval_store import ApprovalStore
+    from mindroom.event_journal.store import PrincipalStore
 
 
 async def pending_card(approvals: ApprovalStore, *, room_id: str, card_event_id: str) -> ApprovalCardView | None:
@@ -50,7 +54,7 @@ async def resolve_card_event(
     """Decide the call the card an event shows, as a click does."""
     card = await approvals.approval_card(room_id=room_id, card_event_id=card_event_id)
     if not isinstance(card, ApprovalCardView):
-        return RecordedApprovalDecision(resolution=None, recorded=False)
+        return RecordedApprovalDecision(resolution=None)
     return await approvals.resolve_approval_call(
         card.call,
         requested_status=requested_status,

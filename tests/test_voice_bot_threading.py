@@ -38,22 +38,18 @@ from mindroom.message_target import MessageTarget
 from mindroom.turns.dispatch import TurnDispatcher
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import (
-    TEST_ACCESS_TOKEN,
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    drain_coalescing,
-    install_generate_response_mock,
+from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import TEST_ACCESS_TOKEN, bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.support.common import TEST_PASSWORD
+from tests.support.turn_deps import (
     install_runtime_journal_support,
-    install_send_response_mock,
     replace_turn_deps,
-    runtime_paths_for,
     sync_bot_runtime_state,
-    test_runtime_paths,
     unwrap_extracted_collaborator,
     wrap_extracted_collaborators,
 )
-from tests.runtime_fakes import ready_runtime
+from tests.support.turn_inputs import drain_coalescing
+from tests.support.turn_mocks import install_generate_response_mock, install_send_response_mock
 from tests.turn_dispatch_helpers import prepared_turn_recorder
 
 if TYPE_CHECKING:
@@ -124,15 +120,10 @@ def _make_voice_event(
     return voice_event
 
 
-def _threaded_room() -> MagicMock:
-    room = MagicMock(spec=nio.MatrixRoom)
-    room.room_id = "!test:server"
-    room.canonical_alias = None
-    room.users = {
-        "@mindroom_home:localhost": MagicMock(),
-        "@mindroom_router:localhost": MagicMock(),
-        "@user:example.com": MagicMock(),
-    }
+def _threaded_room() -> nio.MatrixRoom:
+    room = nio.MatrixRoom("!test:server", "@mindroom_home:localhost")
+    for user_id in ("@mindroom_home:localhost", "@mindroom_router:localhost", "@user:example.com"):
+        room.add_member(user_id, None, None)
     room.members_synced = True
     return room
 
@@ -360,14 +351,8 @@ async def test_voice_message_in_main_room_creates_thread(
         return_value=mock_context,
     )
 
-    room = MagicMock(spec=nio.MatrixRoom)
-    room.room_id = "!test:server"
-    room.canonical_alias = None
-    room.users = {
-        "@mindroom_home:localhost": MagicMock(),
-        "@user:example.com": MagicMock(),
-    }
-    room.members_synced = True
+    room = _threaded_room()
+    room.remove_member("@mindroom_router:localhost")
 
     voice_event = _make_voice_event(event_id="$voice123", source={"content": {}})
 
@@ -408,14 +393,8 @@ async def test_voice_message_in_thread_continues_thread(
         return_value=mock_context,
     )
 
-    room = MagicMock(spec=nio.MatrixRoom)
-    room.room_id = "!test:server"
-    room.canonical_alias = None
-    room.users = {
-        "@mindroom_home:localhost": MagicMock(),
-        "@user:example.com": MagicMock(),
-    }
-    room.members_synced = True
+    room = _threaded_room()
+    room.remove_member("@mindroom_router:localhost")
 
     voice_event = _make_voice_event(
         event_id="$voice456",
@@ -453,14 +432,8 @@ async def test_voice_plain_reply_to_thread_message_stays_threaded_transitively(
 ) -> None:
     """Plain-reply audio should inherit thread context transitively from the replied-to event."""
     bot = mock_home_bot
-    room = MagicMock(spec=nio.MatrixRoom)
-    room.room_id = "!test:server"
-    room.canonical_alias = None
-    room.users = {
-        "@mindroom_home:localhost": MagicMock(),
-        "@user:example.com": MagicMock(),
-    }
-    room.members_synced = True
+    room = _threaded_room()
+    room.remove_member("@mindroom_router:localhost")
 
     voice_event = _make_voice_event(
         event_id="$voice789",

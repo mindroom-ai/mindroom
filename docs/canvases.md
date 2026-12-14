@@ -19,6 +19,14 @@ Use a canvas when seeing or clicking beats reading or typing; for a quick choice
       <source src="https://github.com/user-attachments/assets/a704564b-be05-45cd-9c74-2b5de4f5c875" type="video/mp4">
     </video>
 
+=== "Launch planner"
+
+    A launch window planner in the agent's answer; the user changes the plan in it and sends it back to the agent.
+
+    <video controls playsinline preload="metadata" aria-label="An agent answers with an interactive launch planner canvas; the user changes the plan and sends it back" style="width: 100%" poster="https://github.com/user-attachments/assets/f4395452-35a5-420e-aae6-941ae1b52d33">
+      <source src="https://github.com/user-attachments/assets/85089c37-46a9-4785-b7f3-36ed5dce69e1" type="video/mp4">
+    </video>
+
 === "Scheduling"
 
     A week grid of four people's availability; the pick goes back with **Send**, and the agent books the meeting after approval.
@@ -30,11 +38,10 @@ Use a canvas when seeing or clicking beats reading or typing; for a quick choice
 
 === "Data"
 
-    An interactive fit drawn in inline SVG with the theme variables; leaving out an outlier refits the curve live.
+    A calibration fit; leaving out an outlier refits the line live, and the user sends the refit back to the agent.
 
-    <video controls playsinline preload="metadata" aria-label="An agent shows a data fit; the user leaves out an outlier and sends back the fit" style="width: 100%" poster="https://github.com/user-attachments/assets/795ebae7-99dc-4660-bf7c-2754fdc5916d" data-poster-light="https://github.com/user-attachments/assets/795ebae7-99dc-4660-bf7c-2754fdc5916d" data-poster-dark="https://github.com/user-attachments/assets/61718584-7b95-4bac-87f3-2e71b3cb6ab4">
-      <source src="https://github.com/user-attachments/assets/7385503a-982b-4811-9146-0a3a0378084d" type="video/mp4" media="(prefers-color-scheme: dark)">
-      <source src="https://github.com/user-attachments/assets/36d79992-fc82-47e2-a012-6bc2c07b4956" type="video/mp4">
+    <video controls playsinline preload="metadata" aria-label="A calibration fit canvas; the user leaves out an outlier and sends the refit back" style="width: 100%" poster="https://github.com/user-attachments/assets/ec9bef87-caca-4201-aac8-7a0fd1204a78">
+      <source src="https://github.com/user-attachments/assets/6860dfb8-e109-440b-bacd-bbf87a6a135f" type="video/mp4">
     </video>
 
 === "Slides"

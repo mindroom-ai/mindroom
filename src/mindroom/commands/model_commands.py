@@ -24,6 +24,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = ["available_models_text", "handle_model_command", "handle_structured_model_command"]
+
 _RESET_ARGUMENTS = frozenset({"reset", "clear"})
 _LIST_ARGUMENTS = frozenset({"list", "show"})
 _THREAD_REQUIRED_MESSAGE = (

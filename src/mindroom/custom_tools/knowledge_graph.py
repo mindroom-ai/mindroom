@@ -30,6 +30,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = ["KnowledgeGraphTools", "with_knowledge_graph"]
+
 logger = get_logger(__name__)
 
 _MAX_LIMIT = 50

@@ -61,7 +61,7 @@ struct LocalDashboardConfiguration {
     }
 
     func sessionCookie(from response: HTTPURLResponse) throws -> HTTPCookie {
-        guard let apiKey, response.statusCode == 200,
+        guard response.statusCode == 200,
               let endpoint = loginRequest?.url, response.url == endpoint,
               let rawHeader = response.value(forHTTPHeaderField: "Set-Cookie"),
               rawHeader.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7f }),
@@ -75,7 +75,7 @@ struct LocalDashboardConfiguration {
             withResponseHeaderFields: ["Set-Cookie": rawHeader], for: endpoint
         )
         guard cookies.count == 1, let cookie = cookies.first,
-              cookie.name == "mindroom_api_key", cookie.value == apiKey,
+              cookie.name == "mindroom_api_key", !cookie.value.isEmpty,
               cookie.path == "/", cookie.domain == endpoint.host,
               cookie.isHTTPOnly else {
             throw LocalDashboardError.authenticationFailed

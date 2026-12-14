@@ -11,16 +11,15 @@ from mindroom.matrix.invited_rooms_store import invited_rooms_path
 from mindroom.matrix.state import MatrixAccount, MatrixRoom, MatrixState
 from mindroom.thread_export.models import ThreadExportAccumulator
 from mindroom.thread_export.storage import _ROOT_MARKER_FILENAME, _ROOT_MARKER_TEXT
-from tests.conftest import bind_runtime_paths, test_runtime_paths
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
-    from mindroom.thread_export import ThreadExportTarget
-    from mindroom.thread_export.models import ThreadExportRoom
+    from mindroom.thread_export.models import ThreadExportRoom, ThreadExportTarget
 
 
 def thread_export_config(tmp_path: Path) -> Config:

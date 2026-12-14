@@ -22,6 +22,7 @@ from mindroom.config.access import (
     RoomJoinPolicy,
     validate_concrete_matrix_user_ids,
 )
+from mindroom.config.ai_policy import AITagAllowlist  # noqa: TC001
 from mindroom.config.automations import AutomationList  # noqa: TC001
 from mindroom.config.cold_cache import ColdCacheConfig  # noqa: TC001
 from mindroom.config.contacts import ContactsConfig  # noqa: TC001
@@ -34,6 +35,7 @@ from mindroom.config.models import (
     CompactionOverrideConfig,
     FileAccess,
     ToolConfigEntry,
+    split_model_reference,
     validate_unique_tool_entries,
 )
 from mindroom.config.participation import ParticipationConfig  # noqa: TC001
@@ -50,43 +52,61 @@ from mindroom.config.validation import (
     validate_matrix_localpart,
     validate_unique_entries,
 )
+from mindroom.matrix_identifiers import has_agent_username, validate_matrix_user_id
 from mindroom.tool_system.worker_routing import WorkerScope, agent_workspace_relative_path
+
+__all__ = [
+    "AgentConfig",
+    "AgentPrivateConfig",
+    "AgentPrivateKnowledgeConfig",
+    "AgentThreadExportConfig",
+    "RoomConfig",
+    "RoomReplyMode",
+    "TeamConfig",
+    "is_reserved_private_root_part",
+]
 
 _PrivateWorkerScope = Literal["user", "user_agent"]
 # `auto` lets the best-fitting or a room's only responder answer a message that mentions no one; `mentions` does not.
 RoomReplyMode = Literal["auto", "mentions"]
-# Everything the primary writes beside a private workspace in its private state root;
-# tests/test_private_root_reservations.py enumerates the writers. Workers mount only
-# the private workspace, so it must never be, or contain, one of these.
-# LEGACY_COMPAT: Agno Learning databases left in private state roots.
+# Names the primary used beside private workspaces before storage format v2. Keep reserving them so
+# the migration can distinguish state from workspaces, even for agents no longer in the config.
+# LEGACY_COMPAT: Agno Learning databases left beside private workspaces.
 # Legacy format: `learning/<agent>.db` holding requester profiles and memories, written while Learning was enabled.
 # Last legacy release: v2026.10.498; replacement: v2026.10.499 retired Learning and writes no learning databases.
-# Handling: Nothing reads or removes these databases, so `learning` stays reserved and a worker never mounts a leftover
-#   learning database as a private workspace.
+# Handling: Storage v2 relocates these databases; `learning` stays reserved to distinguish them from workspaces.
 # Coverage: tests/test_private_root_reservations.py::test_primary_state_written_beside_a_private_workspace_is_reserved.
 # LEGACY_COMPAT: File memory left in `memory_files/` beside a private workspace.
 # Legacy format: `memory_files/<scope>/`, the file-memory root of a scope whose agent had no workspace file-memory path,
-#   which the primary could write into a private state root.
+#   which the primary could write beside a private workspace.
 # Last legacy release: v2026.10.732; replacement: unreleased; file memory lives only in workspaces and team roots.
-# Handling: Nothing reads or removes these files, so `memory_files` stays reserved and a worker never mounts leftover
-#   primary-written memory as a private workspace.
+# Handling: Storage v2 relocates these files; `memory_files` stays reserved to distinguish them from workspaces.
 # Coverage: tests/test_private_root_reservations.py::test_primary_state_written_beside_a_private_workspace_is_reserved.
 _RESERVED_PRIVATE_ROOT_FIRST_PARTS = frozenset(
     {
+        # Session schema and recovery, before and after the Agno bridge.
         ".sessions-recovery.lock",
+        "sessions",
+        # Obsolete authority paths; v2 relocation leaves them to the tracking migration.
         "agent_modes.json",
         "agent_modes.lock",
+        # Primary browser artifacts and profiles, and Matrix call transcripts.
         "browser",
         "browser-profiles",
         "calls",
+        # Mem0 vectors and history, and historical private knowledge, Learning and file memory.
         "chroma",
+        "mem0",
         "knowledge_db",
         "learning",
-        "mem0",
         "memory_files",
-        "sessions",
     },
 )
+
+
+def is_reserved_private_root_part(name: str) -> bool:
+    """Check if the first component of a private workspace is a reserved name."""
+    return name in _RESERVED_PRIVATE_ROOT_FIRST_PARTS
 
 
 def _validate_safe_relative_path(
@@ -94,7 +114,6 @@ def _validate_safe_relative_path(
     *,
     field_name: str,
     allow_current_dir: bool = False,
-    reserved_first_parts: frozenset[str] = frozenset(),
 ) -> str:
     stripped = non_empty_stripped(value, field_name=field_name)
     path = Path(stripped)
@@ -106,11 +125,6 @@ def _validate_safe_relative_path(
         raise ValueError(msg)
     if not allow_current_dir and path == Path():
         msg = f"{field_name} must not be the workspace root"
-        raise ValueError(msg)
-
-    first_part = next(iter(path.parts), None)
-    if first_part in reserved_first_parts:
-        msg = f"{field_name} must not use reserved runtime directory '{first_part}'"
         raise ValueError(msg)
 
     return stripped
@@ -183,7 +197,7 @@ class AgentPrivateConfig(BaseModel):
     )
     root: str | None = Field(
         default=None,
-        description="Private root path relative to the canonical private-instance state root; defaults to <agent_name>_data",
+        description="Workspace path relative to the private-instance agent directory under private_instances/; defaults to <agent_name>_data",
     )
     template_dir: str | None = Field(
         default=None,
@@ -204,11 +218,12 @@ class AgentPrivateConfig(BaseModel):
         """Private roots must stay relative so requester scoping remains deterministic."""
         if value is None:
             return None
-        return _validate_safe_relative_path(
-            value,
-            field_name="private.root",
-            reserved_first_parts=_RESERVED_PRIVATE_ROOT_FIRST_PARTS,
-        )
+        root = _validate_safe_relative_path(value, field_name="private.root")
+        first = Path(root).parts[0]
+        if is_reserved_private_root_part(first):
+            msg = f"private.root must not use reserved runtime directory '{first}'"
+            raise ValueError(msg)
+        return root
 
     @field_validator("template_dir")
     @classmethod
@@ -289,7 +304,10 @@ class AgentConfig(BaseModel):
     )
     participation: ParticipationConfig | None = Field(
         default=None,
-        description="Opt-in adaptive participation in existing multi-human threads across all rooms",
+        description=(
+            "Adaptive participation in existing multi-human threads across all rooms; "
+            "inherits defaults.participation, or set enabled: false to opt out"
+        ),
     )
     listen: ListenConfig | None = Field(
         default=None,
@@ -301,11 +319,17 @@ class AgentConfig(BaseModel):
     )
     mid_turn: MidTurnConfig | None = Field(
         default=None,
-        description="Opt-in judgments for messages queued during this agent's response across all rooms",
+        description=(
+            "Judgments for messages queued during this agent's response across all rooms; "
+            "inherits defaults.mid_turn, or set enabled: false to opt out"
+        ),
     )
     cold_cache: ColdCacheConfig | None = Field(
         default=None,
-        description="Opt-in switch of an idle thread to cheap_model for the rest of the thread",
+        description=(
+            "Switch an idle thread to cheap_model for the rest of the thread; "
+            "inherits defaults.cold_cache, or set enabled: false to opt out"
+        ),
     )
     room_activity: AgentRoomActivityConfig | None = Field(
         default=None,
@@ -318,6 +342,11 @@ class AgentConfig(BaseModel):
     credential_managers: list[str] = Field(
         default_factory=list,
         description="Concrete Matrix user IDs allowed to manage this agent's credentials",
+    )
+    desktop_pairing_users: list[str] = Field(
+        default_factory=list,
+        max_length=32,
+        description="Same-server human Matrix IDs allowed new Desktop pairings with this linked agent on mindroom.chat",
     )
     mcp_gateway_shared_credentials: bool = Field(
         default=False,
@@ -354,9 +383,27 @@ class AgentConfig(BaseModel):
         description="Configured model alias used for this agent's replies",
         json_schema_extra=dashboard_hint(reference="model"),
     )
+    allow_ai_tags: AITagAllowlist | None = Field(
+        default=None,
+        description="Further restrict AI destinations by tag (null or 'any' inherits; [] denies all)",
+        json_schema_extra=dashboard_hint(explicit_empty=True),
+    )
     cheap_model: str | None = Field(
         default=None,
         description="Cheaper model alias this agent may switch to, used by cold_cache",
+        json_schema_extra=dashboard_hint(reference="model"),
+    )
+    default_subagent_model: str | None = Field(
+        default=None,
+        description="Model alias for new self-copies when neither the call nor its profile specifies a model",
+        json_schema_extra=dashboard_hint(reference="model"),
+    )
+    allowed_subagent_models: list[str] | None = Field(
+        default=None,
+        description=(
+            "Optional allowlist of configured model aliases (without @<level>) for subagents and workflow "
+            "agent() calls started by this agent; null allows all configured models"
+        ),
         json_schema_extra=dashboard_hint(reference="model"),
     )
     timezone: TimezoneName | None = Field(
@@ -366,7 +413,8 @@ class AgentConfig(BaseModel):
     memory_backend: MemoryBackend | None = Field(
         default=None,
         description=(
-            "Memory backend override for this agent ('mem0', 'file', or 'none'); inherits memory.backend when omitted"
+            "Memory backend override for this agent ('mem0', 'file', 'none', or 'plugin:<name>'); "
+            "inherits memory.backend when omitted"
         ),
     )
     memory_search: AgentMemorySearchConfig | None = Field(
@@ -424,6 +472,12 @@ class AgentConfig(BaseModel):
         default=None,
         ge=1,
         description="Maximum tool calls one turn may execute (per-agent override)",
+    )
+    max_model_calls_per_turn: int | None = Field(
+        default=None,
+        ge=1,
+        strict=True,
+        description="Maximum logical model requests started per turn (per-agent override)",
     )
     show_tool_calls: bool | None = Field(
         default=None,
@@ -535,6 +589,20 @@ class AgentConfig(BaseModel):
         """Ensure each normalized tool appears at most once."""
         return validate_unique_tool_entries(tools, scope_name="agent")
 
+    @field_validator("allowed_subagent_models")
+    @classmethod
+    def _validate_allowed_subagent_models(cls, models: list[str] | None) -> list[str] | None:
+        if models is None:
+            return None
+        if not models:
+            msg = "allowed_subagent_models must not be empty; omit or set to null to allow all configured models"
+            raise ValueError(msg)
+        for entry in models:
+            if split_model_reference(entry)[1] is not None:
+                msg = f"allowed_subagent_models: {entry!r} must be a configured model alias without '@<level>'"
+                raise ValueError(msg)
+        return validate_unique_entries(models, field_name="allowed_subagent_models")
+
     @field_validator("knowledge_bases")
     @classmethod
     def validate_unique_knowledge_bases(cls, knowledge_bases: list[str]) -> list[str]:
@@ -552,6 +620,21 @@ class AgentConfig(BaseModel):
     def validate_credential_managers(cls, values: list[str]) -> list[str]:
         """Require unique, concrete credential-manager identities."""
         return validate_concrete_matrix_user_ids(values, field_name="credential_managers")
+
+    @field_validator("desktop_pairing_users")
+    @classmethod
+    def validate_desktop_pairing_users(cls, values: list[str]) -> list[str]:
+        """Require distinct, exact human account IDs, not managed bot names or globs."""
+        for value in values:
+            try:
+                if not has_agent_username(value):
+                    validate_matrix_user_id(value)
+                    continue
+            except ValueError:
+                pass
+            msg = "desktop_pairing_users must contain canonical human Matrix user IDs"
+            raise ValueError(msg)
+        return validate_unique_entries(values, field_name="desktop_pairing_users")
 
 
 class TeamConfig(BaseModel):
@@ -617,6 +700,12 @@ class TeamConfig(BaseModel):
         default=None,
         ge=1,
         description="Maximum tool calls the team coordinator may execute in one turn, delegations included (per-team override)",
+    )
+    max_model_calls_per_turn: int | None = Field(
+        default=None,
+        ge=1,
+        strict=True,
+        description="Maximum logical model requests started by the team leader per turn (per-team override)",
     )
 
     @field_validator("agents")

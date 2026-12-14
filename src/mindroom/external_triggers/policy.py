@@ -11,6 +11,8 @@ if TYPE_CHECKING:
     from mindroom.config.triggers import ExternalEventSourceConfig
     from mindroom.constants import RuntimePaths
 
+__all__ = ["is_external_trigger_administrator", "is_source_subscriber_allowed"]
+
 
 def is_external_trigger_administrator(
     config: Config,

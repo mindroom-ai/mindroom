@@ -6,20 +6,37 @@ from dataclasses import dataclass
 from html import escape
 from typing import TYPE_CHECKING
 
-from mindroom.constants import (
-    AI_RUN_METADATA_KEY,
-    MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY,
-    PRIOR_USAGE_BY_RUN_METADATA_KEY,
-    PRIOR_USAGE_RUN_METADATA_KEY,
-    SUBAGENT_COST_RUN_METADATA_KEY,
-    SUBAGENT_RECEIPTS_RUN_METADATA_KEY,
-)
 from mindroom.history.conversation_text import spoken_message
 from mindroom.history.message_content import media_payload_snapshot, message_media_entries, render_message_content
 from mindroom.history.request_messages import filter_tool_calls, replayable_messages
-from mindroom.llm.messages import stable_serialize
+from mindroom.llm.messages import included_in_summary_input, stable_serialize
+from mindroom.llm.runs import (
+    CHILD_BUDGET_STOP,
+    CHILD_CONTEXT_PEAK,
+    PROVIDER_CALLS_INCOMPLETE,
+    RUN_LOOP_STOP_DETAIL,
+    RUN_LOOP_STOP_REASON,
+)
+from mindroom.run_metadata_keys import (
+    AI_RUN_METADATA_KEY,
+    CONTINUED_RUNS_METADATA_KEY,
+    DIRECT_CHILD_RUNS_KEY,
+    GOAL_START_INVOCATION_METADATA_KEY,
+    MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY,
+    OWNER_RUN_METADATA_KEY,
+    PRIOR_USAGE_BY_RUN_METADATA_KEY,
+    PRIOR_USAGE_RUN_METADATA_KEY,
+    RECEIVED_DELEGATIONS_KEY,
+    SUBAGENT_COST_RUN_METADATA_KEY,
+    SUBAGENT_RECEIPTS_RUN_METADATA_KEY,
+)
 from mindroom.timing import timed
 from mindroom.usage.storage import COMPACTED_REQUESTS_METADATA_KEY
+from mindroom.workflow_constants import (
+    WORKFLOW_PEER_ACK_SEQS,
+    WORKFLOW_PEER_CONTINUED,
+    WORKFLOW_PEER_CONTINUED_ANSWER,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -28,6 +45,7 @@ if TYPE_CHECKING:
     from mindroom.llm.messages import Message
     from mindroom.llm.runs import AnyRunRecord
 
+__all__ = ["build_summary_input", "minimum_summary_input_tokens", "whole_run_input_tokens"]
 
 _WRAPPER_OVERHEAD_TOKENS = 200
 
@@ -41,11 +59,24 @@ _SUMMARY_METADATA_OMIT_KEYS = frozenset(
         AI_RUN_METADATA_KEY,
         # The run's own messages already carry its prompts.
         MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY,
+        OWNER_RUN_METADATA_KEY,
+        GOAL_START_INVOCATION_METADATA_KEY,
+        CONTINUED_RUNS_METADATA_KEY,
         COMPACTED_REQUESTS_METADATA_KEY,
+        PROVIDER_CALLS_INCOMPLETE,
         PRIOR_USAGE_BY_RUN_METADATA_KEY,
         PRIOR_USAGE_RUN_METADATA_KEY,
         SUBAGENT_COST_RUN_METADATA_KEY,
+        DIRECT_CHILD_RUNS_KEY,
+        RECEIVED_DELEGATIONS_KEY,
         SUBAGENT_RECEIPTS_RUN_METADATA_KEY,
+        WORKFLOW_PEER_ACK_SEQS,
+        WORKFLOW_PEER_CONTINUED,
+        WORKFLOW_PEER_CONTINUED_ANSWER,
+        CHILD_BUDGET_STOP,
+        CHILD_CONTEXT_PEAK,
+        RUN_LOOP_STOP_DETAIL,
+        RUN_LOOP_STOP_REASON,
         # LEGACY_COMPAT: Run metadata stored with the route's ``model_params``.
         # Legacy format: the metadata of every Matrix agent and team run holds ``model_params``, the route's
         #   non-secret settings, which nothing read.
@@ -205,10 +236,10 @@ def _serialize_run_excerpt(
 def _compaction_replay_messages(run: AnyRunRecord, history_settings: ResolvedHistorySettings) -> list[Message]:
     """Return the run's messages a summary reads, windowed as replay windows them; the stored objects, not copies.
 
-    Turn context (``is_turn_context=True``) replays but is not conversation, so a summary leaves it out. The
-    agent's own thread message, a tagged user message in a request, is the one copy: the assistant's words.
+    Standing context and notices are excluded; wake prompts and handoffs can carry outstanding work. The agent's
+    own thread message, a tagged user message in a request, is the one copy of the assistant's words.
     """
-    messages = [message for message in replayable_messages([run]) if not message.is_turn_context]
+    messages = [message for message in replayable_messages([run]) if included_in_summary_input(message)]
     if history_settings.max_tool_calls_from_history is not None:
         messages = filter_tool_calls(messages, history_settings.max_tool_calls_from_history)
     return [spoken_message(message) for message in messages]

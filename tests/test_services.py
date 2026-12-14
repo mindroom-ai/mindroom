@@ -5,7 +5,7 @@ from __future__ import annotations
 import plistlib
 import subprocess
 from pathlib import Path
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import ANY, MagicMock, call, patch
 
 import pytest
 import typer
@@ -15,6 +15,7 @@ from mindroom.api.auth import dashboard_requires_credential
 from mindroom.cli.main import app
 from mindroom.cli.service import _confirm_action, require_login_service, start_login_service
 from mindroom.constants import PROVIDER_ENV_KEYS, RuntimePaths, resolve_primary_runtime_paths
+from mindroom.providers.github_copilot.token import COPILOT_GITHUB_TOKEN_ENV
 from mindroom.services.config import (
     InstallResult,
     ServiceActionResult,
@@ -30,11 +31,13 @@ from mindroom.services.launchd import _generate_plist
 from mindroom.services.launchd import _get_log_args as _get_launchd_log_args
 from mindroom.services.launchd import _get_log_command as _get_launchd_log_command
 from mindroom.services.launchd import _get_service_environment as _get_launchd_service_environment
+from mindroom.services.launchd import _get_service_status as _get_launchd_service_status
 from mindroom.services.launchd import _restart_service as _restart_launchd_service
 from mindroom.services.launchd import _start_service as _start_launchd_service
 from mindroom.services.launchd import _stop_service as _stop_launchd_service
+from mindroom.services.launchd import manager as launchd_manager
 from mindroom.services.manager import get_service_manager
-from mindroom.services.runtime import ServiceConfigMissingError, resolve_service_environment
+from mindroom.services.runtime import resolve_service_environment
 from mindroom.services.systemd import _generate_unit_file, _get_unit_name
 from mindroom.services.systemd import _get_log_args as _get_systemd_log_args
 from mindroom.services.systemd import _get_service_environment as _get_systemd_service_environment
@@ -42,7 +45,7 @@ from mindroom.services.systemd import _install_service as _install_systemd_servi
 from mindroom.services.systemd import _restart_service as _restart_systemd_service
 from mindroom.services.systemd import _start_service as _start_systemd_service
 from mindroom.services.systemd import _stop_service as _stop_systemd_service
-from tests.conftest import normalize_console_output
+from tests.support.common import normalize_console_output
 
 pytestmark = pytest.mark.usefixtures("wide_cli_consoles")
 
@@ -234,14 +237,13 @@ def test_systemd_install_reports_an_unwritable_environment_without_touching_the_
     systemctl = MagicMock()
     with patch.multiple(
         "mindroom.services.systemd",
-        find_uv=MagicMock(return_value=Path("/usr/bin/uv")),
         _get_unit_path=MagicMock(return_value=unit_path),
-        resolve_service_environment=MagicMock(
-            return_value={"MINDROOM_STORAGE_PATH": "/srv/mindroom\nExecStartPre=/bin/id"},
-        ),
         subprocess=systemctl,
     ):
-        result = _install_systemd_service()
+        result = _install_systemd_service(
+            Path("/usr/bin/uv"),
+            {"MINDROOM_STORAGE_PATH": "/srv/mindroom\nExecStartPre=/bin/id"},
+        )
 
     assert result.success is False
     assert "MINDROOM_STORAGE_PATH" in result.message
@@ -309,7 +311,7 @@ def test_resolve_service_environment_captures_active_runtime(monkeypatch: pytest
     monkeypatch.setenv("MINDROOM_STORAGE_PATH", str(storage_path))
     monkeypatch.setenv("PATH", "/existing/bin")
 
-    service_environment = resolve_service_environment(uv_path)
+    service_environment = resolve_service_environment(uv_path, resolve_primary_runtime_paths())
 
     assert service_environment["MINDROOM_CONFIG_PATH"] == str(config_path.resolve())
     assert service_environment["MINDROOM_STORAGE_PATH"] == str(storage_path.resolve())
@@ -330,8 +332,8 @@ def test_resolve_service_environment_requires_existing_config(
     config_path = tmp_path / "missing.yaml"
     monkeypatch.setenv("MINDROOM_CONFIG_PATH", str(config_path))
 
-    with pytest.raises(ServiceConfigMissingError, match="mindroom config init"):
-        resolve_service_environment(tmp_path / "uv")
+    with pytest.raises(ValueError, match="mindroom config init"):
+        resolve_service_environment(tmp_path / "uv", resolve_primary_runtime_paths())
 
 
 @patch("mindroom.services.systemd.subprocess.run")
@@ -384,6 +386,71 @@ def test_systemd_lifecycle_actions_propagate_systemctl_errors(mock_run: MagicMoc
     assert stop_result.message == "Failed to stop service: unit failed"
     assert restart_result.success is False
     assert restart_result.message == "Failed to restart service: unit failed"
+
+
+def test_launchd_service_status_times_out_without_a_verified_pid(tmp_path: Path) -> None:
+    """A stuck launchctl status check is bounded and never reports a live service PID."""
+    plist = tmp_path / "installed.plist"
+    plist.touch()
+    with (
+        patch("mindroom.services.launchd._get_plist_path", return_value=plist),
+        patch("mindroom.services.launchd.os.getuid", return_value=501),
+        patch("mindroom.services.launchd.subprocess.run", side_effect=subprocess.TimeoutExpired("launchctl", 5)) as run,
+    ):
+        assert _get_launchd_service_status() == ServiceStatus(installed=True, running=None)
+    run.assert_called_once_with(
+        ["launchctl", "print", "gui/501/chat.mindroom.local"],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("args", "expected_exit", "message"),
+    [
+        (["status", "--logs", "0"], 0, "status unknown"),
+        (["start"], 1, "Could not determine whether the service is running"),
+    ],
+)
+def test_launchd_cli_does_not_treat_a_status_timeout_as_stopped(
+    tmp_path: Path,
+    args: list[str],
+    expected_exit: int,
+    message: str,
+) -> None:
+    """Status reports the failed probe and start never bootstraps an unverified job."""
+    plist = tmp_path / "installed.plist"
+    plist.touch()
+    with (
+        patch("mindroom.cli.service._get_service_manager", return_value=launchd_manager),
+        patch("mindroom.services.launchd._get_plist_path", return_value=plist),
+        patch("mindroom.services.launchd.subprocess.run", side_effect=subprocess.TimeoutExpired("launchctl", 5)) as run,
+    ):
+        result = runner.invoke(app, ["service", *args])
+
+    assert result.exit_code == expected_exit, result.output
+    assert message in result.output
+    run.assert_called_once()
+    assert run.call_args.args[0][:2] == ["launchctl", "print"]
+
+
+def test_launchd_stop_attempts_bootout_after_a_status_timeout(tmp_path: Path) -> None:
+    """A timed-out print is not proof the installed service has stopped."""
+    plist = tmp_path / "installed.plist"
+    plist.touch()
+    bootout = ["launchctl", "bootout", "gui/501", str(plist)]
+    with (
+        patch("mindroom.services.launchd._get_plist_path", return_value=plist),
+        patch("mindroom.services.launchd.os.getuid", return_value=501),
+        patch(
+            "mindroom.services.launchd.subprocess.run",
+            side_effect=[subprocess.TimeoutExpired("launchctl", 5), subprocess.CompletedProcess(bootout, 0)],
+        ) as run,
+    ):
+        assert _stop_launchd_service() == ServiceActionResult(success=True, message="Service stopped")
+    assert [c.args[0] for c in run.call_args_list] == [["launchctl", "print", "gui/501/chat.mindroom.local"], bootout]
 
 
 @patch("mindroom.services.launchd.os.getuid", return_value=501)
@@ -731,7 +798,8 @@ def test_service_install_no_confirm(
 ) -> None:
     """Service install -y installs the pinned version as a uv tool, then the service, without interactive prompts."""
     # Installing saves exported keys next to the active config, which must not be the developer's own.
-    monkeypatch.setenv("MINDROOM_CONFIG_PATH", str(tmp_path / "config.yaml"))
+    runtime_paths = _shell_runtime(tmp_path)
+    monkeypatch.setenv("MINDROOM_CONFIG_PATH", str(runtime_paths.config_path))
     mock_manager = MagicMock(spec=ServiceManager)
     mock_manager.check_uv_installed.return_value = (True, Path("/usr/bin/uv"))
     mock_manager.install_runtime.return_value = runtime_installed
@@ -749,7 +817,7 @@ def test_service_install_no_confirm(
     assert ("Could not install this MindRoom version as a uv tool" in result.output) is not runtime_installed
     assert mock_manager.method_calls[-4:] == [
         call.install_runtime(Path("/usr/bin/uv")),
-        call.install_service(),
+        call.install_service(Path("/usr/bin/uv"), ANY),
         call.get_log_command(),
         call.get_service_environment(),
     ]
@@ -1059,7 +1127,7 @@ def test_requested_login_service_saves_usable_shell_provider_keys(tmp_path: Path
     assert "ANTHROPIC_API_KEY" not in env_content
     assert "GROQ_API_KEY" not in env_content
     manager.install_runtime.assert_called_once_with(Path("/usr/bin/uv"))
-    manager.install_service.assert_called_once_with()
+    manager.install_service.assert_called_once()
 
 
 @pytest.mark.parametrize("entry_point", ["run --service", "service install"])
@@ -1094,7 +1162,7 @@ def test_service_install_keeps_the_shell_dashboard_key(
             result = runner.invoke(app, ["service", "install", "-y"])
         assert result.exit_code == 0, result.output
 
-    manager.install_service.assert_called_once_with()
+    manager.install_service.assert_called_once()
     # The service sees only its unit's paths and `.env`, never this shell.
     monkeypatch.delenv("MINDROOM_API_KEY")
     service_runtime = resolve_primary_runtime_paths(config_path=runtime_paths.config_path, process_env={})
@@ -1153,15 +1221,86 @@ def test_service_install_refuses_dashboard_settings_the_service_cannot_start_wit
 
 
 @pytest.mark.parametrize("entry_point", ["run --service", "service install"])
+def test_service_install_keeps_explicit_open_dashboard_choice(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    entry_point: str,
+) -> None:
+    """A read-only .env can explicitly opt out without the service touching it or storing a key in the unit."""
+    for env_key in (*PROVIDER_ENV_KEYS.values(), COPILOT_GITHUB_TOKEN_ENV):
+        monkeypatch.delenv(env_key, raising=False)
+        monkeypatch.delenv(f"{env_key}_FILE", raising=False)
+    monkeypatch.setenv("MINDROOM_API_KEY", "")
+    runtime_paths = _shell_runtime(tmp_path, MINDROOM_API_KEY="")
+    runtime_paths.env_path.write_text("MINDROOM_API_KEY=\n", encoding="utf-8")
+    runtime_paths.env_path.chmod(0o444)
+    manager = _login_service_manager(installed=True)
+
+    if entry_point == "run --service":
+        assert start_login_service(runtime_paths, manager) is True
+    else:
+        monkeypatch.setenv("MINDROOM_CONFIG_PATH", str(runtime_paths.config_path))
+        with patch("mindroom.cli.service._get_service_manager", return_value=manager):
+            result = runner.invoke(app, ["service", "install", "-y"])
+        assert result.exit_code == 0, result.output
+
+    _, service_environment = manager.install_service.call_args.args
+    assert "MINDROOM_API_KEY" not in service_environment
+    assert runtime_paths.env_path.read_text(encoding="utf-8") == "MINDROOM_API_KEY=\n"
+    service_runtime = resolve_primary_runtime_paths(
+        config_path=runtime_paths.config_path,
+        process_env=service_environment,
+    )
+    assert not dashboard_requires_credential(service_runtime)
+
+
+@pytest.mark.parametrize(
+    ("name", "shell_value", "error"),
+    [
+        ("MINDROOM_TRUSTED_UPSTREAM_AUTH_ENABLED", "true", "could not write MINDROOM_API_KEY"),
+        ("MINDROOM_API_KEY", "shell-only-dashboard-key", "resolves to an empty key"),
+    ],
+)
+def test_service_install_refuses_replacement_without_persistable_dashboard_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    shell_value: str,
+    error: str,
+) -> None:
+    """A shell-only auth setting through .env cannot conceal a missing service dashboard key."""
+    # Exercise the dashboard key check, not the attempt to save an unrelated provider key to .env.
+    for env_key in (*PROVIDER_ENV_KEYS.values(), COPILOT_GITHUB_TOKEN_ENV):
+        monkeypatch.delenv(env_key, raising=False)
+        monkeypatch.delenv(f"{env_key}_FILE", raising=False)
+    runtime_paths = _shell_runtime(tmp_path)
+    content = f"{name}=${{SHELL_ONLY_AUTH}}\n"
+    runtime_paths.env_path.write_text(content, encoding="utf-8")
+    runtime_paths.env_path.chmod(0o444)
+    monkeypatch.setenv("MINDROOM_CONFIG_PATH", str(runtime_paths.config_path))
+    monkeypatch.setenv("SHELL_ONLY_AUTH", shell_value)
+    manager = _login_service_manager(installed=True)
+
+    with patch("mindroom.cli.service._get_service_manager", return_value=manager):
+        result = runner.invoke(app, ["service", "install", "-y"])
+
+    assert result.exit_code == 1, result.output
+    assert error in normalize_console_output(result.output)
+    manager.install_runtime.assert_not_called()
+    manager.install_service.assert_not_called()
+    manager.uninstall_service.assert_not_called()
+    assert runtime_paths.env_path.read_text(encoding="utf-8") == content
+
+
+@pytest.mark.parametrize("entry_point", ["run --service", "service install"])
 @pytest.mark.parametrize(
     ("env_content", "warned"),
     [
-        ("MATRIX_HOMESERVER=https://mindroom.chat\n", True),
+        ("MATRIX_HOMESERVER=https://mindroom.chat\n", False),
         ("MINDROOM_API_KEY=dash-key\n", False),
-        # The service's own `mindroom run` generates a key when dedicated workers could reach its dashboard.
-        ("MINDROOM_WORKER_BACKEND=docker\n", False),
+        ("MINDROOM_API_KEY=\n", True),
     ],
-    ids=["keyless", "keyed", "dedicated-workers"],
+    ids=["auto-key", "existing-key", "explicit-open"],
 )
 def test_service_install_warns_when_the_service_dashboard_has_no_key(
     tmp_path: Path,
@@ -1219,7 +1358,7 @@ def test_service_install_leaves_env_alone_when_it_already_holds_the_shell_keys(
         assert start_login_service(runtime_paths, manager) is True
         output = capsys.readouterr().out
     else:
-        for env_key in PROVIDER_ENV_KEYS.values():
+        for env_key in (*PROVIDER_ENV_KEYS.values(), COPILOT_GITHUB_TOKEN_ENV):
             monkeypatch.delenv(env_key, raising=False)
             monkeypatch.delenv(f"{env_key}_FILE", raising=False)
         monkeypatch.setenv("MINDROOM_CONFIG_PATH", str(runtime_paths.config_path))
@@ -1232,7 +1371,7 @@ def test_service_install_leaves_env_alone_when_it_already_holds_the_shell_keys(
 
     assert "from your shell" not in output
     assert dotfiles_env.read_text(encoding="utf-8") == env_content
-    manager.install_service.assert_called_once_with()
+    manager.install_service.assert_called_once()
 
 
 @pytest.mark.parametrize("entry_point", ["run --service", "service install"])

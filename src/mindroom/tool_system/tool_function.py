@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
@@ -9,19 +11,118 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.llm.media import File, named_by_resource
 from mindroom.llm.provider import ToolSpec
+from mindroom.turn_restrictions import NO_TOOLS_DENIAL_MESSAGE, default_capability_denial_message
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 
+    from mindroom.agent_loop.tools import NestedToolHost
     from mindroom.llm.media import Audio, Image, Video
     from mindroom.llm.provider import MediaKind
     from mindroom.llm.runs import ToolExecution
+    from mindroom.tool_system.authoring import CapabilityRequirement
     from mindroom.tool_system.invocation import ToolMiddleware
+    from mindroom.tool_system.output_files import ToolOutputFilePolicy
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.turn_restrictions import TurnRestrictions
+
+__all__ = [
+    "CONFIRMATION_GATES",
+    "EXPLICIT_CONFIRMATION_APPROVAL_TYPE",
+    "NATIVE_TOOL_FAILURE",
+    "NATIVE_TOOL_FAILURE_METADATA",
+    "OUTPUT_PATH_ARGUMENT",
+    "POLICY_CONFIRMATION_APPROVAL_TYPE",
+    "SERVICE_ARGUMENT",
+    "SERVICE_REQUIRES_MANAGED_CALL",
+    "AdaptedToolkit",
+    "BoundToolRun",
+    "ToolFunction",
+    "ToolGate",
+    "ToolOutcome",
+    "ToolRunBind",
+    "ToolValue",
+    "ToolkitClose",
+    "ToolkitConnect",
+    "check_turn_restrictions",
+    "close_toolkits",
+    "connect_toolkits",
+    "is_output_error_receipt",
+    "media_reference",
+    "normalize_output_path_argument",
+    "note_native_tool_failure",
+    "observe_raw_tool_result",
+    "read_service",
+    "read_shell_service",
+    "read_tool_value",
+    "tool_outcome",
+    "turn_restrictions_refusal",
+]
 
 type ToolkitClose = Callable[[], Awaitable[None]]
 type ToolkitConnect = Callable[[], Awaitable[ToolkitClose | None]]
+type ToolRunBind = Callable[[NestedToolHost], BoundToolRun]
 
 OUTPUT_PATH_ARGUMENT = "mindroom_output_path"
+SERVICE_ARGUMENT = "service"
+SERVICE_REQUIRES_MANAGED_CALL = "service=True requires a managed top-level run_shell_command call"
+
+# Internal worker metadata, never part of a tool's model-visible response.
+NATIVE_TOOL_FAILURE_METADATA = "native_tool_failure"
+NATIVE_TOOL_FAILURE = object()
+
+
+_RAW_RESULT_OBSERVER: ContextVar[Callable[[object], None] | None] = ContextVar("raw_tool_result_observer", default=None)
+
+
+@contextmanager
+def observe_raw_tool_result(observer: Callable[[object], None] | None) -> Iterator[Callable[[object], None] | None]:
+    """Bind a result observer; the output wrapper takes it out of scope while the tool body runs."""
+    previous = _RAW_RESULT_OBSERVER.get()
+    token = _RAW_RESULT_OBSERVER.set(observer)
+    try:
+        yield previous
+    finally:
+        _RAW_RESULT_OBSERVER.reset(token)
+
+
+def note_native_tool_failure() -> None:
+    """Notify the audit observer when a worker saved a native failure instead of returning it."""
+    if (observe := _RAW_RESULT_OBSERVER.get()) is not None:
+        observe(NATIVE_TOOL_FAILURE)
+
+
+def is_output_error_receipt(result: object) -> bool:
+    """Recognize the output-file error envelope, including receipts that carry publication metadata."""
+    if not isinstance(result, dict) or result.keys() != {"mindroom_tool_output"}:
+        return False
+    payload = result["mindroom_tool_output"]
+    return isinstance(payload, dict) and payload.get("status") == "error" and isinstance(payload.get("error"), str)
+
+
+def read_shell_service(arguments: Mapping[str, Any] | None, *, allow: bool) -> bool:
+    """Validate service intent on a known ``shell/run_shell_command`` call, even before resolving the tool."""
+    value = None if arguments is None else arguments.get(SERVICE_ARGUMENT)
+    if value is not None and not isinstance(value, bool):
+        msg = "service must be a boolean or null"
+        raise ValueError(msg)
+    if value is True and not allow:
+        raise ValueError(SERVICE_REQUIRES_MANAGED_CALL)
+    return value is True
+
+
+def read_service(function: ToolFunction, arguments: Mapping[str, Any] | None, *, allow: bool = True) -> bool:
+    """Read reserved service intent for the managed shell, not an application argument with the same name."""
+    if function.offer_service:
+        return read_shell_service(arguments, allow=allow)
+    if (
+        (function.registered_toolkit, function.name) == ("shell", "run_unsandboxed_shell_command")
+        and arguments is not None
+        and SERVICE_ARGUMENT in arguments
+    ):
+        msg = "service is not supported for run_unsandboxed_shell_command"
+        raise ValueError(msg)
+    return False
 
 
 def normalize_output_path_argument(raw_path: object) -> object | None:
@@ -51,6 +152,14 @@ CONFIRMATION_GATES = frozenset({ToolGate.CONFIRM, ToolGate.POLICY})
 POLICY_CONFIRMATION_APPROVAL_TYPE = "mindroom_policy"
 
 
+@dataclass(frozen=True, slots=True)
+class BoundToolRun:
+    """A tool's innermost middleware for one native run and its optional cleanup."""
+
+    middleware: ToolMiddleware
+    close: ToolkitClose | None = None
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ToolFunction:
     """One callable tool with its model-facing definition and the flags the loop reads.
@@ -58,10 +167,13 @@ class ToolFunction:
     ``parameters`` is the final JSON schema the model receives; readers must not mutate it.
     ``nullable_optional_parameters`` names derived parameters whose ``None`` branch ``parameters`` omitted because
     their default is ``None``, so execution-side validation still accepts explicit JSON ``null`` for them.
+    ``literal_arguments`` names arguments that bypass model-string coercion (for example, a selector named "null").
     ``compat_parameters`` names entrypoint parameters intentionally omitted from an open ``parameters`` schema for
     compactness or capability gating, so scheduled-call validation still accepts and type-checks them against the
     entrypoint without reopening parameters hidden because an action was disabled.
     ``description`` and ``strict`` are None when the tool never set them, which the wire omits.
+    ``output_schema`` and ``returns`` are discovery metadata only, not part of the provider tool definition.
+    ``managed_description``, if set, replaces the description when ``background_after`` is projected.
     ``gate`` says why a call waits before it runs, None for a function whose calls run at once.
     ``stop_after_call`` stops the run after every call of the function, and ``may_stop_run`` marks a function whose
     call stops it only when the call's outcome says so (``ToolOutcome.stop_after_call``), as a model switch for the
@@ -69,9 +181,10 @@ class ToolFunction:
     ``offer_background_after`` and ``offer_output_path`` control whether the model-facing schema projects the reserved
     ``background_after`` and ``mindroom_output_path`` parameters; runtime job execution and large-result auto-save stay
     active even when a function opts out of advertising them. ``allow_output_files`` controls whether the framework
-    may write a result to the workspace at all, including CLI result projection.
-    ``middleware`` is the function's own policy, which every call of it runs innermost, inside whatever policy the
-    caller runs, such as the computer announcement of the browser that gives an agent its worker computer.
+    may write a result to the workspace at all, including CLI result projection. ``output_file_policy`` carries
+    the configured auto-save policy for a result delivered without running the wrapped entrypoint.
+    ``middleware`` is the function's own policy, which every call of it runs inside whatever policy the caller runs.
+    ``bind_run``, if set, adds innermost middleware for the duration of a native run.
     ``toolkit`` is the authored toolkit an agent is offered the function from, which approvals, scheduled calls, and
     tool jobs name it by; for an implied or preset tool that is the tool that brings it in.
     ``registered_toolkit`` is the registered tool the function comes from, which the agent CLI reaches it under,
@@ -80,27 +193,54 @@ class ToolFunction:
     team's delegation. The MCP gateway adapts the function a call names alone (``toolkit_function``) and sets only its
     ``registered_toolkit``, from the tool entry the call names; the gateway's search adapts a selected toolkit whole
     and sets neither. A script call's function carries both, set where the script policy checks its grant.
+    ``builtin_origin`` is the original (toolkit, function name) for a built-in offered under an alias. It describes
+    the implementation's result contract, not the identity used for authorization or dispatch.
     """
 
     name: str
     toolkit: str | None = None
     registered_toolkit: str | None = None
+    builtin_origin: tuple[str, str] | None = None
+    # Some native tools also return raw content: inspect their typed error before the result is rendered or masked.
+    audit_failure_type: type[str] | None = None
     description: str | None
     parameters: Mapping[str, Any]
+    output_schema: dict[str, Any] | None = None
+    returns: str | None = None
+    managed_description: str | None = None
     nullable_optional_parameters: frozenset[str] = frozenset()
+    literal_arguments: frozenset[str] = frozenset()
     compat_parameters: frozenset[str] = frozenset()
     strict: bool | None = None
     gate: ToolGate | None = None
     require_explicit_approval: bool = False
     stop_after_call: bool = False
     may_stop_run: bool = False
+    # A direct model tool, never callable through Bash CLI or Code Mode.
+    direct_only: bool = False
+    # Keep the operator-policy gate in the reply: two cards in the same job would collide at
+    # script-approval:{run}:{call_id}. The job owns only the review of the proposed effect.
+    reviews_in_job: bool = False
+    owner_run_option: str | None = None
     offer_background_after: bool = True
+    # Only the managed shell advertises and reserves the service argument.
+    offer_service: bool = False
     offer_output_path: bool = True
     allow_output_files: bool = True
+    output_file_policy: ToolOutputFilePolicy | None = None
     # Only tools explicitly proven not to mutate may be replayed after an uncertain outcome.
     read_only: bool = False
+    required_capability: CapabilityRequirement = None
+    capability_verifier: Callable[[ToolRuntimeContext, Mapping[str, Any], TurnRestrictions], str | None] | None = None
+    capability_error_formatter: Callable[[str], str] | None = None
     entrypoint: Callable[..., Any]
     middleware: tuple[ToolMiddleware, ...] = ()
+    bind_run: ToolRunBind | None = None
+
+    @property
+    def requires_native_run(self) -> bool:
+        """Whether this function needs the agent loop to bind it to its run."""
+        return self.bind_run is not None
 
     @property
     def controls_run(self) -> bool:
@@ -146,8 +286,9 @@ class AdaptedToolkit:
     """One toolkit as the agent loop sees it; ``instructions`` is what the prompt shows of its instructions.
 
     The prompt shows them whenever the toolkit offers a function, unless the toolkit is deferred behind portable tool
-    search, which shows them instead. ``guidance`` is the toolkit's instructions whether or not the prompt shows them,
-    which the agent CLI shows when it describes the toolkit's functions and minimal mode offers as a context document.
+    search, which shows them instead, or hidden from the model. When ``model_visible`` is false, its functions are
+    available to nested execution but not as model tools. ``guidance`` holds instructions regardless of visibility,
+    for Code Mode and CLI discovery and minimal-mode context documents.
     ``connect`` is set for a toolkit that holds a connection for one run, which whoever offers its functions to a
     run connects before the run and closes after it; it returns how to close the connection, or None when the run
     owns none because the toolkit was connected before it or connecting failed.
@@ -158,6 +299,8 @@ class AdaptedToolkit:
     instructions: str | None
     guidance: str | None = None
     connect: ToolkitConnect | None = None
+    model_visible: bool = True
+    minimal_wire_policy: Literal["always", "sandbox_only", "ordinary"] = "ordinary"
 
 
 async def connect_toolkits(toolkits: Iterable[AdaptedToolkit], closes: list[ToolkitClose]) -> None:
@@ -181,9 +324,10 @@ async def close_toolkits(closes: list[ToolkitClose]) -> None:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ToolValue:
-    """A finished tool value: the text the model reads and the media the tool produced."""
+    """Presentation text, optional explicit JSON data for programmatic callers, and any media."""
 
     content: str
+    structured_content: object | None = None
     images: tuple[Image, ...] = ()
     audios: tuple[Audio, ...] = ()
     videos: tuple[Video, ...] = ()
@@ -209,15 +353,75 @@ class ToolOutcome(ToolValue):
     fails it. ``counts_as_tool_failure`` says whether a failed outcome counts toward the agent loop's consecutive
     tool-failure circuit breaker (``False`` when the tool itself worked, such as a shell command exiting non-zero or
     timing out). ``refused_by`` is set only by the tool-call policy, for a call it refused before the body ran: a
-    plugin hook declined it, or the run's approval gate denied it; a failed outcome a tool answers with leaves it
-    unset.
+    plugin hook declined it, or approval or turn restrictions denied it; a failed outcome a tool answers with leaves it
+    unset. ``keep_output_inline`` bypasses file redirects and autosave for diagnostics that must remain in the result.
     """
 
     stop_after_call: bool = False
     is_error: bool = False
     counts_as_tool_failure: bool = True
-    refused_by: Literal["plugin_hook", "approval"] | None = None
+    refused_by: Literal["plugin_hook", "approval", "turn_restrictions"] | None = None
     saved_output: dict[str, object] | None = None
+    keep_output_inline: bool = False
+
+
+def check_turn_restrictions(
+    restrictions: TurnRestrictions,
+    *,
+    function: ToolFunction,
+    arguments: Mapping[str, Any],
+    runtime_context: ToolRuntimeContext | None,
+) -> str | None:
+    """Check the tool ban first, then require all named capabilities."""
+    if restrictions.no_tools:
+        return NO_TOOLS_DENIAL_MESSAGE
+    required = function.required_capability
+    capability = required(arguments) if callable(required) else required
+    if isinstance(capability, tuple):
+        if not capability:
+            return None
+        capability, *additional = capability
+        for name in additional:
+            if restrictions.denies(name):
+                return default_capability_denial_message(name)
+    if not isinstance(capability, str) or not restrictions.denies(capability):
+        return None
+    if not restrictions.denies_all and function.capability_verifier is not None and runtime_context is not None:
+        return function.capability_verifier(runtime_context, arguments, restrictions)
+    return default_capability_denial_message(capability)
+
+
+def turn_restrictions_refusal(function: ToolFunction, denial: str) -> ToolOutcome:
+    """Format the policy refusal in the tool's normal error format."""
+    formatter = function.capability_error_formatter
+    return ToolOutcome(
+        content=formatter(denial) if formatter else denial,
+        is_error=True,
+        refused_by="turn_restrictions",
+    )
+
+
+def tool_outcome(
+    value: ToolValue,
+    *,
+    stop_after_call: bool = False,
+    is_error: bool,
+    counts_as_tool_failure: bool = True,
+    saved_output: dict[str, object] | None = None,
+) -> ToolOutcome:
+    """Carry the tool value into an outcome, which stops the run or fails as given."""
+    return ToolOutcome(
+        content=value.content,
+        structured_content=value.structured_content,
+        images=value.images,
+        audios=value.audios,
+        videos=value.videos,
+        files=value.files,
+        stop_after_call=stop_after_call,
+        is_error=is_error,
+        counts_as_tool_failure=counts_as_tool_failure,
+        saved_output=saved_output,
+    )
 
 
 def _normalize_file(file: File) -> File:

@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     import sqlite3
 
+__all__ = ["owned_grants", "public_grant", "touch_grant"]
+
 
 def touch_grant(
     connection: sqlite3.Connection,

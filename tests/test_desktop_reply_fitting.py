@@ -7,7 +7,7 @@ from dataclasses import replace
 import pytest
 
 from mindroom.desktop.accessibility import (
-    MAX_ACCESSIBILITY_ELEMENTS,
+    _MAX_ACCESSIBILITY_ELEMENTS,
     AccessibilityElement,
     AccessibilityState,
     DesktopRect,
@@ -152,12 +152,12 @@ def _synthetic_condensed_state(count: int) -> AccessibilityState:
 
 def test_condensed_350_element_tree_fits_comfortably_within_inline_budget() -> None:
     """350 condensed elements plus screenshot metadata fit within MAX_INLINE_RESPONSE_BYTES."""
-    assert MAX_ACCESSIBILITY_ELEMENTS == 350
+    assert _MAX_ACCESSIBILITY_ELEMENTS == 350
     command = replace(
         _command("get_app_state", request_id=_longest_request_id("ax-")),
         session_id=_LONGEST_SESSION_ID,
     )
-    state = _synthetic_condensed_state(MAX_ACCESSIBILITY_ELEMENTS)
+    state = _synthetic_condensed_state(_MAX_ACCESSIBILITY_ELEMENTS)
     condensed_result = {"action": "get_app_state", "state": state.to_result()}
 
     assert fits_inline(command, condensed_result, screenshot=MEDIA)

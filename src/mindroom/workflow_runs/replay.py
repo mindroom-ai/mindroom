@@ -10,6 +10,31 @@ from typing import Literal, cast
 from mindroom.script_runs.models import ScriptCallRecord, ScriptCallState, ScriptToolGrant
 from mindroom.workflow_runs.models import LIVE_NODE_STATES, NodeReceipt, WorkflowNode, WorkflowNodeState
 
+__all__ = [
+    "CALLING_NODE",
+    "DIRTY_DIGEST",
+    "INTERRUPTED",
+    "NO_AGENTS",
+    "OUT_OF_TIME",
+    "OWNER_NOT_READY",
+    "RUN_ENDED",
+    "TIMED_PREFIX",
+    "Outcome",
+    "call_outcome",
+    "calling_node",
+    "changed",
+    "decide",
+    "indeterminate",
+    "may_have_written",
+    "nested_key",
+    "node_digest",
+    "parent_group",
+    "receipt",
+    "result_digest",
+    "split_key",
+    "unless_proven",
+]
+
 type _Action = Literal["hit", "attach", "raise_indeterminate", "run"]
 type Outcome = tuple[WorkflowNodeState, object, dict[str, object] | None]
 
@@ -105,14 +130,17 @@ def changed(node: WorkflowNode, outcome: Outcome) -> bool:
     return same_as is not None and not (state is WorkflowNodeState.COMPLETED and result_digest(result) == same_as)
 
 
-def indeterminate(node: WorkflowNode, said: object = None) -> Outcome:
+def indeterminate(node: WorkflowNode, said: object = None, *, cause: str | None = None) -> Outcome:
     """Return the end of a call that may have run, with what its tool *said* when it failed after it was invoked."""
     message = (
         f"This call may already have run (attempt {node.attempt}). Check its effect; "
         f'to run it again call workflow_write(action="resume", run_id=..., rerun=["n{node.seq}"]).'
     )
     message = f"{said}\n\n{message}" if said else message
-    return WorkflowNodeState.INDETERMINATE, None, {"kind": "indeterminate", "message": message}
+    error: dict[str, object] = {"kind": "indeterminate", "message": message}
+    if cause is not None:
+        error["cause"] = cause
+    return WorkflowNodeState.INDETERMINATE, None, error
 
 
 def unless_proven(node: WorkflowNode, started: bool | None, safe: Outcome, said: object = None) -> Outcome:
@@ -155,6 +183,7 @@ def receipt(node: WorkflowNode) -> NodeReceipt:
     """Return what the script is told about *node*; a result too large for the row is named, not inlined."""
     node_id = f"n{node.seq}"
     spilled = node.result_file is not None
+    raw = node.links.get("stop_reason")
     return NodeReceipt(
         id=node_id,
         state=node.state,
@@ -162,4 +191,5 @@ def receipt(node: WorkflowNode) -> NodeReceipt:
         result=None if spilled else node.result,
         error=node.error,
         result_ref=f"results/{node_id}" if spilled else None,
+        stop_reason=raw if isinstance(raw, str) and raw else None,
     )

@@ -92,8 +92,6 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
 __all__ = [
-    "KubernetesWorkerBackend",
-    "KubernetesWorkerBackendConfig",
     "check_kubernetes_workers_absent_for_storage_upgrade",
     "configure_kubernetes_worker_backend",
     "standalone_resource_manager",
@@ -200,7 +198,7 @@ def configure_kubernetes_worker_backend(
             storage_root=storage_root,
         ),
         cleanup_signature=kubernetes_backend_cleanup_signature(config, runtime_paths, storage_root=storage_root),
-        build=lambda current_launch: KubernetesWorkerBackend(
+        build=lambda current_launch: _KubernetesWorkerBackend(
             runtime_paths=runtime_paths,
             config=config,
             auth_token=auth_token,
@@ -210,7 +208,7 @@ def configure_kubernetes_worker_backend(
     )
 
 
-class KubernetesWorkerBackend:
+class _KubernetesWorkerBackend:
     """Kubernetes-backed worker provider for dedicated worker pods."""
 
     backend_name = WorkerBackendKind.KUBERNETES.value
@@ -284,6 +282,8 @@ class KubernetesWorkerBackend:
         self.auth_token = auth_token
         self.storage_root = storage_root.expanduser().resolve()
         self.idle_timeout_seconds = config.idle_timeout_seconds
+        # A fresh worker waits for pod readiness and then for a health reply through its Service.
+        self.startup_timeout_seconds = 2.0 * config.ready_timeout_seconds
         self.named_workers_max = config.named_workers_max
         self._process_started_at = _PROCESS_STARTED_AT
         self._resources = resources.KubernetesResourceManager(
@@ -578,6 +578,18 @@ class KubernetesWorkerBackend:
                 now=timestamp,
                 annotations_override=annotations,
             )
+
+    def get_worker(self, worker_key: str, *, now: float | None = None) -> WorkerHandle | None:
+        """Read one in-scope Deployment for the requested worker key."""
+        timestamp = time.time() if now is None else now
+        deployment = self._resources.read_deployment(self._worker_id(worker_key))
+        if (
+            deployment is None
+            or (deployment.metadata.annotations or {}).get(resources.ANNOTATION_WORKER_KEY) != worker_key
+            or not self._resources.matches_discovery_labels(deployment)
+        ):
+            return None
+        return self._handle_from_deployment(deployment, now=timestamp)
 
     def list_workers(self, *, include_idle: bool = True, now: float | None = None) -> list[WorkerHandle]:
         """List workers known to this backend."""

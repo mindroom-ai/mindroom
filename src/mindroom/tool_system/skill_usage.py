@@ -22,6 +22,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
     from pathlib import Path
 
+__all__ = ["SkillUsage", "forget_missing_skill_usage", "load_skill_usage", "record_skill_use", "update_skill_usages"]
+
 logger = get_logger(__name__)
 
 _USAGE_FILENAME = ".usage.json"
@@ -36,11 +38,10 @@ class SkillUsage(BaseModel):
     created_by: Literal["learner"] | None = None
     created_at: AwareDatetime | None = None
     last_used_at: AwareDatetime | None = None
-    last_patched_at: AwareDatetime | None = None
 
     def last_activity_at(self) -> datetime | None:
-        """Return the newest creation, use, or ``skill_manage`` edit."""
-        return max(filter(None, (self.created_at, self.last_used_at, self.last_patched_at)), default=None)
+        """Return the newest creation or use, not a background edit."""
+        return max(filter(None, (self.created_at, self.last_used_at)), default=None)
 
 
 def _records(root_fd: int) -> dict[str, object] | None:

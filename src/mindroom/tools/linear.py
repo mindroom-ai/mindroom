@@ -11,6 +11,8 @@ from mindroom.tool_system.declarations import ConfigField, SetupType, ToolCatego
 from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tools.native_helpers import error_json, json_dumps, require_non_empty
 
+__all__ = ["linear_tools"]
+
 _ReadAction = Literal["viewer", "teams", "issue", "user_issues", "workflow_issues", "high_priority"]
 _WriteAction = Literal["create_issue", "update_issue"]
 

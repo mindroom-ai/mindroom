@@ -14,6 +14,8 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
 
+__all__ = ["automation_threads", "automations_tracking_root", "record_automation_thread"]
+
 _FILENAME = "threads.json"
 _LOCK = threading.Lock()
 

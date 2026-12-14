@@ -18,7 +18,7 @@ import pytest
 from mindroom.agent_loop.build import tool_owners_by_agent
 from mindroom.agents import create_agent
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
-from mindroom.hooks import EnrichmentItem
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.request_context import current_llm_request_log_context
 from mindroom.llm.runs import RunRecord, TeamRunRecord
@@ -415,7 +415,8 @@ async def test_each_attempt_logs_the_prompt_it_sent(
     assert CONTINUATION_MARK in str(logged[1])
 
 
-def test_members_built_without_a_resumable_driver_leave_out_their_approval_gated_tools(
+@pytest.mark.asyncio
+async def test_members_built_without_a_resumable_driver_leave_out_their_approval_gated_tools(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -423,8 +424,8 @@ def test_members_built_without_a_resumable_driver_leave_out_their_approval_gated
     team = _team(tmp_path, monkeypatch)
     team.config.tool_approval = ToolApprovalConfig(rules=[ApprovalRuleConfig(match="touch", action="require_approval")])
 
-    def tool_names(**kwargs: Any) -> set[str]:  # noqa: ANN401
-        members = resolve_exact_team_members(
+    async def tool_names(**kwargs: Any) -> set[str]:  # noqa: ANN401
+        members = await resolve_exact_team_members(
             ["general"],
             config=team.config,
             runtime_paths=team.runtime_paths,
@@ -435,6 +436,6 @@ def test_members_built_without_a_resumable_driver_leave_out_their_approval_gated
         )
         return {name for _agent, name in tool_owners_by_agent(members.build("general", members.model_names["general"]))}
 
-    assert "touch" not in tool_names()
-    assert {"touch", "scope"} <= tool_names(supports_native_tool_approval=True)
-    assert "scope" in tool_names()
+    assert "touch" not in await tool_names()
+    assert {"touch", "scope"} <= await tool_names(supports_native_tool_approval=True)
+    assert "scope" in await tool_names()

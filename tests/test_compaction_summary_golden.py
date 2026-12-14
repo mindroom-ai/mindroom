@@ -16,16 +16,16 @@ from mindroom.config.resolution import entity_model_name
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.runtime import _compact_stored_scope
 from mindroom.history.session_context import ScopeSessionContext
-from mindroom.history.storage import read_scope_state, with_force_compaction
-from mindroom.history.types import HistoryScope
+from mindroom.history.storage import read_scope_state
+from mindroom.history.types import HistoryScope, with_force_compaction
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
 from tests.agno_parity.golden_files import render
 from tests.agno_parity.prompt_scenarios import SCENARIOS, Recorder, call_dict, load_golden, normalize
-from tests.conftest import seed_session
 from tests.fakes.scripted_model import ScriptedModel
+from tests.support.sessions import seed_session
 
 if TYPE_CHECKING:
     from pathlib import Path

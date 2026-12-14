@@ -9,6 +9,50 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
+__all__ = [
+    "ApprovalAlias",
+    "ConfigField",
+    "FunctionDisableRule",
+    "SetupType",
+    "SupportsPrimaryCallPlacement",
+    "ToolAuthoredOverrideValidator",
+    "ToolCategory",
+    "ToolExecutionTarget",
+    "ToolFileAccess",
+    "ToolManagedInitArg",
+    "ToolMetadata",
+    "ToolStatus",
+    "ToolValidationInfo",
+    "bool_config_field",
+    "is_ai_service_tool",
+    "unconfined_by_file_access",
+]
+
+_BUILTIN_AI_SERVICE_TOOLS: frozenset[str] = frozenset(
+    {
+        "openai",
+        "gemini",
+        "groq",
+        "cartesia",
+        "eleven_labs",
+        "fal",
+        "replicate",
+        "modelslabs",
+        "lumalabs",
+        "claude_agent",
+        "mem0",
+        "zep",
+        "matrix_voice_message",
+        "agentql",
+        "scrapegraph",
+        "tavily",
+        "linkup",
+        "exa",
+        "jina",
+        "firecrawl",
+    },
+)
+
 
 @runtime_checkable
 class SupportsPrimaryCallPlacement(Protocol):
@@ -163,6 +207,15 @@ class ToolValidationInfo:
 
 
 @dataclass(frozen=True)
+class FunctionDisableRule:
+    """Declarative rule predicting functions omitted by a toolkit constructor."""
+
+    setting: str
+    functions: tuple[str, ...]
+    when: Literal["falsy", "empty_list"] = "falsy"
+
+
+@dataclass(frozen=True)
 class ToolMetadata:
     """Complete metadata for a tool.
 
@@ -173,6 +226,7 @@ class ToolMetadata:
     ``requires_primary_runtime`` prevents worker routing even when an authored
     ``worker_tools`` override selects the tool. It is independent from the
     overridable ``default_execution_target``.
+    ``requires_native_run`` limits calls to native agent-run dispatch.
     """
 
     name: str
@@ -188,8 +242,10 @@ class ToolMetadata:
     consumes_workspace_paths: bool = False
     # Runs arbitrary programs (shell, interpreters, containers); independent of the file_access class.
     executes_code: bool = False
+    ai_service_tool: bool = False
     requires_room_context: bool = False
     requires_conversation: bool = False
+    requires_native_run: bool = False
     icon: str | None = None
     icon_color: str | None = None
     config_fields: list[ConfigField] | None = None
@@ -212,6 +268,10 @@ class ToolMetadata:
     action_scoped_grants: tuple[str, ...] = ()
     # Retired function names mapped to their replacement function name, for fail-closed approval rule validation.
     retired_functions: Mapping[str, str] = field(default_factory=dict)
+    # A dispatcher is offered when `all` or at least one of its constructor action toggles is enabled.
+    function_action_toggles: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    # Predict additional functions the constructor will omit for the effective settings, independently of `all`.
+    disabled_function_rules: tuple[FunctionDisableRule, ...] = ()
     managed_init_args: tuple[ToolManagedInitArg, ...] = ()
     supports_toolkit_filters: bool = False
     factory: Callable[[], type] | None = None
@@ -220,8 +280,13 @@ class ToolMetadata:
 
     @property
     def mcp_available(self) -> bool:
-        """Whether MCP gateway calls, which run without a Matrix room or an agent conversation, can use the tool."""
-        return not (self.requires_room_context or self.requires_conversation)
+        """Whether the MCP gateway can use the tool without a room, conversation, or native run."""
+        return not (self.requires_room_context or self.requires_conversation or self.requires_native_run)
+
+
+def is_ai_service_tool(tool_name: str, metadata: ToolMetadata | None) -> bool:
+    """Return whether this registered toolkit uses an external AI service."""
+    return tool_name in _BUILTIN_AI_SERVICE_TOOLS or bool(metadata and metadata.ai_service_tool)
 
 
 def unconfined_by_file_access(metadata: ToolMetadata, file_access: str) -> bool:

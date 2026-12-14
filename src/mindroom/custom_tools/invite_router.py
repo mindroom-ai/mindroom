@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from mindroom.tool_system.authoring import Toolkit
 
+__all__ = ["InviteRouterTools"]
+
+
 # LEGACY_COMPAT: the `invite_router` tool name in agent configs and prompts.
 # Legacy format: an agent's `tools` list, or a prompt, that names `invite_router`, which invited the router account.
 # Last legacy release: every release before the router-free change ships, v2026.11.459 the newest when written,

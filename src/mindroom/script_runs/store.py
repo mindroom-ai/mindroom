@@ -24,6 +24,7 @@ from mindroom.script_runs.models import (
     ScriptToolGrant,
     utc_timestamp,
 )
+from mindroom.turn_restrictions import decode_stored_turn_restrictions, encode_stored_turn_restrictions
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -31,6 +32,20 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "MAX_RUN_ERROR_BYTES",
+    "MAX_RUN_OUTPUT_BYTES",
+    "ScriptCallConflictError",
+    "ScriptCallNotFoundError",
+    "ScriptCallRateLimitError",
+    "ScriptCapabilityError",
+    "ScriptReceiptTooLargeError",
+    "ScriptRunNotFoundError",
+    "ScriptRunStore",
+    "ScriptRunStoreError",
+    "mint_script_capability",
+    "script_capability_hash",
+]
 
 _MAX_RECEIPT_BYTES = 64 * 1024
 MAX_RUN_ERROR_BYTES = 64 * 1024
@@ -110,6 +125,7 @@ class ScriptRunStore:
         if run.max_tool_calls_per_minute <= 0 or run.max_runtime_seconds <= 0:
             msg = "Background script limits must be positive."
             raise ScriptRunStoreError(msg)
+        run = replace(run, turn_restrictions=run.turn_restrictions.derived())
         with self._write_transaction() as connection:
             try:
                 connection.execute(
@@ -122,8 +138,9 @@ class ScriptRunStore:
                         resource_profile, resource_requests_json, resource_limits_json,
                         max_tool_calls_per_minute, max_runtime_seconds, state, created_at,
                         started_at, finished_at, exit_code, error, output,
-                        cancel_requested_at, cancellation_reason, workflow_run_id, script_check_rule_uid, runtime
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        cancel_requested_at, cancellation_reason, workflow_run_id, script_check_rule_uid, runtime,
+                        turn_restrictions_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     _run_values(run),
                 )
@@ -596,7 +613,8 @@ _SCHEMA_STATEMENTS = (
                     cancellation_reason TEXT,
                     workflow_run_id TEXT,
                     script_check_rule_uid TEXT,
-                    runtime TEXT NOT NULL DEFAULT 'process'
+                    runtime TEXT NOT NULL DEFAULT 'process',
+                    turn_restrictions_json TEXT
                 )
                 """,
     """
@@ -696,6 +714,7 @@ def _run_values(run: ScriptRunRecord) -> tuple[object, ...]:
         run.workflow_run_id,
         run.script_check_rule_uid,
         run.runtime,
+        encode_stored_turn_restrictions(run.turn_restrictions),
     )
 
 
@@ -740,6 +759,7 @@ def _run_from_row(row: sqlite3.Row) -> ScriptRunRecord:
         output=str(row["output"]),
         cancel_requested_at=_nullable_string(row["cancel_requested_at"]),
         cancellation_reason=_nullable_string(row["cancellation_reason"]),
+        turn_restrictions=decode_stored_turn_restrictions(row),
     )
 
 

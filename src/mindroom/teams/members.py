@@ -14,13 +14,14 @@ from typing import TYPE_CHECKING
 from mindroom.agent_loop.build import appended_context, prompt_for_turn, tool_owners_by_agent
 from mindroom.agent_loop.prompt import MARKDOWN_OUTPUT_FORMAT, matrix_markdown_output_format
 from mindroom.agent_loop.spec import AgentSpec
-from mindroom.agent_loop.tools import toolkit_instructions
-from mindroom.agents import create_agent, team_background_jobs, team_tool_output_toolkit
+from mindroom.agent_loop.tools import offered_toolkits, toolkit_instructions
+from mindroom.agents import create_agent, team_background_jobs
 from mindroom.ai import run_delegated_child_response
+from mindroom.ai_policy import team_ai_policy_scope, with_ai_policy_scope
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.delegation.execution import delegation_call_job
 from mindroom.delegation.state import DelegationExecutor
-from mindroom.knowledge.utils import resolve_agent_knowledge_access
-from mindroom.logging_config import get_logger
+from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
 from mindroom.loop_hooks import HookTurn, agent_loop_hooks
 from mindroom.prompt_templates import openai_compat_identity, render_prompt_template
 from mindroom.providers import registry as provider_registry
@@ -32,18 +33,23 @@ from mindroom.teams.formation import (
 )
 from mindroom.teams.prompt import render_leader_system_messages
 from mindroom.teams.spec import MemberBuild, TeamMember, TeamSpec
+from mindroom.tool_system.owner_tools import reserved_owner_tool_names, tool_output_offer, without_reserved_tools
 from mindroom.tool_system.runtime_context import current_plugins, member_tool_scope
+from mindroom.tool_system.worker_routing import execution_channel
 from mindroom.turn_model import ModelScope, resolve_turn_model
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
+    from contextlib import AbstractContextManager
 
-    from mindroom.agent_loop.build import AgentBuild
-    from mindroom.agent_loop.model_loop import LoopHooks
+    from mindroom.agent_loop.build import AgentBuild, InlineToolApproval
+    from mindroom.agent_loop.model_loop import LoopHooks, LoopState
+    from mindroom.agent_loop.tools import ToolBatch
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.history.types import ResolvedHistorySettings
+    from mindroom.hooks.registry import HookRegistry
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.knowledge.search import AgentKnowledge
     from mindroom.knowledge.utils import KnowledgeAvailabilityDetail
@@ -51,10 +57,9 @@ if TYPE_CHECKING:
     from mindroom.teams.spec import TeamMode
     from mindroom.tool_jobs.execution import JobActor
     from mindroom.tool_system.invocation import ToolCall, ToolMiddleware, ToolNext
+    from mindroom.tool_system.owner_tools import OwnerToolOffer
     from mindroom.tool_system.plugins import ConfigPlugins
-    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-
-logger = get_logger(__name__)
+    from mindroom.tool_system.worker_routing import ExecutionChannel, ToolExecutionIdentity
 
 
 @dataclass(frozen=True)
@@ -71,9 +76,22 @@ class ResolvedExactTeamMembers:
     model_names: dict[str, str]
     plugins: ConfigPlugins = field(repr=False, compare=False)
     build: Callable[[str, str], AgentBuild] = field(repr=False, compare=False)
+    execution_identity: ToolExecutionIdentity | None = None
 
 
-def resolve_exact_team_members(
+def _member_identity(identity: ToolExecutionIdentity | None, agent_name: str) -> ToolExecutionIdentity | None:
+    """The member's toolkits act for the member, still answering through the turn's account."""
+    return replace(identity, agent_name=agent_name) if identity is not None else None
+
+
+@with_ai_policy_scope(
+    lambda *, config, requested_agent_names, configured_team_name, **_: team_ai_policy_scope(
+        config,
+        requested_agent_names,
+        team_name=configured_team_name,
+    ),
+)
+async def resolve_exact_team_members(
     requested_agent_names: list[str],
     *,
     config: Config,
@@ -81,19 +99,22 @@ def resolve_exact_team_members(
     execution_identity: ToolExecutionIdentity | None,
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     active_model_names: Mapping[str, str],
-    outside_matrix: bool = False,
     unavailable_bases: dict[str, KnowledgeAvailabilityDetail] | None = None,
     supports_native_tool_approval: bool = False,
+    inline_tool_approval: InlineToolApproval | None = None,
     required_tool_names: Mapping[str, tuple[str, ...]] | None = None,
+    configured_team_name: str | None = None,
+    correlation_id: str | None = None,
 ) -> ResolvedExactTeamMembers:
     """Resolve the exact team-member set: each member's model and knowledge, and its build.
 
     Each member's knowledge resolves now, so ``unavailable_bases`` collects what the leader's turn is told is
-    unavailable; the members themselves build on their first delegation.
+    unavailable. Index lookups run off the loop, but refresh scheduling stays on it. The members themselves build on
+    their first delegation.
     """
     knowledge: dict[str, AgentKnowledge | None] = {}
     for agent_name in requested_agent_names:
-        knowledge_resolution = resolve_agent_knowledge_access(
+        knowledge_resolution = await resolve_agent_knowledge_access_async(
             agent_name,
             config,
             runtime_paths,
@@ -104,8 +125,18 @@ def resolve_exact_team_members(
             unavailable_bases.update(knowledge_resolution.unavailable)
         knowledge[agent_name] = knowledge_resolution.knowledge
     model_names = {agent_name: active_model_names[agent_name] for agent_name in requested_agent_names}
-    plugins = current_plugins(config, runtime_paths)
 
+    def load_roster() -> tuple[list[str], ConfigPlugins]:
+        return (
+            [config.get_agent(agent_name).display_name for agent_name in requested_agent_names],
+            current_plugins(config, runtime_paths),
+        )
+
+    display_names, plugins = await run_blocking_until_complete(load_roster)
+
+    @with_ai_policy_scope(
+        lambda **_: team_ai_policy_scope(config, requested_agent_names, team_name=configured_team_name),
+    )
     def build(agent_name: str, model_name: str) -> AgentBuild:
         # The team turn froze each member's model; the build runs it as chosen.
         model = resolve_turn_model(config, runtime_paths, ModelScope(entity=agent_name, explicit=model_name), None)
@@ -113,36 +144,33 @@ def resolve_exact_team_members(
             agent_name,
             config,
             runtime_paths,
-            # The member's toolkits act for the member, still answering through the turn's account.
-            execution_identity=(
-                replace(execution_identity, agent_name=agent_name) if execution_identity is not None else None
-            ),
+            execution_identity=_member_identity(execution_identity, agent_name),
             model=model,
             knowledge=knowledge[agent_name],
             plugins=plugins,
             include_interactive_questions=False,
-            include_tool_output_lookup=False,
-            outside_matrix=outside_matrix,
             refresh_scheduler=refresh_scheduler,
             supports_native_tool_approval=supports_native_tool_approval,
+            inline_tool_approval=inline_tool_approval,
             required_tool_names=(required_tool_names or {}).get(agent_name, ()),
             delegation_executor=DelegationExecutor(
                 run_child=run_delegated_child_response,
-                run_direct_child=run_delegated_child_response,
+                run_direct_child=partial(run_delegated_child_response, correlation_id=correlation_id),
                 build_job=delegation_call_job,
             ),
         )
 
     return ResolvedExactTeamMembers(
         requested_agent_names=requested_agent_names,
-        display_names=[config.get_agent(agent_name).display_name for agent_name in requested_agent_names],
+        display_names=display_names,
         model_names=model_names,
         plugins=plugins,
         build=build,
+        execution_identity=execution_identity,
     )
 
 
-def resolve_team_members(
+async def resolve_team_members(
     agent_names: Sequence[str],
     orchestrator: OrchestratorRuntime,
     execution_identity: ToolExecutionIdentity | None,
@@ -171,7 +199,7 @@ def resolve_team_members(
         missing_agent_names = [name for name in requested_agent_names if name not in materializable_agent_names]
         if missing_agent_names:
             raise ValueError(not_materializable_team_agents_message(missing_agent_names, prefix=reason_prefix))
-    return resolve_exact_team_members(
+    return await resolve_exact_team_members(
         requested_agent_names,
         config=config,
         runtime_paths=orchestrator.runtime_paths,
@@ -180,6 +208,7 @@ def resolve_team_members(
         refresh_scheduler=orchestrator.knowledge_refresh_scheduler,
         supports_native_tool_approval=True,
         active_model_names=active_model_names,
+        configured_team_name=configured_team_name,
     )
 
 
@@ -241,10 +270,10 @@ def _member_build(
     """Build one member as the team runs it: this turn's system messages, its loop hooks, and its toolkit owners.
 
     A member runs under the agent hook policy: its own tool-call policy, output-limit policy, portable tool search,
-    mid-turn compaction, and the approval receipt hook; its tool-call policy and tools run under its own identity. It
-    replays no history, so its compaction stays within the run, and the leader owns the queued-message notices of the
-    turn. The member runs on its configured model for this turn (``members.model_names``), whose window its compaction
-    sizes against.
+    mid-turn compaction, and the approval receipt hook. Batch planning, tool-call policy, and tools use the member's
+    identity. The member replays no history, so its compaction stays within the run, and the leader owns the turn's
+    queued-message notices. The member runs on its configured model for this turn (``members.model_names``), whose
+    window its compaction sizes against.
     """
     model_name = members.model_names[agent_name]
     build = members.build(agent_name, model_name)
@@ -256,15 +285,24 @@ def _member_build(
         storage=None,
         replay_plan=None,
         prompt_id=None,
+        execution_identity=_member_identity(members.execution_identity, agent_name),
     )
 
     def new_hooks() -> LoopHooks:
         hooks = agent_loop_hooks(build, turn, queued_notices=False)
+        plan = hooks.plan_tool_batch
+        if plan is not None:
+
+            async def plan_as_member(state: LoopState, batch: ToolBatch) -> ToolBatch:
+                with member_tool_scope(build.spec.id, model_name):
+                    return await plan(state, batch)
+
+            hooks = replace(hooks, plan_tool_batch=plan_as_member)
         # Outermost, so job admission and the managed job a call becomes, which inherits its context, act as the member.
         return replace(hooks, tool_middleware=(as_member, *hooks.tool_middleware))
 
     return MemberBuild(
-        spec=replace(build.spec, system_messages=prompt_for_turn(build, system_enrichment)),
+        spec=replace(build.spec, system_messages=prompt_for_turn(build, system_enrichment, meter_enabled=True)),
         new_hooks=new_hooks,
         request_template=build.request_template,
         toolkit_owners=tool_owners_by_agent(build),
@@ -299,6 +337,16 @@ class BuiltTeam:
     timezone: str
     leader_middleware: tuple[ToolMiddleware, ...]
     leader_jobs: JobActor | None
+    tool_hook_registry: HookRegistry | None = None
+    configured_team_name: str | None = None
+
+    def ai_policy_scope(self, config: Config) -> AbstractContextManager[None]:
+        """Bind the materialized team's exact member set."""
+        return team_ai_policy_scope(
+            config,
+            tuple(member.id for member in self.spec.members),
+            team_name=self.configured_team_name,
+        )
 
 
 def _leader_identity(
@@ -306,15 +354,21 @@ def _leader_identity(
     *,
     display_name: str,
     team_purpose: str,
-    outside_matrix: bool,
+    channel: ExecutionChannel,
 ) -> str:
     """Render the leader's identity for its channel, as an agent's is rendered: Matrix, or the OpenAI-compatible API."""
+    if channel == "headless":
+        return render_prompt_template(
+            config.get_prompt("HEADLESS_TEAM_LEADER_IDENTITY_CONTEXT_TEMPLATE"),
+            display_name=display_name,
+            team_purpose=team_purpose,
+        )
     matrix_identity = render_prompt_template(
         config.get_prompt("TEAM_LEADER_IDENTITY_CONTEXT_TEMPLATE"),
         display_name=display_name,
         team_purpose=team_purpose,
     )
-    if not outside_matrix:
+    if channel != "openai_compat":
         return matrix_identity
     return openai_compat_identity(
         config.prompts,
@@ -330,6 +384,13 @@ def _leader_identity(
     )
 
 
+@with_ai_policy_scope(
+    lambda *, config, members, configured_team_name, **_: team_ai_policy_scope(
+        config,
+        members.requested_agent_names,
+        team_name=configured_team_name,
+    ),
+)
 def build_team_spec(
     *,
     members: ResolvedExactTeamMembers,
@@ -342,13 +403,13 @@ def build_team_spec(
     configured_team_name: str | None,
     timezone: str,
     system_enrichment: str = "",
-    outside_matrix: bool = False,
+    owner_tool_offers: tuple[OwnerToolOffer, ...] = (),
 ) -> BuiltTeam:
     """Build the team the leader loop runs: its model, prompt, job controls, call budget, and members.
 
     The leader is named by the team's label (``materialized_team_label``) and identified by the history scope of
     ``scope_context``. The leader prompt opens with the team's identity, the configured team's name and purpose or the
-    ad hoc team's label, in the OpenAI-compatible API's form with ``outside_matrix``, then holds each
+    ad hoc team's label, with fallback-history guidance for the OpenAI-compatible API, then holds each
     member's authored role and the leader's tool instructions in offer order, then the date and session context in
     ``timezone`` with ``system_enrichment`` appended; the team's own history settings and call budget come from the
     configured team ``configured_team_name``, or the defaults when it is None for an ad hoc one.
@@ -366,15 +427,21 @@ def build_team_spec(
         _team_member(agent_name, members, system_enrichment, config=config, runtime_paths=runtime_paths)
         for agent_name in members.requested_agent_names
     )
-    lookup = team_tool_output_toolkit()
+    offers = (*owner_tool_offers, tool_output_offer())
+    reserved = reserved_owner_tool_names(offers)
+    toolkits = tuple(offer.project() for offer in offers)
+    if jobs is not None:
+        toolkits = (without_reserved_tools(jobs.controls, reserved), *toolkits)
     leader = AgentSpec(
         id=scope_context.scope.scope_id,
         name=label,
         model=model,
         system_messages=(),
-        toolkits=(lookup,) if jobs is None else (jobs.controls, lookup),
+        toolkits=offered_toolkits(toolkits, agent=label),
         max_tool_calls_per_turn=team_scope.max_tool_calls_per_turn,
+        max_model_calls_per_turn=team_scope.max_model_calls_per_turn,
     )
+    channel = execution_channel(execution_identity)
     turn_context = appended_context(render_session_context(config, timezone), system_enrichment)
     team_config = config.teams.get(configured_team_name) if configured_team_name is not None else None
     system_messages = render_leader_system_messages(
@@ -384,10 +451,12 @@ def build_team_spec(
             config,
             display_name=label if team_config is None else team_config.display_name,
             team_purpose="" if team_config is None else f"Team purpose: {team_config.role}\n",
-            outside_matrix=outside_matrix,
+            channel=channel,
         ),
         markdown=config.defaults.markdown,
-        markdown_format=MARKDOWN_OUTPUT_FORMAT if outside_matrix else matrix_markdown_output_format(has_tools=True),
+        markdown_format=(
+            MARKDOWN_OUTPUT_FORMAT if channel != "matrix" else matrix_markdown_output_format(has_tools=True)
+        ),
         tool_instructions=toolkit_instructions(leader.toolkits),
         turn_context=turn_context,
     )
@@ -397,6 +466,8 @@ def build_team_spec(
         timezone=timezone,
         leader_middleware=() if jobs is None else jobs.middleware,
         leader_jobs=None if jobs is None else jobs.actor,
+        tool_hook_registry=members.plugins.hooks,
+        configured_team_name=configured_team_name,
     )
 
 

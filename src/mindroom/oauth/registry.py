@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 from mindroom.logging_config import get_logger
 from mindroom.mcp.oauth import mcp_oauth_providers_for_config
 from mindroom.oauth.atlassian import atlassian_oauth_provider
+from mindroom.oauth.atlassian_sites import make_atlassian_access_verifier
 from mindroom.oauth.github import github_oauth_provider
 from mindroom.oauth.google import google_oauth_providers
 from mindroom.oauth.microsoft import microsoft_oauth_providers
@@ -20,12 +21,14 @@ if TYPE_CHECKING:
     from mindroom.tool_system.plugins import ConfigPlugins
     from mindroom.tool_system.registry import ToolRegistry
 
+__all__ = ["oauth_provider_registry"]
+
 logger = get_logger(__name__)
 
 
 def _builtin_oauth_providers() -> tuple[OAuthProvider, ...]:
     return (
-        atlassian_oauth_provider(),
+        atlassian_oauth_provider(access_verifier=make_atlassian_access_verifier()),
         github_oauth_provider(),
         *google_oauth_providers(),
         *microsoft_oauth_providers(),
@@ -61,7 +64,7 @@ def _plugin_oauth_providers(plugins: ConfigPlugins, *, skip_broken_plugins: bool
                     msg = f"Plugin OAuth provider registration failed for {plugin_root}: {exc}"
                     raise plugin_imports.PluginValidationError(msg) from exc
                 raise
-            plugin_imports._log_skipped_plugin_entry(plugin_entry.path, plugin_root, exc)
+            plugin_imports.log_skipped_plugin_entry(plugin_entry.path, plugin_root, exc)
     return providers
 
 

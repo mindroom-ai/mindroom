@@ -21,32 +21,27 @@ from mindroom.contacts.policy import (
 )
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide
 from mindroom.entity_resolution import current_entity_id
-from mindroom.hooks import (
-    EVENT_CONTACT_BEFORE_SEND,
-    EVENT_JUDGMENT_COMPLETED,
-    ContactBeforeSendContext,
-    HookBindings,
-    HookRegistry,
-    JudgmentCompletedContext,
-    build_hook_message_sender,
-    hook,
-)
+from mindroom.hooks.context import ContactBeforeSendContext, HookBindings, JudgmentCompletedContext
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.sender import build_hook_message_sender
+from mindroom.hooks.types import EVENT_CONTACT_BEFORE_SEND, EVENT_JUDGMENT_COMPLETED
 from mindroom.judgment.typesafe import _PINNED_MODEL
 from mindroom.message_target import MessageTarget
-from mindroom.tool_system.runtime_context import get_tool_runtime_context, tool_runtime_context
+from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
-    install_model_providers,
-    make_conversation_reader_mock,
-    make_matrix_client_mock,
-    make_relation_lookup,
-    make_visible_message,
-    serve_conversation_reader,
-    test_runtime_paths,
-)
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.identity_helpers import persist_entity_accounts
 from tests.judgment_helpers import install_judgment_post
+from tests.runtime_fixture_helpers import (
+    make_conversation_reader_mock,
+    make_matrix_client_mock,
+    make_relation_lookup,
+    test_runtime_paths,
+)
+from tests.support.delivery import serve_conversation_reader
+from tests.support.turn_mocks import install_model_providers, make_visible_message
 from tests.test_tool_hooks import _plugin
 
 if TYPE_CHECKING:
@@ -71,17 +66,20 @@ def _config(
     *,
     rules: list[str] | None = None,
     judgment: dict[str, Any] | None = None,
+    threshold: float = 0.8,
     process_env: dict[str, str] | None = None,
     bob_name: str = "Bob's Mind",
 ) -> tuple[Config, RuntimePaths]:
     """Alice's agent is bound by one config rule and Bob's agent by none; only Alice's agent may carry a judge."""
     contacts: dict[str, Any] = {"rules": ["Never share the budget."] if rules is None else rules}
     if judgment is not None:
-        contacts["judgment"] = judgment
+        contacts["judgment"] = "contacts"
+    contacts["threshold"] = threshold
     paths = test_runtime_paths(tmp_path)
     paths = replace(paths, process_env={**paths.process_env, **(process_env or {})})
     config = validate_config_with_runtime(
         {
+            "judgments": {"contacts": judgment} if judgment is not None else {},
             "models": {
                 "default": {"provider": "openai", "id": "m"},
                 "cheap": {"provider": "openai", "id": "cheap-model"},
@@ -551,21 +549,32 @@ async def test_judge_backend_without_credentials_denies(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("probability", "action"), [(0.85, "send"), (0.79, "revise")])
+@pytest.mark.parametrize(
+    ("probability", "action", "restrict"),
+    [(0.65, "send", False), (0.59, "revise", False), (0.65, "deny", True)],
+)
 async def test_probability_judge_threshold_is_applied_once(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     probability: float,
     action: str,
+    restrict: bool,
 ) -> None:
-    """A probability backend's own threshold decides, so a probability above it sends and one below it revises."""
+    """The contact threshold decides whether a probability sends or revises the message."""
     config, paths = _config(
         tmp_path,
-        judgment={"provider": "typesafe", "threshold": 0.8},
+        judgment={"provider": "typesafe"},
+        threshold=0.6,
         process_env={"TYPESAFE_API_KEY": "key"},
     )
 
+    if restrict:
+        config.agents["mind_alice"].allow_ai_tags = []
+
+    requests = []
+
     async def post(_self: JudgmentClient, body: bytes) -> bytes:
+        requests.append(body)
         assert json.loads(body)["questions"][_CONTACT_RULES_QUESTION_ID]["type"] == "noul"
         return json.dumps(
             {
@@ -580,6 +589,7 @@ async def test_probability_judge_threshold_is_applied_once(
     verdict = await _check(_tool_context(config, paths))
 
     assert verdict.action == action
+    assert len(requests) == (0 if restrict else 1)
 
 
 @pytest.mark.asyncio

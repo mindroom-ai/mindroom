@@ -16,8 +16,22 @@ from pydantic import (
     model_validator,
 )
 
+from mindroom.agent_cli.json_io import MAX_LONG_POLL_SECONDS
 from mindroom.agent_cli.json_io import canonical_json as _canonical_json
 from mindroom.config.tool_aliases import canonical_tool_name
+
+__all__ = [
+    "AgentCliOperation",
+    "CallResultAckOperation",
+    "ContextListOperation",
+    "ContextReadOperation",
+    "ToolCallOperation",
+    "ToolCallReceipt",
+    "ToolDescribeOperation",
+    "ToolListOperation",
+    "ToolSearchOperation",
+    "parse_operation",
+]
 
 _SELECTOR = Annotated[str, Field(min_length=1, max_length=128)]
 # A toolkit's other names select the one toolkit the turn's catalog offers.
@@ -39,6 +53,7 @@ class ToolListOperation(_Operation):
     """List lightweight metadata with explicit pagination."""
 
     operation: Literal["tools.list"]
+    toolkit: _TOOLKIT | None = None
     cursor: str | None = Field(default=None, max_length=1024)
     limit: int = Field(default=100, ge=1, le=1000)
 
@@ -53,11 +68,12 @@ class ToolSearchOperation(_Operation):
 
 
 class ToolDescribeOperation(_Operation):
-    """Load one exact toolkit/function descriptor."""
+    """Describe a toolkit or one function; shorthand calls require a singleton."""
 
     operation: Literal["tools.describe"]
     toolkit: _TOOLKIT
     function: _SELECTOR | None = None
+    require_single: bool = False
 
 
 class ToolCallOperation(_Operation):
@@ -73,6 +89,7 @@ class ToolCallOperation(_Operation):
     stream: bool = False
     # Return the structured value to the owning command window, by reference if too large for the receipt.
     raw_result: bool = False
+    wait: float | None = Field(default=None, ge=0, le=MAX_LONG_POLL_SECONDS, allow_inf_nan=False)
 
     @model_validator(mode="after")
     def _validate_result_mode(self) -> ToolCallOperation:
@@ -82,9 +99,21 @@ class ToolCallOperation(_Operation):
         return self
 
     @property
+    def submit_wait(self) -> float:
+        """Long-poll only for calls that do not stream their output."""
+        return 0.0 if self.stream else (self.wait or 0.0)
+
+    @property
     def canonical_arguments_json(self) -> str:
         """Return the exact JSON representation retained by the live response owner."""
         return _canonical_json(self.arguments)
+
+
+class CallResultAckOperation(_Operation):
+    """Release a referenced result after its owning command has read it."""
+
+    operation: Literal["calls.result.ack"]
+    call_id: _WIRE_UUID
 
 
 class ContextListOperation(_Operation):
@@ -126,6 +155,7 @@ AgentCliOperation = Annotated[
     | ToolSearchOperation
     | ToolDescribeOperation
     | ToolCallOperation
+    | CallResultAckOperation
     | ContextListOperation
     | ContextReadOperation,
     Field(discriminator="operation"),

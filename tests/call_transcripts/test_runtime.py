@@ -24,7 +24,7 @@ from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.orchestration.call_transcripts_runtime import CallTranscriptsRuntimeCoordinator
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from tests.call_transcripts.test_service import FakeAgentCall
-from tests.conftest import test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping

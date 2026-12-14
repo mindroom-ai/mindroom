@@ -13,21 +13,20 @@ from typing import TYPE_CHECKING
 
 import typer
 
+from mindroom.cli.setup_wizard import PROVIDER_CHOICES
 from mindroom.constants import RuntimeEnvFileError, ensure_writable_config_path, runtime_matrix_homeserver
-from mindroom.origins import with_api_port
+from mindroom.origins import is_loopback_host, with_api_port
 
-from .api import is_loopback_host
 from .banner import make_banner
 from .config import (
     DEFAULT_API_HOST,
     DEFAULT_API_PORT,
-    PROVIDER_CHOICES,
     activate_cli_runtime,
     check_env_keys,
     config_app,
     console,
     create_first_run_config,
-    ensure_worker_dashboard_api_key,
+    ensure_dashboard_api_key,
     format_validation_errors,
     load_config_quiet,
     print_config_search_locations,
@@ -43,6 +42,7 @@ from .config_bundle import (
 from .config_reload import config_check_applied, config_fingerprint
 from .debug_report import debug_report
 from .desktop import desktop_app
+from .headless import app as headless_app
 from .help_format import PanelOrderedGroup, apply_help_theme, examples
 from .interactive import confirm, section, terminal_is_interactive
 from .local_stack import local_stack_setup
@@ -50,6 +50,7 @@ from .migrate import config_migrate
 from .plugins import plugins_app
 from .response_activity import check_active_responses
 from .service import require_login_service, service_app, start_login_service
+from .skills import skills_app
 from .trigger import trigger_app
 
 if TYPE_CHECKING:
@@ -58,7 +59,21 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.thread_export import ThreadExportStats
+    from mindroom.thread_export.models import ThreadExportStats
+
+__all__ = [
+    "app",
+    "avatars_app",
+    "avatars_generate",
+    "avatars_sync",
+    "connect",
+    "doctor",
+    "journal_app",
+    "main",
+    "run",
+    "threads_app",
+    "version",
+]
 
 _HELP = """\
 AI agents that live in Matrix and work everywhere via bridges.
@@ -96,11 +111,13 @@ config_app.command("check-applied", rich_help_panel="Deployment")(config_check_a
 app.add_typer(config_app, name="config", rich_help_panel="Configure")
 app.add_typer(plugins_app, name="plugins", rich_help_panel="Configure")
 app.add_typer(avatars_app, name="avatars", rich_help_panel="Configure")
+app.add_typer(skills_app, name="skills", rich_help_panel="Configure")
 app.add_typer(service_app, name="service", rich_help_panel="Keep running")
 app.add_typer(desktop_app, name="desktop", rich_help_panel="Desktop")
 app.add_typer(threads_app, name="threads", rich_help_panel="Troubleshoot")
 app.add_typer(journal_app, name="journal", rich_help_panel="Troubleshoot")
 app.add_typer(trigger_app, name="trigger", rich_help_panel="Automation")
+app.add_typer(headless_app, name="headless", rich_help_panel="Automation")
 app.command(rich_help_panel="Automation")(check_active_responses)
 app.command("debug-report", rich_help_panel="Troubleshoot")(debug_report)
 
@@ -181,6 +198,13 @@ def run(
         help="Host for the bundled dashboard/API server",
         rich_help_panel="Dashboard",
     ),
+    api_socket_holder: Path | None = typer.Option(  # noqa: B008
+        None,
+        "--api-socket-holder",
+        envvar="MINDROOM_API_SOCKET_HOLDER",
+        help="Borrow the API TCP listeners from a socket holder at this Unix control socket.",
+        rich_help_panel="Dashboard",
+    ),
     bootstrap_config_bundle: Path | None = typer.Option(  # noqa: B008
         None,
         help="Initialize the selected config directory from this bundle only when the directory is absent.",
@@ -208,23 +232,24 @@ def run(
         and api
         and api_host == DEFAULT_API_HOST
         and api_port == DEFAULT_API_PORT
+        and api_socket_holder is None
     )
     if service and not plain_run:
         typer.echo(
             "--service runs a plain `mindroom run`, so it cannot be combined with "
-            "--config, --storage-path, --no-api, --api-host, or --api-port.",
+            "--config, --storage-path, --no-api, --api-host, --api-port, or --api-socket-holder.",
             err=True,
         )
         raise typer.Exit(2)
     # Fail before setup and pairing ask a person for anything when this machine cannot run the service.
     service_manager = require_login_service() if service else None
     console.print(make_banner())
-    if bootstrap_config_bundle is not None:
-        initialize_runtime_bundle(bootstrap_config_bundle, config_path, storage_path, bootstrap_config_bundle_revision)
-
     from mindroom.matrix.provisioning_env import local_pairing_required  # noqa: PLC0415
 
+    if bootstrap_config_bundle is not None:
+        initialize_runtime_bundle(bootstrap_config_bundle, config_path, storage_path, bootstrap_config_bundle_revision)
     runtime_paths = activate_cli_runtime(path=config_path, storage_path=storage_path)
+    _require_compatible_storage(runtime_paths)
     interactive = terminal_is_interactive()
     first_run = not ensure_writable_config_path(runtime_paths=runtime_paths) and (interactive or provider is not None)
     if first_run:
@@ -236,7 +261,7 @@ def run(
         # Pick up the new config and .env before pairing and startup.
         runtime_paths = activate_cli_runtime(path=config_path, storage_path=storage_path)
     runtime_paths = with_api_port(
-        _protect_dashboard_from_workers(runtime_paths, config_path, storage_path),
+        _prepare_dashboard_auth(runtime_paths, config_path, storage_path, api_host=api_host if api else None),
         api_port,
     )
     # Report a broken config or missing model keys before any pairing waits for a human.
@@ -253,7 +278,14 @@ def run(
 
             # Container health probes must see a live process while the run waits for a human to approve it.
             probes = (
-                serve_startup_probes(api_host, api_port, detail="Waiting for local pairing approval") if api else None
+                serve_startup_probes(
+                    api_host,
+                    api_port,
+                    detail="Waiting for local pairing approval",
+                    socket_holder=api_socket_holder,
+                )
+                if api
+                else None
             )
             with probes or nullcontext():
                 cli_connect.pair_local_install(
@@ -281,27 +313,43 @@ def run(
             api=api,
             api_port=api_port,
             api_host=api_host,
+            api_socket_holder=api_socket_holder,
             runtime_paths=None if paired else runtime_paths,
         ),
     )
 
 
-def _protect_dashboard_from_workers(
+def _require_compatible_storage(runtime_paths: RuntimePaths) -> None:
+    from mindroom.storage_format import StorageFormatError, check_storage_format  # noqa: PLC0415
+
+    try:
+        check_storage_format(runtime_paths)
+    except StorageFormatError as exc:
+        print_literal("[red]Error:[/red] ", exc)
+        raise typer.Exit(1) from None
+
+
+def _prepare_dashboard_auth(
     runtime_paths: RuntimePaths,
     config_path: Path | None,
     storage_path: Path | None,
+    *,
+    api_host: str | None,
 ) -> RuntimePaths:
-    """Give the dashboard API a generated key when dedicated workers could reach it, then reload that runtime."""
+    """Validate dashboard auth and pick up a generated key before starting the API."""
     from mindroom.api.auth import dashboard_requires_credential  # noqa: PLC0415  # lazy: FastAPI import
 
     try:
-        dashboard_has_credential = dashboard_requires_credential(runtime_paths)
+        if runtime_paths.config_path.exists() and ensure_dashboard_api_key(
+            runtime_paths,
+            dashboard_has_credential=dashboard_requires_credential(runtime_paths),
+            non_loopback=api_host is not None and not is_loopback_host(api_host),
+        ):
+            return activate_cli_runtime(path=config_path, storage_path=storage_path)
     except ValueError as exc:
         # Refuse dashboard auth settings MindRoom cannot serve, such as a dashboard URL without trusted upstream auth.
         print_literal("[red]Error:[/red] ", exc)
         raise typer.Exit(1) from None
-    if ensure_worker_dashboard_api_key(runtime_paths, dashboard_has_credential=dashboard_has_credential):
-        return activate_cli_runtime(path=config_path, storage_path=storage_path)
     return runtime_paths
 
 
@@ -336,14 +384,27 @@ async def _run(
     api: bool,
     api_port: int,
     api_host: str,
+    api_socket_holder: Path | None = None,
     runtime_paths: RuntimePaths | None = None,
 ) -> None:
     """Run the multi-agent system with friendly error handling."""
-    from mindroom.startup_errors import EventJournalLostError, PermanentStartupError  # noqa: PLC0415
+    from mindroom.startup_errors import (  # noqa: PLC0415
+        EventJournalLostError,
+        MatrixSessionPoisonedError,
+        PermanentStartupError,
+    )
 
     if runtime_paths is None:
         # Links, OAuth callbacks, the OpenID audience, and the server Chat finds then name the port the API serves on.
-        runtime_paths = with_api_port(activate_cli_runtime(path=config_path, storage_path=storage_path), api_port)
+        runtime_paths = with_api_port(
+            _prepare_dashboard_auth(
+                activate_cli_runtime(path=config_path, storage_path=storage_path),
+                config_path,
+                storage_path,
+                api_host=api_host if api else None,
+            ),
+            api_port,
+        )
         # Validate again: pairing may have rewritten .env or owner placeholders in the config.
         _load_active_config_or_exit(runtime_paths)
 
@@ -371,10 +432,11 @@ async def _run(
             api=api,
             api_port=api_port,
             api_host=api_host,
+            api_socket_holder=api_socket_holder,
         )
     except KeyboardInterrupt:
         console.print("\nStopped")
-    except (PermanentStartupError, EventJournalLostError) as exc:
+    except (PermanentStartupError, EventJournalLostError, MatrixSessionPoisonedError) as exc:
         print_literal("[red]Error:[/red] ", exc)
         raise typer.Exit(1) from None
     except OSError as exc:
@@ -401,6 +463,7 @@ def avatars_generate(
     ),
 ) -> None:
     """Generate missing managed avatar files in the workspace."""
+    from mindroom.ai_policy import AIPolicyError  # noqa: PLC0415
     from mindroom.error_handling import AvatarGenerationError  # noqa: PLC0415
 
     runtime_paths = activate_cli_runtime()
@@ -410,7 +473,7 @@ def avatars_generate(
         from mindroom.avatar_generation import run_avatar_generation  # noqa: PLC0415
 
         asyncio.run(run_avatar_generation(runtime_paths, force=force))
-    except AvatarGenerationError as exc:
+    except (AIPolicyError, AvatarGenerationError) as exc:
         print_literal("[red]Error:[/red] ", exc)
         raise typer.Exit(1) from None
 

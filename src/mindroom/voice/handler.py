@@ -8,15 +8,19 @@ import re
 import time
 import uuid
 from collections import OrderedDict
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 
 from mindroom.agent_loop.helper import complete_prompt
+from mindroom.ai_policy import AIPolicyError, entity_ai_policy_scope, require_tags_allowed
 from mindroom.attachments.storage import register_audio_attachment
-from mindroom.authorization import responder_candidate_entities_from_cached_room
+from mindroom.authorization import (
+    classify_responder_candidates_from_cached_room,
+    responder_candidate_entities_from_cached_room,
+)
 from mindroom.config.voice import normalize_speech_base_url
 from mindroom.constants import (
     ATTACHMENT_IDS_KEY,
@@ -26,12 +30,14 @@ from mindroom.constants import (
     VOICE_RAW_AUDIO_FALLBACK_KEY,
     VOICE_TRANSCRIPT_KEY,
 )
-from mindroom.credentials.sync import get_api_key_for_service
+from mindroom.contacts.turns import contact_admission
+from mindroom.credentials.sync import resolve_speech_api_key
 from mindroom.dispatch_source import VOICE_SOURCE_KIND
 from mindroom.entity_resolution import EntityIdentityRegistry, entity_identity_registry
 from mindroom.helper_usage import record_system_usage
 from mindroom.llm.media import Audio, canonical_mime_type
-from mindroom.llm.messages import ModelProvenance
+from mindroom.llm.message_meta import ModelProvenance
+from mindroom.llm.provider import RequestOverrides
 from mindroom.llm.usage import HelperUsage, MessageMetrics, RequestUsage, RunMetrics, TokenCounts
 from mindroom.logging_config import get_logger
 from mindroom.matrix.identity import parse_current_matrix_user_id
@@ -43,10 +49,12 @@ from mindroom.matrix.media import (
     media_mime_type,
 )
 from mindroom.matrix.mentions import format_message_with_mentions, resolve_entity_name_for_mention_localpart
-from mindroom.model_defaults import LOCAL_OPENAI_API_KEY_DEFAULT, OPENAI_BASE_URL_DEFAULT
+from mindroom.matrix.room_membership import cached_joined_member_ids
+from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT
 from mindroom.providers import registry as provider_registry
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
 
     import nio
@@ -54,6 +62,15 @@ if TYPE_CHECKING:
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+
+__all__ = [
+    "prepare_raw_voice_fallback_message",
+    "prepare_voice_message",
+    "require_voice_message_stt_allowed",
+    "resolve_stt_connection",
+    "room_voice_ai_policy_scope",
+    "transcribe_speech",
+]
 
 logger = get_logger(__name__)
 # Allow slow transcription without giving an unavailable service a second attempt.
@@ -150,7 +167,7 @@ def _finalize_inflight_voice_normalization_task(
     """Persist successful results and remove an in-flight normalization task."""
     try:
         normalized = task.result()
-    except asyncio.CancelledError:
+    except (asyncio.CancelledError, AIPolicyError):
         normalized = None
     except Exception:
         logger.exception("Voice normalization task failed")
@@ -263,6 +280,8 @@ async def prepare_voice_message(
     membership_index: AgentReplyMembershipIndex,
 ) -> _PreparedVoiceMessage | None:
     """Download/register audio and normalize it into a synthetic text event."""
+    with room_voice_ai_policy_scope(room, event.sender, config, runtime_paths, membership_index):
+        require_voice_message_stt_allowed(config)
     normalized = await _normalize_voice_message(
         client,
         storage_path,
@@ -301,8 +320,11 @@ async def prepare_raw_voice_fallback_message(
     *,
     runtime_paths: RuntimePaths,
     thread_id: str | None,
+    membership_index: AgentReplyMembershipIndex,
 ) -> _PreparedVoiceMessage:
     """Download/register audio and build a fallback text event without STT."""
+    with room_voice_ai_policy_scope(room, event.sender, config, runtime_paths, membership_index):
+        require_voice_message_stt_allowed(config)
     attachment_id = None
     try:
         async with asyncio.timeout(_VOICE_NORMALIZATION_TOTAL_TIMEOUT_SECONDS):
@@ -386,6 +408,47 @@ def _build_prepared_voice_message(
     )
 
 
+@contextmanager
+def room_voice_ai_policy_scope(
+    room: nio.MatrixRoom,
+    sender_id: str,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    membership_index: AgentReplyMembershipIndex,
+) -> Iterator[None]:
+    """Intersect allowed, pending, and contact-admitted responders' trust zones for enabled inbound voice."""
+    with ExitStack() as stack:
+        if config.voice.enabled:
+            candidates = classify_responder_candidates_from_cached_room(
+                room,
+                sender_id,
+                config,
+                runtime_paths,
+                membership_index,
+            )
+            registry = entity_identity_registry(config, runtime_paths)
+            responders = (*candidates.allowed, *candidates.pending)
+            for responder in responders:
+                entity = registry.current_entity_name_for_user_id(responder.full_id, include_router=False)
+                if entity is not None:
+                    stack.enter_context(entity_ai_policy_scope(config, entity))
+            # A contact can start a turn as the personal agent's owner without a direct access grant.
+            for user_id in sorted(cached_joined_member_ids(room).difference(r.full_id for r in responders)):
+                entity = registry.current_entity_name_for_user_id(user_id, include_router=False)
+                if entity is None or entity not in config.agents:
+                    continue
+                admission = contact_admission(
+                    config,
+                    runtime_paths,
+                    room_id=room.room_id,
+                    agent_name=entity,
+                    sender_ids=(sender_id,),
+                )
+                if admission is not None and admission.requester_id is not None:
+                    stack.enter_context(entity_ai_policy_scope(config, entity))
+        yield
+
+
 async def _handle_voice_message(
     client: nio.AsyncClient,
     room: nio.MatrixRoom,
@@ -419,19 +482,6 @@ async def _handle_voice_message(
             logger.error("Failed to download audio file")
             return None
 
-        # Transcribe the audio
-        transcription = await _transcribe_audio(
-            voice_audio.content,
-            config,
-            runtime_paths,
-            mime_type=voice_audio.mime_type,
-        )
-        if not transcription:
-            logger.warning("Failed to transcribe audio or empty transcription")
-            return None
-
-        logger.info("voice_transcription_received", transcription=transcription)
-
         available_agent_names, available_team_names = _get_available_entities_for_sender(
             room,
             event.sender,
@@ -440,14 +490,28 @@ async def _handle_voice_message(
             membership_index,
         )
 
-        # Normalize mentions and light ASR errors without inventing commands
-        formatted_message = await _process_transcription(
-            transcription,
-            config,
-            runtime_paths,
-            available_agent_names=available_agent_names,
-            available_team_names=available_team_names,
-        )
+        with room_voice_ai_policy_scope(room, event.sender, config, runtime_paths, membership_index):
+            # Transcribe the audio
+            transcription = await _transcribe_audio(
+                voice_audio.content,
+                config,
+                runtime_paths,
+                mime_type=voice_audio.mime_type,
+            )
+            if not transcription:
+                logger.warning("Failed to transcribe audio or empty transcription")
+                return None
+
+            logger.info("voice_transcription_received", transcription=transcription)
+
+            # Normalize mentions and light ASR errors without inventing commands
+            formatted_message = await _process_transcription(
+                transcription,
+                config,
+                runtime_paths,
+                available_agent_names=available_agent_names,
+                available_team_names=available_team_names,
+            )
 
         logger.info("voice_message_formatted", formatted_message=formatted_message)
 
@@ -455,6 +519,8 @@ async def _handle_voice_message(
             # Add a note that this was transcribed from voice
             return f"{VOICE_PREFIX}{formatted_message}"
 
+    except AIPolicyError:
+        raise
     except Exception:
         logger.exception("Error handling voice message")
         return None
@@ -554,7 +620,7 @@ def _transcription_usage(
 
 
 @dataclass(frozen=True, slots=True)
-class SpeechTranscript:
+class _SpeechTranscript:
     """What speech-to-text heard in one recording, and the provider's token usage for it, if it reported any."""
 
     text: str
@@ -582,21 +648,25 @@ async def _transcribe_audio(
     return transcript.text
 
 
-def resolve_stt_connection(config: Config, runtime_paths: RuntimePaths) -> tuple[str, str] | None:
-    """Return the configured STT endpoint URL and bearer key, or None when no key can be resolved."""
-    stt_base_url = normalize_speech_base_url(config.voice.stt.host)
-    url = f"{stt_base_url or OPENAI_BASE_URL_DEFAULT}/audio/transcriptions"
+def _require_stt_allowed(config: Config) -> None:
+    """Refuse speech-to-text when the configured destination is blocked."""
+    require_tags_allowed(config.ai_policy, purpose="speech", destination="voice.stt", tags=config.voice.stt.tags)
 
-    api_key = config.voice.stt.api_key
-    if api_key is None:
-        credentials_service = config.voice.stt.credentials_service
-        if credentials_service is not None:
-            api_key = get_api_key_for_service(credentials_service, runtime_paths)
-        elif config.voice.stt.provider == "openai_compatible":
-            api_key = LOCAL_OPENAI_API_KEY_DEFAULT
+
+def require_voice_message_stt_allowed(config: Config) -> None:
+    """Refuse voice message processing only when voice STT is enabled and blocked."""
+    if config.voice.enabled:
+        _require_stt_allowed(config)
+
+
+def resolve_stt_connection(config: Config, runtime_paths: RuntimePaths) -> tuple[str, str] | None:
+    """Resolve the STT endpoint and key, refusing policy-blocked destinations before reading credentials."""
+    _require_stt_allowed(config)
+    stt_base_url = normalize_speech_base_url(config.voice.stt.host)
+    api_key = resolve_speech_api_key(config.voice.stt, runtime_paths)
     if not api_key:
         return None
-    return url, api_key
+    return f"{stt_base_url or OPENAI_BASE_URL_DEFAULT}/audio/transcriptions", api_key
 
 
 def _apply_stt_prompt(form_data: dict[str, object], prompt: str | None) -> None:
@@ -637,7 +707,7 @@ async def transcribe_speech(
     prompt: str | None = None,
     timeout_seconds: float | None = None,
     http_client: httpx.AsyncClient | None = None,
-) -> SpeechTranscript | None:
+) -> _SpeechTranscript | None:
     """Transcribe audio with the ``voice.stt`` speech service, through its OpenAI-compatible API.
 
     Records no usage: the caller records ``usage`` under its own kind.
@@ -703,8 +773,10 @@ async def transcribe_speech(
                 provider="openai" if config.voice.stt.provider == "openai" and stt_base_url is None else None,
                 created_at=request_started_at,
             )
-        return SpeechTranscript(text=result.get("text", "").strip(), usage=usage)
+        return _SpeechTranscript(text=result.get("text", "").strip(), usage=usage)
 
+    except AIPolicyError:
+        raise
     except TimeoutError:
         logger.warning("stt_transcription_timeout", timeout_seconds=effective_timeout)
         return None
@@ -770,7 +842,12 @@ async def _process_transcription(
             transcription=transcription,
         )
 
-        provider = provider_registry.build_model_provider(config, runtime_paths, config.voice.intelligence.model)
+        provider = await provider_registry.abuild_model_provider(
+            config,
+            runtime_paths,
+            config.voice.intelligence.model,
+            purpose="speech",
+        )
 
         # The transcription is already usable, so a slow or hung normalizer model fails open to it instead of
         # blocking voice readiness (and the ingress lane serialized behind it).
@@ -782,6 +859,7 @@ async def _process_transcription(
                     instructions=[
                         "Normalize voice transcriptions while preserving natural language and mention intent",
                     ],
+                    overrides=RequestOverrides(prompt_cache=False),
                 )
         except TimeoutError:
             logger.warning(
@@ -798,6 +876,8 @@ async def _process_transcription(
                     runtime_paths=runtime_paths,
                 )
 
+    except AIPolicyError:
+        pass  # Keep the raw transcript; the model gate already logged the block.
     except Exception:
         logger.exception("Error processing transcription")
 
@@ -883,8 +963,4 @@ def _voice_mention_entity_name(
             return None
         return registry.current_entity_name_for_user_id(user_id, include_router=False)
 
-    return resolve_entity_name_for_mention_localpart(
-        localpart,
-        config,
-        allow_generated_agent_localparts=False,
-    )
+    return resolve_entity_name_for_mention_localpart(localpart, config)

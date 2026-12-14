@@ -22,7 +22,7 @@ from mindroom.approval.auto_approve_windows import (
     room_auto_approve_windows,
     start_auto_approve,
 )
-from mindroom.approval.manager import ApprovalManager
+from mindroom.approval.manager import ApprovalActionResult, ApprovalManager
 from mindroom.approval.response import plan_approval_calls
 from mindroom.approval.tool_approval import human_gate
 from mindroom.commands import auto_approve_commands
@@ -30,20 +30,22 @@ from mindroom.commands.handler import handle_command
 from mindroom.commands.parsing import CommandType, command_parser, get_command_help
 from mindroom.config.approval import ToolApprovalConfig
 from mindroom.config.main import Config
-from mindroom.event_journal import ApprovalCardView, ApprovalDecision, CallKey
+from mindroom.event_journal.approval_calls import ApprovalDecision, CallKey
 from mindroom.llm.runs import ToolExecution
 from mindroom.message_target import MessageTarget
 from mindroom.steward_duties import put_room_state_as_steward
 from mindroom.tool_system.tool_function import POLICY_CONFIRMATION_APPROVAL_TYPE
 from tests.approval_card_helpers import card_view
 from tests.authorization_helpers import make_test_command_handler_context
-from tests.conftest import approval_manager_for_test, test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.approvals import approval_manager_for_test
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
+    from mindroom.event_journal.approval_cards import ApprovalCardView
 
 ROOM_ID = "!room:localhost"
 THREAD_ID = "$thread"
@@ -156,7 +158,7 @@ async def test_auto_approve_window_that_ends_during_the_policy_check_approves_no
     runtime_paths = test_runtime_paths(tmp_path)
     _start(runtime_paths)
 
-    async def evaluate(*_args: object) -> tuple[bool, float]:
+    async def evaluate(*_args: object, **_kwargs: object) -> tuple[bool, float]:
         end_auto_approve(runtime_paths, room_id=ROOM_ID, thread_id=THREAD_ID, requester_id=HUMAN)
         return True, 60.0
 
@@ -501,7 +503,7 @@ async def test_auto_approve_command_approves_cards_already_waiting_in_the_thread
     """Turning the window on approves the sender's pending cards in that thread through the normal action path."""
     manager = MagicMock(spec=ApprovalManager)
     manager.pending_card_event_ids = AsyncMock(return_value=("$card-1", "$card-2"))
-    approve = AsyncMock(side_effect=[True, False])
+    approve = AsyncMock(side_effect=[ApprovalActionResult(consumed=True), ApprovalActionResult(consumed=False)])
     monkeypatch.setattr(auto_approve_commands, "get_approval_store", lambda: manager)
     monkeypatch.setattr(auto_approve_commands, "handle_tool_approval_action", approve)
 

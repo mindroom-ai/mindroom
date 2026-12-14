@@ -13,20 +13,20 @@ import random
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from mindroom.llm.messages import stored_tool_call
+from mindroom.llm.messages import is_point_in_time_notice, stored_tool_call
 from mindroom.llm.provider import Capabilities, ModelIdentity, TextDelta, ToolCallReady
+from mindroom.llm.request_identity import plain_context_key, v2_digest
 from mindroom.providers.assistant_turn import TurnTimer, finished_turn
 from mindroom.providers.extra_kwargs import SECRET, settings_from_extra_kwargs, settings_params
 from mindroom.providers.identity import model_identity
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 from mindroom.token_counting.families import counter_for_model
-from mindroom.token_counting.requests import plain_request_parts, route_context_key, route_request_tokens
+from mindroom.token_counting.requests import plain_request_parts, route_request_tokens
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
 
     from mindroom.config.models import ModelConfig
-    from mindroom.constants import RuntimePaths
     from mindroom.llm.provider import ModelRequest, StreamEvent, TokenCounter
 
 _LOREM = (
@@ -36,7 +36,7 @@ _LOREM = (
     "nulla pariatur. Excepteur sint occaecat cupidatat non proident, sunt in culpa qui officia deserunt mollit anim "
     "id est laborum. "
 )
-SHELL_TOOL = "run_shell_command"
+_SHELL_TOOL = "run_shell_command"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -95,7 +95,7 @@ def _plan_response(settings: SyntheticSettings, user_history: Sequence[str], *, 
 def _shell_call(tool_call_id: str) -> dict[str, Any]:
     """Return the stored-shape tool call that runs ``echo hi`` through the shell tool."""
     arguments = json.dumps({"args": ["echo", "hi"]}, separators=(",", ":"))
-    return stored_tool_call(tool_call_id, SHELL_TOOL, arguments)
+    return stored_tool_call(tool_call_id, _SHELL_TOOL, arguments)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -122,9 +122,26 @@ class SyntheticProvider:
         """Estimate ``request`` as a route that sends messages by role renders it; this model reads none of it."""
         return route_request_tokens(self.token_counter, request, start, plain_request_parts)
 
+    @property
+    def cache_route_key(self) -> str:
+        """Identify the synthetic route and its generation settings, ignoring unused credentials."""
+        identity, settings = self.identity, self.settings
+        return v2_digest(
+            (
+                identity.id,
+                identity.provider,
+                identity.endpoint,
+                settings.seed,
+                settings.min_response_chars,
+                settings.max_response_chars,
+                settings.tool_call_probability,
+            ),
+        )
+
     def context_key(self, request: ModelRequest) -> str:
-        """Identify the tool definitions of ``request``."""
-        return route_context_key(self.identity, self.token_counter, request, plain_request_parts)
+        """Identify the tool definitions and selection policy of ``request``."""
+        flags = (request.tool_choice, request.overrides.prompt_cache)
+        return plain_context_key(self.cache_route_key, request, flags=flags)
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         """Stream the planned text at the configured rate, then the shell call if this turn makes one.
@@ -132,12 +149,15 @@ class SyntheticProvider:
         After the shell call's result, the next request streams the rest of the same response.
         """
         settings = self.settings
-        shell_available = request.tool_choice != "none" and any(tool.name == SHELL_TOOL for tool in request.tools)
-        user_history = [message.get_content_string() for message in request.messages if message.role == "user"]
+        shell_available = request.tool_choice != "none" and any(tool.name == _SHELL_TOOL for tool in request.tools)
+        # Runtime notices do not start a turn or change its seeded response.
+        messages = [message for message in request.messages if not is_point_in_time_notice(message)]
+        user_history = [message.get_content_string() for message in messages if message.role == "user"]
         plan = _plan_response(settings, user_history, shell_available=shell_available)
-        last_message = request.messages[-1]
+        last_message = messages[-1] if messages else None
         continuation = (
             plan.tool_call_id is not None
+            and last_message is not None
             and last_message.role == "tool"
             and last_message.tool_call_id == plan.tool_call_id
         )
@@ -162,9 +182,8 @@ class SyntheticProvider:
             yield event
 
 
-def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> SyntheticProvider:
+def build_provider(model_config: ModelConfig) -> SyntheticProvider:
     """Build the adapter for a ``synthetic`` model config; a configured API key is ignored."""
-    del runtime_paths
     return SyntheticProvider(
         identity=model_identity(model_config),
         capabilities=Capabilities(prompt_cache=configured_prompt_cache_policy(model_config)),
@@ -176,4 +195,8 @@ def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> Sy
     )
 
 
-__all__ = ["SHELL_TOOL", "SyntheticProvider", "SyntheticSettings", "build_provider"]
+__all__ = [
+    "SyntheticProvider",
+    "SyntheticSettings",
+    "build_provider",
+]

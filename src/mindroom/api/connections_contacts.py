@@ -11,9 +11,11 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict
 
 from mindroom.api import config_lifecycle
+from mindroom.api.app_state import app_state
 from mindroom.api.auth import require_connections_user
 from mindroom.api.connection_agents import CONNECTIONS_HEADERS, EmptyMutation, require_connections_same_origin
 from mindroom.background_tasks import run_blocking_until_complete
+from mindroom.config.judgment_resolution import contacts_judgment
 from mindroom.contacts import flow
 from mindroom.contacts.parties import agent_party, owner_contact_agents, party_name
 from mindroom.contacts.store import (
@@ -23,6 +25,7 @@ from mindroom.contacts.store import (
     owner_contacts,
 )
 from mindroom.contacts.turns import contact_tool_choices, contact_turn_tools
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.oauth.service import oauth_provider_service_account_configured
 from mindroom.requester_identity import resolve_human_requester_alias
 from mindroom.tool_system.declarations import ToolFileAccess, unconfined_by_file_access
@@ -37,6 +40,21 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.contacts.store import ContactParty, ContactRecord
     from mindroom.tool_system.declarations import ToolMetadata
+
+__all__ = [
+    "ContactAgent",
+    "ContactPartyView",
+    "ContactTerms",
+    "ContactToolChoice",
+    "ContactView",
+    "ContactsPage",
+    "accept",
+    "contacts",
+    "decline",
+    "remove",
+    "router",
+    "update",
+]
 
 router = APIRouter(prefix="/api/connections/contacts", tags=["connections"])
 
@@ -185,7 +203,7 @@ def _agent_view(config: Config, runtime_paths: RuntimePaths, agent_name: str, co
     return ContactAgent(
         agent_name=agent_name,
         configured_rules=list(contacts.rules),
-        judged=contacts.judgment is not None,
+        judged=contacts_judgment(config, agent_name) is not None,
         tool_choices=choices,
     )
 
@@ -238,7 +256,7 @@ async def _agents_admitted(request: Request, *, admit: bool) -> AsyncIterator[No
     if not admit:
         yield
         return
-    gate = config_lifecycle.app_state(request.app).runtime.response_admission_gate
+    gate = app_state(request.app).runtime.response_admission_gate
     if not gate.admit():
         raise HTTPException(503, _RESTARTING, headers=CONNECTIONS_HEADERS)
     try:
@@ -261,7 +279,7 @@ async def _change(
         agent_name=None,
         config=viewer.config,
         runtime_paths=viewer.runtime_paths,
-        agent_bot=config_lifecycle.app_state(request.app).runtime.agent_bot,
+        agent_bot=app_state(request.app).runtime.agent_bot,
     )
     async with _agents_admitted(request, admit=moves_agents):
         try:
@@ -277,7 +295,13 @@ async def accept(contact_id: str, terms: ContactTerms, request: Request, viewer:
     return await _change(
         request,
         viewer,
-        lambda actor: flow.accept_contact(actor, contact_id, rules=terms.rules, tools=terms.tools),
+        lambda actor: flow.accept_contact(
+            actor,
+            contact_id,
+            rules=terms.rules,
+            tools=terms.tools,
+            provenance=SYSTEM_OUTPUT,
+        ),
         moves_agents=True,
     )
 
@@ -285,7 +309,12 @@ async def accept(contact_id: str, terms: ContactTerms, request: Request, viewer:
 @router.post("/{contact_id}/decline")
 async def decline(contact_id: str, _body: EmptyMutation, request: Request, viewer: _ViewerContext) -> ContactsPage:
     """Decline a request to the owner; its thread and the thread an asking agent asked from are told."""
-    return await _change(request, viewer, lambda actor: flow.decline_contact(actor, contact_id), moves_agents=True)
+    return await _change(
+        request,
+        viewer,
+        lambda actor: flow.decline_contact(actor, contact_id, provenance=SYSTEM_OUTPUT),
+        moves_agents=True,
+    )
 
 
 @router.post("/{contact_id}/update")

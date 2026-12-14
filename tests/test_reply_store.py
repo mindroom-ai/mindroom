@@ -13,21 +13,16 @@ import pytest
 
 from mindroom import reply_lifecycle as rl
 from mindroom import reply_scope, turn_store
-from mindroom.event_journal import (
+from mindroom.event_journal import replies, reply_messages, reply_spans, turn_rows
+from mindroom.event_journal.approval_continuations import ApprovalFailure
+from mindroom.event_journal.approval_store import ApprovalStore
+from mindroom.event_journal.models import (
     RUNTIME_SOURCE_KINDS,
-    ApprovalFailure,
-    DeliveryStage,
     DepartureSource,
     EventClass,
     EventKind,
     InboundEvent,
-    PrincipalStore,
-    replies,
-    reply_messages,
-    reply_spans,
-    turn_rows,
 )
-from mindroom.event_journal.approval_store import ApprovalStore
 from mindroom.event_journal.replies import (
     AppliedTransition,
     ApprovalEnded,
@@ -39,6 +34,7 @@ from mindroom.event_journal.replies import (
     WakeApproval,
 )
 from mindroom.event_journal.schema import SQLITE_DIALECT, schema_statements
+from mindroom.event_journal.store import EventJournalStore, PrincipalStore
 from mindroom.reply_lifecycle import (
     ApprovalFailureKind,
     ClaimContext,
@@ -49,21 +45,23 @@ from mindroom.reply_lifecycle import (
     SpanKind,
     SpanOutcome,
 )
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import Presentation, encode_presentation
 from mindroom.response_sources import ResponseSources
 from mindroom.stop import SpanRegistry
 from mindroom.tool_system.events import ToolTraceEntry
 from mindroom.turn_record import SourceEventMetadata, TurnRecord
 from tests import test_event_journal_store as journal_tests
+from tests.journal_helpers import PlanRecorder, sqlite_plan_database
 from tests.journal_membership_helpers import admit_room_membership
 from tests.reply_span_helpers import no_reply_jobs, paused_for_approval, reply_shown_for_approval
 from tests.test_event_journal_store import ROOM, admit, text
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from pathlib import Path
 
     from mindroom.cancellation import TaskCancelSource
-    from mindroom.event_journal import EventJournalStore
 
 pytestmark = pytest.mark.asyncio
 
@@ -402,6 +400,67 @@ async def test_terminal_row_settles_sources_and_its_ack_binds_the_reply(journal_
     assert not await principal.replies.has_unresolved_rows("reply-1")
 
 
+@pytest.mark.parametrize("thread_id", ["$old\x00thread", "$" + "a" * 5_000], ids=["nul", "overlong"])
+async def test_recovery_acknowledges_an_owed_edit_with_a_legacy_thread_id(tmp_path: Path, thread_id: str) -> None:
+    """A historical SQLite reply's owed edit still targets the event it previously showed."""
+    path = tmp_path / "journal.db"
+    store = EventJournalStore.open_sqlite(path)
+    try:
+        principal = store.principal(PRINCIPAL)
+        reply, span = await _claimed(principal)
+        await principal.enqueue_reply_row(
+            ReplyRowRequest(reply_id=reply.reply_id, span_id=span.span_id, decide=_finish()),
+            PreparedReplyRow(payload={"body": "answer"}),
+        )
+        final = {"delivery_id": span.delivery_id, "stage": DeliveryStage.FINAL}
+        assert await principal.claim_matrix_delivery(**final)
+        await principal.acknowledge_matrix_delivery(**final, event_id="$answer", delivered_projections=())
+        await principal.replies.update(
+            reply.reply_id,
+            lambda current: rl.Transition(
+                outcome=rl.Outcome.APPLIED,
+                reply=replace(current, owed_write=OwedWrite(span.span_id, rl.NoteKind.RESTART)),
+            ),
+        )
+    finally:
+        await store.close()
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("UPDATE reply_messages SET thread_id = ? WHERE reply_id = ?", (thread_id, reply.reply_id))
+
+    store = EventJournalStore.open_sqlite(path)
+    try:
+        principal = store.principal(PRINCIPAL)
+        (owed,) = await principal.replies.with_pending_work()
+        enqueued = await principal.enqueue_reply_row(
+            ReplyRowRequest(
+                reply_id=owed.reply_id,
+                span_id=span.span_id,
+                decide=lambda current, owner: rl.flush_owed_write(
+                    current,
+                    owner,
+                    shown="restarted",
+                    prepared_revision=owed.revision,
+                    span_has_final=True,
+                    now_ns=60,
+                ),
+            ),
+            PreparedReplyRow(payload={"body": "restarted"}),
+        )
+        assert enqueued is not None
+        assert enqueued.delivery_id is not None
+        edit = {"delivery_id": enqueued.delivery_id, "stage": DeliveryStage.EDIT}
+        claimed = await principal.claim_matrix_delivery(**edit)
+        assert claimed is not None
+        assert (claimed.thread_id, claimed.edits_event_id) == (None, "$answer")
+        await principal.acknowledge_matrix_delivery(**edit, event_id="$restarted", delivered_projections=())
+        acknowledged = await principal.load_matrix_delivery(**edit)
+        assert acknowledged is not None
+        assert acknowledged.acknowledged_event_id == "$restarted"
+        assert not await principal.replies.with_pending_work()
+    finally:
+        await store.close()
+
+
 async def test_a_stop_committed_after_rendering_writes_nothing(journal_store: EventJournalStore) -> None:
     """A payload rendered for an older revision is refused with Recompute and settles nothing."""
     principal = journal_store.principal(PRINCIPAL)
@@ -533,6 +592,16 @@ async def test_permanent_failure_of_a_terminal_row_applies_its_rule(journal_stor
     """A terminal row Matrix refuses for good leaves the reply failed, with the span's outcome kept."""
     principal = journal_store.principal(PRINCIPAL)
     reply, span = await _claimed(principal)
+    assert await principal.goals.start(
+        reply.room_id,
+        reply.thread_id,
+        owner_entity="agent",
+        owner_entity_kind="agent",
+        requester_id="@human:test",
+        objective="deliver answer",
+        invocation="first",
+        reply_id=reply.reply_id,
+    )
     await _apply(journal_store, rl.Transition(outcome=rl.Outcome.APPLIED, reply=replace(reply, event_id="$reply")))
     enqueued = await principal.enqueue_reply_row(
         ReplyRowRequest(
@@ -557,6 +626,9 @@ async def test_permanent_failure_of_a_terminal_row_applies_its_rule(journal_stor
     stored = await principal.replies.load("reply-1")
     assert stored is not None
     assert stored.state is ReplyState.FAILED
+    goal = await principal.goals.get(reply.room_id, reply.thread_id)
+    assert goal
+    assert (goal.status, goal.reason) == ("paused", "turn_error")
     span_after = await principal.replies.span("span-1")
     assert span_after is not None
     assert span_after.outcome is SpanOutcome.COMPLETED
@@ -1586,6 +1658,16 @@ async def test_retention_chooses_replies_on_a_read_and_keeps_one_written_since(
     assert await principal.replies.forget_finished(before_ns=1_000) == 0
     monkeypatch.undo()
     assert await principal.replies.load(reply.reply_id) is not None
+
+
+async def test_retention_seeks_only_finished_replies_older_than_the_cutoff(tmp_path: Path) -> None:
+    """Choosing replies for retention must not visit recent finished reply rows."""
+    with sqlite_plan_database(tmp_path / "retention-plan.db") as database:
+        (plan,) = PlanRecorder(database).record(
+            lambda tx: reply_messages.forgettable_replies(tx, PRINCIPAL, before_ns=1000),
+        )
+
+    assert "SEARCH reply USING INDEX reply_messages_finished_updated (principal_id=? AND updated_at_ns<?)" in plan, plan
 
 
 async def test_retention_rechecks_a_chosen_reply_by_its_key() -> None:

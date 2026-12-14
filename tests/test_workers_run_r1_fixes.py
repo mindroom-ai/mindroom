@@ -18,12 +18,12 @@ import pytest
 
 from mindroom.agent_cli.main import main
 from mindroom.agent_cli.protocol import ToolCallOperation
-from mindroom.agent_cli.turn import ToolKey
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.shell.output_capture import ShellOutputDestination
 from mindroom.shell.runner import ShellRunResult, _launch_failure, run_foreground
-from mindroom.tool_system.catalog import builtin_tool_registry
+from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.sandbox_proxy import WorkerStandIns
+from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.worker_proxy_client import WorkerCallCancellation
 from mindroom.workers.models import WorkerHandle
 from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION, ExecuteRequest
@@ -129,7 +129,7 @@ async def test_r1_queued_and_cold_start_cancel_report_never_ran(
                 # 1. Queued cancel before dispatch
                 queued_id = uuid4()
                 await owner.operation(
-                    window="outer-1",
+                    window=next(iter(owner._windows)),
                     operation=ToolCallOperation(
                         operation="tools.call",
                         call_id=queued_id,
@@ -145,7 +145,7 @@ async def test_r1_queued_and_cold_start_cancel_report_never_ran(
                 # 2. Cold-start cancel before _arm / dispatch to runner
                 warmup_id = uuid4()
                 await owner.operation(
-                    window="outer-1",
+                    window=next(iter(owner._windows)),
                     operation=ToolCallOperation(
                         operation="tools.call",
                         call_id=warmup_id,
@@ -310,6 +310,7 @@ async def test_r4_program_with_a_trailing_slash_keeps_it_and_is_never_opened(
 _FOUND = "{found}"
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("program", "on_path", "error", "expected"),
     [
@@ -333,7 +334,7 @@ _FOUND = "{found}"
         ("./name-xyz/", True, None, None),
     ],
 )
-def test_r4_launch_failure_is_classified_by_errno_and_the_given_name_alone(
+async def test_r4_launch_failure_is_classified_by_errno_and_the_given_name_alone(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     program: str,
@@ -351,7 +352,7 @@ def test_r4_launch_failure_is_classified_by_errno_and_the_given_name_alone(
     with monkeypatch.context() as patched:
         for owner, name in ((io, "open"), (os, "open"), (builtins, "open")):
             patched.setattr(owner, name, opened)
-        result = _launch_failure(
+        result = await _launch_failure(
             [program],
             {"PATH": str(tmp_path)},
             str(tmp_path),

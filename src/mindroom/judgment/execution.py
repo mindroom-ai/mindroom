@@ -10,11 +10,14 @@ from threading import Lock
 from time import perf_counter
 from typing import TYPE_CHECKING
 
+from mindroom.ai_policy import AIPolicyError
 from mindroom.judgment.answers import JudgmentError, JudgmentFailure, JudgmentResponse, JudgmentResult
 from mindroom.judgment.state import MAX_REQUEST_BYTES, JudgmentRequest
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
+
+__all__ = ["SHARED_CAPACITY", "JudgmentCapacity", "run_judgment", "run_judgment_thread"]
 
 
 @dataclass(slots=True)
@@ -139,6 +142,8 @@ async def run_judgment[T](
             response, failure = None, "timeout"
     except TimeoutError:
         failure = "timeout"
+    except AIPolicyError:
+        failure = "policy_blocked"
     except JudgmentError as error:
         failure = error.failure
     except Exception:

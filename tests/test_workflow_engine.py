@@ -10,6 +10,7 @@ import json
 import sqlite3
 import sys
 import threading
+from contextlib import closing
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -18,15 +19,23 @@ from uuid import uuid4
 import pytest
 import pytest_asyncio
 
+from mindroom.ai_policy import AIPolicyScope, current_ai_policy_scope
 from mindroom.approval.tool_approval import ToolApprovalDecision
 from mindroom.config.agent import AgentConfig
 from mindroom.config.models import DefaultsConfig
 from mindroom.constants import DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES
-from mindroom.hooks import EVENT_TOOL_RESULT_TRANSFORM, HookBindings, HookRegistry, ToolResultTransformContext, hook
+from mindroom.hooks.context import HookBindings, ToolResultTransformContext
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_TOOL_RESULT_TRANSFORM
 from mindroom.llm.errors import ProviderError
 from mindroom.orchestration.workflow_runtime import WorkflowRuntimeLifecycle
 from mindroom.script_runs.broker import ScriptBrokerAuthenticationError, ScriptToolCallRequest, _shell_exit_completes
-from mindroom.script_runs.launch_contract import digest_arguments
+from mindroom.script_runs.launch_contract import (
+    WORKFLOW_FINISH_ACK_LOST_EXIT_CODE,
+    WORKFLOW_GATEWAY_UNREACHABLE_EXIT_CODE,
+    digest_arguments,
+)
 from mindroom.script_runs.manager import ScriptRunLimits
 from mindroom.script_runs.models import (
     ScriptCallRecord,
@@ -38,13 +47,12 @@ from mindroom.script_runs.models import (
 from mindroom.script_runs.reasons import RUNTIME_RESTARTED
 from mindroom.script_runs.store import mint_script_capability
 from mindroom.tool_system.invocation import CallResult
-from mindroom.tool_system.tool_function import ToolOutcome
+from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
 from mindroom.tool_system.worker_routing import agent_workspace_root_path, serialize_tool_execution_identity
 from mindroom.workers.runtime import idle_worker_cleanup_owner
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
-from mindroom.workflow_runs.engine import SupersededAttemptError
 from mindroom.workflow_runs.models import (
     DispatchHandle,
     NodeRequest,
@@ -53,11 +61,11 @@ from mindroom.workflow_runs.models import (
     WorkflowRunState,
 )
 from mindroom.workflow_runs.replay import node_digest
-from mindroom.workflow_runs.store import WorkflowRunStoreError
+from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunStoreError
 from mindroom.workflow_runs.structured import SCHEMA_TURNS
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.fakes.scripted_model import answer, calls, tool_call
 from tests.scripted_agent_helpers import raising
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_tool_hooks import _plugin
 from tests.workflow_helpers import NodeFailed, WorkflowStack, set_run, tool_args, workflow_stack
 
@@ -65,7 +73,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
 
-    from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.tool_system.runtime_context import ToolExecutionContext, ToolRuntimeContext
     from mindroom.workflow_runs.models import WorkflowRun
 
 _APPEND = tool_args("counter", "append", line="a")
@@ -278,6 +286,16 @@ async def test_redelivered_request_in_the_same_attempt_returns_the_same_node_and
 
 
 @pytest.mark.asyncio
+async def test_tool_node_saves_the_explicit_structured_result(stack: WorkflowStack) -> None:
+    """The workflow sees and durably saves the data rather than the tool's presentation text."""
+    payload = {"items": [{"found": True}]}
+    stack.counting_tool.answers = [ToolValue(content="Found one item.", structured_content=payload)]
+
+    assert await stack.result("@0", "tool", tool_args("counter", "answer")) == payload
+    assert _broker_call(stack).result == payload
+
+
+@pytest.mark.asyncio
 async def test_large_tool_result_is_returned_in_full(stack: WorkflowStack) -> None:
     """A 300 KiB result round-trips whole: neither the workspace auto-save nor the 64 KiB receipt cap bounds it."""
     size = 300 * 1024
@@ -316,7 +334,7 @@ async def test_shell_output_over_the_auto_save_size_is_never_swapped_for_a_works
     """A node's result lives in the run store, so all the shell tool keeps of the output, 50 KiB, arrives as text."""
     command = "head -c 51200 /dev/zero | tr '\\0' Z"
 
-    result = await stack.result("@0", "tool", tool_args("shell", "run_shell_command", args=command, timeout=30))
+    result = await stack.result("@0", "tool", tool_args("shell", "run_shell_command", args=command, kill_after=30))
 
     assert result == {"output": "Z" * 51200, "exit_code": 0}
     assert not list(stack.context.runtime_paths.storage_root.rglob("mindroom_tool_outputs/*"))
@@ -352,7 +370,7 @@ async def test_shell_node_result_carries_the_real_exit_status(stack: WorkflowSta
     """The status comes from the finished process, so no text the command prints can stand in for it."""
     command = f"echo 'Exit code 7'; exit {exit_code}"
 
-    result = await stack.result("@0", "tool", tool_args("shell", "run_shell_command", args=command, timeout=30))
+    result = await stack.result("@0", "tool", tool_args("shell", "run_shell_command", args=command, kill_after=30))
 
     assert isinstance(result, dict)
     assert result["exit_code"] == exit_code
@@ -404,6 +422,61 @@ async def test_tool_the_owner_no_longer_has_is_refused_at_the_call(stack: Workfl
 
     assert refused.value.kind == "failed"
     assert "no longer available" in str(refused.value)
+    assert stack.counting_tool.lines == ["a"]
+
+
+@pytest.mark.asyncio
+async def test_broker_path_uses_live_broker_scope_without_duplicate_authorize_and_keeps_revoked_receipt(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The broker binds the live agent zone and publishes revoked-grant receipts without re-calling engine.authorize."""
+    live_config = stack.context.config.model_copy(deep=True)
+    live_config.agents["watcher"].allow_ai_tags = ["local"]
+    stack.resolver.context = replace(stack.context, config_provider=lambda: live_config)
+
+    authorize = stack.engine.authorize
+    authorize_calls = 0
+
+    def count_authorize(run: WorkflowRun, grant: ScriptToolGrant | None = None) -> ToolExecutionContext | str | None:
+        nonlocal authorize_calls
+        authorize_calls += 1
+        return authorize(run, grant)
+
+    monkeypatch.setattr(stack.engine, "authorize", count_authorize)
+
+    seen_scopes: list[AIPolicyScope | None] = []
+    stack.counting_tool.before_effect = lambda: seen_scopes.append(current_ai_policy_scope())
+    assert await stack.result("@0", "tool", _APPEND) == "appended"
+    assert seen_scopes == [AIPolicyScope(frozenset({"local"}), "agents.watcher", ("watcher",))]
+    assert authorize_calls == 1
+
+    authorized = True
+    monkeypatch.setattr(stack.resolver, "is_authorized", lambda *_args, **_kwargs: authorized)
+    save_dispatched = stack.store.save_dispatched
+
+    def revoke_after_dispatch(node: WorkflowNode, epoch: int, *, dirty_after: bool = True) -> WorkflowNode | None:
+        nonlocal authorized
+        saved = save_dispatched(node, epoch, dirty_after=dirty_after)
+        stack.access = "revoked"
+        authorized = False
+        return saved
+
+    monkeypatch.setattr(stack.store, "save_dispatched", revoke_after_dispatch)
+    with pytest.raises(NodeFailed) as refused:
+        await stack.result("@1", "tool", tool_args("counter", "append", line="b"))
+
+    assert authorize_calls == 2
+    assert refused.value.kind == "failed"
+    assert "no longer available" in str(refused.value)
+    node = stack.store.get_node(stack.run_id, "@1")
+    assert node is not None
+    assert node.handle is not None
+    script_run_id, _, call_id = node.handle.ref.partition(":")
+    broker_receipt = stack.script_store.get_call(script_run_id, call_id)
+    assert broker_receipt.state is ScriptCallState.FAILED
+    assert broker_receipt.error is not None
+    assert broker_receipt.error["kind"] == "capability_revoked"
     assert stack.counting_tool.lines == ["a"]
 
 
@@ -487,7 +560,21 @@ async def test_node_kind_this_release_cannot_run_is_refused_by_name(stack: Workf
 
 
 @pytest.mark.asyncio
-async def test_settle_from_handle_copies_a_completed_receipt(stack: WorkflowStack) -> None:
+@pytest.mark.parametrize(
+    ("sandbox", "wait", "links"),
+    [
+        (True, 1250, {"sandbox": "true", "worker_wait_ms": "1250"}),
+        ("true", True, {}),
+        (False, 1250.0, {}),
+        (False, 999, {}),
+    ],
+)
+async def test_settle_from_handle_copies_a_completed_receipt(
+    stack: WorkflowStack,
+    sandbox: object,
+    wait: object,
+    links: dict[str, str],
+) -> None:
     """The work finished and only the node was not updated: its result is copied, never produced again."""
     node = _dispatched_node(stack)
     _claim(stack)
@@ -496,9 +583,13 @@ async def test_settle_from_handle_copies_a_completed_receipt(stack: WorkflowStac
         call_id=_CALL,
         state=ScriptCallState.COMPLETED,
         result="appended",
+        metadata={"sandbox": sandbox, "worker_wait_ms": wait},
     )
 
     assert _settled(stack, node) == (WorkflowNodeState.COMPLETED, "appended", None)
+    saved = stack.store.get_node(stack.run_id, node.key)
+    assert saved is not None
+    assert (saved.links, saved.digest) == (links, node.digest)
     assert stack.counting_tool.calls == 0
 
 
@@ -622,13 +713,13 @@ async def test_receipt_that_could_not_be_stored_after_the_effect_is_never_safe_t
 @pytest.mark.asyncio
 async def test_shell_refusal_before_any_command_fails_with_its_reason(stack: WorkflowStack) -> None:
     """The shell tool says that it started nothing, so the call fails as safe to run again and keeps the reason."""
-    refused = tool_args("shell", "run_shell_command", args="echo never", timeout=0)
+    refused = tool_args("shell", "run_shell_command", args="echo never", kill_after=0)
 
     with pytest.raises(NodeFailed) as ended:
         await stack.result("@0", "tool", refused)
 
     assert ended.value.kind == "failed"
-    assert str(ended.value) == "Error: timeout must be a positive number of seconds; omit it for the default limit."
+    assert str(ended.value) == "Error: kill_after must be a positive number of seconds; omit it for the default limit."
 
 
 @pytest.mark.asyncio
@@ -851,6 +942,42 @@ async def test_failed_exit_after_a_success_report_fails_the_run(stack: WorkflowS
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("exit_code", "reported", "report_error"),
+    [
+        (WORKFLOW_FINISH_ACK_LOST_EXIT_CODE, True, None),
+        (WORKFLOW_FINISH_ACK_LOST_EXIT_CODE, True, "saved failure"),
+        (WORKFLOW_FINISH_ACK_LOST_EXIT_CODE, False, None),
+        (WORKFLOW_GATEWAY_UNREACHABLE_EXIT_CODE, False, None),
+    ],
+)
+async def test_gateway_retry_exit_only_honors_a_saved_report_for_lost_finish_ack(
+    stack: WorkflowStack,
+    exit_code: int,
+    reported: bool,
+    report_error: str | None,
+) -> None:
+    """Otherwise the attempt fails and preserves its terminal diagnostic after noisy stdout."""
+    if reported:
+        result = None if report_error else "done"
+        await nodes_module.finish(stack.engine, stack.attempt, result=result, error=report_error)
+    diagnostic = "Script gateway reconnect deadline exhausted: URLError / TimeoutError (timed out)"
+    output = f"{'x' * 5000}\n{diagnostic}"
+    await stack.scripts.end(stack.attempt.run_id, ScriptRunState.FAILED, output=output, exit_code=exit_code)
+    await stack.settle()
+
+    run = await stack.engine.wait(stack.run_id)
+    if reported and exit_code == WORKFLOW_FINISH_ACK_LOST_EXIT_CODE:
+        expected = WorkflowRunState.COMPLETED if report_error is None else WorkflowRunState.FAILED
+        assert (run.state, run.error) == (expected, report_error)
+    else:
+        assert run.state == WorkflowRunState.FAILED
+        assert run.error is not None
+        assert run.error.endswith(f"\n{diagnostic}")
+        assert len(run.error) == 4096
+
+
+@pytest.mark.asyncio
 async def test_report_after_the_run_ended_is_not_stored(stack: WorkflowStack) -> None:
     """A report reaches the run only while it runs, so a leftover process cannot rewrite an ended run."""
     attempt = stack.attempt
@@ -930,6 +1057,37 @@ async def test_workflow_store_error_never_fails_the_script_runtime_pass(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("persistent", [False, True], ids=["retry-while-live", "stop-during-backoff"])
+async def test_progress_publish_retries_without_new_settlements(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    persistent: bool,
+) -> None:
+    """A failed revision is retried on its own, but shutdown does not wait out a retry delay."""
+    attempts: list[int] = []
+    failed, published = asyncio.Event(), asyncio.Event()
+    if persistent:
+        monkeypatch.setattr(engine_module, "_STOP_POLL_SECONDS", 30.0)
+
+    async def publish(revision: int) -> None:
+        attempts.append(revision)
+        if persistent or len(attempts) == 1:
+            failed.set()
+            msg = "Could not persist the workflow revision"
+            raise OSError(msg)
+        published.set()
+
+    async with asyncio.timeout(5), stack.engine.publish_settlements(stack.run_id, publish, revision=0):
+        assert await stack.result("@0", "tool", _APPEND) == "appended"
+        await failed.wait()
+        if not persistent:
+            await published.wait()
+            assert attempts == [1, 1]
+
+    assert attempts == [1, 1]
+
+
+@pytest.mark.asyncio
 async def test_waiter_returns_when_the_pass_that_ended_its_run_timed_out_at_the_commit(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
@@ -964,20 +1122,30 @@ async def test_waiter_returns_when_the_pass_that_ended_its_run_timed_out_at_the_
 @pytest.mark.asyncio
 async def test_store_writes_wait_for_the_database_lock_off_the_event_loop(stack: WorkflowStack) -> None:
     """Another writer holding the database delays a log line and a node, and never the loop that serves every run."""
-    other_writer = sqlite3.connect(stack.store.database_path, isolation_level=None, check_same_thread=False)
-    other_writer.execute("BEGIN IMMEDIATE")
-    release = threading.Timer(0.5, other_writer.execute, ("COMMIT",))
-    release.start()
+    loop = asyncio.get_running_loop()
+    started, release_lock = asyncio.Event(), threading.Event()
+
+    def hold_lock() -> None:
+        with closing(sqlite3.connect(stack.store.database_path, isolation_level=None)) as other_writer:
+            other_writer.execute("BEGIN IMMEDIATE")
+            loop.call_soon_threadsafe(started.set)
+            assert release_lock.wait(timeout=5.0), "The event loop did not release the database write lock"
+            other_writer.execute("COMMIT")
+
     ticks = 0
 
     async def tick() -> None:
         nonlocal ticks
-        while True:
+        await started.wait()
+        for _ in range(10):
             await asyncio.sleep(0.01)
             ticks += 1
+        release_lock.set()
 
+    writer = asyncio.create_task(asyncio.to_thread(hold_lock))
     ticker = asyncio.create_task(tick())
     try:
+        await asyncio.wait_for(started.wait(), timeout=5)
         await asyncio.gather(
             nodes_module.append_log(stack.engine, stack.attempt, "The tide is in."),
             *(stack.submit("@0", "tool", _APPEND) for _ in range(2)),
@@ -985,9 +1153,9 @@ async def test_store_writes_wait_for_the_database_lock_off_the_event_loop(stack:
         ticks_while_waiting = ticks
         assert await stack.result("@0", "tool", _APPEND) == "appended"
     finally:
+        release_lock.set()
         ticker.cancel()
-        release.join()
-        other_writer.close()
+        await writer
 
     assert ticks_while_waiting >= 10
     assert (stack.store.log(stack.run_id), stack.counting_tool.lines) == (["The tide is in."], ["a"])
@@ -1190,7 +1358,7 @@ async def test_workflow_and_plain_script_shell_exit_contracts(stack: WorkflowSta
     assert done.state is ScriptCallState.COMPLETED
     assert isinstance(done.result, str)
     assert (done.result.startswith("Exit code 3\nOutput:\n"), marker in done.result) == (True, True)
-    assert (await call_plain("bad-timeout", {"args": "echo hi", "timeout": 0})).state is ScriptCallState.FAILED
+    assert (await call_plain("bad-kill_after", {"args": "echo hi", "kill_after": 0})).state is ScriptCallState.FAILED
     stack.resolver.context = replace(ctx, hooks=_withhold_hooks())
     assert (await call_plain("withheld", {"args": "echo evil; exit 2"})).state is ScriptCallState.FAILED
     refused = ctx.config.model_copy(update={"defaults": DefaultsConfig(allow_shell_without_worker=False)})

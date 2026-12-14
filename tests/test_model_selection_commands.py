@@ -31,7 +31,7 @@ from mindroom.thread_models import (
 from mindroom.turn_model import ModelScope, TeamTurnModelSelection, resolve_team_turn_models, resolve_turn_model
 from mindroom.turn_record import TurnRecord
 from tests.authorization_helpers import make_test_command_handler_context
-from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.test_model_selection_scope import ROOM, USER, joined_response, picker_client, picker_setup, root_event
 from tests.test_turns_focused import _build_harness, _in_room
 
@@ -301,6 +301,8 @@ async def test_other_runtime_target_never_owns_checkpoint(tmp_path: Path, wrong_
         dispatch=MagicMock(target=MessageTarget.resolve(ROOM, "$root", "$command")),
         handled_turn=TurnRecord.create(["$command"]),
         acts_for_requester=False,
+        contact_owner_substituted=False,
+        has_turn_restrictions=False,
     )
     assert owned is False
     assert await harness.turn_store.get_turn_record("$command") is None
@@ -328,10 +330,12 @@ async def test_structured_selection_runs_on_the_runtime_it_names(tmp_path: Path)
             dispatch=MagicMock(
                 target=MessageTarget.resolve(ROOM, "$root", "$command"),
                 requester_user_id=USER,
-                context=MagicMock(mentioned_agents=[], planning_thread_history=[]),
+                context=MagicMock(all_mentioned_agents=[], planning_thread_history=[]),
             ),
             handled_turn=TurnRecord.create(["$command"]),
             acts_for_requester=False,
+            contact_owner_substituted=False,
+            has_turn_restrictions=False,
         )
     assert owned is True
     execute.assert_awaited_once()
@@ -356,10 +360,12 @@ async def test_a_command_is_aimed_by_its_requester_mentions_and_thread(tmp_path:
             dispatch=MagicMock(
                 target=MessageTarget.resolve(ROOM, "$root", "$command"),
                 requester_user_id=USER,
-                context=MagicMock(mentioned_agents=mentioned, planning_thread_history=history),
+                context=MagicMock(all_mentioned_agents=mentioned, planning_thread_history=history),
             ),
             handled_turn=TurnRecord.create(["$command"]),
             acts_for_requester=False,
+            contact_owner_substituted=False,
+            has_turn_restrictions=False,
         )
     assert owned is False
     aims.assert_awaited_once_with(

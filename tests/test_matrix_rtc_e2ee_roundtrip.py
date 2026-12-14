@@ -9,7 +9,8 @@ import nio
 import pytest
 from unpaddedbase64 import encode_base64
 
-from mindroom.matrix.olm_to_device import PinnedMatrixDevice, send_encrypted_to_device
+from mindroom.matrix.device_identity import PinnedMatrixDevice
+from mindroom.matrix.olm_to_device import send_encrypted_to_device
 from tests.test_olm_to_device import RECIPIENT, SENDER, olm_transport
 
 

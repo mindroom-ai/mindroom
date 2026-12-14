@@ -36,9 +36,10 @@ The account named by the `io.mindroom.router` binding normally publishes the ros
 The `io.mindroom.accounts` state event uses the publisher's own user ID as its state key and lists the sorted user IDs of the installation's joined owner, agent, and team accounts:
 
 ```json
-{"accounts":["@alice.mind:example.org","@mindroom_research:example.org","@mindroom_router:example.org"]}
+{"accounts":["@alice.mind:example.org","@mindroom_research:example.org","@mindroom_router:example.org"],"owner_user_id":"@mindroom_router:example.org"}
 ```
 
+The optional `owner_user_id` names the installation's owner account when it appears in `accounts`, regardless of which account publishes the roster, and is omitted when the owner is not joined.
 For a state key that starts with `@`, Matrix requires the key to match the sender's user ID, but a permitted sender can also use a key without that prefix.
 MindRoom Chat trusts only a roster whose sender and state key both match the account named in a trusted `io.mindroom.router` binding.
 When no bound account is eligible, the steward publishes under its own key.
@@ -80,7 +81,7 @@ The private reply type is `io.mindroom.models.response`:
   "capabilities": ["model_selection", "thread_model_on_root"],
   "agent_user_ids": ["@mindroom_helper:example.org"],
   "catalog_revision": "sha256-of-published-entries",
-  "models": [{"key":"fast","display_name":"Quick helper","provider":"openai","id":"gpt-6.2-astra","icon_url":"mxc://example.org/image","reasoning_levels":["low","high"],"reasoning_default":"low"}],
+  "models": [{"key":"fast","display_name":"Quick helper","provider":"openai","id":"gpt-6.3-astra","icon_url":"mxc://example.org/image","reasoning_levels":["low","high"],"reasoning_default":"low"}],
   "selection": {"override":"fast","reasoning":"high","inherited":[{"entity":"helper","user_id":"@mindroom_helper:example.org","model":"fast","source":"agent"}]}
 }
 ```

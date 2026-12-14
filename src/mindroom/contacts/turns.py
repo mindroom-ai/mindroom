@@ -10,16 +10,18 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.config.contacts import CONTACT_CONTROL_TOOLS
 from mindroom.config.resolution import authored_tool_entries
 from mindroom.contacts.parties import agent_party, party_matrix_ids, party_reference, personal_room_of
 from mindroom.contacts.policy import NO_CONTACT_RULES, effective_rules
-from mindroom.contacts.store import agent_contacts, contact_room_ids
-from mindroom.entity_resolution import current_entity_id
-from mindroom.hooks import EnrichmentItem
+from mindroom.contacts.store import agent_contacts, contact_room_ids, is_contact_room, read_contacts
+from mindroom.entity_resolution import current_entity_id, entity_identity_registry
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.requester_identity import resolve_human_requester_alias
 from mindroom.session_ids import session_in_room
 from mindroom.tool_system.plugins import config_plugins
+from mindroom.turn_origin import TurnIntent
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -27,7 +29,44 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.contacts.store import ContactParty, ContactRecord, SideName
+    from mindroom.hooks.context import MessageEnvelope
     from mindroom.tool_system.registry import ToolRegistry
+
+__all__ = [
+    "CONTACT_ACCEPTANCE_HOOK_PREFIX",
+    "contact_admission",
+    "contact_counterparty_agent",
+    "contact_kickoff_item",
+    "contact_room",
+    "contact_session_check",
+    "contact_tool_choices",
+    "contact_turn_instructions",
+    "contact_turn_tools",
+    "is_active_remote_agent_in_room",
+    "unmentioned_message_answerer",
+]
+
+CONTACT_ACCEPTANCE_HOOK_PREFIX = "native:contacts:"
+
+
+async def contact_kickoff_item(config: Config, paths: RuntimePaths, envelope: MessageEnvelope) -> EnrichmentItem | None:
+    """Resolve a trusted acceptance kickoff's opaque contact ID without putting a room ID on the Matrix event."""
+    source = envelope.hook_source or ""
+    if not source.startswith(CONTACT_ACCEPTANCE_HOOK_PREFIX) or envelope.origin.intent is not TurnIntent.HOOK_DISPATCH:
+        return None
+    if envelope.origin.sender_entity_name != envelope.agent_name:
+        return None
+    agent = agent_party(config, envelope.agent_name)
+    if agent is None or agent.owner != envelope.requester_id:
+        return None
+    contact_id = source.removeprefix(CONTACT_ACCEPTANCE_HOOK_PREFIX)
+    book = await run_blocking_until_complete(read_contacts, paths)
+    record = next((row for row in book.contacts if row.id == contact_id), None)
+    if record is None or record.room_id is None or record.status != "active":
+        return None
+    if record.requester != agent or record.origin_room_id != envelope.room_id:
+        return None
+    return EnrichmentItem("contact_kickoff", f"Contact room ID: {record.room_id}", persist=False, minimal_required=True)
 
 
 def contact_room(
@@ -48,11 +87,29 @@ def contact_room(
     return None
 
 
+def is_active_remote_agent_in_room(config: Config, runtime_paths: RuntimePaths, room_id: str, sender_id: str) -> bool:
+    """Match the physical sender to an active federated contact with a local party that still has contacts."""
+    try:
+        contacts = read_contacts(runtime_paths).contacts
+    except (OSError, ValueError):
+        return False
+    return any(
+        remote.kind == "remote_agent"
+        and remote.id == sender_id
+        and local.kind == "agent"
+        and agent_party(config, local.id) is not None
+        for record in contacts
+        if record.room_id == room_id and record.status == "active"
+        for remote, local in ((record.requester, record.target), (record.target, record.requester))
+    )
+
+
 @dataclass(frozen=True)
 class _ContactAdmission:
     """The owner a turn in a contact room runs as, or None when nobody may start it."""
 
     requester_id: str | None
+    remote_agent_id: str | None = None
 
 
 def contact_admission(
@@ -62,24 +119,41 @@ def contact_admission(
     room_id: str,
     agent_name: str,
     sender_ids: Iterable[str],
+    self_echo: bool = False,
 ) -> _ContactAdmission | None:
-    """Return who a turn of this agent in its contact room runs as, or None when the room is no contact room of it.
+    """Return who can run a contact turn, refusing non-parties in any recorded contact room.
 
     Every such turn runs as the agent's owner, but only the counterparty and the owner may start one.
     ``sender_ids`` are every identity the event speaks for: its sender, a relayed original sender, and an acting
     requester; any one of them that is the counterparty or the owner admits it.
     A removed contact's room admits nobody, so a message there starts no turn even when the agent's leave failed.
     """
-    found = contact_room(config, runtime_paths, room_id, agent_name)
-    if found is None:
+    try:
+        found = contact_room(config, runtime_paths, room_id, agent_name)
+        if found is None:
+            recorded = is_contact_room(runtime_paths, room_id, include_unaccepted_inbound=False)
+            return _ContactAdmission(None) if recorded else None
+    except (OSError, ValueError):
+        # Do not treat managed traffic as ordinary ingress if the room could be a contact room.
+        # Unrelated agents can still handle ordinary requests while the store is unreadable.
+        if config.personal_agent_instance(agent_name) is not None:
+            return _ContactAdmission(None)
+        registry = entity_identity_registry(config, runtime_paths)
+        return _ContactAdmission(None) if any(map(registry.is_managed_user_id, sender_ids)) else None
+    if self_echo:
         return None
     record, side = found
     if record.status != "active":
         return _ContactAdmission(None)
     owner = record.party(side).owner
-    allowed = party_matrix_ids(record.counterparty(side), runtime_paths) | {owner}
+    other = record.counterparty(side)
+    allowed = party_matrix_ids(other, runtime_paths) | {owner}
     resolved = {resolve_human_requester_alias(sender_id, config, runtime_paths) for sender_id in sender_ids}
-    return _ContactAdmission(owner if not allowed.isdisjoint(resolved) else None)
+    admitted = not allowed.isdisjoint(resolved)
+    return _ContactAdmission(
+        owner if admitted else None,
+        other.id if admitted and other.kind == "remote_agent" else None,
+    )
 
 
 def contact_session_check(config: Config, runtime_paths: RuntimePaths, agent_name: str) -> Callable[[str], bool]:

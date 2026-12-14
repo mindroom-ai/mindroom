@@ -7,17 +7,55 @@ from enum import IntEnum, StrEnum
 from typing import TYPE_CHECKING
 
 from mindroom.interactive_models import INTERACTIVE_PROMPT_KEY
-from mindroom.reply_lifecycle import WriteStage
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+    from typing import Any
     from uuid import UUID
 
-    from mindroom.reply_lifecycle import Reply
+    from mindroom.reply_lifecycle import Reply, WriteStage
     from mindroom.turn_record import TurnRecord
 
     from .projection import ProjectedEvent
     from .replies import PostCommitEffect
+
+__all__ = [
+    "RUNTIME_SOURCE_KINDS",
+    "TURN_BACKED_KINDS",
+    "AdmissionFacts",
+    "AdmissionResult",
+    "ConversationCursor",
+    "ConversationPage",
+    "DeliveryAcknowledgement",
+    "DeliveryProjectionPendingError",
+    "DepartureSource",
+    "EventClass",
+    "EventKind",
+    "FinalAnswerEnqueue",
+    "HydrationCoverage",
+    "HydrationPolicy",
+    "InboundEvent",
+    "IngestionBatchAdmission",
+    "IngestionBatchIntegrityError",
+    "IngestionBatchSequenceError",
+    "IngestionBatchValidationError",
+    "IngestionConsumer",
+    "IngestionConsumerBindingError",
+    "IngestionRecordAdmission",
+    "IngestionRecordDisposition",
+    "JournalEvent",
+    "MatrixDelivery",
+    "PendingPage",
+    "PermanentDeliveryFailure",
+    "RefreshRequest",
+    "ReplyRowFacts",
+    "ResponseRecoveryState",
+    "RoomMembershipPosition",
+    "RoomPage",
+    "SemanticConsumer",
+    "UnreadableMatrixDelivery",
+    "VisibleMessage",
+]
 
 
 class IngestionConsumerBindingError(RuntimeError):
@@ -67,6 +105,7 @@ class EventKind(StrEnum):
     OPAQUE_HISTORY = "opaque_history"
     # A runtime source, not a Matrix event: background jobs ended that no reply collected.
     JOB_FOLLOW_UP = "job_follow_up"
+    TURN_RERUN = "turn_rerun"
     # A target owes a manual history fold, not a reply.
     COMPACTION = "compaction"
     # A person asks from their client to cancel background jobs.
@@ -87,7 +126,7 @@ class EventKind(StrEnum):
 # in a thread and be mistaken for an unanswered turn.
 TURN_BACKED_KINDS = frozenset({EventKind.MESSAGE, EventKind.MEDIA, EventKind.SCHEDULE_TRIGGER, EventKind.ROUTE})
 # Runtime sources admitted by MindRoom itself rather than Matrix sync; nothing for Matrix ingress to parse.
-RUNTIME_SOURCE_KINDS = frozenset({EventKind.JOB_FOLLOW_UP, EventKind.COMPACTION})
+RUNTIME_SOURCE_KINDS = frozenset({EventKind.JOB_FOLLOW_UP, EventKind.COMPACTION, EventKind.TURN_RERUN})
 
 
 class SemanticConsumer(StrEnum):
@@ -145,9 +184,10 @@ class AdmissionFacts:
 class DeliveryProjectionPendingError(RuntimeError):
     """An interactive source arrived before a visible delivery was projected."""
 
-
-# The delivery points that must survive a crash: one durable write's stage, as the reply rules name it.
-DeliveryStage = WriteStage
+    def __init__(self, message: str, *, room_id: str | None = None) -> None:
+        """Record which room is blocked, when known."""
+        super().__init__(message)
+        self.room_id = room_id
 
 
 class DepartureSource(StrEnum):
@@ -286,6 +326,7 @@ class VisibleMessage:
     revision_event_id: str
     revision_ts: int
     content: Mapping[str, object]
+    event_type: str = "m.room.message"
 
 
 class HydrationPolicy(IntEnum):
@@ -421,7 +462,7 @@ class ReplyRowFacts:
 
     # Whether the row shows only the reply's placeholder.
     placeholder_only: bool
-    # The body an edit carries when its target was bound after the row was prepared.
+    # Legacy edits kept this body when their target was bound after preparation.
     new_text: str | None = None
 
 
@@ -430,12 +471,12 @@ class MatrixDelivery:
     """One claimed, immutable Matrix delivery."""
 
     delivery_id: str
-    stage: DeliveryStage
+    stage: WriteStage
     room_id: str
     membership_epoch: int
     thread_id: str | None
     transaction_id: str
-    payload: Mapping[str, object]
+    payload: Mapping[str, Any] | None
     edits_event_id: str | None
     acknowledged_event_id: str | None
     # The scan key recovery pages on. Without it a pass that fails a whole page
@@ -468,6 +509,9 @@ class MatrixDelivery:
     reply_sequence: int | None = None
     # What the row's acknowledgement and late edit target need; never sent.
     reply_row: ReplyRowFacts | None = None
+    # An earlier create must bind the edit target before this row can be claimed.
+    edit_target_pending: bool = False
+    response_intent: Mapping[str, Any] | None = None
 
     @property
     def permanently_failed(self) -> bool:
@@ -475,9 +519,14 @@ class MatrixDelivery:
         return self.permanent_failure_reason is not None
 
     @property
+    def resolved(self) -> bool:
+        """Return whether delivery was acknowledged, permanently refused, or retired."""
+        return self.acknowledged_event_id is not None or self.permanently_failed or self.retired
+
+    @property
     def has_interactive_prompt(self) -> bool:
         """Return whether this frozen payload carries an interactive prompt."""
-        return INTERACTIVE_PROMPT_KEY in self.payload
+        return self.payload is not None and INTERACTIVE_PROMPT_KEY in self.payload
 
 
 @dataclass(frozen=True, slots=True)
@@ -485,7 +534,7 @@ class UnreadableMatrixDelivery:
     """Durable delivery debt whose frozen payload cannot be decoded."""
 
     delivery_id: str
-    stage: DeliveryStage
+    stage: WriteStage
     room_id: str
     created_at_ns: int
     error: str

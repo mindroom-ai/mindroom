@@ -10,6 +10,7 @@ from threading import Lock
 from typing import TYPE_CHECKING, ClassVar, Literal
 
 from mindroom.contacts.parties import personal_room_of
+from mindroom.contacts.store import is_contact_room
 from mindroom.contacts.turns import contact_room
 from mindroom.custom_tools import matrix_conversation_operations
 from mindroom.custom_tools.attachment_helpers import (
@@ -18,23 +19,27 @@ from mindroom.custom_tools.attachment_helpers import (
     resolve_requested_room_id,
     room_access_allowed,
 )
-from mindroom.custom_tools.matrix_agent_discovery import available_room_agents
+from mindroom.custom_tools.matrix_agent_discovery import CONTACT_STATUS_UNAVAILABLE, available_room_agents
 from mindroom.custom_tools.matrix_helpers import check_rate_limit
 from mindroom.custom_tools.matrix_message_idempotency import (
     MatrixMessageIdempotencyError,
     claim_matrix_message_send,
 )
+from mindroom.custom_tools.room_read_history import read_room_history_window
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
 from mindroom.delegation.lifecycle import running_child_run
 from mindroom.requester_identity import is_human_requester_id
 from mindroom.thread_summary.notices import ThreadSummaryWriteError, validate_thread_summary_text
 from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.context_scope import current_tool_call
 
 if TYPE_CHECKING:
     from mindroom.config.models import FileAccess
     from mindroom.custom_tools.matrix_message_idempotency import MatrixMessageSendClaim
+    from mindroom.custom_tools.room_read_history import RoomReadHistoryWindow
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
+__all__ = ["MatrixMessageTools"]
 
 _CONTACT_ROOM_KEY_ERROR = "Error: idempotency_key cannot be used in a contact room"
 _CONTACT_ROOM_TITLE_ERROR = "Error: title cannot be used in a contact room"
@@ -42,6 +47,17 @@ _CONTACT_TURN_ERROR = (
     "Error: in a contact conversation you can only write to this room, or send a message without recipient or "
     "idempotency_key to your owner's personal room, in its timeline or a new thread"
 )
+
+
+def _human_approved_send() -> bool:
+    """The reply can report this exact approved action, but cannot substitute for it."""
+    call = current_tool_call()
+    return (
+        call is not None
+        and call.context.human_approved
+        and call.arguments.get("action") == "send"
+        and (call.function.registered_toolkit, call.function.name) == ("matrix_message", "matrix_message")
+    )
 
 
 def _contact_target_error(
@@ -69,7 +85,10 @@ def _contact_target_error(
         if idempotency_key is not None
         else (_CONTACT_ROOM_TITLE_ERROR if title is not None else None)
     )
-    if blocked_error is not None and contact_room(config, paths, room_id, context.agent_name) is not None:
+    if blocked_error is not None and (
+        contact_room(config, paths, room_id, context.agent_name) is not None
+        or is_contact_room(paths, room_id, include_unaccepted_inbound=False)
+    ):
         return blocked_error
     contact = contact_room(config, paths, context.room_id, context.agent_name)
     if contact is None or room_id == context.room_id:
@@ -108,6 +127,7 @@ class _DispatchTarget:
     recipient: str | None
     recipient_user_id: str | None
     title: str | None
+    history_window: RoomReadHistoryWindow | None = None
 
 
 async def _resolve_dispatch_target(
@@ -139,6 +159,8 @@ async def _resolve_dispatch_target(
     )
     if recipient is not None:
         candidates = await available_room_agents(context, room_id)
+        if candidates is None:
+            return CONTACT_STATUS_UNAVAILABLE
         selected = next((candidate for candidate in candidates if candidate.name == recipient), None)
         if selected is None:
             names = ", ".join(candidate.name for candidate in candidates) or "none"
@@ -158,8 +180,15 @@ async def _resolve_dispatch_target(
                 return f"Recipient '{recipient}' uses room conversations. Omit new_thread/thread_id or use thread_id=\"room\"."
             thread_id = "room"
     # A replayed keyed send delivers its stored target, so only a new request resolves its thread.
+    window = None
     if stored_intent is None and thread_id is not None and thread_id != "room":
-        thread_id = await explicit_thread_root(context, room_id=room_id, thread_id=thread_id)
+        window = await read_room_history_window(context, room_id)
+        thread_id = await explicit_thread_root(
+            context,
+            room_id=room_id,
+            thread_id=thread_id,
+            read_event_info=None if window.is_unrestricted else window.readable_event_info,
+        )
     effective_thread_id = (
         stored_intent.thread_id
         if stored_intent is not None
@@ -181,6 +210,7 @@ async def _resolve_dispatch_target(
         recipient=recipient,
         recipient_user_id=recipient_user_id,
         title=title,
+        history_window=window,
     )
 
 
@@ -249,7 +279,7 @@ class MatrixMessageTools(Toolkit):
     ) -> str:
         """Send, read, edit, or react to Matrix messages.
 
-        `send` and `read` use the current conversation. Set new_thread=True to start a separate thread, thread_id to continue another thread, or thread_id="room" for the room timeline. Another room never inherits the current thread.
+        `send` and `read` default to this conversation; another room never inherits its thread. When a normal Matrix reply is available, use it for text here without a recipient or attachments.
 
         Set recipient to an agent/team name from matrix_room(action="agents") to request a response, including from yourself for a human requester. Only that recipient is dispatched; without recipient, names in the body do not start agents. Room-mode recipients use the room timeline and cannot accept new_thread or an explicit thread. Sending returns immediately; run_subagent waits for an answer.
 
@@ -261,7 +291,7 @@ class MatrixMessageTools(Toolkit):
             action: send, read, edit, or react.
             message: Text to send/edit, or reaction emoji.
             recipient: Agent/team name to request a response from; send only.
-            room_id: Room ID, alias, or configured room name; current room by default.
+            room_id: Room ID, alias, configured room key, or joined-room display name; current room by default.
             thread_id: Thread root ID; current conversation by default, "room" for room timeline.
             new_thread: Start a separate thread; send only, cannot combine with thread_id.
             title: Pinned thread title; send + new_thread only.
@@ -307,21 +337,25 @@ class MatrixMessageTools(Toolkit):
             return self._payload("error", message="Use either new_thread=True or thread_id, not both.")
         if event_id is not None and action not in {"edit", "react"}:
             return self._payload("error", message="event_id is only supported for edit and react.")
-        resolved_room_id, room_error = await resolve_requested_room_id(context, room_id)
+        resolved_room_id, room_error = await resolve_requested_room_id(context, room_id, contact_room_ok=True)
         if room_error is not None or resolved_room_id is None:
             return self._payload("error", message=room_error)
-        target_error = _contact_target_error(
-            context,
-            resolved_room_id,
-            action=action,
-            recipient=recipient,
-            thread_id=thread_id,
-            idempotency_key=idempotency_key,
-            title=title,
-        )
-        if target_error is not None:
-            return self._payload("error", room_id=resolved_room_id, message=target_error)
-        if not await room_access_allowed(context, resolved_room_id, contact_room_ok=True):
+        try:
+            target_error = _contact_target_error(
+                context,
+                resolved_room_id,
+                action=action,
+                recipient=recipient,
+                thread_id=thread_id,
+                idempotency_key=idempotency_key,
+                title=title,
+            )
+            if target_error is not None:
+                return self._payload("error", room_id=resolved_room_id, message=target_error)
+            allowed = await room_access_allowed(context, resolved_room_id, contact_room_ok=True)
+        except (OSError, ValueError):
+            return self._payload("error", room_id=resolved_room_id, message=CONTACT_STATUS_UNAVAILABLE)
+        if not allowed:
             return self._payload("error", room_id=resolved_room_id, message="Not authorized to access the target room.")
         dispatch = partial(
             self._dispatch_action,
@@ -365,6 +399,9 @@ class MatrixMessageTools(Toolkit):
         # Keep the original rate-limit order except where a child's final target must be checked first.
         if child is None and (error := rate_limit()) is not None:
             return self._payload("error", room_id=room_id, message=error)
+        if action == "read" and room_id == context.room_id and thread_id == context.resolved_thread_id:
+            # The active root is already canonical; use the same path as an implicit current-thread read.
+            thread_id = None
         target = await _resolve_dispatch_target(
             context,
             room_id,
@@ -390,6 +427,24 @@ class MatrixMessageTools(Toolkit):
             is not None
         ):
             return self._payload("error", room_id=room_id, message=error)
+        # Opening a claim hasn't prepared a send yet. Honor already prepared sends, including pending retries.
+        if (
+            action == "send"
+            and context.matrix_reply_available
+            and room_id == context.room_id
+            and not target.starts_thread
+            and target.thread_id == context.resolved_thread_id
+            and target.recipient_user_id is None
+            and not attachments
+            and (send_claim is None or send_claim.intent is None)
+            and not _human_approved_send()
+        ):
+            return self._payload(
+                "error",
+                action=action,
+                room_id=room_id,
+                message='Write the message directly in your normal response instead of calling matrix_message(action="send").',
+            )
         result = await self._operations.dispatch_action(
             context,
             action=action,
@@ -404,6 +459,7 @@ class MatrixMessageTools(Toolkit):
             send_claim=send_claim,
             recipient_name=target.recipient,
             title=target.title,
+            history_window=target.history_window,
             read_limit=max(1, min(limit if limit is not None else self._DEFAULT_READ_LIMIT, self._MAX_READ_LIMIT)),
         )
         return self._payload(result.status, **result.fields)

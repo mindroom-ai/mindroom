@@ -32,6 +32,19 @@ INTERRUPTION_REASONS = frozenset(
     },
 )
 
+# These interruptions end a workflow's attempt, not the run. Recovery can start its next attempt.
+WORKFLOW_AUTO_RESUME_REASONS = frozenset(
+    {
+        RUNTIME_RESTARTED,
+        RUNTIME_SHUTDOWN,
+        PLUGIN_TOOLS_CHANGED,
+        WORKER_CONFIGURATION_CHANGED,
+        AGENT_ISOLATION_CHANGED,
+        SUPERVISOR_UNAVAILABLE,
+        MAX_RUNTIME_EXCEEDED,
+    },
+)
+
 __all__ = [
     "AGENT_ISOLATION_CHANGED",
     "AMBIGUOUS_LAUNCH",
@@ -47,5 +60,6 @@ __all__ = [
     "SCRIPT_TOOL_REMOVED",
     "SUPERVISOR_UNAVAILABLE",
     "WORKER_CONFIGURATION_CHANGED",
+    "WORKFLOW_AUTO_RESUME_REASONS",
     "WORKFLOW_TOOL_REMOVED",
 ]

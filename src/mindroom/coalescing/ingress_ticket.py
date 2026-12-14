@@ -5,8 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from mindroom.coalescing.gate import CoalescingGate, LaneSlot, ReadyPendingEvent
-from mindroom.coalescing.ingress_lanes import drop_readiness
+from mindroom.coalescing.cleanup import ReadyPendingEvent
+from mindroom.coalescing.ingress_lanes import LaneSlot, drop_readiness
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.turn_store import ClaimContended, ClaimRefused, TurnClaim
 
@@ -14,9 +14,12 @@ if TYPE_CHECKING:
     import asyncio
 
     from mindroom.coalescing.batch import CoalescingKey, PendingEvent
+    from mindroom.coalescing.gate import CoalescingGate
     from mindroom.response_lifecycle import QueuedHumanNoticeReservation
     from mindroom.turn_record import TurnRecord
     from mindroom.turn_store import TurnStore
+
+__all__ = ["IngressTicket"]
 
 
 @dataclass(eq=False)
@@ -93,7 +96,6 @@ class IngressTicket:
         ready_task: asyncio.Task[ReadyPendingEvent | None],
         *,
         source_event_id: str,
-        submission_id: str | None = None,
     ) -> None:
         """Hand a readiness task to the gate through this lane slot, its lane holding the claim until readiness ends."""
         claim, self.claim = self.claim, None
@@ -104,7 +106,6 @@ class IngressTicket:
                 ready_task=ready_task,
                 claim=claim,
                 source_event_id=source_event_id,
-                submission_id=submission_id,
             )
         except BaseException:
             ready_task.cancel()

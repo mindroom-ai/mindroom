@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -24,14 +25,7 @@ _REVIEWED_SOURCE_BUILDS = {
     "bibtexparser",
     "google-search-results",
     "googlemaps",
-    "mouseinfo",
-    "pyautogui",
-    "pygetwindow",
-    "pyrect",
-    "pyscreeze",
     "pysher",
-    "python3-xlib",
-    "pytweening",
     "sgmllib3k",
     "wikipedia",
 }
@@ -130,8 +124,33 @@ def test_macos_helper_builds_in_a_job_without_secrets(release_workflow: str) -> 
     assert app["env"]["SKIP_DESKTOP_HELPER_BUILD"] == "1"
 
 
+@pytest.mark.parametrize("profile", [None, "", " \n\t", "Zg==!"], ids=["unset", "empty", "whitespace", "invalid"])
+def test_macos_release_requires_profile(release_workflow: str, tmp_path: Path, profile: str | None) -> None:
+    """Fail before building the notarized app if no usable profile is configured."""
+    steps = yaml.safe_load(release_workflow)["jobs"]["build_macos_app"]["steps"]
+    step = next(step for step in steps if step.get("name") == "Build notarized macOS DMG")
+    key = "MACOS_PROVISIONING_PROFILE_BASE64"
+    assert step["env"][key] == "${{ secrets.MACOS_PROVISIONING_PROFILE_BASE64 }}"
+    prebuild, build, _ = step["run"].partition("NOTARIZE=1 macos/build-macos-app.sh --dmg")
+    assert build
+    shell_env = {"PATH": os.environ["PATH"], "SPARKLE_PUBLIC_ED_KEY": "test", "RUNNER_TEMP": str(tmp_path)}
+    if profile is not None:
+        shell_env[key] = profile
+    result = subprocess.run(
+        ["bash", "-ec", prebuild],
+        cwd=tmp_path,
+        env=shell_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert key in result.stderr
+    assert "::warning::" not in result.stdout + result.stderr
+
+
 def test_release_publishers_restore_no_actions_cache(release_workflow: str) -> None:
-    """Any job on main can write the Actions cache, so jobs that ship output or hold release secrets restore none."""
+    """Release jobs restore neither the Actions cache nor the platform image build cache."""
     steps = [step for job in yaml.safe_load(release_workflow)["jobs"].values() for step in job["steps"]]
     setup_uv = [step for step in steps if str(step.get("uses", "")).startswith("astral-sh/setup-uv@")]
     platform_job = yaml.safe_load(BUILD_PLATFORM_WORKFLOW.read_text(encoding="utf-8"))["jobs"]["build-and-push"]
@@ -140,18 +159,26 @@ def test_release_publishers_restore_no_actions_cache(release_workflow: str) -> N
     assert setup_uv
     assert all(step.get("with", {}).get("enable-cache") is False for step in setup_uv)
     assert not any(str(step.get("uses", "")).startswith("actions/cache") for step in steps)
-    assert image_build["with"]["cache-from"] == (
-        "${{ github.event_name == 'pull_request' && format('type=gha,scope={0}', matrix.service.name) || '' }}"
+    assert " ".join(image_build["with"]["cache-from"].split()) == (
+        "${{ github.event_name == 'pull_request' "
+        "&& format('type=registry,ref={0}/{1}/{2}:buildcache-amd64', "
+        "env.REGISTRY, env.REGISTRY_USER, matrix.service.name) || '' }}"
     )
 
 
 def test_platform_images_keep_separate_build_caches() -> None:
-    """Exports to one shared gha scope replace each other, so each platform image reads and writes its own scope."""
+    """Only releases export, and each service writes to its own GHCR cache tag."""
     platform_job = yaml.safe_load(BUILD_PLATFORM_WORKFLOW.read_text(encoding="utf-8"))["jobs"]["build-and-push"]
+    checkout = next(step for step in platform_job["steps"] if step.get("uses", "").startswith("actions/checkout@"))
     image_build = next(step for step in platform_job["steps"] if "cache-to" in step.get("with", {}))
 
-    assert "format('type=gha,scope={0}', matrix.service.name)" in image_build["with"]["cache-from"]
-    assert image_build["with"]["cache-to"] == "type=gha,mode=max,scope=${{ matrix.service.name }}"
+    # Smoke Stacks builds from hydrated assets, so release cache layers must too.
+    assert checkout["with"].get("lfs") is True
+    assert " ".join(image_build["with"]["cache-to"].split()) == (
+        "${{ github.event_name == 'workflow_dispatch' "
+        "&& format('type=registry,ref={0}/{1}/{2}:buildcache-amd64,mode=max,ignore-error=true', "
+        "env.REGISTRY, env.REGISTRY_USER, matrix.service.name) || '' }}"
+    )
 
 
 @pytest.mark.parametrize("include_matching_pr", [False, True])

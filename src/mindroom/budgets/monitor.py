@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.background_tasks import SupervisedLoop
 from mindroom.budgets.caps import BudgetCaps, UserCap, budget_caps_path
+from mindroom.budgets.limits import limit_reached
 from mindroom.budgets.pricing import model_prices
 from mindroom.budgets.spend import SpendSnapshot, collect_monthly_spend, month_bounds
 from mindroom.config.models import split_model_reference
@@ -29,6 +30,7 @@ from mindroom.constants import resolve_session_state_root
 from mindroom.logging_config import get_logger
 from mindroom.providers.identity import model_identity
 from mindroom.requester_identity import is_human_requester_id, resolve_human_requester_alias
+from mindroom.session_storage.agent_storage import session_database_settings
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -36,6 +38,8 @@ if TYPE_CHECKING:
     from mindroom.config.budgets import BudgetsConfig
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+
+__all__ = ["BudgetMonitor", "budget_allows_model_fallback", "budget_model", "budget_user_id", "is_priced_model"]
 
 logger = get_logger(__name__)
 
@@ -62,7 +66,7 @@ def budget_user_id(user_id: str, config: Config, runtime_paths: RuntimePaths) ->
     return resolve_human_requester_alias(user_id, config, runtime_paths)
 
 
-def _is_priced(config: Config, model_name: str) -> bool:
+def is_priced_model(config: Config, model_name: str) -> bool:
     """Return whether usage of this model adds spend: whether it or another entry with its identity has prices."""
     model_config = config.models.get(model_name)
     if model_config is None:
@@ -81,10 +85,12 @@ def _scan_fingerprint(config: Config, runtime_paths: RuntimePaths) -> str:
         [provider, model_id, priced.pricing.model_dump(mode="json"), priced.input_includes_cache]
         for (provider, model_id), priced in sorted(model_prices(config).items())
     ]
+    settings = session_database_settings(runtime_paths, config)
     payload = [
         # Replies add nothing while budgets are off, so turning them back on must recount.
         config.budgets is not None,
         prices,
+        (settings.backend, settings.postgres_schema, settings.database_url, str(settings.expected_generation)),
         str(resolve_session_state_root(runtime_paths.storage_root, runtime_paths).expanduser().resolve()),
         sorted((name, agent.private is not None) for name, agent in config.agents.items()),
         sorted(config.teams),
@@ -109,6 +115,22 @@ def _is_budget_fallback_ref(config: Config, ref: str, fallback_model: str) -> bo
     )
 
 
+def _spend_at_cap(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    monitor: BudgetMonitor | None,
+    requester_id: str,
+) -> tuple[str, float, float] | None:
+    """Return canonical requester, spend and limit if the cap has been reached."""
+    if config.budgets is None or (user_id := budget_user_id(requester_id, config, runtime_paths)) is None:
+        return None
+    limit = _budget_limit_usd(config.budgets, monitor.caps.get(user_id) if monitor is not None else None)
+    if limit is None:
+        return None
+    spend = monitor._spend_usd(user_id) if monitor is not None else 0.0
+    return (user_id, spend, limit) if limit_reached(spend, limit) else None
+
+
 def budget_model(
     config: Config,
     runtime_paths: RuntimePaths,
@@ -129,18 +151,13 @@ def budget_model(
         return model_name
     # A fallback that names no level is that model at any level, so a reference to one keeps the level it names.
     # Unpriced models add no tracked spend, so swapping them could only raise cost.
-    if _is_budget_fallback_ref(config, model_name, budgets.fallback_model) or not _is_priced(config, model_name):
+    if _is_budget_fallback_ref(config, model_name, budgets.fallback_model) or not is_priced_model(config, model_name):
         return model_name
-    canonical_requester_id = budget_user_id(requester_id, config, runtime_paths)
-    if canonical_requester_id is None:
-        return model_name
-    limit = _budget_limit_usd(budgets, monitor.caps.get(canonical_requester_id) if monitor is not None else None)
-    if limit is None:
-        return model_name
-    spend = monitor._spend_usd(canonical_requester_id) if monitor is not None else 0.0
-    if spend < limit:
+    cap = _spend_at_cap(config, runtime_paths, monitor, requester_id)
+    if cap is None:
         return model_name
     if log_fallback:
+        canonical_requester_id, spend, limit = cap
         logger.info(
             "budget_fallback_applied",
             requester_id=canonical_requester_id,
@@ -150,6 +167,36 @@ def budget_model(
             limit_usd=limit,
         )
     return budgets.fallback_model
+
+
+def budget_allows_model_fallback(
+    config: Config,
+    live: Config,
+    runtime_paths: RuntimePaths,
+    monitor: BudgetMonitor | None,
+    requester_id: str | None,
+    model_name: str,
+) -> bool:
+    """Check the live cap against the configured route actually serving the fallback."""
+    if live.budgets is None or requester_id is None:
+        return True
+    if _spend_at_cap(live, runtime_paths, monitor, requester_id) is None:
+        return True
+    pinned, current = config.models.get(model_name), live.models.get(model_name)
+    same_destination = config is live or (
+        pinned is not None
+        and current is not None
+        and pinned.configured_destination() == current.configured_destination()
+    )
+    if same_destination:
+        exempt = _is_budget_fallback_ref(config, model_name, live.budgets.fallback_model)
+        return exempt or not is_priced_model(live, model_name)
+    if pinned is None:
+        return True
+    # Either price table can price the retained identity; it cannot inherit the new destination's budget exemption.
+    identity = model_identity(pinned)
+    key = (identity.provider, identity.id)
+    return key not in model_prices(config) and key not in model_prices(live)
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,6 +277,7 @@ class BudgetMonitor:
     tick_seconds: float = _TICK_SECONDS
     caps: BudgetCaps = field(init=False)
     _snapshot: SpendSnapshot | None = field(default=None, init=False)
+    _snapshot_fingerprint: str | None = field(default=None, init=False)
     # The scan fingerprint of the config the latest sync applied.
     _synced_fingerprint: str | None = field(default=None, init=False)
     # Costs of finished replies per canonical requester that the snapshot does not cover: those recorded before the
@@ -245,7 +293,13 @@ class BudgetMonitor:
         self._loop = SupervisedLoop("budget_monitor", self._run)
 
     async def sync(self, config: Config) -> None:
-        """Start the refresh loop once; rescan on the first sync and when ``config`` changes what a scan counts."""
+        """Refresh when enabled and forget the last scan when budgets are disabled."""
+        if config.budgets is None:
+            self._snapshot = self._snapshot_fingerprint = self._synced_fingerprint = None
+            self._wake.clear()
+            # An in-flight scan predates usage recorded with budgets off and must not publish after re-enable.
+            await self._loop.stop()
+            return
         fingerprint = _scan_fingerprint(config, self.runtime_paths)
         previous, self._synced_fingerprint = self._synced_fingerprint, fingerprint
         self._loop.start()
@@ -282,6 +336,13 @@ class BudgetMonitor:
     async def stop(self) -> None:
         """Stop the refresh loop; the last snapshot stays readable."""
         await self._loop.stop()
+
+    def spend_ready_for(self, config: Config) -> bool:
+        """Whether the completed scan covers this UTC month and the caller's pricing and usage scope."""
+        return self._current_snapshot() is not None and self._snapshot_fingerprint == _scan_fingerprint(
+            config,
+            self.runtime_paths,
+        )
 
     def _spend_usd(self, user_id: str) -> float:
         """Return a canonical requester's month-to-date spend, or zero until a scan of this month completed."""
@@ -328,7 +389,7 @@ class BudgetMonitor:
                     user_id=user_id,
                     spend_usd=user_spend,
                     limit_usd=limit,
-                    over_budget=limit is not None and user_spend >= limit,
+                    over_budget=limit is not None and limit_reached(user_spend, limit),
                     cap=cap,
                 ),
             )
@@ -387,7 +448,7 @@ class BudgetMonitor:
 
     async def _scan(self, *, requested: bool) -> None:
         config = self.config_provider()
-        if config is None:
+        if config is None or config.budgets is None:
             return
         # The scan covers the replies recorded until now. A reply that finishes while it runs stays counted until the
         # next scan, though the scan may already have read its usage; that counts it twice for a while, which only
@@ -396,12 +457,13 @@ class BudgetMonitor:
             self._costs_before_scan[user_id] = self._costs_before_scan.get(user_id, 0.0) + cost_usd
         self._costs_since_scan = {}
         try:
+            fingerprint = _scan_fingerprint(config, self.runtime_paths)
             snapshot, scan_seconds = await asyncio.to_thread(self._collect, config, self.clock())
         except Exception:
             # Usage storage is external state; keep enforcing the last good scan and the replies since it started.
             logger.warning("budget_scan_failed", exc_info=True)
             return
-        self._snapshot = snapshot
+        self._snapshot, self._snapshot_fingerprint = snapshot, fingerprint
         self._costs_before_scan = {}
         logger.info(
             "budget_scan_completed",

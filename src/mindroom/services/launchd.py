@@ -21,7 +21,8 @@ from mindroom.services.config import (
     install_service_runtime,
     install_uv,
 )
-from mindroom.services.runtime import ServiceConfigMissingError, resolve_service_environment
+
+__all__ = ["manager"]
 
 _MACOS_UV_PATHS = [Path("/opt/homebrew/bin/uv")]
 _LABEL = "chat.mindroom.local"
@@ -96,16 +97,20 @@ def _get_service_environment() -> dict[str, str]:
 
 
 def _get_service_status() -> ServiceStatus:
-    """Return the installed/running status of the launchd service."""
+    """Read launchd status without assuming a failed query means the job stopped."""
     if not _get_plist_path().exists():
         return ServiceStatus(installed=False, running=False)
 
-    result = subprocess.run(
-        ["launchctl", "print", f"gui/{os.getuid()}/{_LABEL}"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        result = subprocess.run(
+            ["launchctl", "print", f"gui/{os.getuid()}/{_LABEL}"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ServiceStatus(installed=True, running=None)
     if result.returncode != 0:
         return ServiceStatus(installed=True, running=False)
 
@@ -117,21 +122,12 @@ def _get_service_status() -> ServiceStatus:
                 pid = int(raw_pid.strip())
             break
 
-    running = pid is not None and pid != 0
+    running = pid is not None and pid > 0
     return ServiceStatus(installed=True, running=running, pid=pid if running else None)
 
 
-def _install_service() -> InstallResult:
+def _install_service(uv_path: Path, service_environment: dict[str, str]) -> InstallResult:
     """Install and start the launchd service."""
-    uv_path = find_uv(extra_paths=_MACOS_UV_PATHS)
-    if uv_path is None:
-        return InstallResult(success=False, message="uv not found. Install it from https://docs.astral.sh/uv/")
-
-    try:
-        service_environment = resolve_service_environment(uv_path)
-    except ServiceConfigMissingError as exc:
-        return InstallResult(success=False, message=str(exc))
-
     home_dir = Path.home()
     log_dir = _get_log_dir()
     plist_path = _get_plist_path()
@@ -177,6 +173,8 @@ def _start_service() -> ServiceActionResult:
     status = _get_service_status()
     if not status.installed:
         return ServiceActionResult(success=False, message=SERVICE_NOT_INSTALLED_MESSAGE)
+    if status.running is None:
+        return ServiceActionResult(success=False, message="Could not determine whether the service is running. Retry.")
     if status.running:
         return ServiceActionResult(success=True, message="Service already running")
 
@@ -198,8 +196,9 @@ def _stop_service() -> ServiceActionResult:
     status = _get_service_status()
     if not status.installed:
         return ServiceActionResult(success=False, message=SERVICE_NOT_INSTALLED_MESSAGE)
-    if not status.running:
+    if status.running is False:
         return ServiceActionResult(success=True, message="Service already stopped")
+    # Try bootout even when the query could not determine whether the job is still running.
 
     plist_path = _get_plist_path()
     result = subprocess.run(

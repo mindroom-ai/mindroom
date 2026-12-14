@@ -16,7 +16,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig
 from mindroom.custom_tools.job import JobTools
-from mindroom.delegation.background import ACKNOWLEDGED_BY, _job_acknowledgers, delegation_outcome
+from mindroom.delegation.background import _job_acknowledgers, delegation_outcome
 from mindroom.delegation.state import DelegationChild
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.history.run_checkpoint import checkpoint_hooks
@@ -35,7 +35,7 @@ from mindroom.tool_jobs.consumption import (
     set_consumption_storage,
 )
 from mindroom.tool_jobs.control import pending_human_messages_context
-from mindroom.tool_jobs.conversation import ConversationKey
+from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.execution import job_definitions_hook, with_job_admission
 from mindroom.tool_jobs.execution_scope import owned_tool_execution
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
@@ -43,6 +43,7 @@ from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_jobs.runtime import register_background_runtime
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import AdaptedToolkit
+from mindroom.workflow_constants import JOB_ACKNOWLEDGED_BY_KEY
 from tests.delegation_helpers import _delegate_runtime_context, _runtime_paths
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.scripted_agent_helpers import ProcessCrash
@@ -276,7 +277,7 @@ async def test_crash_after_checkpoint_preserves_mid_turn_consumption_across_rest
     )
     paths = _runtime_paths(tmp_path)
     message_context = replace(_delegate_runtime_context(config, paths), source_kind=MESSAGE_SOURCE_KIND)
-    scheduled_context = replace(message_context, source_kind=SILENT_SCHEDULE_SOURCE_KIND)
+    scheduled_context = replace(message_context, source_kind=SILENT_SCHEDULE_SOURCE_KIND, silent=True)
     owner = message_context.execution_identity
     assert owner is not None
     assert owner.room_id is not None
@@ -402,7 +403,7 @@ async def test_crash_after_checkpoint_preserves_mid_turn_consumption_across_rest
 
         deleg = await lookup(restored, "deleg-1", owner=owner, depth=0)
         assert deleg.consumed
-        assert deleg.adapter[ACKNOWLEDGED_BY] == "scheduled-run"
+        assert deleg.adapter[JOB_ACKNOWLEDGED_BY_KEY] == "scheduled-run"
         assert restored.retained_jobs() == ()
         assert _job_acknowledgers(await restored.delegation_jobs(("deleg-1",))) == {"deleg-1": "scheduled-run"}
 

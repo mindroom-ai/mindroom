@@ -9,6 +9,7 @@ from mindroom.history.request_messages import request_layout, scope_history_mess
 from mindroom.history.run_visibility import replays_in_scope
 from mindroom.history.summary_message import compaction_summary_message
 from mindroom.history.types import (
+    NO_STORED_HISTORY,
     HistoryPolicy,
     HistoryScope,
     ResolvedHistorySettings,
@@ -30,6 +31,20 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.session_storage.types import ConversationSession
 
+__all__ = [
+    "HistorySummaryBudgetError",
+    "compaction_marker",
+    "configured_replay_plan",
+    "current_summary_text",
+    "estimate_prompt_visible_history_tokens",
+    "estimate_summary_text_tokens",
+    "estimate_summary_tokens",
+    "has_effective_persisted_replay",
+    "log_replay_plan",
+    "plan_replay_that_fits",
+    "prompt_visible_history",
+    "scope_visible_runs",
+]
 
 logger = get_logger(__name__)
 
@@ -50,13 +65,14 @@ def estimate_prompt_visible_history_tokens(
     session: ConversationSession,
     history_settings: ResolvedHistorySettings,
     model: ModelProvider,
+    max_messages: int | None = None,
 ) -> int:
     """Estimate the durable summary plus visible persisted history of the scope owning ``session`` for one run.
 
     The history is the selection a request under ``history_settings`` sends, estimated as ``model``'s route renders
-    it.
+    it, optionally capped to the newest ``max_messages`` conversation messages.
     """
-    history = prompt_visible_history(session, history_settings)
+    history = prompt_visible_history(session, history_settings, max_messages=max_messages)
     return _added_tokens(model, request_layout(summary=session.summary, history=history))
 
 
@@ -74,16 +90,20 @@ def prompt_visible_history(
     history_settings: ResolvedHistorySettings,
     *,
     pruned_tool_outputs: Mapping[str, int] | None = None,
+    max_messages: int | None = None,
 ) -> list[Message]:
     """Return the stored history a request under ``history_settings`` replays for the scope owning ``session``."""
     policy = history_settings.policy
+    num_history_messages = policy.num_history_messages
+    if max_messages is not None:
+        num_history_messages = max_messages if num_history_messages is None else min(num_history_messages, max_messages)
     if pruned_tool_outputs is None:
         pruned_tool_outputs = history_scope_state_from_metadata(session.metadata).pruned_tool_output_map()
     return scope_history_messages(
         session.runs,
         scope=owner_scope(session),
         num_history_runs=policy.num_history_runs,
-        num_history_messages=policy.num_history_messages,
+        num_history_messages=num_history_messages,
         max_tool_calls_from_history=history_settings.max_tool_calls_from_history,
         pruned_tool_outputs=pruned_tool_outputs,
     )
@@ -266,8 +286,11 @@ def configured_replay_plan(
     *,
     history_settings: ResolvedHistorySettings,
     estimated_tokens: int,
+    add_history_to_context: bool = True,
 ) -> ResolvedReplayPlan:
-    """Preserve authored replay limits when the history already fits."""
+    """Preserve the configured replay limits, unless this turn was explicitly barred from stored history."""
+    if not add_history_to_context:
+        return NO_STORED_HISTORY
     return ResolvedReplayPlan(
         mode="configured",
         estimated_tokens=estimated_tokens,

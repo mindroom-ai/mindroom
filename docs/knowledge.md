@@ -263,7 +263,7 @@ Strong rerankers need a GPU or a hosted API to answer quickly: Vertex AI ranked 
 ```yaml
 reranker:
   provider: cohere                 # or sentence_transformers, vertex_ai, typesafe, openai_decisions
-  model: rerank-v3.5
+  model: rerank-v5.0-pro
 ```
 
 Earlier releases named this setting `knowledge_reranker`; that name still loads, but a config that sets both fails.
@@ -272,6 +272,7 @@ Earlier releases named this setting `knowledge_reranker`; that name still loads,
 |-------|------|---------|-------------|
 | `provider` | `cohere`, `sentence_transformers`, `vertex_ai`, `typesafe`, or `openai_decisions` | required | `cohere` calls a rerank API in Cohere's request format; `sentence_transformers` runs a cross-encoder such as `BAAI/bge-reranker-v2-m3` inside MindRoom, installing the `sentence-transformers` extra on first use; `vertex_ai` calls Google's Vertex AI ranking API; `typesafe` and `openai_decisions` ask a [judgment backend](#judgment-rerankers) |
 | `model` | string | required | Rerank model name, such as `semantic-ranker-default@latest` for `vertex_ai`; not set for `typesafe` and `openai_decisions` |
+| `tags` | list of tags | `[]` | [AI policy tags](ai-policy.md#tagging-destinations) for the reranker |
 | `url` | string | `https://api.cohere.com/v2/rerank` | Rerank endpoint for `cohere`; Jina (`https://api.jina.ai/v1/rerank`), vLLM, and Infinity accept the same format |
 | `api_key` | string | `null` | API key for `cohere` |
 | `credentials_service` | string | `cohere` | Credential service that holds the `cohere` API key when `api_key` is unset |
@@ -294,7 +295,8 @@ The order of results never depends on that scale, so an endpoint in Cohere's for
 
 #### Judgment rerankers
 
-`typesafe` (System One, with `TYPESAFE_API_KEY`) and `openai_decisions` (the OpenAI Decisions API) rerank with the [judgment backends](configuration/threads.md#judgment-backends) and take the same fields: `threshold`, `timeout_seconds` (default `1.5`), and for `openai_decisions` a `credentials_service`.
+`typesafe` (System One, with `TYPESAFE_API_KEY`) and `openai_decisions` (the OpenAI Decisions API) are also available as rerankers.
+Configure them under `reranker`, separate from the [`judgments` registry](configuration/judgments.md#judgment-backends): set `threshold`, `timeout_seconds` (default `1.5`), and, for `openai_decisions`, an optional `credentials_service`.
 
 ```yaml
 reranker:
@@ -306,7 +308,7 @@ The query and each candidate are sent clipped to their first and last 1,000 char
 A request holds up to 128,000 bytes, about 50 clipped candidates; the candidates after those, any the backend refuses to judge, and any redaction cannot read score 0, so they rank in their merged order behind every candidate judged above 0, and pass only a recall `threshold` of 0.
 A failed request, or a missing API key, fails reranking as described above.
 At most eight rerank requests run at once, under a limit of their own, so reranking and other judgments never wait for each other.
-Their default `threshold` is `0.3`, the value a [recall benchmark](memory.md#searching-file-memory) picked, rather than the `0.8` their other judgment uses keep.
+Their default `threshold` is `0.3`, the value a [recall benchmark](memory.md#searching-file-memory) picked.
 
 ### Contextual Chunk Headers
 

@@ -93,6 +93,7 @@ class _ScriptGatewayBroker(Protocol):
         state: dict[str, object],
         state_changed: bool,
         error: str | None,
+        error_call_id: str | None = None,
     ) -> None:
         """Authenticate a script_check tick and record its final check result."""
         ...
@@ -177,6 +178,7 @@ class ScriptCheckResultRequest(BaseModel):
     state: dict[str, JsonValue] = Field(default_factory=dict)
     state_changed: bool = False
     error: str | None = Field(default=None, max_length=8192)
+    error_call_id: str | None = Field(default=None, min_length=1, max_length=128)
 
     @field_validator("result", "state")
     @classmethod
@@ -330,6 +332,7 @@ async def submit_script_check_result(
             state=cast("dict[str, object]", payload.state),
             state_changed=payload.state_changed,
             error=payload.error,
+            error_call_id=payload.error_call_id,
         )
     except (ScriptBrokerAuthenticationError, ScriptCapabilityError, ScriptRunNotFoundError) as exc:
         raise _unavailable() from exc
@@ -366,7 +369,7 @@ async def serve_script_gateway_listener(
     gateway_app.include_router(agent_cli_router)
     bind_script_tool_broker(gateway_app, broker)
     bind_workflow_engine(gateway_app, workflow_engine)
-    bind_agent_cli_registry(gateway_app, agent_cli_registry)
+    bind_agent_cli_registry(gateway_app, agent_cli_registry, gateway=True)
     async with serve_listener(
         gateway_app,
         name="script_gateway_listener",

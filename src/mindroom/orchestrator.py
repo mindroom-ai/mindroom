@@ -6,22 +6,35 @@ import asyncio
 import signal
 import time
 from collections.abc import Awaitable, Callable
-from contextlib import AbstractAsyncContextManager, ExitStack, suppress
+from contextlib import (
+    AbstractAsyncContextManager,
+    AsyncExitStack,
+    ExitStack,
+    asynccontextmanager,
+    contextmanager,
+    suppress,
+)
 from contextvars import Context
 from dataclasses import dataclass, field
 from functools import partial
-from typing import TYPE_CHECKING, NoReturn, cast, overload
+from itertools import batched
+from typing import TYPE_CHECKING, Any, NoReturn, cast, overload
 from uuid import uuid4
 
 import uvicorn
 
+from mindroom.agent_activity.approvals import record_approval_activity
+from mindroom.agent_activity.recorder import AgentActivityRecorder
 from mindroom.agent_cli.session import TurnToolRegistry
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex, RefreshOutcome
 from mindroom.agent_reply_membership_sync import AgentReplyMembershipSync
 from mindroom.agents import ensure_default_agent_workspaces
-from mindroom.api.app_state import EmbeddedRuntime
+from mindroom.api.api_socket_holder import borrow_listening_sockets
+from mindroom.api.app_state import EmbeddedRuntime, ensure_app_state
 from mindroom.api.startup_probes import serve_startup_probes
+from mindroom.approval.hook_events import ApprovalHookEvents
 from mindroom.approval.manager import approval_card_store, initialize_approval_store
+from mindroom.approval.plugin_decisions import bind_tool_approval_decisions
 from mindroom.approval.recovery import ApprovalRecovery
 from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.approval.transport import ApprovalMatrixTransport
@@ -31,15 +44,22 @@ from mindroom.automations.runner import AutomationRunner
 from mindroom.background_tasks import (
     SupervisedLoop,
     create_background_task,
+    run_blocking_until_complete,
+    run_coroutine_until_complete,
     wait_for_background_tasks,
 )
 from mindroom.budgets.monitor import BudgetMonitor
+from mindroom.config.resolution import memory_plugin_selectors
 from mindroom.config.runtime import validate_tool_registry
 from mindroom.constants import ROUTER_AGENT_NAME, tracking_dir
 from mindroom.delegation.recovery import cancel_approval_delegations
 from mindroom.desktop.identity import controller_identity_for_live_bot
+from mindroom.desktop.share_publication import run_desktop_pairing_share_publication
 from mindroom.egress_broker.env import egress_broker_enabled
 from mindroom.embeddings.embedder_health import check_embedder_health, handle_embedder_config_reload
+from mindroom.event_journal.approval_signals import DecidedCard
+from mindroom.event_journal.identity import agent_of_principal, journal_principal_id
+from mindroom.event_journal.legacy_ledger import import_all_legacy_ledger_files
 from mindroom.event_loop_stall import (
     EventLoopStallDetector,
     shorten_gil_switch_interval,
@@ -48,32 +68,29 @@ from mindroom.event_loop_stall import (
 from mindroom.external_triggers.heartbeat import ExternalTriggerHeartbeatMonitor
 from mindroom.file_locks import release_file_lock, try_exclusive_file_lock
 from mindroom.heap_probe import freeze_startup_heap, start_heap_tasks
-from mindroom.hooks import (
-    EVENT_CONFIG_RELOADED,
-    ConfigReloadedContext,
-    HookBindings,
-    HookRegistry,
-    HookRegistryLifetime,
-    HookRegistryState,
-    emit,
-    service_bot_ready_emission,
-    service_hook_bindings,
-)
+from mindroom.hooks.context import ConfigReloadedContext, HookBindings, service_hook_bindings
+from mindroom.hooks.execution import emit, has_service_bot_ready_hooks, service_bot_ready_emission
+from mindroom.hooks.registry import HookRegistry, HookRegistryLifetime, HookRegistryState
+from mindroom.hooks.types import EVENT_CONFIG_RELOADED
+from mindroom.http_pool import runtime_http_pool
 from mindroom.integrations import bind_integrations, unbind_integrations
 from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler, runtime_refresh_scheduler
 from mindroom.knowledge.status import reconcile_knowledge_mode_transition_states
 from mindroom.knowledge.watch import KnowledgeSourceWatcher
 from mindroom.knowledge_graph.runtime import KnowledgeGraphRuntime
 from mindroom.listening.service import ListeningService
+from mindroom.matrix.client_delivery import send_message_result
 from mindroom.matrix.health import reset_matrix_sync_health
+from mindroom.matrix.http_receiver import MatrixHttpTarget
+from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.provisioning_heartbeat import run_provisioning_heartbeat
 from mindroom.matrix.room_cleanup import cleanup_all_orphaned_bots
 from mindroom.matrix.users import load_agent_user
 from mindroom.matrix_rtc.call_manager import preload_matrix_call_dependencies
 from mindroom.mcp.manager import MCPServerManager
 from mindroom.mcp.toolkit import bind_mcp_server_manager
-from mindroom.memory import MemoryAutoFlushService
-from mindroom.memory.legacy_team_memory import migrate_team_memory
+from mindroom.memory.auto_flush import MemoryAutoFlushService
+from mindroom.memory.runtime import bind_memory, retire_memory
 from mindroom.plugin_lifecycle import PluginLifespans
 from mindroom.providers.model_http_client import aclose_model_http_client
 from mindroom.response_activity import ActiveResponseIdentity
@@ -94,8 +111,9 @@ from mindroom.runtime_state import (
 )
 from mindroom.scheduling.runtime import ScheduledTaskRuntime
 from mindroom.skill_learning.runner import SkillReviewRunner
-from mindroom.startup_errors import EventJournalLostError, PermanentStartupError
+from mindroom.startup_errors import EventJournalLostError, MatrixSessionPoisonedError, PermanentStartupError
 from mindroom.startup_maintenance import StartupMaintenanceController
+from mindroom.storage_format import check_storage_format, finalize_storage_format
 from mindroom.token_counting.families import start_loading_o200k
 from mindroom.tool_system.plugin_imports import PluginValidationError
 from mindroom.tool_system.plugins import (
@@ -106,8 +124,12 @@ from mindroom.tool_system.plugins import (
     dispose_plugins,
     prepare_plugins,
     publish_plugins,
+    release_plugins,
+    validate_memory_plugins,
 )
 from mindroom.tool_system.skills import clear_skill_cache, default_skill_roots, get_skill_snapshot
+from mindroom.tool_system.tool_calls import aclose_tool_call_logs
+from mindroom.turn_restrictions import DENY_ALL
 from mindroom.workers.runtime import (
     bind_worker_launch_config_source,
     lease_configured_primary_worker_manager,
@@ -118,9 +140,11 @@ from mindroom.workers.runtime import (
 
 from . import file_watcher
 from .bot import AgentBot, create_bot_for_entity
+from .database_runtime import clear_pinned_database_settings, pin_database_settings
 from .event_journal.opening import OpenEventJournal, bind_event_journal, open_event_journal
 from .logging_config import get_logger, setup_logging
 from .orchestration.accounts import prepare_managed_accounts, prepare_owner_account, validate_entity_accounts
+from .orchestration.agent_state_migration import agent_state_prerequisites_error
 from .orchestration.call_transcripts_runtime import CallTranscriptsRuntimeCoordinator
 from .orchestration.computer_runtime import ComputerRuntimeCoordinator
 from .orchestration.config_lifecycle import ConfigReloadLifecycle, load_published_config, load_startup_config
@@ -133,6 +157,7 @@ from .orchestration.config_updates import (
 from .orchestration.config_warnings import warn_about_config_risks
 from .orchestration.entity_fleet import EntityFleet, EntityFleetHooks, EntityStartResults
 from .orchestration.external_trigger_runtime import ExternalTriggerRuntimeCoordinator
+from .orchestration.idle_compaction_runtime import IdleCompactionService
 from .orchestration.plugin_http_runtime import bind_room_members, unbind_room_members
 from .orchestration.plugin_watch import PluginWatchState, watch_plugins_task
 from .orchestration.rooms import RoomSetup
@@ -147,7 +172,7 @@ from .orchestration.runtime import (
 )
 from .orchestration.script_checks import build_script_check_tick_runner
 from .orchestration.script_runtime import ScriptRuntimeLifecycle, build_script_runtime, optional_script_gateway_url
-from .orchestration.storage_preparation import prepare_runtime_storage
+from .orchestration.storage_preparation import prepare_configured_storage, prepare_runtime_storage
 from .orchestration.thread_auto_reopen_runtime import ThreadAutoReopenCoordinator
 from .orchestration.thread_snooze_runtime import ThreadSnoozeRuntimeCoordinator
 from .orchestration.todo_poke_runtime import TodoPokeRuntimeCoordinator
@@ -155,32 +180,42 @@ from .orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
 from .orchestration.turn_recovery import TurnJournalRecovery
 from .orchestration.workflow_runtime import WorkflowRuntimeLifecycle, build_workflow_runtime
 from .reactive_triggers.service import ReactiveTriggerService
-from .room_steward import membership_observers, room_poster, room_steward
+from .reminders.runtime import ReminderRuntimeService
+from .reminders.store import ReminderStore
+from .room_steward import http_room_steward, membership_observers, room_poster, room_steward
 from .steward_duties import reconcile_held_room_states, runs_room_hooks
 from .thread_export.workspace_sync import WorkspaceThreadExportDeps, WorkspaceThreadExportRunner
 
 if TYPE_CHECKING:
     import socket
-    from collections.abc import Awaitable, Callable, Iterable, Mapping
+    from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
     from pathlib import Path
     from types import FrameType
 
     import nio
 
     from mindroom.desktop.identity import DesktopControllerIdentity
-    from mindroom.event_journal import ApprovalContinuation, ApprovalDeliveryView
-    from mindroom.event_journal.approval_signals import EndedApproval
+    from mindroom.event_journal.approval_continuations import ApprovalContinuation
+    from mindroom.event_journal.approval_signals import EndedApproval, ShownCard
+    from mindroom.event_journal.store import EventJournalStore
+    from mindroom.event_journal.views import ApprovalDeliveryView
+    from mindroom.matrix.users import AgentMatrixUser
+    from mindroom.storage_format import VolumeFormatStatus
 
     from .config.main import Config
     from .constants import RuntimePaths
-    from .event_journal import EventJournalStore
     from .orchestration.config_updates import ConfigUpdatePlan
-    from .orchestration.services import RuntimeService
+    from .orchestration.services import RuntimeBinder, RuntimeService
     from .workflow_runs.engine import WorkflowEngine
+
+__all__ = ["main"]
+
 logger = get_logger(__name__)
 
 
-_EMBEDDED_API_SHUTDOWN_GRACE_SECONDS = 5.0
+_MATRIX_HTTP_DRAIN_SECONDS = 5.0
+# Leave time for lifespan shutdown after the concurrent HTTP drains.
+_EMBEDDED_API_SHUTDOWN_GRACE_SECONDS = _MATRIX_HTTP_DRAIN_SECONDS + 5.0
 _EVENT_JOURNAL_CHECK_SECONDS = 30.0
 _FIRST_SYNC_POLL_SECONDS = 0.05
 
@@ -188,12 +223,32 @@ _FIRST_SYNC_POLL_SECONDS = 0.05
 type _PluginWatchCapture = tuple[tuple[Path, ...], dict[Path, dict[Path, int]]]
 
 
+async def _send_reminder_message(
+    client: nio.AsyncClient,
+    room_id: str,
+    content: dict[str, Any],
+    transaction_id: str,
+) -> bool:
+    result = await send_message_result(
+        client,
+        room_id,
+        content,
+        provenance=TurnOutput(DENY_ALL),
+        operation="reminder_delivery",
+        transaction_id=transaction_id,
+    )
+    return result is not None
+
+
 @dataclass(frozen=True)
 class _StagedPlugins:
-    """Plugins a config reload loaded before anything stopped, with the watcher baselines taken first."""
+    """Candidate plugins and pre-load watcher baselines.
+
+    With ``watch=None``, a selector-only copy shares installed code that must not be disposed on unwind.
+    """
 
     generation: PluginGeneration
-    watch: _PluginWatchCapture
+    watch: _PluginWatchCapture | None
 
 
 @dataclass(frozen=True)
@@ -236,10 +291,13 @@ class _SignalAwareUvicornServer(uvicorn.Server):
         shutdown_requested: asyncio.Event,
         *,
         on_started: Callable[[str, int], Awaitable[None]] | None = None,
+        on_stopping: Callable[[asyncio.Event], Coroutine[object, object, None]] | None = None,
     ) -> None:
         super().__init__(config)
         self._shutdown_requested = shutdown_requested
+        self._force_exit_requested = asyncio.Event()
         self._on_started = on_started
+        self._on_stopping = on_stopping
         self.received_signal_name: str | None = None
 
     async def startup(self, sockets: list[socket.socket] | None = None) -> None:
@@ -249,16 +307,20 @@ class _SignalAwareUvicornServer(uvicorn.Server):
             return
         listeners = self.servers[0].sockets
         assert listeners is not None
-        bound_address = cast(
-            "tuple[str, int] | tuple[str, int, int, int]",
-            listeners[0].getsockname(),
-        )
-        bound_host = bound_address[0]
-        bound_port = bound_address[1]
+        bound_address = cast("tuple[str, int] | tuple[str, int, int, int]", listeners[0].getsockname())
+        bound_host, bound_port = bound_address[:2]
         set_api_server_address(bound_host, bound_port)
         if self._on_started is not None:
             await self._on_started(bound_host, bound_port)
         logger.info("embedded_api_server_started", host=bound_host, port=bound_port)
+
+    async def _wait_tasks_to_complete(self) -> None:
+        # Uvicorn has already fenced the listeners and accepted connections.
+        # Wait for both carriers here, before it shuts down the shared app lifespan.
+        async with asyncio.TaskGroup() as drains:
+            if self._on_stopping is not None:
+                drains.create_task(self._on_stopping(self._force_exit_requested))
+            await super()._wait_tasks_to_complete()
 
     def handle_exit(self, sig: int, frame: FrameType | None) -> None:
         """Surface a signal as the runtime's shutdown request; a SIGINT during shutdown forces exit, as in Uvicorn."""
@@ -266,6 +328,7 @@ class _SignalAwareUvicornServer(uvicorn.Server):
         signal_number = int(sig)
         if self._shutdown_requested.is_set() and signal_number == int(signal.SIGINT):
             self.force_exit = True
+            self._force_exit_requested.set()
         # A signal handler can interrupt a log write, which is not reentrant, so it
         # only records the signal; the serve loop's exit log reports it.
         self.received_signal_name = _signal_name(signal_number)
@@ -278,6 +341,15 @@ class _SignalAwareUvicornServer(uvicorn.Server):
         """
         return self._shutdown_requested.is_set() or await super().on_tick(counter)
 
+    async def watch_api_socket_holder(self, lease: socket.socket) -> None:
+        """Stop serving and release the listening sockets if their holder disappears."""
+        with suppress(OSError):
+            lease.setblocking(False)
+            await asyncio.get_running_loop().sock_recv(lease, 1)
+        if not self._shutdown_requested.is_set():
+            logger.warning("api_socket_holder_disconnected", host=self.config.host, port=self.config.port)
+            self.should_exit = True
+
 
 @dataclass
 class _MultiAgentOrchestrator:
@@ -287,6 +359,8 @@ class _MultiAgentOrchestrator:
     # The config startup loaded, then each one a reload publishes; every bot reads it here.
     config: Config
     api_enabled: bool = True
+    matrix_http_target: MatrixHttpTarget | None = field(default=None, init=False, repr=False)
+    on_session_poisoned: Callable[[str], None] | None = None
     fleet: EntityFleet = field(init=False)
     scheduled_tasks: ScheduledTaskRuntime = field(init=False)
     thread_snooze: ThreadSnoozeRuntimeCoordinator = field(init=False)
@@ -295,10 +369,14 @@ class _MultiAgentOrchestrator:
     # The one journal every bot in this process borrows a store from, opened on
     # first use and closed after the last bot stops.
     _open_journal: OpenEventJournal | None = field(default=None, init=False, repr=False)
+    _activity: AgentActivityRecorder | None = field(default=None, init=False, repr=False)
+    _stop_activity_signals: tuple[Callable[[], None], ...] = field(default=(), init=False, repr=False)
     _journal_held: bool = field(default=False, init=False, repr=False)
     running: bool = field(default=False, init=False)
+    _idle_compaction: IdleCompactionService = field(init=False, repr=False)
     _memory_auto_flush: MemoryAutoFlushService = field(init=False, repr=False)
     _listening: ListeningService = field(init=False, repr=False)
+    _reminders: ReminderRuntimeService = field(init=False, repr=False)
     # Services whose lifecycle follows the active config, in start order; they stop in reverse.
     _services: tuple[RuntimeService, ...] = field(init=False, repr=False)
     _skill_reviews: SkillReviewRunner = field(init=False, repr=False)
@@ -309,6 +387,7 @@ class _MultiAgentOrchestrator:
     _tool_job_runtime: ToolJobRuntimeCoordinator = field(init=False, repr=False)
     _thread_export_runner: WorkspaceThreadExportRunner = field(init=False, repr=False)
     config_reload: ConfigReloadLifecycle = field(init=False)
+    _incoming_reload_config: Config | None = field(default=None, init=False, repr=False)
     _mcp_manager: MCPServerManager | None = field(default=None, init=False)
     _config_update_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
     turn_recovery: TurnJournalRecovery = field(init=False, repr=False)
@@ -316,6 +395,7 @@ class _MultiAgentOrchestrator:
     _mcp_catalog_change_task_owner: object = field(default_factory=object, init=False, repr=False)
     _pending_mcp_catalog_restarts: dict[str, asyncio.Task[None]] = field(default_factory=dict, init=False, repr=False)
     plugin_watch: PluginWatchState = field(init=False)
+    _plugin_generation: PluginGeneration | None = field(default=None, init=False, repr=False)
     _plugin_lifespans: PluginLifespans = field(init=False, repr=False)
     agent_cli_registry: TurnToolRegistry = field(default_factory=TurnToolRegistry, init=False)
     _knowledge_refresh_scheduler: KnowledgeRefreshScheduler = field(init=False)
@@ -328,12 +408,15 @@ class _MultiAgentOrchestrator:
         repr=False,
     )
     _hook_lifetime: HookRegistryLifetime = field(init=False, repr=False)
+    _stopping: bool = field(default=False, init=False, repr=False)
     _runtime_shutdown_event: asyncio.Event | None = field(default=None, init=False, repr=False)
     _runtime_ready_event: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
+    _desktop_shares_changed: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
     _computer_runtime: ComputerRuntimeCoordinator = field(init=False, repr=False)
     _external_trigger_runtime: ExternalTriggerRuntimeCoordinator = field(init=False, repr=False)
     _external_trigger_heartbeat: ExternalTriggerHeartbeatMonitor = field(init=False, repr=False)
     _call_transcripts_runtime: CallTranscriptsRuntimeCoordinator = field(init=False, repr=False)
+    _runtime_binders: tuple[RuntimeBinder, ...] = field(init=False, repr=False)
     _approval_transport: ApprovalMatrixTransport = field(init=False, repr=False)
     _startup_maintenance: StartupMaintenanceController = field(init=False, repr=False)
     _rooms: RoomSetup = field(init=False, repr=False)
@@ -360,6 +443,7 @@ class _MultiAgentOrchestrator:
                 setup_rooms_after_retry=self._setup_rooms_after_retry,
                 reconcile_removed=self._reconcile_removed_entities,
                 end_replies=self._end_entity_replies,
+                on_session_poisoned=self._handle_session_poisoned,
             ),
         )
         self.scheduled_tasks = ScheduledTaskRuntime(
@@ -386,6 +470,8 @@ class _MultiAgentOrchestrator:
             hook_bindings=self.service_hook_bindings,
         )
         self._knowledge_refresh_scheduler = runtime_refresh_scheduler(self.runtime_paths)
+        self._knowledge_refresh_scheduler.config_provider = lambda: self.config
+        self._knowledge_refresh_scheduler.policy_config_provider = self.effective_policy_config
         self._knowledge_source_watcher = KnowledgeSourceWatcher(self._knowledge_refresh_scheduler, self.runtime_paths)
         self.agent_reply_membership_sync = AgentReplyMembershipSync(
             self.agent_reply_memberships,
@@ -425,6 +511,11 @@ class _MultiAgentOrchestrator:
             config_provider=lambda: self.config,
             bots=lambda: self.agent_bots,
         )
+        self._runtime_binders = (
+            self._external_trigger_runtime,
+            self._computer_runtime,
+            self._call_transcripts_runtime,
+        )
         self._skill_reviews = SkillReviewRunner(self.runtime_paths, lambda agent_name: self.agent_bots.get(agent_name))
         self._automations = AutomationRunner(
             runtime_paths=self.runtime_paths,
@@ -453,6 +544,7 @@ class _MultiAgentOrchestrator:
             journal_provider=self.event_journal_store,
             entity_unavailable=self.fleet.is_disabled,
             workflow_engine=lambda: self._workflow_runtime.engine,
+            stable_config_snapshots=True,
         )
         self._thread_export_runner = WorkspaceThreadExportRunner(
             WorkspaceThreadExportDeps(
@@ -469,11 +561,22 @@ class _MultiAgentOrchestrator:
             config_provider=lambda: self.config,
             redacted_event_ids=self.redacted_event_ids,
         )
+        self._idle_compaction = IdleCompactionService(
+            runtime_paths=self.runtime_paths,
+            config_provider=lambda: self.config,
+            bot_provider=lambda entity_name: self.agent_bots.get(entity_name),
+            budget_monitor=self._budgets,
+        )
         self._listening = ListeningService(
             self.runtime_paths,
             lambda: self.config,
             lambda: self.agent_bots,
             self.agent_reply_memberships,
+        )
+        self._reminders = ReminderRuntimeService(
+            ReminderStore(self.runtime_paths),
+            lambda: self.agent_bots,
+            _send_reminder_message,
         )
         self._services = (
             self._memory_auto_flush,
@@ -483,11 +586,13 @@ class _MultiAgentOrchestrator:
             self._todo_poke_runtime,
             self.thread_snooze,
             self.thread_auto_reopen,
+            self._reminders,
             self.reactive_triggers,
             self._external_trigger_heartbeat,
             self._automations,
             self._budgets,
             self._thread_export_runner,
+            self._idle_compaction,
         )
         self._script_runtime = build_script_runtime(
             self.runtime_paths,
@@ -508,7 +613,7 @@ class _MultiAgentOrchestrator:
                 broker=self._script_runtime.broker,
             ),
         )
-        self._workflow_runtime = build_workflow_runtime(self._script_runtime)
+        self._workflow_runtime = build_workflow_runtime(self._script_runtime, reply_open=self._reply_delivery_open)
         self._rooms = RoomSetup(
             runtime_paths=self.runtime_paths,
             config_provider=lambda: self.config,
@@ -516,6 +621,8 @@ class _MultiAgentOrchestrator:
             refresh_agent_reply_memberships=lambda: self.refresh_agent_reply_memberships(),
             reconcile_room_states=lambda: reconcile_held_room_states(self),
             publication_allowed=lambda: not self.response_admission_gate.closed,
+            excluded_unmanaged_room_ids=self._reminders.dm_room_ids,
+            on_root_space_ready=self._personal_room_root_space_ready,
         )
         self.config_reload = ConfigReloadLifecycle(
             runtime_paths=self.runtime_paths,
@@ -528,9 +635,10 @@ class _MultiAgentOrchestrator:
             before_runtime_replacement=self._thread_export_runner.prepare_runtime_replacement,
             rebind_published_config_consumers=lambda: self._bind_trigger_runtimes(),
             finish_reload=self._script_runtime.finish_reload,
-            after_reload=self._rooms.publish_room_state,
+            after_reload=self._after_config_reload,
             config_update_lock=self._config_update_lock,
         )
+        self._approval_hook_events = ApprovalHookEvents(self)
         self._approval_transport = ApprovalMatrixTransport(
             bots=lambda: self.agent_bots,
             room_poster=self.room_poster,
@@ -606,6 +714,11 @@ class _MultiAgentOrchestrator:
         """Return the orchestrator-owned monitor of per-user spending budgets."""
         return self._budgets
 
+    @property
+    def reminders(self) -> ReminderRuntimeService:
+        """Return the orchestrator-owned reminder scheduler."""
+        return self._reminders
+
     def running_entity_names(self) -> frozenset[str]:
         """Return the entities whose current bot generation is running."""
         return frozenset(entity_name for entity_name, bot in self.agent_bots.items() if bot.running)
@@ -616,6 +729,10 @@ class _MultiAgentOrchestrator:
         if bot is None:
             return None
         return bot.running and bot.first_sync_complete
+
+    def applied_config(self) -> Config:
+        """Return the last fully applied policy, or the startup policy before initial publication."""
+        return self.config_reload.fully_applied_config or self.config
 
     def desktop_controller_identity(self, entity_name: str) -> DesktopControllerIdentity:
         """Resolve the current running bot's already-owned Matrix device pin."""
@@ -707,6 +824,7 @@ class _MultiAgentOrchestrator:
         await self._tool_job_runtime.sync()
         await self._script_runtime.start()
         await self._workflow_runtime.start()
+        await self._knowledge_source_watcher.schedule_chroma_migrations(self.config)
 
     async def _setup_startup_rooms_and_memberships(self, bots: list[AgentBot]) -> None:
         """Run startup room setup, then publish trigger delivery runtime."""
@@ -738,7 +856,7 @@ class _MultiAgentOrchestrator:
 
     def _bind_integrations(self) -> None:
         """Let integration events reach the live agent bots; `self.agent_bots` stays current, so one binding lasts."""
-        if not self.api_enabled:
+        if not self.running or not self.api_enabled:
             return
         from mindroom.api import main as api_main  # noqa: PLC0415
 
@@ -754,13 +872,16 @@ class _MultiAgentOrchestrator:
 
     def _configure_approval_store_transport(self) -> None:
         """Bind approval transport hooks to the current shared runtime services."""
+        cards = self._approval_cards()
         initialize_approval_store(
             self.runtime_paths,
             transport=self._approval_transport,
-            cards=self._approval_cards(),
+            cards=cards,
             recovery=self._approval_recovery,
             config_getter=lambda: self.config,
         )
+        if not self._stopping:
+            self._approval_hook_events.follow(cards.approvals.signals)
 
     def _running_bots_for_entities(self, entity_names: Iterable[str]) -> list[AgentBot]:
         """Return running bots for the given entity names."""
@@ -836,6 +957,14 @@ class _MultiAgentOrchestrator:
         """Validate persisted managed Matrix identities for the live config."""
         validate_entity_accounts(self.config, self.runtime_paths)
 
+    def _create_managed_bot(self, entity_name: str, user: AgentMatrixUser) -> AgentBot:
+        return create_bot_for_entity(
+            entity_name,
+            user,
+            self,
+            on_response_finished=partial(self._idle_compaction.note_turn_finished, entity_name),
+        )
+
     async def _create_bots(self, entity_names: set[str]) -> dict[str, AgentBot]:
         """Prepare Matrix accounts, then build bots for entities the published config configures."""
         entity_users = await prepare_managed_accounts(
@@ -846,7 +975,7 @@ class _MultiAgentOrchestrator:
             update_runtime_state=not self.running,
         )
         return {
-            entity_name: create_bot_for_entity(entity_name, entity_users[entity_name], self)
+            entity_name: self._create_managed_bot(entity_name, entity_users[entity_name])
             for entity_name in sorted(entity_names)
         }
 
@@ -855,17 +984,23 @@ class _MultiAgentOrchestrator:
         if bot.agent_name != ROUTER_AGENT_NAME or (bot.agent_user.password or bot.agent_user.access_token) is not None:
             return bot
         user = await prepare_owner_account(self.config, self.runtime_paths)
-        return create_bot_for_entity(ROUTER_AGENT_NAME, user, self)
+        return self._create_managed_bot(ROUTER_AGENT_NAME, user)
 
     def observe_room_activity(self, room_id: str) -> None:
         """Let thread exports know that a bot admitted a conversation event in one room."""
         self._thread_export_runner.mark_room_activity(room_id)
 
+    def _handle_session_poisoned(self, bot: AgentBot) -> None:
+        """Report poisoning only for a bot still owned by the live runtime."""
+        if not self.running or self.fleet.bots.get(bot.agent_name) is not bot:
+            return
+        if self.on_session_poisoned is not None:
+            self.on_session_poisoned(bot.agent_name)
+
     async def _entities_changing(self, entity_names: set[str]) -> None:
         """Withdraw capabilities bound to these entities before any of them stops."""
-        self._external_trigger_runtime.unbind()
-        self._computer_runtime.unbind()
-        self._call_transcripts_runtime.unbind()
+        for binder in self._runtime_binders:
+            binder.unbind()
         await self.scheduled_tasks.release(entity_names)
 
     async def _reconcile_removed_entities(self, entity_names: set[str]) -> set[str]:
@@ -905,24 +1040,24 @@ class _MultiAgentOrchestrator:
         """Bind external-trigger, computer, and call-transcript work once their targets run, never after shutdown began."""
         if not self.running:
             return
-        self._external_trigger_runtime.bind_if_ready(self.config, self.agent_bots)
-        self._computer_runtime.bind_if_ready(self.config, self.agent_bots)
-        self._call_transcripts_runtime.bind_if_ready(self.config, self.agent_bots)
+        for binder in self._runtime_binders:
+            binder.bind_if_ready(self.config, self.agent_bots)
 
     async def _end_entity_replies(self, entity_names: set[str]) -> None:
         """End the journal replies of removed entities; no bot remains to finish them."""
         await self.event_journal_store().end_entity_replies(entity_names.__contains__, now_ns=time.time_ns())
 
-    def _commit_plugins(
-        self,
-        generation: PluginGeneration,
-        config: Config,
-        watch: _PluginWatchCapture,
-    ) -> PluginReloadResult:
-        """Publish ``generation``, make its hooks for ``config`` live, and adopt the watcher baselines taken before it loaded."""
-        result = publish_plugins(generation)
+    def _commit_plugins(self, staged: _StagedPlugins, config: Config) -> PluginReloadResult:
+        """Publish the staged plugins, hooks and watcher baselines together."""
+        if self._stopping:
+            msg = "Cannot publish plugins during shutdown."
+            raise RuntimeError(msg)
+        result = publish_plugins(staged.generation)
+        self._plugin_generation = staged.generation
+        self.config = config
         self.hook_registry_state.registry = config_plugins(config, self.runtime_paths).hooks
-        self.plugin_watch.replace_snapshots(*watch)
+        if staged.watch is not None:
+            self.plugin_watch.replace_snapshots(*staged.watch)
         reset_worker_launch_config()
         for skipped in result.skipped:
             logger.warning("Plugin skipped", plugin_path=skipped.path, error=str(skipped.error))
@@ -974,12 +1109,7 @@ class _MultiAgentOrchestrator:
             watch = self.plugin_watch.capture(config)
             try:
                 try:
-                    generation = prepare_plugins(config, self.runtime_paths)
-                    try:
-                        validate_tool_registry(config, ConfigPlugins.of(generation, config, self.runtime_paths).tools)
-                    except BaseException:
-                        dispose_plugins(generation)
-                        raise
+                    staged = await self._prepare_serving_plugins(config, watch)
                 except Exception as exc:
                     logger.warning(
                         "Plugin reload failed; the previous plugins stay active",
@@ -987,7 +1117,8 @@ class _MultiAgentOrchestrator:
                         error=str(exc),
                     )
                     raise
-                result = self._commit_plugins(generation, config, watch)
+                async with self._plugin_publication(staged):
+                    result = self._commit_plugins(staged, config)
                 await self._plugin_lifespans.apply_published()
                 logger.info(
                     "Plugin reload complete",
@@ -999,30 +1130,86 @@ class _MultiAgentOrchestrator:
             finally:
                 await self._script_runtime.finish_reload()
 
+    @contextmanager
+    def _use_incoming_reload_config(self, config: Config) -> Iterator[None]:
+        """Expose incoming policy during reload teardown before publication."""
+        # The config update lock serializes reloads, so this scope never nests.
+        self._incoming_reload_config = config
+        try:
+            yield
+        finally:
+            self._incoming_reload_config = None
+
+    def effective_policy_config(self) -> Config:
+        """Return the incoming config during reload teardown, otherwise the published config."""
+        return self._incoming_reload_config or self.config
+
     def _publish_config(self, plan: ConfigUpdatePlan, staged: _StagedPlugins | None) -> None:
         """Make the new config, its plugins, and its hook registry live in one step, with what running bots derive."""
         new_config = plan.new_config
-        self.config = new_config
-        if plan.reply_membership_policy_changed:
-            self.agent_reply_membership_sync.invalidate(new_config, reason="config_reload")
         if staged is None:
+            self.config = new_config
             # Equal plugin entries compose the hooks already live.
             self.plugin_watch.sync_roots(new_config)
             reset_worker_launch_config()
         else:
-            self._commit_plugins(staged.generation, new_config, staged.watch)
+            self._commit_plugins(staged, new_config)
+        if plan.reply_membership_policy_changed:
+            self.agent_reply_membership_sync.invalidate(new_config, reason="config_reload")
         for bot in self.agent_bots.values():
             bot.apply_published_config()
 
-    def _stage_plugins(self, plan: ConfigUpdatePlan) -> _StagedPlugins | None:
-        """Load changed plugins before anything stops, so a plugin set that cannot load fails the reload with every bot intact."""
-        if not plan.plugin_changes:
-            return None
-        watch = self.plugin_watch.capture(plan.new_config)
-        return _StagedPlugins(prepare_plugins(plan.new_config, self.runtime_paths), watch)
+    async def _prepare_serving_plugins(self, config: Config, watch: _PluginWatchCapture) -> _StagedPlugins:
+        """Prepare fresh code under the import lock, then activate its providers outside the lock."""
+        generation = prepare_plugins(config, self.runtime_paths)
+        try:
+            plugins = ConfigPlugins.of(generation, config, self.runtime_paths)
+            validate_tool_registry(config, plugins.tools)
+            return _StagedPlugins((await bind_memory(config, plugins)).generation, watch)
+        except BaseException:
+            dispose_plugins(generation)
+            raise
 
-    async def initialize(self) -> None:
-        """Initialize all managed bots from the config startup loaded."""
+    async def _stage_plugins(self, plan: ConfigUpdatePlan) -> _StagedPlugins | None:
+        """Stage code or selection changes before any bot stops."""
+        config = plan.new_config
+        if plan.plugin_changes:
+            watch = self.plugin_watch.capture(config)
+            return await self._prepare_serving_plugins(config, watch)
+        old = self._plugin_generation
+        if old is None:
+            validate_memory_plugins(config, ())
+            return None
+        plugins = ConfigPlugins.of(old, config, self.runtime_paths)
+        selectors = memory_plugin_selectors(config)
+        if set(selectors.values()) == set(memory_plugin_selectors(self.config).values()):
+            validate_memory_plugins(config, plugins.memory_factories(), selectors=selectors)
+            return None
+        serving = await bind_memory(config, plugins, retain=old.memory)
+        return _StagedPlugins(serving.generation, None)
+
+    @asynccontextmanager
+    async def _plugin_publication(self, staged: _StagedPlugins | None) -> AsyncIterator[None]:
+        """Unwind an unpublished candidate or retire the replaced owner, even if adoption raises."""
+        if staged is None:
+            yield
+            return
+        previous = self._plugin_generation
+        try:
+            yield
+        finally:
+            if self._plugin_generation is staged.generation:
+                if previous is not None:
+                    await retire_memory(previous)
+            else:
+                try:
+                    await retire_memory(staged.generation)
+                finally:
+                    if staged.watch is not None:
+                        dispose_plugins(staged.generation)
+
+    async def initialize(self, *, sync_mcp: bool = True) -> None:
+        """Initialize all managed bots, syncing MCP unless startup will do so in parallel."""
         set_runtime_starting("Preparing agents")
         logger.info("Initializing multi-agent system...")
 
@@ -1031,11 +1218,11 @@ class _MultiAgentOrchestrator:
         freeze_startup_heap()
         watch = self.plugin_watch.capture(config)
         try:
-            generation = prepare_plugins(config, self.runtime_paths)
+            staged = await self._prepare_serving_plugins(config, watch)
         except PluginValidationError as exc:
-            # A refused plugin set, such as one missing a required plugin, fails until it or the config changes.
+            # Only invalid contracts or configuration are permanent; provider outages must allow retries.
             raise PermanentStartupError(str(exc)) from exc
-        try:
+        async with self._plugin_publication(staged):
             entity_names = configured_entity_names(config)
             entity_users = await prepare_managed_accounts(
                 config,
@@ -1045,18 +1232,17 @@ class _MultiAgentOrchestrator:
                 update_runtime_state=not self.running,
             )
             self.agent_reply_memberships.invalidate(config, reason="initial_config")
-            await self._bind_event_journal()
+            if not self._journal_held:
+                await self._bind_event_journal()
             await self._tool_job_runtime.initialize()
-        except BaseException:
-            dispose_plugins(generation)
-            raise
-        self._commit_plugins(generation, config, watch)
+            self._commit_plugins(staged, config)
         await self._plugin_lifespans.apply_published()
         warn_about_config_risks(config, self.runtime_paths)
-        await self._sync_mcp_manager(config)
+        if sync_mcp:
+            await self._sync_mcp_manager(config)
         self._configure_approval_store_transport()
         for entity_name in entity_names:
-            self.fleet.add(entity_name, create_bot_for_entity(entity_name, entity_users[entity_name], self))
+            self.fleet.add(entity_name, self._create_managed_bot(entity_name, entity_users[entity_name]))
 
         logger.info("Initialized agent bots", count=len(self.agent_bots))
 
@@ -1082,6 +1268,10 @@ class _MultiAgentOrchestrator:
     def room_steward(self, room_id: str) -> AgentBot | None:
         """Return the bot that does one room's shared invisible work now."""
         return room_steward(self.agent_bots, room_id)
+
+    def http_room_steward(self, room_id: str) -> AgentBot | None:
+        """Return the room's Matrix HTTP discovery peer, independently of the room's other duties."""
+        return http_room_steward(self.agent_bots, room_id, self.runtime_paths)
 
     def room_poster(self, room_id: str, sender: tuple[str | None, str] | None = None) -> AgentBot | None:
         """Return the bot that posts in one room where no agent answers, for a retry only its first sender."""
@@ -1129,12 +1319,33 @@ class _MultiAgentOrchestrator:
             return
         logger.info("All agent bots started successfully")
 
+    async def _after_config_reload(self) -> None:
+        self._desktop_shares_changed.set()
+        await self._rooms.publish_room_state()
+
+    async def publish_desktop_shares(self) -> None:
+        """Run the paired install's discovery publication without blocking startup or reload."""
+        await self.wait_until_runtime_ready()
+        await run_desktop_pairing_share_publication(
+            self.runtime_paths,
+            applied_config=self.applied_config,
+            running_bots=lambda: self.agent_bots,
+            changed=self._desktop_shares_changed,
+        )
+
     async def handle_bot_ready(self, bot: AgentBot) -> None:
         """Handle bot-ready notifications through the public runtime protocol."""
-        if self.config.personal_agent_instance(bot.agent_name) is not None:
+        self._desktop_shares_changed.set()
+        if self.config.personal_room_settings_for(bot.agent_name) is not None:
             for observer in self.agent_bots.values():
                 observer.personal_room_target_ready()
         self.turn_recovery.schedule()
+
+    def _personal_room_root_space_ready(self) -> None:
+        if self._stopping:
+            return
+        for bot in self.agent_bots.values():
+            bot.personal_room_root_space_ready()
 
     async def refresh_agent_reply_memberships(self) -> RefreshOutcome:
         """Refresh room-backed reply grants, each room read through the one synced bot that observes it."""
@@ -1143,7 +1354,7 @@ class _MultiAgentOrchestrator:
         outcome = await self.agent_reply_memberships.refresh(config, self.runtime_paths, observers)
         if outcome != "voided":
             self.turn_recovery.schedule()
-        await self.agent_reply_membership_sync.apply_grant_change(published=outcome != "voided")
+        await self.agent_reply_membership_sync.apply_grant_change(refresh_outcome=outcome)
         return outcome
 
     async def refresh_agent_reply_memberships_when_needed(self) -> None:
@@ -1162,8 +1373,36 @@ class _MultiAgentOrchestrator:
             now_ns=time.time_ns(),
         )
 
-    async def _start_runtime(self) -> None:
+    async def _sync_mcp_and_start_bots(self) -> EntityStartResults:
+        """Start independent bots during MCP discovery, then try the bots that need a required server."""
+        config = self.config
+        required_servers = {sid for sid, server in config.mcp_servers.items() if server.enabled and server.required}
+        names = self.fleet.names
+        deferred = mcp_dependents(config, required_servers) & names if required_servers else set()
+
+        async def start_after_mcp_sync() -> EntityStartResults:
+            await self._sync_mcp_manager(config)
+            return await self.fleet.try_start(deferred) if deferred else EntityStartResults()
+
+        mcp_task = asyncio.create_task(start_after_mcp_sync(), name="startup_mcp_and_deferred_bots")
+        bot_task = asyncio.create_task(self.fleet.try_start(names - deferred), name="startup_immediate_bots")
+        try:
+            results, deferred_results = await asyncio.gather(bot_task, mcp_task)
+        except BaseException:
+            for task in (mcp_task, bot_task):
+                if not task.done() and not task.cancelling():
+                    task.cancel()
+            await asyncio.gather(mcp_task, bot_task, return_exceptions=True)
+            raise
+
+        results.started_bots.extend(deferred_results.started_bots)
+        results.retryable_entities.extend(deferred_results.retryable_entities)
+        results.permanently_failed_entities.extend(deferred_results.permanently_failed_entities)
+        return results
+
+    async def _start_runtime(self) -> None:  # noqa: PLR0915 - one ordered startup sequence
         """Run the startup sequence before handing off to the sync loops."""
+        self._stopping = False
         runtime_shutdown_event = self._reset_runtime_shutdown_event()
         self._runtime_ready_event.clear()
         self._approval_recovery.reset_startup_cleanup_gate()
@@ -1171,14 +1410,17 @@ class _MultiAgentOrchestrator:
         await wait_for_matrix_homeserver(runtime_paths=self.runtime_paths)
         log_startup_phase_finished("wait_for_matrix_homeserver", phase_started)
 
-        if not self.agent_bots:
+        initializing = not self.agent_bots
+        if initializing:
             phase_started = log_startup_phase_started("initialize_runtime")
-            await self.initialize()
+            await self.initialize(sync_mcp=False)
             log_startup_phase_finished("initialize_runtime", phase_started)
 
         set_runtime_starting("Starting Matrix bot accounts")
         phase_started = log_startup_phase_started("start_bots")
-        start_results = await self.fleet.try_start(self.fleet.names)
+        start_results = await (
+            self._sync_mcp_and_start_bots() if initializing else self.fleet.try_start(self.fleet.names)
+        )
         log_startup_phase_finished("start_bots", phase_started)
 
         started_bots = start_results.started_bots
@@ -1195,6 +1437,8 @@ class _MultiAgentOrchestrator:
         log_startup_phase_finished("bind_runtime_support", phase_started)
 
         async with self.config_reload.startup_publication_admission() as apply_lock:
+            if runtime_shutdown_event.is_set():
+                return
             self.running = True
 
             # Owned membership commands need the source and admission pump.
@@ -1205,18 +1449,10 @@ class _MultiAgentOrchestrator:
             log_startup_phase_finished("start_matrix_sync_loops", phase_started)
             first_sync_deadline = self._first_sync_deadline()
 
-            if runtime_shutdown_event.is_set():
-                return
-
-            # Publish semantic callbacks once every started bot's first own sync
-            # settled, or its deadline passed, and this gate has waited up to 10 s for room-backed
-            # reply grants to be rebuilt from Matrix; sources that need a grant
-            # not yet rebuilt stay pending and replay once the refresh publishes. Room setup
-            # keeps running in the background: a grant room it has not joined
-            # or created yet stays pending, and its sources replay after setup
-            # refreshes the grants.
             # Scheduled before the wait, which a reload may run in: replacing a bot ends its retry.
             self.fleet.schedule_retries(start_results.retryable_entities)
+            # Only room-backed reply grants gate global publication on first sync and a bounded refresh.
+            # Room setup stays detached; sources that still need a grant replay when that grant is published.
             if self.agent_reply_memberships.needs_refresh(config):
                 set_runtime_starting("Waiting for the first Matrix sync")
                 if not await self._wait_for_first_syncs(
@@ -1226,16 +1462,19 @@ class _MultiAgentOrchestrator:
                 ):
                     return
 
-            create_background_task(
-                check_embedder_health(config, self.runtime_paths, reason="startup"),
-                name="embedder_startup_health_check",
-            )
-            # The wait above holds no apply lock; a replacement that began during it finishes before this, and
-            # none begins until startup acknowledged, reopened admission and captured the service's ready hooks.
+            # The wait above holds no apply lock; a replacement that began during it finishes before publication.
             async with apply_lock:
                 if runtime_shutdown_event.is_set():
                     return
+                create_background_task(
+                    check_embedder_health(self.config, self.runtime_paths, reason="startup"),
+                    name="embedder_startup_health_check",
+                )
                 self.config_reload.startup_published(config)
+                if not self._stopping:
+                    bind_tool_approval_decisions(self)
+                    # Room reconciliation may retry indefinitely; delivery only needs the live fleet.
+                    await self._reminders.sync(self.config)
                 maintenance_bots = self._running_bots_for_entities(self.agent_bots)
                 self._startup_maintenance.start(
                     maintenance_bots,
@@ -1245,13 +1484,67 @@ class _MultiAgentOrchestrator:
                 set_runtime_ready()
                 self._runtime_ready_event.set()
                 self.turn_recovery.schedule()
-                emit_service_bot_ready = service_bot_ready_emission(self)
+                defer_service_bot_ready = has_service_bot_ready_hooks(self.hook_registry) and any(
+                    not bot.first_sync_complete for bot in maintenance_bots
+                )
+                emit_service_bot_ready = None if defer_service_bot_ready else service_bot_ready_emission(self)
+
+        if defer_service_bot_ready:
+            # Readiness and recovery need not wait for the room list service hooks receive.
+            emit_service_bot_ready = await self._capture_service_bot_ready_after_first_syncs(
+                runtime_shutdown_event,
+                apply_lock,
+                deadline=first_sync_deadline,
+            )
+
         # Stay alive until explicit shutdown. Hot reload replaces the fleet's sync
         # tasks, so awaiting the initial task generation would let a
         # config-triggered restart look like normal orchestrator completion.
         if emit_service_bot_ready is not None and not runtime_shutdown_event.is_set():
             await emit_service_bot_ready()
         await runtime_shutdown_event.wait()
+
+    async def _capture_service_bot_ready_after_first_syncs(
+        self,
+        runtime_shutdown_event: asyncio.Event,
+        apply_lock: asyncio.Lock,
+        *,
+        deadline: float,
+    ) -> Callable[[], Awaitable[None]] | None:
+        """Capture service readiness for the live fleet, rechecking for replacements within the startup deadline."""
+        emission: Callable[[], Awaitable[None]] | None = None
+
+        async def wait_and_capture() -> None:
+            nonlocal emission
+            try:
+                while True:
+                    async with apply_lock:
+                        if runtime_shutdown_event.is_set() or not has_service_bot_ready_hooks(self.hook_registry):
+                            return
+                        unsynced = [
+                            bot
+                            for bot in self._running_bots_for_entities(self.agent_bots)
+                            if not bot.first_sync_complete
+                        ]
+                        # Match the poller's predicate so a NaN deadline ends both waits.
+                        timed_out = bool(unsynced) and not (time.monotonic() < deadline)
+                        if not unsynced or timed_out:
+                            if timed_out:
+                                logger.warning(
+                                    "service_bot_ready_first_sync_timeout",
+                                    unsynced_count=len(unsynced),
+                                    unsynced_bots=sorted(bot.agent_name for bot in unsynced),
+                                )
+                            emission = service_bot_ready_emission(self)
+                            return
+                    await self._wait_for_bots_first_sync(unsynced, deadline)
+            except Exception:
+                # The startup waiter drains task exceptions, so log the failure here.
+                logger.exception("service_bot_ready_capture_failed")
+
+        if not await self._wait_for_startup_step(runtime_shutdown_event, wait_and_capture()):
+            return None
+        return emission
 
     def _first_sync_deadline(self) -> float:
         return time.monotonic() + matrix_sync_startup_timeout_seconds(self.runtime_paths)
@@ -1273,27 +1566,38 @@ class _MultiAgentOrchestrator:
         *,
         deadline: float | None = None,
     ) -> bool:
-        """Keep semantic dispatch parked until every started bot synced once or stopped; False when shutdown wins.
+        """Wait for first sync and a bounded room-backed grant refresh; return False if shutdown interrupts either.
 
-        A bot still unsynced at the first-sync deadline, however often its receive loop restarted, is left behind,
-        not observing: its rooms' grants stay closed until its own loop syncs.
+        First-sync waiting ends when bots have synced, stopped, or reached the deadline. Grants that still need
+        an unsynced bot stay closed until it syncs and a later refresh publishes them.
         """
+        if not await self._wait_for_startup_step(
+            runtime_shutdown_event,
+            self._wait_for_bots_first_sync(started_bots, deadline),
+        ):
+            return False
+        # Sync frames only request the rebuild; startup publication alone waits for it, at most 10 s.
+        return await self._wait_for_startup_step(
+            runtime_shutdown_event,
+            self.agent_reply_membership_sync.refresh_if_needed(self.config, self.refresh_agent_reply_memberships),
+        )
 
-        async def bots_synced_and_grants_rebuilt() -> None:
-            await self._wait_for_bots_first_sync(started_bots, deadline)
-            # Sync frames only request the rebuild; startup publication alone waits for it, at most 10 s.
-            await self.agent_reply_membership_sync.refresh_if_needed(self.config, self.refresh_agent_reply_memberships)
-
-        ready_wait = asyncio.create_task(bots_synced_and_grants_rebuilt())
+    @staticmethod
+    async def _wait_for_startup_step(
+        runtime_shutdown_event: asyncio.Event,
+        step: Coroutine[object, object, None],
+    ) -> bool:
+        """Let shutdown interrupt a startup step and drain both waiters before returning."""
+        ready_wait = asyncio.create_task(step)
         shutdown_wait = asyncio.create_task(runtime_shutdown_event.wait())
         try:
-            done, _pending = await asyncio.wait({ready_wait, shutdown_wait}, return_when=asyncio.FIRST_COMPLETED)
-            return shutdown_wait not in done
+            await asyncio.wait({ready_wait, shutdown_wait}, return_when=asyncio.FIRST_COMPLETED)
         finally:
             for task in (ready_wait, shutdown_wait):
                 if not task.done():
                     task.cancel()
             await asyncio.gather(ready_wait, shutdown_wait, return_exceptions=True)
+        return not runtime_shutdown_event.is_set()
 
     async def _refresh_running_bots(self, previous_config: Config) -> None:
         """Let each bot this reload keeps running show its presence and server state under the published config."""
@@ -1373,7 +1677,8 @@ class _MultiAgentOrchestrator:
                 entities=sorted(changed_entities),
             )
             async with self._paused_startup_maintenance():
-                start_results = await self.fleet.replace(changed_entities)
+                async with self._skill_reviews.fence_agents(changed_entities):
+                    start_results = await self.fleet.replace(changed_entities)
                 await self._set_up_rooms_then_bind(start_results.started_bots)
                 if start_results.permanently_failed_entities:
                     logger.warning(
@@ -1419,11 +1724,10 @@ class _MultiAgentOrchestrator:
 
     async def _apply_config_update_plan(self, current_config: Config, plan: ConfigUpdatePlan) -> bool:
         """Apply one computed config update plan: stop what changes, publish the new config, then start."""
-        new_config = plan.new_config
         # Accounts are ready, and their names checked, before anything stops or the config publishes.
         if plan.start or plan.restart or plan.mindroom_user_changed:
             await prepare_managed_accounts(
-                new_config,
+                plan.new_config,
                 self.runtime_paths,
                 sorted(plan.start | plan.restart),
                 include_internal_user=plan.mindroom_user_changed,
@@ -1432,27 +1736,28 @@ class _MultiAgentOrchestrator:
         await self._script_runtime.apply_update_plan(plan)
         try:
             async with self._paused_startup_maintenance() as will_replay_startup_maintenance:
-                staged = self._stage_plugins(plan)
-                try:
-                    # Removal first, while the removed entities' bots still edit their approval cards
-                    # and before the owner account's orphan cleanup could kick the removed accounts.
-                    unsettled_removals = await self.fleet.remove(plan.remove)
-                    await self.fleet.stop(plan.restart | plan.stop, intent=CONFIG_RELOAD_SHUTDOWN)
-                except BaseException:
-                    if staged is not None:
-                        dispose_plugins(staged.generation)
-                    raise
-                self._publish_config(plan, staged)
+                staged = await self._stage_plugins(plan)
+                async with self._plugin_publication(staged):
+                    with self._use_incoming_reload_config(plan.new_config):
+                        async with self._skill_reviews.fence_agents(plan.remove | plan.restart | plan.stop):
+                            # Remove first, while these bots can still edit approval cards and before the owner can kick them.
+                            unsettled_removals = await self.fleet.remove(plan.remove)
+                            await self.fleet.stop(plan.restart | plan.stop, intent=CONFIG_RELOAD_SHUTDOWN)
+                    self._publish_config(plan, staged)
+                await self._skill_reviews.on_config_reload(current_config, plan.new_config)
                 await self._plugin_lifespans.apply_published()
                 # Now that the removal is published, recovery can judge the removed owners as gone.
                 await self._approval_recovery.reconcile_unavailable_entities(unsettled_removals)
                 await self._script_runtime.reopen_script_calls()
-                catalog_changed = await self._sync_mcp_manager(new_config)
+                catalog_changed = await self._sync_mcp_manager(plan.new_config)
                 logger.info(
                     "updating_config_authorization",
-                    platform_administrator_ids=new_config.administrators,
+                    platform_administrator_ids=plan.new_config.administrators,
                 )
-                warn_about_config_risks(new_config, self.runtime_paths)
+                try:
+                    warn_about_config_risks(plan.new_config, self.runtime_paths)
+                except Exception:
+                    logger.warning("config_risk_warning_failed", exc_info=True)
                 self._computer_runtime.unbind()
                 catalog_restarts, deferred_catalog_servers = catalog_refresh_restarts(
                     plan,
@@ -1462,7 +1767,8 @@ class _MultiAgentOrchestrator:
                 for deferred_server_id in deferred_catalog_servers:
                     # Replies may still be running, so these dependents restart behind their own drain.
                     await self._notify_mcp_catalog_change(deferred_server_id)
-                await self.fleet.stop(catalog_restarts)
+                async with self._skill_reviews.fence_agents(catalog_restarts):
+                    await self.fleet.stop(catalog_restarts)
                 await self._refresh_running_bots(current_config)
 
                 changed_entities = set(plan.restart | plan.start | catalog_restarts)
@@ -1471,7 +1777,7 @@ class _MultiAgentOrchestrator:
                 if not will_replay_startup_maintenance and any(
                     bot.agent_name == ROUTER_AGENT_NAME for bot in start_results.started_bots
                 ):
-                    await self._cleanup_orphaned_bots(new_config)
+                    await self._cleanup_orphaned_bots(plan.new_config)
                 try:
                     await self._reconcile_post_update_rooms(plan, changed_entities)
                 except Exception:
@@ -1493,7 +1799,7 @@ class _MultiAgentOrchestrator:
         finally:
             await self._script_runtime.reopen_script_calls()
 
-    async def _bind_event_journal(self) -> None:
+    async def _bind_event_journal(self, *, blockers: list[str] | None = None) -> None:
         """Refuse startup unless the configured database is this install's journal.
 
         Runs before any bot is created, so a store this install is not bound to
@@ -1515,10 +1821,39 @@ class _MultiAgentOrchestrator:
             msg = "Another MindRoom runtime is already using this event journal"
             raise PermanentStartupError(msg)
         self._journal_held = True
+        workflow_store = self.workflow_engine.store
+        if workflow_store.is_postgres and not await run_blocking_until_complete(
+            workflow_store.bind_maintenance_to_journal,
+            identity,
+        ):
+            msg = "PostgreSQL workflow schema belongs to another event journal; use a separate workflow schema."
+            raise PermanentStartupError(msg)
+        await import_all_legacy_ledger_files(store, storage_path=self.runtime_paths.storage_root, blockers=blockers)
         # Every bot follows the paused replies of its principal from these on.
         await store.load_approval_signals()
         # Each paused turn ends as its approval does: the approval's end is the one place every paused turn ends.
         store.approval_signals.follow_ended_approvals(self._end_paused_turn)
+        activity = AgentActivityRecorder(self.runtime_paths.storage_root)
+        try:
+            await activity.start()
+        except Exception as error:
+            logger.warning("agent_activity_start_failed", error_type=type(error).__name__)
+            return
+        self._activity = activity
+
+        def record_approval(card: ShownCard | DecidedCard) -> None:
+            record_approval_activity(
+                self.config,
+                self.runtime_paths,
+                card,
+                decision_status=card.status if isinstance(card, DecidedCard) else None,
+                related_agents=(agent_of_principal(card.sender_principal_id),) if card.sender_principal_id else (),
+            )
+
+        self._stop_activity_signals = (
+            store.approval_signals.follow_shown_cards(record_approval),
+            store.approval_signals.follow_decided_cards(record_approval),
+        )
 
     def _end_paused_turn(self, ended: EndedApproval) -> None:
         """End a paused turn through the bot of its entity, or through any running bot for an entity now gone."""
@@ -1532,6 +1867,50 @@ class _MultiAgentOrchestrator:
         journal = self._open_journal
         return journal is None or not self._journal_held or await journal.store.still_usable()
 
+    async def _audit_redactions(self, refs: Sequence[tuple[str, str]]) -> set[tuple[str, str]]:
+        """Return the refs to mask, including any whose sync gaps could not be repaired."""
+        journal = self._open_journal
+        if journal is None:
+            return set(refs)
+
+        async def repair(room_id: str, bot: AgentBot) -> None:
+            client = bot.client
+            if not bot.running or client is None or room_id not in client.rooms or not bot.first_sync_complete:
+                return
+            # The follow-up journal read, not a successful return, establishes coverage.
+            with suppress(Exception):
+                async with asyncio.timeout(5):
+                    await bot.conversation_reader.hydrator.repair_room_history(room_id)
+
+        uncovered: set[str] = set()
+        candidates: dict[str, dict[str, AgentBot]] = {}
+        bots = self.agent_bots.values()
+        for room_id in dict.fromkeys(room for room, _ in refs):
+            joined = [bot for bot in bots if bot.running and bot.client is not None and room_id in bot.client.rooms]
+            if not joined or any(not bot.first_sync_complete for bot in joined):
+                uncovered.add(room_id)
+            else:
+                candidates[room_id] = {
+                    journal_principal_id(bot.agent_name, bot.matrix_id.full_id): bot for bot in joined
+                }
+
+        unfinished = await journal.store.unfinished_room_history_recovery_principals(list(candidates))
+        if unfinished:
+            repairs = (
+                (room_id, bot)
+                for room_id, principals in unfinished.items()
+                for principal_id in principals
+                if (bot := candidates[room_id].get(principal_id)) is not None
+            )
+            for batch in batched(repairs, 16, strict=False):
+                await asyncio.gather(*(repair(room_id, bot) for room_id, bot in batch))
+        snapshot_unfinished, redacted = await journal.store.audit_redactions_snapshot(
+            list(candidates),
+            [ref for ref in refs if ref[0] not in uncovered],
+        )
+        uncovered.update(snapshot_unfinished)
+        return redacted | {ref for ref in refs if ref[0] in uncovered}
+
     def embedded_runtime(self) -> EmbeddedRuntime:
         """Return what this runtime lends the dashboard API it serves."""
         return EmbeddedRuntime(
@@ -1544,6 +1923,7 @@ class _MultiAgentOrchestrator:
             thread_export_runner=self._thread_export_runner,
             leave_matrix_room=self.leave_matrix_room,
             agent_bot=lambda agent_name: self.agent_bots.get(agent_name),
+            agent_is_disabled=self.fleet.is_disabled,
             active_calls=self.active_call_identities,
             active_script_runs=self._script_runtime.active_runs,
             config_reload_status=lambda: self.config_reload.status,
@@ -1554,8 +1934,14 @@ class _MultiAgentOrchestrator:
             call_transcripts=self._call_transcripts_runtime.service,
             agent_call_room=self._call_transcripts_runtime.agent_call_room,
             reactive_triggers=self.reactive_triggers,
+            reminders=self._reminders,
             owner_client=lambda: self.running_entity_client(ROUTER_AGENT_NAME),
+            activity_store=None if self._activity is None else self._activity.store,
+            redacted_event_ids=self._audit_redactions,
         )
+
+    async def _reply_delivery_open(self, entity_name: str, reply_id: str, delivery_id: str) -> bool:
+        return await self.event_journal_store().reply_delivery_open(entity_name, reply_id, delivery_id)
 
     def event_journal_store(self) -> EventJournalStore:
         """Return the one journal store every bot in this process borrows.
@@ -1574,20 +1960,38 @@ class _MultiAgentOrchestrator:
             )
         return self._open_journal.store
 
-    async def stop(self) -> None:  # noqa: C901, PLR0915 - one ordered shutdown sequence
+    async def _release_plugins(self) -> None:
+        if self._plugin_generation is not None:
+            try:
+                await retire_memory(self._plugin_generation)
+            finally:
+                release_plugins(self._plugin_generation)
+                self._plugin_generation = None
+
+    async def stop(self) -> None:  # noqa: C901, PLR0912, PLR0915 - one ordered shutdown sequence
         """Stop all agent bots."""
         self.running = False
+        self._stopping = True
+        if self._plugin_generation is not None and self._plugin_generation.memory is not None:
+            self._plugin_generation.memory.stopping = True
         self._runtime_ready_event.clear()
         # First, so integration events that arrive from now on are refused instead of reaching stopping bots.
         integration_runtimes = self._unbind_integrations()
+        bind_tool_approval_decisions(None)
+        self.reactive_triggers.begin_shutdown()
         self.fleet.begin_process_shutdown()
+        self._skill_reviews.begin_shutdown()
         self.agent_cli_registry.close()
         # The runtime's own hooks end now; each bot's end with its stop, after its agent:stopped hooks ran.
         self._hook_lifetime.end()
         if self._runtime_shutdown_event is not None:
             self._runtime_shutdown_event.set()
+        # Unbind these explicitly; the call transcript runtime unbinds in its own stop().
         self._external_trigger_runtime.unbind()
         self._computer_runtime.unbind()
+        # Join startup maintenance before tearing down the runtime support it can publish.
+        await run_shutdown_step("startup_maintenance", self._startup_maintenance.cancel())
+        await run_shutdown_step("approval_hook_events", self._approval_hook_events.close())
         # Runners borrow bots' clients, so they end before any bot stops.
         await run_shutdown_step("scheduled_tasks", self.scheduled_tasks.stop())
         await run_shutdown_step("call_transcripts", self._call_transcripts_runtime.stop())
@@ -1624,7 +2028,6 @@ class _MultiAgentOrchestrator:
                 f"{name}_events",
                 wait_for_background_tasks(5.0, owner=runtime, shutdown_intent=ORDERLY_SHUTDOWN),
             )
-        await run_shutdown_step("startup_maintenance", self._startup_maintenance.cancel())
         for service in reversed(self._services):
             await run_shutdown_step(service.name, service.stop())
         await run_shutdown_step("skill_reviews", self._skill_reviews.stop())
@@ -1633,29 +2036,37 @@ class _MultiAgentOrchestrator:
         await run_shutdown_step("mcp_manager", self._stop_mcp_manager())
 
         fleet_shutdown = await self.fleet.stop_all()
+        await run_shutdown_step("automation_continuations", self.automations.drain_continuations())
         # No bot owns the grant refresh, and after the last bot stopped no sync frame asks for another.
         await run_shutdown_step("reply_membership_refresh", self.agent_reply_membership_sync.close())
         await run_shutdown_step("plugin_lifespans", self._plugin_lifespans.stop())
         await run_shutdown_step("attachment_cleanup", wait_for_attachment_cleanup_tasks())
         # Last, because every bot borrows it: closing it earlier would pull the
         # store out from under a bot still draining its outbox.
-        journal_failures: list[BaseException] = []
+        failures: list[BaseException] = list(fleet_shutdown.failures)
+
+        async def release(name: str, operation: Awaitable[None]) -> None:
+            results, cancellation = await run_shutdown_step(name, gather_shutdown_phase(operation))
+            if cancellation is not None:
+                failures.append(cancellation)
+            failures.extend(result for result in results if isinstance(result, BaseException))
+
+        if self._activity is not None:
+            for unsubscribe in self._stop_activity_signals:
+                unsubscribe()
+            self._stop_activity_signals = ()
+            activity, self._activity = self._activity, None
+            await release("agent_activity", activity.stop())
         if not fleet_shutdown.owns_resources:
             try:
                 await run_shutdown_step("tool_job_runtime", self._tool_job_runtime.stop())
             except Exception:
                 logger.exception("Background tool job runtime shutdown failed")
+            await release("plugins", self._release_plugins())
             if self._open_journal is not None:
                 journal, self._open_journal = self._open_journal, None
                 self._journal_held = False
-                close_results, cancellation = await run_shutdown_step(
-                    "event_journal",
-                    gather_shutdown_phase(journal.close()),
-                )
-                if cancellation is not None:
-                    journal_failures.append(cancellation)
-                journal_failures.extend(result for result in close_results if isinstance(result, BaseException))
-        failures = [*fleet_shutdown.failures, *journal_failures]
+                await release("event_journal", journal.close())
         if failures:
             raise failures[0]
         self.agent_reply_membership_sync.invalidate(self.config, reason="shutdown")
@@ -1695,15 +2106,18 @@ async def _watch_skills_task(orchestrator: _MultiAgentOrchestrator) -> None:
             logger.info("Skills changed; cache cleared")
 
 
-async def _run_api_server(
+async def _run_api_server(  # noqa: PLR0915
     host: str,
     port: int,
     log_level: str,
     orchestrator: _MultiAgentOrchestrator,
     shutdown_requested: asyncio.Event,
+    *,
+    api_socket_holder: Path | None = None,
 ) -> None:
     """Serve the bundled dashboard/API, lending it the runtime's shared state for exactly as long as it serves."""
     from mindroom.api import main as api_main  # noqa: PLC0415
+    from mindroom.api.config_lifecycle import read_app_committed_runtime_config  # noqa: PLC0415
     from mindroom.api.plugin_origins import serve_plugin_origins  # noqa: PLC0415
     from mindroom.api.script_gateway import serve_script_gateway_listener  # noqa: PLC0415
     from mindroom.api.tailnet_ssh_gateway import serve_tailnet_ssh_gateway_listener  # noqa: PLC0415
@@ -1724,21 +2138,45 @@ async def _run_api_server(
         ws="websockets-sansio",
     )
 
+    target = MatrixHttpTarget(api_main.client_api_app, ensure_app_state(api_main.app).boot_epoch)
+    holder_watcher: asyncio.Task[None] | None = None
+
     async def on_started(bound_host: str, bound_port: int) -> None:
+        nonlocal holder_watcher
         gateway_url = await optional_script_gateway_url(runtime_paths, host=bound_host, port=bound_port)
         script_runtime.bind_api(gateway_url)
+        orchestrator.matrix_http_target = target
+        if borrowed is not None:
+            # Start after binding; Uvicorn skips its shutdown if should_exit is set during startup.
+            holder_watcher = asyncio.create_task(
+                server.watch_api_socket_holder(borrowed.lease),
+                name="api_socket_holder_watch",
+            )
 
-    server = _SignalAwareUvicornServer(config, shutdown_requested, on_started=on_started)
+    async def drain_matrix_http(stop_grace: asyncio.Event | None = None) -> None:
+        orchestrator.matrix_http_target = None
+        await target.drain(timeout_seconds=_MATRIX_HTTP_DRAIN_SECONDS, stop_grace=stop_grace)
+
+    server = _SignalAwareUvicornServer(config, shutdown_requested, on_started=on_started, on_stopping=drain_matrix_http)
     logger.info("embedded_api_server_starting", **api_server.log_context())
+    borrowed = None
+    stack = ExitStack()
     try:
+        if api_socket_holder is not None:
+            try:
+                borrowed = stack.enter_context(borrow_listening_sockets(api_socket_holder, api_host=host))
+            except OSError as exc:
+                _raise_embedded_api_server_exit(
+                    api_server,
+                    reason=f"cannot borrow listeners from {api_socket_holder}",
+                    cause=exc,
+                )
         try:
             async with (
                 # The broker reads the API's committed config, so service edits apply without a restart.
                 serve_egress_broker(
                     runtime_paths,
-                    config_provider=lambda: api_main.config_lifecycle.read_app_committed_runtime_config(
-                        api_main.app,
-                    )[0],
+                    config_provider=lambda: read_app_committed_runtime_config(api_main.app)[0],
                 ),
                 serve_script_gateway_listener(
                     runtime_paths,
@@ -1763,10 +2201,23 @@ async def _run_api_server(
                     log_level=log_level,
                 ),
             ):
-                await server.serve()
+                try:
+                    if borrowed is not None:
+                        await server.serve(sockets=borrowed.sockets)
+                    else:
+                        await server.serve()
+                finally:
+                    # An aborted serve may not reach Uvicorn's shutdown hook. A finished drain is a no-op here.
+                    await drain_matrix_http()
         except SystemExit as exc:
             _raise_embedded_api_server_exit(api_server, reason="server.serve() raised SystemExit", cause=exc)
     finally:
+        try:
+            if holder_watcher is not None:
+                holder_watcher.cancel()
+                await asyncio.gather(holder_watcher, return_exceptions=True)
+        finally:
+            stack.close()
         # The script gateway's address first, so no script call reaches a broker the API no longer exposes.
         await script_runtime.unbind_api()
         unbind_room_members(api_main.app)
@@ -1946,6 +2397,8 @@ async def _finish_runtime_shutdown(
     stall_detector: EventLoopStallDetector | None,
 ) -> None:
     """Finish one runtime cleanup sequence without duplicating partial teardown."""
+    if orchestrator is not None:
+        orchestrator.reactive_triggers.begin_shutdown()
     await _cancel_task_if_pending(shutdown_wait_task)
     if api_task is not None:
         # Every exit has set shutdown_requested, which stops the server, so a failed run's API gets a signal's window.
@@ -2053,6 +2506,7 @@ def _start_auxiliary_tasks(
     # The heartbeat ends by itself for unpaired or rejected installs, so it must not be restarted;
     # create_background_task logs an unexpected failure as soon as it happens.
     tasks.append(create_background_task(run_provisioning_heartbeat(runtime_paths), name="provisioning_heartbeat"))
+    tasks.append(create_background_task(orchestrator.publish_desktop_shares(), name="desktop_pairing_shares"))
     tasks.extend(heap_tasks)
     return tasks
 
@@ -2064,44 +2518,74 @@ async def main(
     api: bool = True,
     api_port: int = 8765,
     api_host: str = "0.0.0.0",  # noqa: S104
+    api_socket_holder: Path | None = None,
 ) -> None:
     """Main entry point for the multi-agent bot system; one runtime per storage root.
 
     Two runtimes on one storage root would both answer every message and take
     each other's replies over, so the second refuses to start.
     """
+    # The lock creates tracking/runtime.lock, so refuse incompatible storage before even taking it.
+    initial_statuses = await run_blocking_until_complete(check_storage_format, runtime_paths)
     runtime_lock = try_exclusive_file_lock(tracking_dir(runtime_paths) / "runtime.lock")
     if runtime_lock is None:
         msg = f"Another MindRoom is already running with the storage at {runtime_paths.storage_root}"
         raise PermanentStartupError(msg)
     try:
-        await _run_runtime(log_level, runtime_paths, api=api, api_port=api_port, api_host=api_host)
+        await _run_runtime(
+            log_level,
+            runtime_paths,
+            initial_statuses=initial_statuses,
+            api=api,
+            api_port=api_port,
+            api_host=api_host,
+            api_socket_holder=api_socket_holder,
+        )
     finally:
-        release_file_lock(runtime_lock)
+        try:
+            await aclose_tool_call_logs(runtime_paths.storage_root)
+        finally:
+            release_file_lock(runtime_lock)
 
 
-async def _run_runtime(  # noqa: PLR0915
+async def _run_runtime(  # noqa: C901, PLR0915
     log_level: str,
     runtime_paths: RuntimePaths,
     *,
+    initial_statuses: tuple[VolumeFormatStatus, ...],
     api: bool,
     api_port: int,
     api_host: str,
+    api_socket_holder: Path | None = None,
 ) -> None:
     """Run the multi-agent bot system until it stops."""
     orchestrator: _MultiAgentOrchestrator | None = None
     auxiliary_tasks: list[asyncio.Task] = []
     shutdown_requested = asyncio.Event()
     journal_lost = asyncio.Event()
+    poisoned_session_agent: str | None = None
     api_server = _EmbeddedApiServerContext(host=api_host, port=api_port)
     orchestrator_task: asyncio.Task[None] | None = None
     shutdown_wait_task: asyncio.Task[bool] | None = None
     api_task: asyncio.Task[None] | None = None
     stall_detector: EventLoopStallDetector | None = None
-    # Holds the binding of the applied config as the one source dedicated workers launch from.
-    worker_launch_binding = ExitStack()
+    runtime_lifetime = AsyncExitStack()
+
+    def request_poisoned_session_shutdown(agent_name: str) -> None:
+        nonlocal poisoned_session_agent
+        if poisoned_session_agent is None and not shutdown_requested.is_set():
+            logger.error("matrix_session_poisoned", agent=agent_name)
+            poisoned_session_agent = agent_name
+            shutdown_requested.set()
+
+    async def wait_for_shutdown_request(reactive_triggers: ReactiveTriggerService) -> bool:
+        requested = await shutdown_requested.wait()
+        # Close admission before the runtime monitor can wait for the embedded API to drain.
+        reactive_triggers.begin_shutdown()
+        return requested
 
     try:
+        await runtime_lifetime.enter_async_context(runtime_http_pool.connections())
         # Drop any stale worker manager before startup work builds the active runtime.
         reset_primary_worker_manager()
 
@@ -2115,35 +2599,64 @@ async def _run_runtime(  # noqa: PLR0915
 
         runtime_paths = turn_off_unusable_default_broker(runtime_paths, api=api)
 
-        # The first start after an upgrade converts every conversation database before the API binds, which can take
-        # minutes, so probes meanwhile see a live process that is not ready yet instead of a closed port.
-        with ExitStack() as probes:
-            await prepare_runtime_storage(
-                runtime_paths,
-                before_conversion=(
-                    partial(
-                        probes.enter_context,
-                        serve_startup_probes(api_host, api_port, detail="Converting conversation storage"),
-                    )
-                    if api
-                    else None
-                ),
-            )
-            # Before the API serves and before the homeserver answers, so the dashboard has this one load meanwhile.
-            startup_config = await load_startup_config(runtime_paths, api_enabled=api)
-            await migrate_team_memory(runtime_paths, startup_config)
+        startup_config: Config | None = None
 
-        logger.info("Starting orchestrator...")
-        orchestrator = _MultiAgentOrchestrator(runtime_paths=runtime_paths, config=startup_config, api_enabled=api)
+        # Relocation and database conversion can take minutes. Answer health probes without opening readiness.
+        with ExitStack() as probes:
+
+            def start_probes() -> None:
+                probes.enter_context(
+                    serve_startup_probes(
+                        api_host,
+                        api_port,
+                        detail="Preparing runtime storage",
+                        socket_holder=api_socket_holder,
+                    ),
+                )
+
+            async def before_conversion() -> None:
+                nonlocal startup_config
+                startup_config = await load_startup_config(runtime_paths, api_enabled=api)
+                try:
+                    pin_database_settings(startup_config, runtime_paths)
+                except ValueError as exc:
+                    raise PermanentStartupError(str(exc)) from exc
+                runtime_lifetime.callback(clear_pinned_database_settings, runtime_paths)
+
+            pre_blockers = await prepare_runtime_storage(
+                runtime_paths,
+                start_probes=start_probes if api else None,
+                before_conversion=before_conversion,
+            )
+            if startup_config is None:
+                raise agent_state_prerequisites_error(pre_blockers)  # noqa: TRY301 - keep the startup failure inside runtime cleanup.
+            post_blockers = await prepare_configured_storage(runtime_paths, startup_config)
+
+            logger.info("Starting orchestrator...")
+            orchestrator = _MultiAgentOrchestrator(
+                runtime_paths=runtime_paths,
+                config=startup_config,
+                api_enabled=api,
+                on_session_poisoned=request_poisoned_session_shutdown,
+            )
+            # Hold the journal and finish its legacy imports before serving API requests or starting bots.
+            blockers = [*pre_blockers, *post_blockers]
+            await orchestrator._bind_event_journal(blockers=blockers)
+            await run_blocking_until_complete(
+                partial(finalize_storage_format, runtime_paths, blockers=blockers, initial_statuses=initial_statuses),
+            )
         # Before the config watcher starts, so it covers every included file while startup waits.
         orchestrator.config_reload.record_load_sources(startup_config.source_files, loaded=True)
         config_reload = orchestrator.config_reload
         # Bound before the API and the bots start, and kept until the worker manager has shut down; a reload that
         # is still applying, or failed partway, never reaches a worker launch. Until startup records its config as
         # applied, workers launch from the config it loaded, which no older config precedes.
-        worker_launch_binding.enter_context(
+        runtime_lifetime.enter_context(
             bind_worker_launch_config_source(lambda: config_reload.fully_applied_config or startup_config),
         )
+        # The API may serve sandboxed calls while startup is still waiting for Matrix.
+        orchestrator._tool_job_runtime.publish_authorizer()
+        runtime_lifetime.callback(orchestrator._tool_job_runtime.release_instance)
         set_runtime_starting()
         auxiliary_tasks.extend(
             _start_auxiliary_tasks(orchestrator, runtime_paths, shutdown_requested, journal_lost),
@@ -2151,7 +2664,14 @@ async def _run_runtime(  # noqa: PLR0915
 
         if api:
             api_task = asyncio.create_task(
-                _run_api_server(api_host, api_port, log_level, orchestrator, shutdown_requested),
+                _run_api_server(
+                    api_host,
+                    api_port,
+                    log_level,
+                    orchestrator,
+                    shutdown_requested,
+                    api_socket_holder=api_socket_holder,
+                ),
                 name="api_server",
             )
         elif egress_broker_enabled(runtime_paths):
@@ -2161,7 +2681,10 @@ async def _run_runtime(  # noqa: PLR0915
             )
 
         orchestrator_task = asyncio.create_task(orchestrator.start(), name="orchestrator")
-        shutdown_wait_task = asyncio.create_task(shutdown_requested.wait(), name="application_shutdown_wait")
+        shutdown_wait_task = asyncio.create_task(
+            wait_for_shutdown_request(orchestrator.reactive_triggers),
+            name="application_shutdown_wait",
+        )
         await _wait_for_runtime_completion(
             orchestrator_task=orchestrator_task,
             shutdown_wait_task=shutdown_wait_task,
@@ -2207,8 +2730,12 @@ async def _run_runtime(  # noqa: PLR0915
                 shutdown_was_requested=shutdown_was_requested,
             )
         finally:
-            worker_launch_binding.close()
+            await run_coroutine_until_complete(runtime_lifetime.aclose())
     if journal_lost.is_set():
         # Exiting with a failure lets a supervisor that restarts only on failure bring the runtime back.
         msg = "MindRoom stopped because it lost its event journal's lock session or one of its database connections"
         raise EventJournalLostError(msg)
+    if poisoned_session_agent is not None:
+        # A failure exit lets a supervisor restart the runtime with a fresh Matrix session.
+        msg = f"MindRoom stopped because {poisoned_session_agent}'s Matrix durable sync session was poisoned"
+        raise MatrixSessionPoisonedError(msg)

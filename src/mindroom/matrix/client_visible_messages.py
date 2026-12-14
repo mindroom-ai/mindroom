@@ -2,35 +2,58 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Collection, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, TypeIs
+from typing import TYPE_CHECKING, Any, TypeGuard
 
 import nio
+from nio.responses import Response, verify
+from nio.schemas import Schemas
 
-from mindroom.constants import STREAM_STATUS_KEY
 from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.matrix.conversation_hydration import readable_event
 from mindroom.matrix.event_info import EventInfo, reply_to_event_id_from_content
+from mindroom.matrix.event_types import POLL_START_EVENT_TYPES, is_timeline_event
 from mindroom.matrix.message_content import (
     VisibleRoomMessage,
     extract_and_resolve_message,
     extract_edit_body,
     resolve_event_source_content,
 )
+from mindroom.matrix.polls import (
+    PollRelationEvent,
+    format_poll_context_summary,
+    parse_poll_replacement,
+    parse_poll_start_content,
+    parse_poll_start_event_content,
+)
 from mindroom.matrix.visible_body import bundled_visible_body_preview, visible_body_from_event_source
+from mindroom.matrix_content_keys import (
+    STREAM_STATUS_KEY,
+    THREAD_SUMMARY_CONTENT_KEY,
+    UNREADABLE_EDIT_NOTICE,
+    UNREADABLE_SIDECAR_NOTICE,
+)
 from mindroom.tool_system.events import body_without_tool_markers
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
+    from nio.events import BadEventType
+
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.matrix.polls import PollStart
 
 
-def is_visible_room_message(event: object) -> TypeIs[VisibleRoomMessage]:
+def is_visible_room_message(event: object) -> TypeGuard[VisibleRoomMessage]:
     """Return whether a server-paginated read treats one parsed event as a visible message.
 
-    Stated as the base class minus its one exclusion, rather than as a list of
+    Matrix state can use the same type string and must never appear as a message.
+    The timeline check uses the base class minus its unknown subtype, rather than a list of
     the children that qualify. That is the whole point of the shape: four
     curated lists of `RoomMessage` subclasses have now each dropped a msgtype
     after shipping -- notices, then emotes at admission, then emotes here, then
@@ -54,7 +77,30 @@ def is_visible_room_message(event: object) -> TypeIs[VisibleRoomMessage]:
     another way rebuilt from ``/messages`` -- which is the divergence the
     projection exists to remove.
     """
-    return isinstance(event, nio.RoomMessage) and not isinstance(event, nio.RoomMessageUnknown)
+    return (
+        isinstance(event, nio.RoomMessage)
+        and not isinstance(event, nio.RoomMessageUnknown)
+        and is_timeline_event(event.source)
+    )
+
+
+def is_visible_poll_start_event(event: object) -> TypeGuard[nio.Event]:
+    """Recognize a readable poll without treating it as a nio room message."""
+    return isinstance(event, nio.Event) and _visible_poll_start(event.source) is not None
+
+
+def _visible_poll_start(source: Mapping[str, Any]) -> PollStart | None:
+    if source.get("type") not in POLL_START_EVENT_TYPES or (event := PollRelationEvent.from_source(source)) is None:
+        return None
+    return parse_poll_start_event_content(event.content, event.event_type)
+
+
+def _poll_context_body(start: PollStart, event_id: str, content: Mapping[str, object]) -> str:
+    summary = format_poll_context_summary(start, event_id)
+    body = content.get("body")
+    if isinstance(body, str) and body.endswith(UNREADABLE_EDIT_NOTICE):
+        return f"{summary}\n\n{UNREADABLE_EDIT_NOTICE}"
+    return summary
 
 
 @dataclass(slots=True)
@@ -83,6 +129,16 @@ class ResolvedVisibleMessage:
     indeterminate, never room level.
     """
 
+    original_timestamp_known: bool = True
+    """Whether the timestamp came from the original rather than from an edit alone."""
+
+    original_is_summary: bool = False
+    original_content_known: bool = True
+    """Whether we saw the original content, rather than only the latest replacement."""
+
+    event_type: str = "m.room.message"
+    """The logical event's original cleartext wire type, which replacements cannot change."""
+
     @classmethod
     def from_message_data(
         cls,
@@ -90,16 +146,22 @@ class ResolvedVisibleMessage:
         *,
         thread_id: str | None,
         latest_event_id: str,
+        event_type: str = "m.room.message",
     ) -> ResolvedVisibleMessage:
         """Build a resolved visible message from extracted message data."""
+        start = parse_poll_start_content(message_data["content"], event_type)
         message = cls(
             sender=message_data["sender"],
-            body=message_data["body"],
+            body=_poll_context_body(start, message_data["event_id"], message_data["content"])
+            if start
+            else message_data.get("body", ""),
             timestamp=message_data["timestamp"],
             event_id=message_data["event_id"],
             content=message_data["content"],
             thread_id=thread_id,
             latest_event_id=latest_event_id,
+            original_is_summary=THREAD_SUMMARY_CONTENT_KEY in message_data["content"],
+            event_type=event_type,
         )
         message.refresh_stream_status()
         return message
@@ -126,6 +188,7 @@ class ResolvedVisibleMessage:
             thread_id=thread_id,
             latest_event_id=event_id,
             room_id=room_id,
+            original_is_summary=content is not None and THREAD_SUMMARY_CONTENT_KEY in content,
         )
         message.refresh_stream_status()
         return message
@@ -157,12 +220,21 @@ class ResolvedVisibleMessage:
         the end would disagree with it about the order of the thread itself. The edit's own time
         is kept separately for callers that want it.
         """
-        self.body = body
+        self.body = (
+            _poll_context_body(start, self.event_id, content)
+            if content is not None and (start := parse_poll_start_content(content, self.event_type)) is not None
+            else body
+        )
         self.edited_timestamp = timestamp
         self.latest_event_id = latest_event_id
         if content is not None:
             self.content = content
         self.refresh_stream_status()
+
+    @property
+    def is_poll(self) -> bool:
+        """Whether this message is a native poll shown only as passive context."""
+        return self.event_type in POLL_START_EVENT_TYPES
 
     @property
     def visible_event_id(self) -> str:
@@ -225,13 +297,12 @@ async def extract_visible_edit_body(
     *,
     config: Config,
     runtime_paths: RuntimePaths,
-    trusted_sender_ids: Collection[str] | None = None,
 ) -> tuple[str | None, dict[str, Any] | None]:
     """Extract one visible edit body using runtime-derived sender trust."""
     return await extract_edit_body(
         event_source,
         client,
-        trusted_sender_ids=_resolved_trusted_sender_ids(config, runtime_paths, trusted_sender_ids),
+        trusted_sender_ids=trusted_visible_sender_ids(config, runtime_paths),
     )
 
 
@@ -292,24 +363,32 @@ def bundled_replacement_candidates(event_source: Mapping[str, Any]) -> list[dict
             replacement.get("event"),
             replacement,
         ):
-            if isinstance(candidate, Mapping):
+            if isinstance(candidate, Mapping) and is_timeline_event(candidate):
                 candidates.extend(
                     [{key: value for key, value in candidate.items() if isinstance(key, str)}],
                 )
     return candidates
 
 
-async def bundled_replacement_body(
+async def _bundled_replacement_body(
     event_source: Mapping[str, Any],
     *,
     client: nio.AsyncClient,
     config: Config,
     runtime_paths: RuntimePaths,
     trusted_sender_ids: Collection[str] | None = None,
+    allows_timestamp: Callable[[object], Awaitable[bool]] | None = None,
 ) -> str | None:
     """Return one canonical bundled replacement body using runtime-derived sender trust."""
     trusted_sender_ids = _resolved_trusted_sender_ids(config, runtime_paths, trusted_sender_ids)
+    event_type = event_source.get("type")
+    if not isinstance(event_type, str):
+        return None
     for candidate in bundled_replacement_candidates(event_source):
+        if candidate.get("type") != event_type or (
+            allows_timestamp is not None and not await allows_timestamp(candidate.get("origin_server_ts"))
+        ):
+            continue
         resolved_candidate = await resolve_event_source_content(candidate, client)
         body = bundled_visible_body_preview(
             resolved_candidate,
@@ -321,7 +400,7 @@ async def bundled_replacement_body(
     return None
 
 
-def _room_message_fallback_body(event: nio.Event) -> str:
+def _room_message_fallback_body(event: nio.Event | nio.BadEvent) -> str:
     """Return one best-effort Matrix body for a room message event."""
     if is_visible_room_message(event):
         return event.body
@@ -340,6 +419,8 @@ def _decrypt_wire_event_source(
     room_id: str | None = None,
 ) -> dict[str, Any] | None:
     """Return one wire event source in the clear, decrypting Megolm locally when keys exist."""
+    if not is_timeline_event(event_source):
+        return None
     source = dict(event_source)
     if source.get("type") != "m.room.encrypted":
         return source
@@ -350,24 +431,59 @@ def _decrypt_wire_event_source(
     elif room_id is not None and source["room_id"] != room_id:
         return None
     decrypted = readable_event(client, nio.Event.parse_event(source))
-    return decrypted.source if decrypted is not None and isinstance(decrypted.source, dict) else None
+    return decrypted.source if decrypted is not None and is_timeline_event(decrypted.source) else None
 
 
-def _decrypt_bundled_replacement(
+def has_redaction_marker(source: Mapping[str, Any]) -> bool:
+    """Recognize a Matrix redaction marker on a wire event or in its unsigned metadata."""
+    unsigned = source.get("unsigned")
+    return "redacted_because" in source or (isinstance(unsigned, dict) and "redacted_because" in unsigned)
+
+
+def room_timeline_event_source(event: nio.Event | BadEventType, room_id: str) -> dict[str, Any] | None:
+    """Return the source of a non-redacted timeline event bound to the requested room."""
+    source = event.source
+    if (
+        not isinstance(source, dict)
+        or source.get("room_id", room_id) != room_id
+        or not is_timeline_event(source)
+        or has_redaction_marker(source)
+    ):
+        return None
+    return source
+
+
+def decrypt_bundled_replacement(
     client: nio.AsyncClient,
     raw_source: Mapping[str, Any],
     *,
     sender: str,
+    event_type: str = "m.room.message",
     event_id: str | None = None,
     room_id: str | None = None,
+    poll_root: PollRelationEvent | None = None,
 ) -> tuple[dict[str, Any] | None, bool]:
-    """Return ``(edit_source, unreadable)`` for the newest same-sender bundled ``m.replace`` edit."""
+    """Return ``(edit_source, unreadable)`` for the newest same-sender, same-type bundled edit."""
     for candidate in bundled_replacement_candidates(raw_source):
-        if candidate.get("sender") != sender:
+        if (
+            candidate.get("sender") != sender
+            or (room_id is not None and candidate.get("room_id", room_id) != room_id)
+            or has_redaction_marker(candidate)
+        ):
             continue
         resolved = _decrypt_wire_event_source(client, candidate, room_id)
         if resolved is None:
             return None, True
+        if resolved.get("type") != event_type:
+            continue
+        if event_type in POLL_START_EVENT_TYPES:
+            if (
+                poll_root is not None
+                and (edit := PollRelationEvent.from_source(resolved)) is not None
+                and parse_poll_replacement(poll_root, edit) is not None
+            ):
+                return resolved, False
+            continue
         content = resolved.get("content")
         if not isinstance(content, dict):
             continue
@@ -392,33 +508,114 @@ def decrypt_event_with_edit(
     if decrypted is None:
         return None
     sender = raw.get("sender")
-    if not isinstance(sender, str):
+    event_type = decrypted.get("type")
+    if not isinstance(sender, str) or not isinstance(event_type, str):
         return decrypted, None
     event_id = decrypted.get("event_id") or raw.get("event_id")
-    edit, unreadable = _decrypt_bundled_replacement(
+    edit, unreadable = decrypt_bundled_replacement(
         client,
         raw,
         sender=sender,
+        event_type=event_type,
         event_id=event_id if isinstance(event_id, str) else None,
         room_id=room_id,
+        poll_root=PollRelationEvent.from_source(decrypted) if event_type in POLL_START_EVENT_TYPES else None,
     )
     if unreadable:
         return None
     return decrypted, edit
 
 
+def _resolved_poll_message(
+    root: dict[str, Any],
+    edit: dict[str, Any] | None,
+    room_id: str,
+) -> ResolvedVisibleMessage | None:
+    if (start := _visible_poll_start(root)) is None:
+        return None
+    info = EventInfo.from_event(root)
+    if info.is_edit:
+        return None
+    message = ResolvedVisibleMessage.from_message_data(
+        {
+            "sender": root["sender"],
+            "timestamp": root["origin_server_ts"],
+            "event_id": root["event_id"],
+            "content": root["content"],
+        },
+        thread_id=info.thread_id,
+        latest_event_id=root["event_id"],
+        event_type=start.event_type,
+    )
+    message.room_id = room_id
+    if edit is not None:
+        message.apply_edit(
+            body="",
+            timestamp=edit["origin_server_ts"],
+            latest_event_id=edit["event_id"],
+            content=edit["content"]["m.new_content"],
+        )
+    return message
+
+
+def resolve_latest_visible_polls(
+    events: Sequence[nio.Event | BadEventType],
+    client: nio.AsyncClient,
+    room_id: str,
+) -> dict[str, ResolvedVisibleMessage]:
+    """Fold a room page's readable poll starts and their standalone and bundled edits."""
+    roots: dict[str, tuple[PollRelationEvent, dict[str, Any]]] = {}
+    edits: dict[str, list[tuple[PollRelationEvent, dict[str, Any]]]] = {}
+    for event in events:
+        if (
+            (source := room_timeline_event_source(event, room_id)) is None
+            or source.get("type") not in POLL_START_EVENT_TYPES
+            or (poll := PollRelationEvent.from_source(source)) is None
+        ):
+            continue
+        info = EventInfo.from_event(source)
+        if not info.is_edit:
+            roots.setdefault(poll.event_id, (poll, source))
+        elif info.original_event_id is not None:
+            edits.setdefault(info.original_event_id, []).append((poll, source))
+
+    messages: dict[str, ResolvedVisibleMessage] = {}
+    for root, source in roots.values():
+        edit, unreadable = decrypt_bundled_replacement(
+            client,
+            source,
+            sender=root.sender,
+            event_type=root.event_type,
+            room_id=room_id,
+            poll_root=root,
+        )
+        if unreadable:
+            continue
+        for candidate, candidate_source in edits.get(root.event_id, ()):
+            if (edit is None or candidate.order > (edit["origin_server_ts"], edit["event_id"])) and (
+                parse_poll_replacement(root, candidate) is not None
+            ):
+                edit = candidate_source
+        if (message := _resolved_poll_message(source, edit, room_id)) is not None:
+            messages[root.event_id] = message
+    return messages
+
+
 async def thread_root_body_preview(
-    event: nio.Event,
+    event: nio.Event | nio.BadEvent,
     *,
     client: nio.AsyncClient,
     config: Config,
     runtime_paths: RuntimePaths,
     trusted_sender_ids: Collection[str] | None = None,
     room_id: str | None = None,
+    allows_timestamp: Callable[[object], Awaitable[bool]] | None = None,
 ) -> str:
     """Return the canonical preview body for one thread root event."""
     trusted_sender_ids = _resolved_trusted_sender_ids(config, runtime_paths, trusted_sender_ids)
     raw_source = event.source if isinstance(event.source, dict) else {}
+    if not is_timeline_event(raw_source):
+        return ""
     replacement_source: Mapping[str, Any] = raw_source
     if isinstance(event, nio.MegolmEvent):
         if (
@@ -427,17 +624,34 @@ async def thread_root_body_preview(
         ):
             return "[encrypted]"
         event_source, edit = decrypted
-        replacement_source = {"unsigned": {"m.relations": {"m.replace": edit}}} if edit is not None else {}
+        replacement_source = {"type": event_source.get("type"), "unsigned": {"m.relations": {"m.replace": edit}}}
         fallback_body = (event_source.get("content") or {}).get("body", "")
     else:
         event_source = raw_source
         fallback_body = _room_message_fallback_body(event)
-    replacement_body = await bundled_replacement_body(
+    if event_source.get("type") in POLL_START_EVENT_TYPES:
+        if (start := _visible_poll_start(event_source)) is None:
+            return ""
+        poll_id = event_source["event_id"]
+        edit, _ = decrypt_bundled_replacement(
+            client,
+            replacement_source,
+            sender=event_source["sender"],
+            event_type=start.event_type,
+            event_id=poll_id,
+            room_id=room_id,
+            poll_root=PollRelationEvent.from_source(event_source),
+        )
+        if edit is not None and (allows_timestamp is None or await allows_timestamp(edit["origin_server_ts"])):
+            start = parse_poll_start_content(edit["content"]["m.new_content"], start.event_type) or start
+        return message_preview(format_poll_context_summary(start, poll_id))
+    replacement_body = await _bundled_replacement_body(
         replacement_source,
         client=client,
         config=config,
         runtime_paths=runtime_paths,
         trusted_sender_ids=trusted_sender_ids,
+        allows_timestamp=allows_timestamp,
     )
     if replacement_body is not None:
         return message_preview(replacement_body)
@@ -524,7 +738,7 @@ def _edit_payload_rank(event: VisibleRoomMessage) -> tuple[bool, int, str]:
 
 
 @dataclass(slots=True)
-class EditCandidates:
+class _EditCandidates:
     """Replacement candidates among raw message events, kept per original and per sender.
 
     Matrix replacement events are only legitimate from the sender of the event they replace, but
@@ -561,11 +775,11 @@ class EditCandidates:
             by_sender[event.sender] = event
         return True
 
-    def original_event_ids(self) -> list[str]:
+    def _original_event_ids(self) -> list[str]:
         """Return every original event ID some candidate claims to replace."""
         return list(self._by_original_and_sender)
 
-    def winner_for(
+    def _winner_for(
         self,
         original_event_id: str,
         *,
@@ -589,17 +803,17 @@ class EditCandidates:
         return newest
 
 
-async def apply_latest_edits_to_messages(
+async def _apply_latest_edits_to_messages(
     client: nio.AsyncClient | None,
     *,
     messages_by_event_id: dict[str, ResolvedVisibleMessage],
-    edit_candidates: EditCandidates,
+    edit_candidates: _EditCandidates,
     trusted_sender_ids: Collection[str] = (),
 ) -> None:
     """Apply latest edits to message records, reconstructing originals that were never seen."""
-    for original_event_id in edit_candidates.original_event_ids():
+    for original_event_id in edit_candidates._original_event_ids():
         existing_message = messages_by_event_id.get(original_event_id)
-        edit_event = edit_candidates.winner_for(
+        edit_event = edit_candidates._winner_for(
             original_event_id,
             sender=None if existing_message is None else existing_message.sender,
         )
@@ -645,6 +859,8 @@ async def apply_latest_edits_to_messages(
             latest_event_id=edit_event.event_id,
             edited_timestamp=edit_event.server_timestamp,
             thread_id_known=False,
+            original_timestamp_known=False,
+            original_content_known=False,
         )
         synthesized_message.refresh_stream_status()
         messages_by_event_id[original_event_id] = synthesized_message
@@ -658,7 +874,7 @@ async def resolve_latest_visible_messages(
 ) -> dict[str, ResolvedVisibleMessage]:
     """Resolve the latest visible message state by original event ID for a set of message events."""
     messages_by_event_id: dict[str, ResolvedVisibleMessage] = {}
-    edit_candidates = EditCandidates()
+    edit_candidates = _EditCandidates()
 
     for event in events:
         event_info = EventInfo.from_event(event.source)
@@ -679,7 +895,7 @@ async def resolve_latest_visible_messages(
             latest_event_id=event.event_id,
         )
 
-    await apply_latest_edits_to_messages(
+    await _apply_latest_edits_to_messages(
         client,
         messages_by_event_id=messages_by_event_id,
         edit_candidates=edit_candidates,
@@ -688,19 +904,89 @@ async def resolve_latest_visible_messages(
     return messages_by_event_id
 
 
+@dataclass
+class RawRoomEventResponse(Response):
+    """A point read that does not let nio replace Megolm events during response handling."""
+
+    event: nio.Event | BadEventType
+
+    @classmethod
+    @verify(Schemas.room_event, nio.RoomGetEventError, pass_arguments=False)
+    def from_dict(cls, parsed_dict: dict[str, Any], room_id: str) -> RawRoomEventResponse | nio.RoomGetEventError:
+        """Keep the original wire event and any bundled relations."""
+        event = nio.Event.parse_event(parsed_dict)
+        if isinstance(event, nio.MegolmEvent):
+            event.room_id = room_id
+        return cls(event)
+
+
+async def _read_visible_message(client: nio.AsyncClient, room_id: str, event_id: str) -> ResolvedVisibleMessage | None:
+    """Read one optional visible message, folding the same-sender replacement bundled by Matrix."""
+    try:
+        method, path = nio.Api.room_get_event(client.access_token, room_id, event_id)
+        response = await client._send(RawRoomEventResponse, method, path, response_data=(room_id,))
+        if not isinstance(response, RawRoomEventResponse):
+            return None
+        original = room_timeline_event_source(response.event, room_id)
+        if original is None or not (resolved := decrypt_event_with_edit(client, original, room_id=room_id)):
+            return None
+        root, edit = resolved
+        if root.get("type") in POLL_START_EVENT_TYPES:
+            return _resolved_poll_message(root, edit, room_id) if root.get("event_id") == event_id else None
+        events = [nio.Event.parse_event(source) for source in resolved if source is not None]
+        visible = [event for event in events if is_visible_room_message(event)]
+        if not visible or len(visible) != len(events) or visible[0].event_id != event_id:
+            return None
+        message = (await resolve_latest_visible_messages(visible, client)).get(event_id)
+        # An unreadable replacement must not make the original look like the current revision.
+        return message if message is not None and message.latest_event_id == visible[-1].event_id else None
+    except Exception:
+        # Optional context cannot hold the reply if the homeserver or its event is unreadable.
+        return None
+
+
+_OPTIONAL_SOURCE_READ_TIMEOUT_SECONDS = 10.0
+
+
+async def latest_visible_sources(
+    client: nio.AsyncClient | None,
+    room_id: str,
+    event_ids: Sequence[str],
+    history: Sequence[ResolvedVisibleMessage],
+) -> dict[str, ResolvedVisibleMessage]:
+    """Read source revisions from folded history first, then from Matrix's event and bundled edit."""
+    sources = {message.event_id: message for message in history if message.event_id in event_ids}
+    if client is not None:
+        with suppress(TimeoutError):
+            async with asyncio.timeout(_OPTIONAL_SOURCE_READ_TIMEOUT_SECONDS):
+                for event_id in event_ids:
+                    if event_id not in sources and (message := await _read_visible_message(client, room_id, event_id)):
+                        sources[event_id] = message
+    return {
+        event_id: message
+        for event_id in event_ids
+        if (message := sources.get(event_id)) is not None
+        and not message.body.endswith((UNREADABLE_SIDECAR_NOTICE, UNREADABLE_EDIT_NOTICE))
+    }
+
+
 __all__ = [
-    "EditCandidates",
+    "RawRoomEventResponse",
     "ResolvedVisibleMessage",
-    "apply_latest_edits_to_messages",
-    "bundled_replacement_body",
     "bundled_replacement_candidates",
+    "decrypt_bundled_replacement",
     "decrypt_event_with_edit",
     "extract_visible_edit_body",
+    "has_redaction_marker",
+    "is_visible_poll_start_event",
     "is_visible_room_message",
+    "latest_visible_sources",
     "message_preview",
     "replace_visible_message",
     "resolve_latest_visible_messages",
+    "resolve_latest_visible_polls",
     "resolve_visible_event_source",
+    "room_timeline_event_source",
     "thread_root_body_preview",
     "trusted_visible_sender_ids",
 ]

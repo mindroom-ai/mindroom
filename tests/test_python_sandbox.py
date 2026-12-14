@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import math
+import site
 import sys
+import sysconfig
 from importlib import metadata as importlib_metadata
 from pathlib import Path
 
@@ -20,9 +22,8 @@ from mindroom.custom_tools.python_sandbox import PythonSandboxTools
 from mindroom.tool_approval_grants import grant_operation
 from mindroom.tool_system.declarations import SetupType, ToolCategory, ToolExecutionTarget, ToolFileAccess, ToolStatus
 from mindroom.tool_system.metadata import get_tool_by_name
-from mindroom.tool_system.output_files import OUTPUT_PATH_ARGUMENT
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.tool_system.tool_function import ToolOutcome
+from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, ToolOutcome
 from mindroom.tool_system.toolkits import adapt_toolkit, toolkit_functions
 
 
@@ -220,8 +221,8 @@ def test_binary_lookup_finds_split_venv_runtime(monkeypatch: pytest.MonkeyPatch,
     monkeypatch.setenv("PATH", str(polluted.parent))
     monkeypatch.setenv("MONTY_BIN", str(polluted))
     monkeypatch.setattr(sys, "executable", str(worker_python))
-    monkeypatch.setattr(monty_runtime.sysconfig, "get_path", {"scripts": str(worker_bin)}.__getitem__)
-    monkeypatch.setattr(monty_runtime.site, "ENABLE_USER_SITE", False)
+    monkeypatch.setattr(sysconfig, "get_path", {"scripts": str(worker_bin)}.__getitem__)
+    monkeypatch.setattr(site, "ENABLE_USER_SITE", False)
     worker_monty = worker_bin / "monty"
     for has_worker_monty in (False, True):
         if has_worker_monty:
@@ -257,8 +258,8 @@ def test_binary_lookup_prefers_active_installation_over_base(monkeypatch: pytest
     (base / "python").touch()
     (active / "python").symlink_to(base / "python")
     monkeypatch.setattr(sys, "executable", str(active / "python"))
-    monkeypatch.setattr(monty_runtime.site, "ENABLE_USER_SITE", False)
-    monkeypatch.setattr(monty_runtime.sysconfig, "get_path", lambda _name: str(scripts))
+    monkeypatch.setattr(site, "ENABLE_USER_SITE", False)
+    monkeypatch.setattr(sysconfig, "get_path", lambda _name: str(scripts))
     for directory in (active, scripts, base):
         assert monty_runtime.resolve_monty_binary() == directory / "monty"
         (directory / "monty").unlink()
@@ -289,10 +290,10 @@ def test_binary_lookup_uses_user_script_scheme(
     monkeypatch.setattr(sys, "executable", str(active / "python"))
     monkeypatch.setattr(sys, "base_prefix", str(active))
     monkeypatch.setattr(sys, "prefix", str(tmp_path / "venv" if in_venv else active))
-    monkeypatch.setattr(monty_runtime.site, "ENABLE_USER_SITE", user_site)
-    monkeypatch.setattr(monty_runtime.sysconfig, "get_preferred_scheme", {"user": "osx_framework_user"}.__getitem__)
+    monkeypatch.setattr(site, "ENABLE_USER_SITE", user_site)
+    monkeypatch.setattr(sysconfig, "get_preferred_scheme", {"user": "osx_framework_user"}.__getitem__)
     monkeypatch.setattr(
-        monty_runtime.sysconfig,
+        sysconfig,
         "get_path",
         lambda _name, scheme=None: str(user if scheme == "osx_framework_user" else active),
     )
@@ -304,25 +305,29 @@ def test_binary_lookup_uses_user_script_scheme(
             monty_runtime.resolve_monty_binary()
 
 
-@pytest.mark.parametrize("binary_missing", [False, True], ids=["spawn-failure", "not-installed"])
+@pytest.mark.parametrize(
+    "lookup_error",
+    [None, FileNotFoundError, PermissionError],
+    ids=["spawn-failure", "not-installed", "lookup-permission"],
+)
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("monty")
 async def test_worker_failure_does_not_expose_host_path(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    binary_missing: bool,
+    lookup_error: type[OSError] | None,
 ) -> None:
     """Distinguish missing executables from worker startup errors without disclosing host paths."""
     broken_binary = tmp_path / "secret-monty-path"
 
     def resolve_binary() -> Path:
-        if binary_missing:
-            raise FileNotFoundError(broken_binary)
+        if lookup_error is not None:
+            raise lookup_error(broken_binary)
         return broken_binary
 
     monkeypatch.setattr(monty_runtime, "resolve_monty_binary", resolve_binary)
     result = _error(await PythonSandboxTools().python_sandbox("1"), counts_as_tool_failure=True)
-    assert ("reinstall" if binary_missing else "worker") in result
+    assert ("reinstall" if lookup_error is FileNotFoundError else "worker") in result
     assert broken_binary.name not in result
 
 
@@ -342,7 +347,7 @@ async def test_timeout_is_clamped_to_operator_limit() -> None:
     run = toolkit_functions(sandbox)["python_sandbox"]
     async with asyncio.timeout(8):
         result = await run("while True:\n    pass", timeout=60)
-    assert "TimeoutError" in _error(result)
+    assert _error(result) == "TimeoutError: Python Sandbox reached its time limit."
 
 
 @pytest.mark.asyncio
@@ -355,7 +360,18 @@ async def test_sleep_does_not_consume_wall_time() -> None:
 
 @pytest.mark.parametrize(
     ("code", "source", "exception", "printed"),
-    [("x = 1\nx =", "x =", "SyntaxError", False), ("print('before')\n1 / 0", "1 / 0", "ZeroDivisionError", True)],
+    [
+        ("x = 1\nx =", "x =", "SyntaxError", False),
+        ("print('before')\n1 / 0", "1 / 0", "ZeroDivisionError", True),
+        (
+            'print("before")\nraise TimeoutError("retry budget exhausted")',
+            'raise TimeoutError("retry budget exhausted")',
+            "TimeoutError: retry budget exhausted",
+            True,
+        ),
+        ('x = 1\nraise MemoryError("custom")', 'raise MemoryError("custom")', "MemoryError: custom", False),
+    ],
+    ids=["syntax", "runtime", "guest-timeout", "guest-memory-error"],
 )
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("monty")
@@ -370,12 +386,27 @@ async def test_sandbox_traceback(code: str, source: str, exception: str, printed
     assert ("\n\nPartial output:\nbefore\n" in result) == printed
 
 
+@pytest.mark.parametrize("prefix", ["", "print('before')\n"], ids=["no-stdout", "partial-stdout"])
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("monty")
+async def test_truncated_traceback_keeps_exception_summary(prefix: str) -> None:
+    """Preserve the exception line with and without a reservation for partial stdout."""
+    code = prefix + f"raise ValueError('guest diagnostic' + {'x' * 1500!r}[:0])"
+    result = _error(await PythonSandboxTools(max_output_bytes=1024).python_sandbox(code))
+    traceback, _, stdout = result.partition("\n\nPartial output:\n")
+    assert 'File "main.py"' in traceback
+    assert traceback.endswith("... (truncated)\nValueError: guest diagnostic")
+    assert stdout == ("before\n" if prefix else "")
+    assert len(result.encode("utf-8")) <= 1024
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("monty")
 async def test_excessive_prints_trip_collector_limit() -> None:
     """An over-cap print triggers a sandbox error instead of returning unbounded output."""
     result = _error(await PythonSandboxTools(max_output_bytes=1024).python_sandbox("print('x' * 2048)"))
-    assert "MemoryError" in result
+    assert result.startswith("MemoryError:")
+    assert "Traceback" not in result
     assert len(result.encode("utf-8")) <= 1024
 
 
@@ -399,6 +430,51 @@ async def test_combined_output_is_capped_in_utf8_bytes(code: str) -> None:
     assert result.startswith("prefix\nResult: ")
     assert result.endswith("... (truncated)")
     assert 1019 <= len(result.encode("utf-8")) <= 1024
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("monty")
+async def test_stdout_and_result_can_fit_the_budget_exactly() -> None:
+    """The final newline already in stdout separates it from the result label."""
+    result = await PythonSandboxTools(max_output_bytes=1024).python_sandbox("print('x' * 1013)\n42")
+    assert result == "x" * 1013 + "\nResult: 42"
+
+
+@pytest.mark.parametrize(
+    ("expression", "expected_stdout_chars", "expected_value"),
+    [("42", 499, "42"), ("'x' * 1000", 246, "x" * 493 + "... (truncated)")],
+    ids=["small-result", "large-result"],
+)
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("monty")
+async def test_result_keeps_its_share_when_stdout_is_large(
+    expression: str,
+    expected_stdout_chars: int,
+    expected_value: str,
+) -> None:
+    """Collected stdout below its own cap does not push the result out of the combined budget."""
+    result = await PythonSandboxTools(max_output_bytes=1024).python_sandbox(f"print('é' * 511)\n{expression}")
+    assert isinstance(result, str)
+    stdout, value = result.split("\nResult: ")
+    assert stdout == "é" * expected_stdout_chars + "... (truncated)"
+    assert value == expected_value
+
+
+@pytest.mark.parametrize("limit", range(15))
+def test_sandbox_output_fits_tiny_byte_limits(limit: int) -> None:
+    """Neither a label nor a truncation marker can overflow a tiny UTF-8 budget."""
+    assert len(monty_runtime.bounded_sandbox_text(("🙂" * 16,), limit).encode("utf-8")) <= limit
+    for stdout, truncated in (("🙂", False), ("🙂\n", False), ("🙂\n", True)):
+        result = monty_runtime.format_sandbox_output(stdout, "é", limit, stdout_truncated=truncated)
+        assert len(result.encode("utf-8")) <= limit
+
+
+@pytest.mark.parametrize("stdout", ["prefix", "prefix\n"], ids=["no-newline", "trailing-newline"])
+def test_sandbox_output_marks_already_truncated_stdout(stdout: str) -> None:
+    """Mark lost prints even if the supplied prefix leaves plenty of room for the result."""
+    assert monty_runtime.format_sandbox_output(stdout, 42, 128, stdout_truncated=True) == (
+        f"{stdout}... (truncated)\nResult: 42"
+    )
 
 
 @pytest.mark.parametrize(

@@ -24,6 +24,7 @@ from mindroom.delivery_replay import DeliveryReplayStore
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.integrations import _SLACK_INTEGRATION
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
+from mindroom.matrix.provenance import OutboundProvenance, stamped
 from mindroom.matrix.state import MatrixState
 from mindroom.reactive_triggers import dispatch as reactive_dispatch
 from mindroom.reactive_triggers.models import ExternalEventSourceSpec, ReactiveTriggerRecord, TriggerTargetSpec
@@ -37,9 +38,9 @@ from mindroom.slack.event_source import SLACK_EVENT_SOURCE_ID, SlackEventSource
 from mindroom.slack.integration import bound_slack_runtime
 from mindroom.slack.oauth import slack_oauth_provider
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_target
-from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.matrix_state_helpers import save_matrix_state
 from tests.oauth_test_utils import publish_oauth_credentials
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.slack.room_state import room_state_client
 
 if TYPE_CHECKING:
@@ -153,16 +154,19 @@ class FakeMatrix:
         room_id: str,
         content: dict[str, Any],
         *,
+        provenance: OutboundProvenance,
+        message_type: str = "m.room.message",
         transaction_id: str | None = None,
     ) -> DeliveredMatrixEvent | None:
         """Record one Matrix send, or fail it."""
-        del client, transaction_id
+        del client, transaction_id, message_type
         self.started.set()
         if self.gate is not None:
             await self.gate.wait()
         if self.fail:
             self.fail -= 1
             return None
+        content = stamped(content, provenance)
         self.sent.append((room_id, content))
         return DeliveredMatrixEvent(event_id=f"$sent{len(self.sent)}", content_sent=content)
 
@@ -277,7 +281,7 @@ class Harness:
 
     async def drain_triggers(self) -> None:
         """Drain queued reactive trigger firings through ReactiveTriggerService."""
-        await self.reactive_triggers.drain_due_firings_once()
+        await self.reactive_triggers._drain_due_firings_once()
 
     async def deliver(
         self,

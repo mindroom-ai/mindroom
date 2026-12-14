@@ -9,7 +9,6 @@ from typing import Literal, NotRequired, TypedDict, TypeGuard, cast
 
 __all__ = [
     "MODEL_SELECTION_CONTENT_KEY",
-    "MODEL_SELECTION_RESULT_CONTENT_KEY",
     "THREAD_MODEL_CONTENT_KEY",
     "CommandResultContent",
     "ModelSelectionRequest",
@@ -25,7 +24,7 @@ __all__ = [
 ]
 
 MODEL_SELECTION_CONTENT_KEY = "io.mindroom.model_selection"
-MODEL_SELECTION_RESULT_CONTENT_KEY = "io.mindroom.model_selection_result"
+_MODEL_SELECTION_RESULT_CONTENT_KEY = "io.mindroom.model_selection_result"
 
 THREAD_MODEL_CONTENT_KEY = "io.mindroom.thread_model"
 
@@ -173,7 +172,7 @@ def model_selection_result(
         result["override"] = request.model if request.operation == "set" else None
     else:
         result["error"] = error
-    return {MODEL_SELECTION_RESULT_CONTENT_KEY: result}
+    return {_MODEL_SELECTION_RESULT_CONTENT_KEY: result}
 
 
 def freeze_command_result_content(raw: object) -> CommandResultContent | None:
@@ -181,7 +180,7 @@ def freeze_command_result_content(raw: object) -> CommandResultContent | None:
     if not isinstance(raw, Mapping):
         return None
     raw = cast("Mapping[str, object]", raw)
-    result = raw.get(MODEL_SELECTION_RESULT_CONTENT_KEY)
+    result = raw.get(_MODEL_SELECTION_RESULT_CONTENT_KEY)
     if not isinstance(result, Mapping):
         return None
     result = cast("Mapping[str, object]", result)
@@ -202,7 +201,7 @@ def freeze_command_result_content(raw: object) -> CommandResultContent | None:
         key: value for key, value in result.items() if key in allowed and (value is None or type(value) in (str, int))
     }
     return MappingProxyType(
-        {MODEL_SELECTION_RESULT_CONTENT_KEY: MappingProxyType(cast("dict[str, str | int | None]", copied))},
+        {_MODEL_SELECTION_RESULT_CONTENT_KEY: MappingProxyType(cast("dict[str, str | int | None]", copied))},
     )
 
 

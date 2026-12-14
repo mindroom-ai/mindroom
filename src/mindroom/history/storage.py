@@ -12,7 +12,7 @@ agent's scope, read or write summary rows directly:
   between the runs by ``seq``; replay is the scope's latest summary row and the
   runs it does not cover, and ``session.summary`` is derived from that row on read
 - the database owner's history state under ``MINDROOM_HISTORY_METADATA_KEY``: whether its next run
-  compacts first and which tool outputs replay as placeholders
+  compacts first, which tool outputs replay as placeholders, and any idle compaction waiting to be shown
 
 Nothing else the summary rows already know is stored: the event ids compacted
 history represents are derived from them when seen ids are read. A metadata change
@@ -28,10 +28,10 @@ summary covered to replay (see ``tests/test_compaction_fuzz.py`` for the invaria
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from datetime import UTC, datetime
+from enum import Enum
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.history.run_visibility import replays_in_scope, run_in_scope
@@ -42,21 +42,44 @@ from mindroom.history.types import (
     history_scope_state_from_metadata,
     owner_scope,
     replayed_summary_text,
-    with_force_compaction,  # noqa: F401 - re-export the metadata helper
     with_force_compaction_flag,
+    with_pending_idle_compaction,
     with_pruned_tool_outputs,
 )
 from mindroom.session_storage import summary_rows
+from mindroom.session_storage.codec import seen_event_ids, source_event_ids
 from mindroom.session_storage.lanes import run_session_storage_operation
-from mindroom.session_storage.store import ConversationStore, save_compaction_usage, seen_event_ids, source_event_ids
+from mindroom.session_storage.store import ConversationStore, save_compaction_usage
 from mindroom.session_storage.types import ConversationSession
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 
+    from mindroom.history.types import PendingIdleCompaction
     from mindroom.llm.provider import ModelIdentity
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.llm.usage import MessageMetrics, ProviderCall
+    from mindroom.session_storage.summary_rows import Fold, FoldBasis, StoredPrefixProof
+
+__all__ = [
+    "append_compaction_chunk",
+    "append_fold",
+    "has_queued_force_compaction",
+    "latest_summary_row_id",
+    "new_scope_session",
+    "persist_native_after_checkpoint",
+    "read_chunk_basis",
+    "read_fold_basis",
+    "read_scope_seen_event_ids",
+    "read_scope_state",
+    "record_summary_usage",
+    "remove_history_of_redacted_events",
+    "remove_runs_answering",
+    "run_folded_tool_call_ids",
+    "set_force_compaction",
+    "set_pending_idle_compaction",
+    "update_pruned_tool_outputs",
+]
 
 
 async def record_summary_usage(
@@ -81,6 +104,7 @@ async def record_summary_usage(
             initial_session=initial_session,
             provider_calls=provider_calls,
         ),
+        session_id=session_id,
     )
 
 
@@ -223,7 +247,7 @@ async def remove_history_of_redacted_events(
                 event_id=event_id,
                 legacy_source_event_id=redacted[event_id],
             )
-            if await run_session_storage_operation(lambda: storage, removal):
+            if await run_session_storage_operation(lambda: storage, removal, session_id=session.session_id):
                 newly_removed.append(event_id)
         if not newly_removed:
             return removed_event_ids
@@ -252,22 +276,73 @@ def _legacy_summary_may_contain(
     return event_id in legacy_event_ids or legacy_source_event_id in legacy_event_ids
 
 
+class _Unset(Enum):
+    VALUE = "unset"
+
+
+_UNSET: Final = _Unset.VALUE
+
+
 def set_force_compaction(
     storage: ConversationStore,
     *,
     session: ConversationSession,
     forced: bool,
+    focus: str | None = None,
+    intent_id: str | None = None,
+    expected_intent_id: str | None | _Unset = _UNSET,
+    expected_focus: str | None | _Unset = _UNSET,
 ) -> None:
     """Store whether the next run of the scope owning ``session`` compacts first.
 
-    The flag changes in the metadata the stored row holds, which writes nothing when the flag already reads
-    ``forced``, and ``session`` then holds that metadata.
+    The request, its optional focus, and its optional intent id change together in the stored row, and ``session``
+    holds that metadata. When clearing (``forced=False``), passing ``expected_intent_id`` (including ``None`` for a
+    legacy request lacking an intent id) or ``expected_focus`` performs a compare-and-clear so a newer queued request
+    is preserved.
     """
+    target_focus = focus if forced else None
+    target_intent_id = intent_id if forced else None
 
     def change(metadata: dict[str, Any] | None) -> dict[str, Any] | None:
-        if history_scope_state_from_metadata(metadata).force_compact_before_next_run == forced:
+        state = history_scope_state_from_metadata(metadata)
+        if not forced:
+            if not state.force_compact_before_next_run:
+                return metadata
+            if expected_intent_id is not _UNSET and state.compaction_intent_id != expected_intent_id:
+                return metadata
+            if expected_focus is not _UNSET and state.compaction_focus != expected_focus:
+                return metadata
+        elif (
+            state.force_compact_before_next_run
+            and state.compaction_focus == target_focus
+            and state.compaction_intent_id == target_intent_id
+        ):
             return metadata
-        return with_force_compaction_flag(metadata, forced=forced)
+        return with_force_compaction_flag(
+            metadata,
+            forced=forced,
+            focus=target_focus,
+            intent_id=target_intent_id,
+        )
+
+    storage.update_metadata(session, change)
+
+
+def set_pending_idle_compaction(
+    storage: ConversationStore,
+    *,
+    session: ConversationSession,
+    pending: PendingIdleCompaction | None,
+    expected_id: str | None = None,
+) -> None:
+    """Store or clear the pending entry, matching ``expected_id`` when given."""
+
+    def change(metadata: dict[str, Any] | None) -> dict[str, Any] | None:
+        if expected_id is not None:
+            current = history_scope_state_from_metadata(metadata).pending_idle_compaction
+            if current is None or current.id != expected_id:
+                return metadata
+        return with_pending_idle_compaction(metadata, pending)
 
     storage.update_metadata(session, change)
 
@@ -301,93 +376,74 @@ def _latest_summary_row(storage: ConversationStore, session: ConversationSession
     return latest.id, replayed_summary_text(latest.summary)
 
 
-@dataclass(frozen=True)
-class ChunkBasis:
-    """What one compaction chunk's summary is built on: the latest summary row and the candidate runs, as read."""
-
-    based_on: int | None
-    covered: tuple[summary_rows.CoveredRun, ...]
+def latest_summary_row_id(storage: ConversationStore, session: ConversationSession) -> int | None:
+    """Return the current summary row id for the session's owner."""
+    return _latest_summary_row(storage, session)[0]
 
 
 def read_chunk_basis(
     storage: ConversationStore,
     session: ConversationSession,
-    run_ids: Sequence[str],
+    runs: Sequence[AnyRunRecord],
     *,
     previous_summary: str | None,
-) -> ChunkBasis | None:
-    """Read what a chunk folding some of ``run_ids`` after ``previous_summary`` builds on, before its summary call.
-
-    The chunk summarizes the session as it was loaded, so this returns ``None`` when its owner scope's stored history
-    has changed since: the latest row's text is not ``previous_summary``, or a candidate run is gone or hidden.
-    """
-    based_on, latest_summary = _latest_summary_row(storage, session)
-    covered = tuple(summary_rows.covered_runs(storage, session_id=session.session_id, run_ids=run_ids))
-    if latest_summary != previous_summary or {run.run_id for run in covered if run.visible} != set(run_ids):
-        return None
-    return ChunkBasis(based_on=based_on, covered=covered)
+    require_unmodified_tail: bool = False,
+) -> StoredPrefixProof | None:
+    """Read an atomic stored-prefix proof for ``runs`` after ``previous_summary``, before its summary call."""
+    return summary_rows.read_prefix_proof(
+        storage,
+        session=session,
+        runs=runs,
+        previous_summary=previous_summary,
+        require_unmodified_tail=require_unmodified_tail,
+    )
 
 
 def append_compaction_chunk(
     storage: ConversationStore,
     *,
     session: ConversationSession,
-    basis: ChunkBasis,
+    basis: StoredPrefixProof,
     included_run_ids: Collection[str],
     summary: str,
+    require_unmodified_tail: bool = False,
 ) -> bool:
-    """Durably append one compaction chunk's summary row to the scope owning ``session``, before the next chunk.
-
-    The append writes nothing when the scope's latest row, or a run the chunk folded,
-    changed since ``basis`` was read. ``session`` then holds the stored result.
-    Returns whether the row was appended.
-    """
+    """Durably append one compaction chunk's summary row to the scope owning ``session``, validating ``basis``."""
+    if require_unmodified_tail and basis.tail is None:
+        return False
     row_id = summary_rows.append_summary(
         storage,
         session_id=session.session_id,
         scope_key=owner_scope(session).key,
-        based_on=basis.based_on,
-        covered=[run for run in basis.covered if run.run_id in included_run_ids],
+        proof=basis.subset(included_run_ids, keep_tail_guard=require_unmodified_tail),
         summary=summary,
         session=session,
     )
     return row_id is not None
 
 
-@dataclass(frozen=True)
-class FoldBasis:
-    """What a mid-turn fold builds on: the scope's latest summary row and the stored runs after it, as read."""
-
-    based_on: int | None
-    summary: str | None
-    runs: tuple[AnyRunRecord, ...]
-    covered: tuple[summary_rows.CoveredRun, ...]
-    pruned_tool_outputs: dict[str, int]
+def persist_native_after_checkpoint(
+    storage: ConversationStore,
+    *,
+    session: ConversationSession,
+    basis: StoredPrefixProof,
+    runs: Sequence[AnyRunRecord],
+    checkpoint: dict[str, Any],
+) -> bool:
+    """Attach a post-answer checkpoint to the unchanged tail of the covered scope."""
+    assert basis.tail is not None
+    return summary_rows.attach_native_after_checkpoint(
+        storage,
+        session=session,
+        proof=basis,
+        runs=runs,
+        checkpoint=checkpoint,
+    )
 
 
 def read_fold_basis(storage: ConversationStore, session: ConversationSession) -> FoldBasis | None:
-    """Read the latest summary row of the scope owning ``session`` and the visible stored runs after it.
-
-    The stored log, not the running loop's own session, is authoritative for what earlier folds covered, so
-    the basis is read from it. A stored copy of the running run is paused or cancelled, so it never counts
-    as visible.
-    Returns ``None`` when the stored history changed between the reads.
-    """
-    based_on, latest_summary = _latest_summary_row(storage, session)
-    stored = storage.load_session(session.session_id)
-    scope = owner_scope(session)
-    runs = [run for run in (stored.runs if stored is not None else []) if replays_in_scope(run, scope)]
-    run_ids = [run.run_id for run in runs]
-    covered = tuple(summary_rows.covered_runs(storage, session_id=session.session_id, run_ids=run_ids))
-    if {run.run_id for run in covered if run.visible} != set(run_ids):
-        return None
-    return FoldBasis(
-        based_on=based_on,
-        summary=latest_summary,
-        runs=tuple(runs),
-        covered=covered,
-        pruned_tool_outputs=read_scope_state(stored).pruned_tool_output_map() if stored is not None else {},
-    )
+    """Atomically read the scope's latest summary row, visible stored runs, pruned map, and stored-prefix proof."""
+    return summary_rows.read_fold_basis(storage, session=session)
 
 
 def append_fold(
@@ -396,21 +452,20 @@ def append_fold(
     session: ConversationSession,
     basis: FoldBasis,
     summary: str,
-    fold: summary_rows.Fold,
+    fold: Fold,
 ) -> bool:
     """Append a mid-turn fold's summary row to the scope owning ``session`` and store what it took.
 
-    Nothing is written when its basis went stale or a cut removed its run. ``session``, the turn's own, then holds
-    what a fresh load does, so a request rebuilt from it within the turn, as a delegation continuation is, replays
-    only what the summary does not cover.
+    Nothing is written when its basis proof went stale (including in-place message rewrites) or a cut removed its run.
+    ``session``, the turn's own, then holds what a fresh load does, so a request rebuilt from it within the turn, as a
+    delegation continuation is, replays only what the summary does not cover.
     """
     scope = owner_scope(session)
     row_id = summary_rows.append_summary(
         storage,
         session_id=session.session_id,
         scope_key=scope.key,
-        based_on=basis.based_on,
-        covered=basis.covered,
+        proof=basis.proof,
         summary=summary,
         fold=fold,
         session=session,

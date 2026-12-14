@@ -12,29 +12,30 @@ from structlog.testing import capture_logs
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
-from mindroom.constants import ROUTE_EVENT_TYPE, RuntimePaths, resolve_runtime_paths
-from mindroom.final_delivery import StreamTransportOutcome
+from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE
 from mindroom.media_inputs import MediaInputs
+from mindroom.reply_presentation import Segment
+from mindroom.streaming import StreamCompletion
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import make_test_agent_bot, owned_matrix_login
-from tests.conftest import (
-    TEST_ACCESS_TOKEN,
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    drain_coalescing,
-    install_model_providers,
-    install_runtime_journal_support,
-    make_matrix_client_mock,
-    patch_response_runner_module,
-    runtime_paths_for,
-)
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import streamed_answer
 from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import (
+    TEST_ACCESS_TOKEN,
+    bind_runtime_paths,
+    make_matrix_client_mock,
+    runtime_paths_for,
+)
+from tests.support.common import TEST_PASSWORD
+from tests.support.turn_deps import install_runtime_journal_support
+from tests.support.turn_inputs import drain_coalescing
+from tests.support.turn_mocks import install_model_providers, patch_response_runner_module
 from tests.threading_helpers import seed_thread_history
 
 if TYPE_CHECKING:
@@ -168,13 +169,14 @@ async def test_agent_processes_direct_mention(  # noqa: PLR0915
                 should_use_streaming=AsyncMock(return_value=True),
             ),
         ):
-            transport = StreamTransportOutcome(
-                last_physical_stream_event_id="$response",
-                rendered_body="15% of 200 is 30",
-                visible_body_state="visible_body",
+            transport = StreamCompletion(
+                span=Segment(kind="answer", text="15% of 200 is 30"),
+                event_id="$response",
+                acknowledged_body="15% of 200 is 30",
+                acknowledged_visible_state="visible_body",
             )
 
-            async def consume_stream(*args: object, **_kwargs: object) -> StreamTransportOutcome:
+            async def consume_stream(*args: object, **_kwargs: object) -> StreamCompletion:
                 # The turn's stream starts the agent once the streamer reads it.
                 async for _chunk in cast("AsyncIterator[object]", args[4]):
                     pass
@@ -458,6 +460,7 @@ async def test_agent_responds_in_threads_based_on_participation(  # noqa: PLR091
         assert route_send.kwargs["content"][ROUTE_EVENT_TYPE] == {
             "entity": mock_calculator_agent.user_id,
             "event_ids": [message_event_2.event_id],
+            "has_media": False,
             "thread_id": thread_root_id,
         }
 

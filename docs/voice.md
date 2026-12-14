@@ -7,9 +7,8 @@ icon: lucide/mic
 This page covers Matrix voice messages sent to agents and teams: speech-to-text (STT) setup, transcript cleanup, what appears in the room, and what happens without STT.
 For live spoken conversations in Matrix calls, see [Voice Calls](voice-calls.md).
 
-<video controls playsinline preload="metadata" aria-label="A voice message becomes a reminder" style="width: 100%" poster="https://github.com/user-attachments/assets/5b7b4f52-ea23-415c-b2d5-50b3fbbb7bc1" data-poster-light="https://github.com/user-attachments/assets/5b7b4f52-ea23-415c-b2d5-50b3fbbb7bc1" data-poster-dark="https://github.com/user-attachments/assets/3fb56349-ad0f-435d-be4e-6c95860e7b9a">
-  <source src="https://github.com/user-attachments/assets/4c49c8f1-2b87-45a1-949a-b165d0e18c1a" type="video/mp4" media="(prefers-color-scheme: dark)">
-  <source src="https://github.com/user-attachments/assets/f91d0d7f-b8b0-4039-9fda-c7a9caed7534" type="video/mp4">
+<video controls playsinline preload="metadata" aria-label="A voice message is transcribed and becomes a scheduled reminder" style="width: 100%" poster="https://github.com/user-attachments/assets/97f79ac0-a8b4-457a-b492-a9c83aeee183">
+  <source src="https://github.com/user-attachments/assets/ccb003fd-520c-45ea-aa00-eef8db948fc1" type="video/mp4">
 </video>
 
 With voice enabled, MindRoom transcribes each voice message, cleans up the transcript, and handles it like a text message prefixed with `🎤`.
@@ -61,6 +60,7 @@ Without `api_key` or `credentials_service`, MindRoom sends a non-secret placehol
 | `voice.visible_router_echo` | `true` | Post the transcript of a voice message before the reply ("Voice Transcript" in the dashboard); see [Voice Message Processing](#voice-message-processing). |
 | `voice.stt.provider` | `openai` | `openai` or `openai_compatible`. |
 | `voice.stt.model` | `gpt-transcribe` | STT model name. |
+| `voice.stt.tags` | `[]` | List of [AI policy tags](ai-policy.md#tagging-destinations) for this speech service. |
 | `voice.stt.host` | none | Service root or `/v1` base URL; must be an HTTP(S) URL. Required for `openai_compatible`. |
 | `voice.stt.api_key` | none | Inline API key. |
 | `voice.stt.credentials_service` | `openai` for `provider: openai`, otherwise none | Named credential service holding the API key. |
@@ -101,7 +101,7 @@ The `voice.intelligence.model` cleans up each raw transcript before dispatch:
 - Spoken text is never rewritten into `!command` syntax.
 - Light speech-recognition errors are corrected.
 
-If cleanup fails or times out, MindRoom uses the raw transcript.
+If cleanup fails, times out, or is blocked by [AI policy or the room's responder trust zones](ai-policy.md#agent-trust-zones-allow_ai_tags), MindRoom uses the raw transcript.
 Choose a faster or stronger model in `voice.intelligence.model` to trade cleanup speed against accuracy.
 
 ## Voice Fallback (No STT Available)
@@ -110,16 +110,22 @@ When voice is disabled, STT is unavailable, or transcription fails, the voice me
 The audio is registered as an attachment, so responders with audio-capable models receive it directly and tool-using responders can fetch it with the `attachments` tool.
 Attachment IDs follow the context-scoping rules in [File & Video Attachments](attachments.md).
 If the audio cannot be downloaded from Matrix, the fallback text is dispatched without an attachment.
+When voice is enabled but [AI policy or the room's responder trust zones](ai-policy.md#agent-trust-zones-allow_ai_tags) block `voice.stt` for the sender, MindRoom does not download the audio or use the raw-audio fallback.
+It posts a Matrix notice where it can reply.
 
 Without a transcript, routing has little text to work with, so use explicit `@mentions` or reply in an existing thread in rooms with several responders.
 
 ## Streaming Composer Dictation
 
 Clients with a Matrix client session can dictate directly into the message composer using the same `voice.stt` backend.
-Dictation is enabled whenever `voice.dictation` is `true`, or when `voice.dictation` is unset and `voice.enabled` is `true`, provided `voice.stt` resolves an endpoint and credential.
+Dictation is configured when `voice.dictation` is `true`, or when `voice.dictation` is unset and `voice.enabled` is `true`.
+Unlike inbound voice messages, dictation uses only the [instance-wide AI policy](ai-policy.md#instance-policy-ai_policy), not the room's responder trust zones.
 
-- `GET /api/dictation/v1/status` (optional `?room_id=...`): returns `{"enabled": true, "maxSegmentSeconds": 30, "maxSegmentBytes": 1000000}` for authorized users, or `404` when dictation or STT is unavailable.
+- `GET /api/dictation/v1/status` (optional `?room_id=...`): returns `{"enabled": true, "maxSegmentSeconds": 30, "maxSegmentBytes": 1000000}` for authorized users when STT is available.
+  If AI policy blocks `voice.stt`, it returns the same limits with `"enabled": false`.
+  It returns `404` when dictation is off, or when policy permits `voice.stt` but STT credentials are unavailable.
 - `POST /api/dictation/v1/transcribe` (optional `?room_id=...`): accepts `multipart/form-data` with `audio` (16 kHz mono 16-bit PCM WAV, up to 30 seconds and 1,000,000 bytes) and optional `prompt` and `language`, returning `{"text": "...", "seconds": ...}`.
+  If AI policy blocks `voice.stt`, it returns `403` without reading the request body.
 
 MindRoom itself keeps dictation audio strictly in memory and never writes audio or transcripts to disk or logs (if you run behind a reverse proxy such as nginx and require zero proxy-side buffering, disable request buffering, e.g. `proxy_request_buffering off;`).
 Provider token usage is recorded under `voice_dictation` in [usage](usage.md#token-usage).

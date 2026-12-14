@@ -17,14 +17,17 @@ from structlog.testing import capture_logs
 
 import mindroom.custom_tools.chat_ui as chat_ui_module
 import mindroom.tools  # noqa: F401
+from mindroom.constants import HOOK_SOURCE_KEY, TURN_RESTRICTIONS_KEY
 from mindroom.custom_tools.chat_ui import ChatUITools, show_computer_once
-from mindroom.event_journal import EventClass, EventKind
+from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
+from mindroom.matrix.large_messages import EDIT_MESSAGE_SIZE_LIMIT
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.toolkits import toolkit_function_names
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
 from tests.agent_tool_helpers import toolkit_offers
 from tests.chat_ui_contract_fixture import (
     REQUESTER_ID,
@@ -1206,6 +1209,49 @@ async def test_canvas_update_edits_the_agents_own_canvas_in_place(tmp_path: Path
 
 
 @pytest.mark.asyncio
+async def test_chat_ui_posts_and_canvas_edits_carry_derived_turn_restrictions(tmp_path: Path) -> None:
+    """A new UI action and both halves of a canvas edit carry denials, not the calling turn's PR scope."""
+    context = _context(tmp_path, event_id="$canvas")
+    scope = GitHubPRScope("github", context.requester_id, context.agent_name, ROOM_ID, THREAD_ID, "1" * 64)
+    restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope)
+    context = replace(context, turn_restrictions=restrictions)
+    tool = ChatUITools(enable_show_canvas=True)
+    with tool_runtime_context(context):
+        assert json.loads(await tool.show_canvas(title="Plans", html="<p>1</p>"))["status"] == "ok"
+    posted = _sent_content(context)
+    assert posted[TURN_RESTRICTIONS_KEY] == restrictions.derived().to_dict()
+    _serve_event(context, _canvas_source(context, content=posted))
+    context.client.room_send.return_value = nio.RoomSendResponse("$edit", ROOM_ID)
+
+    assert (await _update(context))["status"] == "ok"
+    edit = _sent_content(context)
+    replacement = edit["m.new_content"]
+    assert isinstance(replacement, dict)
+    assert edit[TURN_RESTRICTIONS_KEY] == replacement[TURN_RESTRICTIONS_KEY] == posted[TURN_RESTRICTIONS_KEY]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True], ids=["typed", "legacy"])
+async def test_canvas_update_keeps_original_denials_in_an_unrestricted_turn(tmp_path: Path, *, legacy: bool) -> None:
+    """Reusing the original title must not clear its denials or copy its GitHub exception."""
+    context = _context(tmp_path)
+    scope = GitHubPRScope("gh", context.requester_id, context.agent_name, ROOM_ID, THREAD_ID, "1" * 64)
+    policy = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope)
+    original = {HOOK_SOURCE_KEY: "event_source:github:gh"} if legacy else {TURN_RESTRICTIONS_KEY: policy.to_dict()}
+    _serve_event(context, _canvas_source(context, content=original))
+    context.client.room_send.return_value = nio.RoomSendResponse("$edit", ROOM_ID)
+
+    with tool_runtime_context(context):
+        result = json.loads(await ChatUITools().show_canvas(html="<p>2</p>", canvas_event_id="$canvas"))
+
+    assert result["status"] == "ok"
+    edit = _sent_content(context)
+    replacement = edit["m.new_content"]
+    assert replacement["body"] == CANVAS_BODY
+    assert edit[TURN_RESTRICTIONS_KEY] == replacement[TURN_RESTRICTIONS_KEY] == policy.derived().to_dict()
+
+
+@pytest.mark.asyncio
 async def test_canvas_update_without_a_title_keeps_the_first_title(tmp_path: Path) -> None:
     """An update may omit the title; a new canvas may not."""
     context = _context(tmp_path)
@@ -1642,7 +1688,7 @@ async def test_canvas_page_size_probe_counts_presentation_fields(
 
     def measure(content: dict[str, object]) -> int:
         probes.append(content)
-        return chat_ui_module.EDIT_MESSAGE_SIZE_LIMIT + 1
+        return EDIT_MESSAGE_SIZE_LIMIT + 1
 
     monkeypatch.setattr(chat_ui_module, "calculate_event_size", measure)
     with tool_runtime_context(context):

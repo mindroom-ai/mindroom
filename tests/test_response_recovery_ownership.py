@@ -16,10 +16,11 @@ from mindroom.bot_runtime_view import RunPhase
 from mindroom.conversation_resolver import MessageContext
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_source import EDIT_SOURCE_KIND
-from mindroom.event_journal import DeliveryStage, EventClass, EventKind, InboundEvent
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.replies import PreparedReplyRow, ReplyRowRequest
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.message_target import MessageTarget
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_scope import ReplyRuntime
 from mindroom.reply_turn.inbox import InboxResponses
 from mindroom.response_payload_preparation import DispatchPayloadInputs
@@ -27,13 +28,6 @@ from mindroom.response_sources import ResponseSources
 from mindroom.turn_policy import PreparedDispatch, ResponseAction
 from mindroom.turn_record import RevisionSnapshotChangedError, TurnRecord
 from mindroom.visible_response_reconciliation import VisibleResponseReconciler
-from tests.conftest import (
-    make_ingress_facts,
-    make_visible_message,
-    patch_response_runner_module,
-    unwrap_extracted_collaborator,
-    update_turn_owner_deps,
-)
 from tests.journal_helpers import admit_dispatch_event
 from tests.matrix_room_events import (
     BOT_USER_ID,
@@ -41,6 +35,9 @@ from tests.matrix_room_events import (
 from tests.reply_span_helpers import no_reply_jobs
 from tests.reply_turn_helpers import runner_for
 from tests.response_runner_helpers import _bot, _envelope, _noop_typing
+from tests.support.turn_deps import unwrap_extracted_collaborator, update_turn_owner_deps
+from tests.support.turn_inputs import make_ingress_facts
+from tests.support.turn_mocks import make_visible_message, patch_response_runner_module
 from tests.test_edit_regenerator import _edit_event, _harness, _turn_record
 from tests.test_orderly_shutdown_recovery import _dispatcher
 from tests.test_response_delivery_gateway import TestTurnDeliveryGoesThroughTheOutbox as _DeliveryTestHooks
@@ -54,7 +51,7 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
     from mindroom.delivery_gateway import DeliveryGateway
-    from mindroom.event_journal import EventJournalStore, PrincipalStore
+    from mindroom.event_journal.store import EventJournalStore, PrincipalStore
     from mindroom.response_runner import ResponseRunner
 
 pytestmark = pytest.mark.asyncio

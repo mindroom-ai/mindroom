@@ -19,6 +19,8 @@ if TYPE_CHECKING:
 
     import httpx
 
+__all__ = ["MAX_FILE_BYTES", "SlackFileError", "fetch_file", "save_download", "share_file"]
+
 # Downloads and uploads alike.
 MAX_FILE_BYTES = 50 * 1024 * 1024
 _DOWNLOAD_DIR = "slack-downloads"

@@ -3,31 +3,40 @@
 from __future__ import annotations
 
 import json
-import sqlite3
-from contextlib import closing
+import re
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from mindroom import constants
+from mindroom import run_metadata_keys
 from mindroom.history.mid_turn_compaction import _folded_calls
-from mindroom.history.storage import read_chunk_basis
+from mindroom.history.storage import (
+    append_compaction_chunk,
+    append_fold,
+    read_chunk_basis,
+    read_fold_basis,
+    set_force_compaction,
+)
 from mindroom.history.types import HistoryScope
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.session_storage import summary_rows
-from mindroom.session_storage.agent_storage import create_agent_state_storage
-from mindroom.session_storage.store import watch_session_row
-from mindroom.session_storage.summary_rows import CoveredRun, Fold
+from mindroom.session_storage.agent_storage import create_state_storage, state_store_key
+from mindroom.session_storage.dialect import array, relation, stamp, table
+from mindroom.session_storage.dialect import scope as store_scope
+from mindroom.session_storage.redaction import RedactionBasis, read_redaction_basis
+from mindroom.session_storage.store import ConversationStore, watch_session_row
+from mindroom.session_storage.summary_rows import Fold, StoredPrefixProof, _CoveredRun
 from mindroom.session_storage.types import ConversationSession
-from tests.conftest import delete_runs, seed_session_row
+from tests.support.sessions import delete_runs, seed_session_row
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
 
+    from mindroom.config.database import ResolvedStoreDatabase
     from mindroom.llm.runs import AnyRunRecord
-    from mindroom.session_storage.store import ConversationStore, SaveOutcome
+    from mindroom.session_storage.store import SaveOutcome
     from mindroom.session_storage.types import SessionKind
 
 _AGENT = "agent:code"
@@ -57,9 +66,9 @@ def _run(
         status=status,
         messages=list(messages) if messages is not None else [Message(role="user", content=f"question {run_id}")],
         metadata={
-            constants.MATRIX_EVENT_ID_METADATA_KEY: f"${run_id}",
-            constants.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [f"${run_id}", *answered],
-            constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: [f"${run_id}", *seen],
+            run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: f"${run_id}",
+            run_metadata_keys.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [f"${run_id}", *answered],
+            run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: [f"${run_id}", *seen],
         },
     )
 
@@ -70,7 +79,7 @@ def _team_run(run_id: str, status: RunStatus = RunStatus.completed, **fields: An
         team_id="crew",
         session_id="s1",
         status=status,
-        metadata={constants.MATRIX_EVENT_ID_METADATA_KEY: f"${run_id}"},
+        metadata={run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: f"${run_id}"},
         **fields,
     )
 
@@ -84,19 +93,32 @@ def _latest_id(store: ConversationStore, scope_key: str = _AGENT) -> int | None:
     return latest.id if latest is not None else None
 
 
+def _covered_runs(store: ConversationStore, *, session_id: str, run_ids: Sequence[str]) -> list[_CoveredRun]:
+    with store.transaction(write=False) as connection:
+        return summary_rows._select_covered_runs(
+            connection,
+            store.names,
+            session_id=session_id,
+            run_ids=run_ids,
+            snapshots={},
+        )
+
+
 def _chunk(store: ConversationStore, run_ids: list[str], summary: str, scope_key: str = _AGENT) -> int | None:
     """Append a pre-reply compaction chunk folding ``run_ids`` onto the latest row, as compaction commits one."""
     return summary_rows.append_summary(
         store,
         session_id="s1",
         scope_key=scope_key,
-        based_on=_latest_id(store, scope_key),
-        covered=summary_rows.covered_runs(store, session_id="s1", run_ids=run_ids),
+        proof=StoredPrefixProof(
+            based_on=_latest_id(store, scope_key),
+            covered=tuple(_covered_runs(store, session_id="s1", run_ids=run_ids)),
+        ),
         summary=summary,
     )
 
 
-def _basis(store: ConversationStore, scope_key: str) -> tuple[int | None, list[CoveredRun]]:
+def _basis(store: ConversationStore, scope_key: str) -> tuple[int | None, list[_CoveredRun]]:
     """Read a fold's basis: the latest row and the visible top-level runs a load returns after it."""
     loaded = store.load_session("s1")
     run_ids = [
@@ -104,7 +126,7 @@ def _basis(store: ConversationStore, scope_key: str) -> tuple[int | None, list[C
         for run in (loaded.runs if loaded is not None else [])
         if run.parent_run_id is None and run.status not in _NON_VISIBLE
     ]
-    return _latest_id(store, scope_key), summary_rows.covered_runs(store, session_id="s1", run_ids=run_ids)
+    return _latest_id(store, scope_key), _covered_runs(store, session_id="s1", run_ids=run_ids)
 
 
 def _fold(
@@ -114,7 +136,7 @@ def _fold(
     *,
     folded: Sequence[Message] = (),
     members: Sequence[str] = (),
-    basis: tuple[int | None, list[CoveredRun]] | None = None,
+    basis: tuple[int | None, list[_CoveredRun]] | None = None,
 ) -> int | None:
     """Fold the stored runs a load replays and part of the running ``run``, as a mid-turn fold commits."""
     scope_key = _TEAM if isinstance(run, TeamRunRecord) else _AGENT
@@ -123,23 +145,44 @@ def _fold(
         store,
         session_id="s1",
         scope_key=scope_key,
-        based_on=based_on,
-        covered=covered,
+        proof=StoredPrefixProof(based_on=based_on, covered=tuple(covered)),
         summary=summary,
         fold=Fold(run=run, messages=tuple(folded), member_run_ids=frozenset(members)),
         initial_session=_session("team" if scope_key == _TEAM else "agent"),
     )
 
 
+@pytest.fixture
+def store(tmp_path: Path, conversation_database: ResolvedStoreDatabase) -> ConversationStore:
+    """Open an agent's conversation store on the backend under test."""
+    return _open(tmp_path, conversation_database, HistoryScope(kind="agent", scope_id="code"))
+
+
+@pytest.fixture
+def team_store(tmp_path: Path, conversation_database: ResolvedStoreDatabase) -> ConversationStore:
+    """Open a distinct team store with the same table vocabulary."""
+    return _open(tmp_path / "team", conversation_database, HistoryScope(kind="team", scope_id="crew"))
+
+
+def _open(path: Path, database: ResolvedStoreDatabase, owner: HistoryScope) -> ConversationStore:
+    if database.backend == "sqlite":
+        return create_state_storage("code", path, owner)
+    return ConversationStore.from_database(path / "sessions" / "code.db", database, state_store_key("code", owner))
+
+
 def _query(store: ConversationStore, sql: str, *parameters: object) -> list[tuple[Any, ...]]:
-    with closing(sqlite3.connect(store.path)) as connection:
-        return connection.execute(sql, parameters).fetchall()
+    with store.transaction(write=False) as connection:
+        query = re.sub(r"\bcode_sessions_log_\w+\b", lambda m: relation(connection, m[0]), sql)
+        return connection.execute(query, parameters).fetchall()
 
 
-def _execute(store: ConversationStore, sql: str, *parameters: object) -> None:
-    with closing(sqlite3.connect(store.path)) as connection, connection:
-        connection.execute("PRAGMA foreign_keys = ON")
-        connection.execute(sql, parameters)
+def _seed_removed(store: ConversationStore, session_id: str, run_id: str) -> None:
+    with store.transaction(write=True, session_id=session_id) as connection:
+        column, value = stamp(connection)
+        connection.execute(
+            f"INSERT INTO {table(connection, store.names.log_removed)} ({column}session_id, run_id) VALUES ({value}?, ?)",  # noqa: S608
+            (session_id, run_id),
+        )
 
 
 def _log(store: ConversationStore, scope_key: str = _AGENT) -> list[str]:
@@ -211,15 +254,19 @@ def _removed(store: ConversationStore) -> set[str]:
 def _seed_legacy_row(store: ConversationStore, summary: str, event_ids: Sequence[str]) -> None:
     """Store a legacy summary row as a conversion adopts one, sorting before every run."""
     seed_session_row(store, _session())
-    _execute(
-        store,
-        "INSERT INTO code_sessions_log_summaries (session_id, scope_key, through, summary, legacy, event_ids, "
-        "seen_event_ids, created_at) VALUES ('s1', ?, 0, ?, 1, ?, ?, 1700000000)",
-        _AGENT,
-        summary,
-        json.dumps(list(event_ids)),
-        json.dumps(list(event_ids)),
-    )
+    with store.transaction(write=True, session_id="s1") as connection:
+        column, value = stamp(connection)
+        encoded = array(connection, event_ids)
+        connection.execute(
+            f"INSERT INTO {table(connection, store.names.log_summaries)} ({column}session_id, scope_key, through, "  # noqa: S608
+            "summary, legacy, event_ids, seen_event_ids, created_at) "
+            f"VALUES ({value}'s1', ?, 0, ?, ?, ?, ?, 1700000000)",
+            (_AGENT, summary, True, encoded, encoded),
+        )
+
+
+def _ids(raw: str | list[str] | None) -> set[str]:
+    return set(json.loads(raw) if isinstance(raw, str) else raw or [])
 
 
 def _call(call_id: str) -> Message:
@@ -233,17 +280,15 @@ def _result(call_id: str) -> Message:
 # --- Loads ---------------------------------------------------------------------------------------
 
 
-def test_fresh_storage_has_summary_tables(store: ConversationStore, tmp_path: Path) -> None:
+def test_fresh_storage_has_summary_tables(store: ConversationStore) -> None:
     """Every conversation database opens with the summary-row and removed-run tables, which cascade from the session row."""
     _save(store, _run("r0"))
     assert _chunk(store, ["r0"], "earlier") is not None
-    _execute(store, "INSERT INTO code_sessions_log_removed (session_id, run_id) VALUES ('s1', 'gone')")
-
-    _execute(store, "DELETE FROM code_sessions WHERE session_id = 's1'")
-    create_agent_state_storage("code", tmp_path)
-
-    tables = {name for (name,) in _query(store, "SELECT name FROM sqlite_master WHERE type = 'table'")}
-    assert {"code_sessions_log_summaries", "code_sessions_log_removed"} <= tables
+    _seed_removed(store, "s1", "gone")
+    with store.transaction(write=True, session_id="s1") as connection:
+        connection.execute(
+            f"DELETE FROM {table(connection, store.names.sessions)} WHERE {store_scope(connection)}session_id = 's1'",  # noqa: S608
+        )
     assert _query(store, "SELECT COUNT(*) FROM code_sessions_log_summaries") == [(0,)]
     assert _query(store, "SELECT COUNT(*) FROM code_sessions_log_removed") == [(0,)]
 
@@ -300,15 +345,15 @@ def test_covered_runs_read_seq_and_status_in_log_order(store: ConversationStore)
     """A basis reads where the runs sort and whether they replay, in ``seq`` order, and nothing of another session."""
     _save(store, _run("r0"), _run("p1", RunStatus.paused), _run("r2"))
 
-    covered = summary_rows.covered_runs(store, session_id="s1", run_ids=["r2", "p1", "r0", "missing"])
+    covered = _covered_runs(store, session_id="s1", run_ids=["r2", "p1", "r0", "missing"])
 
     assert covered == [
-        CoveredRun("r0", 1, RunStatus.completed.value),
-        CoveredRun("p1", 2, RunStatus.paused.value),
-        CoveredRun("r2", 3, RunStatus.completed.value),
+        _CoveredRun("r0", 1, RunStatus.completed.value),
+        _CoveredRun("p1", 2, RunStatus.paused.value),
+        _CoveredRun("r2", 3, RunStatus.completed.value),
     ]
     assert [run.visible for run in covered] == [True, False, True]
-    assert summary_rows.covered_runs(store, session_id="s2", run_ids=["r0"]) == []
+    assert _covered_runs(store, session_id="s2", run_ids=["r0"]) == []
 
 
 @pytest.mark.parametrize(
@@ -318,7 +363,7 @@ def test_covered_runs_read_seq_and_status_in_log_order(store: ConversationStore)
 def test_an_append_refuses_input_that_changed_since_it_was_read(store: ConversationStore, change: str) -> None:
     """A summary covers what its basis read; a newer row, a folded run, or a deleted or changed run voids it."""
     _save(store, _run("r0"), _run("r1"), _run("r2"))
-    covered = summary_rows.covered_runs(store, session_id="s1", run_ids=["r1"])
+    covered = _covered_runs(store, session_id="s1", run_ids=["r1"])
     based_on = None
     if change == "stale base":
         assert _chunk(store, ["r0"], "another response's chunk") is not None
@@ -340,8 +385,7 @@ def test_an_append_refuses_input_that_changed_since_it_was_read(store: Conversat
         store,
         session_id="s1",
         scope_key=_AGENT,
-        based_on=based_on,
-        covered=covered,
+        proof=StoredPrefixProof(based_on=based_on, covered=tuple(covered)),
         summary="stale",
     )
 
@@ -364,7 +408,7 @@ def test_a_chunk_refuses_history_that_changed_after_the_session_loaded(store: Co
     else:
         assert store.save_interrupted_record(_session(), _run("r2", RunStatus.cancelled)) == "written"
 
-    assert read_chunk_basis(store, session, ["r1", "r2", "r3"], previous_summary="S1") is None
+    assert read_chunk_basis(store, session, session.runs, previous_summary="S1") is None
 
 
 def test_a_chunk_builds_on_the_summary_it_loaded(store: ConversationStore) -> None:
@@ -373,7 +417,7 @@ def test_a_chunk_builds_on_the_summary_it_loaded(store: ConversationStore) -> No
     assert _chunk(store, ["r0"], "S1") is not None
     session = _loaded(store)
 
-    basis = read_chunk_basis(store, session, ["r1", "r2"], previous_summary="S1")
+    basis = read_chunk_basis(store, session, session.runs, previous_summary="S1")
 
     assert basis is not None
     assert [run.run_id for run in basis.covered] == ["r1", "r2"]
@@ -400,8 +444,8 @@ def test_the_fold_fence_checks_the_run_and_its_team_run_within_the_session(store
     """A fold whose running run or team run a cut removed writes nothing; another session's removed set does not fence."""
     seed_session_row(store, _session())
     seed_session_row(store, ConversationSession(session_id="s2", kind="agent", owner_id="code"))
-    _execute(store, "INSERT INTO code_sessions_log_removed (run_id, session_id) VALUES ('gone', 's1')")
-    _execute(store, "INSERT INTO code_sessions_log_removed (run_id, session_id) VALUES ('elsewhere', 's2')")
+    _seed_removed(store, "s1", "gone")
+    _seed_removed(store, "s2", "elsewhere")
 
     assert _fold(store, _run("gone"), "S") is None
     assert _fold(store, _run("member", parent="gone"), "S") is None
@@ -437,7 +481,7 @@ def test_a_rows_event_sets_come_from_the_stored_runs_and_the_fold(store: Convers
     """A reply linked during the summary call counts, and a fold's row adds its running run's events and keeps them."""
     _save(store, _run("r0", seen=["$context-r0"]), _run("r1"))
     basis = _basis(store, _AGENT)
-    reply = {constants.MATRIX_RESPONSE_EVENT_ID_METADATA_KEY: "$reply-r0"}
+    reply = {run_metadata_keys.MATRIX_RESPONSE_EVENT_ID_METADATA_KEY: "$reply-r0"}
     assert store.patch_run_metadata("s1", "r0", reply)
     live = _run("live", seen=["$context-live"], answered=["$coalesced-live"])
 
@@ -450,11 +494,11 @@ def test_a_rows_event_sets_come_from_the_stored_runs_and_the_fold(store: Convers
     )
     run_events = {"$r0", "$context-r0", "$reply-r0", "$r1"}
     live_seen = {"$live", "$context-live"}
-    assert set(json.loads(seen)) == run_events | live_seen
-    assert set(json.loads(event_ids)) == run_events | live_seen | {"$coalesced-live"}
+    assert _ids(seen) == run_events | live_seen
+    assert _ids(event_ids) == run_events | live_seen | {"$coalesced-live"}
     assert fold_run_id == "live"
-    assert set(json.loads(fold_event_ids)) == {"$live", "$coalesced-live"}
-    assert set(json.loads(fold_seen)) == live_seen
+    assert _ids(fold_event_ids) == {"$live", "$coalesced-live"}
+    assert _ids(fold_seen) == live_seen
     assert (
         summary_rows.history_event_ids(store, session_id="s1", scope_key=_AGENT, kind="seen") == run_events | live_seen
     )
@@ -471,9 +515,9 @@ def test_a_chunk_row_keeps_no_fold_provenance(store: ConversationStore) -> None:
     assert (latest.fold_run_id, latest.fold_event_ids, latest.fold_seen_event_ids) == (None, frozenset(), frozenset())
     assert not latest.legacy
     assert summary_rows.legacy_event_ids(store, session_id="s1", scope_key=_AGENT) is None
-    assert _query(store, "SELECT fold_event_ids, fold_seen_event_ids FROM code_sessions_log_summaries") == [
-        (None, None),
-    ]
+    [(answered, seen)] = _query(store, "SELECT fold_event_ids, fold_seen_event_ids FROM code_sessions_log_summaries")
+    assert not _ids(answered)
+    assert not _ids(seen)
 
 
 def test_the_latest_row_is_the_scopes_newest_barrier_included(store: ConversationStore) -> None:
@@ -517,11 +561,11 @@ def test_a_fold_without_a_stored_run_stores_it_cancelled_with_its_folded_message
 
     row_id = _fold(store, live, "S", folded=[_call("c1"), _result("c1")])
 
-    [(status, has_tools, requirements, metadata)] = _query(
+    [(status, has_tools, metadata)] = _query(
         store,
-        "SELECT status, has_tools, requirements, metadata FROM code_sessions_log_runs WHERE run_id = 'live'",
+        "SELECT status, has_tools, metadata FROM code_sessions_log_runs WHERE run_id = 'live'",
     )
-    assert (status, has_tools, requirements) == (RunStatus.cancelled.value, 0, None)
+    assert (status, has_tools) == (RunStatus.cancelled.value, False)
     assert _query(store, "SELECT COUNT(*) FROM code_sessions_log_tools") == [(0,)]
     assert json.loads(metadata) == live.metadata
     assert _query(store, "SELECT DISTINCT folded_by FROM code_sessions_log_messages") == [(row_id,)]
@@ -742,9 +786,26 @@ def test_a_pending_approval_before_the_cut_survives(store: ConversationStore) ->
     assert _keys(store)["p0"] == (1, 0)
 
 
-def _redaction_basis(store: ConversationStore) -> summary_rows.RedactionBasis:
+def _redaction_basis(store: ConversationStore) -> RedactionBasis:
     with store.transaction(write=False) as connection:
-        return summary_rows.read_redaction_basis(connection, store.names, session_id="s1", scope_key=_AGENT)
+        return read_redaction_basis(connection, store.names, session_id="s1", scope_key=_AGENT)
+
+
+@pytest.mark.parametrize("conversation_database", ["sqlite"], indirect=True)
+def test_redaction_decodes_summary_event_ids_stored_as_sqlite_blobs(store: ConversationStore) -> None:
+    """SQLite summary provenance may contain serialized JSON in a BLOB rather than TEXT."""
+    _save(store, _run("first"))
+    assert _chunk(store, ["first"], "S1") is not None
+    with store.transaction(write=True, session_id="s1") as connection:
+        connection.execute(
+            "UPDATE code_sessions_log_summaries SET event_ids = ?, fold_event_ids = ?, fold_seen_event_ids = ?",
+            (b'["$covered"]', b'["$answered"]', b'["$seen"]'),
+        )
+    basis = _redaction_basis(store)
+    (row,) = basis.rows
+    assert row.event_ids == {"$covered"}
+    assert {"$answered", "$seen"} <= basis.candidates()
+    assert basis.first_removed_seq(["$seen"]) == row.through + 1
 
 
 def test_a_cut_takes_a_run_that_folded_on_both_sides_of_its_pause_whole(store: ConversationStore) -> None:
@@ -872,7 +933,7 @@ def test_a_reply_linked_to_a_covered_run_is_cut_when_redacted(store: Conversatio
     """The link joins the covering row's event sets, so redacting the reply cuts that run and what came after it."""
     _save(store, _run("r1"), _run("r2"), _run("r3"))
     assert _chunk(store, ["r1", "r2"], "S") is not None
-    assert store.patch_run_metadata("s1", "r2", {constants.MATRIX_RESPONSE_EVENT_ID_METADATA_KEY: "$reply-r2"})
+    assert store.patch_run_metadata("s1", "r2", {run_metadata_keys.MATRIX_RESPONSE_EVENT_ID_METADATA_KEY: "$reply-r2"})
     assert "$reply-r2" in summary_rows.history_event_ids(store, session_id="s1", scope_key=_AGENT, kind="all")
 
     assert _redact(store, "$reply-r2")
@@ -934,8 +995,8 @@ def test_an_edit_removes_a_team_run_with_its_members(team_store: ConversationSto
 @pytest.mark.parametrize(
     ("metadata_key", "edited"),
     [
-        (constants.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY, "$first"),
-        (constants.MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY, "$selection"),
+        (run_metadata_keys.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY, "$first"),
+        (run_metadata_keys.MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY, "$selection"),
     ],
     ids=["coalesced-source", "discovery-alias"],
 )
@@ -946,7 +1007,7 @@ def test_an_edit_matches_every_event_a_run_answered(store: ConversationStore, me
         agent_id="code",
         session_id="s1",
         status=RunStatus.completed,
-        metadata={constants.MATRIX_EVENT_ID_METADATA_KEY: "$primary", metadata_key: [edited, "$primary"]},
+        metadata={run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: "$primary", metadata_key: [edited, "$primary"]},
     )
     _save(store, run)
 
@@ -1059,11 +1120,13 @@ def test_a_barrier_is_a_row_without_text_events_or_provenance(
 
     summary_rows.retire(store, session=_session(), scope_key=_AGENT)
 
-    assert _query(
+    [barrier] = _query(
         store,
-        "SELECT through, summary, legacy, created_at, event_ids, seen_event_ids, fold_run_id, fold_event_ids, "
+        "SELECT through, summary, legacy, created_at, fold_run_id, event_ids, seen_event_ids, fold_event_ids, "
         "fold_seen_event_ids FROM code_sessions_log_summaries WHERE summary IS NULL",
-    ) == [(1, None, 0, 1_750_000_000, "[]", "[]", None, None, None)]
+    )
+    assert barrier[:5] == (1, None, False, 1_750_000_000, None)
+    assert all(not _ids(raw) for raw in barrier[5:])
 
 
 def test_a_barrier_hides_what_it_retired_from_replay_seen_ids_and_cuts(store: ConversationStore) -> None:
@@ -1180,3 +1243,163 @@ def test_an_edit_keeps_a_legacy_summary_in_force(store: ConversationStore) -> No
     assert _replayed(store) == "legacy summary"
     assert _loaded_ids(store) == ["r0"]
     assert summary_rows.legacy_event_ids(store, session_id="s1", scope_key=_AGENT) == {"$r1"}
+
+
+def test_text_compaction_cas_rejects_same_seq_interrupted_answer_replacement(store: ConversationStore) -> None:
+    """An in-place save_interrupted_record rewrite without moving seq invalidates chunk and fold CAS proofs."""
+    _save(store, _run("r0"), _run("r1"))
+    session = _loaded(store)
+    stale_snapshot = _loaded(store)
+    chunk_basis = read_chunk_basis(store, session, session.runs, previous_summary=None)
+    fold_basis = read_fold_basis(store, session)
+    assert chunk_basis is not None
+    assert fold_basis is not None
+    seq_before = _query(store, "SELECT run_id, seq FROM code_sessions_log_runs ORDER BY seq")
+
+    separate = _loaded(store)
+    rewritten = separate.runs[0]
+    rewritten.messages[0].content = "Edited in place without moving the log sequence."
+    assert store.save_interrupted_record(separate, rewritten) == "written"
+    assert _query(store, "SELECT run_id, seq FROM code_sessions_log_runs ORDER BY seq") == seq_before
+
+    # Both already-captured proofs and a fresh proof carrying the stale snapshot reject publication of the rewritten run.
+    stale_proof = read_chunk_basis(store, stale_snapshot, stale_snapshot.runs, previous_summary=None)
+    assert stale_proof is not None
+    assert not append_compaction_chunk(
+        store,
+        session=stale_snapshot,
+        basis=stale_proof,
+        included_run_ids=("r0",),
+        summary="stale snapshot chunk",
+    )
+    assert not append_compaction_chunk(
+        store,
+        session=session,
+        basis=chunk_basis,
+        included_run_ids=("r0",),
+        summary="stale chunk",
+    )
+    assert not append_fold(
+        store,
+        session=session,
+        basis=fold_basis,
+        summary="stale fold",
+        fold=Fold(run=_run("live"), messages=(), member_run_ids=frozenset()),
+    )
+    assert _query(store, "SELECT id, summary FROM code_sessions_log_summaries") == []
+
+    # Publication compares only the included prefix: rewriting an unincluded suffix run does not block chunk 1.
+    fresh = _loaded(store)
+    stale_remaining = list(fresh.runs)
+    chunk_proof = read_chunk_basis(store, fresh, stale_remaining, previous_summary=None)
+    assert chunk_proof is not None
+    suffix_writer = _loaded(store)
+    suffix_writer.runs[1].messages[0].content = "Suffix rewritten in place."
+    assert store.save_interrupted_record(suffix_writer, suffix_writer.runs[1]) == "written"
+    assert append_compaction_chunk(
+        store,
+        session=fresh,
+        basis=chunk_proof,
+        included_run_ids=("r0",),
+        summary="S0 unaffected by suffix",
+    )
+    # Chunk 1 reloaded fresh.runs with the rewritten r1, while stale_remaining still holds the old snapshot.
+    # A new chunk-2 proof built from stale_remaining must bind to the stale snapshot (not fresh.runs) and reject.
+    assert fresh.runs[0].messages[0].content == "Suffix rewritten in place."
+    assert stale_remaining[1].messages[0].content != "Suffix rewritten in place."
+    stale_chunk2_proof = read_chunk_basis(
+        store,
+        fresh,
+        stale_remaining[1:],
+        previous_summary="S0 unaffected by suffix",
+    )
+    assert stale_chunk2_proof is not None
+    assert not append_compaction_chunk(
+        store,
+        session=fresh,
+        basis=stale_chunk2_proof,
+        included_run_ids=("r1",),
+        summary="S1 stale suffix",
+    )
+    assert _replayed(store) == "S0 unaffected by suffix"
+    assert _loaded(store).runs[0].messages[0].content == "Suffix rewritten in place."
+
+    fresh_chunk2_proof = read_chunk_basis(
+        store,
+        fresh,
+        fresh.runs,
+        previous_summary="S0 unaffected by suffix",
+    )
+    assert fresh_chunk2_proof is not None
+    assert append_compaction_chunk(
+        store,
+        session=fresh,
+        basis=fresh_chunk2_proof,
+        included_run_ids=("r1",),
+        summary="S1 fresh suffix",
+    )
+
+
+def test_ordinary_chunk_permits_unrelated_later_append_while_idle_tail_guard_rejects_paused_or_metadata_change(
+    store: ConversationStore,
+) -> None:
+    """Ordinary chunks permit unrelated later appends; idle tail proofs reject paused runs and scope-state drift."""
+    _save(store, _run("r0"), _run("r1"))
+    session = _loaded(store)
+    ordinary = read_chunk_basis(store, session, session.runs[:1], previous_summary=None)
+    idle_for_paused = read_chunk_basis(
+        store,
+        session,
+        session.runs,
+        previous_summary=None,
+        require_unmodified_tail=True,
+    )
+    assert ordinary is not None
+    assert idle_for_paused is not None
+
+    # A paused member run leaves the top-level tail seq unchanged but must fail the idle proof.
+    separate = _loaded(store)
+    paused_member = _run("paused-member", RunStatus.paused, parent="r1")
+    assert store.save_interrupted_record(separate, paused_member) == "written"
+    assert not append_compaction_chunk(
+        store,
+        session=session,
+        basis=idle_for_paused,
+        included_run_ids=("r0", "r1"),
+        summary="idle with paused member",
+        require_unmodified_tail=True,
+    )
+
+    # An unrelated later top-level run still permits the ordinary chunk covering only r0.
+    _save(store, _run("r2"))
+    assert append_compaction_chunk(
+        store,
+        session=session,
+        basis=ordinary,
+        included_run_ids=("r0",),
+        summary="S0",
+    )
+    assert _replayed(store) == "S0"
+
+    # A concurrent scope-metadata change (e.g. queued manual compaction) rejects an idle tail proof.
+    assert delete_runs(store, ["paused-member"], session_id="s1") == {"paused-member"}
+    fresh = _loaded(store)
+    idle_for_meta = read_chunk_basis(
+        store,
+        fresh,
+        fresh.runs,
+        previous_summary="S0",
+        require_unmodified_tail=True,
+    )
+    assert idle_for_meta is not None
+    other = _loaded(store)
+    set_force_compaction(store, session=other, forced=True, focus="keep decisions")
+    assert not append_compaction_chunk(
+        store,
+        session=fresh,
+        basis=idle_for_meta,
+        included_run_ids=("r1", "r2"),
+        summary="idle after manual flag",
+        require_unmodified_tail=True,
+    )
+    assert _replayed(store) == "S0"

@@ -27,30 +27,29 @@ import pytest
 
 from mindroom.delivery_gateway import SendTextRequest
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
-from mindroom.event_journal import (
-    DeliveryStage,
-    DepartureSource,
-    EventClass,
-    EventJournalStore,
-    EventKind,
-)
 from mindroom.event_journal.matrix_delivery import MatrixDeliveryWorker
+from mindroom.event_journal.models import DepartureSource, EventClass, EventKind
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.journal_dispatch import JournalCallbacks, JournalDispatcher
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.message_target import MessageTarget
 from mindroom.pending_event_worker import PendingEventWorker
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.turn_record import TurnRecord, canonicalize_turn_record
-from tests.conftest import CrashError, DiesAfterNextWriteCommit, ignore_delivered_projection
 from tests.journal_helpers import admit_dispatch_event
 from tests.journal_membership_helpers import admit_room_membership
+from tests.support.outbox import ignore_delivered_projection
+from tests.support.outbox_crashes import CrashError, DiesAfterNextWriteCommit
 from tests.test_live_message_coalescing import _make_bot
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.bot import AgentBot
-    from mindroom.event_journal import JournalEvent, MatrixDelivery, PrincipalStore
+    from mindroom.event_journal.models import JournalEvent, MatrixDelivery
+    from mindroom.event_journal.store import PrincipalStore
     from mindroom.event_journal.views import MatrixDeliveryView
     from mindroom.journal_dispatch import _MessageCallback, _RedactionCallback
 
@@ -667,9 +666,10 @@ class TestTheGatewayWiresTheHandoff:
             content_sent={"msgtype": "m.text", "body": "answer"},
         )
 
-        with patch("mindroom.delivery_gateway.send_message_outcome", AsyncMock(return_value=delivered)):
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", AsyncMock(return_value=delivered)):
             sent = await bot._delivery_gateway.send_text(
                 SendTextRequest(
+                    provenance=SYSTEM_OUTPUT,
                     target=MessageTarget.resolve(ROOM, None, "$cause"),
                     response_text="answer",
                     delivery_turn_id="$cause",

@@ -7,19 +7,33 @@ import re
 from typing import TYPE_CHECKING
 
 from mindroom.delegation.parent_updates import latest_blocker_seq
-from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
-from mindroom.event_journal import EventClass, EventKind, InboundEvent
+from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.hooks.context import MessageEnvelope
 from mindroom.message_target import MessageTarget
-from mindroom.tool_jobs.conversation import ConversationKey
-from mindroom.tool_jobs.runtime import parent_channel
+from mindroom.tool_jobs.conversation_key import ConversationKey
+from mindroom.tool_jobs.runtime import FOLLOW_UP_ID_PREFIX, job_turn_restrictions, parent_channel
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust
+from mindroom.turn_restrictions import UNATTENDED_TURN_RESTRICTIONS, TurnRestrictions
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
 
-    from mindroom.event_journal import JournalEvent
+    from mindroom.event_journal.models import JournalEvent
     from mindroom.tool_jobs.runtime import BackgroundJob, ToolJobRuntime
+
+__all__ = [
+    "follow_up_envelope",
+    "follow_up_event",
+    "follow_up_jobs",
+    "follow_up_key",
+    "follow_up_turn_restrictions",
+    "has_working_jobs_for_reply",
+    "held_jobs",
+    "held_notice",
+    "next_blocker_follow_up_id",
+    "next_follow_up_id",
+]
 
 # How many follow-ups run in a row in a conversation without a human message; after that, results wait for one.
 _FOLLOW_UP_LIMIT = 20
@@ -27,9 +41,6 @@ _FOLLOW_UP_LIMIT = 20
 
 def _digest(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()[:16]
-
-
-_FOLLOW_UP_ID_PREFIX = "job-follow-up:"
 
 
 def _follow_up_event_id(
@@ -48,7 +59,7 @@ def _follow_up_event_id(
     conversation = "\n".join((*parts, "silent") if key.silent else parts)
     ids = (f"{job.job_id}/{latest_blocker_seq(parent_channel(job))}" if blockers else job.job_id for job in jobs)
     jobs_digest = _digest(",".join(sorted(ids))) + (":blocker" if blockers else "")
-    return f"{_FOLLOW_UP_ID_PREFIX}{_digest(conversation)}:{jobs_digest}:{streak}"
+    return f"{FOLLOW_UP_ID_PREFIX}{_digest(conversation)}:{jobs_digest}:{streak}"
 
 
 def next_follow_up_id(key: ConversationKey, jobs: Sequence[BackgroundJob]) -> str:
@@ -66,6 +77,11 @@ def next_blocker_follow_up_id(key: ConversationKey, jobs: Sequence[BackgroundJob
     )
 
 
+def follow_up_turn_restrictions(jobs: Sequence[BackgroundJob]) -> TurnRestrictions:
+    """Combine the denials of all jobs a follow-up can report."""
+    return TurnRestrictions.combine(job_turn_restrictions(job) for job in jobs)
+
+
 def follow_up_event(
     key: ConversationKey,
     follow_up_id: str,
@@ -73,6 +89,7 @@ def follow_up_event(
     sender_id: str,
     now_ms: int,
     subagent_update: bool = False,
+    turn_restrictions: TurnRestrictions | None = None,
 ) -> InboundEvent:
     """Return a follow-up's journal source, which is not a Matrix event."""
     source: dict[str, object] = {"requester_id": key.requester_id}
@@ -80,6 +97,8 @@ def follow_up_event(
         source["silent"] = True
     if subagent_update:
         source["subagent_update"] = True
+    if turn_restrictions is not None and (payload := turn_restrictions.derived().to_dict()) is not None:
+        source["turn_restrictions"] = payload
     return InboundEvent(
         event_id=follow_up_id,
         room_id=key.room_id,
@@ -105,7 +124,7 @@ def follow_up_key(event: JournalEvent, recipient: str) -> ConversationKey:
 
 def _follow_up_streak(source_event_id: str | None) -> int:
     """Return how many follow-ups in a row the turn that started a job ends, which is none for a human message."""
-    if source_event_id is None or not source_event_id.startswith(_FOLLOW_UP_ID_PREFIX):
+    if source_event_id is None or not source_event_id.startswith(FOLLOW_UP_ID_PREFIX):
         return 0
     return int(source_event_id.rsplit(":", 1)[1])
 
@@ -135,9 +154,13 @@ def follow_up_envelope(
             sender_kind=SenderKind.MANAGED_ENTITY,
             requester_kind=SenderKind.MANAGED_ENTITY if requester_entity_name is not None else SenderKind.USER,
             intent=TurnIntent.JOB_FOLLOW_UP,
-            source_kind=SILENT_SCHEDULE_SOURCE_KIND if key.silent else MESSAGE_SOURCE_KIND,
+            # A follow-up can collect jobs from different wakes; silence is a property of the bucket.
+            source_kind=MESSAGE_SOURCE_KIND,
+            silent=key.silent,
             trust=TurnTrust.TRUSTED_INTERNAL,
-            automation_origin=SILENT_SCHEDULE_SOURCE_KIND if key.silent else TurnIntent.JOB_FOLLOW_UP.value,
+            automation_origin=TurnIntent.JOB_FOLLOW_UP.value,
+            # The runner adds the admitted and live jobs' denials before the turn can read those jobs.
+            restrictions=UNATTENDED_TURN_RESTRICTIONS,
         ),
     )
 
@@ -196,7 +219,7 @@ async def has_working_jobs_for_reply(
         room_id=target.room_id,
         thread_id=target.resolved_thread_id,
         requester_id=envelope.requester_id,
-        silent=envelope.source_kind == SILENT_SCHEDULE_SOURCE_KIND,
+        silent=envelope.origin.silent,
     )
     current_follow_up_id = envelope.source_event_id if envelope.origin.intent is TurnIntent.JOB_FOLLOW_UP else None
     return await _has_working_jobs_for_conversation(

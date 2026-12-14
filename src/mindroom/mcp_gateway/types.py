@@ -6,6 +6,24 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, NotRequired, TypedDict
 
+__all__ = [
+    "GATEWAY_AGENT_NAME_LIMIT",
+    "GatewayError",
+    "GatewayErrorCode",
+    "GatewayErrorDetail",
+    "GatewayErrorResponse",
+    "GatewayOwner",
+    "GatewayPrincipal",
+    "GatewayToolResponse",
+    "InvocationResponse",
+    "InvocationResult",
+    "SearchItem",
+    "SearchResponse",
+    "SearchResult",
+    "ToolSchemaResponse",
+    "ToolSchemaResult",
+]
+
 GATEWAY_AGENT_NAME_LIMIT = 256
 
 
@@ -91,12 +109,11 @@ class InvocationResponse(TypedDict):
     result: Any
 
 
-type GatewaySuccessResponse = SearchResponse | ToolSchemaResponse | InvocationResponse
 type _GatewayResult[T] = T | GatewayErrorResponse
 type SearchResult = _GatewayResult[SearchResponse]
 type ToolSchemaResult = _GatewayResult[ToolSchemaResponse]
 type InvocationResult = _GatewayResult[InvocationResponse]
-type GatewayToolResponse = _GatewayResult[GatewaySuccessResponse]
+type GatewayToolResponse = _GatewayResult[SearchResponse | ToolSchemaResponse | InvocationResponse]
 
 
 class GatewayError(Exception):

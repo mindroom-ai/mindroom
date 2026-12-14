@@ -5,8 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import shlex
+import subprocess
+import sys
 import threading
 import time
+from collections import Counter
 from contextlib import ExitStack, asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -20,7 +23,8 @@ import pytest
 
 from mindroom import ai, workflow
 from mindroom.agent_cli.client import AgentCliClient, AgentCliRefusedError
-from mindroom.agent_cli.json_io import MAX_RAW_RESULT_BYTES
+from mindroom.agent_cli.json_io import MAX_LONG_POLL_SECONDS, MAX_RAW_RESULT_BYTES
+from mindroom.agent_cli.main import main
 from mindroom.agent_cli.session import CliTurnOwner
 from mindroom.agent_cli.shell_contract import (
     AGENT_CLI_TOKEN_ENV,
@@ -28,21 +32,23 @@ from mindroom.agent_cli.shell_contract import (
     AGENT_CLI_WINDOW_ENV,
     AGENT_CLI_WINDOW_HEADER,
 )
-from mindroom.agent_cli.workflow_bridge import CliBackend
+from mindroom.agent_cli.workflow_bridge import CliBackend, record_calls
 from mindroom.config.models import ToolConfigEntry
-from mindroom.llm.events import TextDelta, ToolCompleted
+from mindroom.llm.events import ToolCompleted
 from mindroom.llm.media import File
+from mindroom.llm.provider import TextDelta
 from mindroom.runtime_state import get_api_server_address
 from mindroom.script_runs.launch_contract import ENTRY_ENV, RUN_ID_ENV
 from mindroom.tool_system import toolkit_builder
 from mindroom.tool_system.authoring import Toolkit, passthrough_tool
+from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.output_files import ToolOutputFilePolicy
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolValue
-from tests.conftest import live_turn_tools_for_test
 from tests.delegation_helpers import ScriptedAgents
 from tests.identity_helpers import persist_entity_accounts
 from tests.minimal_agent_fixtures import ScriptedProvider, offered_tools
+from tests.support.turn_inputs import live_turn_tools_for_test
 from tests.test_agent_cli_authority import _turn_context
 from tests.test_agent_cli_shell_access import running_api  # noqa: F401 - pytest fixture
 from tests.test_agent_cli_standard_mode import _helper_runtime, _tool_output
@@ -61,6 +67,24 @@ if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_access import ToolKey
     from mindroom.tool_system.tool_function import AdaptedToolkit
+
+
+@pytest.fixture(name="cli_client")
+def _cli_client(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    monkeypatch.delenv(RUN_ID_ENV, raising=False)
+    monkeypatch.setenv(AGENT_CLI_TOKEN_ENV, "test-grant")
+    client = Mock(spec=AgentCliClient)
+    monkeypatch.setattr("mindroom.agent_cli.workflow_bridge.AgentCliClient", Mock(return_value=client))
+    return client
+
+
+def test_inline_discovery_omits_unused_wire_fields(cli_client: Mock) -> None:
+    """Only filtered lists and shorthand calls send the discovery opt-ins."""
+    cli_client.operation.side_effect = [{"items": []}, {"toolkit": "serper", "functions": []}]
+    assert workflow.list_tools() == []
+    cli_client.operation.assert_called_once_with({"operation": "tools.list", "limit": 100, "cursor": None})
+    assert workflow.describe_tool("serper") == []
+    cli_client.operation.assert_called_with({"operation": "tools.describe", "toolkit": "serper"})
 
 
 def _turn(runtime: ToolRuntimeContext, mode: AgentMode) -> ResponseTurnContext:
@@ -96,7 +120,7 @@ async def test_standard_shell_composes_tools_with_inline_python(
     async def read_rows() -> list[dict[str, object]]:
         return [{"id": i, "data": "✓" * 200} for i in range(1000)]
 
-    original = toolkit_builder.get_tool_by_name
+    original = get_tool_by_name
 
     def build(name: str, *args: object, **kwargs: object) -> object:
         if name == "filesystem":
@@ -117,8 +141,8 @@ assert calculator["input_schema"]["properties"]["action"]
 schema = describe_tool("filesystem", "read_rows")["input_schema"]
 assert all(f"property_{{i}}" in schema["properties"] for i in range(100))
 assert schema["properties"]["property_99"]["description"] == {description!r}
-calculation = json.loads(tool("calculator", "calculate", action="add", a=2, b=3))["result"]
-rows, result = parallel([lambda: tool("filesystem", "read_rows"), lambda: shell("printf warning; exit 7")])
+calculation = json.loads(tool("calculator.calculate", action="add", a=2, b=3))["result"]
+rows, result = parallel([lambda: tool("filesystem"), lambda: shell("printf warning; exit 7", cached=False)])
 assert not result.ok and "warning" in result.output
 [next(row["id"] for row in rows if row["id"] == 999), len(rows), calculation, result.exit_code]
 """
@@ -193,7 +217,9 @@ async def test_raw_delegation_keeps_child_bash_output_and_bounds_parent_trace(
     child_report = "Report: " + "y" * (8 * 1024) + "end of child report"
     child = ScriptedProvider(steps=[[("bash", {"command": f"printf %s {shlex.quote(bash_output)}"})], child_report])
     code = """\
-report = tool("delegate", "run_subagent", agent_name="helper", task="Report", title="Report", minimal=True)
+import json
+delivery = tool("delegate", "run_subagent", agent_name="helper", task="Report", title="Report", minimal=True)
+report = json.loads(delivery)["result"]
 assert report.startswith("Report: ") and "end of child report" in report, report
 "child report received"
 """
@@ -288,25 +314,36 @@ async def _receipt(client: httpx.AsyncClient, route: str, *, window: str) -> dic
                 return receipt
 
 
-def test_sdk_describes_a_toolkit_without_sending_a_function(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_sdk_describes_a_toolkit_without_sending_a_function(cli_client: Mock) -> None:
     """The SDK sends a toolkit-only selector when callers omit the function."""
-    monkeypatch.setenv(AGENT_CLI_TOKEN_ENV, "test-grant")
-    client = Mock(spec=AgentCliClient)
     descriptor = {"toolkit": "calculator", "function": "calculate"}
-    client.operation.return_value = descriptor
-    monkeypatch.setattr("mindroom.agent_cli.workflow_bridge.AgentCliClient", Mock(return_value=client))
+    cli_client.operation.return_value = descriptor
 
     assert workflow.describe_tool("calculator") == descriptor
-    client.operation.assert_called_once_with({"operation": "tools.describe", "toolkit": "calculator"})
+    cli_client.operation.assert_called_once_with({"operation": "tools.describe", "toolkit": "calculator"})
+
+
+def test_sdk_search_tools_clamps_large_limit(cli_client: Mock) -> None:
+    """Inline search_tools() clamps oversized limits to the protocol cap."""
+    cli_client.operation.return_value = {"items": [{"toolkit": "calculator", "function": "calculate"}]}
+
+    assert workflow.search_tools("calculate", toolkit="calculator", limit=200) == [
+        {"toolkit": "calculator", "function": "calculate"},
+    ]
+    cli_client.operation.assert_called_once_with(
+        {"operation": "tools.search", "query": "calculate", "toolkit": "calculator", "limit": 100},
+    )
+    with pytest.raises(workflow.WorkflowError, match="positive integer"):
+        workflow.search_tools("calculate", limit=0)
 
 
 @pytest.mark.asyncio
-async def test_sdk_describes_a_dotted_name_suggested_by_the_live_api(
+async def test_sdk_describes_a_toolkit_or_a_dotted_name_but_cannot_call_an_ambiguous_toolkit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
 ) -> None:
-    """Follow the server's disambiguation hint with the inline SDK."""
+    """Describe each function of a multi-function toolkit without invoking one by shorthand."""
 
     async def list_items() -> list[str]:
         return ["example"]
@@ -316,18 +353,23 @@ async def test_sdk_describes_a_dotted_name_suggested_by_the_live_api(
         return name
 
     toolkit = _toolkit("multi_fn_toolkit", list_items, read_item)
-    async with _live_bridge(tmp_path, running_api, toolkit) as (owner, client), owner._window("describe"):
+    async with _live_bridge(tmp_path, running_api, toolkit) as (owner, client), owner._window("describe") as window:
         monkeypatch.delenv(RUN_ID_ENV, raising=False)
-        monkeypatch.setenv(AGENT_CLI_WINDOW_ENV, "describe")
+        monkeypatch.setenv(AGENT_CLI_WINDOW_ENV, window)
         monkeypatch.setenv(AGENT_CLI_URL_ENV, str(client.base_url.copy_with(path="/")))
         monkeypatch.setenv(AGENT_CLI_TOKEN_ENV, client.headers["Authorization"].removeprefix("Bearer "))
 
+        descriptors = await asyncio.to_thread(workflow.describe_tool, "multi_fn_toolkit")
+        assert isinstance(descriptors, list)
+        assert [entry["function"] for entry in descriptors] == ["list_items", "read_item"]
+
         with pytest.raises(workflow.ToolError, match=r"specify TOOLKIT\.FUNCTION") as ambiguous:
-            await asyncio.to_thread(workflow.describe_tool, "multi_fn_toolkit")
+            await asyncio.to_thread(workflow.tool, "multi_fn_toolkit")
         assert ambiguous.value.kind == "failed"
         assert "list_items, read_item" in str(ambiguous.value)
 
         descriptor = await asyncio.to_thread(workflow.describe_tool, "multi_fn_toolkit.read_item")
+        assert descriptor == descriptors[1]
         assert descriptor["toolkit"] == "multi_fn_toolkit"
         assert descriptor["function"] == "read_item"
         assert descriptor["description"] == "Read an item by name."
@@ -367,19 +409,19 @@ async def test_raw_receipts_are_strict_json_and_private_to_their_window(
 
     toolkit = _toolkit("data", inspect_values, read_data)
     async with _live_bridge(tmp_path, running_api, toolkit) as (owner, client):
-        first = {AGENT_CLI_WINDOW_HEADER: "first"}
-        second = {AGENT_CLI_WINDOW_HEADER: "second"}
-        async with owner._window("first"), owner._window("second"):
-            small = await _submit(client, "inspect_values", window="first")
-            receipt = await _receipt(client, small, window="first")
+        async with owner._window("first") as first_window, owner._window("second") as second_window:
+            first = {AGENT_CLI_WINDOW_HEADER: first_window}
+            second = {AGENT_CLI_WINDOW_HEADER: second_window}
+            small = await _submit(client, "inspect_values", window=first_window)
+            receipt = await _receipt(client, small, window=first_window)
             assert receipt["status"] == "completed"
             assert receipt["outcome"] == {"1": "report.txt", "at": "2026-11-28 00:00:00+00:00", "values": [42]}
             assert receipt["result_ref"] is False
-            bad = await _submit(client, "inspect_values", window="first", nonfinite=True)
-            _assert_result_unavailable(await _receipt(client, bad, window="first"), "strict JSON")
+            bad = await _submit(client, "inspect_values", window=first_window, nonfinite=True)
+            _assert_result_unavailable(await _receipt(client, bad, window=first_window), "strict JSON")
 
-            large = await _submit(client, "read_data", window="first", size=32 * 1024)
-            receipt = await _receipt(client, large, window="first")
+            large = await _submit(client, "read_data", window=first_window, size=32 * 1024)
+            receipt = await _receipt(client, large, window=first_window)
             assert receipt["status"] == "completed"
             assert receipt["result_ref"] is True
             assert receipt["outcome"] is None
@@ -394,7 +436,7 @@ async def test_raw_receipts_are_strict_json_and_private_to_their_window(
             assert (await client.post(f"{small}/cancel", headers=second)).status_code == 401
             invalid = {**first, "Authorization": "Bearer invalid"}
             assert (await client.get(f"{large}/result", headers=invalid)).status_code == 401
-            ordinary = await _submit(client, "read_data", window="first", size=1, raw=False)
+            ordinary = await _submit(client, "read_data", window=first_window, size=1, raw=False)
 
         for route in (small, large, f"{large}/result"):
             assert (await client.get(route, headers=first)).status_code == 401
@@ -422,9 +464,9 @@ async def test_unavailable_raw_result_retains_registered_attachments(
 
     async with _live_bridge(tmp_path, running_api, _toolkit("data", export_report)) as (owner, client):
         owner.catalog.authority = replace(owner.catalog.runtime_context, storage_path=tmp_path / "storage")
-        async with owner._window("first"):
-            route = await _submit(client, "export_report", window="first")
-            receipt = await _receipt(client, route, window="first")
+        async with owner._window("first") as first_window:
+            route = await _submit(client, "export_report", window=first_window)
+            receipt = await _receipt(client, route, window=first_window)
             _assert_result_unavailable(receipt, "per-call limit")
             attachments = receipt["attachments"]
             attachment_ids = owner.catalog.runtime_context.runtime_attachment_ids
@@ -445,65 +487,223 @@ async def test_raw_byte_budget_is_per_call_and_shared_across_live_windows(
 
     async with _live_bridge(tmp_path, running_api, _toolkit("data", read_data)) as (owner, client):
 
-        async def call(size: int, window: str = "first") -> dict[str, object]:
+        async def call(size: int, window: str) -> dict[str, object]:
             route = await _submit(client, "read_data", size=size, window=window)
             return await _receipt(client, route, window=window)
 
         at_limit = (8 * 1024 * 1024 - 2) // 2  # Two bytes per character and two surrounding JSON quotes.
-        async with owner._window("second"):
-            async with owner._window("first"):
-                _assert_result_unavailable(await call(at_limit + 1), "per-call limit")
+        async with owner._window("second") as second:
+            async with owner._window("first") as first:
+                _assert_result_unavailable(await call(at_limit + 1, first), "per-call limit")
                 for _ in range(4):
-                    receipt = await call(at_limit)
+                    receipt = await call(at_limit, first)
                     assert receipt["status"] == "completed"
                     assert receipt["result_ref"] is True
-                _assert_result_unavailable(await call(1, "second"), "live turn limit")
-            receipt = await call(1, "second")
+                _assert_result_unavailable(await call(1, second), "live turn limit")
+            receipt = await call(1, second)
             assert receipt["status"] == "completed"
             assert receipt["outcome"] == "é"
 
 
-def test_sdk_distinguishes_a_completed_call_without_a_result_from_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("submit_status", ["completed", "running"])
+def test_sdk_waited_raw_call_polls_only_if_still_running(cli_client: Mock, submit_status: str) -> None:
+    """A terminal submit receipt can deliver even a referenced result without a status poll."""
+    result = {"report": "x" * (32 * 1024)}
+    completed = {"status": "completed", "result_ref": True}
+    cli_client.operation.return_value = completed if submit_status == "completed" else {"status": submit_status}
+    cli_client.receipt.return_value = completed
+    cli_client.call_result.return_value = result
+
+    assert workflow.tool("test", "mutate", name="example.txt") == result
+    call_id = cli_client.operation.call_args.args[0]["call_id"]
+    cli_client.operation.assert_called_once_with(
+        {
+            "operation": "tools.call",
+            "call_id": call_id,
+            "toolkit": "test",
+            "function": "mutate",
+            "arguments": {"name": "example.txt"},
+            "raw_result": True,
+            "wait": MAX_LONG_POLL_SECONDS,
+        },
+    )
+    if submit_status == "running":
+        cli_client.receipt.assert_called_once_with(call_id, wait=MAX_LONG_POLL_SECONDS)
+    else:
+        cli_client.receipt.assert_not_called()
+    cli_client.call_result.assert_called_once_with(call_id)
+
+
+def test_sdk_distinguishes_a_completed_call_without_a_result_from_failure(cli_client: Mock) -> None:
     """An unavailable result does not make it safe to repeat a call that already ran."""
-    client = Mock(spec=AgentCliClient)
-    client.operation.return_value = {"status": "queued"}
-    client.receipt.return_value = {
+    cli_client.operation.return_value = {"status": "queued"}
+    cli_client.receipt.return_value = {
         "status": "completed",
         "error_kind": "result_unavailable",
         "outcome": "Tool result must be strict JSON",
         "result_ref": False,
     }
-    monkeypatch.setattr("mindroom.agent_cli.workflow_bridge.AgentCliClient", Mock(return_value=client))
     backend = CliBackend(workflow.ToolError)
     with pytest.raises(workflow.ToolError, match=r"(?i)do not retry") as caught:
         backend.tool("test", "mutate", {})
     assert caught.value.kind == "indeterminate"
-    client.operation.assert_called_once()
-    call_id = client.operation.call_args.args[0]["call_id"]
+    cli_client.operation.assert_called_once()
+    call_id = cli_client.operation.call_args.args[0]["call_id"]
+    assert (caught.value.call_id, caught.value.status) == (call_id, "completed")
     assert call_id in str(caught.value)
     assert "strict JSON" in str(caught.value)
-    client.receipt.assert_called_once_with(call_id, wait=25)
-    client.call_result.assert_not_called()
+    cli_client.receipt.assert_called_once_with(call_id, wait=MAX_LONG_POLL_SECONDS)
+    cli_client.call_result.assert_not_called()
 
-    client.receipt.return_value = {"status": "failed", "error_kind": None, "outcome": "Tool raised an error"}
+    cli_client.receipt.return_value = {"status": "failed", "error_kind": None, "outcome": "Tool raised an error"}
     with pytest.raises(workflow.ToolError, match="Tool raised an error") as failed:
         backend.tool("test", "mutate", {})
     assert failed.value.kind == "failed"
+    assert failed.value.status == "failed"
 
 
-def test_refused_poll_is_indeterminate_and_names_the_submitted_call(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_refused_poll_is_indeterminate_and_names_the_submitted_call(cli_client: Mock) -> None:
     """A grant refusal when reading a receipt cannot prove the admitted call never ran."""
-    client = Mock(spec=AgentCliClient)
-    client.operation.return_value = {"status": "queued"}
-    client.receipt.side_effect = AgentCliRefusedError("grant expired")
-    monkeypatch.setattr("mindroom.agent_cli.workflow_bridge.AgentCliClient", Mock(return_value=client))
+    cli_client.operation.return_value = {"status": "queued"}
+    cli_client.receipt.side_effect = AgentCliRefusedError("grant expired")
     with pytest.raises(workflow.ToolError, match="grant expired") as caught:
         CliBackend(workflow.ToolError).tool("test", "mutate", {})
-    client.operation.assert_called_once()
-    call_id = client.operation.call_args.args[0]["call_id"]
-    client.receipt.assert_called_once_with(call_id, wait=25)
+    cli_client.operation.assert_called_once()
+    call_id = cli_client.operation.call_args.args[0]["call_id"]
+    cli_client.receipt.assert_called_once_with(call_id, wait=MAX_LONG_POLL_SECONDS)
     assert caught.value.kind == "indeterminate"
+    assert (caught.value.call_id, caught.value.status) == (call_id, "indeterminate")
     assert call_id in str(caught.value)
+
+
+def test_completed_receipt_is_recorded_even_if_result_fetch_fails(cli_client: Mock) -> None:
+    """Even if the fetch fails, the completed call is neither cancelled nor marked unknown."""
+    cli_client.operation.return_value = {"status": "completed", "result_ref": True}
+
+    with record_calls() as recorder:
+        cli_client.call_result.side_effect = AgentCliRefusedError("lost result")
+        with pytest.raises(workflow.ToolError, match="lost result") as caught:
+            CliBackend(workflow.ToolError).tool("test", "mutate", {})
+        summary = recorder.failure_summary()
+    assert (caught.value.kind, caught.value.status) == ("indeterminate", "completed")
+    cli_client.cancel.assert_not_called()
+    assert summary == "mindroom-agent python: tool calls: completed=1 failed=0 cancelled=0 indeterminate=0\n"
+
+
+def test_inline_cache_control_is_ignored_but_mapping_can_pass_cached(cli_client: Mock) -> None:
+    """Inline calls keep ignoring cache control; the positional mapping supplies the tool argument."""
+    cli_client.operation.return_value = {"status": "completed", "outcome": {"exit_code": 0, "output": "ok"}}
+
+    workflow.tool("test.run", None, {"cached": "payload"}, cached=False)
+    workflow.tool("test.run", cached=False)
+    assert workflow.shell("true", cached=False).ok
+    first, second, shell = (call.args[0] for call in cli_client.operation.call_args_list)
+    assert (first["toolkit"], first["function"], first["arguments"]) == (
+        "test",
+        "run",
+        {"cached": "payload"},
+    )
+    assert second["arguments"] == {}
+    assert shell["arguments"] == {"args": "true", "kill_after": 3600, "tail": 2000}
+
+
+@pytest.mark.parametrize(
+    ("ending", "exit_code"),
+    [('raise RuntimeError("script failed")', 1), ("raise SystemExit(7)", 7)],
+)
+def test_python_failure_summary_names_noncompleted_calls_and_resets_next_run(
+    ending: str,
+    exit_code: int,
+    cli_client: Mock,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The script can recover locally, but a failed exit still reports the server facts for the whole run."""
+    expected = {
+        "unreadable": ("completed", {"error_kind": "result_unavailable"}, "Do not retry"),
+        "failed": ("failed", {}, ""),
+        "refused": ("failed", AgentCliRefusedError("not submitted"), ""),
+        "cancelled": ("cancelled", {}, "effects may have occurred"),
+        "never_ran": ("cancelled", {"cancel_outcome": "never_ran"}, "never ran"),
+        "unknown": ("indeterminate", {"status": "queued"}, ""),
+    }
+    ids: dict[str, str] = {}
+
+    def submit(payload: dict[str, object]) -> dict[str, object]:
+        function = str(payload["function"])
+        ids[function] = str(payload["call_id"])
+        status, reply, _ = expected[function]
+        if isinstance(reply, AgentCliRefusedError):
+            raise reply
+        return {"status": status, **reply}
+
+    cli_client.operation.side_effect = submit
+    cli_client.receipt.side_effect = AgentCliRefusedError("grant expired")
+    outcomes = {name: (status, note) for name, (status, _, note) in expected.items()}
+    code = f"""\
+for fn, (status, note) in {outcomes!r}.items():
+    try:
+        tool("test", fn)
+    except ToolError as error:
+        assert error.status == status and error.call_id and note in str(error)
+    else:
+        raise AssertionError(fn)
+"""
+    assert main(["python", "-c", code + ending]) == exit_code
+    summary = capsys.readouterr().err
+    if exit_code == 1:
+        assert "RuntimeError: script failed" in summary
+    counts = Counter(status for status, _ in outcomes.values())
+    totals = " ".join(f"{status}={counts[status]}" for status in ("completed", "failed", "cancelled", "indeterminate"))
+    assert summary.split("mindroom-agent python: tool calls: ", 1)[-1].splitlines() == [
+        totals,
+        *(f"  {status}: {ids[name]} test.{name}" for name, (status, _) in outcomes.items() if status != "completed"),
+    ]
+    cli_client.cancel.assert_not_called()
+    assert main(["python", "-c", "raise SystemExit(7)"]) == 7
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("limit", [9_007, 20_000])
+def test_python_capped_multichunk_write_stays_ahead_of_stderr(limit: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A newline in the first chunk flushes the whole write, not just its prefix."""
+    monkeypatch.delenv("PYTHONUNBUFFERED", raising=False)
+    monkeypatch.delenv(RUN_ID_ENV, raising=False)
+    code = 'import sys; sys.stdout.write("header\\n" + "x" * 9000); print("NEXT", file=sys.stderr)'
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from mindroom.agent_cli.main import main; raise SystemExit(main())",
+            "python",
+            "--max-output",
+            str(limit),
+            "-c",
+            code,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        check=True,
+        timeout=10,
+    )
+    assert result.stdout == "header\n" + "x" * 9000 + "NEXT\n"
+
+
+def test_python_reports_keyboard_interrupt_without_cancelling_admitted_call(
+    cli_client: Mock,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Interrupted receipt polling leaves the admitted call's effects unknown."""
+    cli_client.operation.return_value = {"status": "waiting"}
+    cli_client.receipt.side_effect = KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        main(["python", "-c", 'tool("test.mutate")'])
+    call_id = cli_client.operation.call_args.args[0]["call_id"]
+    summary = capsys.readouterr().err
+    assert "completed=0 failed=0 cancelled=0 indeterminate=1" in summary
+    assert f"indeterminate: {call_id} test.mutate" in summary
+    cli_client.cancel.assert_not_called()
 
 
 @pytest.mark.parametrize("durable", [False, True], ids=["inline", "durable"])
@@ -537,7 +737,16 @@ def test_fanout_runs_concurrently_orders_results_and_keeps_errors(
             gateway = stack.enter_context(FakeWorkflowGateway(tmp_path / "capability"))
             sdk_env(monkeypatch, gateway)
             stack.enter_context(_workflow_lane())
+
+        class _GetItemSequence:
+            def __init__(self, items: list[object]) -> None:
+                self._items = items
+
+            def __getitem__(self, index: int) -> object:
+                return self._items[index]
+
         assert workflow.parallel([first, second], max_concurrent=2) == [1, 2]
+        assert workflow.parallel(_GetItemSequence([lambda: 10, lambda: 20]), max_concurrent=2) == [10, 20]  # type: ignore[arg-type]
         with pytest.raises(workflow.PartialFailure) as caught:
             workflow.foreach([3, 0, 2], divide)
         assert caught.value.items == [3, 0, 2]
@@ -548,6 +757,14 @@ def test_fanout_runs_concurrently_orders_results_and_keeps_errors(
             workflow.parallel([first], max_concurrent=0)
         with pytest.raises(workflow.WorkflowError, match="capture the same loop variable"):
             workflow.parallel([lambda: i for i in range(3)])  # noqa: B023 - exercise the SDK guard
+        expected = r"parallel\(\) takes functions\." if durable else "zero-arg callables"
+        for bad_call in (
+            lambda: workflow.parallel([("calculator.calculate", {"a": 1})]),  # type: ignore[list-item]
+            lambda: workflow.parallel(divide, [1, 2]),  # type: ignore[arg-type]
+            lambda: workflow.parallel(bytearray(b"ab")),  # type: ignore[arg-type]
+        ):
+            with pytest.raises(workflow.WorkflowError, match=expected):
+                bad_call()
 
 
 def test_inline_and_durable_sdk_capabilities(monkeypatch: pytest.MonkeyPatch) -> None:

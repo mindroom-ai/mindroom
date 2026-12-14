@@ -9,11 +9,16 @@ the client their config injects.
 from __future__ import annotations
 
 import ast
+import asyncio
 import json
 import os
+import subprocess
+import sys
+import threading
 from copy import deepcopy
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, get_args
+from typing import TYPE_CHECKING, Any, Literal, get_args
+from unittest.mock import Mock, call, sentinel
 
 import anthropic
 import httpx
@@ -23,30 +28,54 @@ from google.oauth2.credentials import Credentials
 from pydantic import ValidationError
 from structlog.testing import capture_logs
 
+from mindroom.agent_loop.helper import complete_prompt_with_failed_usage
+from mindroom.ai_policy import AIPolicyScope, current_ai_policy_scope, rebind_ai_policy_scope
+from mindroom.budgets.pricing import model_prices
+from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.main import Config, iter_config_validation_messages
-from mindroom.config.models import DebugConfig, ModelConfig
+from mindroom.config.models import DebugConfig, ModelConfig, ModelPricing, ReasoningConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.llm.errors import MALFORMED_TOOL_CALL, MISSING_API_KEY, ModelSafeguardRefusal, ProviderError
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import ModelRequest, ToolSpec, TurnCompleted, UsageReported, complete
+from mindroom.llm.provider import (
+    ModelRequest,
+    ModelSelected,
+    ProviderCallSink,
+    ReasoningDelta,
+    ReasoningReset,
+    ToolSpec,
+    TurnCompleted,
+    UsageReported,
+    complete,
+)
 from mindroom.llm.request_context import bind_request_headers
-from mindroom.providers import names
+from mindroom.llm.usage import RunMetrics, TokenCounts
+from mindroom.providers import names, registry
 from mindroom.providers.anthropic.messages import ClaudeProvider
 from mindroom.providers.anthropic.settings import ClaudeRouteKind
 from mindroom.providers.claude_code.adapter import ClaudeCodeProvider
 from mindroom.providers.gemini.adapter import GeminiProvider
+from mindroom.providers.github_copilot.adapter import GitHubCopilotProvider
 from mindroom.providers.identity import model_identity
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from mindroom.providers.names import PROVIDER_ROUTES
 from mindroom.providers.ollama.adapter import OllamaProvider
-from mindroom.providers.openai.build import OPENAI_FAMILY_PROVIDERS
+from mindroom.providers.openai.build import OPENAI_FAMILY_PROVIDERS, accepted_extra_kwargs, build_provider
 from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.providers.openai.responses import ResponsesAdapter
-from mindroom.providers.pipeline.guidance_retry import MALFORMED_FUNCTION_CALL_GUIDANCE
-from mindroom.providers.registry import build_model_provider, stream_idle_timeout_seconds
+from mindroom.providers.pipeline.guidance_retry import _MALFORMED_FUNCTION_CALL_GUIDANCE
+from mindroom.providers.registry import (
+    _stream_idle_timeout_seconds,
+    build_model_provider,
+    check_extra_kwargs,
+    supports_tool_free_requests,
+)
 from mindroom.providers.synthetic_adapter import SyntheticProvider
+from mindroom.tool_system.runtime_context import live_config_context
+from mindroom.tool_system.worker_routing import ToolExecutionIdentity, build_requester_execution_identity
+from mindroom.usage.settlement import price_run_usage
 from tests.agno_parity.golden_files import render
 from tests.providers.bare_adapter import bare_adapter, drain_into
 from tests.providers.golden_support import (
@@ -60,13 +89,14 @@ from tests.providers.golden_support import (
     parsed_turn,
     sse_response,
 )
-from tests.providers.openai_family_support import write_cli_logins
+from tests.providers.openai_family_support import provider_runtime, write_cli_logins
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
     from mindroom.constants import RuntimePaths
     from mindroom.llm.provider import StreamEvent
+    from mindroom.llm.usage import HelperUsage, ProviderCall
 
 _GOOGLE_TOKEN = "parity-google-token"  # noqa: S105 - synthetic SDK credential
 _BAD_REQUEST = {"type": "error", "error": {"type": "invalid_request_error", "message": "bad", "code": 400}}
@@ -91,6 +121,122 @@ def runtime_paths(tmp_path: Path) -> RuntimePaths:
     config_path = tmp_path / "config.yaml"
     config_path.write_text("router:\n  model: default\n", encoding="utf-8")
     return resolve_runtime_paths(config_path=config_path, storage_path=tmp_path / "data", process_env={})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("composer", [False, True], ids=["model", "composer"])
+async def test_async_builder_keeps_loop_responsive_and_preserves_context(
+    runtime_paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+    composer: bool,
+) -> None:
+    """The patched sync builder sees the caller's policy and can block without stalling the loop."""
+    config = Config()
+    scope = AIPolicyScope(frozenset({"local"}), "test")
+    loop = asyncio.get_running_loop()
+    beat = threading.Event()
+
+    def build(*_args: object, **_kwargs: object) -> object:
+        loop.call_soon_threadsafe(beat.set)
+        assert beat.wait(timeout=2), "event loop stalled during provider construction"
+        assert current_ai_policy_scope() == scope
+        return sentinel.provider
+
+    builder = Mock(side_effect=build)
+    with rebind_ai_policy_scope(scope):
+        if composer:
+            identity = Mock(spec=ToolExecutionIdentity)
+            monkeypatch.setattr(registry, "_build_composer_model_provider", builder)
+            result = await registry.abuild_composer_model_provider(
+                config,
+                runtime_paths,
+                model_name="primary",
+                execution_identity=identity,
+                budget_monitor=None,
+                fallback_models=(),
+            )
+            builder.assert_called_once_with(
+                config,
+                runtime_paths,
+                model_name="primary",
+                execution_identity=identity,
+                budget_monitor=None,
+                fallback_models=(),
+            )
+        else:
+            monkeypatch.setattr(registry, "build_model_provider", builder)
+            result = await registry.abuild_model_provider(config, runtime_paths)
+            builder.assert_called_once_with(config, runtime_paths)
+    assert result is sentinel.provider
+
+
+@pytest.mark.asyncio
+async def test_async_model_builder_forwards_only_supplied_arguments(
+    runtime_paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sync builders can rely on their own defaults and still receive explicitly supplied default values."""
+    config = Config()
+    identity = Mock(spec=ToolExecutionIdentity)
+    builder = Mock(return_value=sentinel.provider)
+    monkeypatch.setattr(registry, "build_model_provider", builder)
+
+    await registry.abuild_model_provider(config, runtime_paths)
+    await registry.abuild_model_provider(config, runtime_paths, "m")
+    await registry.abuild_model_provider(config, runtime_paths, "m", execution_identity=identity)
+    await registry.abuild_model_provider(config, runtime_paths, purpose="summary")
+    await registry.abuild_model_provider(config, runtime_paths, "default", execution_identity=None, purpose="chat")
+
+    assert builder.call_args_list == [
+        call(config, runtime_paths),
+        call(config, runtime_paths, "m"),
+        call(config, runtime_paths, "m", execution_identity=identity),
+        call(config, runtime_paths, purpose="summary"),
+        call(config, runtime_paths, "default", execution_identity=None, purpose="chat"),
+    ]
+
+
+def test_async_builder_keeps_loop_responsive_during_cold_anthropic_import(tmp_path: Path) -> None:
+    """Observe a heartbeat from inside an actual first import, independent of how long the SDK takes to load."""
+    probe = """
+import asyncio, sys, threading
+from importlib.abc import MetaPathFinder
+from pathlib import Path
+
+from mindroom.config.main import Config
+from mindroom.config.models import ModelConfig
+from mindroom.constants import resolve_runtime_paths
+from mindroom.providers.registry import abuild_model_provider
+
+async def main():
+    root = Path(sys.argv[1])
+    paths = resolve_runtime_paths(config_path=root / "config.yaml", storage_path=root, process_env={})
+    config = Config(models={"default": ModelConfig(provider="anthropic", id="test-model", api_key="test-key")})
+    loop = asyncio.get_running_loop()
+    beat = threading.Event()
+
+    class WatchImport(MetaPathFinder):
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname == "anthropic":
+                loop.call_soon_threadsafe(beat.set)
+                assert beat.wait(timeout=2), "event loop stalled during lazy SDK import"
+            return None  # Let the real SDK import proceed.
+
+    sys.meta_path.insert(0, WatchImport())
+    assert "anthropic" not in sys.modules
+    await abuild_model_provider(config, paths)
+    assert "anthropic" in sys.modules and beat.is_set()
+
+asyncio.run(main())
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", probe, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=45,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
 
 
 def _user(text: str = "Hi", **media: Any) -> Message:  # noqa: ANN401 - media fields
@@ -178,6 +324,21 @@ _ROUTES: dict[str, tuple[dict[str, Any], type, str]] = {
     "deepseek": ({"provider": "deepseek", "id": "deepseek-flash"}, ChatAdapter, "DeepSeek"),
     "zai": ({"provider": "zai", "id": "glm-5.3"}, ChatAdapter, "ZAI"),
     "synthetic": ({"provider": "synthetic", "id": "lorem-ipsum"}, SyntheticProvider, "Synthetic"),
+    "github_copilot": (
+        {"provider": "github_copilot", "id": "gpt-5-mini"},
+        GitHubCopilotProvider,
+        "GitHub Copilot",
+    ),
+    "copilot": (
+        {"provider": "copilot", "id": "gpt-5-mini"},
+        GitHubCopilotProvider,
+        "GitHub Copilot",
+    ),
+    "github-copilot": (
+        {"provider": "github-copilot", "id": "gpt-5-mini"},
+        GitHubCopilotProvider,
+        "GitHub Copilot",
+    ),
     "claude_code": (
         {"provider": "claude_code", "id": "claude-sonnet-5-5", "extra_kwargs": {"effort": "low"}},
         ClaudeCodeProvider,
@@ -279,6 +440,64 @@ def test_unknown_models_are_rejected(runtime_paths: RuntimePaths) -> None:
         build_model_provider(config, runtime_paths, "missing")
 
 
+@pytest.mark.parametrize("route", ["llama_cpp", "openai-chat-completions"])
+@pytest.mark.parametrize("value", [True, False, None])
+def test_chat_routes_accept_a_boolean_or_null_reasoning_replay_setting(
+    runtime_paths: RuntimePaths,
+    route: str,
+    value: bool | None,
+) -> None:
+    model = ModelConfig(**_ROUTES[route][0], extra_kwargs={"replay_reasoning_content": value})
+
+    check_extra_kwargs(model, runtime_paths)
+    adapter = build_provider(model, provider_runtime(runtime_paths))
+
+    assert isinstance(adapter, ChatAdapter)
+    assert adapter.wire.replay_reasoning_content is value
+
+
+@pytest.mark.parametrize(
+    ("route", "value", "error"),
+    [
+        ("llama_cpp", "false", r"extra_kwargs\.replay_reasoning_content must be a boolean or null, not str"),
+        ("llama_cpp", 1, r"extra_kwargs\.replay_reasoning_content must be a boolean or null, not int"),
+        (
+            "openai-chat-completions",
+            "false",
+            r"extra_kwargs\.replay_reasoning_content must be a boolean or null, not str",
+        ),
+        ("openai-chat-completions", 1, r"extra_kwargs\.replay_reasoning_content must be a boolean or null, not int"),
+        ("openai-responses", True, "Unsupported extra_kwargs for provider 'openai': replay_reasoning_content"),
+    ],
+)
+def test_invalid_reasoning_replay_settings_fail_validation_and_build(
+    runtime_paths: RuntimePaths,
+    route: str,
+    value: str | int,
+    error: str,
+) -> None:
+    model = ModelConfig(**_ROUTES[route][0], extra_kwargs={"replay_reasoning_content": value})
+
+    with pytest.raises(ValueError, match=error):
+        check_extra_kwargs(model, runtime_paths)
+    with pytest.raises(ValueError, match=error):
+        build_provider(model, provider_runtime(runtime_paths))
+
+
+def test_unknown_openai_keys_are_reported_before_invalid_reasoning_replay(runtime_paths: RuntimePaths) -> None:
+    model = ModelConfig(
+        **_ROUTES["openai-chat-completions"][0],
+        extra_kwargs={"replay_reasoning_content": "false", "unknown_setting": True},
+    )
+
+    assert "replay_reasoning_content" in accepted_extra_kwargs(model, runtime_paths)
+    error = "Unsupported extra_kwargs for provider 'openai': unknown_setting"
+    with pytest.raises(ValueError, match=error):
+        check_extra_kwargs(model, runtime_paths)
+    with pytest.raises(ValueError, match=error):
+        build_provider(model, provider_runtime(runtime_paths))
+
+
 def test_config_load_rejects_an_unknown_provider_at_its_model() -> None:
     """A misspelled provider fails config load, naming the model and the providers to choose from."""
     with pytest.raises(ValidationError) as info:
@@ -288,7 +507,8 @@ def test_config_load_rejects_an_unknown_provider_at_its_model() -> None:
         (
             "models → default → provider",
             "Unknown provider 'opneai': use one of anthropic, azure, bedrock_claude, cerebras, claude_code, codex, "
-            "deepseek, google, groq, kimi, llama_cpp, ollama, openai, openrouter, synthetic, vertexai_claude, zai",
+            "deepseek, github_copilot, google, groq, kimi, llama_cpp, ollama, openai, openrouter, synthetic, "
+            "vertexai_claude, zai",
         ),
     ]
 
@@ -320,7 +540,8 @@ def test_every_model_name_config_load_accepts_builds(name: str, runtime_paths: R
 def test_config_accepts_exactly_the_providers_the_registry_builds() -> None:
     claude_routes = frozenset(get_args(ClaudeRouteKind.__value__))
 
-    assert OPENAI_FAMILY_PROVIDERS | claude_routes | {"claude_code", "google", "ollama", "synthetic"} == PROVIDER_ROUTES
+    other_routes = {"claude_code", "github_copilot", "google", "ollama", "synthetic"}
+    assert OPENAI_FAMILY_PROVIDERS | claude_routes | other_routes == PROVIDER_ROUTES
 
 
 def test_the_dashboard_provider_fixture_lists_exactly_the_values_config_load_accepts() -> None:
@@ -417,20 +638,20 @@ def test_stream_idle_limit_policy(tmp_path: Path) -> None:
         process_env={"ANTHROPIC_VERTEX_BASE_URL": "https://vertex.proxy.example/v1"},
     )
     hosted = ModelConfig(provider="openai", id="gpt-6-astra")
-    assert stream_idle_timeout_seconds(hosted, with_vertex_base_url) == 300.0
+    assert _stream_idle_timeout_seconds(hosted, with_vertex_base_url) == 300.0
     vertex = ModelConfig(provider="vertexai_claude", id="claude-sonnet-5-5")
-    assert stream_idle_timeout_seconds(vertex, with_base_url) == 300.0
-    assert stream_idle_timeout_seconds(ModelConfig(provider="llama_cpp", id="m"), paths) is None
+    assert _stream_idle_timeout_seconds(vertex, with_base_url) == 300.0
+    assert _stream_idle_timeout_seconds(ModelConfig(provider="llama_cpp", id="m"), paths) is None
     assert (
-        stream_idle_timeout_seconds(ModelConfig(provider="zai", id="m", extra_kwargs={"base_url": "http://x"}), paths)
+        _stream_idle_timeout_seconds(ModelConfig(provider="zai", id="m", extra_kwargs={"base_url": "http://x"}), paths)
         is None
     )
     assert (
-        stream_idle_timeout_seconds(ModelConfig(provider="openai", id="m", stream_idle_timeout_seconds=0), paths)
+        _stream_idle_timeout_seconds(ModelConfig(provider="openai", id="m", stream_idle_timeout_seconds=0), paths)
         is None
     )
     assert (
-        stream_idle_timeout_seconds(ModelConfig(provider="groq", id="m", stream_idle_timeout_seconds=12), paths) == 12
+        _stream_idle_timeout_seconds(ModelConfig(provider="groq", id="m", stream_idle_timeout_seconds=12), paths) == 12
     )
 
 
@@ -493,8 +714,8 @@ async def test_an_endpoint_the_runtime_env_sets_has_no_idle_limit_by_default(
         await complete(provider, ModelRequest(messages=[_user()]))
 
     assert str(wire.requests[0].url).startswith(endpoint)
-    assert stream_idle_timeout_seconds(model_config, hosted) == 300.0
-    assert stream_idle_timeout_seconds(model_config, proxied) is None
+    assert _stream_idle_timeout_seconds(model_config, hosted) == 300.0
+    assert _stream_idle_timeout_seconds(model_config, proxied) is None
 
 
 # --- Credentials --------------------------------------------------------------------------------------------
@@ -1103,6 +1324,13 @@ def _claude_refusal(_request: httpx.Request) -> httpx.Response:
     }
     events = [
         {"type": "message_start", "message": message},
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}},
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": "Abandoned thought."},
+        },
+        {"type": "content_block_stop", "index": 0},
         {
             "type": "message_delta",
             "delta": {"stop_reason": "refusal", "stop_sequence": None},
@@ -1136,6 +1364,167 @@ async def test_a_refusal_fails_the_request_once_and_its_usage_is_counted(
     assert [(usage.tokens.input_tokens, usage.tokens.output_tokens) for usage in final_usage] == [(40, 9)]
     (usage_line,) = [entry for entry in logs if entry["event"] == "LLM usage"]
     assert (usage_line["input_tokens"], usage_line["output_tokens"]) == (40, 9)
+
+
+@pytest.mark.asyncio
+async def test_configured_refusal_chain_streams_thinking_and_accounts_for_all_failed_attempts(
+    runtime_paths: RuntimePaths,
+    wire: Wire,
+) -> None:
+    routes = {
+        name: ModelConfig(provider="anthropic", id=f"claude-{name}", api_key="sk-test")
+        for name in ("primary", "z-first", "a-last")
+    }
+    routes["primary"].fallbacks = ["z-first", "a-last"]
+    config = Config(models=routes)
+    provider = build_model_provider(config, runtime_paths, "primary")
+    wire.replies.extend([_claude_refusal] * 3)
+    failed_usage: list[HelperUsage] = []
+
+    with pytest.raises(ModelSafeguardRefusal) as raised:
+        await complete_prompt_with_failed_usage(provider, "Summarize this", on_failed_usage=failed_usage.append)
+
+    error = raised.value
+    assert [identity.id for identity, _ in error.prior_usage] == ["claude-primary", "claude-z-first"]
+    assert error.model_id == "claude-a-last"
+    [usage] = failed_usage
+    assert usage.metrics.tokens.total_tokens == 3 * 49
+    assert usage.provider_calls == error.provider_calls
+    assert [
+        (call.model_name, call.outcome, call.tokens.total_tokens) for call in error.provider_calls if call.tokens
+    ] == [(name, "failed", 49) for name in routes]
+    assert len(wire.requests) == len(routes)
+
+    good = load_golden(FIXTURE_ROOT / "openai_chat" / "plain_turn.json")
+    config.models["a-last"] = ModelConfig(
+        provider="openai",
+        id="gpt-6-astra",
+        api="chat_completions",
+        api_key="sk-test",
+    )
+    provider = build_model_provider(config, runtime_paths, "primary")
+    wire.replies.extend([_claude_refusal, _claude_refusal, lambda _: encoded_response(good["response_raw"])])
+    events: list[StreamEvent] = []
+    with capture_logs() as logs:
+        await drain_into(events, provider, ModelRequest(messages=[_user("Try again")]))
+
+    assert [
+        event.model_name if isinstance(event, ModelSelected) else event
+        for event in events
+        if isinstance(event, ModelSelected | ReasoningDelta | ReasoningReset)
+    ] == [
+        "primary",
+        ReasoningDelta("Abandoned thought."),
+        ReasoningReset(),
+        "z-first",
+        ReasoningDelta("Abandoned thought."),
+        ReasoningReset(),
+        "a-last",
+    ]
+    assert isinstance(turn := events[-1], TurnCompleted)
+    assert turn.message.meta.fallback_model == "a-last"
+    assert [log["provider_code"] for log in logs if log["event"] == "model_fallback_used"] == ["refusal", "refusal"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("pinned_default", "live_default"), [("high", "low"), ("low", "high")])
+async def test_budget_fallback_uses_pinned_reasoning_default_after_reload(
+    runtime_paths: RuntimePaths,
+    wire: Wire,
+    pinned_default: Literal["low", "high"],
+    live_default: Literal["low", "high"],
+) -> None:
+    """Only a pinned route that actually dispatches at low can use the paid@low cap exemption."""
+    config = Config(
+        models={
+            "default": ModelConfig(provider="anthropic", id="claude-sonnet-5-5", api_key="sk-test", fallbacks=["paid"]),
+            "paid": ModelConfig(
+                provider="openai",
+                api="chat_completions",
+                id="gpt-6.3-astra",
+                api_key="sk-test",
+                pricing=ModelPricing(input=5, output=25),
+                reasoning=ReasoningConfig(levels=["low", "high"], default=pinned_default),
+            ),
+        },
+        budgets=BudgetsConfig(fallback_model="paid@low", monthly_limit_usd=0),
+    )
+    reloaded = config.model_copy(deep=True)
+    reloaded.models["paid"].reasoning = ReasoningConfig(levels=["low", "high"], default=live_default)
+    live = config
+
+    def refuse_after_reload(request: httpx.Request) -> httpx.Response:
+        nonlocal live
+        live = reloaded
+        return _claude_refusal(request)
+
+    good = load_golden(FIXTURE_ROOT / "openai_chat" / "plain_turn.json")
+    wire.replies.extend([refuse_after_reload, lambda _: encoded_response(good["response_raw"])])
+    identity = build_requester_execution_identity(
+        agent_name="agent",
+        runtime_paths=runtime_paths,
+        requester_id="@alice:localhost",
+    )
+    provider = build_model_provider(config, runtime_paths, execution_identity=identity)
+    request = ModelRequest(messages=[_user()])
+    with live_config_context(lambda: live):
+        if pinned_default == "high":
+            with pytest.raises(ModelSafeguardRefusal):
+                await complete(provider, request)
+            assert len(wire.requests) == 1
+        else:
+            turn = await complete(provider, request)
+            assert turn.message.meta.fallback_model == "paid"
+            assert len(wire.requests) == 2
+            assert wire.body(1)["reasoning_effort"] == "low"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "payload", "provider_code"),
+    [
+        ("anthropic", {"type": "invalid_request_error", "message": "Output blocked by content filtering policy"}, None),
+        ("openai", {"code": "content_policy_violation", "message": "Rejected"}, "content_policy_violation"),
+        (
+            "openrouter",
+            {"code": 403, "message": "Rejected", "metadata": {"reasons": ["safety"], "flagged_input": "example"}},
+            "moderation_blocked",
+        ),
+        (
+            "openrouter",
+            {"code": 400, "message": "Rejected", "metadata": {"raw": '{"error":{"code":"content_policy_violation"}}'}},
+            "content_policy_violation",
+        ),
+        (
+            "google",
+            {"code": 400, "message": "Rejected", "status": "INVALID_ARGUMENT", "details": [{"reason": "SAFETY"}]},
+            "SAFETY",
+        ),
+    ],
+)
+async def test_http_model_safeguards_normalize_to_a_refusal(
+    runtime_paths: RuntimePaths,
+    wire: Wire,
+    route: str,
+    payload: dict[str, Any],
+    provider_code: str | None,
+) -> None:
+    status = 403 if payload.get("code") == 403 else 400
+    wire.replies.append(lambda _: httpx.Response(status, json={"type": "error", "error": payload}))
+    config = (
+        _gemini_config(wire)
+        if route == "google"
+        else Config(models={route: ModelConfig(provider=route, id="test-model", api_key="sk-test")})
+    )
+    if route in {"openai", "openrouter"}:
+        config.models[route].api = "chat_completions"
+    with pytest.raises(ModelSafeguardRefusal) as refused:
+        await complete(
+            build_model_provider(config, runtime_paths, "gemini" if route == "google" else route),
+            ModelRequest(messages=[_user()]),
+        )
+    assert (refused.value.status_code, refused.value.provider_code) == (status, provider_code)
+    assert len(wire.requests) == 1
 
 
 def _gemini_malformed(_request: httpx.Request) -> httpx.Response:
@@ -1178,23 +1567,35 @@ async def test_a_malformed_tool_call_is_answered_once_with_guidance_that_is_not_
 
     assert turn.content == "Sunny."
     assert len(wire.requests) == 2
-    assert MALFORMED_FUNCTION_CALL_GUIDANCE not in _texts(wire.body(0))
-    assert _texts(wire.body(1)) == [*_texts(wire.body(0)), MALFORMED_FUNCTION_CALL_GUIDANCE]
+    assert _MALFORMED_FUNCTION_CALL_GUIDANCE not in _texts(wire.body(0))
+    assert _texts(wire.body(1)) == [*_texts(wire.body(0)), _MALFORMED_FUNCTION_CALL_GUIDANCE]
     assert [message.content for message in messages] == ["Weather in Paris?"]
 
 
 @pytest.mark.asyncio
-async def test_the_usage_of_a_malformed_tool_call_counts_toward_the_retried_turn(runtime_paths: RuntimePaths) -> None:
-    """The provider bills the attempt that wrote the malformed call, so its usage joins the guidance retry's turn."""
+@pytest.mark.parametrize("reports_usage", [False, True], ids=["missing-usage", "reported-usage"])
+async def test_the_usage_of_a_malformed_tool_call_counts_toward_the_retried_turn(
+    runtime_paths: RuntimePaths,
+    reports_usage: bool,
+) -> None:
+    """The malformed attempt contributes its known cost or marks the retry's spend incomplete."""
     candidate = {"content": {"role": "model", "parts": []}, "finishReason": "MALFORMED_FUNCTION_CALL"}
-    malformed = {"candidates": [candidate], "usageMetadata": {"promptTokenCount": 30, "candidatesTokenCount": 5}}
+    malformed: dict[str, Any] = {"candidates": [candidate]}
+    if reports_usage:
+        malformed["usageMetadata"] = {"promptTokenCount": 30, "candidatesTokenCount": 5}
     answered = {
         "candidates": [{"content": {"role": "model", "parts": [{"text": "Sunny."}]}, "finishReason": "STOP"}],
         "usageMetadata": {"promptTokenCount": 40, "candidatesTokenCount": 9},
     }
     wire = Wire(sse_response([malformed]), sse_response([answered]))
-    provider = build_model_provider(_gemini_config(wire), runtime_paths, "gemini")
-    request = ModelRequest(messages=[_user("Weather in Paris?")])
+    config = _gemini_config(wire)
+    config.models["gemini"].pricing = ModelPricing(input=1, output=2)
+    provider = build_model_provider(config, runtime_paths, "gemini")
+    attempts: list[ProviderCall] = []
+    request = ModelRequest(
+        messages=[_user("Weather in Paris?")],
+        provider_call_sink=ProviderCallSink(record=attempts.append),
+    )
 
     events = [event async for event in provider.stream(request)]
 
@@ -1206,10 +1607,33 @@ async def test_the_usage_of_a_malformed_tool_call_counts_toward_the_retried_turn
     turn = events[-1]
     assert isinstance(turn, TurnCompleted)
     # Each attempt reports its usage as it arrives; the guidance retry settles the malformed attempt's report first.
-    assert reports == [(30, 5, False), (30, 5, True), (40, 9, False), (40, 9, True)]
-    assert (turn.message.metrics.tokens.input_tokens, turn.message.metrics.tokens.output_tokens) == (70, 14)
-    assert turn.message.meta.aggregate_usage is True
+    earlier = [(30, 5, False), (30, 5, True)] if reports_usage else []
+    assert reports == [*earlier, (40, 9, False), (40, 9, True)]
     assert len(wire.requests) == 2
+    assert turn.message.metrics is not None
+    tokens = turn.message.metrics.tokens
+    assert (tokens.input_tokens, tokens.output_tokens) == ((70, 14) if reports_usage else (40, 9))
+    assert bool(turn.message.meta.aggregate_usage) is reports_usage
+    failed, _completed = attempts
+    assert failed.outcome == "failed"
+    assert failed.tokens == (TokenCounts(input_tokens=30, output_tokens=5, total_tokens=35) if reports_usage else None)
+    assert failed.cost_unknown is not reports_usage
+
+    cost, unknown, (failed, completed) = price_run_usage(
+        RunMetrics(tokens=tokens),
+        attempts,
+        model_provider=provider.identity.provider,
+        model_id=provider.identity.id,
+        prices=model_prices(config),
+    )
+    assert cost == pytest.approx(0.000098 if reports_usage else 0.000058)
+    assert unknown is not reports_usage
+    assert failed.cost_usd == (pytest.approx(0.000040) if reports_usage else None)
+    assert (completed.outcome, completed.cost_usd, completed.cost_unknown) == (
+        "completed",
+        pytest.approx(0.000058),
+        False,
+    )
 
 
 @pytest.mark.asyncio
@@ -1222,22 +1646,101 @@ async def test_a_second_malformed_tool_call_fails_the_request(runtime_paths: Run
         await complete(provider, ModelRequest(messages=[_user("Weather in Paris?")]))
 
     assert raised.value.code == MALFORMED_TOOL_CALL
-    assert [_texts(wire.body(index)).count(MALFORMED_FUNCTION_CALL_GUIDANCE) for index in range(2)] == [0, 1]
+    assert [_texts(wire.body(index)).count(_MALFORMED_FUNCTION_CALL_GUIDANCE) for index in range(2)] == [0, 1]
     assert len(wire.requests) == 2
 
 
-def test_source_modules_build_models_through_the_registry_module() -> None:
-    """``src`` calls ``build_model_provider`` on its module, the one attribute tests install their models at.
+@pytest.mark.parametrize("api", ["chat_completions", "responses"])
+@pytest.mark.parametrize("provider", ["openrouter", "openai"])
+@pytest.mark.parametrize(
+    ("model_id", "params", "supported"),
+    [
+        ("openai/gpt-5", {}, True),
+        ("openai/gpt-5", {"preset": "writer"}, False),
+        ("openai/gpt-5", {"extra_body": {"preset": "writer"}}, False),
+        ("@preset/writer", {}, False),
+        ("openai/gpt-5@preset/writer", {}, False),
+        ("perplexity/sonar", {}, False),
+        ("perplexity/sonar-pro", {"plugins": [{"id": "web", "enabled": False}]}, False),
+        ("openai/gpt-5", {"extra_body": {"models": ["perplexity/sonar-pro"]}}, False),
+    ],
+)
+def test_tool_free_readiness_rejects_openrouter_presets_and_sonar(
+    runtime_paths: RuntimePaths,
+    provider: str,
+    api: str,
+    model_id: str,
+    params: dict[str, object],
+    *,
+    supported: bool,
+) -> None:
+    """Tool-free edits must not route to an opaque preset or Sonar's integrated search."""
+    extra: dict[str, object] = {"request_params": params}
+    if provider == "openai":
+        extra["base_url"] = "https://openrouter.ai/api/v1"
+    model = ModelConfig.model_validate({"id": model_id, "provider": provider, "api": api, "extra_kwargs": extra})
+    assert supports_tool_free_requests(model, runtime_paths) is supported
 
-    ``plugin_api`` only re-exports it for plugins, and Tach keeps every MindRoom module from importing ``plugin_api``.
+
+_SYNC_PROVIDER_BUILDERS = {"build_model_provider", "build_single_model_provider", "_build_composer_model_provider"}
+
+
+def _provider_builder_sources() -> Iterator[tuple[Path, ast.Module]]:
+    root = Path(__file__).resolve().parents[2] / "src" / "mindroom"
+    for path in sorted(root.rglob("*.py")):
+        source = path.read_text(encoding="utf-8")
+        if any(builder in source for builder in _SYNC_PROVIDER_BUILDERS):
+            yield path.relative_to(root), ast.parse(source)
+
+
+def test_source_modules_build_models_through_the_registry_module() -> None:
+    """``src`` calls the sync builders on their module, where tests install their models.
+
+    ``plugin_api`` only re-exports a builder for plugins; Tach keeps other MindRoom modules from importing it.
     """
-    source_root = Path(__file__).resolve().parents[2] / "src" / "mindroom"
     bindings = [
-        f"{path.relative_to(source_root)}:{node.lineno}"
-        for path in sorted(source_root.rglob("*.py"))
-        if path != source_root / "plugin_api.py"
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
-        if isinstance(node, ast.ImportFrom) and any(alias.name == "build_model_provider" for alias in node.names)
+        f"{path}:{node.lineno}"
+        for path, tree in _provider_builder_sources()
+        if path != Path("plugin_api.py")
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and any(alias.name in _SYNC_PROVIDER_BUILDERS for alias in node.names)
     ]
 
     assert bindings == []
+
+
+def _callee_name(expr: ast.expr) -> str | None:
+    if isinstance(expr, ast.Name):
+        return expr.id
+    return expr.attr if isinstance(expr, ast.Attribute) else None
+
+
+def _loop_builder_calls(node: ast.AST) -> Iterator[int]:
+    if isinstance(node, ast.Call):
+        callee = node.func
+        while isinstance(callee, ast.Call) and _callee_name(callee.func) == "partial" and callee.args:
+            callee = callee.args[0]
+        if _callee_name(callee) in _SYNC_PROVIDER_BUILDERS:
+            yield node.lineno
+        elif isinstance(callee, ast.Lambda):
+            yield from _loop_builder_calls(callee.body)  # A lambda invoked here, not just passed to a worker.
+    # Callable arguments to thread helpers do not execute here; eagerly evaluated arguments and defaults do.
+    if isinstance(node, ast.Lambda):
+        yield from _loop_builder_calls(node.args)
+        return
+    for child in ast.iter_child_nodes(node):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or child not in node.body:
+            yield from _loop_builder_calls(child)
+
+
+def test_async_functions_do_not_call_sync_provider_builders() -> None:
+    """Flag direct builds on the event loop, but allow callables handed to workers."""
+    calls = [
+        f"{path}:{line}"
+        for path, tree in _provider_builder_sources()
+        for function in ast.walk(tree)
+        if isinstance(function, ast.AsyncFunctionDef)
+        for statement in function.body
+        for line in _loop_builder_calls(statement)
+    ]
+    assert not calls, "Synchronous provider construction in async code:\n" + "\n".join(calls)

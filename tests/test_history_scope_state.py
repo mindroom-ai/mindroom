@@ -3,17 +3,12 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom.constants import (
-    MATRIX_EVENT_ID_METADATA_KEY,
-    MATRIX_SEEN_EVENT_IDS_METADATA_KEY,
-    MINDROOM_HISTORY_METADATA_KEY,
-)
 from mindroom.history.interrupted_replay import (
     build_interrupted_replay_snapshot,
     is_interrupted_replay_run,
@@ -26,23 +21,30 @@ from mindroom.history.storage import (
     read_scope_state,
     remove_runs_answering,
     set_force_compaction,
-    with_force_compaction,
+    set_pending_idle_compaction,
 )
 from mindroom.history.types import (
     HistoryScope,
+    PendingIdleCompaction,
+    history_scope_state_from_metadata,
+    with_force_compaction,
+    with_pending_idle_compaction,
 )
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
+from mindroom.run_metadata_keys import (
+    MATRIX_EVENT_ID_METADATA_KEY,
+    MATRIX_SEEN_EVENT_IDS_METADATA_KEY,
+    MINDROOM_HISTORY_METADATA_KEY,
+)
 from mindroom.session_storage.agent_storage import create_agent_state_storage, create_state_storage
 from mindroom.session_storage.types import ConversationSession
-from tests.conftest import (
-    seed_session,
-)
 from tests.history_helpers import (
     _completed_run,
     _session,
     _team_session,
     trace_store_statements,
 )
+from tests.support.sessions import seed_session
 
 if TYPE_CHECKING:
     from mindroom.session_storage.store import ConversationStore
@@ -90,6 +92,170 @@ def test_clearing_the_force_flag_through_a_stale_session_lands_on_the_freshest_r
     assert persisted_session.metadata == {"other": "kept"}
     assert stale_session.metadata == persisted_session.metadata
     assert [run.run_id for run in persisted_session.runs] == ["run-1", "run-2"]
+
+
+def test_force_compaction_compare_and_clear_preserves_newer_intent_and_supports_legacy(
+    storage: ConversationStore,
+) -> None:
+    """Clearing by expected intent/focus leaves a newer queued request intact and handles legacy rows without intent."""
+    session = seed_session(storage, _session("session-1", runs=[_completed_run("run-1")]))
+
+    set_force_compaction(storage, session=session, forced=True, focus="first focus", intent_id="intent-1")
+    first_state = read_scope_state(session)
+    assert (
+        first_state.force_compact_before_next_run,
+        first_state.compaction_focus,
+        first_state.compaction_intent_id,
+    ) == (True, "first focus", "intent-1")
+
+    # A newer manual request overwrites the queued flag with a fresh intent id and focus.
+    set_force_compaction(storage, session=session, forced=True, focus="second focus", intent_id="intent-2")
+
+    # Compare-and-clear for the older in-flight request does not clobber the newer one.
+    set_force_compaction(
+        storage,
+        session=session,
+        forced=False,
+        expected_intent_id="intent-1",
+        expected_focus="first focus",
+    )
+    reloaded = storage.load_session("session-1")
+    assert reloaded is not None
+    preserved = read_scope_state(reloaded)
+    assert (
+        preserved.force_compact_before_next_run,
+        preserved.compaction_focus,
+        preserved.compaction_intent_id,
+    ) == (True, "second focus", "intent-2")
+
+    # Matching expected intent id and focus clears the flag, focus, and intent id together.
+    set_force_compaction(
+        storage,
+        session=reloaded,
+        forced=False,
+        expected_intent_id="intent-2",
+        expected_focus="second focus",
+    )
+    cleared = storage.load_session("session-1")
+    assert cleared is not None
+    assert cleared.metadata in (None, {})
+
+    # Legacy metadata lacking compaction_intent_id reads as intent_id=None and compare-and-clears cleanly.
+    storage.update_metadata(cleared, with_force_compaction)
+    legacy = storage.load_session("session-1")
+    assert legacy is not None
+    legacy_state = read_scope_state(legacy)
+    assert legacy_state.force_compact_before_next_run is True
+    assert legacy_state.compaction_intent_id is None
+    set_force_compaction(
+        storage,
+        session=legacy,
+        forced=False,
+        expected_intent_id=None,
+        expected_focus=None,
+    )
+    after_legacy_clear = storage.load_session("session-1")
+    assert after_legacy_clear is not None
+    assert not read_scope_state(after_legacy_clear).force_compact_before_next_run
+
+    # A legacy clear (expected_intent_id=None) also does not clobber a newer request carrying an intent id.
+    set_force_compaction(storage, session=after_legacy_clear, forced=True, focus="third", intent_id="intent-3")
+    set_force_compaction(
+        storage,
+        session=after_legacy_clear,
+        forced=False,
+        expected_intent_id=None,
+        expected_focus=None,
+    )
+    still_queued = storage.load_session("session-1")
+    assert still_queued is not None
+    assert read_scope_state(still_queued).compaction_intent_id == "intent-3"
+
+
+def test_pending_idle_compaction_preserves_other_history_metadata(storage: ConversationStore) -> None:
+    metadata = {
+        "unrelated": "kept",
+        MINDROOM_HISTORY_METADATA_KEY: {
+            "force_compact_before_next_run": True,
+            "pruned_tool_outputs": {"tool-call": 1},
+            "seen_event_ids": ["$kept"],
+        },
+    }
+    session = seed_session(storage, _session("session-1", metadata=metadata))
+    pending = PendingIdleCompaction("idle-1", 123, 0, "summary-model", 800, 80, 2, 2, summary_row_id=1)
+    set_pending_idle_compaction(storage, session=session, pending=pending)
+    reloaded = storage.load_session(session.session_id)
+    assert reloaded is not None
+    assert read_scope_state(reloaded).pending_idle_compaction == pending
+    replacement = replace(pending, id="idle-2")
+    set_pending_idle_compaction(storage, session=reloaded, pending=replacement)
+    set_pending_idle_compaction(storage, session=session, pending=None, expected_id=pending.id)
+    assert read_scope_state(session).pending_idle_compaction == replacement
+    set_pending_idle_compaction(storage, session=session, pending=None, expected_id=replacement.id)
+    assert storage.read_session_metadata(session.session_id) == metadata
+
+
+@pytest.mark.parametrize(
+    ("row_id", "checkpoint_id", "route"),
+    [(1, None, None), (None, "anchor", "route"), (1, "anchor", "route")],
+)
+def test_pending_idle_compaction_metadata_round_trip(
+    row_id: int | None,
+    checkpoint_id: str | None,
+    route: str | None,
+) -> None:
+    pending = PendingIdleCompaction(
+        "idle-1",
+        123,
+        0,
+        "model",
+        800,
+        80,
+        2,
+        2,
+        summary_row_id=row_id,
+        checkpoint_message_id=checkpoint_id,
+        checkpoint_route=route,
+    )
+    assert (
+        history_scope_state_from_metadata(with_pending_idle_compaction(None, pending)).pending_idle_compaction
+        == pending
+    )
+    if checkpoint_id is None:
+        legacy = {key: value for key, value in asdict(pending).items() if not key.startswith("checkpoint_")}
+        assert PendingIdleCompaction.from_metadata(legacy) == pending
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"duration_ms": -1},
+        {"runs_before": True},
+        {"summary_row_id": "1"},
+        {"summary_row_id": None},
+        {"checkpoint_message_id": "anchor"},
+        {"checkpoint_route": "route"},
+        {"checkpoint_message_id": "anchor", "checkpoint_route": ""},
+        {"checkpoint_message_id": 1, "checkpoint_route": "route"},
+        {"checkpoint_message_id": "anchor", "checkpoint_route": "route", "summary_row_id": False},
+        {"checkpoint_message_id": "anchor", "checkpoint_route": "route", "summary_row_id": 0},
+        {},
+    ],
+)
+def test_malformed_pending_idle_metadata_is_ignored(invalid: dict[str, object]) -> None:
+    pending = asdict(PendingIdleCompaction("idle-1", 123, 0, "summary-model", 800, 80, 2, 2, summary_row_id=1))
+    if not invalid:
+        del pending["summary_row_id"]
+    state = history_scope_state_from_metadata(
+        {
+            MINDROOM_HISTORY_METADATA_KEY: {
+                "pending_idle_compaction": {**pending, **invalid},
+                "force_compact_before_next_run": True,
+            },
+        },
+    )
+    assert state.pending_idle_compaction is None
+    assert state.force_compact_before_next_run
 
 
 @pytest.mark.parametrize("forced", [True, False], ids=["already-forced", "never-forced"])

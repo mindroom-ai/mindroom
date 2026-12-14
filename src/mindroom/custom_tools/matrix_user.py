@@ -27,11 +27,8 @@ from mindroom.custom_tools.matrix_user_reads import (
 from mindroom.custom_tools.matrix_user_writes import MatrixUserWrite, write_as_person
 from mindroom.matrix.user_masquerade import create_user_masquerade_client, user_appservice_token
 from mindroom.tool_system.authoring import Toolkit
-from mindroom.tool_system.runtime_context import (
-    append_tool_runtime_attachment_id,
-    get_tool_runtime_context,
-    require_tool_runtime_context,
-)
+from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.runtime_context import append_tool_runtime_attachment_id, require_tool_runtime_context
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -42,6 +39,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
     type _Run = Callable[[nio.AsyncClient, MatrixUserActor], Awaitable[dict[str, object]]]
+
+__all__ = ["MatrixUserTools"]
 
 _NOT_SET_UP = "matrix_user is not set up: the runtime has no MATRIX_USER_APPSERVICE_TOKEN."
 _NOT_THIS_AGENT = "matrix_user acts only for the agent it was built for."

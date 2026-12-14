@@ -1,5 +1,6 @@
 import type { WorkerScope } from "@/types/config";
 import type { ToolFieldSchema } from "@/hooks/useTools";
+import type { ConnectionIssue } from "@/connections/types";
 
 /**
  * Core type definitions for all integrations
@@ -19,12 +20,17 @@ export interface Integration {
   auth_provider?: string;
   oauth_provider_id?: string;
   oauth_client_configured?: boolean;
+  oauth_client_secret_required?: boolean;
+  oauth_can_provision_client?: boolean;
   oauth_custom_client_configured?: boolean;
   oauth_client_config_service?: string;
+  oauth_tool_config_service?: string;
   oauth_client_redirect_uri_supported?: boolean;
   oauth_default_redirect_uri?: string;
   oauth_service_account_configured?: boolean;
   oauth_reset_required?: boolean;
+  oauth_issue?: ConnectionIssue;
+  oauth_has_saved_grant?: boolean;
   status_error?: string;
   config_service?: string;
   oauth_fallback_fields?: string[];
@@ -44,11 +50,20 @@ export interface IntegrationScope {
   executionScope?: WorkerScope | null;
 }
 
+export interface IntegrationConnectOptions {
+  /** An existing connection cannot confirm that this new flow completed. */
+  reauthorize?: boolean;
+}
+
 export interface IntegrationProvider {
   loadStatus(scope?: IntegrationScope): Promise<IntegrationStatus>;
 
   /** Start the provider's own connection flow; providers set up in a dialog have none. */
-  connect?(scope?: IntegrationScope): Promise<void>;
+  connect?(
+    scope?: IntegrationScope,
+    signal?: AbortSignal,
+    options?: IntegrationConnectOptions,
+  ): Promise<void>;
 
   disconnect(scope?: IntegrationScope): Promise<void>;
 

@@ -21,6 +21,8 @@ from mindroom.tool_system.tool_function import ToolValue
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+__all__ = ["CartesiaTools"]
+
 logger = get_logger(__name__)
 
 _SpeakerGender = Literal["male", "female"]

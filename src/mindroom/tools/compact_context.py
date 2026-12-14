@@ -9,12 +9,14 @@ has no generic factory.
 from mindroom.tool_system.declarations import ToolCategory, ToolFileAccess, ToolMetadata
 from mindroom.tool_system.registration import register_builtin_tool_metadata
 
+__all__ = []
+
 register_builtin_tool_metadata(
     ToolMetadata(
         name="compact_context",
         file_access=ToolFileAccess.NONE,
         display_name="Context Compaction",
-        description="Compact conversation context mid-turn in this conversation scope",
+        description="Compact conversation context with optional summary focus",
         docs_url="https://docs.mindroom.chat/configuration/history/#manual-compaction",
         category=ToolCategory.PRODUCTIVITY,
         icon="Minimize2",

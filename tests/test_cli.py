@@ -21,12 +21,14 @@ from mindroom.cli import main as main_module
 from mindroom.cli.config import activate_cli_runtime
 from mindroom.cli.main import app
 from mindroom.config.main import Config
-from mindroom.entity_resolution import mindroom_user_id
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.users import _register_user
+from mindroom.requester_identity import mindroom_user_id
 from mindroom.startup_errors import PermanentStartupError
-from tests.conftest import TEST_ACCESS_TOKEN, TEST_PASSWORD
+from tests.listener_helpers import record_probe_sockets
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import TEST_ACCESS_TOKEN
+from tests.support.common import TEST_PASSWORD
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -425,7 +427,7 @@ def _probe_status(host: str, port: int) -> int:
     return httpx.get(f"http://{host}:{port}/api/health", trust_env=False).status_code
 
 
-def test_startup_probes_answer_on_every_localhost_address() -> None:
+def test_startup_probes_answer_on_every_localhost_address(monkeypatch: pytest.MonkeyPatch) -> None:
     """Like the real API server, `localhost` probes answer on both loopbacks, and a taken IPv4 loopback fails early."""
     _require_ipv6_loopback()
     families = {info[0] for info in socket.getaddrinfo("localhost", None, type=socket.SOCK_STREAM)}
@@ -444,7 +446,8 @@ def test_startup_probes_answer_on_every_localhost_address() -> None:
             for info in socket.getaddrinfo("localhost", port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE)
         ),
     )
-    (first_family, first_address), (second_family, second_address) = resolved[:2]
+    (first_family, _), (second_family, second_address) = resolved[:2]
+    created = record_probe_sockets(monkeypatch)
     # Probe connections leave TIME_WAIT entries, which SO_REUSEADDR skips just as the real API server does.
     with socket.socket(second_family) as occupied:
         occupied.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -455,11 +458,10 @@ def test_startup_probes_answer_on_every_localhost_address() -> None:
             serve_startup_probes("localhost", port, detail=_PAIRING),
         ):
             pass
-    # The first listener is released again after the failure.
-    with socket.socket(first_family) as released:
-        released.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        released.bind(first_address)
-        released.listen()
+    [(probe_sock, bound_port)] = created
+    assert bound_port == port
+    assert probe_sock.family == first_family
+    assert probe_sock.fileno() == -1
 
 
 def test_startup_probes_skip_an_unconfigured_ipv6_loopback(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -839,6 +841,8 @@ def test_run_validates_config_once_without_pairing_and_revalidates_after_pairing
 ) -> None:
     """Skipping pairing avoids a duplicate config load while preserving api_port; pairing re-validates refreshed state."""
     monkeypatch.delenv("MINDROOM_PORT", raising=False)
+    api_socket = tmp_path / "from-env.sock"
+    monkeypatch.setenv("MINDROOM_API_SOCKET_HOLDER", str(api_socket))
     config_path = tmp_path / "config.yaml"
     config_path.write_text("agents: {}\nmodels: {}\nrouter:\n  model: default\n", encoding="utf-8")
 
@@ -860,6 +864,7 @@ def test_run_validates_config_once_without_pairing_and_revalidates_after_pairing
     assert result.exit_code == 0, result.output
     assert load_spy.call_count == 1
     bot_main.assert_awaited_once()
+    assert bot_main.await_args.kwargs["api_socket_holder"] == api_socket
     passed_paths = bot_main.await_args.kwargs["runtime_paths"]
     assert passed_paths.env_value("MINDROOM_PORT") == "9876"
 
@@ -872,6 +877,7 @@ def test_run_validates_config_once_without_pairing_and_revalidates_after_pairing
             env_file.write("MINDROOM_LOCAL_CLIENT_ID=paired_id\nMINDROOM_LOCAL_CLIENT_SECRET=paired_secret\n")
 
     bot_main_paired = AsyncMock()
+    override_socket = tmp_path / "from-cli.sock"
     with (
         patch("mindroom.cli.connect.pair_local_install", side_effect=fake_pair),
         patch.object(
@@ -883,12 +889,22 @@ def test_run_validates_config_once_without_pairing_and_revalidates_after_pairing
     ):
         result = runner.invoke(
             app,
-            ["run", "--no-api", "--config", str(config_path), "--api-port", "9877"],
+            [
+                "run",
+                "--no-api",
+                "--config",
+                str(config_path),
+                "--api-port",
+                "9877",
+                "--api-socket-holder",
+                str(override_socket),
+            ],
         )
 
     assert result.exit_code == 0, result.output
     assert load_spy_paired.call_count == 2
     bot_main_paired.assert_awaited_once()
+    assert bot_main_paired.await_args.kwargs["api_socket_holder"] == override_socket
     refreshed_paths = bot_main_paired.await_args.kwargs["runtime_paths"]
     assert refreshed_paths.env_value("MINDROOM_LOCAL_CLIENT_ID") == "paired_id"
     assert refreshed_paths.env_value("MINDROOM_PORT") == "9877"

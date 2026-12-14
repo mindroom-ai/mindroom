@@ -13,7 +13,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ValidationError
 
 from mindroom.api import config_lifecycle
-from mindroom.api.app_state import notify_reactive_event_loop
+from mindroom.api.app_state import app_state, notify_reactive_event_loop
 from mindroom.authorization import is_sender_allowed_for_agent_reply_in_room
 from mindroom.bounded_bytes import ByteLimitExceededError, collect_bounded_bytes
 from mindroom.config.triggers import (
@@ -36,6 +36,7 @@ from mindroom.external_triggers.auth import (
     verify_trigger_request,
 )
 from mindroom.external_triggers.executor import (
+    ExternalTriggerReopenPermissionError,
     execute_external_trigger,
     is_external_trigger_owner_joined_target_room,
     post_external_trigger_notice,
@@ -55,11 +56,12 @@ from mindroom.external_triggers.store import (
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_room_admin import get_joined_rooms
 from mindroom.reactive_triggers.external_sources import (
+    EventSourceIgnoredReason,
     ExternalSourceAuthError,
     ExternalSourceBadRequestError,
-    ExternalSourceForbiddenError,
     ExternalSourceReplayError,
     ExternalSourceUnavailableError,
+    IgnoredExternalEvent,
     event_source_replay_store,
     fan_out_external_event,
     verify_and_normalize_ed25519_event,
@@ -81,6 +83,14 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.reactive_triggers.models import TriggerEvent
+
+__all__ = [
+    "ExternalEventSourceAcceptedResponse",
+    "event_sources_router",
+    "post_external_event_source",
+    "post_external_trigger",
+    "router",
+]
 
 router = APIRouter(prefix="/api/triggers", tags=["external-triggers"])
 event_sources_router = APIRouter(prefix="/api/event-sources", tags=["external-triggers"])
@@ -117,7 +127,7 @@ async def post_external_trigger(trigger_id: str, request: Request) -> ExternalTr
     _require_allowed_kind(trigger_snapshot, payload.kind)
     target_bot = _require_trigger_target(request, trigger_snapshot)
     try:
-        async with target_bot.admission_fence():
+        async with target_bot.new_work_admission_fence():
             config_lifecycle.rebind_current_request_snapshot(request)
             config, runtime_paths, trigger_snapshot = await _request_config_and_trigger_snapshot(trigger_id, request)
             if len(body) > trigger_snapshot.max_body_bytes:
@@ -136,7 +146,7 @@ async def post_external_trigger(trigger_id: str, request: Request) -> ExternalTr
                 trigger_snapshot,
                 config,
                 runtime_paths,
-                config_lifecycle.app_state(request.app).runtime.agent_reply_memberships,
+                app_state(request.app).runtime.agent_reply_memberships,
             )
             await _require_external_trigger_runtime_ready(target_bot, trigger_snapshot)
             await _require_owner_joined_target_room(target_bot, trigger_snapshot, config, runtime_paths)
@@ -149,6 +159,8 @@ async def post_external_trigger(trigger_id: str, request: Request) -> ExternalTr
                 runtime_paths=runtime_paths,
                 target_bot=target_bot,
             )
+    except ExternalTriggerReopenPermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ResponseAdmissionRefusedError as exc:
         raise HTTPException(status_code=503, detail="External trigger runtime is not available") from exc
 
@@ -549,7 +561,9 @@ async def _post_recovery_notice(
             client=cast("nio.AsyncClient", target_bot.client),
             snapshot=snapshot,
             text=f"✅ Trigger `{snapshot.trigger_id}` recovered: {activity} received.",
+            status="recovered",
             conversation_reader=target_bot.conversation_reader,
+            detail=f"{activity.capitalize()} received.",
             transaction_id=f"mindroom-heartbeat-{notice_kind}:{snapshot.uid}:{recovery_key}",
         )
     except Exception:
@@ -635,7 +649,7 @@ def _require_trigger_target(
     snapshot: TriggerDeliverySnapshot,
 ) -> AgentBot:
     """Return the running bot of the trigger's target, which posts the trigger and answers it."""
-    runtime = config_lifecycle.app_state(request.app).external_trigger_runtime
+    runtime = app_state(request.app).external_trigger_runtime
     if runtime is None or runtime.config_generation != snapshot.config_generation:
         raise HTTPException(status_code=503, detail="External trigger runtime is not available")
     target_bot = runtime.target_bot(snapshot.target.agent)
@@ -679,12 +693,14 @@ class ExternalEventSourceAcceptedResponse(BaseModel):
     source_id: str
     event_id: str
     matched_rules: int
+    ignored: EventSourceIgnoredReason | None = None
 
 
 @event_sources_router.post(
     "/{source_id}",
     status_code=202,
     response_model=ExternalEventSourceAcceptedResponse,
+    response_model_exclude_none=True,
 )
 async def post_external_event_source(
     source_id: str,
@@ -693,26 +709,40 @@ async def post_external_event_source(
     """Authenticate one shared external event source delivery and fan it out to matching rules."""
     config, runtime_paths, source = _request_config_and_event_source(source_id, request)
     body = await _read_bounded_body(request, max_body_bytes=source.max_body_bytes)
-    event = await _verify_and_normalize_event_source(
+    result = await _verify_and_normalize_event_source(
         source_id=source_id,
         source=source,
         request=request,
         body=body,
         runtime_paths=runtime_paths,
     )
+    if isinstance(result, IgnoredExternalEvent):
+        logger.debug(
+            "External event source delivery ignored",
+            source_id=source_id,
+            event_id=result.event_id,
+            reason=result.reason,
+        )
+        return ExternalEventSourceAcceptedResponse(
+            accepted=True,
+            source_id=source_id,
+            event_id=result.event_id,
+            matched_rules=0,
+            ignored=result.reason,
+        )
     matched_rules, pr_nudged = await _fan_out_event_source_firings(
         source_id=source_id,
         source=source,
-        event=event,
+        event=result,
         config=config,
         runtime_paths=runtime_paths,
     )
     if matched_rules > 0 or pr_nudged:
-        notify_reactive_event_loop(request.app, source_id=source_id, event_id=event.event_id)
+        notify_reactive_event_loop(request.app, source_id=source_id, event_id=result.event_id)
     return ExternalEventSourceAcceptedResponse(
         accepted=True,
         source_id=source_id,
-        event_id=event.event_id,
+        event_id=result.event_id,
         matched_rules=matched_rules,
     )
 
@@ -742,7 +772,7 @@ async def _verify_and_normalize_event_source(
     request: Request,
     body: bytes,
     runtime_paths: RuntimePaths,
-) -> TriggerEvent:
+) -> TriggerEvent | IgnoredExternalEvent:
     try:
         if isinstance(source, GitHubEventSourceConfig):
             return verify_and_normalize_github_webhook(
@@ -776,8 +806,6 @@ async def _verify_and_normalize_event_source(
         raise HTTPException(status_code=401, detail=str(exc)) from exc
     except ExternalSourceBadRequestError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
-    except ExternalSourceForbiddenError as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ExternalSourceReplayError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ExternalSourceUnavailableError as exc:

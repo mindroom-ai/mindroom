@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Literal
 from unittest.mock import AsyncMock, MagicMock
@@ -12,39 +13,37 @@ from unittest.mock import AsyncMock, MagicMock
 import nio
 import pytest
 
-from mindroom.approval.inbound import parse_approval_response_event
+from mindroom.approval.inbound import _parse_approval_response_event
 from mindroom.approval.manager import ApprovalManager
-from mindroom.approval.receipt import build_approval_receipt
+from mindroom.approval.receipt import _build_approval_receipt
 from mindroom.approval.response import plan_approval_calls, publish_generation, timed_grant_operation
 from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
 from mindroom.approval.transport import ApprovalMatrixTransport, _approval_delivery_content
 from mindroom.config.approval import ToolApprovalConfig
+from mindroom.config.authored_overrides import AUTHORED_OVERRIDE_INHERIT
 from mindroom.config.main import Config
-from mindroom.config.runtime import validate_config_with_runtime
-from mindroom.event_journal import (
-    ApprovalCall,
-    ApprovalCardView,
-    ApprovalDecisionMetadata,
-    ApprovalFailure,
-    BackgroundApprovalDecision,
-    CallKey,
-    DeliveryStage,
-    EventClass,
-    EventJournalStore,
-    EventKind,
-    InboundEvent,
-    MatrixDelivery,
-    approval_calls,
-    approval_grants,
+from mindroom.config.runtime import (
+    validate_config_with_runtime,
+    validate_config_with_runtime_tools,
+    validate_tool_registry,
 )
+from mindroom.credentials.manager import get_runtime_credentials_manager, get_runtime_shared_credentials_manager
+from mindroom.event_journal import approval_calls, approval_grants
+from mindroom.event_journal.approval_calls import ApprovalCall, BackgroundApprovalDecision, CallKey
+from mindroom.event_journal.approval_cards import ApprovalCardView, ApprovalDecisionMetadata
+from mindroom.event_journal.approval_continuations import ApprovalFailure
 from mindroom.event_journal.identity import journal_principal_id
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent, MatrixDelivery
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.llm.runs import ToolExecution
+from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.large_messages import content_fits_normal_event
 from mindroom.mcp.config import MCPServerConfig
 from mindroom.message_target import MessageTarget
 from mindroom.reply_lifecycle import ApprovalFailureKind
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.response_sources import ResponseSources
-from mindroom.tool_approval_grants import AUTO_APPROVE_OPTIONS, ApprovalOperation, grant_operation
+from mindroom.tool_approval_grants import AUTO_APPROVE_OPTIONS, ApprovalOperation, approval_binding, grant_operation
 from mindroom.tool_system.registry import builtin_tool_registry
 from tests.approval_card_helpers import (
     card_content,
@@ -54,20 +53,24 @@ from tests.approval_card_helpers import (
     wait_for_pending_card,
 )
 from tests.approval_continuation_helpers import approval_continuation
-from tests.conftest import (
+from tests.journal_membership_helpers import admit_room_membership
+from tests.reply_span_helpers import paused_for_approval
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.approvals import (
     approval_manager_for_test,
     approval_transport_for_test,
     handle_card_response_for_test,
-    test_runtime_paths,
 )
-from tests.journal_membership_helpers import admit_room_membership
-from tests.reply_span_helpers import paused_for_approval
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
     from mindroom.approval.manager import ApprovalActionResult
+    from mindroom.constants import RuntimePaths
+
+
+_BROWSER_GRANT_REQUESTER = "@alice:example.org"
 
 
 @pytest.mark.asyncio
@@ -154,24 +157,38 @@ async def test_origin_expiring_during_decision_does_not_advertise_a_nonexistent_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("approval_type", ["mindroom_policy", "tool_authored"])
+@pytest.mark.parametrize(
+    ("approval_type", "browser_default"),
+    [("mindroom_policy", None), ("tool_authored", None), ("mindroom_policy", "host"), ("mindroom_policy", "desktop")],
+)
 async def test_only_policy_pause_offers_timed_approval(
     journal_database: Callable[[], EventJournalStore],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     approval_type: str,
+    browser_default: str | None,
 ) -> None:
-    """Native confirmation remains per-call through the actual pause publisher."""
+    """Only policy-gated calls that do not route to Desktop get a timed approval on a paused reply."""
     journal = journal_database()
     manager = _manager(journal, tmp_path)
     monkeypatch.setattr("mindroom.approval.manager._MANAGER", manager)
     responder = journal.principal("agent@code")
-    config = Config(tool_approval=ToolApprovalConfig(default="require_approval"))
     runtime_paths = test_runtime_paths(tmp_path)
+    config = validate_config_with_runtime(
+        {
+            "models": {"default": {"provider": "openai", "id": "test-model"}},
+            "tool_approval": {"default": "require_approval"},
+            "agents": {"code": {"display_name": "Code", "worker_scope": "user_agent", "tools": ["browser"]}},
+        },
+        runtime_paths,
+    )
+    if browser_default is not None:
+        store = get_runtime_credentials_manager(runtime_paths).for_primary_runtime_scope("@human:test", "code")
+        store.save_credentials("browser", {"default_target": browser_default})
     tool = ToolExecution(
         tool_call_id="call-authored",
-        tool_name="shell",
-        tool_args={"command": "true"},
+        tool_name="shell" if browser_default is None else "browser_read",
+        tool_args={"command": "true"} if browser_default is None else {"action": "tabs"},
         requires_confirmation=True,
         approval_type=approval_type,
     )
@@ -180,7 +197,7 @@ async def test_only_policy_pause_offers_timed_approval(
         config=config,
         runtime_paths=runtime_paths,
         requester_id="@human:test",
-        toolkit_owners={("code", "shell"): "test_toolkit"},
+        toolkit_owners={("code", "shell"): "test_toolkit", ("code", "browser_read"): "browser"},
         room_id="!room:test",
         thread_id="$thread",
     )
@@ -232,14 +249,14 @@ async def test_only_policy_pause_offers_timed_approval(
             card_event_id="$authored-0-0",
         )
         assert card is not None
-        if approval_type == "mindroom_policy":
-            assert (await card_content(journal.principal("router@shared"), card))["auto_approve_options"] == [
-                300,
-                600,
-                1800,
-            ]
+        content = await card_content(journal.principal("router@shared"), card)
+        if approval_type == "mindroom_policy" and browser_default != "desktop":
+            assert content["auto_approve_options"] == [300, 600, 1800]
+            if browser_default == "host":
+                assert content["approval_scope"]["operation"]["mcp_tool_name"] == "tabs"
         else:
-            assert "auto_approve_options" not in (await card_content(journal.principal("router@shared"), card))
+            assert "auto_approve_options" not in content
+        if approval_type == "tool_authored":
             await _approve(manager, "$authored-0-0")
             current = await responder.approvals.approval_continuation("authored")
             assert current is not None
@@ -343,7 +360,7 @@ async def test_policy_pause_receipt_accepts_timed_authorization_without_claiming
                 stored = await responder.approvals.approval_continuation(name)
                 assert stored is not None
                 assert stored.state == "ready"
-                receipt = build_approval_receipt(stored.calls)
+                receipt = _build_approval_receipt(stored.calls)
                 assert "human approval was required and granted" in receipt
                 assert "matching timed approval window" in receipt
                 assert "card was shown" not in receipt
@@ -451,13 +468,11 @@ async def test_subsequent_granted_call_publishes_exact_terminal_receipt(
 async def test_automatic_receipt_reply_is_consumed_before_maintenance(
     journal_database: Callable[[], EventJournalStore],
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     lost_acknowledgement: bool,
 ) -> None:
     """Receipt replies cannot become chat turns while background cleanup is queued."""
     journal = journal_database()
     manager = _manager(journal, tmp_path)
-    monkeypatch.setattr(manager, "_ensure_deadline_sweep", lambda: None)
     owner = journal.principal("router@shared")
     try:
         first = await _card(journal, manager, "first")
@@ -512,13 +527,11 @@ async def test_automatic_receipt_reply_is_consumed_before_maintenance(
 async def test_republished_receipt_aliases_remain_terminal(
     journal_database: Callable[[], EventJournalStore],
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     retire_before_reply: bool,
 ) -> None:
     """Both physical copies remain approval actions after a changed-device resend."""
     journal = journal_database()
     manager = _manager(journal, tmp_path)
-    monkeypatch.setattr(manager, "_ensure_deadline_sweep", lambda: None)
     manager.transport.sender_device_id = AsyncMock(return_value="original-device")
     owner = journal.principal("router@shared")
     try:
@@ -961,6 +974,290 @@ async def test_changed_binding_refuses_originating_timed_action(
         await manager.shutdown()
 
 
+@pytest.mark.parametrize(
+    ("tool_name", "arguments"),
+    [
+        ("run_desktop_shell", {"computer": "Office", "args": "pwd"}),
+        ("desktop_read", {"action": "status"}),
+        ("desktop_control", {"action": "focus"}),
+        ("browser_read", {"action": "tabs", "target": "desktop"}),
+        ("browser_read", {"action": "tabs", "target": 1}),
+        ("browser_control", {"action": "open", "computer": "Office"}),
+    ],
+)
+def test_computer_targeted_tools_do_not_offer_timed_grants(
+    tmp_path: Path,
+    tool_name: str,
+    arguments: dict[str, object],
+) -> None:
+    """Computer selectors and defaults can change without changing the grant's config binding."""
+    config = validate_config_with_runtime({}, test_runtime_paths(tmp_path))
+    toolkit = "browser" if tool_name.startswith("browser_") else "desktop"
+    for tools in (None, builtin_tool_registry()):
+        assert grant_operation(config, tool_name, arguments, tools=tools, toolkit_name=toolkit) is None
+
+
+@pytest.mark.parametrize(("tool_name", "action"), [("browser_read", "tabs"), ("browser_control", "open")])
+def test_browser_timed_grants_use_host_default(tmp_path: Path, tool_name: str, action: str) -> None:
+    """A host-only Browser offer can omit target and still get an action-scoped timed grant."""
+    paths = test_runtime_paths(tmp_path)
+    config = validate_config_with_runtime({"defaults": {"tools": ["browser"]}}, paths)
+    registry = builtin_tool_registry()
+
+    def operation(**routing: object) -> ApprovalOperation | None:
+        return grant_operation(config, tool_name, {"action": action, **routing}, tools=registry, toolkit_name="browser")
+
+    host = operation(target="host")
+    assert isinstance(host, ApprovalOperation)
+    assert (host.mcp_server_id, host.mcp_tool_name) == ("browser", action)
+    assert operation() == operation(target=None) == operation(target="") == host
+    assert operation(target=" HOST ", computer=None) == host
+    assert operation(target=" ") is None
+    assert operation(target="host", computer="Office") is None
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        {"defaults": {"tools": [{"browser": {"default_target": "desktop"}}]}},
+        {"agents": {"computer": {"display_name": "Computer", "tools": [{"browser": {"default_target": "desktop"}}]}}},
+        {
+            "personal_agents": {
+                "mind": {"agent": {"display_name": "Mind", "tools": [{"browser": {"default_target": "desktop"}}]}},
+            },
+        },
+        {
+            "personal_agents": {
+                "mind": {
+                    "agent": {"display_name": "Mind"},
+                    "users": {_BROWSER_GRANT_REQUESTER: {"tools": [{"browser": {"default_target": "desktop"}}]}},
+                },
+            },
+        },
+    ],
+    ids=["defaults", "agent", "personal-template", "personal-user"],
+)
+def test_browser_timed_grants_reject_authored_desktop_default(raw: dict[str, object]) -> None:
+    """An omitted target cannot receive a grant when YAML can route the call to a desktop."""
+    config = Config.model_validate(raw)
+    assert grant_operation(config, "browser_read", {"action": "tabs"}) is None
+    assert isinstance(grant_operation(config, "browser_read", {"action": "tabs", "target": "host"}), ApprovalOperation)
+
+
+def _browser_tabs_grant(
+    config: Config,
+    agent_name: str | None,
+    *,
+    runtime_paths: RuntimePaths | None = None,
+) -> ApprovalOperation | None:
+    return grant_operation(
+        config,
+        "browser_read",
+        {"action": "tabs"},
+        tools=builtin_tool_registry(),
+        toolkit_name="browser",
+        runtime_paths=runtime_paths,
+        agent_name=agent_name,
+        requester_id=_BROWSER_GRANT_REQUESTER,
+    )
+
+
+def test_browser_timed_grant_ignores_other_agents_desktop_defaults() -> None:
+    """A different agent's desktop routing does not affect the invoking agent's host Browser."""
+    config = Config.model_validate(
+        {
+            "defaults": {"tools": ["browser"]},
+            "agents": {
+                "agent_a": {"display_name": "Agent A"},
+                "agent_b": {"display_name": "Agent B", "tools": [{"browser": {"default_target": "desktop"}}]},
+            },
+        },
+    )
+
+    host = _browser_tabs_grant(config, "agent_a")
+    assert isinstance(host, ApprovalOperation)
+    assert (host.mcp_server_id, host.mcp_tool_name) == ("browser", "tabs")
+    assert _browser_tabs_grant(config, "agent_b") is None
+    assert _browser_tabs_grant(config, None) is None
+
+
+@pytest.mark.parametrize("host_override", ["authored", "scoped"])
+def test_browser_timed_grant_uses_effective_stored_default(tmp_path: Path, host_override: str) -> None:
+    """A higher-precedence host setting wins over the shared desktop setting."""
+    paths = test_runtime_paths(tmp_path)
+    config = Config.model_validate(
+        {
+            "defaults": {"worker_scope": "shared", "worker_grantable_credentials": ["browser"], "tools": ["browser"]},
+            "agents": {
+                "agent_a": {
+                    "display_name": "Agent A",
+                    "tools": [{"browser": {"default_target": "host"}}] if host_override == "authored" else [],
+                },
+                "agent_b": {"display_name": "Agent B"},
+            },
+        },
+    )
+    manager = get_runtime_credentials_manager(paths)
+    manager.shared_manager().save_credentials("browser", {"default_target": "desktop"})
+    if host_override == "scoped":
+        manager.for_primary_runtime_agent_scope("agent_a").save_credentials("browser", {"default_target": "host"})
+
+    assert isinstance(_browser_tabs_grant(config, "agent_a", runtime_paths=paths), ApprovalOperation)
+    assert _browser_tabs_grant(config, "agent_b", runtime_paths=paths) is None
+
+
+def test_browser_timed_grant_uses_merged_authored_default(tmp_path: Path) -> None:
+    """An authored default wins over saved settings unless the agent clears it with inherit."""
+    paths = test_runtime_paths(tmp_path)
+    config = Config.model_validate(
+        {
+            "defaults": {"tools": [{"browser": {"default_target": "host"}}]},
+            "agents": {
+                "agent_a": {"display_name": "Agent A", "tools": ["browser"]},
+                "agent_b": {
+                    "display_name": "Agent B",
+                    "tools": [{"browser": {"default_target": AUTHORED_OVERRIDE_INHERIT}}],
+                },
+                "agent_c": {"display_name": "Agent C", "tools": ["browser"], "include_default_tools": False},
+            },
+        },
+    )
+    get_runtime_credentials_manager(paths).save_credentials("browser", {"default_target": "desktop"})
+
+    assert isinstance(_browser_tabs_grant(config, "agent_a", runtime_paths=paths), ApprovalOperation)
+    assert _browser_tabs_grant(config, "agent_b", runtime_paths=paths) is None
+    assert _browser_tabs_grant(config, "agent_c", runtime_paths=paths) is None
+
+
+@pytest.mark.parametrize(
+    ("placement", "agent_name"),
+    [
+        pytest.param("global", "computer", id="global"),
+        pytest.param("shared", "computer", id="shared-unscoped-agent"),
+        pytest.param("shared", None, id="shared-unknown-agent"),
+        pytest.param("agent", "computer", id="agent"),
+        pytest.param("user", "computer", id="user"),
+        pytest.param("user_agent", "computer", id="user_agent"),
+    ],
+)
+@pytest.mark.parametrize("unreadable", [False, True], ids=["desktop-default", "unreadable"])
+def test_browser_timed_grants_check_dashboard_default(
+    tmp_path: Path,
+    placement: str,
+    agent_name: str | None,
+    *,
+    unreadable: bool,
+) -> None:
+    """Dashboard settings can route an omitted target to a desktop without an authored config change."""
+    paths = test_runtime_paths(tmp_path)
+    paths = replace(
+        paths,
+        process_env={**paths.process_env, "MINDROOM_SHARED_CREDENTIALS_PATH": str(tmp_path / "shared")},
+    )
+    scope = {"agent": "shared", "user": "user", "user_agent": "user_agent"}.get(placement)
+    agent = {"display_name": "Computer", "tools": ["browser"], **({"worker_scope": scope} if scope else {})}
+    config = validate_config_with_runtime(
+        {"models": {"default": {"provider": "openai", "id": "test-model"}}, "agents": {"computer": agent}},
+        paths,
+    )
+    manager = get_runtime_credentials_manager(paths)
+    if placement == "shared":
+        store = get_runtime_shared_credentials_manager(paths)
+        assert store.base_path != manager.base_path
+    elif placement == "agent":
+        store = manager.for_primary_runtime_agent_scope("computer")
+    elif placement in {"user", "user_agent"}:
+        scoped_agent = "computer" if placement == "user_agent" else None
+        store = manager.for_primary_runtime_scope(_BROWSER_GRANT_REQUESTER, scoped_agent)
+    else:
+        store = manager
+    store.save_credentials("browser", {"default_target": "host"})
+    registry = builtin_tool_registry()
+
+    def operation(**routing: object) -> ApprovalOperation | None:
+        return grant_operation(
+            config,
+            "browser_read",
+            {"action": "tabs", **routing},
+            tools=registry,
+            toolkit_name="browser",
+            runtime_paths=paths,
+            agent_name=agent_name,
+            requester_id=_BROWSER_GRANT_REQUESTER,
+        )
+
+    host = operation()
+    assert isinstance(host, ApprovalOperation)
+    if unreadable:
+        store.get_credentials_path("browser").write_text("not JSON")
+    else:
+        store.save_credentials("browser", {"default_target": "desktop"})
+    if placement == "shared":
+        assert manager.read_saved_credentials("browser") is None
+    assert operation() is None
+    assert operation(target="") is None
+    assert operation(target="host") == host
+
+
+def test_browser_timed_grant_fails_closed_when_store_cannot_open(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unavailable settings store still permits exact-call approval, not a timed grant."""
+    paths = test_runtime_paths(tmp_path)
+    config = Config.model_validate({"agents": {"computer": {"display_name": "Computer", "tools": ["browser"]}}})
+    monkeypatch.setattr("mindroom.tool_approval_grants.get_runtime_credentials_manager", MagicMock(side_effect=OSError))
+
+    assert _browser_tabs_grant(config, "computer", runtime_paths=paths) is None
+
+
+@pytest.mark.parametrize(
+    ("worker_scope", "agent_name"),
+    [(None, None), (None, "code"), ("user_agent", "code")],
+    ids=["unknown-agent", "unscoped", "user-agent"],
+)
+def test_seeded_browser_desktop_default_excludes_timed_grants(
+    tmp_path: Path,
+    worker_scope: str | None,
+    agent_name: str | None,
+) -> None:
+    """Omitted Browser targets use deployment seeds through the shared layer, just as execution does."""
+    paths = test_runtime_paths(tmp_path)
+    runtime_paths = replace(
+        paths,
+        process_env={
+            **paths.process_env,
+            "MINDROOM_CREDENTIAL_SEEDS_JSON": json.dumps(
+                {"service": "browser", "credentials": {"default_target": "desktop"}},
+            ),
+        },
+    )
+    config = validate_config_with_runtime(
+        {
+            "defaults": {"worker_grantable_credentials": ["browser"]},
+            "models": {"default": {"provider": "openai", "id": "test-model"}},
+            "agents": {"code": {"display_name": "Code", "worker_scope": worker_scope, "tools": ["browser"]}},
+        },
+        runtime_paths,
+    )
+    store = get_runtime_credentials_manager(runtime_paths).shared_manager()
+    assert store.read_saved_credentials("browser") is None
+    assert store.load_credentials("browser") == {"default_target": "desktop"}
+    assert (
+        grant_operation(
+            config,
+            "browser_read",
+            {"action": "tabs"},
+            tools=builtin_tool_registry(),
+            toolkit_name="browser",
+            runtime_paths=runtime_paths,
+            agent_name=agent_name,
+            requester_id="@human:test",
+        )
+        is None
+    )
+
+
 def test_mcp_dispatch_identity_includes_remote_operation_and_binding() -> None:
     """Generic dispatch must not authorize every operation exposed by a server."""
     config = Config(
@@ -988,8 +1285,6 @@ def test_mcp_dispatch_identity_includes_remote_operation_and_binding() -> None:
     [
         ("triggers", "triggers_read", ("list", "history", "test")),
         ("triggers", "triggers_write", ("delete", "rotate_key", "set_enabled")),
-        ("desktop", "desktop_read", ("status", "list_apps", "read_file")),
-        ("desktop", "desktop_control", ("launch_app", "click", "type_text")),
         ("browser", "browser_read", ("status", "tabs", "snapshot")),
         ("browser", "browser_control", ("start", "open", "act")),
         ("matrix_api", "matrix_api_read", ("get_event", "get_state", "search")),
@@ -1008,6 +1303,7 @@ def test_mcp_dispatch_identity_includes_remote_operation_and_binding() -> None:
         ("x", "x_read", ("search_posts", "get_home_timeline")),
         ("x", "x_write", ("create_post", "reply_to_post", "send_dm")),
         (None, "attachment", ("list", "get", "register", "inline_image")),
+        ("polls", "polls", ("get", "create", "edit", "close")),
     ],
 )
 def test_action_dispatched_grant_operation_binds_to_action(
@@ -1305,6 +1601,420 @@ def test_retired_consolidated_approval_rules_fail_closed(
     }
     loaded = validate_config_with_runtime(updated_data, runtime_paths)
     assert loaded.tool_approval.rules[0].match == new_name
+
+
+@pytest.mark.parametrize(
+    ("arguments", "default", "override_action", "reject"),
+    [
+        pytest.param({"action": "unsnooze"}, "require_approval", None, True, id="added-action"),
+        pytest.param(
+            {"action": ["other", "un*"], "thread_id": "$target"},
+            "require_approval",
+            None,
+            True,
+            id="glob-list-with-residual-filter",
+        ),
+        pytest.param({"action": [None, "other"]}, "require_approval", None, False, id="no-matching-action"),
+        pytest.param({"thread_id": "$target"}, "require_approval", None, False, id="unchanged-filter"),
+        pytest.param(
+            {"action": "unsnooze", "thread_id": "$target"},
+            "auto_approve",
+            None,
+            False,
+            id="same-as-default",
+        ),
+        pytest.param({"action": "unsnooze"}, "require_approval", "unsnooze", False, id="explicit-override"),
+        pytest.param({"action": "unsnooze"}, "require_approval", "snooze", True, id="unrelated-override"),
+    ],
+)
+def test_consolidation_compares_approval_filters_for_the_mapped_action(
+    tmp_path: Path,
+    arguments: dict[str, object],
+    default: str,
+    override_action: str | None,
+    reject: bool,
+) -> None:
+    """A glob shared by both names can start matching calls once an action argument is added."""
+    from mindroom.config.main import ConfigRuntimeValidationError  # noqa: PLC0415
+
+    rules: list[dict[str, object]] = [{"match": "*snooze*", "arguments": arguments, "action": "auto_approve"}]
+    if override_action is not None:
+        rules.insert(
+            0,
+            {
+                "match": "thread_snooze",
+                "arguments": {"action": override_action},
+                "action": "auto_approve",
+            },
+        )
+    data = {
+        "models": {"default": {"provider": "openai", "id": "x"}},
+        "agents": {"a": {"display_name": "A", "tools": ["thread_snooze"], "include_default_tools": False}},
+        "tool_approval": {"default": default, "rules": rules},
+    }
+    runtime_paths = test_runtime_paths(tmp_path)
+    if reject:
+        with pytest.raises(ConfigRuntimeValidationError, match=r"thread_snooze.*unsnooze_thread"):
+            validate_config_with_runtime(data, runtime_paths)
+    else:
+        validate_config_with_runtime(data, runtime_paths)
+
+
+@pytest.mark.parametrize(
+    ("notes_tools", "include_defaults", "reject"),
+    [
+        pytest.param(["memory"], False, False, id="other-agent-only"),
+        pytest.param(["memory", {"slack": {"include_tools": ["slack_read"]}}], False, False, id="filtered"),
+        pytest.param(["memory", {"slack": {"write": False}}], False, False, id="read-only-slack"),
+        pytest.param(["memory", {"slack": {"write": True}}], False, True, id="writable-slack"),
+        pytest.param(["memory"], True, True, id="inherited-default"),
+    ],
+)
+def test_consolidation_checks_only_agents_with_the_replacement_function(
+    tmp_path: Path,
+    notes_tools: list[object],
+    include_defaults: bool,
+    reject: bool,
+) -> None:
+    """An action-specific wildcard matters only if its agent can call the replacement."""
+    from mindroom.config.main import ConfigRuntimeValidationError  # noqa: PLC0415
+
+    data = {
+        "models": {"default": {"provider": "openai", "id": "x"}},
+        "defaults": {"tools": ["slack"]},
+        "agents": {
+            "notes": {"display_name": "Notes", "tools": notes_tools, "include_default_tools": include_defaults},
+            "chat": {"display_name": "Chat", "tools": ["slack"], "include_default_tools": False},
+        },
+        "tool_approval": {
+            "rules": [
+                {
+                    "agents": ["notes"],
+                    "match": "*",
+                    "arguments": {"action": "delete"},
+                    "action": "require_approval",
+                },
+            ],
+        },
+    }
+    runtime_paths = test_runtime_paths(tmp_path)
+    if reject:
+        with pytest.raises(ConfigRuntimeValidationError, match=r"slack_manage.*slack_delete"):
+            validate_config_with_runtime(data, runtime_paths)
+    else:
+        validate_config_with_runtime(data, runtime_paths)
+
+
+@pytest.mark.parametrize(
+    ("agent_scope", "template_tools", "reject"),
+    [
+        pytest.param("mind_alice", "base", True, id="future-name"),
+        pytest.param("mind_a*", "base", True, id="future-glob"),
+        pytest.param("mind_a*", "override", True, id="user-override"),
+        pytest.param("mind_a*", "defaults", True, id="inherited-default"),
+        pytest.param("notes", "base", False, id="concrete-unrelated-agent"),
+        pytest.param("mind_notes", "base", False, id="concrete-agent-with-template-like-name"),
+    ],
+)
+def test_consolidation_checks_personal_agent_probe_tools(
+    tmp_path: Path,
+    agent_scope: str,
+    template_tools: str,
+    reject: bool,
+) -> None:
+    """Startup and plugin reload consider template tool availability only for unknown agent probes."""
+    from mindroom.config.main import ConfigRuntimeValidationError  # noqa: PLC0415
+
+    data = {
+        "models": {"default": {"provider": "openai", "id": "x"}},
+        "defaults": {"tools": ["thread_snooze"] if template_tools == "defaults" else []},
+        "agents": {
+            name: {"display_name": "Notes", "tools": ["memory"], "include_default_tools": False}
+            for name in ("notes", "mind_notes")
+        },
+        "personal_agents": {
+            "mind": {
+                "agent": {
+                    "display_name": "Mind",
+                    "tools": ["thread_snooze"] if template_tools == "base" else [],
+                    "include_default_tools": template_tools == "defaults",
+                },
+                "users": {"@alice:example.org": {"tools": ["thread_snooze"]}} if template_tools == "override" else {},
+            },
+        },
+        "tool_approval": {
+            "rules": [{"agents": agent_scope, "match": "unsnooze_thread", "action": "require_approval"}],
+        },
+    }
+    runtime_paths = test_runtime_paths(tmp_path)
+    config = Config.model_validate(data)
+    if reject:
+        with pytest.raises(ConfigRuntimeValidationError, match=r"unsnooze_thread.*thread_snooze"):
+            validate_config_with_runtime(data, runtime_paths)
+        with pytest.raises(ConfigRuntimeValidationError, match=r"unsnooze_thread.*thread_snooze"):
+            validate_tool_registry(config, builtin_tool_registry())
+    else:
+        validate_config_with_runtime(data, runtime_paths)
+        validate_tool_registry(config, builtin_tool_registry())
+
+
+@pytest.mark.parametrize(
+    ("created_tool", "creator_cap"),
+    [
+        pytest.param("memory", 1, id="memory"),
+        pytest.param("thread_snooze", 1, id="thread-snooze"),
+        pytest.param("memory", 0, id="over-cap"),
+    ],
+)
+def test_consolidation_does_not_treat_roster_created_agents_as_future_agents(
+    tmp_path: Path,
+    created_tool: str,
+    creator_cap: int,
+) -> None:
+    """Startup and plugin reload reserve roster-created names even when the creator's cap skips them."""
+    from mindroom.config.main import ConfigRuntimeValidationError  # noqa: PLC0415
+    from mindroom.config.personal_agents import PersonalAgentRoster  # noqa: PLC0415
+
+    name = "mind_alice_helper"
+    data = {
+        "models": {"default": {"provider": "openai", "id": "x"}},
+        "agents": {
+            "creator": {
+                "display_name": "Creator",
+                "tools": ["memory", "thread_snooze"],
+                "include_default_tools": False,
+                "created_agents_per_owner": creator_cap,
+            },
+        },
+        "personal_agents": {
+            "mind": {"agent": {"display_name": "Mind", "tools": ["thread_snooze"], "include_default_tools": False}},
+        },
+        "tool_approval": {
+            "rules": [{"agents": name, "match": "unsnooze_thread", "action": "require_approval"}],
+        },
+    }
+    roster = PersonalAgentRoster.model_validate(
+        {
+            "created": [
+                {
+                    "agent_name": name,
+                    "creator": "creator",
+                    "owner": "@alice:example.org",
+                    "edits": {"tools": [created_tool]},
+                },
+            ],
+        },
+    )
+    runtime_paths = test_runtime_paths(tmp_path)
+    if created_tool == "thread_snooze":
+        with pytest.raises(ConfigRuntimeValidationError, match=r"unsnooze_thread.*thread_snooze"):
+            validate_config_with_runtime(data, runtime_paths, roster=roster)
+    else:
+        config, tools, _ = validate_config_with_runtime_tools(data, runtime_paths, roster=roster)
+        if creator_cap == 0:
+            assert name not in config.agents
+        else:
+            assert [entry.name for entry in config.agents[name].tools] == ["memory"]
+        validate_tool_registry(config, tools)
+
+
+@pytest.mark.parametrize(
+    ("options", "reject"),
+    [
+        pytest.param({"write": False}, False, id="read-only"),
+        pytest.param({"write": True}, True, id="writable"),
+        pytest.param({"write": True, "jira_spaces": []}, False, id="jira-disabled"),
+    ],
+)
+def test_consolidation_checks_atlassian_write_functions_only_when_enabled(
+    tmp_path: Path,
+    options: dict[str, object],
+    reject: bool,
+) -> None:
+    """A wildcard action rule only changes policy if the Jira write function is offered."""
+    from mindroom.config.main import ConfigRuntimeValidationError  # noqa: PLC0415
+
+    data = {
+        "models": {"default": {"provider": "openai", "id": "x"}},
+        "agents": {
+            "a": {
+                "display_name": "A",
+                "tools": [{"atlassian": options}],
+                "include_default_tools": False,
+            },
+        },
+        "tool_approval": {
+            "rules": [{"match": "jira_*", "arguments": {"action": "update"}, "action": "require_approval"}],
+        },
+    }
+    runtime_paths = test_runtime_paths(tmp_path)
+    if reject:
+        with pytest.raises(ConfigRuntimeValidationError, match=r"jira_write.*jira_update_issue"):
+            validate_config_with_runtime(data, runtime_paths)
+    else:
+        validate_config_with_runtime(data, runtime_paths)
+
+
+def test_consolidation_allows_explicit_override_before_unreachable_wildcard(tmp_path: Path) -> None:
+    """The exact Jira rule decides OPS updates before the wildcard sees them."""
+    arguments = {"action": "update", "issue_key": "OPS-*"}
+    data = {
+        "models": {"default": {"provider": "openai", "id": "x"}},
+        "agents": {"a": {"display_name": "A", "tools": ["atlassian"], "include_default_tools": False}},
+        "tool_approval": {
+            "default": "require_approval",
+            "rules": [
+                {"match": "jira_write", "arguments": arguments, "action": "auto_approve"},
+                {"match": "*", "arguments": arguments, "action": "require_approval"},
+            ],
+        },
+    }
+    validate_config_with_runtime(data, test_runtime_paths(tmp_path))
+
+
+@pytest.mark.parametrize(
+    ("later_key", "reject"),
+    [pytest.param("OPS-*", False, id="string-glob"), pytest.param(["OPS-*", 7], True, id="includes-number")],
+)
+def test_consolidation_prunes_narrower_glob_after_universal_string_glob(
+    tmp_path: Path,
+    later_key: str | list[str | int],
+    reject: bool,
+) -> None:
+    """An earlier string wildcard decides every issue matched by OPS-*, but never a number."""
+    from mindroom.config.main import ConfigRuntimeValidationError  # noqa: PLC0415
+
+    data = {
+        "models": {"default": {"provider": "openai", "id": "x"}},
+        "agents": {
+            "a": {
+                "display_name": "A",
+                "tools": [{"atlassian": {"include_tools": ["jira_write"]}}],
+                "include_default_tools": False,
+            },
+        },
+        "tool_approval": {
+            "default": "require_approval",
+            "rules": [
+                {"match": "jira_*", "arguments": {"issue_key": "*"}, "action": "require_approval"},
+                {
+                    "match": "*",
+                    "arguments": {"action": "update", "issue_key": later_key},
+                    "action": "auto_approve",
+                },
+            ],
+        },
+    }
+    runtime_paths = test_runtime_paths(tmp_path)
+    if reject:
+        with pytest.raises(ConfigRuntimeValidationError, match=r"jira_write.*jira_update_issue"):
+            validate_config_with_runtime(data, runtime_paths)
+    else:
+        validate_config_with_runtime(data, runtime_paths)
+
+
+def test_consolidation_preserves_the_remaining_approval_conditions(tmp_path: Path) -> None:
+    """Projecting a known action must leave thread_id conditional, not make the rule unconditional."""
+    data = {
+        "models": {"default": {"provider": "openai", "id": "x"}},
+        "agents": {"a": {"display_name": "A", "tools": ["thread_snooze"], "include_default_tools": False}},
+        "tool_approval": {
+            "rules": [
+                {
+                    "match": "*snooze*",
+                    "arguments": {"action": "un*", "thread_id": "$target"},
+                    "action": "require_approval",
+                },
+                {"match": "unsnooze_thread", "arguments": {"thread_id": "$target"}, "action": "require_approval"},
+            ],
+        },
+    }
+    validate_config_with_runtime(data, test_runtime_paths(tmp_path))
+
+
+def test_consolidation_allows_explicit_override_that_shadows_a_shared_rule(tmp_path: Path) -> None:
+    """Only replacement calls can match the explicit rule; other calls still reach the shared rule."""
+    data = {
+        "models": {"default": {"provider": "openai", "id": "x"}},
+        "agents": {"a": {"display_name": "A", "tools": ["thread_snooze"], "include_default_tools": False}},
+        "tool_approval": {
+            "default": "require_approval",
+            "rules": [
+                {
+                    "match": "thread_snooze",
+                    "arguments": {"action": "unsnooze", "thread_id": "$target"},
+                    "action": "require_approval",
+                },
+                {"match": "*snooze*", "arguments": {"thread_id": "$target"}, "action": "auto_approve"},
+            ],
+        },
+    }
+    validate_config_with_runtime(data, test_runtime_paths(tmp_path))
+
+
+@pytest.mark.parametrize(
+    ("first_thread", "later_thread", "reject"),
+    [
+        pytest.param("$target", "$target", False, id="shadowed"),
+        pytest.param("$tar*", "$target", False, id="shadowed-by-glob"),
+        pytest.param("$oth*", "$target", True, id="unshadowed-by-glob"),
+        pytest.param("$other", "$target", True, id="unshadowed"),
+        pytest.param(["$oth*", "$tar*"], "$target", False, id="shadowed-by-glob-list"),
+        pytest.param(["$oth*", "$tar*"], ["$target", "$other"], False, id="fully-shadowed-list"),
+        pytest.param("$tar*", ["$target", "$other"], True, id="partially-shadowed-list"),
+    ],
+)
+def test_consolidation_respects_first_matching_approval_rule(
+    tmp_path: Path,
+    first_thread: str | list[str],
+    later_thread: str | list[str],
+    reject: bool,
+) -> None:
+    """The projected rule is unreachable only if an earlier rule covers every thread it matches."""
+    from mindroom.config.main import ConfigRuntimeValidationError  # noqa: PLC0415
+
+    data = {
+        "models": {"default": {"provider": "openai", "id": "x"}},
+        "agents": {"a": {"display_name": "A", "tools": ["thread_snooze"], "include_default_tools": False}},
+        "tool_approval": {
+            "default": "require_approval",
+            "rules": [
+                {"match": "*snooze*", "arguments": {"thread_id": first_thread}, "action": "require_approval"},
+                {
+                    "match": "*snooze*",
+                    "arguments": {"thread_id": later_thread, "action": "unsnooze"},
+                    "action": "auto_approve",
+                },
+            ],
+        },
+    }
+    runtime_paths = test_runtime_paths(tmp_path)
+    if reject:
+        with pytest.raises(ConfigRuntimeValidationError, match=r"thread_snooze.*unsnooze_thread"):
+            validate_config_with_runtime(data, runtime_paths)
+    else:
+        validate_config_with_runtime(data, runtime_paths)
+
+
+@pytest.mark.parametrize(("pattern", "reject"), [("slack_*", True), ("slack_read", False)])
+def test_slack_read_approval_only_shape_change(tmp_path: Path, pattern: str, reject: bool) -> None:
+    """An action filter can start matching even when the function name was kept."""
+    from mindroom.config.main import ConfigRuntimeValidationError  # noqa: PLC0415
+
+    data = {
+        "models": {"default": {"provider": "openai", "id": "x"}},
+        "agents": {"a": {"display_name": "A", "tools": [{"slack": {"include_tools": ["slack_read"]}}]}},
+        "tool_approval": {
+            "default": "require_approval",
+            "rules": [{"match": pattern, "arguments": {"action": "read"}, "action": "auto_approve"}],
+        },
+    }
+    runtime_paths = test_runtime_paths(tmp_path)
+    if reject:
+        with pytest.raises(ConfigRuntimeValidationError, match=r"slack_read now takes action='read'"):
+            validate_config_with_runtime(data, runtime_paths)
+    else:
+        validate_config_with_runtime(data, runtime_paths)
 
 
 def test_retired_consolidated_approval_rules_fail_closed_across_agents_sharing_name(tmp_path: Path) -> None:
@@ -1949,7 +2659,7 @@ def test_timed_wire_round_trip_keeps_original_card(seconds: int) -> None:
             },
         },
     )
-    payload = parse_approval_response_event(event)
+    payload = _parse_approval_response_event(event)
     assert payload.status == "approved"
     assert payload.auto_approve_seconds == seconds
     assert payload.card_event_id == "$card"
@@ -1975,7 +2685,7 @@ def test_revoke_wire_parses_without_ordinary_approval_status() -> None:
             },
         },
     )
-    payload = parse_approval_response_event(event)
+    payload = _parse_approval_response_event(event)
     assert payload.status is None
     assert payload.action == "revoke_auto_approval"
     assert payload.grant_id == "grant-1"
@@ -2076,15 +2786,14 @@ async def test_revocation_edit_goes_out_after_restart_through_the_account_that_s
 
     async def send_event(
         client: nio.AsyncClient,
-        room_id: str,
-        _type: str,
+        _room_id: str,
         content: dict,
         **_options: object,
-    ) -> object:
+    ) -> DeliveredMatrixEvent:
         sent.append((client, content))
-        return nio.RoomSendResponse("$revoked", room_id)
+        return DeliveredMatrixEvent("$revoked", content)
 
-    monkeypatch.setattr("mindroom.approval.transport.send_room_event_result", send_event)
+    monkeypatch.setattr("mindroom.approval.transport.send_frozen_outcome", send_event)
     cards = journal.principal("router@shared")
     transport = ApprovalMatrixTransport(bots=lambda: bots, room_poster=lambda _room_id: None, cards=lambda: cards)
     manager = ApprovalManager(test_runtime_paths(tmp_path), transport=transport, cards=cards)
@@ -2286,6 +2995,33 @@ async def test_grant_maintenance_preserves_revocation_debt_until_acknowledged(
         retained = await owner.approvals.approval_grant_for_card(room_id="!room:test", card_event_id=card)
         assert retained is not None
         assert retained.revoked_at_ns is not None
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_startup_counts_retired_revocation_failure(journal_store: EventJournalStore, tmp_path: Path) -> None:
+    """Grant maintenance can still owe a revocation whose outbox row was retired."""
+    room = "!room:test"
+    cards = journal_store.principal("router@shared")
+    manager = _manager(journal_store, tmp_path)
+    try:
+        card = await _card(journal_store, manager, "first")
+        await _approve(manager, card)
+        await manager.shutdown()  # Stop the background sweep before recording revocation debt.
+        target = {"room_id": room, "card_event_id": card}
+        grant = await cards.approvals.approval_grant_for_card(**target)
+        assert grant is not None
+        await cards.approvals.revoke_approval_grant(**target, sender_id="@human:test", grant_id=grant.grant_id)
+        (delivery_id,) = await cards.approvals.maintain_automatic_approvals()
+        stage = DeliveryStage.FINAL
+        await cards.retire_matrix_delivery(delivery_id=delivery_id, stage=stage, room_id=room, membership_epoch=0)
+        assert not await cards.unacknowledged_matrix_deliveries(event_type="io.mindroom.tool_approval")
+
+        sweep = await manager.recover_cards_on_startup()
+
+        assert sweep.failed == 1
+        assert sweep.complete is False
     finally:
         await manager.shutdown()
 
@@ -2523,6 +3259,75 @@ async def test_grant_batches_pending_calls_and_survives_restart_with_fixed_expir
         await journal.close()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["desktop_read", "desktop_control", "run_desktop_shell", "browser_read"])
+async def test_pre_upgrade_desktop_offers_and_grants_are_stale_after_restart(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tool_name: str,
+) -> None:
+    """Old computer scopes cannot mint grants or approve other calls, even with unchanged config."""
+    config = Config()
+    binding = approval_binding(config)
+    if tool_name == "browser_read":
+        operation = ApprovalOperation(binding, tool_name, "browser", "tabs")
+        legacy_key = binding + ':["browser_read","browser","tabs"]'
+    else:
+        operation = ApprovalOperation(binding, tool_name)
+        legacy_key = binding + ":" + json.dumps([tool_name])
+
+    path = tmp_path / "grants.db"
+    journal = EventJournalStore.open_sqlite(path)
+    manager = _manager(journal, tmp_path)
+    try:
+        with monkeypatch.context() as before_upgrade:
+            before_upgrade.setattr(ApprovalOperation, "key", property(lambda _: legacy_key))
+            first = await _card(journal, manager, "first", tool_name=tool_name, grant_op=operation)
+            await _card(journal, manager, "sibling", tool_name=tool_name, grant_op=operation)
+            await _card(journal, manager, "active", thread="$other-thread", tool_name=tool_name, grant_op=operation)
+        await journal.backend.write(
+            lambda transaction: transaction.execute(
+                """
+                INSERT INTO approval_grants (principal_id, grant_id, delivery_id, expires_at_ns, resolution_json)
+                VALUES ('router@shared', 'old-grant', 'card-active', 9000000000000000000, '{}')
+                """,
+            ),
+        )
+    finally:
+        await manager.shutdown()
+        await journal.close()
+
+    journal = EventJournalStore.open_sqlite(path)
+    manager = _manager(journal, tmp_path)
+    try:
+        result = await handle_card_response_for_test(
+            manager,
+            room_id="!room:test",
+            sender_id="@human:test",
+            card_event_id=first,
+            status="approved",
+            auto_approve_seconds=600,
+            current_binding=binding,
+            authorize_responder=lambda _agent: True,
+        )
+        assert result.recorded_status is None
+        assert manager.cards is not None
+        assert await manager.cards.approvals.approval_grant_for_card(room_id="!room:test", card_event_id=first) is None
+        # The Browser scope now covers host calls only; even a prepared Desktop operation must not reuse an old grant.
+        later = await _card(journal, manager, "later", thread="$other-thread", tool_name=tool_name, grant_op=operation)
+        responder = journal.principal("agent@code")
+        for name in ("first", "sibling", "later"):
+            continuation = await responder.approvals.approval_continuation(name)
+            assert continuation is not None
+            assert continuation.calls[0].decision is None
+        assert (await _approve(manager, first, seconds=None)).recorded_status == "approved"
+        if tool_name == "browser_read":
+            assert (await _approve(manager, later)).recorded_status == "approved"
+    finally:
+        await manager.shutdown()
+        await journal.close()
+
+
 @pytest.mark.parametrize(
     "fields",
     [
@@ -2550,7 +3355,7 @@ def test_invalid_timed_intent_never_becomes_an_ordinary_approval(fields: dict) -
             },
         },
     )
-    payload = parse_approval_response_event(event)
+    payload = _parse_approval_response_event(event)
     assert payload.status is None
 
 
@@ -2662,14 +3467,12 @@ async def test_timed_action_delivers_its_scope_without_startup_recovery(
     """Command delivery does not scan or settle unrelated approval debt."""
     journal = journal_database()
     manager = _manager(journal, tmp_path)
+    recover = AsyncMock()
+    monkeypatch.setattr(manager, "recover_cards_on_startup", recover)
     try:
         first = await _card(journal, manager, "selected")
         await _card(journal, manager, "matching")
         await _card(journal, manager, "unrelated", thread="$other-thread")
-        await manager.shutdown()
-        monkeypatch.setattr(manager, "_ensure_deadline_sweep", lambda: None)
-        recover = AsyncMock()
-        monkeypatch.setattr(manager, "recover_cards_on_startup", recover)
         sent: list[MatrixDelivery] = []
 
         async def send(delivery: MatrixDelivery) -> str:
@@ -2695,6 +3498,7 @@ async def test_timed_action_delivers_its_scope_without_startup_recovery(
             authorize_responder=lambda _name: True,
             before_consume=None,
         )
+        await asyncio.sleep(0)
         recover.assert_not_awaited()
         assert len(sent) == 1
         assert sent[0].payload["auto_approval"]["revoked_at"] is not None
@@ -3221,7 +4025,7 @@ async def test_expiring_one_paused_replys_cards_leaves_the_others_waiting(
         ("gmail", "gmail_send", ("send", "reply")),
         ("gmail", "gmail_manage", ("star", "apply_label", "delete_custom_label")),
         ("google_calendar", "google_calendar_read", ("list_events", "check_availability")),
-        ("google_calendar", "google_calendar_write", ("create_event", "delete_event")),
+        ("google_calendar", "google_calendar_write", ("create_event", "add_attendees", "delete_event")),
         ("github", "github_read_repo", ("list_repositories", "get_file_content")),
         ("github", "github_read_issues_prs", ("list_issues", "get_pull_request")),
         ("github", "github_write_issues", ("create_issue", "close_issue")),
@@ -3461,8 +4265,8 @@ def test_secondary_google_workspace_retired_approval_rules_fail_closed(tmp_path:
 
     # Stored dashboard settings naming retired prefixed Google Docs functions also fail closed.
     from mindroom.credentials.manager import get_runtime_credentials_manager  # noqa: PLC0415
-    from mindroom.tool_system.catalog import ToolConfigOverrideError  # noqa: PLC0415
     from mindroom.tool_system.metadata import get_tool_by_name  # noqa: PLC0415
+    from mindroom.tool_system.settings import ToolConfigOverrideError  # noqa: PLC0415
 
     manager = get_runtime_credentials_manager(runtime_paths)
     manager.save_credentials(
@@ -3748,14 +4552,6 @@ def test_wildcard_approval_script_rule_fails_closed_for_wave2_and_wave4_toolkits
         (["thread_tags"], ["thread_tags", "*thread_tags*"], None),
         (["thread_tags"], ["thread_tags", "*tag*"], None),
         (["thread_tags"], ["thread_tags", "skill", "*"], None),
-        (["dynamic_workflow"], ["*_workflow*"], r"check\.py.*run_workflow.*workflow_write"),
-        (["dynamic_workflow"], ["*workflow*"], r"check\.py.*run_workflow.*workflow_write"),
-        (["dynamic_workflow"], ["run_*"], r"check\.py.*run_workflow.*workflow_write"),
-        (["dynamic_workflow"], ["*workflow*", "workflow_write"], r"check\.py.*run_workflow.*workflow_write"),
-        (["dynamic_workflow"], ["skill", "*"], r"check\.py.*run_workflow.*workflow_write"),
-        (["dynamic_workflow"], ["workflow_read", "workflow_write", "*_workflow*"], None),
-        (["dynamic_workflow"], ["workflow_read", "workflow_write", "*workflow*"], None),
-        (["dynamic_workflow"], ["workflow_read", "workflow_write", "skill", "*"], None),
     ],
 )
 def test_wildcard_approval_script_rule_fails_closed_for_retired_workflow_and_thread_tags_names(
@@ -3764,7 +4560,7 @@ def test_wildcard_approval_script_rule_fails_closed_for_retired_workflow_and_thr
     matches: list[str],
     error_pattern: str | None,
 ) -> None:
-    """Wildcard approval scripts fail closed for retired workflow/thread_tags/dynamic_workflow names until preceded by exact rules."""
+    """Wildcard approval scripts fail closed for retired workflow and thread_tags names until preceded by exact rules."""
     from mindroom.config.main import ConfigRuntimeValidationError  # noqa: PLC0415
 
     runtime_paths = test_runtime_paths(tmp_path)
@@ -4325,9 +5121,9 @@ def test_malformed_personal_agent_user_override_keeps_template_error_path_with_a
     ("toolkit_name", "tool_name", "actions"),
     [
         ("atlassian", "jira_read", ("search", "get")),
-        ("atlassian", "jira_write", ("create", "update", "comment", "transition")),
+        ("atlassian", "jira_write", ("create", "update", "comment", "transition", "upload_attachment")),
         ("atlassian", "confluence_read", ("search", "get", "list_attachments", "download_attachment")),
-        ("atlassian", "confluence_write", ("create", "update", "comment")),
+        ("atlassian", "confluence_write", ("create", "update", "comment", "upload_attachment")),
         ("slack", "slack_read", ("search", "recent", "read", "download")),
         ("slack", "slack_send", ("post", "upload")),
         ("slack", "slack_manage", ("edit", "delete", "react")),
@@ -4701,7 +5497,7 @@ def test_prefixed_atlassian_connection_grants_and_fail_closed_migrations(tmp_pat
 
     def _cfg(
         tools: list[object],
-        rules: list[dict[str, str]] | None = None,
+        rules: list[dict[str, object]] | None = None,
         *,
         default: str = "auto_approve",
     ) -> dict[str, object]:
@@ -4727,6 +5523,23 @@ def test_prefixed_atlassian_connection_grants_and_fail_closed_migrations(tmp_pat
             _cfg(["partner_atlassian"], [{"match": "partner_confluence_*", "script": "check.py"}]),
             runtime_paths,
         )
+    with pytest.raises(ConfigRuntimeValidationError, match=r"partner_confluence_write.*partner_confluence_create_page"):
+        validate_config_with_runtime(
+            _cfg(
+                ["partner_atlassian"],
+                [{"match": "partner_confluence_*", "arguments": {"action": "create"}, "action": "auto_approve"}],
+                default="require_approval",
+            ),
+            runtime_paths,
+        )
+    validate_config_with_runtime(
+        _cfg(
+            [{"partner_atlassian": {"write": False}}],
+            [{"match": "partner_confluence_*", "arguments": {"action": "create"}, "action": "auto_approve"}],
+            default="require_approval",
+        ),
+        runtime_paths,
+    )
     validate_config_with_runtime(
         _cfg(["partner_atlassian"], [{"match": "partner_jira_search_issues", "action": "require_approval"}]),
         runtime_paths,
@@ -5461,8 +6274,8 @@ def test_workflow_retired_filter_guidance_recommends_removal_and_approval_rules(
     """Workflow has supports_toolkit_filters=False, so retired filter errors never suggest keeping the filter."""
     from mindroom.config.main import ConfigRuntimeValidationError  # noqa: PLC0415
     from mindroom.credentials.manager import get_runtime_credentials_manager  # noqa: PLC0415
-    from mindroom.tool_system.catalog import ToolConfigOverrideError  # noqa: PLC0415
     from mindroom.tool_system.metadata import get_tool_by_name  # noqa: PLC0415
+    from mindroom.tool_system.settings import ToolConfigOverrideError  # noqa: PLC0415
 
     runtime_paths = test_runtime_paths(tmp_path)
     data: dict[str, object] = {

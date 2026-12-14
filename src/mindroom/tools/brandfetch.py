@@ -31,6 +31,8 @@ from mindroom.tools.native_helpers import (
 if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
 
+__all__ = ["brandfetch_tools"]
+
 _LookupAction = Literal["by_identifier", "by_brand"]
 
 

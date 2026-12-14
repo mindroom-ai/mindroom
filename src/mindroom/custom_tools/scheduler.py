@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from typing import TYPE_CHECKING, Annotated, Literal
 
 from pydantic import Strict
 
@@ -15,11 +15,14 @@ from mindroom.scheduling.tasks import (
     schedule_approved_tool_call,
     schedule_task,
 )
-from mindroom.tool_system.authoring import Toolkit
-from mindroom.tool_system.runtime_context import (
-    ToolRuntimeContext,
-    get_tool_runtime_context,
-)
+from mindroom.tool_system.authoring import Toolkit, tool
+from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY
+
+if TYPE_CHECKING:
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
+
+__all__ = ["SchedulerTools"]
 
 
 def _scheduling_context(*, needs_room: bool = True) -> ToolRuntimeContext:
@@ -55,15 +58,9 @@ class SchedulerTools(Toolkit):
     """Tools for scheduling tasks in the current Matrix room/thread."""
 
     def __init__(self) -> None:
-        super().__init__(
-            name="scheduler",
-            tools=[
-                self.scheduler,
-                self.schedule_tool_call,
-                self.run_scheduled_call,
-            ],
-        )
+        super().__init__(name="scheduler")
 
+    @tool(required_capability=lambda args: None if args.get("action") == "list" else AUTOMATION_WRITE_CAPABILITY)
     async def scheduler(
         self,
         action: Literal["create", "edit", "list", "cancel"],
@@ -82,7 +79,7 @@ class SchedulerTools(Toolkit):
     ) -> str:
         """Create, edit, list, or cancel one-time or recurring cron tasks in this room/thread.
 
-        - `create`: needs `message`, `new_thread`, and one timing field (`execute_at`/`delay_seconds`/`cron`). Supports `@agent`/`@team`, fresh threads, silent monitors (`NO_REPLY`), and per-run `model`.
+        - `create`: needs `message`, `new_thread`, and one timing field (`execute_at`/`delay_seconds`/`cron`). Supports `@agent`/`@team`, fresh threads, and per-run `model`. A standalone `NO_REPLY` skips the reply to a direct wake even if the wake is visible.
         - `edit`: patch by `task_id` (omitted unchanged; no one-time <-> cron switch; <=1 timing field; `new_thread` immutable; empty `model` resets; `clear_history_limit=True` restores unlimited history).
         - `list` / `cancel`: list pending tasks or cancel by `task_id` (no other params).
 
@@ -172,7 +169,7 @@ class SchedulerTools(Toolkit):
                 room_id=context.room_id,
                 runtime_paths=context.runtime_paths,
                 thread_id=context.resolved_thread_id,
-                config=context.config,
+                config=context.current_config,
             )
 
         if action == "cancel":
@@ -205,6 +202,7 @@ class SchedulerTools(Toolkit):
         msg = f"Unsupported scheduler action: {action!r}. Expected one of: create, edit, list, cancel."
         raise SchedulingError(msg)
 
+    @tool(required_capability=AUTOMATION_WRITE_CAPABILITY)
     async def schedule_tool_call(
         self,
         tool_name: str,
@@ -237,6 +235,7 @@ class SchedulerTools(Toolkit):
             description=description,
         )
 
+    @tool(required_capability=AUTOMATION_WRITE_CAPABILITY)
     async def run_scheduled_call(
         self,
         task_id: str,

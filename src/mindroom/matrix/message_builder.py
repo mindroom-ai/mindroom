@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 from markdown_it import MarkdownIt
 from markdown_it.rules_block import StateBlock, heading, html_block, reference
+from markdown_it.rules_inline import StateInline
 from markdown_it.token import Token
 from mdit_py_plugins.dollarmath import dollarmath_plugin
 from mdit_py_plugins.footnote import footnote_plugin
@@ -18,9 +19,33 @@ from pygments.formatters.html import HtmlFormatter
 from pygments.lexers import get_lexer_by_name
 from pygments.util import ClassNotFound
 
-from mindroom.constants import EDIT_REPLACEMENT_ONLY_CONTENT_KEYS
 from mindroom.matrix.event_info import UNQUOTED_REPLY_RELATION_KEY
-from mindroom.matrix.identity import valid_matrix_server_name
+from mindroom.matrix.inline_dollar_math import match_inline_dollar
+from mindroom.matrix_content_keys import (
+    EDIT_REPLACEMENT_ONLY_CONTENT_KEYS,
+    SILENT_SCHEDULE_CLEARTEXT_KEY,
+    SILENT_SCHEDULE_EVENT_TYPE,
+    SILENT_SCHEDULE_RUN_CONTENT_KEY,
+    SUPPRESS_PUSH_KEY,
+)
+from mindroom.matrix_identifiers import valid_matrix_server_name
+
+__all__ = [
+    "DRAFT_ONLY_WAKE_INSTRUCTION",
+    "build_matrix_edit_content",
+    "build_message_content",
+    "build_reaction_content",
+    "build_thread_relation",
+    "markdown_fenced_code_ranges",
+    "markdown_to_html",
+    "opens_with_markdown_block",
+    "silent_wake_extra_content",
+    "wake_event_type",
+]
+
+DRAFT_ONLY_WAKE_INSTRUCTION = (
+    "Draft-only wake: summarize the update and draft next steps for human confirmation. Do not take external action."
+)
 
 # Standard Matrix-safe HTML tags.
 _GENERAL_FORMATTED_BODY_TAGS = frozenset(
@@ -485,6 +510,19 @@ def _highlight(code: str, lang: str, _attrs: str) -> str:
     return highlight(code, lexer, _HIGHLIGHT_FORMATTER)
 
 
+def _parse_math_inline(state: StateInline, silent: bool) -> bool:
+    match = match_inline_dollar(state.src, state.pos, state.posMax)
+    if match is None:
+        return False
+    end, content = match
+    if not silent:
+        token = state.push("math_inline", "math", 0)
+        token.content = content
+        token.markup = "$"
+    state.pos = end
+    return True
+
+
 def _render_preserved_math_inline(
     _self: object,
     tokens: list[Token],
@@ -572,6 +610,7 @@ def _build_markdown_renderer(*, enable_footnotes: bool = True) -> MarkdownIt:
         allow_space=False,
         allow_digits=False,
     )
+    renderer.inline.ruler.at("math_inline", _parse_math_inline)
     renderer.add_render_rule("math_inline", _render_preserved_math_inline)
     renderer.add_render_rule("math_block", _render_preserved_math_block)
     if enable_footnotes:
@@ -689,6 +728,23 @@ def build_reaction_content(event_id: str, key: str) -> dict[str, Any]:
     }
 
 
+def wake_event_type(*, silent: bool) -> str:
+    """Return the Matrix event type used for a scheduled or trigger wake."""
+    return SILENT_SCHEDULE_EVENT_TYPE if silent else "m.room.message"
+
+
+def silent_wake_extra_content(task_id: str, description: str, thread_event_id: str | None) -> dict[str, Any]:
+    """Build hidden wake metadata, referencing a thread without counting as one of its replies."""
+    content: dict[str, Any] = {
+        SUPPRESS_PUSH_KEY: True,
+        SILENT_SCHEDULE_CLEARTEXT_KEY: True,
+        SILENT_SCHEDULE_RUN_CONTENT_KEY: {"task_id": task_id, "description": description[:200]},
+    }
+    if thread_event_id is not None:
+        content["m.relates_to"] = {"rel_type": "m.reference", "event_id": thread_event_id}
+    return content
+
+
 def build_message_content(
     body: str,
     formatted_body: str | None = None,
@@ -697,6 +753,8 @@ def build_message_content(
     reply_to_event_id: str | None = None,
     latest_thread_event_id: str | None = None,
     extra_content: dict[str, Any] | None = None,
+    *,
+    plain_text: bool = False,
 ) -> dict[str, Any]:
     """Build a complete Matrix message content dictionary.
 
@@ -715,17 +773,15 @@ def build_message_content(
         reply_to_event_id: Optional event ID to reply to
         latest_thread_event_id: Optional latest event in thread (for MSC3440 fallback)
         extra_content: Optional extra content fields to merge into the message
+        plain_text: Omit the formatted HTML body
 
     Returns:
         Complete content dictionary ready for room_send
 
     """
-    content: dict[str, Any] = {
-        "msgtype": "m.text",
-        "body": body,
-        "format": "org.matrix.custom.html",
-        "formatted_body": formatted_body or markdown_to_html(body),
-    }
+    content: dict[str, Any] = {"msgtype": "m.text", "body": body}
+    if not plain_text:
+        content.update(format="org.matrix.custom.html", formatted_body=formatted_body or markdown_to_html(body))
 
     # Add mentions if any
     if mentioned_user_ids:

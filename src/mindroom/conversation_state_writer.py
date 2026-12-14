@@ -10,7 +10,9 @@ from typing import TYPE_CHECKING
 from mindroom.history.run_checkpoint import link_response_event, recover_interrupted_turn
 from mindroom.history.session_context import create_scope_session_storage, resolve_bound_team_scope
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import EVENT_SESSION_STARTED, SessionHookContext, emit
+from mindroom.hooks.context import SessionHookContext
+from mindroom.hooks.execution import emit
+from mindroom.hooks.types import EVENT_SESSION_STARTED
 from mindroom.runtime_protocols import SupportsConfig  # noqa: TC001
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.session_storage.store import watch_session_row
@@ -26,6 +28,8 @@ if TYPE_CHECKING:
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+
+__all__ = ["ConversationStateWriter", "ConversationStateWriterDeps", "ReplySession", "session_started_on_creation"]
 
 
 @dataclass(frozen=True)
@@ -135,6 +139,7 @@ class ConversationStateWriter:
         await run_session_storage_operation(
             partial(self.create_storage, execution_identity, scope=scope),
             lambda storage: link_response_event(storage, session_id, run_id, response_event_id),
+            session_id=session_id,
         )
 
     async def recover_interrupted_turn(
@@ -145,6 +150,7 @@ class ConversationStateWriter:
         session_id: str,
         event_ids: Collection[str],
         natively: bool,
+        owner_run_invocation: str | None = None,
     ) -> InterruptedTurn:
         """Recover the runs a restart cut short while they answered ``event_ids`` (``recover_interrupted_turn``).
 
@@ -152,5 +158,13 @@ class ConversationStateWriter:
         """
         return await run_session_storage_operation(
             partial(self.create_storage, execution_identity, scope=scope),
-            lambda storage: recover_interrupted_turn(storage, session_id, scope, event_ids, natively=natively),
+            lambda storage: recover_interrupted_turn(
+                storage,
+                session_id,
+                scope,
+                event_ids,
+                natively=natively,
+                owner_run_invocation=owner_run_invocation,
+            ),
+            session_id=session_id,
         )

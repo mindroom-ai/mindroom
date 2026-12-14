@@ -15,24 +15,26 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import HOOK_SOURCE_KEY, ORIGINAL_SENDER_KEY, ROUTER_AGENT_NAME, SOURCE_KIND_KEY
-from mindroom.hooks import EVENT_CONFIG_RELOADED, ConfigReloadedContext, HookContextSupport, HookRegistry, hook
-from mindroom.hooks.registry import HookRegistryState
+from mindroom.hooks.context import ConfigReloadedContext, HookContextSupport
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry, HookRegistryState
+from mindroom.hooks.types import EVENT_CONFIG_RELOADED
 from mindroom.logging_config import get_logger
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.orchestration.config_updates import ConfigUpdatePlan
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.runtime_shutdown import SYNC_RESTART_SHUTDOWN
 from tests.bot_helpers import _hook_plugin, make_test_agent_bot
-from tests.conftest import (
-    TEST_PASSWORD,
+from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
-    delivered_matrix_side_effect,
     make_conversation_reader_mock,
     make_matrix_client_mock,
     runtime_paths_for,
     test_runtime_paths,
 )
-from tests.runtime_fakes import ready_runtime
+from tests.support.common import TEST_PASSWORD
+from tests.support.delivery import delivered_matrix_side_effect
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator

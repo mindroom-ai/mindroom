@@ -1,8 +1,12 @@
 # Routing
 
-Routing picks which agent or team answers a message that mentions no one.
+Routing picks which agent or team answers a message when no joined participant or explicit team request already determines who should answer.
 No account needs inviting for it: agents work in any room they are in, and the agent a person talks to posts its own approval cards, voice transcripts and command replies.
-Configure routing under `router:` to choose its model, whose messages are routed, and optional System One or OpenAI Decisions responder selection.
+Configure routing under `router:` to choose its model, whose messages are routed, and an optional [judgment backend](https://docs.mindroom.chat/configuration/judgments/#judgment-backends) for responder selection.
+
+<video controls playsinline preload="metadata" aria-label="A question with no mention gets a table answer from the right agent, and a teammate follows up" style="width: 100%" poster="https://github.com/user-attachments/assets/c60e29e4-70d6-49fe-8c0f-26beadcfaacd">
+  <source src="https://github.com/user-attachments/assets/3376c1f9-4228-4fe7-ac5c-e8a625a6bfb5" type="video/mp4">
+</video>
 
 MindRoom also keeps one account of its own, shown as "MindRoom", for the rooms listed in `config.yaml`.
 It creates and administers those rooms, the root Space and the emoji room, and posts their welcome messages.
@@ -20,7 +24,8 @@ router:
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `model` | string | `"default"` | Model alias used for routing decisions |
-| `judgment` | object or null | `null` | Optional System One or OpenAI Decisions responder selection before LLM routing; see [Responder Selection Judgments](#responder-selection-judgments) |
+| `judgment` | string or null | `null` | Alias in [`judgments`](https://docs.mindroom.chat/configuration/judgments/#judgment-backends); `null` uses `judgments.default` if configured, and `"disabled"` skips the judge and uses `router.model` |
+| `threshold` | number | `0.65` | Minimum probability from `0` to `1` to accept the judgment; ignored by LLM backends |
 | `access` | object or null | `null` | Whose messages are routed; see [Access Control](https://docs.mindroom.chat/authorization/) |
 
 Point `model` at a cheap, fast alias to keep routing inexpensive.
@@ -35,9 +40,9 @@ The MindRoom account stays in the rooms it already joined.
 
 ## How Routing Works
 
-When a message mentions no agent or team, MindRoom first finds the responders the sender may address in that room.
+When a message is not addressed to a joined participant and does not explicitly request an [ad hoc team](https://docs.mindroom.chat/configuration/teams/#ad-hoc-teams), MindRoom finds the responders the sender may address in that room.
 
-- In configured rooms, candidates are the agents and teams that list the room in `rooms`.
+- In configured rooms, candidates are the joined agents and teams that list the room in `rooms`.
 - In any other room, candidates are the MindRoom agents and teams currently joined to the room.
 - Either way, candidates the sender is not allowed to address are removed.
 
@@ -59,7 +64,7 @@ A short follow-up usually stays with the last responder; a joint reply is reserv
 If judgment fails or abstains, the most recent eligible responder (including a team) answers, or the last candidate in participation order when there is no prior responder.
 Tag an agent to choose it directly, or tag multiple agents to explicitly form a team.
 If no candidate fits the message, nobody answers; mention an agent or team to get an answer.
-Mentioning an agent or team with `@name` always bypasses routing, but the entity still answers only if it is in the room, listed for that room in its `rooms` when the room is configured, and allowed by its `access`.
+Mentioning a joined agent or team with `@name` bypasses routing, but the entity still answers only if it is listed for that room in its `rooms` when the room is configured and allowed by its `access`.
 An entity invited into a configured room that does not list it posts a note when it joins, and repeats that note instead of answering when it alone is mentioned there: the room's agents are managed in the MindRoom configuration, so talk to the entity in a new room it is invited to.
 A request that mentions several entities gets the same explanation when every entity it cannot use is such an invited, unlisted entity.
 The note speaks only to people the entity's `access` admits and names the room's agents they can ask instead.
@@ -73,34 +78,23 @@ Mention a specific agent or team to get an answer, or several agents for an ad-h
 
 ## Responder Selection Judgments
 
-Set `router.judgment` to let System One (TypeSafe), the OpenAI Decisions API, or a tool-free LLM choose among eligible responders before ordinary LLM routing.
-The same setting chooses the responder in multi-agent threads and refines ad hoc team mode.
-When it is unset, multi-agent thread selection uses `router.model` with any applicable room or thread model override, and team-mode refinement uses `router.model` directly.
+A [judgment backend](https://docs.mindroom.chat/configuration/judgments/#judgment-backends) can choose among eligible responders before ordinary LLM routing.
+The same backend chooses the responder in multi-agent threads and refines ad hoc team mode.
+Without a judge, multi-agent thread selection uses `router.model` with any applicable room or thread model override, and team-mode refinement uses `router.model` directly.
 Both have a five-second deadline.
 Explicit mentions still choose who can answer, and access control and the single-candidate shortcut are unchanged.
 
-Set `TYPESAFE_API_KEY` in the process environment or the `.env` next to `config.yaml`, then enable it:
-
 ```yaml
+judgments:
+  fast:
+    provider: typesafe
 router:
   model: default
-  judgment:
-    provider: typesafe
-    threshold: 0.8
-    timeout_seconds: 1.5
+  judgment: fast
+  threshold: 0.65
 ```
 
-For the OpenAI Decisions API, set `provider: openai_decisions`; it uses the OpenAI API key described in [Judgment Backends](https://docs.mindroom.chat/configuration/threads/#judgment-backends).
-For a tool-free model, set `provider: llm` and `model` to an alias defined in `models`.
-
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `provider` | string | Required | `typesafe`, `openai_decisions`, or `llm` |
-| `model` | string | Required for `llm` | Configured model alias; not available for the decision APIs |
-| `threshold` | float | `0.8` | From `0` to `1`; both the chosen option's probability and the backend's confidence must reach it; decision APIs only |
-| `timeout_seconds` | float | `1.5` (decision APIs) or `5` (`llm`) | Positive deadline of at most `30` seconds |
-
-Unknown fields are rejected.
+For TypeSafe and OpenAI Decisions responder selection, both the chosen option's probability and the backend's confidence must reach `router.threshold`.
 
 For ordinary room routing, the backend receives each candidate's role, tools, delegation targets, and brief instructions, the current message, and the last three visible messages with senders replaced by aliases.
 Tool calls in those messages appear as `<tool>` tags with the same short input and output previews the chat shows.
@@ -117,7 +111,7 @@ Long recent messages are shortened to their start and end, and the oldest drop o
 
 The multi-agent thread judge instead reads up to six recent conversation messages labeled by participant, excluding relay messages and runtime notices.
 Routing prompt overrides apply only to ordinary LLM routing, not to the judgment backend.
-Routing judgments share the process-wide limit and logging described in [Judgment Backends](https://docs.mindroom.chat/configuration/threads/#judgment-backends), with at most one routing judgment at a time.
+Routing judgments share the [process-wide limit and logging](https://docs.mindroom.chat/configuration/judgments/#concurrency-redaction-logging-hooks), with at most one responder-selection judgment at a time (ad hoc team-mode decisions use their own slot).
 
 ## Welcome Messages
 

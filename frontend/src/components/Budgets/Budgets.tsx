@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, Save, Wallet } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -43,12 +43,13 @@ function formatUsd(value: number): string {
   return value > 0 && value < 1 ? SMALL_USD.format(value) : USD.format(value);
 }
 const TOKENS = new Intl.NumberFormat("en-US");
+type PriceField = "input" | "output" | "cache_read" | "cache_write";
 const PRICE_FIELDS = [
   ["input", "Input"],
   ["output", "Output"],
   ["cache_read", "Cache read"],
   ["cache_write", "Cache write"],
-] as const satisfies readonly (readonly [keyof ModelPricing, string])[];
+] as const satisfies readonly (readonly [PriceField, string])[];
 
 function parseUsd(text: string): number | undefined | null {
   if (text.trim() === "") return undefined;
@@ -64,6 +65,7 @@ function UsdInput({
   onCommit,
   className,
   readOnly,
+  disabledReason,
 }: {
   label: string;
   value: number | null | undefined;
@@ -71,7 +73,9 @@ function UsdInput({
   onCommit: (value: number | undefined) => void;
   className?: string;
   readOnly?: boolean;
+  disabledReason?: string;
 }) {
+  const descriptionId = useId();
   const [text, setText] = useState(value == null ? "" : String(value));
   useEffect(() => {
     const parsed = parseUsd(text);
@@ -83,24 +87,33 @@ function UsdInput({
   }, [value]);
   const invalid = parseUsd(text) === null;
   return (
-    <Input
-      inputMode="decimal"
-      aria-label={label}
-      aria-invalid={invalid}
-      value={text}
-      placeholder={placeholder}
-      readOnly={readOnly}
-      className={cn("aria-invalid:border-destructive", className)}
-      onChange={(event) => {
-        setText(event.target.value);
-        const parsed = parseUsd(event.target.value);
-        if (parsed !== null) onCommit(parsed);
-      }}
-      // An invalid amount is never committed, so leaving the field shows the amount that will be saved.
-      onBlur={() => {
-        if (invalid) setText(value == null ? "" : String(value));
-      }}
-    />
+    <>
+      <Input
+        inputMode="decimal"
+        aria-label={label}
+        aria-invalid={invalid}
+        aria-describedby={disabledReason ? descriptionId : undefined}
+        value={text}
+        placeholder={placeholder}
+        readOnly={readOnly}
+        disabled={!!disabledReason}
+        className={cn("aria-invalid:border-destructive", className)}
+        onChange={(event) => {
+          setText(event.target.value);
+          const parsed = parseUsd(event.target.value);
+          if (parsed !== null) onCommit(parsed);
+        }}
+        // An invalid amount is never committed, so leaving the field shows the amount that will be saved.
+        onBlur={() => {
+          if (invalid) setText(value == null ? "" : String(value));
+        }}
+      />
+      {disabledReason && (
+        <p id={descriptionId} className="mt-1 text-xs text-muted-foreground">
+          {disabledReason}
+        </p>
+      )}
+    </>
   );
 }
 
@@ -478,7 +491,7 @@ function ModelPricesCard({
 }) {
   const setPrice = (
     modelName: string,
-    field: keyof ModelPricing,
+    field: PriceField,
     value: number | undefined,
   ) => {
     const next: ModelPricing = { ...(config.models[modelName].pricing ?? {}) };
@@ -487,7 +500,8 @@ function ModelPricesCard({
     } else {
       next[field] = value;
     }
-    const empty = Object.values(next).every((price) => price == null);
+    const empty =
+      !next.tiers?.length && PRICE_FIELDS.every(([key]) => next[key] == null);
     updateConfigValue(
       ["models", modelName, "pricing"],
       empty ? undefined : next,
@@ -551,6 +565,15 @@ function ModelPricesCard({
                           value={model.pricing?.[field]}
                           placeholder={
                             field.startsWith("cache") ? "= input" : "-"
+                          }
+                          disabledReason={
+                            (field === "cache_read" ||
+                              field === "cache_write") &&
+                            model.pricing?.tiers?.some(
+                              (tier) => tier[field] == null,
+                            )
+                              ? "Set this rate for every tier in YAML first."
+                              : undefined
                           }
                           className="w-full sm:w-24"
                           onCommit={(value) =>

@@ -19,8 +19,8 @@ from mindroom.matrix.personal_room_store import (
 )
 from mindroom.matrix.room_power import invite_power_level
 from mindroom.matrix.state import MatrixState, _load_matrix_state_file_cached
-from tests.conftest import test_runtime_paths
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path

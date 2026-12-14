@@ -174,6 +174,7 @@ def _copy_main_outputs(site_dir: Path, project: dict[str, Any], nav_pages: list[
     )
     (REFERENCES_DIR / "llms.txt").write_text(normalized_llms_index, encoding="utf-8")
 
+    # Keep the combined corpus for existing raw GitHub links, not for the bundled skill.
     (REFERENCES_DIR / "llms-full.txt").write_text(_source_full_reference(project, nav_pages), encoding="utf-8")
 
 
@@ -292,7 +293,6 @@ def _write_reference_index(nav_pages: list[NavPage], built_to_reference: dict[st
         "## Primary references",
         "",
         "- `llms.txt`: compact documentation index.",
-        "- `llms-full.txt`: full merged documentation corpus.",
         "",
         "## Page references",
         "",

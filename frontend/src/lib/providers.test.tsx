@@ -18,6 +18,11 @@ describe("providers", () => {
     expect(vertexProvider.requiresApiKey).toBe(false);
   });
 
+  it("does not require an API key for GitHub Copilot models", () => {
+    expect(getProviderInfo("github_copilot").requiresApiKey).toBe(false);
+    expect(getProviderInfo("copilot").requiresApiKey).toBe(false);
+  });
+
   it("knows only providers that config load accepts", () => {
     const rejected = Object.keys(PROVIDERS).filter(
       (providerId) => !acceptedProviders.includes(providerId),

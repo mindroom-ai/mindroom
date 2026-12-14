@@ -23,23 +23,21 @@ from mindroom.constants import (
     resolve_runtime_paths,
 )
 from mindroom.delivery_gateway import DeliveryGateway, DeliveryGatewayDeps, SendTextRequest
-from mindroom.event_journal import EventJournalStore
 from mindroom.event_journal.approval_store import ApprovalStore
 from mindroom.event_journal.identity import journal_principal_id
-from mindroom.final_delivery import StreamTransportOutcome
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.history.session_context import resolve_bound_team_scope
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import (
-    HookContextSupport,
-    HookRegistry,
-)
+from mindroom.hooks.context import HookContextSupport
 from mindroom.hooks.ingress import IngressHookRunner
-from mindroom.hooks.registry import HookRegistryState
+from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.knowledge.utils import KnowledgeAvailabilityDetail, _KnowledgeResolution
 from mindroom.logging_config import get_logger
+from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.message_target import MessageTarget
 from mindroom.post_response_effects import PostResponseEffectsDeps, PostResponseEffectsSupport
+from mindroom.reply_presentation import Segment
 from mindroom.reply_scope import ReplyRuntime
 from mindroom.reply_turn.locked_turn import ReplyTurnDeps
 from mindroom.reply_turn.request import ResponseRequest
@@ -47,20 +45,18 @@ from mindroom.response_admission import ResponseAdmissionGate
 from mindroom.response_lifecycle import ResponseHookService
 from mindroom.response_payload_preparation import ResponsePayloadPreparer
 from mindroom.response_sources import ResponseSources
+from mindroom.streaming import StreamCompletion
 from mindroom.tool_system.runtime_context import (
     ToolRuntimeSupport,
 )
 from tests.access_schema_support import with_current_room_member_access
-from tests.conftest import (
-    ignore_final_delivery_handoff,
-    make_conversation_reader_mock,
-    make_membership_stub,
-    make_relation_lookup,
-    request_envelope,
-)
 from tests.reply_span_helpers import no_reply_jobs
 from tests.reply_turn_helpers import runner_for
 from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
+from tests.support.delivery import make_membership_stub
+from tests.support.outbox import ignore_final_delivery_handoff
+from tests.support.turn_inputs import request_envelope
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
@@ -310,14 +306,15 @@ def _build_response_runner(
         delivery_gateway,
         "deliver_stream",
         AsyncMock(
-            return_value=StreamTransportOutcome(
-                last_physical_stream_event_id="$msg_id",
-                rendered_body="Hello!",
-                visible_body_state="visible_body",
+            return_value=StreamCompletion(
+                span=Segment(kind="answer", text="Hello!"),
+                event_id="$msg_id",
+                acknowledged_body="Hello!",
+                acknowledged_visible_state="visible_body",
             ),
         ),
     )
-    _set_gateway_method(delivery_gateway, "edit_text", AsyncMock(return_value=True))
+    _set_gateway_method(delivery_gateway, "_edit_content", AsyncMock(return_value=DeliveredMatrixEvent("$edit", {})))
     # A reply's placeholder is its record's first row; the homeserver names it ``$thinking``.
     bot.client.room_send = AsyncMock(return_value=nio.RoomSendResponse(event_id="$thinking", room_id="!test:localhost"))
     if not isinstance(bot.client.rooms, dict):
@@ -371,6 +368,7 @@ def _build_response_runner(
             request_preparer=ResponsePayloadPreparer(
                 normalizer=MagicMock(),
                 ingress_hook_runner=IngressHookRunner(hook_context=hook_context),
+                ingress=bot.ingress_validator,
                 agent_name=bot.agent_name,
                 logger=bot.logger,
             ),
@@ -440,7 +438,7 @@ class _InertPostResponseEffects(PostResponseEffectsSupport):
         membership_turn_id: str,
         queue_memory_persistence: Callable[[], None] | None = None,
         queue_skill_review: Callable[[str], Awaitable[None]] | None = None,
-        notify_response_finished: Callable[[float | None], None] | None = None,
+        notify_response_finished: Callable[[float | None, bool], None] | None = None,
         persist_response_event_id: Callable[[str, str], Awaitable[None]] | None = None,
     ) -> PostResponseEffectsDeps:
         del room_id, membership_turn_id, queue_memory_persistence, queue_skill_review, notify_response_finished

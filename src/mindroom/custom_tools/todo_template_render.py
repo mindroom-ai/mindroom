@@ -22,6 +22,8 @@ from jinja2.sandbox import SandboxedEnvironment, SecurityError
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+__all__ = ["render_trusted_template", "render_workspace_template"]
+
 _MEMORY_LIMIT_BYTES = 128 * 1024 * 1024
 _MAX_ERROR_CHARS = 500
 # Children share the primary's CPU and memory quota, so one renders at a time and other calls wait their turn.

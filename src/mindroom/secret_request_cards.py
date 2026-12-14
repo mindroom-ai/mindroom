@@ -18,6 +18,7 @@ from mindroom.active_runs import pause_current_active_run
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import edit_message_result, send_message_result
 from mindroom.matrix.message_builder import build_message_content
+from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix_openid import homeserver_openid_binding, openid_audience
 from mindroom.origins import allowed_client_origins
 from mindroom.reply_scope import current_reply_event_id
@@ -32,8 +33,8 @@ from mindroom.secret_requests import (
     temporary_secret_body,
 )
 from mindroom.tool_jobs.control import current_job_id, job_checkpoint
-from mindroom.tool_jobs.runtime import get_background_runtime
-from mindroom.tool_system.invocation import current_tool_call
+from mindroom.tool_jobs.instances import get_background_runtime
+from mindroom.tool_system.context_scope import current_tool_call
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -41,6 +42,16 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.secret_requests import KeyTarget, PendingSecretRequest, SecretRequestOutcome, SecretRequestStatus
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
+
+__all__ = [
+    "LINK_REFUSAL",
+    "SecretRequestCard",
+    "ask_with_card",
+    "card_line",
+    "card_link",
+    "card_reason",
+    "chat_refusal",
+]
 
 logger = get_logger(__name__)
 
@@ -224,7 +235,13 @@ async def ask_with_card(
             reply_to_event_id=context.reply_to_event_id if thread_id is not None else None,
             latest_thread_event_id=latest_thread_event_id if thread_id is not None else None,
         )
-        delivered = await send_message_result(context.client, context.room_id, content, operation="secret_request")
+        delivered = await send_message_result(
+            context.client,
+            context.room_id,
+            content,
+            provenance=TurnOutput(context.turn_restrictions),
+            operation="secret_request",
+        )
         if delivered is None:
             return "The card could not be sent to the conversation."
         logger.info(
@@ -250,7 +267,14 @@ async def _edit_card(
     """Replace the posted card with its final `status`; a failed edit is only logged, never the reason."""
     content = card.message(request, status)
     try:
-        delivered = await edit_message_result(context.client, context.room_id, event_id, content, content["body"])
+        delivered = await edit_message_result(
+            context.client,
+            context.room_id,
+            event_id,
+            content,
+            content["body"],
+            provenance=TurnOutput(context.turn_restrictions),
+        )
     except Exception as exc:
         logger.warning(
             "secret_request_edit_failed",
@@ -310,7 +334,7 @@ async def _job_awaits_requester(runtime_paths: RuntimePaths) -> AsyncIterator[No
     if runtime is None:
         yield
         return
-    async with runtime.human_decision_wait(job_id):
+    async with runtime.human_decision_wait(job_id, kind="secret"):
         job_checkpoint(approval=True)
         yield
 

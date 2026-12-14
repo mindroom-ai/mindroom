@@ -25,12 +25,22 @@ export function useReferenceOptions(): ReferenceOptions {
   const { config, agents, rooms } = useConfigStore();
   const extra = useContext(ExtraReferenceOptions);
   const models = config?.models;
+  const judgments = config?.judgments;
 
   return useMemo(() => {
     const merge = (kind: ReferenceKind, names: string[]) =>
       [...new Set([...names, ...(extra[kind] ?? [])])].sort();
+    const judgment = merge("judgment", Object.keys(judgments ?? {}));
+    const judgmentOrDisabled = new Set([
+      ...judgment,
+      ...(extra.judgment_or_disabled ?? []),
+    ]);
+    judgmentOrDisabled.delete("disabled");
+    judgmentOrDisabled.add("disabled");
     return {
       model: merge("model", Object.keys(models ?? {})),
+      judgment,
+      judgment_or_disabled: [...judgmentOrDisabled],
       agent: merge(
         "agent",
         agents.map((agent) => agent.id),
@@ -46,5 +56,5 @@ export function useReferenceOptions(): ReferenceOptions {
       ),
       tool: merge("tool", []),
     };
-  }, [models, config?.personal_agents, agents, rooms, extra]);
+  }, [models, judgments, config?.personal_agents, agents, rooms, extra]);
 }

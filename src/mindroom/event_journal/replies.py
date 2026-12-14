@@ -24,18 +24,53 @@ from mindroom.reply_lifecycle import (
     Transition,
 )
 
-from . import approval_continuations, journal, outbox, reply_messages, reply_spans, turn_rows
+from . import approval_continuations, goals, journal, outbox, reply_messages, reply_spans, turn_rows
 from .identity import agent_of_principal
 from .membership_state import claim_membership_epoch
+from .models import EventKind
 from .principal_rows import PrincipalRows
-
-logger = get_logger(__name__)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
     from .backend import Transaction
     from .models import MatrixDelivery
+
+__all__ = [
+    "AppliedTransition",
+    "ApprovalEnded",
+    "Decide",
+    "PostCommitEffect",
+    "PreparedReplyRow",
+    "ReplyCreation",
+    "ReplyRowEnqueue",
+    "ReplyRowRequest",
+    "ReplyStopped",
+    "ReplyStore",
+    "SourcesSettled",
+    "WakeApproval",
+    "acknowledge_row",
+    "apply",
+    "approval_finished",
+    "approval_released",
+    "claim",
+    "decide_on_span",
+    "drop_replays",
+    "edit_delivery_id",
+    "end_entity_replies",
+    "end_replies_of_deleted_source",
+    "fail_row",
+    "halt_goal",
+    "has_open_delivery",
+    "has_unresolved_rows",
+    "lock_paused_reply",
+    "lock_reply_and_span",
+    "retired",
+    "settled_event_ids",
+    "with_ended_span",
+]
+
+logger = get_logger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,6 +160,14 @@ def apply(transaction: Transaction, principal_id: str, transition: Transition) -
     for effect in transition.effects:
         _run(transaction, principal_id, transition, effect, post_commit)
     if transition.reply is not None:
+        # Dispatch failures (including preparation after admission) bypass normal turn settlement.
+        if (
+            transition.applied
+            and transition.reply.state is rl.ReplyState.FAILED
+            and transition.reply.owed_write is not None
+            and transition.reply.owed_write.note in {rl.NoteKind.ERROR, rl.NoteKind.DELIVERY_FAILED}
+        ):
+            goals.pause_bound(transaction, transition.reply, "turn_error")
         held = reply_messages.held_by(transaction, principal_id, transition.reply.reply_id)
         if held != transition.reply.approval_id:
             transition = replace(transition, reply=replace(transition.reply, approval_id=held))
@@ -152,6 +195,9 @@ def _run(
                 turn_rows.deleted_events(transaction, reply.entity_name, reply.room_id, logical),
             ):
                 turn_rows.complete_turn_of(transaction, reply.entity_name, logical)
+        case rl.SettleGoal():
+            assert transition.reply is not None
+            goals.finish_bound(transaction, transition.reply, effect)
         case FenceApproval(approval_id=approval_id, kind=kind, detail=detail):
             failure = approval_continuations.ApprovalFailure(kind, detail)
             approval_continuations.fence(transaction, principal_id, approval_id=approval_id, failure=failure)
@@ -240,6 +286,24 @@ def lock_paused_reply(
     return None if span is None else reply_messages.lock(transaction, principal_id, span.reply_id)
 
 
+def _lost_sources(
+    transaction: Transaction,
+    principal_id: str,
+    reply: Reply,
+    span: Span,
+    deleted: tuple[str, ...],
+) -> bool:
+    sources = span.sources
+    logical = set(sources.logical_source_event_ids)
+    if not logical.isdisjoint(deleted):
+        return logical.issubset(turn_rows.deleted_events(transaction, reply.entity_name, reply.room_id, logical))
+    if set(deleted).isdisjoint(sources.discovery_event_ids):
+        return False
+    # Only reruns depend on every discovered source without owning any of them.
+    event = journal.load(transaction, principal_id, sources.pending_event_ids[0])
+    return event is not None and event.kind is EventKind.TURN_RERUN
+
+
 def end_replies_of_deleted_source(
     transaction: Transaction,
     principal_id: str,
@@ -247,7 +311,7 @@ def end_replies_of_deleted_source(
     room_id: str,
     event_id: str,
 ) -> None:
-    """End the replies whose current work lost every logical source to this deletion, settling their sources.
+    """End replies that lost their logical sources or a required rerun dependency, settling only their own sources.
 
     A source is deleted when it was redacted, or when the human message a
     router relayed and it answers for was: the redacted event is resolved to
@@ -262,17 +326,14 @@ def end_replies_of_deleted_source(
     reply_ids = dict.fromkeys(
         reply_id
         for source_event_id in deleted
-        for reply_id in reply_messages.naming_logical_source(transaction, principal_id, source_event_id)
+        for reply_id in reply_messages.naming_redaction_source(transaction, principal_id, source_event_id)
     )
     for reply_id in reply_ids:
         reply = reply_messages.lock(transaction, principal_id, reply_id)
         if reply is None or reply.terminal or reply.room_id != room_id:
             continue
         span = reply_spans.load(transaction, principal_id, reply.current_span_id or reply.last_span_id)
-        logical = () if span is None else span.sources.logical_source_event_ids
-        if span is None or set(deleted).isdisjoint(logical):
-            continue
-        if not set(logical).issubset(turn_rows.deleted_events(transaction, agent_name, room_id, logical)):
+        if span is None or not _lost_sources(transaction, principal_id, reply, span, deleted):
             continue
         transition = rl.sources_deleted(reply, span, now_ns=time.time_ns())
         if transition.applied:
@@ -300,6 +361,11 @@ def approval_finished(
     reply = lock_paused_reply(transaction, principal_id, continuation)
     assert reply is not None, "a continuation's paused reply exists while the continuation does"
     assert continuation.span_id is not None
+    failure_kind = None if continuation.failure is None else continuation.failure.kind
+    if failure_kind is rl.ApprovalFailureKind.USER_STOP:
+        goals.pause_bound(transaction, reply, "stopped_by_user")
+    elif failure_kind in {rl.ApprovalFailureKind.ERROR, rl.ApprovalFailureKind.INTERRUPTED}:
+        goals.pause_bound(transaction, reply, "turn_error")
     return apply(
         transaction,
         principal_id,
@@ -308,7 +374,7 @@ def approval_finished(
             reply_spans.load(transaction, principal_id, reply.last_span_id),
             approval_id=continuation.approval_id,
             paused_span_id=continuation.span_id,
-            failure_kind=None if continuation.failure is None else continuation.failure.kind,
+            failure_kind=failure_kind,
             answers_turn=owner_available,
             now_ns=time.time_ns(),
         ),
@@ -397,6 +463,30 @@ def claim(
 # Stop
 
 
+async def halt_goal(
+    store: goals.GoalStore,
+    goal: goals.Goal,
+    *,
+    clear: bool,
+    receipt_order: int,
+) -> AppliedTransition | bool:
+    """Atomically halt this revision and Stop its bound reply, even while the owner is offline."""
+
+    def write(tx: Transaction) -> AppliedTransition | bool:
+        # Lock reply before goal, just as a Stop reaction does. The steward need not own the reply.
+        row = tx.fetchone("SELECT principal_id FROM reply_messages WHERE reply_id=?", (goal.bound_reply_id,))
+        reply = reply_messages.lock(tx, row["principal_id"], goal.bound_reply_id) if row else None
+        if not goals.halt(tx, goal, clear=clear):
+            return False
+        if row is None or reply is None or goal.status == "completed":
+            return True
+        principal = row["principal_id"]
+        span = reply_spans.load(tx, principal, reply.current_span_id or reply.last_span_id)
+        return _apply_stop(tx, principal, reply, span, receipt_order=receipt_order, now_ns=time.time_ns())
+
+    return await store.backend.write(write)
+
+
 def _record_stop(
     transaction: Transaction,
     principal_id: str,
@@ -440,13 +530,22 @@ def _stop_reply(
     *,
     receipt_order: int,
     now_ns: int,
+    superseded_by_edit: bool = False,
 ) -> AppliedTransition | None:
     """Record a Stop on one reply, before or after Matrix acknowledged its event; ``None`` when no record of it remains."""
     reply = reply_messages.lock(transaction, principal_id, reply_id)
     if reply is None:
         return None
     span = reply_spans.load(transaction, principal_id, reply.current_span_id or reply.last_span_id)
-    return _apply_stop(transaction, principal_id, reply, span, receipt_order=receipt_order, now_ns=now_ns)
+    return _apply_stop(
+        transaction,
+        principal_id,
+        reply,
+        span,
+        receipt_order=receipt_order,
+        now_ns=now_ns,
+        superseded_by_edit=superseded_by_edit,
+    )
 
 
 def _apply_stop(
@@ -457,13 +556,16 @@ def _apply_stop(
     *,
     receipt_order: int,
     now_ns: int,
+    superseded_by_edit: bool = False,
 ) -> AppliedTransition:
     """Apply a Stop to a reply, cancelling its span when this bot instance runs it and its jobs that await approval."""
     span_live = _runs_here(transaction, principal_id, reply, span)
-    facts = rl.StopFacts(receipt_order=receipt_order, span_live=span_live)
+    facts = rl.StopFacts(receipt_order=receipt_order, span_live=span_live, superseded_by_edit=superseded_by_edit)
     applied = apply(transaction, principal_id, rl.stop(reply, span, facts, now_ns=now_ns))
     if not applied.transition.applied:
         return applied
+    if not superseded_by_edit:
+        goals.pause_bound(transaction, reply, "stopped_by_user")
     return replace(applied, post_commit=(ReplyStopped(reply.reply_id), *applied.post_commit))
 
 
@@ -542,6 +644,11 @@ def drop_replays(
     return tuple(ended)
 
 
+def has_open_delivery(transaction: Transaction, entity_name: str, reply_id: str, delivery_id: str) -> bool:
+    """Return whether a delivery still belongs to an open, unstopped reply of an entity."""
+    return reply_messages.has_open_delivery(transaction, entity_name, reply_id, delivery_id)
+
+
 def end_entity_replies(transaction: Transaction, ends: Callable[[str], bool], *, now_ns: int) -> int:
     """End the open replies and settle the runtime sources of entities with no bot any more; nothing goes to Matrix."""
     journal.settle_runtime_sources_of(transaction, ends)
@@ -616,13 +723,17 @@ class ReplyCreation:
 
 @dataclass(frozen=True, slots=True)
 class PreparedReplyRow:
-    """One reply row's wire payload, prepared after the reply's earlier rows resolved."""
+    """The content to enqueue for one reply row, before its target is decided."""
 
-    payload: Mapping[str, object]
+    payload: Mapping[str, object] | None = None
+    response_intent: Mapping[str, object] | None = None
     result: Mapping[str, object] | None = None
-    permanent_failure_reason: str | None = None
-    # The body an edit carries when the reply's create binds its target only after this row is prepared.
-    new_text: str | None = None
+
+    def __post_init__(self) -> None:
+        """A prepared reply row carries either wire content or a response to materialize."""
+        if (self.payload is None) == (self.response_intent is None):
+            msg = "A prepared reply row requires exactly one of payload or response_intent"
+            raise ValueError(msg)
 
 
 @dataclass(frozen=True, slots=True)
@@ -998,9 +1109,22 @@ class ReplyStore(PrincipalRows):
             now_ns=now_ns,
         )
 
-    async def stop(self, reply_id: str, *, receipt_order: int, now_ns: int) -> AppliedTransition | None:
-        """Record a Stop on one reply; see ``_stop_reply``."""
-        return await self._write(_stop_reply, reply_id, receipt_order=receipt_order, now_ns=now_ns)
+    async def stop(
+        self,
+        reply_id: str,
+        *,
+        receipt_order: int,
+        now_ns: int,
+        superseded_by_edit: bool = False,
+    ) -> AppliedTransition | None:
+        """Record a Stop on one reply; an edit cancels only the superseded work."""
+        return await self._write(
+            _stop_reply,
+            reply_id,
+            receipt_order=receipt_order,
+            now_ns=now_ns,
+            superseded_by_edit=superseded_by_edit,
+        )
 
     async def accepts_stop(self, event_id: str, room_id: str) -> bool:
         """Return whether a Stop on this event reaches a reply: a running one bound to it, or a create in its room."""

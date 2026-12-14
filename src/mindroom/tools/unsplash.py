@@ -17,6 +17,8 @@ from mindroom.tool_system.registration import register_tool_with_metadata
 if TYPE_CHECKING:
     from mindroom.custom_tools.unsplash import UnsplashTools
 
+__all__ = ["unsplash_tools"]
+
 
 @register_tool_with_metadata(
     name="unsplash",

@@ -17,7 +17,7 @@ from mindroom.live_frames.frames import new_publisher_id
 from mindroom.live_frames.subagents import RunFrameStream, publish_stream, stop_stream
 from mindroom.live_frames.transport import LiveSendOutcome, frame_fits
 from mindroom.matrix.event_types import WORKFLOW_FRAME_EVENT_TYPE
-from mindroom.workflow_runs.faults import capture
+from mindroom.script_runs.faults import capture
 from mindroom.workflow_runs.graph import REPLACE, Graph, fit_snapshot, graph_delta
 from mindroom.workflow_runs.models import TERMINAL_RUN_STATES
 
@@ -25,6 +25,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     import nio
+
+__all__ = ["publish_run"]
 
 # A snapshot this often lets a client that missed frames, or opened the room during the run, catch up.
 _SNAPSHOT_INTERVAL_SECONDS = 10.0

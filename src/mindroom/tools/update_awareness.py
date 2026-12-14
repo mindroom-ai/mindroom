@@ -10,6 +10,8 @@ from mindroom.tool_system.registration import register_tool_with_metadata
 if TYPE_CHECKING:
     from mindroom.custom_tools.update_awareness import UpdateAwarenessTools
 
+__all__ = ["update_awareness_tools"]
+
 
 @register_tool_with_metadata(
     name="update_awareness",

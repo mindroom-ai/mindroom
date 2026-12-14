@@ -13,6 +13,8 @@ from mindroom.constants import runtime_env_path
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
+__all__ = ["ensure_frontend_dist_dir"]
+
 _PACKAGE_FRONTEND_DIR = Path(__file__).resolve().parent / "_frontend"
 _REPO_FRONTEND_SOURCE_DIR = Path(__file__).resolve().parents[2] / "frontend"
 _REPO_FRONTEND_DIST_DIR = _REPO_FRONTEND_SOURCE_DIR / "dist"

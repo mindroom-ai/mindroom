@@ -5,7 +5,8 @@ import contextlib
 import hashlib
 import hmac
 import secrets
-from dataclasses import dataclass
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, replace
 from functools import cached_property, partial
 from uuid import UUID
 
@@ -26,6 +27,7 @@ from mindroom.matrix._owned_session import (
     restore_credentials,
 )
 from mindroom.matrix.client_session import (
+    PermanentMatrixStartupError,
     create_matrix_http_client,
     matrix_client,
     matrix_startup_error,
@@ -35,6 +37,20 @@ from mindroom.matrix.cross_signing import ensure_agent_cross_signing
 from mindroom.matrix.identity import MatrixID, managed_account_key, parse_current_matrix_user_id
 from mindroom.matrix.state import MatrixAccount, matrix_state_for_runtime, update_matrix_state
 from mindroom.matrix_identifiers import agent_username_localpart, extract_server_name_from_homeserver
+
+__all__ = [
+    "INTERNAL_USER_ACCOUNT_KEY",
+    "INTERNAL_USER_AGENT_NAME",
+    "AgentMatrixUser",
+    "ManagedAccountProvisioningRequest",
+    "create_agent_http_client",
+    "create_agent_user",
+    "load_agent_user",
+    "login_agent_http_client",
+    "login_agent_owned_session",
+    "preflight_managed_account_provisioning",
+    "throwaway_agent_session",
+]
 
 logger = get_logger(__name__)
 
@@ -298,6 +314,8 @@ async def _register_user_with_token(
     runtime_paths: RuntimePaths,
 ) -> str:
     """Register a user with token auth, supporting both direct and UIAA flows."""
+    provisioning_env.ensure_registration_token_destination(runtime_paths, homeserver)
+    homeserver = homeserver.strip()
     register_url = f"{homeserver.rstrip('/')}/_matrix/client/v3/register"
     request_payload = {
         "username": username,
@@ -555,7 +573,7 @@ async def _register_user_with_token_via_nio(
     runtime_paths: RuntimePaths,
 ) -> str:
     """Fallback to matrix-nio's interactive registration for spec-strict homeservers."""
-    async with matrix_client(homeserver, user_id=user_id, runtime_paths=runtime_paths) as client:
+    async with matrix_client(homeserver, runtime_paths, user_id, same_origin_redirects_only=True) as client:
         response = await client.register_with_token(
             username=username,
             password=password,
@@ -586,6 +604,19 @@ def _account_collision_error(user_id: str, login_response: object) -> ValueError
     return matrix_startup_error(msg, permanent=True)
 
 
+async def _sync_display_name(client: nio.AsyncClient, user_id: str, display_name: str) -> None:
+    """Update the profile without letting a refused redirect undo successful account setup."""
+    try:
+        response = await client.set_displayname(display_name)
+    except PermanentMatrixStartupError as exc:
+        error = str(exc)
+    else:
+        if not isinstance(response, nio.ErrorResponse):
+            return
+        error = str(response)
+    logger.warning("matrix_user_display_name_sync_failed", user_id=user_id, error=error)
+
+
 async def _login_and_sync_display_name(
     *,
     client: nio.AsyncClient,
@@ -595,13 +626,7 @@ async def _login_and_sync_display_name(
     """Login with known password and keep display name synchronized."""
     login_response = await client.login(password)
     if isinstance(login_response, nio.LoginResponse):
-        display_response = await client.set_displayname(display_name)
-        if isinstance(display_response, nio.ErrorResponse):
-            logger.warning(
-                "matrix_user_display_name_sync_failed",
-                user_id=client.user_id,
-                error=str(display_response),
-            )
+        await _sync_display_name(client, client.user_id, display_name)
     return login_response
 
 
@@ -663,14 +688,7 @@ async def _handle_register_response(
         client.access_token = response.access_token
         client.device_id = response.device_id
 
-        display_response = await client.set_displayname(display_name)
-        if isinstance(display_response, nio.ErrorResponse):
-            logger.warning(
-                "matrix_user_display_name_set_failed",
-                user_id=actual_user_id,
-                error=str(display_response),
-            )
-
+        await _sync_display_name(client, actual_user_id, display_name)
         return actual_user_id
     if isinstance(response, nio.ErrorResponse) and response.status_code == "M_USER_IN_USE":
         logger.info("matrix_user_already_exists", user_id=user_id)
@@ -1099,11 +1117,53 @@ async def login_agent_owned_session(
     )
     try:
         await _sync_profile_display_name(opened.client, agent_user)
-        await ensure_agent_cross_signing(opened.client, agent_user)
+        signed = await ensure_agent_cross_signing(opened.client, agent_user)
+        opened.client.cross_signed_device_id = opened.client.device_id if signed else None
     except BaseException:
         await _close_failed_owned_agent_login(opened)
         raise
     return opened
+
+
+@contextlib.asynccontextmanager
+async def throwaway_agent_session(
+    homeserver: str,
+    agent_user: AgentMatrixUser,
+    runtime_paths: RuntimePaths,
+) -> AsyncIterator[nio.AsyncClient]:
+    """Sign in on a new device that is signed out afterwards and never saved, before the account's bot first starts.
+
+    The bot refuses a saved device without its encryption store, so this session leaves the saved account untouched.
+    """
+    auth = appservice.resolve_managed_account_auth(runtime_paths)
+    fresh_device = replace(agent_user, device_id=None, access_token=None)
+    expected_user_id = _validated_expected_agent_user_id(agent_user)
+    credentials, _ = await _configured_auth_credentials(homeserver, fresh_device, expected_user_id, auth, runtime_paths)
+    client = create_matrix_http_client(homeserver, runtime_paths, credentials.user_id)
+    client.device_id = credentials.device_id
+    client.access_token = credentials.access_token
+    try:
+        yield client
+    finally:
+        try:
+            response = await client.logout()
+            if isinstance(response, nio.LogoutError):
+                logger.warning(
+                    "throwaway_session_logout_failed",
+                    user_id=credentials.user_id,
+                    device_id=credentials.device_id,
+                    error=str(response),
+                )
+        except Exception:
+            # The work is done either way; the device only lingers on the homeserver.
+            logger.warning(
+                "throwaway_session_logout_failed",
+                user_id=credentials.user_id,
+                device_id=credentials.device_id,
+                exc_info=True,
+            )
+        finally:
+            await client.close()
 
 
 async def login_agent_http_client(

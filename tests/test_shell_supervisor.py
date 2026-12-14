@@ -19,18 +19,20 @@ from typing import TYPE_CHECKING, Literal
 import pytest
 
 from mindroom.api import sandbox_runner as sandbox_runner_module
-from mindroom.constants import CONTROL_STATE_PATH_ENV, resolve_runtime_paths
+from mindroom.constants import resolve_runtime_paths
+from mindroom.redaction import REDACTED, redact_sensitive_text
+from mindroom.runtime_env_policy import CONTROL_STATE_PATH_ENV
 from mindroom.script_runs import launch_contract, supervised
 from mindroom.script_runs import shim as script_run_shim
 from mindroom.script_runs.wire import ScriptWorkerError
 from mindroom.shell import registry as shell_registry_module
 from mindroom.shell import supervisor as shell_supervisor
 from mindroom.shell.background_log import BackgroundLogPolicy
-from mindroom.shell.output_capture import ShellOutputDestination
+from mindroom.shell.output_capture import ShellOutputDestination, ShellSpillPolicy
 from mindroom.shell.policy import shell_request_budget_seconds
 from mindroom.shell.process import ManagedProcess
 from mindroom.shell.registry import BackgroundProcess, ProcessRegistry, ProcessStatus, SignalResult
-from mindroom.shell.runner import ShellRunResult, run_foreground
+from mindroom.shell.runner import SUPERVISOR_MAX_LINE_BYTES, ShellRunResult, run_foreground
 from mindroom.shell.supervisor import (
     SHELL_SUPERVISOR_SOCKET_ENV,
     _handle_connection,
@@ -55,6 +57,71 @@ if TYPE_CHECKING:
 
 
 _MINIMAL_ENV = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+
+
+@pytest.mark.asyncio
+async def test_small_auto_save_threshold_keeps_pem_context_in_supervisor_progress(
+    manager: _ShellSupervisorManager,
+    tmp_path: Path,
+) -> None:
+    """A small spill threshold must not discard the label needed to redact live output."""
+    program = r"""
+import time
+print('-----BEGIN PRIVATE KEY-----')
+print(('not-a-real-key:' + 'A' * 50 + '\n') * 500, end='')
+print('-----END PRIVATE KEY-----', flush=True)
+time.sleep(1.1)
+"""
+    reports: list[str] = []
+    result = await run_command_via_supervisor(
+        manager.ensure(),
+        namespace="ns",
+        argv=[sys.executable, "-c", program],
+        env=_MINIMAL_ENV,
+        cwd=None,
+        timeout=8,
+        spill_policy=ShellSpillPolicy(str(tmp_path), 100_000, 1024),
+        on_progress=reports.append,
+    )
+    assert result.return_code == 0
+    assert result.saved_output is not None
+    assert reports
+    assert redact_sensitive_text(reports[-1]) == REDACTED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [30_000, 245_000, 400_000])
+async def test_control_heavy_output_fits_supervisor_response_and_progress_frames(
+    manager: _ShellSupervisorManager,
+    tmp_path: Path,
+    size: int,
+) -> None:
+    """Control-heavy progress fits the wire limit or uses counts; final output fits or spills."""
+    program = f"import os, time; os.write(1, bytes({size})); os.write(2, bytes({size})); time.sleep(1.1)"
+    reports: list[str] = []
+    result = await run_command_via_supervisor(
+        manager.ensure(),
+        namespace="ns",
+        argv=[sys.executable, "-c", program],
+        env=_MINIMAL_ENV,
+        cwd=None,
+        timeout=8,
+        spill_policy=ShellSpillPolicy(str(tmp_path), 2 << 20, 1 << 20),
+        on_progress=reports.append,
+    )
+    assert result.return_code == 0, result.message
+    assert reports
+    if size == 30_000:
+        assert "Stderr:" in reports[-1]
+        assert reports[-1].count("\0") == size * 2
+    else:
+        assert set(reports[-1].splitlines()) == {f"[stdout: {size} bytes printed]", f"[stderr: {size} bytes printed]"}
+    if size in {30_000, 245_000}:
+        assert result.message.count("\0") == size * 2
+    else:
+        assert result.saved_output is not None
+        [saved] = (tmp_path / "mindroom_tool_outputs").iterdir()
+        assert saved.read_bytes() == bytes(size) + b"\nStderr:\n" + bytes(size)
 
 
 @pytest.mark.parametrize(
@@ -1219,15 +1286,17 @@ async def test_supervised_script_preserves_exit_status(
     spawned = await spawn_background_via_supervisor(
         socket_path,
         namespace="ns",
-        argv=[sys.executable, "-c", command],
+        argv=[sys.executable, "-c", f"import sys; print('first\\nsecond', file=sys.stderr, flush=True); {command}"],
         env=_MINIMAL_ENV,
         cwd=None,
         handle=f"shell:{'c' * 32}",
+        tail=1,
     )
     assert spawned.handle is not None
     await _wait_for_finished(socket_path, spawned.handle)
     status = await asyncio.to_thread(check_command_via_supervisor, socket_path, namespace="ns", handle=spawned.handle)
     assert status.exit_code == exit_code
+    assert "Stderr:\nfirst\nsecond\n" in status.message
 
 
 @pytest.mark.skipif(
@@ -1357,7 +1426,7 @@ async def test_toolkit_stops_a_supervised_command_past_its_timeout(
     monkeypatch.setenv(SHELL_SUPERVISOR_SOCKET_ENV, manager.ensure())
     run_fn = _get_toolkit(tmp_path).functions["run_shell_command"]
 
-    result = await run_fn(["bash", "-c", "echo client-mode; sleep 300"], timeout=1)
+    result = await run_fn(["bash", "-c", "echo client-mode; sleep 300"], kill_after=1)
 
     assert result == ToolOutcome(
         content="Stopped after 1s.\nOutput:\nclient-mode",
@@ -1408,7 +1477,7 @@ def test_subprocess_mode_shell_stops_a_command_past_its_timeout(tmp_path: Path) 
         assert isinstance(response.result, str)
         return response.result
 
-    result = execute("run_shell_command", {"args": ["bash", "-c", "echo bg-e2e; sleep 300"], "timeout": 1})
+    result = execute("run_shell_command", {"args": ["bash", "-c", "echo bg-e2e; sleep 300"], "kill_after": 1})
 
     assert result == "Stopped after 1s.\nOutput:\nbg-e2e"
 
@@ -1420,12 +1489,12 @@ def test_subprocess_mode_shell_stops_a_command_past_its_timeout(tmp_path: Path) 
 
 def test_shell_request_budget_covers_the_requested_foreground_wait() -> None:
     """A worker shell request may take its command's foreground timeout plus the answer's grace."""
-    assert shell_request_budget_seconds("shell", "run_shell_command", {"timeout": 300}) == 330.0
+    assert shell_request_budget_seconds("shell", "run_shell_command", {"kill_after": 300}) == 330.0
     assert shell_request_budget_seconds("shell", "run_shell_command", {}) == 150.0
-    assert shell_request_budget_seconds("shell", "run_shell_command", {"timeout": None}) == 150.0
-    assert shell_request_budget_seconds("shell", "run_shell_command", {"timeout": "nope"}) == 150.0
-    assert shell_request_budget_seconds("shell", "other_function", {"timeout": 300}) == 0.0
-    assert shell_request_budget_seconds("coding", "run_shell_command", {"timeout": 300}) == 0.0
+    assert shell_request_budget_seconds("shell", "run_shell_command", {"kill_after": None}) == 150.0
+    assert shell_request_budget_seconds("shell", "run_shell_command", {"kill_after": "nope"}) == 150.0
+    assert shell_request_budget_seconds("shell", "other_function", {"kill_after": 300}) == 0.0
+    assert shell_request_budget_seconds("coding", "run_shell_command", {"kill_after": 300}) == 0.0
 
 
 def test_shell_subprocess_dispatch_context_injects_socket_and_budget(
@@ -1438,7 +1507,7 @@ def test_shell_subprocess_dispatch_context_injects_socket_and_budget(
     prepared = sandbox_runner_module.PreparedSandboxRunnerExecuteRequest(
         tool_name="shell",
         function_name="run_shell_command",
-        kwargs={"timeout": 600},
+        kwargs={"kill_after": 600},
     )
     subprocess_context = sandbox_runner_module._PreparedSandboxSubprocessContext(
         python_executable=sys.executable,
@@ -1613,11 +1682,13 @@ def test_shell_subprocess_dispatch_context_caps_auto_background_budget(
     """Scoped shell dispatch caps foreground wait budget even when timeout > 120."""
     socket_path = str(tmp_path / "test.sock")
     monkeypatch.setattr(shell_supervisor, "ensure_shell_supervisor", lambda: socket_path)
-    assert shell_request_budget_seconds("shell", "run_shell_command", {"timeout": 600}, auto_background=True) == 150.0
+    assert (
+        shell_request_budget_seconds("shell", "run_shell_command", {"kill_after": 600}, auto_background=True) == 150.0
+    )
     prepared = sandbox_runner_module.PreparedSandboxRunnerExecuteRequest(
         tool_name="shell",
         function_name="run_shell_command",
-        kwargs={"timeout": 600},
+        kwargs={"kill_after": 600},
         shell_scope_id="scope-1",
     )
     subprocess_context = sandbox_runner_module._PreparedSandboxSubprocessContext(
@@ -1693,7 +1764,7 @@ async def test_kill_namespace_gracefully_flushes_sigterm_trap_and_preserves_othe
         b"{not-json\n",
         b"\xff\xfe\n",
         b'{"message": 123, "handle": null, "output_file_handled": false}\n',
-        b"x" * (shell_supervisor._REQUEST_LIMIT_BYTES + 64) + b"\n",
+        b"x" * (SUPERVISOR_MAX_LINE_BYTES + 64) + b"\n",
     ],
     ids=["eof", "invalid-json", "invalid-utf8", "invalid-fields", "oversized-line"],
 )

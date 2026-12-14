@@ -13,22 +13,21 @@ from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, RouterConfig
 from mindroom.delivery_gateway import SendTextRequest
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.router.relay import execute_router_relay
 from mindroom.routing_judgment import ResponderSelection
+from mindroom.turn_restrictions import TurnRestrictions
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import (
-    TEST_PASSWORD,
-    drain_coalescing,
-    install_generate_response_mock,
-    install_relation_lookup,
-    runtime_paths_for,
-    unwrap_extracted_collaborator,
-    wrap_extracted_collaborators,
-)
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import streamed_answer
+from tests.runtime_fixture_helpers import runtime_paths_for
+from tests.support.common import TEST_PASSWORD
+from tests.support.delivery import install_relation_lookup
+from tests.support.turn_deps import unwrap_extracted_collaborator, wrap_extracted_collaborators
+from tests.support.turn_inputs import drain_coalescing
+from tests.support.turn_mocks import install_generate_response_mock
 from tests.threading_helpers import (
     ThreadingBehaviorTestBase,
     _make_client_mock,
@@ -96,6 +95,7 @@ class TestThreadingBehavior(ThreadingBehaviorTestBase):
         )
         await bot._delivery_gateway.send_text(
             SendTextRequest(
+                provenance=SYSTEM_OUTPUT,
                 target=target,
                 response_text="I can help you with that!",
             ),
@@ -454,7 +454,11 @@ class TestThreadingBehavior(ThreadingBehaviorTestBase):
 
         bot.client = _make_client_mock(user_id="@mindroom_router:localhost")
 
-        room = _matrix_room(name="Test Room")
+        room = _matrix_room(
+            own_user_id=agent_user.user_id,
+            name="Test Room",
+            members=(agent_user.user_id, "@mindroom_general:localhost", "@user:localhost"),
+        )
 
         event = nio.RoomMessageText.from_dict(
             {
@@ -510,6 +514,7 @@ class TestThreadingBehavior(ThreadingBehaviorTestBase):
                 thread_history=[],
                 thread_id="$thread_root:localhost",
                 requester_user_id="@user:localhost",
+                restrictions=TurnRestrictions(),
             )
 
         mock_send.assert_awaited_once()
@@ -574,6 +579,7 @@ class TestThreadingBehavior(ThreadingBehaviorTestBase):
         )
         await bot._delivery_gateway.send_text(
             SendTextRequest(
+                provenance=SYSTEM_OUTPUT,
                 target=target,
                 response_text="I can help with that complex question!",
             ),

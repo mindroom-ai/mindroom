@@ -11,40 +11,32 @@ from unittest.mock import AsyncMock, MagicMock
 import nio
 import pytest
 
-import mindroom.hooks as hook_api
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.personal_rooms import PersonalRoomsConfig
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import ROUTER_AGENT_NAME
-from mindroom.entity_resolution import mindroom_user_id
-from mindroom.event_journal import EventClass, EventKind, membership_hooks
-from mindroom.hooks import (
-    EVENT_ROOM_MEMBER_JOINED,
-    EVENT_ROOM_MEMBER_LEFT,
-    HookRegistry,
-    RoomMemberJoinedContext,
-    RoomMemberLeftContext,
-    hook,
-)
+from mindroom.event_journal import membership_hooks
+from mindroom.event_journal.models import EventClass, EventKind
+from mindroom.hooks.context import RoomMemberJoinedContext, RoomMemberLeftContext
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_ROOM_MEMBER_JOINED, EVENT_ROOM_MEMBER_LEFT
 from mindroom.matrix.personal_rooms import PersonalRoomService
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.requester_identity import mindroom_user_id
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import (
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    install_runtime_journal_support,
-    make_matrix_client_mock,
-    test_runtime_paths,
-)
 from tests.identity_helpers import persist_entity_accounts
 from tests.journal_helpers import admit_dispatch_event
+from tests.runtime_fixture_helpers import bind_runtime_paths, make_matrix_client_mock, test_runtime_paths
+from tests.support.common import TEST_PASSWORD
+from tests.support.turn_deps import install_runtime_journal_support
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.bot import AgentBot
-    from mindroom.event_journal import PrincipalStore
+    from mindroom.event_journal.store import PrincipalStore
 
 
 def _plugin(name: str, callbacks: list[object]) -> SimpleNamespace:
@@ -180,8 +172,8 @@ def test_room_member_joined_is_a_builtin_hook_event() -> None:
 
 def test_room_member_left_is_a_builtin_hook_event() -> None:
     """room:member_left should be accepted as a built-in hook event."""
-    event_name = hook_api.EVENT_ROOM_MEMBER_LEFT
-    context_type = hook_api.RoomMemberLeftContext
+    event_name = EVENT_ROOM_MEMBER_LEFT
+    context_type = RoomMemberLeftContext
 
     @hook(event_name)
     async def left(ctx: object) -> None:

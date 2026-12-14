@@ -7,40 +7,36 @@ import threading
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any, TypeVar
 from uuid import uuid4
 
 from mindroom.attachments.ids import unique_attachment_ids
-from mindroom.hooks import (
-    CustomEventContext,
-    HookBindings,
-    HookContextSupport,
-    MessageEnvelope,
-    emit,
-    validate_event_name,
-)
-from mindroom.hooks.execution import judgment_observation
+from mindroom.hooks.context import CustomEventContext, HookBindings, HookContextSupport, MessageEnvelope
+from mindroom.hooks.execution import emit, judgment_observation
+from mindroom.hooks.types import validate_event_name
 from mindroom.judgment.observation import bind_judgment_observer
 from mindroom.logging_config import get_logger
+from mindroom.message_target import MessageTarget
 from mindroom.tool_system.context_bound_streams import context_bound_async_stream
 from mindroom.tool_system.context_scope import (
-    current_budget_monitor,  # noqa: F401
-    current_requester_id,  # noqa: F401
+    current_tool_call,
     detached_requester_context,
-    get_detached_requester_context,  # noqa: F401
+    get_detached_requester_context,
     get_tool_runtime_context,
 )
 from mindroom.tool_system.context_scope import tool_runtime_context as _bind_tool_runtime_context
-from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.plugins import ConfigPlugins, config_plugins
 from mindroom.tool_system.worker_routing import (
     bind_detached_execution_identity,
     build_tool_execution_identity,
     detached_execution_identity,
 )
+from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.workers.placements import placement_for_session
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator
+    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator, Mapping, Sequence
     from contextlib import AbstractContextManager
     from pathlib import Path
 
@@ -53,23 +49,97 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.conversation_resolver import ConversationResolver
     from mindroom.delegation.state import SubagentPersona
-    from mindroom.event_journal import PrincipalStore
+    from mindroom.event_journal.store import PrincipalStore
     from mindroom.history.types import HistoryScope
     from mindroom.llm.runs import RunRequirement
     from mindroom.matrix.conversation_reads import ConversationReader
     from mindroom.matrix.identity import MatrixID
     from mindroom.matrix.relation_lookup import RelationLookup
     from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
-    from mindroom.message_target import MessageTarget
+    from mindroom.memory.contracts import MemoryExposure
     from mindroom.response_turn import PausedAttempt
     from mindroom.runtime_protocols import OrchestratorRuntime
-    from mindroom.tool_system.plugins import ConfigPlugins
+    from mindroom.tool_jobs.detached import DetachedJobTurn
+    from mindroom.tool_jobs.runtime import JobSpec, ToolJobRuntime
+    from mindroom.tool_system.invocation import ToolCall
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
     from mindroom.workers.models import WorkerReadyProgress
+    from mindroom.workflow_runs.engine import WorkflowEngine
+    from mindroom.workflow_runs.limits import WorkflowLimits
+    from mindroom.workflow_runs.models import WorkflowRun
+    from mindroom.workflow_runs.store import WorkflowRunStore
+
+__all__ = [
+    "CallOutputStream",
+    "DetachedRequesterContext",
+    "DetachedToolRuntime",
+    "HeadlessWorkflowHost",
+    "ToolExecutionContext",
+    "ToolRuntimeContext",
+    "ToolRuntimeSupport",
+    "WorkerProgressEvent",
+    "WorkerProgressPump",
+    "WorkflowResume",
+    "append_tool_runtime_attachment_id",
+    "attachment_id_available_in_tool_runtime_context",
+    "call_progress_sink_scope",
+    "current_execution_identity",
+    "current_plugins",
+    "custom_event_scope",
+    "detached_authority_scope",
+    "detached_judgment_observation",
+    "detached_tool_scope",
+    "emit_custom_event",
+    "get_call_output_stream",
+    "get_call_progress_sink",
+    "get_tool_runtime_media_attachment",
+    "get_worker_progress_pump",
+    "list_tool_runtime_attachment_ids",
+    "live_config_context",
+    "live_plugins",
+    "live_runtime_config",
+    "member_tool_scope",
+    "note_call_cancelled_never_ran",
+    "note_call_refusal",
+    "register_tool_runtime_media_attachment",
+    "require_tool_runtime_context",
+    "retained_runtime_attachment_ids",
+    "scope_hook_context_kwargs",
+    "scope_workspace_root",
+    "tool_execution_scope",
+    "tool_runtime_context",
+    "tool_runtime_model_context",
+    "with_derived_turn_restrictions",
+    "worker_progress_pump_scope",
+]
 
 logger = get_logger(__name__)
 _StreamChunk = TypeVar("_StreamChunk")
+
+
+type WorkflowResume = Callable[[WorkflowEngine, DetachedToolRuntime, str], Awaitable[WorkflowRun]]
+
+
+@dataclass(frozen=True, slots=True)
+class HeadlessWorkflowHost:
+    """The lead and call-owned workflow executor bound to a single headless send."""
+
+    lead: ToolExecutionIdentity
+    correlation_id: str
+    execute: Callable[[DetachedToolRuntime, Mapping[str, Any], WorkflowLimits, WorkflowResume | None], Awaitable[str]]
+    recover: Callable[[DetachedToolRuntime, WorkflowRunStore, Sequence[WorkflowRun]], Awaitable[list[WorkflowRun]]]
+    prepare_job: Callable[
+        [
+            DetachedToolRuntime,
+            Mapping[str, Any],
+            WorkflowLimits,
+            WorkflowResume | None,
+            str,
+            ToolJobRuntime,
+        ],
+        JobSpec,
+    ]
 
 
 @dataclass(frozen=True)
@@ -82,6 +152,11 @@ class DetachedRequesterContext:
     agent_reply_memberships: AgentReplyMembershipIndex
     config_provider: Callable[[], Config | None]
     budget_monitor: BudgetMonitor | None
+    turn_restrictions: TurnRestrictions = field(default_factory=TurnRestrictions)
+    plugins: ConfigPlugins | None = None
+    hooks: HookBindings | None = None
+    workflow_host: HeadlessWorkflowHost | None = None
+    job_host: DetachedJobTurn | None = None
 
 
 @dataclass(frozen=True)
@@ -117,22 +192,31 @@ class ToolRuntimeContext:
     membership: PrincipalStore | None = None
     membership_turn_id: str | None = None
     source_kind: str | None = None
+    silent: bool = field(default=False, kw_only=True)
     config_provider: Callable[[], Config] | None = None
     cli_approval_handler: Callable[[PausedAttempt], Awaitable[tuple[RunRequirement, ...]]] | None = None
     # What posted this turn's message when a hook did; a resumed approval turn restores it.
     hook_source: str | None = None
+    turn_restrictions: TurnRestrictions = field(default_factory=TurnRestrictions, kw_only=True)
     # Whether a call may name a workspace file for its result (``mindroom_output_path``); a silent listening turn's may
     # not, as the room text driving it would pick the file.
     tool_output_paths: bool = True
     # Whether people see this turn's calls in its reply, which tool hooks read as ``shown``; only a reply that shows tool
     # calls in a turn that is not quiet sets it.
     tool_calls_shown: bool = False
+    # Quiet turns can send explicitly without a final reply; detached tool calls have no reply at all.
+    _matrix_reply_available: bool = field(default=False, kw_only=True, repr=False, compare=False)
     # The agent turn the calls run in, and in a delegated child's turn the turn that delegated it; None outside a turn.
     turn_id: str | None = None
     parent_turn_id: str | None = None
+    _delegated_child: bool | None = field(default=None, kw_only=True, repr=False, compare=False)
     # Vetted fork parent ``(room_id, thread_id)`` scopes loaded into this turn's history.
     fork_parent_scopes: frozenset[tuple[str, str]] = frozenset()
     automation_origin: str | None = None
+    # Only reply contexts collect contributions; member and delegated views share the reply's list.
+    _memory_exposures: list[MemoryExposure] | None = field(default=None, kw_only=True, repr=False, compare=False)
+    # Delegated turns keep the root reply's ID alongside its shared exposure ledger.
+    _memory_exposure_turn_id: str | None = field(default=None, kw_only=True, repr=False, compare=False)
     # Threads resolved during this turn; underscore-prefixed so it stays out of the plugin API constructor signature
     # while remaining an init field so ``replace(...)`` views (e.g. ``tool_runtime_model_context``) share the same set.
     _resolved_thread_ids: set[str] = field(default_factory=set, kw_only=True, repr=False, compare=False)
@@ -141,6 +225,21 @@ class ToolRuntimeContext:
     def current_config(self) -> Config:
         """Return the managed runtime's current config or this detached snapshot."""
         return self.config_provider() if self.config_provider is not None else self.config
+
+    @property
+    def is_delegated_child(self) -> bool:
+        """Whether this turn is a delegated child for requester authorization."""
+        return self._delegated_child if self._delegated_child is not None else self.parent_turn_id is not None
+
+    @property
+    def matrix_reply_available(self) -> bool:
+        """Whether tools should leave ordinary text for the turn's normal Matrix reply."""
+        return self._matrix_reply_available
+
+    def with_turn_restrictions(self, restrictions: TurnRestrictions) -> ToolRuntimeContext:
+        """Add restrictions without relaxing any retained limits."""
+        combined = TurnRestrictions.combine((self.turn_restrictions, restrictions))
+        return self if combined == self.turn_restrictions else replace(self, turn_restrictions=combined)
 
     def judgment_observation(
         self,
@@ -316,16 +415,26 @@ class DetachedToolRuntime:
 
     authority: DetachedRequesterContext
     execution_identity: ToolExecutionIdentity
-    plugins: ConfigPlugins
     correlation_id: str | None = None
-    hooks: HookBindings = field(default_factory=HookBindings)
     tool_function_filter: Callable[[ToolFunction], bool] | None = None
     persona: SubagentPersona | None = None
+
+    @property
+    def hooks(self) -> HookBindings:
+        """Return the same bindings as the detached agent and its CLI catalog."""
+        return self.authority.hooks if self.authority.hooks is not None else HookBindings()
 
     @property
     def config(self) -> Config:
         """Return the validated invocation config."""
         return self.authority.config
+
+    @property
+    def plugins(self) -> ConfigPlugins:
+        """Return the invocation's admitted plugins."""
+        plugins = self.authority.plugins
+        assert plugins is not None
+        return plugins
 
     @property
     def current_config(self) -> Config:
@@ -347,6 +456,11 @@ class DetachedToolRuntime:
         """Return the authenticated requester."""
         return self.authority.requester_id
 
+    @property
+    def turn_restrictions(self) -> TurnRestrictions:
+        """Return the durable invocation's restrictions."""
+        return self.authority.turn_restrictions
+
     def agent_workspace_root(self, *, create: bool = False) -> Path:
         """Return the actual owner workspace, not the tool workdir override."""
         return _agent_workspace_root(self, create=create)
@@ -364,6 +478,19 @@ class DetachedToolRuntime:
 
 
 type ToolExecutionContext = ToolRuntimeContext | DetachedToolRuntime
+
+
+def with_derived_turn_restrictions[ContextT: ToolExecutionContext](
+    context: ContextT,
+    extra: TurnRestrictions | None,
+) -> ContextT:
+    """Keep both sets of denials across a turn boundary, without carrying any same-turn exception."""
+    restrictions = TurnRestrictions.combine((context.turn_restrictions, extra)).derived()
+    if restrictions == context.turn_restrictions:
+        return context
+    if isinstance(context, DetachedToolRuntime):
+        return replace(context, authority=replace(context.authority, turn_restrictions=restrictions))
+    return replace(context, turn_restrictions=restrictions)
 
 
 def tool_execution_scope(context: ToolExecutionContext) -> AbstractContextManager[None]:
@@ -471,12 +598,38 @@ class ToolRuntimeSupport:
             membership=self.membership,
             membership_turn_id=source_envelope.source_event_id if source_envelope is not None else None,
             source_kind=source_envelope.source_kind if source_envelope is not None else None,
+            silent=source_envelope is not None and source_envelope.origin.silent,
             automation_origin=(
                 source_envelope.origin.effective_automation_origin if source_envelope is not None else None
             ),
             hook_source=source_envelope.hook_source if source_envelope is not None else None,
+            turn_restrictions=source_envelope.origin.restrictions if source_envelope else TurnRestrictions(),
             agent_reply_memberships=self.runtime.agent_reply_memberships,
             config_provider=lambda: self.runtime.config,
+        )
+
+    def context_for_identity(
+        self,
+        identity: ToolExecutionIdentity,
+        *,
+        correlation_id: str | None = None,
+    ) -> ToolRuntimeContext | None:
+        """Rebuild live context without inferring missing durable owner authority."""
+        if not identity.room_id or not identity.session_id or not identity.requester_id:
+            msg = "Tool execution identity requires a room, session, and requester."
+            raise ValueError(msg)
+        target = MessageTarget(
+            room_id=identity.room_id,
+            source_thread_id=identity.thread_id,
+            resolved_thread_id=identity.resolved_thread_id,
+            reply_to_event_id=None,
+            session_id=identity.session_id,
+        )
+        return self.build_context(
+            target,
+            user_id=identity.requester_id,
+            agent_name=identity.agent_name,
+            correlation_id=correlation_id,
         )
 
     def build_turn_context(
@@ -491,8 +644,12 @@ class ToolRuntimeSupport:
         correlation_id: str | None = None,
         source_envelope: MessageEnvelope | None = None,
         turn_id: str,
+        turn_restrictions: TurnRestrictions | None = None,
     ) -> ToolRuntimeContext:
-        """Build the tool context of turn ``turn_id`` this bot runs now; a bot without a Matrix client is restarting."""
+        """Build this bot's turn context, adding any restrictions to those of the source envelope.
+
+        A bot without a Matrix client is restarting.
+        """
         context = self.build_context(
             target,
             user_id=user_id,
@@ -507,7 +664,7 @@ class ToolRuntimeSupport:
         if context is None:
             msg = f"Agent runtime '{self.agent_name}' is restarting."
             raise RuntimeError(msg)
-        return context
+        return context if turn_restrictions is None else context.with_turn_restrictions(turn_restrictions)
 
     def build_execution_identity(
         self,
@@ -595,6 +752,34 @@ class CallOutputStream:
 _CALL_OUTPUT_STREAM: ContextVar[CallOutputStream | None] = ContextVar("call_output_stream", default=None)
 
 
+_LIVE_CONFIG_PROVIDER: ContextVar[Callable[[], Config | None] | None] = ContextVar(
+    "live_config_provider",
+    default=None,
+)
+
+
+@contextmanager
+def live_config_context(provider: Callable[[], Config | None] | None) -> Iterator[None]:
+    """Bind live config for a request without establishing requester authority."""
+    token = _LIVE_CONFIG_PROVIDER.set(provider)
+    try:
+        yield
+    finally:
+        _LIVE_CONFIG_PROVIDER.reset(token)
+
+
+def live_runtime_config() -> Config | None:
+    """Return a live config source's current value, never a detached tool snapshot."""
+    if (context := get_tool_runtime_context()) is not None:
+        if context.config_provider is not None:
+            return context.config_provider()
+        return context.orchestrator.config if context.orchestrator is not None else None
+    if (detached := get_detached_requester_context()) is not None:
+        return detached.config_provider()
+    provider = _LIVE_CONFIG_PROVIDER.get()
+    return provider() if provider is not None else None
+
+
 def require_tool_runtime_context() -> ToolRuntimeContext:
     """Return the live request's context, refusing a call made outside one."""
     context = get_tool_runtime_context()
@@ -615,13 +800,23 @@ def current_execution_identity() -> ToolExecutionIdentity | None:
 
 
 def current_plugins(config: Config, runtime_paths: RuntimePaths) -> ConfigPlugins:
-    """Return the plugins the running turn captured, else ``config``'s view of the published generation.
+    """Use the running turn's captured generation for tool factories and hooks when it has one."""
+    if (context := get_tool_runtime_context()) is not None:
+        return context.plugins
+    return live_plugins(config, runtime_paths)
 
-    A build inside a Matrix turn (its agent, a team member it delegates to on demand, a delegated child) uses the
-    turn's capture, so its tools and the turn's tool hooks come from one plugin generation.
-    """
-    context = get_tool_runtime_context()
-    return context.plugins if context is not None else config_plugins(config, runtime_paths)
+
+def live_plugins(config: Config, runtime_paths: RuntimePaths) -> ConfigPlugins:
+    """Use the published plugins for admission, or the invocation's pinned plugins in a detached turn."""
+    if (
+        get_tool_runtime_context() is None
+        and (detached := get_detached_requester_context()) is not None
+        and (plugins := detached.plugins) is not None
+    ):
+        if config is detached.config and runtime_paths == detached.runtime_paths:
+            return plugins
+        return plugins.for_config(config, runtime_paths)
+    return config_plugins(config, runtime_paths)
 
 
 def get_worker_progress_pump() -> WorkerProgressPump | None:
@@ -743,6 +938,13 @@ def list_tool_runtime_attachment_ids(context: ToolRuntimeContext) -> list[str]:
     return unique_attachment_ids((*context.attachment_ids, *context.runtime_attachment_ids))
 
 
+def retained_runtime_attachment_ids(context: ToolRuntimeContext | None) -> tuple[str, ...]:
+    """Snapshot a turn's registered files, excluding in-memory encrypted media handles."""
+    if context is None:
+        return ()
+    return tuple(aid for aid in context.runtime_attachment_ids if aid not in context.runtime_media_attachments)
+
+
 def append_tool_runtime_attachment_id(attachment_id: str) -> ToolRuntimeContext | None:
     """Append an attachment ID to the current tool context, preserving order."""
     context = get_tool_runtime_context()
@@ -785,37 +987,74 @@ def get_tool_runtime_media_attachment(
     return context.runtime_media_attachments.get(attachment_id.strip())
 
 
-async def emit_custom_event(
-    plugin_name: str,
-    event_name: str,
-    payload: dict[str, object],
-) -> None:
-    """Emit a namespaced custom hook event from tool code on the primary process."""
-    validate_event_name(event_name)
-    context = get_tool_runtime_context()
-    if context is None:
-        msg = "emit_custom_event() requires an active tool runtime context"
-        raise RuntimeError(msg)
-    if not context.hooks.registry.has_hooks(event_name):
-        return
+@dataclass(slots=True)
+class _CustomEventScope:
+    call: ToolCall | None  # An external hook phase may have no invocation frame.
+    context: ToolRuntimeContext | None
+    hooks: HookBindings
+    fields: Callable[[str], dict[str, Any]]
+    active: bool = True
 
-    hook_context = CustomEventContext(
+
+_CUSTOM_EVENT_SCOPE: ContextVar[_CustomEventScope | None] = ContextVar("custom_event_scope", default=None)
+
+
+def _matrix_custom_event_fields(context: ToolRuntimeContext, event_name: str) -> dict[str, Any]:
+    return {
         **context.hooks.context_kwargs(
             event_name,
             config=context.config,
             runtime_paths=context.runtime_paths,
             correlation_id=context.correlation_id or f"{event_name}:{uuid4().hex}",
         ),
-        turn_id=context.turn_id,
-        parent_turn_id=context.parent_turn_id,
-        payload=payload,
-        source_plugin=plugin_name,
-        room_id=context.room_id,
-        thread_id=context.resolved_thread_id,
-        sender_id=context.requester_id,
-        message_received_depth=context.message_received_depth,
-    )
-    await emit(context.hooks.registry, event_name, hook_context)
+        "turn_id": context.turn_id,
+        "parent_turn_id": context.parent_turn_id,
+        "room_id": context.room_id,
+        "thread_id": context.resolved_thread_id,
+        "sender_id": context.requester_id,
+        "message_received_depth": context.message_received_depth,
+    }
+
+
+@contextmanager
+def custom_event_scope(
+    hooks: HookBindings | None = None,
+    fields: Callable[[str], dict[str, Any]] | None = None,
+) -> Iterator[None]:
+    """Permit emission during this call or external hook phase; detached callers supply their hook bindings and fields."""
+    context = get_tool_runtime_context()
+    if context is not None:
+        hooks, fields = context.hooks, partial(_matrix_custom_event_fields, context)
+    assert hooks is not None
+    assert fields is not None
+    scope = _CustomEventScope(current_tool_call(), context, hooks, fields)
+    token = _CUSTOM_EVENT_SCOPE.set(scope)
+    try:
+        yield
+    finally:
+        scope.active = False  # Tasks that copied the context still share the scope object.
+        _CUSTOM_EVENT_SCOPE.reset(token)
+
+
+async def emit_custom_event(
+    plugin_name: str,
+    event_name: str,
+    payload: dict[str, object],
+) -> None:
+    """Emit a namespaced custom hook event from tool code on the primary process."""
+    event_name = validate_event_name(event_name, allow_builtin=False)
+    scope = _CUSTOM_EVENT_SCOPE.get()
+    if (
+        scope is None
+        or not scope.active
+        or scope.call is not current_tool_call()
+        or scope.context is not get_tool_runtime_context()
+    ):
+        msg = "emit_custom_event() requires an active tool call or external tool-hook phase"
+        raise RuntimeError(msg)
+    if scope.hooks.registry.has_hooks(event_name):
+        hook_context = CustomEventContext(**scope.fields(event_name), payload=payload, source_plugin=plugin_name)
+        await emit(scope.hooks.registry, event_name, hook_context)
 
 
 def detached_judgment_observation(config: Config, runtime_paths: RuntimePaths) -> AbstractContextManager[None]:
@@ -839,9 +1078,25 @@ def tool_runtime_context(context: ToolRuntimeContext | None) -> Iterator[None]:
 
 @contextmanager
 def detached_tool_scope(identity: ToolExecutionIdentity | None) -> Iterator[None]:
-    """Run as ``identity`` outside any Matrix conversation, clearing the context of one that encloses this scope."""
-    with tool_runtime_context(None), bind_detached_execution_identity(identity):
+    """Run as ``identity`` without inheriting a Matrix context or a custom-event emission scope."""
+    with _detached_tool_scope(identity, get_detached_requester_context()):
         yield
+
+
+@contextmanager
+def _detached_tool_scope(
+    identity: ToolExecutionIdentity | None,
+    authority: DetachedRequesterContext | None,
+) -> Iterator[None]:
+    if authority is not None and authority.job_host is not None and identity != authority.job_host.session.lead:
+        authority = replace(authority, job_host=None)
+    with detached_requester_context(authority), tool_runtime_context(None), bind_detached_execution_identity(identity):
+        # Batch hooks can run here before a new tool call replaces the enclosing call frame.
+        token = _CUSTOM_EVENT_SCOPE.set(None)
+        try:
+            yield
+        finally:
+            _CUSTOM_EVENT_SCOPE.reset(token)
 
 
 @contextmanager
@@ -850,7 +1105,7 @@ def detached_authority_scope(
     execution_identity: ToolExecutionIdentity,
 ) -> Iterator[None]:
     """Rebind a detached requester's authority for its prepared tools without inheriting an enclosing room."""
-    with detached_requester_context(context), detached_tool_scope(execution_identity):
+    with _detached_tool_scope(execution_identity, context):
         yield
 
 

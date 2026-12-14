@@ -1,26 +1,27 @@
-"""MindRoom's tool authoring API: ``Toolkit``, ``@tool``, and ``current_call()``.
+"""MindRoom's tool authoring API: ``Toolkit`` and ``@tool``.
 
 A toolkit groups the functions an agent is offered under one name, with instructions the prompt shows while the agent
 offers any of them. Each function's model-facing description and parameter schema come from its docstring and
 annotations (``tool_schema``), and every parameter is the model's to fill: a function reads the call it runs for
-through ``current_call()`` instead of taking it as a parameter.
+through ``mindroom.tool_system.context_scope.current_call()`` instead of taking it as a parameter.
 The module keeps its import surface lean so plugin code importing ``mindroom.plugin_api`` stays fast.
 """
 
 from __future__ import annotations
 
 import inspect
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, overload
 
-from mindroom.tool_system.context_scope import CurrentCall, current_call
-
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
-
     from mindroom.tool_system.construction import ToolConstruction
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.toolkits import ToolkitFinishing
+    from mindroom.turn_restrictions import TurnRestrictions
+
+type CapabilityRequirement = str | tuple[str, ...] | Callable[[Mapping[str, Any]], str | tuple[str, ...] | None] | None
 
 _TOOL_MARK = "__mindroom_tool__"
 
@@ -33,9 +34,14 @@ class ToolMark:
     description: str | None
     # The schema ``passthrough_tool`` gave a function that takes the model's arguments as sent.
     parameters: Mapping[str, Any] | None = None
+    output_schema: dict[str, Any] | None = None
+    returns: str | None = None
     offer_background_after: bool | None = None
     offer_output_path: bool | None = None
     read_only: bool = False
+    required_capability: CapabilityRequirement = None
+    capability_verifier: Callable[[ToolRuntimeContext, Mapping[str, Any], TurnRestrictions], str | None] | None = None
+    capability_error_formatter: Callable[[str], str] | None = None
 
 
 def _marking[F](mark: ToolMark) -> Callable[[F], F]:
@@ -55,9 +61,13 @@ def tool[F](
     *,
     name: str | None = None,
     description: str | None = None,
+    returns: str | None = None,
     offer_background_after: bool | None = None,
     offer_output_path: bool | None = None,
     read_only: bool = False,
+    required_capability: CapabilityRequirement = None,
+    capability_verifier: Callable[[ToolRuntimeContext, Mapping[str, Any], TurnRestrictions], str | None] | None = None,
+    capability_error_formatter: Callable[[str], str] | None = None,
 ) -> Callable[[F], F]: ...
 
 
@@ -67,24 +77,37 @@ def tool[F](
     *,
     name: str | None = None,
     description: str | None = None,
+    returns: str | None = None,
     offer_background_after: bool | None = None,
     offer_output_path: bool | None = None,
     read_only: bool = False,
+    required_capability: CapabilityRequirement = None,
+    capability_verifier: Callable[[ToolRuntimeContext, Mapping[str, Any], TurnRestrictions], str | None] | None = None,
+    capability_error_formatter: Callable[[str], str] | None = None,
 ) -> F | Callable[[F], F]:
     """Mark a method as one of its toolkit's functions and return it unchanged, so it stays directly callable.
 
     ``name`` replaces the function's own name for the model, and ``description`` its docstring's summary and body.
+    ``returns`` is a short hint about the return value for discovery, not shown in model tool definitions.
     ``offer_background_after`` and ``offer_output_path`` override the toolkit's defaults for advertising those reserved
     parameters in the schema. ``read_only=True`` promises the function can be replayed after it started.
+    ``required_capability`` names one capability, all capabilities in a tuple, or no requirement (``None``).
+    It may also be a callable that determines the requirement from the arguments. A verifier may allow a scoped
+    exception to the primary capability (the first entry of a tuple), but never to additional capabilities or a
+    deny-all policy. An error formatter can preserve the tool's response format on refusal.
     A static or class method may be marked before or after it becomes one.
     """
     mark: Callable[[F], F] = _marking(
         ToolMark(
             name=name,
             description=description,
+            returns=returns,
             offer_background_after=offer_background_after,
             offer_output_path=offer_output_path,
             read_only=read_only,
+            required_capability=required_capability,
+            capability_verifier=capability_verifier,
+            capability_error_formatter=capability_error_formatter,
         ),
     )
     return mark if function is None else mark(function)
@@ -95,6 +118,7 @@ def passthrough_tool[F](
     name: str | None = None,
     description: str | None = None,
     parameters: Mapping[str, Any],
+    output_schema: dict[str, Any] | None = None,
     offer_background_after: bool | None = None,
     offer_output_path: bool | None = None,
 ) -> Callable[[F], F]:
@@ -102,6 +126,7 @@ def passthrough_tool[F](
 
     Its arguments are not validated against its annotations, as an MCP server's tools take theirs, so its body checks
     them. ``name`` replaces the function's own name, and ``description`` is what the model reads of it.
+    ``output_schema`` describes the result for discovery only.
     ``offer_background_after`` and ``offer_output_path`` override the toolkit's defaults for advertising those reserved
     parameters in the schema.
     """
@@ -110,6 +135,7 @@ def passthrough_tool[F](
             name=name,
             description=description,
             parameters=parameters,
+            output_schema=output_schema,
             offer_background_after=offer_background_after,
             offer_output_path=offer_output_path,
         ),
@@ -171,6 +197,7 @@ class Toolkit:
     requires_connect: bool = False
     offer_background_after: bool = True
     offer_output_path: bool = True
+    audit_failure_type: type[str] | None = None
     # Unlike offer_output_path, this disables both explicit and automatic output file handling.
     allow_output_files: bool = True
     # MindRoom-owned metadata set during toolkit configuration/construction; plugin subclasses should not redefine.
@@ -228,10 +255,9 @@ def tool_attributes(cls: type[Toolkit]) -> tuple[str, ...]:
 
 
 __all__ = [
-    "CurrentCall",
+    "CapabilityRequirement",
     "ToolMark",
     "Toolkit",
-    "current_call",
     "passthrough_tool",
     "tool",
     "tool_attributes",

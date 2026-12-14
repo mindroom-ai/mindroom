@@ -6,9 +6,9 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from mindroom.approval.response import identify_approval_tools, plan_approval_calls
-from mindroom.delegation.lifecycle import live_delegation_config, report_child_approval_wait
+from mindroom.delegation.lifecycle import live_delegation_config, report_child_approval_wait, workflow_work_left
 from mindroom.delegation.state import APPROVAL_TOOLKITS_KEY, child_card_id
-from mindroom.event_journal import ApprovalDecision
+from mindroom.event_journal.approval_calls import ApprovalDecision
 from mindroom.response_turn import paused_attempt_from_response
 from mindroom.tool_jobs.approvals import ask_job_approvals
 
@@ -18,10 +18,12 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.state import DelegationChild
-    from mindroom.event_journal import ApprovalCall
+    from mindroom.event_journal.approval_calls import ApprovalCall
     from mindroom.llm.runs import RunRecord
     from mindroom.tool_jobs.runtime import ToolJobRuntime
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+
+__all__ = ["request_child_approvals"]
 
 
 async def request_child_approvals(
@@ -66,9 +68,18 @@ async def request_child_approvals(
     gated = any(call.decision is None for call in plan.calls)
     if gated:
         report_child_approval_wait(child, awaiting=True)
-    # A job keeps its ID when a restart continues it on a new turn of its child, where a provider may reuse a call
-    # ID: each card names the turn with the call, so a decision of one turn never answers another turn's call.
-    cards = [replace(call, tool_call_id=child_card_id(child.delegation_id, call.tool_call_id)) for call in plan.calls]
+    # A provider can reuse an ID across child turns or delegation batches. A persisted pause ID names the same
+    # delegation gate after restart but distinguishes it from the next batch's gate.
+    cards = [
+        replace(
+            call,
+            tool_call_id=child_card_id(
+                child.delegation_id,
+                f"{tool.pause_id}:{call.tool_call_id}" if tool.pause_id is not None else call.tool_call_id,
+            ),
+        )
+        for tool, call in zip(plan.tools, plan.calls, strict=True)
+    ]
     decided = await ask_job_approvals(
         runtime,
         job_id,
@@ -84,6 +95,7 @@ async def request_child_approvals(
         report_child_approval_wait(child, awaiting=False)
     if child.workflow_run_id is not None:
         await runtime.save_adapter(job_id, wait=None)
+        child.node_timeout_seconds = await workflow_work_left(child, job_id)
     return tuple(
         replace(
             call,

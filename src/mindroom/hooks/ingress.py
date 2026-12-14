@@ -6,7 +6,7 @@ import time
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
-from mindroom.constants import MATRIX_MESSAGE_TARGET_ENRICHMENT_KEY
+from mindroom.run_metadata_keys import ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY, MATRIX_MESSAGE_TARGET_ENRICHMENT_KEY
 from mindroom.timing import emit_elapsed_timing
 from mindroom.turn_origin import TurnIntent
 
@@ -30,6 +30,8 @@ from .types import (
 if TYPE_CHECKING:
     from mindroom.inbound_turn_normalizer import DispatchPayload
     from mindroom.turn_policy import PreparedDispatch
+
+__all__ = ["HookIngressPolicy", "IngressHookRunner", "hook_ingress_policy"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,7 +66,11 @@ def hook_ingress_policy(envelope: MessageEnvelope) -> HookIngressPolicy:
 
 
 def _without_runtime_owned_enrichment(items: list[EnrichmentItem]) -> list[EnrichmentItem]:
-    return [item for item in items if item.key != MATRIX_MESSAGE_TARGET_ENRICHMENT_KEY]
+    return [
+        item
+        for item in items
+        if item.key not in {MATRIX_MESSAGE_TARGET_ENRICHMENT_KEY, ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY}
+    ]
 
 
 @dataclass(frozen=True)
