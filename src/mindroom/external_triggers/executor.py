@@ -16,7 +16,7 @@ from mindroom.matrix import message_builder
 from mindroom.matrix.mentions import format_entity_mention
 from mindroom.matrix.room_reconciliation import read_room_state
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT, TurnSource
-from mindroom.matrix_content_keys import TRIGGER_HEALTH_KEY, TRIGGER_HEALTH_SOURCE_KIND
+from mindroom.matrix_content_keys import EXTERNAL_TRIGGER_ID_KEY, TRIGGER_HEALTH_KEY, TRIGGER_HEALTH_SOURCE_KIND
 from mindroom.requester_identity import equivalent_requester_ids
 from mindroom.thread_tags import ThreadTagsPermissionError, reopen_thread_if_resolved
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions
@@ -39,7 +39,6 @@ __all__ = [
 
 logger = get_logger(__name__)
 
-_EXTERNAL_TRIGGER_ID_KEY = "io.mindroom.external_trigger.id"
 _EXTERNAL_TRIGGER_KIND_KEY = "io.mindroom.external_trigger.kind"
 _EXTERNAL_TRIGGER_EVENT_ID_KEY = "io.mindroom.external_trigger.event_id"
 
@@ -214,7 +213,7 @@ async def post_external_trigger_notice(
             "msgtype": "m.notice",
             SKIP_MENTIONS_KEY: True,
             "m.mentions": {},
-            _EXTERNAL_TRIGGER_ID_KEY: snapshot.trigger_id,
+            EXTERNAL_TRIGGER_ID_KEY: snapshot.trigger_id,
             _EXTERNAL_TRIGGER_KIND_KEY: HEARTBEAT_TRIGGER_KIND,
             SOURCE_KIND_KEY: TRIGGER_HEALTH_SOURCE_KIND,
             TRIGGER_HEALTH_KEY: health,
@@ -260,7 +259,7 @@ def _external_trigger_content_metadata(
     metadata: dict[str, Any] = {
         SOURCE_KIND_KEY: EXTERNAL_TRIGGER_SOURCE_KIND,
         ORIGINAL_SENDER_KEY: snapshot.owner_user_id,
-        _EXTERNAL_TRIGGER_ID_KEY: snapshot.trigger_id,
+        EXTERNAL_TRIGGER_ID_KEY: snapshot.trigger_id,
         _EXTERNAL_TRIGGER_KIND_KEY: payload.kind,
         _EXTERNAL_TRIGGER_EVENT_ID_KEY: payload.event_id,
     }

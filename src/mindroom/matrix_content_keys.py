@@ -17,10 +17,12 @@ __all__ = [
     "CONVERSATION_CONTENT_KEY",
     "DURABLE_DELIVERY_ID_KEY",
     "EDIT_REPLACEMENT_ONLY_CONTENT_KEYS",
+    "EXTERNAL_TRIGGER_ID_KEY",
     "INLINE_MEDIA_CONTENT_KEY",
     "MEMBER_NOTIFICATION_CONTENT_KEY",
     "NONTERMINAL_STREAM_STATUSES",
     "NON_TURN_META_NOTICE_CONTENT_KEYS",
+    "REACTIVE_TRIGGER_ID_KEY",
     "REASONING_CONTENT_KEY",
     "RESOLVED_IN_TURN_KEY",
     "ROOM_THREAD_MODE_EVENT_TYPE",
@@ -38,6 +40,7 @@ __all__ = [
     "SCHEDULED_HISTORY_LIMIT_KEY",
     "SCHEDULED_MODEL_KEY",
     "SCHEDULED_TASK_EVENT_TYPE",
+    "SCHEDULED_TASK_ID_KEY",
     "SILENT_SCHEDULE_CLEARTEXT_KEY",
     "SILENT_SCHEDULE_EVENT_TYPE",
     "SILENT_SCHEDULE_NO_REPLY_TOKEN",
@@ -66,6 +69,7 @@ __all__ = [
     "UNREADABLE_SIDECAR_NOTICE",
     "is_member_notification",
     "is_silent_schedule_no_report_response",
+    "is_standalone_no_reply",
     "without_no_report_lines",
 ]
 
@@ -97,6 +101,9 @@ ROUTE_VOICE_TRANSCRIPTS_LIMIT = 16 * 1024
 
 SCHEDULED_HISTORY_LIMIT_KEY = "com.mindroom.history_limit"
 SCHEDULED_MODEL_KEY = "com.mindroom.scheduled_model"
+SCHEDULED_TASK_ID_KEY = "io.mindroom.scheduled_task_id"
+REACTIVE_TRIGGER_ID_KEY = "io.mindroom.reactive_trigger.id"
+EXTERNAL_TRIGGER_ID_KEY = "io.mindroom.external_trigger.id"
 SILENT_SCHEDULE_EVENT_TYPE = "io.mindroom.scheduled.trigger"
 SILENT_SCHEDULE_RUN_EVENT_TYPE = "io.mindroom.scheduled.run"
 SILENT_SCHEDULE_RUN_CONTENT_KEY = "io.mindroom.scheduled_run"
@@ -106,9 +113,9 @@ SCHEDULED_TASK_EVENT_TYPE = "com.mindroom.scheduled.task"
 SILENT_SCHEDULE_NO_REPLY_TOKEN = "NO_REPLY"  # noqa: S105 - Public no-report marker, not a credential.
 
 
-def _is_no_report_line(line: str) -> bool:
-    """Return whether one line holds only the no-report token, in any case."""
-    return line.strip().casefold() == SILENT_SCHEDULE_NO_REPLY_TOKEN.casefold()
+def is_standalone_no_reply(text: str) -> bool:
+    """Return whether the text holds only the no-report token, in any case."""
+    return text.strip().casefold() == SILENT_SCHEDULE_NO_REPLY_TOKEN.casefold()
 
 
 def is_silent_schedule_no_report_response(response_text: str) -> bool:
@@ -117,12 +124,12 @@ def is_silent_schedule_no_report_response(response_text: str) -> bool:
     The token matches in any case, and the line holds nothing else, so a report must not end with it.
     """
     lines = response_text.strip().splitlines()
-    return not lines or _is_no_report_line(lines[-1])
+    return not lines or is_standalone_no_reply(lines[-1])
 
 
 def without_no_report_lines(text: str) -> str:
     """Return ``text`` without the lines that hold only the no-report token, which a reply never shows."""
-    return "\n".join(line for line in text.splitlines() if not _is_no_report_line(line)).rstrip()
+    return "\n".join(line for line in text.splitlines() if not is_standalone_no_reply(line)).rstrip()
 
 
 STREAM_STATUS_KEY = "io.mindroom.stream_status"

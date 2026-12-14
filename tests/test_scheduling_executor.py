@@ -125,6 +125,9 @@ async def test_fire_task_with_valid_agent_delivers_in_thread(tmp_path: Path) -> 
     assert content[ORIGINAL_SENDER_KEY] == "@user:localhost"
     assert content[SOURCE_KIND_KEY] == SCHEDULED_SOURCE_KIND
     assert SCHEDULED_HISTORY_LIMIT_KEY not in content
+    assert content["io.mindroom.scheduled_task_id"] == "task-1"
+    assert SILENT_SCHEDULE_CLEARTEXT_KEY not in content
+    assert SILENT_SCHEDULE_RUN_CONTENT_KEY not in content
 
 
 @pytest.mark.asyncio

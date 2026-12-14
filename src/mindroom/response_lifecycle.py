@@ -49,7 +49,7 @@ from mindroom.hooks.types import (
     TurnOutcome,
 )
 from mindroom.logging_config import get_logger
-from mindroom.matrix_content_keys import is_silent_schedule_no_report_response
+from mindroom.matrix_content_keys import is_silent_schedule_no_report_response, is_standalone_no_reply
 from mindroom.message_target import ResponseLifecycleKey
 from mindroom.mid_turn import MidTurnMode, MidTurnOutcome, QueuedMessage, message_text_for_judgment
 from mindroom.post_response_effects import apply_post_response_effects
@@ -1126,17 +1126,23 @@ async def answer_suppression(
     entity_name: str,
     config: Config,
     runtime_paths: RuntimePaths,
+    run_succeeded: bool = False,
 ) -> Suppression | None:
     """Return why a whole answer the hooks left must not be shown, and record a silent schedule's result.
 
-    A hook can suppress it, and neither a silent wake's no-report answer nor a contact turn's answer is ever shown.
+    A hook can suppress it, and an automation's no-report answer or a contact turn's answer can also be withheld.
     """
     suppression = Suppression.HOOK if draft.suppress else None
-    if suppression is None and draft.envelope.origin.silent:
+    silent = draft.envelope.origin.silent
+    visible_automation = run_succeeded and identity.silent_schedule is not None and not identity.contact_turn
+    if suppression is None and (silent or visible_automation):
         no_report_text = draft.response_text
         if draft.tool_trace:
             no_report_text = strip_matching_visible_tool_markers(no_report_text, draft.tool_trace)
-        if is_silent_schedule_no_report_response(no_report_text):
+        no_report = (
+            is_silent_schedule_no_report_response(no_report_text) if silent else is_standalone_no_reply(no_report_text)
+        )
+        if no_report:
             suppression = Suppression.SILENT_NO_REPORT
     if suppression is None and identity.contact_turn:
         suppression = Suppression.CONTACT_TURN

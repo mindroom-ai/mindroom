@@ -87,6 +87,10 @@ class TurnOrigin:
         if self.source_kind == SILENT_SCHEDULE_SOURCE_KIND:
             object.__setattr__(self, "silent", True)
 
+    def silent_reply_metadata(self, source: dict[str, str] | None) -> dict[str, str] | None:
+        """Stamp replies only for silent wakes; visible automation attribution is for audits only."""
+        return source if self.silent else None
+
     @property
     def may_dispatch_without_mention(self) -> bool:
         """Return whether this synthetic turn may bypass the managed-sender mention gate."""

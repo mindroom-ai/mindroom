@@ -150,9 +150,12 @@ def finish_goal_turn(
         return SettleGoal("pause", "budget_limit")
     if reason in {"max_tool_calls", "failing_tool"}:
         return SettleGoal("pause", "step_limit")
-    if ending in (Failed(FailureCause.NOTHING_TO_SHOW), Suppressed(Suppression.SILENT_NO_REPORT)) or (
+    # A visible wake's audit replaces delivery of an explicit answer, not an empty model reply.
+    silent_no_report = ending == Suppressed(Suppression.SILENT_NO_REPORT) and request.response_envelope.origin.silent
+    empty_answer = (
         isinstance(ending, Completed | Owed) and not recorder.assistant_text.strip() and not recorder.completed_tools
-    ):
+    )
+    if ending == Failed(FailureCause.NOTHING_TO_SHOW) or silent_no_report or empty_answer:
         human = request.response_envelope.origin.may_answer_interactive_prompt
         return SettleGoal("empty") if human else SettleGoal("pause", "empty_replies")
     if isinstance(ending, Failed) or ending == Suppressed(Suppression.PARTICIPATION_FAILED):

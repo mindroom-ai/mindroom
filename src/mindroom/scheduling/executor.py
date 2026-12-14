@@ -29,7 +29,7 @@ from mindroom.matrix.mentions import format_message_with_mentions, resolve_menti
 from mindroom.matrix.message_builder import build_message_content, silent_wake_extra_content, wake_event_type
 from mindroom.matrix.provenance import FrozenContent
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
-from mindroom.matrix_content_keys import SCHEDULED_HISTORY_LIMIT_KEY, SCHEDULED_MODEL_KEY
+from mindroom.matrix_content_keys import SCHEDULED_HISTORY_LIMIT_KEY, SCHEDULED_MODEL_KEY, SCHEDULED_TASK_ID_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.scheduling.recurring_schedule import (
     RecurringDeliveryHeldError,
@@ -226,8 +226,10 @@ async def _prepare_scheduled_trigger(
     content[SOURCE_KIND_KEY] = SILENT_SCHEDULE_SOURCE_KIND if workflow.silent else SCHEDULED_SOURCE_KIND
     if workflow.silent:
         content.update(silent_wake_extra_content(task_id, workflow.description, target.resolved_thread_id))
-    elif workflow.new_thread:
-        content[PER_FIRE_THREAD_ROOT_KEY] = True
+    else:
+        content[SCHEDULED_TASK_ID_KEY] = task_id
+        if workflow.new_thread:
+            content[PER_FIRE_THREAD_ROOT_KEY] = True
     if workflow.history_limit is not None:
         content[SCHEDULED_HISTORY_LIMIT_KEY] = workflow.history_limit
     if workflow.model is not None:

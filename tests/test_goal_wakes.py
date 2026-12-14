@@ -258,6 +258,42 @@ async def test_failed_participation_pauses_bound_goal(journal_store: EventJourna
     assert (goal.status, goal.reason) == ("paused", "turn_error")
 
 
+@pytest.mark.parametrize(
+    ("silent", "ending", "limited", "expected"),
+    [
+        pytest.param(False, Suppressed(Suppression.SILENT_NO_REPORT), False, ("active", None), id="visible-audit"),
+        pytest.param(True, Suppressed(Suppression.SILENT_NO_REPORT), False, ("paused", "empty_replies"), id="silent"),
+        pytest.param(False, Failed(FailureCause.NOTHING_TO_SHOW), False, ("paused", "empty_replies"), id="empty"),
+        pytest.param(False, Suppressed(Suppression.SILENT_NO_REPORT), True, ("paused", "budget_limit"), id="limited"),
+    ],
+)
+async def test_goal_settlement_distinguishes_visible_wake_audits_from_empty_replies(
+    journal_store: EventJournalStore,
+    silent: bool,
+    ending: TurnEnding,
+    limited: bool,
+    expected: tuple[str, str | None],
+) -> None:
+    """An eligible visible wake reporting nothing can still make progress on the bound goal."""
+    request = _request(TurnIntent.EXTERNAL_TRIGGER)
+    envelope = request.response_envelope
+    request = replace(
+        request,
+        response_envelope=replace(envelope, origin=replace(envelope.origin, silent=silent)),
+        silent_schedule={"task_id": "check", "trigger_event_id": "$wake"},
+    )
+    await _wait(journal_store, request)
+    recorder = TurnRecorder(
+        outcome="completed",
+        assistant_text="NO_REPLY" if isinstance(ending, Suppressed) else "",
+        model_call_limit_reached=limited,
+    )
+    await _settle(journal_store, request, "$wake", recorder, ending)
+    goal = await journal_store.goals.get(request.room_id, request.thread_id)
+    assert goal
+    assert (goal.status, goal.reason) == expected
+
+
 async def test_clean_steer_then_empty_replies(journal_store: EventJournalStore) -> None:
     """Restart, steer and progress must not be mistaken for a failed or empty reply."""
     request = _request(TurnIntent.USER_MESSAGE)

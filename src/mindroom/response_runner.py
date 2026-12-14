@@ -888,7 +888,7 @@ class ResponseRunner:
             # replays them, or the resolution of the reply's earlier writes retries them.
             return Owned()
         slot.handle = handle
-        handle.silent_schedule = request.silent_schedule
+        handle.silent_schedule = request.response_envelope.origin.silent_reply_metadata(request.silent_schedule)
         if handle.span.kind in {rl.SpanKind.REPLAY, rl.SpanKind.REGENERATION}:
             # The retained answer can include inputs no longer present in the replayed source revision.
             envelope = request.response_envelope
@@ -1185,8 +1185,8 @@ class ResponseRunner:
         request: ResponseRequest,
         compactions: ReplyCompactions,
     ) -> ReplyCompactionLifecycle:
-        """Record idle compactions on replies, and report foreground compaction only on non-quiet turns."""
-        if request.quiet or request.participation is not None:
+        """Record idle compactions on replies, and report foreground compaction only on turns that publish progress."""
+        if request.collect_reply or request.participation is not None:
             return ReplyCompactionLifecycle(compactions, None)
         event_id, shows_placeholder = existing_event(request)
         reply_to_event_id = event_id if shows_placeholder else request.reply_to_event_id
@@ -2099,7 +2099,7 @@ class ResponseRunner:
             execution_identity=execution_identity,
             placeholder_message=(
                 None
-                if request.quiet or request.participation is not None
+                if request.collect_reply or request.participation is not None
                 else AGENT_PLACEHOLDER
                 if team is None
                 else TEAM_PLACEHOLDER
@@ -2155,6 +2155,8 @@ class ResponseRunner:
                     error,
                     retry_selection_history=request.selection_thread_id is not None,
                     show_on_reply=new_placeholder_event_id is not None
+                    # A visible automation holds speculative output, not preparation failures.
+                    or (request.silent_schedule is not None and not request.quiet and request.participation is None)
                     or (
                         handle is not None
                         and request.interactive_span_id == handle.span_id
@@ -2296,6 +2298,7 @@ class ResponseRunner:
             member_model_names=team_models.member_model_names,
             configured_team_name=configured_team_name,
             response_sender_id=self.deps.matrix_full_id,
+            allow_standalone_no_report=request.silent_schedule is not None,
         )
         # Team entries refine entity_label to the materialized team label and
         # append the knowledge-availability enrichment before the turn runs.
@@ -2384,11 +2387,11 @@ class ResponseRunner:
     async def _generate_and_settle(self, turn: _LockedTurn) -> None:
         """Generate a prepared turn's reply, streamed or delivered whole, and settle its lifecycle once."""
         request = turn.request
-        # A quiet turn never streams. Otherwise a resumed reply streams below what its stopped attempt showed.
-        if turn.collect_only:
+        # Collected turns cannot show speculative text. Other resumed replies stream below their stopped attempts.
+        if turn.collect_only or request.collect_reply:
             use_streaming = False
-        elif request.quiet or _stopped_work() is not None:
-            use_streaming = not request.quiet
+        elif _stopped_work() is not None:
+            use_streaming = True
         else:
             streaming_decision = await self._run_cancellable_preparation(
                 request,
@@ -2802,7 +2805,9 @@ class ResponseRunner:
                 response_text=response_text,
                 identity=response_identity,
                 tool_trace=tool_trace if runtime.show_tool_calls else None,
-                hidden_tool_trace=tuple(tool_trace) if request.silent_schedule and not runtime.show_tool_calls else (),
+                hidden_tool_trace=(
+                    tuple(tool_trace) if request.response_envelope.origin.silent and not runtime.show_tool_calls else ()
+                ),
                 extra_content=final_extra_content(),
                 empty_reply_text=model_call_limit_notice(recorder, quiet=request.quiet),
                 run_succeeded=recorder.outcome == "completed",
