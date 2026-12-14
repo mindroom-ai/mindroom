@@ -14,8 +14,10 @@ import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from itertools import count
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
+from unittest.mock import Mock
 
 import nio
 import pytest
@@ -37,6 +39,7 @@ from mindroom.orchestration import workflow_runtime
 from mindroom.orchestration.script_runtime import _LiveScriptRuntimeResolver
 from mindroom.orchestration.workflow_runtime import WorkflowRuntimeLifecycle
 from mindroom.orchestrator import _MultiAgentOrchestrator
+from mindroom.reply_presentation import Presentation, Segment, encode_presentation
 from mindroom.script_runs import manager as manager_module
 from mindroom.script_runs.broker import ScriptToolBroker
 from mindroom.script_runs.manager import ScriptRuntimeNotReadyError
@@ -53,6 +56,7 @@ from mindroom.startup_errors import PermanentStartupError
 from mindroom.tool_jobs import runtime as job_runtime_module
 from mindroom.tool_jobs.consumption import consume_tool_job
 from mindroom.tool_jobs.runtime import workflow_job_standing
+from mindroom.tool_system.events import ToolTraceEntry
 from mindroom.tool_system.worker_routing import (
     parse_tool_execution_identity_payload,
     serialize_tool_execution_identity,
@@ -65,6 +69,7 @@ from mindroom.workflow_runs.models import DispatchHandle, NodeRequest, WorkflowN
 from mindroom.workflow_runs.start import workflow_limits
 from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunNotFoundError, WorkflowRunStoreError
 from tests.access_schema_support import with_responder_access
+from tests.journal_helpers import sqlite_plan_database
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.postgres import postgres_schema_target
 from tests.tool_job_helpers import wait_for_status
@@ -2224,6 +2229,98 @@ async def test_live_fault_script_counts_the_follow_ups_of_one_job(stack: Workflo
 
     assert first.startswith("job-follow-up:")
     assert (deployment.deliveries(handle["job_id"]), deployment.deliveries("another-job")) == (1, 0)
+
+
+@pytest.mark.parametrize("barrier", ["before-receipt", "after-receipt"])
+@pytest.mark.parametrize(
+    "case",
+    ["open", "other-login", "discovery", "unacked", "placeholder", "trace", "wrong-job", "consumed", "ready"],
+)
+def test_live_fault_script_kills_only_after_the_exact_initial_reply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    barrier: str,
+    case: str,
+) -> None:
+    """A reached barrier isn't enough: only the confirmed handle answer to this Helper source permits the kill."""
+    run_id = "wf-0123456789abcdef0123456789abcdef"
+    principal = "helper@@other:test" if case == "other-login" else "helper@@helper:test"
+    pending = case == "open"
+    trace = ToolTraceEntry("tool_call_completed", "workflow_write", result_preview=run_id)
+    answer = Segment("answer", "Started" if case == "trace" else f"Started `{run_id}`", "span", (trace,))
+    shown = encode_presentation(Presentation(segments=(answer,)))
+    job = {
+        "job_id": "exact-job",
+        "kind": "workflow",
+        "source_event_id": "$other" if case == "wrong-job" else "$start",
+        "status": "failed" if case == "consumed" else "running",
+        "consumed": case == "consumed",
+        "adapter": {"workflow": run_id, **({"acknowledged_by_run": "reply-run"} if case == "consumed" else {})},
+    }
+    tracking = tmp_path / "storage" / "tracking"
+    tracking.mkdir(parents=True)
+    with sqlite_plan_database(tracking / "event_journal.db") as journal, journal:
+        journal.execute(
+            """INSERT INTO journal_events (principal_id, event_id, room_id, thread_id, kind, sender,
+               origin_server_ts, source_json, membership_epoch, state)
+               VALUES (?, '$start', '!room:test', '$start', 'message', '@tester:test', 1, '{}', 1, ?)""",
+            (principal, "pending" if pending else "settled"),
+        )
+        journal.execute(
+            "INSERT INTO reply_spans VALUES (?, 'span', 'reply', 'turn', '$start', NULL, 'gen', 0, NULL, ?, 1)",
+            (principal, None if pending else "completed"),
+        )
+        journal.execute(
+            "INSERT INTO reply_span_sources VALUES (?, 'span', '$start', ?, 0)",
+            (principal, "discovery" if case == "discovery" else "pending"),
+        )
+        journal.execute(
+            """INSERT INTO reply_messages (principal_id, reply_id, entity_name, room_id, thread_id, membership_epoch,
+               event_id, state, current_span_id, last_span_id, presentation_json, possibly_shown_json, confirmed_seq,
+               revision, placeholder_only, reply_sequence, created_at_ns, updated_at_ns)
+               VALUES (?, 'reply', 'helper', '!room:test', '$start', 1, '$answer', ?, ?, 'span', ?, ?, ?, 2, ?, 2, 1, 2)""",
+            (
+                principal,
+                "active" if pending else "completed",
+                "span" if pending else None,
+                shown,
+                shown,
+                1 if case == "unacked" else 2,
+                case == "placeholder",
+            ),
+        )
+        journal.execute("INSERT INTO tool_jobs (job_id, job_json) VALUES ('exact-job', ?)", (json.dumps(job),))
+
+    deployment = kill_after_write.Deployment(50, {}, tmp_path)
+    (tmp_path / "state.json").write_text(json.dumps({"agents": {"helper": "@helper:test"}}))
+    backend = Mock(pid=123, **{"kill.side_effect": InterruptedError("reached SIGKILL")})
+    barrier_name = "before_receipt" if barrier == "before-receipt" else "before_settle"
+
+    def start(_deployment: object, _source: str, token: str, _dev: Path | None) -> str:
+        (tmp_path / f"faults_{token}" / f"{barrier_name}.reached").touch()
+        return "$start"
+
+    monkeypatch.setattr(kill_after_write.Deployment, "find", lambda _slot: deployment)
+    monkeypatch.setattr(deployment, "backend", lambda: backend)
+    monkeypatch.setattr(deployment, "give_workflow_toolkit", Mock())
+    monkeypatch.setattr(deployment, "run", lambda _token: ({"run_id": run_id, "job_id": "exact-job"}, []))
+    monkeypatch.setattr(kill_after_write, "start_run", start)
+    monkeypatch.setattr(kill_after_write.sys, "argv", ["kill_after_write", "--barrier", barrier, "--send", "api"])
+    clock = count(step=20)
+    monkeypatch.setattr(kill_after_write, "time", SimpleNamespace(monotonic=lambda: next(clock), sleep=Mock()))
+
+    if case == "ready":
+        with pytest.raises(InterruptedError, match="reached SIGKILL"):
+            kill_after_write.main()
+    else:
+        with pytest.raises(kill_after_write.LiveError, match=r"initial Helper reply.*within") as caught:
+            kill_after_write.main()
+        assert all(
+            part in str(caught.value)
+            for part in (barrier_name, "$start", run_id, f"job=exact-job status={job['status']}")
+        )
+        if case == "consumed":
+            assert "acknowledged_by_run=reply-run" in str(caught.value)
 
 
 def test_live_fault_script_finds_a_slot_that_only_the_agent_stack_started(

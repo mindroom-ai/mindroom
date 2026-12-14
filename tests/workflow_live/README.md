@@ -41,16 +41,18 @@ Each prints one result line on stdout and exits 0 when that line is the expected
   They are what MindRoom Chat's fixtures are made from.
 - `run` is the state the run ended in.
 - `deliveries` is the number of follow-up turns the journal admitted for the run's job, read from `journal_events` in the slot's `storage/tracking/event_journal.db`.
-  It counts the delivery itself, whatever the model then wrote.
+  An admission does not prove the model collected the result or sent a visible notice.
 - `reports` is the number of agent replies in the thread that carry the run's result, so it counts successful reports only.
 
 `kill_after_write.py` waits for the barrier's own `.reached` file and never for the line in the counter file.
-The backend writes that file at the barrier, after the tool's effect, so the kill always lands in the state the barrier names.
+With either barrier held after the tool's effect, the script waits for the Helper's exact starting source to settle
+with a confirmed run-ID answer and the workflow job still running and unconsumed. It times out without killing if
+that check fails. This keeps a replay of the starting turn from competing for the recovered job's result.
 The barriers are `script_runs.faults.hold`, which does nothing unless `MINDROOM_WORKFLOW_FAULT_DIR` is set.
 The script restarts the backend with that variable set, and starts it without the variable after the kill.
 
 In the `before-receipt` case the second attempt fails, because the script does not catch the error of the call that may already have run.
-That failure is delivered once, no report is, and `workflow(action="resume", run_id=..., rerun=["n1"])` runs the call again on purpose.
+The proof expects one follow-up admission for that failure and no success report; it does not check for a visible failure notice.
 
 Each script edits the slot's `config.yaml`: the Helper gets the `workflow` toolkit, and `defaults.allow_shell_without_worker: true` unless the config routes tools to workers.
 Every edit goes through `Deployment.edit_config`, and the script's exit writes the file back as the script found it, so no script meets the edit of another.
