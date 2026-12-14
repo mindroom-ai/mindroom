@@ -7537,17 +7537,19 @@ class LiveFuzzRunner:
             run_id=run_id,
         )
 
-    def _sustained_stream_capacity_pass_result(
+    def _sustained_stream_capacity_result(
         self,
         observation: SustainedStreamCapacityObservation,
+        *,
+        status: Literal["PASS", "FAIL"],
     ) -> dict[str, float | int | str]:
-        """Render self-evidencing no-fault capacity evidence as JSON scalars."""
+        """Render a settled capacity verdict and its measurements as JSON scalars."""
         audit = observation.terminal_audit
         source_audit = observation.source_audit
         drain = observation.durable_drain
         result: dict[str, float | int | str] = {
             "profile": self.scenario.profile,
-            "status": "PASS",
+            "status": status,
             "roots": observation.root_count,
             "observed_root_sources": len(source_audit.observed_source_ids),
             "canonical_agent_replies": audit.canonical_response_count,
@@ -7555,8 +7557,6 @@ class LiveFuzzRunner:
             "max_active_stream_seconds": round(audit.max_active_stream_seconds, 3),
             "full_overlap_seconds": round(audit.full_overlap_seconds, 3),
             "peak_active_streams": audit.peak_active_streams,
-            "pending_journal_rows": drain.pending_journal_rows if drain is not None else 0,
-            "unacknowledged_outbox_rows": drain.unacknowledged_outbox_rows if drain is not None else 0,
             "health_checks": len(observation.health_samples),
             "health_samples_while_root_release": observation.health_samples_while_root_release,
             "recovery_abandonment_markers": observation.recovery_abandonment_markers,
@@ -7570,6 +7570,9 @@ class LiveFuzzRunner:
             ),
             "clean_shutdown": observation.clean_shutdown,
         }
+        if drain is not None:
+            result["pending_journal_rows"] = drain.pending_journal_rows
+            result["unacknowledged_outbox_rows"] = drain.unacknowledged_outbox_rows
         result.update(
             {f"phase_{phase}_seconds": round(duration, 3) for phase, duration in observation.phase_durations},
         )
@@ -7676,8 +7679,13 @@ class LiveFuzzRunner:
         )
         failures = evaluate_sustained_stream_capacity(observation)
         if failures:
-            raise AssertionError("sustained-stream-capacity acceptance failures:\n" + "\n".join(failures))
-        return self._sustained_stream_capacity_pass_result(observation)
+            evidence = json.dumps(self._sustained_stream_capacity_result(observation, status="FAIL"), sort_keys=True)
+            raise AssertionError(
+                "sustained-stream-capacity acceptance failures:\n"
+                + "\n".join(failures)
+                + f"\nsettled capacity evidence: {evidence}",
+            )
+        return self._sustained_stream_capacity_result(observation, status="PASS")
 
     async def _run_restart_regression(self) -> dict[str, int | str]:
         """Exercise real replacement recovery while observing only Matrix output."""
