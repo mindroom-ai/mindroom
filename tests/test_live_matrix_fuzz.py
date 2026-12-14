@@ -2341,7 +2341,7 @@ def test_restart_config_update_atomically_replaces_file(monkeypatch: pytest.Monk
 
 def test_restart_config_uses_agent_specific_replacement_model() -> None:
     """Router traffic must never share the model ID that arms the agent restart latch."""
-    stack = ManagedTuwunelStack()
+    stack = ManagedTuwunelStack(profile="restart-regression")
     try:
         stack._write_config(9292)
         config = yaml.safe_load(stack.config_path.read_text(encoding="utf-8"))
