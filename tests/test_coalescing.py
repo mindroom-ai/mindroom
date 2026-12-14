@@ -2113,6 +2113,105 @@ async def test_later_open_submission_does_not_delay_immediate_text(*, upload: bo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("upload", [False, True], ids=["text", "upload"])
+@pytest.mark.parametrize("with_follow_up", [False, True], ids=["submission-only", "with-unrelated"])
+async def test_open_submission_stays_together_behind_an_in_flight_reply(*, upload: bool, with_follow_up: bool) -> None:
+    """A running reply must not send the queued submission's caption to a different gate."""
+    idle = asyncio.Event()
+    idle.set()
+    release_reply = asyncio.Event()
+    batches: list[PreparedTurn] = []
+    key = requester_coalescing_key("!room:localhost", "$thread:localhost", "@user:localhost")
+    first_id, open_id, final_id = "$text:localhost", "$open:localhost", "$final:localhost"
+    unrelated_id = "$unrelated:localhost"
+    opening = (
+        _image_pending(open_id, 1_000_100, submission=_open())
+        if upload
+        else _pending(_text_event(open_id, "more to come", 1_000_100, submission=_open()))
+    )
+
+    async def dispatch_batch(batch: PreparedTurn) -> None:
+        batches.append(batch)
+        if batch.handled_turn.source_event_ids == (first_id,):
+            idle.clear()
+            await release_reply.wait()
+            idle.set()
+
+    async def wait_for_idle(_room_id: str, _thread_id: str | None) -> None:
+        await idle.wait()
+
+    gate = CoalescingGate(
+        dispatch_turn=dispatch_batch,
+        debounce_seconds=lambda: 60.0,
+        is_shutting_down=lambda: False,
+        wait_for_thread_response_idle=wait_for_idle,
+        active_thread_ids_for_room=lambda _room_id: frozenset() if idle.is_set() else frozenset({key.thread_id}),
+    )
+
+    try:
+        await _admit_ready(gate, key, _pending(_text_event(first_id, "hello", 1_000_000)))
+        await _admit_ready(gate, key, opening)
+        await _wait_for(lambda: not idle.is_set(), deadline_seconds=1.0)
+        assert [batch.handled_turn.source_event_ids for batch in batches] == [(first_id,)]
+
+        if with_follow_up:
+            await _admit_ready(gate, key, _pending(_text_event(unrelated_id, "unrelated", 1_000_200)))
+        await _admit_ready(gate, key, _pending(_text_event(final_id, "caption", 1_000_300, submission=_final())))
+        release_reply.set()
+        expected_count = 3 if with_follow_up else 2
+        await _wait_for(lambda: len(batches) >= expected_count, deadline_seconds=1.0)
+    finally:
+        release_reply.set()
+        await gate.drain_all()
+
+    expected = [((open_id, final_id), False)]
+    if with_follow_up:
+        expected.append(((unrelated_id,), True))
+    assert sorted((batch.handled_turn.source_event_ids, batch.active_follow_up) for batch in batches[1:]) == expected
+
+
+@pytest.mark.asyncio
+async def test_submission_continuation_joins_a_follow_up_still_queued_at_idle() -> None:
+    """An idle notification can wake the follow-up drain after the next admission has already arrived."""
+    idle = asyncio.Event()
+    waiting_for_idle = asyncio.Event()
+    batches: list[PreparedTurn] = []
+    key = requester_coalescing_key("!room:localhost", "$thread:localhost", "@user:localhost")
+    open_id, final_id = "$open:localhost", "$final:localhost"
+
+    async def dispatch_batch(batch: PreparedTurn) -> None:
+        batches.append(batch)
+
+    async def wait_for_idle(_room_id: str, _thread_id: str | None) -> None:
+        waiting_for_idle.set()
+        await idle.wait()
+
+    gate = CoalescingGate(
+        dispatch_turn=dispatch_batch,
+        debounce_seconds=lambda: 60.0,
+        is_shutting_down=lambda: False,
+        wait_for_thread_response_idle=wait_for_idle,
+        active_thread_ids_for_room=lambda _room_id: frozenset() if idle.is_set() else frozenset({key.thread_id}),
+    )
+
+    try:
+        await _admit_ready(gate, key, _image_pending(open_id, 1_000_000, submission=_open()))
+        await asyncio.wait_for(waiting_for_idle.wait(), timeout=1)
+        assert not batches
+
+        idle.set()
+        # Admission is synchronous: admit the caption before the woken drain can claim the opening.
+        await _admit_ready(gate, key, _pending(_text_event(final_id, "caption", 1_000_100, submission=_final())))
+        await _wait_for(lambda: _dispatched_source_count(batches) == 2, deadline_seconds=1.0)
+    finally:
+        idle.set()
+        await gate.drain_all()
+
+    assert [batch.handled_turn.source_event_ids for batch in batches] == [(open_id, final_id)]
+    assert batches[0].active_follow_up
+
+
+@pytest.mark.asyncio
 async def test_an_edited_queued_caption_stays_in_its_submission() -> None:
     """Editing a submission's queued caption keeps it with its upload, at room level across a wide origin gap."""
     gate, batches = _recording_gate(0.05)

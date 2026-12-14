@@ -931,13 +931,29 @@ class CoalescingGate:
             timing_scope=event_timing_scope(pending_event.event.event_id),
         )
 
+    def _has_queued_submission(self, key: CoalescingKey, sender: str, submission_id: str) -> bool:
+        return any(
+            queued.event.sender == sender
+            and (marker := submission_marker(queued)) is not None
+            and marker.submission_id == submission_id
+            for queued in self._queued_pending_events(key)
+        )
+
     def _busy_conversation_key(self, key: CoalescingKey, ready_result: ReadyPendingEvent) -> CoalescingKey:
-        """Reroute one admission to its conversation's follow-up queue while a response runs."""
-        if is_active_follow_up_coalescing_key(key) or not self._conversation_is_busy(key):
+        """Keep queued submissions together; otherwise route busy ingress to the follow-up queue."""
+        if is_active_follow_up_coalescing_key(key):
             return key
         pending_event = ready_result.pending_event
         event = pending_event.event
+        marker = submission_marker(pending_event)
+        if marker is not None and self._has_queued_submission(key, event.sender, marker.submission_id):
+            return key
         follow_up_key = active_follow_up_coalescing_key(key.room_id, key.thread_id)
+        # An idle notification wakes the follow-up drain, but it may not have claimed its queue yet.
+        if not self._conversation_is_busy(key) and (
+            marker is None or not self._has_queued_submission(follow_up_key, event.sender, marker.submission_id)
+        ):
+            return key
         if (
             pending_event.facts.origin.blocks_unmentioned_managed_sender
             and event.raw_event is None
