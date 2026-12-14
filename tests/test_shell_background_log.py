@@ -428,12 +428,14 @@ async def test_receipt_wait_tails_final_output_even_after_process_exits_first(
 
 
 @pytest.mark.asyncio
-async def test_receipt_wait_returns_partial_tail_at_deadline(
+@pytest.mark.parametrize("log_error", [None, "missing", "unreadable"])
+async def test_receipt_wait_tails_partial_at_deadline_or_reports_log_error(
     tmp_path: Path,
     registry: ProcessRegistry,
     cat_input: tuple[int, BinaryIO],
+    log_error: str | None,
 ) -> None:
-    """Run the receipt with an accelerated clock while the background process stays alive."""
+    """A running process can reach the deadline; a real tail error after exit must not wait."""
     reader, writer = cat_input
     result = await registry.spawn_background(
         namespace="test",
@@ -449,6 +451,13 @@ async def test_receipt_wait_returns_partial_tail_at_deadline(
     writer.write(b"older line\n" + b"retained\n" * 199 + b"latest line\n")
     log_path = next(tmp_path.glob("*.log"))
     assert "latest line\n" in await _wait_for_log_marker(log_path, "latest line\n")
+    if log_error is not None:
+        writer.close()
+        assert record.monitor_task is not None
+        await asyncio.wait_for(record.monitor_task, timeout=5)
+        log_path.unlink()
+        if log_error == "unreadable":
+            log_path.symlink_to(log_path.name)  # A real read error even when running as root.
 
     wait = next(line.removeprefix("Wait: ") for line in result.message.splitlines() if line.startswith("Wait: "))
     follow_up = await run_foreground(
@@ -457,6 +466,12 @@ async def test_receipt_wait_returns_partial_tail_at_deadline(
         cwd=None,
         timeout=5.0,
     )
+    if log_error is not None:
+        assert "Wait deadline reached" not in follow_up.message, follow_up.message
+        assert "Stderr:\ntail:" in follow_up.message
+        assert str(log_path) in follow_up.message
+        assert follow_up.return_code == 1
+        return
     assert record.process.returncode is None
     notice, *tail = follow_up.message.splitlines()
     assert tail == ["retained"] * 199 + ["latest line"]

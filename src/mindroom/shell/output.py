@@ -411,9 +411,9 @@ def format_auto_background_message(
     lines = [
         f"Still running after {timeout:g}s; moved to the background (PID {pid}).",
         f"Log: {display_path} (receives ongoing stdout+stderr and ends with the exit status).",
-        # The log worker appends the final [MindRoom: ...] line after flushing accepted output.
-        f"Wait: (end=$((SECONDS+110)); until ! kill -0 {pid} 2>/dev/null "
-        f"&& [[ $(tail -n 1 -- {absolute_path} 2>/dev/null) == '[MindRoom: '*']' ]]; do "
+        # Wait for a late trailer only while the log is readable; the final tail reports read errors.
+        f"Wait: (end=$((SECONDS+110)); while kill -0 {pid} 2>/dev/null "
+        f"|| {{ last=$(tail -n 1 -- {absolute_path} 2>/dev/null) && [[ $last != '[MindRoom: '*']' ]]; }}; do "
         "((SECONDS<end)) || { echo 'Wait deadline reached; showing partial log.'; break; }; sleep 2; done) "
         f"&& tail -n 200 -- {absolute_path}",
         f"Stop: kill -- -{pid}",
