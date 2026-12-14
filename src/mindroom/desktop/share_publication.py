@@ -6,11 +6,13 @@ import asyncio
 import re
 from contextlib import suppress
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING
 from urllib.parse import quote
 
 import httpx
 
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.constants import (
     DEFAULT_MATRIX_HOMESERVER,
     runtime_matrix_homeserver,
@@ -123,7 +125,10 @@ async def _publish_snapshot(
     headers: dict[str, str],
     marker: Path,
 ) -> httpx.Response | None:
-    async with httpx.AsyncClient(timeout=15) as client:
+    client = await asyncio.to_thread(httpx.AsyncClient, timeout=15)
+    async with client:
+        if snapshot() != shares:
+            return None
         async with asyncio.timeout(10):
             projection = [
                 {
@@ -133,9 +138,10 @@ async def _publish_snapshot(
                 }
                 for share in shares
             ]
+        needs_marker = bool(shares) and not await asyncio.to_thread(marker.exists)
         if snapshot() != shares:
             return None
-        if shares and not marker.exists():
+        if needs_marker:
             await asyncio.to_thread(write_file_within_root, marker.parent, marker.name, b"")
             if snapshot() != shares:
                 return None
@@ -145,7 +151,7 @@ async def _publish_snapshot(
             json={"shares": projection},
         )
     if response.status_code == 204 and not shares:
-        marker.unlink(missing_ok=True)
+        await run_blocking_until_complete(partial(marker.unlink, missing_ok=True))
     return response
 
 
@@ -170,7 +176,7 @@ async def run_desktop_pairing_share_publication(
         changed.clear()
         try:
             shares = snapshot(diagnose=True)
-            if shares or marker.exists():
+            if shares or await asyncio.to_thread(marker.exists):
                 response = await _publish_snapshot(shares, snapshot, headers, marker)
                 if response is None:
                     continue
