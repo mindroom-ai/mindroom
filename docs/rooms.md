@@ -105,7 +105,7 @@ Direct-message rooms are left untouched, and no manual cleanup is needed.
 
 ## Matrix Space
 
-<a id="root-space"></a>MindRoom creates and maintains a root Matrix Space that contains every managed room, so users can find all MindRoom rooms in one place in their Matrix client.
+<a id="root-space"></a>MindRoom creates and maintains a root Matrix Space so users can find configured rooms in one place in their Matrix client.
 
 <a id="configuration_1"></a>
 
@@ -119,8 +119,12 @@ matrix_space:
 | --- | --- | --- | --- |
 | `enabled` | bool | `true` | Create and maintain the root Space |
 | `name` | string | `"MindRoom"` | Space display name; cannot be empty |
+| `include_personal_rooms` | bool | `false` | Link new and existing eligible rooms from [`personal_rooms`](personal-rooms.md) when the root Space is enabled |
 
-Rooms added later are linked into the Space automatically, and the name follows the configured value on every startup.
+Configured rooms added later are linked into the Space automatically, and the name follows the configured value on every startup.
+Single-user starter configs set `include_personal_rooms: true`; this does not turn on `personal_rooms` or change how a configured room named `personal` is linked.
+Space members can see the IDs of linked personal rooms, but linking does not grant access to their messages.
+Setting `include_personal_rooms: false` stops linking personal rooms but does not remove existing links.
 Every user in any managed room's effective `invite_users` is invited to the Space; an invitation alone does not grant Space admin power.
 MindRoom grants every user in `room_defaults.admins` Matrix admin power (level 100) in the Space on startup and config reload.
 Neither `rooms.<key>.admins` nor `administrators` grants Space admin power.

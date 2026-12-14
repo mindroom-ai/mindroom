@@ -45,8 +45,9 @@ from mindroom.matrix.personal_rooms import (
     PersonalRoomService,
     PersonalRoomValidationError,
 )
-from mindroom.matrix.state import MatrixState
+from mindroom.matrix.state import MatrixState, update_matrix_state
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.orchestration.rooms import RoomSetup
 from mindroom.personal_agents import _append_personal_agent_roster_entry
 from mindroom.personal_room_lifecycle import PersonalRoomLifecycle, PersonalRoomTarget
 from mindroom.runtime_resolution import resolve_agent_runtime
@@ -1543,6 +1544,95 @@ class RouterAccount(MatrixServer):
         if power.get("users", {}).get(self.user_id, power.get("users_default", 0)) < required:
             return nio.RoomPutStateError("forbidden", "M_FORBIDDEN")
         return await super().room_put_state(room_id, event_type, content, state_key)
+
+
+async def _finish_root_space_setup(
+    router: PersonalRoomLifecycle,
+    lobby: str,
+    space: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Complete room setup after the first personal-room pass, as can happen at startup."""
+
+    def ensure_space(*_args: Any, **_kwargs: Any) -> str:
+        update_matrix_state(router.runtime_paths, lambda state: state.set_space_room_id(space))
+        return space
+
+    monkeypatch.setattr("mindroom.orchestration.rooms.ensure_root_space", AsyncMock(side_effect=ensure_space))
+    setup = RoomSetup(
+        runtime_paths=router.runtime_paths,
+        config_provider=lambda: router.runtime.config,
+        owner_client=router.owner_client,
+        refresh_agent_reply_memberships=AsyncMock(),
+        reconcile_room_states=AsyncMock(),
+        on_new_root_space=router.root_space_ready,
+    )
+    await setup.link_root_space({"lobby": lobby})
+    assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=router.runtime)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("departed", "unavailable"),
+    [(False, None), (False, "owner"), (True, "space"), (True, "power")],
+)
+async def test_root_space_links_eligible_existing_and_new_personal_rooms(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    departed: bool,
+    unavailable: str | None,
+) -> None:
+    """Only the owner account links eligible rooms; onboarding still succeeds when linking is unavailable."""
+    server = MatrixServer()
+    service_owner = service(tmp_path, server, monkeypatch, welcome="Hello {user}")
+    router = _lifecycle(service_owner, stewards_lobby=True)
+    lobby, space = "!lobby:localhost", "!space:localhost"
+    alice, bob = "@alice:localhost", "@bob:localhost"
+    admin = RouterAccount(server, space)
+    router.owner_client = lambda: admin
+    power = {"type": "m.room.power_levels", "state_key": "", "content": {"users": {admin.user_id: 100}}}
+    server.state[space] = [power]
+    update_matrix_state(router.runtime_paths, lambda state: state.set_space_room_id(space))
+
+    await router._onboard_live(alice, lobby)
+    assert server.state[space] == [power]  # Default off, even with the root Space present.
+    if departed:
+        server.set_member("!personal1:localhost", alice, "leave")
+
+    service_owner.runtime.config.matrix_space.include_personal_rooms = True
+    router.config_changed()
+    await router._reconcile()  # Existing intent, with backfill off.
+    assert server.create_count == 1
+    child = {"type": "m.space.child", "sender": admin.user_id, "content": {"via": ["localhost"], "suggested": False}}
+    expected = [power] if departed else [power, {**child, "state_key": "!personal1:localhost"}]
+    assert server.state[space] == expected
+
+    if unavailable == "owner":
+        router.owner_client = lambda: None
+    elif unavailable == "space":
+        update_matrix_state(router.runtime_paths, lambda state: state.set_space_room_id(None))
+    elif unavailable == "power":
+        power["content"]["users"][admin.user_id] = 0
+    if departed:
+        await router._onboard_live(alice, lobby, reinvite_departed_owner=True)
+        assert server.membership("!personal1:localhost", alice) == "invite"
+        server.set_member("!personal1:localhost", alice, "leave")
+    await router._onboard_live(bob, lobby)
+    assert server.membership("!personal2:localhost", bob) == "invite"
+    assert any(message["content"]["body"] == "Hello @bob:localhost" for message in server.messages.values())
+    linked = [*expected, {**child, "state_key": "!personal2:localhost"}]
+    assert server.state[space] == (expected if unavailable else linked)
+    assert server.membership("!personal2:localhost", admin.user_id) is None
+
+    router.owner_client = lambda: admin
+    power["content"]["users"][admin.user_id] = 100
+    router.config_changed()
+    await router._reconcile()
+    if unavailable == "space":
+        await _finish_root_space_setup(router, lobby, space, monkeypatch)
+    if departed:
+        assert server.membership("!personal1:localhost", alice) == "leave"
+    assert server.state[space] == linked
 
 
 @pytest.mark.asyncio

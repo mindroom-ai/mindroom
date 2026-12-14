@@ -66,6 +66,7 @@ def test_matrix_space_defaults() -> None:
 
     assert config.matrix_space.enabled is True
     assert config.matrix_space.name == "MindRoom"
+    assert config.matrix_space.include_personal_rooms is False
 
 
 def test_matrix_space_yaml_null_uses_defaults(tmp_path) -> None:  # noqa: ANN001
@@ -191,7 +192,8 @@ def test_config_allows_colliding_room_key_when_space_disabled() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("child_cached", [True, False])
-async def test_add_room_to_space_is_idempotent_when_child_link_matches(child_cached: bool) -> None:
+@pytest.mark.parametrize("suggested", [True, False])
+async def test_add_room_to_space_is_idempotent_when_child_link_matches(child_cached: bool, suggested: bool) -> None:
     """Existing child links are verified against `m.space.child` state whether or not the cached space lists them."""
     client = AsyncMock()
     space = nio.MatrixRoom("!space:example.com", "@router:example.com")
@@ -199,7 +201,7 @@ async def test_add_room_to_space_is_idempotent_when_child_link_matches(child_cac
         space.children.add("!room:example.com")
     client.rooms = {"!space:example.com": space}
     client.room_get_state_event.return_value = nio.RoomGetStateEventResponse(
-        content={"via": ["example.com"], "suggested": True},
+        content={"via": ["example.com"], "suggested": suggested},
         event_type="m.space.child",
         state_key="!room:example.com",
         room_id="!space:example.com",
@@ -210,6 +212,7 @@ async def test_add_room_to_space_is_idempotent_when_child_link_matches(child_cac
         "!space:example.com",
         "!room:example.com",
         "example.com",
+        suggested=suggested,
     )
 
     assert result is True

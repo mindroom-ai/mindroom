@@ -164,6 +164,7 @@ class RoomSetup:
     reconcile_room_states: Callable[[], Awaitable[None]]
     publication_allowed: Callable[[], bool] = field(default=lambda: True)
     excluded_unmanaged_room_ids: Callable[[], Awaitable[set[str] | None]] | None = None
+    on_new_root_space: Callable[[], None] = field(default=lambda: None)
 
     async def setup(self, bots: list[AgentBot]) -> None:
         """Setup rooms and ensure all bots have correct memberships.
@@ -238,6 +239,8 @@ class RoomSetup:
         config = self.config_provider()
         if client is None or not config.matrix_space.enabled or not room_ids:
             return
+        include_personal = config.matrix_space.include_personal_rooms
+        previous_space_id = matrix_state_for_runtime(self.runtime_paths).space_room_id if include_personal else None
         root_space_id = await ensure_root_space(
             client,
             config,
@@ -245,6 +248,8 @@ class RoomSetup:
             room_ids,
             admin_user_ids=_root_space_admin_user_ids(config),
         )
+        if include_personal and root_space_id is not None and root_space_id != previous_space_id:
+            self.on_new_root_space()
         invite_user_ids = _root_space_user_ids_to_invite(config)
         if root_space_id is None or not invite_user_ids:
             return

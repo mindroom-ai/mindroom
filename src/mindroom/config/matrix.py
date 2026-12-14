@@ -108,6 +108,10 @@ class MatrixSpaceConfig(BaseModel):
         default="MindRoom",
         description="Display name for the root Matrix Space when enabled",
     )
+    include_personal_rooms: bool = Field(
+        default=False,
+        description="Link rooms created through personal_rooms in the root Space, exposing their IDs to Space members",
+    )
 
     @field_validator("name")
     @classmethod

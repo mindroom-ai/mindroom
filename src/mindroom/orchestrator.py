@@ -622,6 +622,7 @@ class _MultiAgentOrchestrator:
             reconcile_room_states=lambda: reconcile_held_room_states(self),
             publication_allowed=lambda: not self.response_admission_gate.closed,
             excluded_unmanaged_room_ids=self._reminders.dm_room_ids,
+            on_new_root_space=self._personal_room_root_space_ready,
         )
         self.config_reload = ConfigReloadLifecycle(
             runtime_paths=self.runtime_paths,
@@ -1339,6 +1340,10 @@ class _MultiAgentOrchestrator:
             for observer in self.agent_bots.values():
                 observer.personal_room_target_ready()
         self.turn_recovery.schedule()
+
+    def _personal_room_root_space_ready(self) -> None:
+        for bot in self.agent_bots.values():
+            bot.personal_room_root_space_ready()
 
     async def refresh_agent_reply_memberships(self) -> RefreshOutcome:
         """Refresh room-backed reply grants, each room read through the one synced bot that observes it."""

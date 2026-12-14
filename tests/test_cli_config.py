@@ -613,6 +613,8 @@ class TestConfigInit:
         assert "matrix_space:\n  enabled: true\n  name: MindRoom" in content
         assert OWNER_MATRIX_USER_ID_PLACEHOLDER in content
         config = yaml.safe_load(content)
+        assert config["matrix_space"]["include_personal_rooms"] is True
+        assert "personal_rooms" not in config
         assert config["administrators"] == [OWNER_MATRIX_USER_ID_PLACEHOLDER]
         assert config["room_defaults"]["invite_users"] == [OWNER_MATRIX_USER_ID_PLACEHOLDER]
         assert config["room_defaults"]["admins"] == [OWNER_MATRIX_USER_ID_PLACEHOLDER]
@@ -3250,7 +3252,9 @@ class TestRunFirstRunSetup:
         assert "API key" in result.output
         assert typed_key not in result.output
         assert config_path.is_file()
-        assert "provider: openai" in config_path.read_text(encoding="utf-8")
+        content = config_path.read_text(encoding="utf-8")
+        assert "provider: openai" in content
+        assert yaml.safe_load(content)["matrix_space"]["include_personal_rooms"] is True
         env_content = env_path.read_text(encoding="utf-8")
         assert f"OPENAI_API_KEY={typed_key}\n" in env_content
         assert "your-openai-key-here" not in env_content

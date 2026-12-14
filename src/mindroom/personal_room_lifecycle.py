@@ -111,7 +111,7 @@ class PersonalRoomLifecycle:
     is_steward: Callable[[str], bool]
     # The client that posts in a room for no agent; a retry names its first sender and gets that account or none.
     poster_client: Callable[[str, tuple[str | None, str] | None], nio.AsyncClient | None]
-    # The owner account's client while it runs, which backs the optional admin join.
+    # The owner account's client while it runs, for the optional admin join and root Space link.
     owner_client: Callable[[], nio.AsyncClient | None]
     # A live join and a reconciliation pass can both reach one user; only one may register the account.
     _provisioning: set[tuple[str, str]] = field(default_factory=set, init=False)
@@ -167,6 +167,11 @@ class PersonalRoomLifecycle:
 
     def target_ready(self) -> None:
         """Reconcile at once because a user's own agent has just finished its first sync."""
+        self._reconcile_now()
+
+    def root_space_ready(self) -> None:
+        """Revisit records that may have reconciled before room setup made the root Space available."""
+        self.config_changed()
         self._reconcile_now()
 
     def membership_changed(self, room_id: str, event_id: str) -> None:

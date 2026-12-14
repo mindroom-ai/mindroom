@@ -27,6 +27,7 @@ from mindroom.managed_room_notice import join_names
 from mindroom.matrix.avatar import set_room_avatar_from_file
 from mindroom.matrix.client_delivery import send_message_result
 from mindroom.matrix.client_room_admin import (
+    add_room_to_space,
     admin_join_room_user_failure,
     create_room,
     ensure_managed_room_power_levels,
@@ -45,7 +46,7 @@ from mindroom.matrix.personal_room_store import (
 )
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.room_power import privileged_creators, user_power_level
-from mindroom.matrix.state import resolve_room_aliases
+from mindroom.matrix.state import matrix_state_for_runtime, resolve_room_aliases
 from mindroom.matrix.state_failures import StateFailure, state_failure
 from mindroom.matrix_identifiers import managed_room_alias
 from mindroom.requester_identity import (
@@ -244,8 +245,8 @@ class PersonalRoomService:
     ) -> str | None:
         """Reconcile a currently eligible human from a room its steward observed through ``source_client``.
 
-        ``poster`` gives the account that sends the confirmation, and ``admin`` the one for the optional admin join;
-        the observing account does both where neither is given.
+        ``poster`` sends the confirmation, and ``admin`` handles the optional admin join and root Space link.
+        The observing account can confirm or admin-join, but only the owner account can link the room.
         """
         if await self._eligible_settings(user_id, source_room_id, source_client) is None:
             return None
@@ -291,9 +292,42 @@ class PersonalRoomService:
                 settings = self._require_current_settings(user_id, source_room_id)
                 if source_room_id == record.source_room_id:
                     await self._confirm(record, path, settings, poster or (lambda _sender: source_client))
+                # Run optional linking only after onboarding and notices finish.
+                await self._link_root_space(record, source_room_id, admin)
                 return record.room_id
         except _PolicyChangedError:
             return None
+
+    async def _link_root_space(
+        self,
+        record: PersonalRoomRecord,
+        source_room_id: str,
+        admin: nio.AsyncClient | None,
+    ) -> None:
+        def write_allowed() -> bool:
+            space = self.runtime.config.matrix_space
+            return (
+                space.enabled
+                and space.include_personal_rooms
+                and self._current_settings(record.user_id, source_room_id) is not None
+            )
+
+        if admin is None or not write_allowed():
+            return
+        assert record.room_id is not None
+        try:
+            space_id = matrix_state_for_runtime(self.runtime_paths).space_room_id
+            if space_id is not None:
+                await add_room_to_space(
+                    admin,
+                    space_id,
+                    record.room_id,
+                    runtime_matrix_domain(self.runtime_paths),
+                    suggested=False,
+                    write_allowed=write_allowed,
+                )
+        except Exception:
+            logger.warning("Failed to link personal room under root Space", room_id=record.room_id, exc_info=True)
 
     async def _reconcile_membership(
         self,
