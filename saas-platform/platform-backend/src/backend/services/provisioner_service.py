@@ -25,6 +25,7 @@ from uuid import UUID
 
 import anyio
 import httpx
+from cryptography.fernet import Fernet
 from fastapi import BackgroundTasks, HTTPException
 from supabase import PostgrestAPIError
 
@@ -263,6 +264,20 @@ def instance_platform_sso_secret(instance_id: str) -> str:
     return _stable_instance_secret("platform-sso", instance_id)
 
 
+def instance_google_oauth_relay_secret(instance_id: str) -> str:
+    """Derive a Google relay key from one tenant's SSO key without reusing the SSO key itself."""
+    digest = hmac.digest(
+        instance_platform_sso_secret(instance_id).encode(), b"mindroom.platform_google_oauth_relay.v1", "sha256"
+    )
+    return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+
+
+def google_oauth_relay_fernet() -> Fernet:
+    """Derive the platform-only key for sealing relay grants."""
+    digest = hmac.digest(_instance_secret_root().encode(), b"mindroom.platform_google_oauth_aead.v1", "sha256")
+    return Fernet(base64.urlsafe_b64encode(digest))
+
+
 def _instance_operator_api_key(instance_id: str) -> str:
     """Derive the per-instance key for operator API requests."""
     return _stable_instance_secret("operator-api-key", instance_id)
@@ -276,14 +291,18 @@ def _stable_instance_secret(purpose: str, instance_id: str) -> str:
     INSTANCE_CREDENTIALS_ENCRYPTION_SECRET silently invalidates every derived per-instance
     secret for existing tenants, including credential encryption, Matrix registration, dashboard SSO, and operator keys.
     """
-    root_secret = (INSTANCE_CREDENTIALS_ENCRYPTION_SECRET or PROVISIONER_API_KEY).strip()
-    if not root_secret:
-        msg = "INSTANCE_CREDENTIALS_ENCRYPTION_SECRET or PROVISIONER_API_KEY must be configured"
-        raise HTTPException(status_code=500, detail=msg)
     digest = hmac.digest(
-        root_secret.encode("utf-8"), f"mindroom.{purpose}.v1:{instance_id}".encode("utf-8"), hashlib.sha256
+        _instance_secret_root().encode(), f"mindroom.{purpose}.v1:{instance_id}".encode(), hashlib.sha256
     )
     return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+
+
+def _instance_secret_root() -> str:
+    root = (INSTANCE_CREDENTIALS_ENCRYPTION_SECRET or PROVISIONER_API_KEY).strip()
+    if not root:
+        msg = "INSTANCE_CREDENTIALS_ENCRYPTION_SECRET or PROVISIONER_API_KEY must be configured"
+        raise HTTPException(status_code=500, detail=msg)
+    return root
 
 
 def matrix_localpart_from_email(email: str) -> str:

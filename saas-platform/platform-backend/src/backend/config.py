@@ -105,6 +105,20 @@ INSTANCE_TRUSTED_UPSTREAM_JWT_EMAIL_CLAIM = os.getenv("INSTANCE_TRUSTED_UPSTREAM
 INSTANCE_TRUSTED_UPSTREAM_JWT_USER_ID_CLAIM = os.getenv("INSTANCE_TRUSTED_UPSTREAM_JWT_USER_ID_CLAIM", "")
 INSTANCE_TRUSTED_UPSTREAM_JWT_MATRIX_USER_ID_CLAIM = os.getenv("INSTANCE_TRUSTED_UPSTREAM_JWT_MATRIX_USER_ID_CLAIM", "")
 
+# The Web application's secret is held only by the platform backend.
+GOOGLE_OAUTH_CLIENT_ID = os.getenv("GOOGLE_OAUTH_CLIENT_ID", "").strip()
+GOOGLE_OAUTH_CLIENT_SECRET = _get_secret("GOOGLE_OAUTH_CLIENT_SECRET").strip()
+GOOGLE_OAUTH_ALLOWED_PROVIDERS = tuple(
+    dict.fromkeys(
+        part.strip()
+        for part in os.getenv(
+            "GOOGLE_OAUTH_ALLOWED_PROVIDERS",
+            "google_calendar,google_docs,google_sheets,google_tasks",
+        ).split(",")
+        if part.strip()
+    )
+)
+
 # First-party OIDC issuer that tenant homeservers use for Matrix SSO.
 MATRIX_OIDC_ENABLED = os.getenv("MATRIX_OIDC_ENABLED", "false").lower() in {"1", "true", "yes"}
 MATRIX_OIDC_ISSUER = os.getenv("MATRIX_OIDC_ISSUER", "")

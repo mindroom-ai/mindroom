@@ -33,6 +33,7 @@ from backend.routes import (
     accounts,
     admin,
     gdpr,
+    google_oauth,
     health,
     instances,
     matrix_oidc,
@@ -180,12 +181,16 @@ async def add_security_headers(
 app.state.limiter = limiter
 
 rate_logger = logging.getLogger("mindroom.ratelimit")
+_RELAY_PATH_PREFIX = f"{google_oauth.PREFIX}/"
 
 
 async def _logged_rate_limit_exceeded(request: Request, exc: RateLimitExceeded) -> StarletteResponse:  # type: ignore[override]
     client = request.client.host if request.client else "unknown"
     rate_logger.warning("429 Too Many Requests: path=%s client=%s", request.url.path, client)
-    return _rate_limit_exceeded_handler(request, exc)
+    response = _rate_limit_exceeded_handler(request, exc)
+    if request.url.path.startswith(_RELAY_PATH_PREFIX):
+        response.headers.update(google_oauth.NO_STORE)
+    return response
 
 
 app.add_exception_handler(RateLimitExceeded, _logged_rate_limit_exceeded)
@@ -288,6 +293,7 @@ app.include_router(accounts.router)
 app.include_router(subscriptions.router)
 app.include_router(instances.router)
 app.include_router(matrix_oidc.router)
+app.include_router(google_oauth.router)
 app.include_router(members.router)
 app.include_router(provisioner.router)
 app.include_router(admin.router)
@@ -297,6 +303,14 @@ app.include_router(sso.router)
 app.include_router(webhooks.router)
 app.include_router(gdpr.router)
 
+
+# Uvicorn passes the full path (including the raw Google code and state) in argument 3.
+def _drop_relay_access_logs(record: logging.LogRecord) -> bool:
+    args = record.args
+    return not (isinstance(args, tuple) and len(args) == 5 and str(args[2]).startswith(_RELAY_PATH_PREFIX))
+
+
+logging.getLogger("uvicorn.access").addFilter(_drop_relay_access_logs)
 
 if __name__ == "__main__":
     import uvicorn
