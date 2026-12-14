@@ -117,6 +117,32 @@ function UsdInput({
   );
 }
 
+function dashboardFallbackModels(models: Config["models"]): Config["models"] {
+  const entries = Object.entries(models);
+  const unnamed = entries.filter(
+    ([, model]) => model.extra_kwargs?.connection == null,
+  );
+  if (unnamed.length === entries.length) return models;
+
+  const codex = entries.filter(([, model]) =>
+    /^(openai[-_])?codex$/i.test(model.provider.trim()),
+  );
+  // Prices can apply through aliases. Keep this picker conservative and leave exact validation to Save.
+  if (!codex.some(([, model]) => model.pricing != null))
+    return Object.fromEntries(unnamed);
+  const codexNames = new Set(codex.map(([name]) => name));
+  function reachesCodex(name: string, seen = new Set<string>()): boolean {
+    if (codexNames.has(name)) return true;
+    if (seen.has(name)) return false;
+    seen.add(name);
+    return (
+      models[name]?.fallbacks?.some((next) => reachesCodex(next, seen)) ?? false
+    );
+  }
+
+  return Object.fromEntries(unnamed.filter(([name]) => !reachesCodex(name)));
+}
+
 function cheapestPricedModel(models: Config["models"]): string | undefined {
   const priced = Object.entries(models)
     .filter(([, model]) => model.pricing != null)
@@ -138,9 +164,19 @@ function SettingsCard({
   budgets: BudgetsConfig | null;
   updateConfigValue: (path: ConfigPath, value: unknown) => void;
 }) {
-  const modelOptions = Object.keys(config.models)
+  const fallbackId = useId();
+  const hintId = `${fallbackId}-hint`;
+  const eligible = dashboardFallbackModels(config.models);
+  const options = Object.keys(eligible)
     .sort()
-    .map((name) => ({ value: name, label: name }));
+    .map((value) => ({ value, label: value }));
+  const defaultFallback = cheapestPricedModel(eligible);
+  const current = budgets?.fallback_model;
+  const retained =
+    current != null && !options.some(({ value }) => value === current)
+      ? { value: current, label: `${current} (current)`, disabled: true }
+      : undefined;
+  const limitedOptions = options.length < Object.keys(config.models).length;
   return (
     <Card>
       <CardHeader>
@@ -154,17 +190,20 @@ function SettingsCard({
       <CardContent className="space-y-4">
         {budgets == null ? (
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <p className="text-sm text-muted-foreground">
-              Budgets are off, so every user can use every model.
+            <p id={hintId} className="text-sm text-muted-foreground">
+              {defaultFallback === undefined
+                ? "No eligible fallback models. Add an API model without Codex fallbacks to turn on budgets here."
+                : "Budgets are off, so every user can use every model."}
             </p>
             <Button
               type="button"
+              aria-describedby={hintId}
               onClick={() =>
                 updateConfigValue(["budgets"], {
-                  fallback_model: cheapestPricedModel(config.models),
+                  fallback_model: defaultFallback,
                 })
               }
-              disabled={Object.keys(config.models).length === 0}
+              disabled={defaultFallback === undefined}
             >
               Turn on budgets
             </Button>
@@ -186,18 +225,29 @@ function SettingsCard({
                   Leave blank to cap only users with a cap of their own.
                 </span>
               </label>
-              <div className="space-y-1.5 text-sm font-medium">
-                <span>Fallback model</span>
+              <div className="min-w-0 space-y-1.5 text-sm font-medium">
+                <label htmlFor={fallbackId}>Fallback model</label>
                 <NativeSelect
+                  id={fallbackId}
                   label="Fallback model"
+                  aria-describedby={hintId}
                   value={budgets.fallback_model}
-                  options={modelOptions}
+                  options={retained ? [retained, ...options] : options}
+                  disabled={options.length === 0}
                   onChange={(value) =>
                     updateConfigValue(["budgets", "fallback_model"], value)
                   }
                 />
-                <span className="block text-xs font-normal text-muted-foreground">
-                  Pick the cheapest model that is good enough to keep working.
+                <span
+                  id={hintId}
+                  className="block text-xs font-normal text-muted-foreground"
+                >
+                  {options.length === 0 && "No alternatives in this picker. "}
+                  {limitedOptions &&
+                    "Codex connections are restricted for budget fallback. "}
+                  {retained || limitedOptions
+                    ? "For advanced fallbacks, edit YAML."
+                    : "Pick the cheapest model that is good enough to keep working."}
                 </span>
               </div>
             </div>
