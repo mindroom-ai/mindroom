@@ -1330,6 +1330,91 @@ async def test_unmentioned_reply_in_multi_human_thread_does_not_supersede_replay
 
 
 @pytest.mark.asyncio
+async def test_thread_reply_does_not_discard_coalesced_room_root_media(tmp_path: Path) -> None:
+    """A reply under the caption cannot recover an image posted separately at room scope."""
+    config = _single_agent_config(tmp_path, "thread")
+    harness = _build_harness(config, tmp_path, debounce_seconds=30)
+    room = _room_with_members(config, "general")
+    mention = {"user_ids": [_entity_user_id(config, "general")]}
+    image = _image_event(event_id="$image:localhost")
+    caption = _text_event("What's in this picture?", event_id=_THREAD_ROOT, origin_server_ts=2_000_000)
+    reply = _text_event(
+        "Look at the foreground",
+        event_id="$reply:localhost",
+        thread_id=_THREAD_ROOT,
+        origin_server_ts=3_000_000,
+    )
+    caption.source["content"]["m.mentions"] = reply.source["content"]["m.mentions"] = mention
+    image.source["content"][constants.SUBMISSION_CONTENT_KEY] = {"id": "image-caption", "more": True}
+    caption.source["content"][constants.SUBMISSION_CONTENT_KEY] = {"id": "image-caption", "more": False}
+    for event, kind in ((image, EventKind.MEDIA), (caption, EventKind.MESSAGE), (reply, EventKind.MESSAGE)):
+        await harness.journal_principal.admit(_inbound_event(room.room_id, event, kind, EventClass.ACTIONABLE))
+
+    try:
+        with turn_dispatch_recovery_scope(active=True):
+            assert await harness.ingress.handle_media_event(room, image) is TurnDispatchOutcome.DEFERRED
+            await harness.deliver(room, caption)
+            [batch] = harness.gate_batches
+            assert batch.coalescing_key.thread_id is None
+            assert batch.handled_turn.source_event_ids == (image.event_id, caption.event_id)
+            await harness.deliver(room, reply)
+        assert [request.reply_to_event_id for request in harness.runner.requests] == [caption.event_id, reply.event_id]
+        preparation = harness.runner.requests[0].payload_preparation
+        assert preparation is not None
+        assert [event.event_id for event in preparation.payload_inputs.media_events] == [image.event_id]
+        assert harness.ignored_dispatch_sources == []
+    finally:
+        await harness.journal_store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("history_degraded", [False, True], ids=["visible-history", "journal-fallback"])
+async def test_addressed_successor_keeps_opening_request_in_mentions_room(
+    tmp_path: Path,
+    history_degraded: bool,
+) -> None:
+    """An addressed reply can replace the root, but an unmentioned follow-up cannot replace that reply."""
+    config = _single_agent_config(tmp_path, "thread")
+    config.rooms[_ROOM_ID] = RoomConfig(reply_mode="mentions")
+    harness = _build_harness(config, tmp_path)
+    room = _room_with_members(config, "general")
+    mention = {"user_ids": [_entity_user_id(config, "general")]}
+    root = _text_event("Can you help?", event_id=_THREAD_ROOT)
+    reply = _text_event("Inspect the build", event_id="$reply", thread_id=_THREAD_ROOT, origin_server_ts=2_000_000)
+    follow_up = _text_event("It failed", event_id="$follow-up", thread_id=_THREAD_ROOT, origin_server_ts=3_000_000)
+    root.source["content"]["m.mentions"] = reply.source["content"]["m.mentions"] = mention
+    events = (root, reply, follow_up)
+    for event in events:
+        await harness.journal_principal.admit(
+            _inbound_event(room.room_id, event, EventKind.MESSAGE, EventClass.ACTIONABLE),
+        )
+    if history_degraded:
+        _serve_degraded_history(harness)
+    else:
+        _serve_conversation(
+            harness,
+            [
+                make_visible_message(
+                    sender=event.sender,
+                    event_id=event.event_id,
+                    timestamp=event.server_timestamp,
+                    content=event.source["content"],
+                )
+                for event in events
+            ],
+        )
+
+    try:
+        with turn_dispatch_recovery_scope(active=True), capture_logs() as logs:
+            for event in events:
+                await harness.deliver(room, event)
+        assert [request.reply_to_event_id for request in harness.runner.requests] == [reply.event_id]
+        assert _skip_logs(logs) == [(root.event_id, _THREAD_ROOT)]
+    finally:
+        await harness.journal_store.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("shutdown", [False, True], ids=["fifo", "process-shutdown"])
 async def test_room_root_hands_off_while_its_thread_lock_is_busy(
     tmp_path: Path,
