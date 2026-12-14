@@ -221,6 +221,8 @@ class WorkflowEngine:
         self._runs: dict[str, _RunState] = {}
         # Tasks that admit calls: they outlive their requests, and a run's end waits for them, not stops them.
         self._admissions: set[asyncio.Task[Any]] = set()
+        # Shutdown drains an expiry already in progress, but cancels the watcher's sleeps between attempts.
+        self._expiring: set[asyncio.Task[Any]] = set()
         # One per run with a waiter or a launch in progress: `wait` sleeps on it, and a launch holds its lock.
         self._conditions: WeakValueDictionary[str, asyncio.Condition] = WeakValueDictionary()
         self._node_events: WeakValueDictionary[tuple[str, str], asyncio.Event] = WeakValueDictionary()
@@ -1271,6 +1273,8 @@ class WorkflowEngine:
 
     async def watch_time(self, run_id: str, epoch: int, hours: float) -> None:
         """Save the working time the attempt that began with *epoch* uses, and stop it when none is left."""
+        task = asyncio.current_task()
+        assert task is not None
         initial_backoff = backoff = min(RECHECK_SECONDS, _CHARGE_SECONDS)
         left: float | None = None
         while not self.closed:
@@ -1304,10 +1308,14 @@ class WorkflowEngine:
                 if left > 0:
                     await asyncio.sleep(min(_CHARGE_SECONDS, left))
                     continue
-                # An attempt that had ended already is judged as the pass judges it, before the run is stopped.
-                await self.settle(run, replay=True)
-                msg = OUT_OF_TIME.format(hours=hours)
-                await self.cancel(run_id, reason=msg, state=WorkflowRunState.INTERRUPTED, epoch=epoch)
+                self._expiring.add(task)
+                try:
+                    # An attempt that had ended already is judged as the pass judges it, before the run is stopped.
+                    await self.settle(run, replay=True)
+                    msg = OUT_OF_TIME.format(hours=hours)
+                    await self.cancel(run_id, reason=msg, state=WorkflowRunState.INTERRUPTED, epoch=epoch)
+                finally:
+                    self._expiring.discard(task)
                 break
             except Exception as exc:
                 if self.closed or isinstance(exc, (SupersededAttemptError, WorkflowRunNotFoundError)):
@@ -1597,12 +1605,14 @@ class WorkflowEngine:
         """Stop the engine's own tasks and start no more; what was starting or unsettled stays for the next start."""
         self.closed = True
         tasks = [*self._admissions, *(task for st in self._runs.values() for task in st.tasks)]
-        holders = [st.worker_resources for st in self._runs.values() if st.worker_resources is not None]
         self._admissions.clear()
-        self._runs.clear()
         for task in tasks:
-            task.cancel()
+            if task not in self._expiring:
+                task.cancel()
+        # Preserve the stop intent and resources until an in-flight expiry has committed or failed.
         await asyncio.gather(*tasks, return_exceptions=True)
+        holders = [st.worker_resources for st in self._runs.values() if st.worker_resources is not None]
+        self._runs.clear()
         for run_id in tuple(self._budgets.bindings):
             self.unbind_run_budget(run_id)
         for holder in holders:

@@ -842,6 +842,36 @@ async def test_working_time_expiry_retries_after_sqlite_lock(
 
 
 @pytest.mark.asyncio
+async def test_shutdown_waits_for_working_time_expiry_to_be_saved(
+    timed: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Once expiry has stopped the script, shutdown must not leave the workflow running at zero."""
+    reconciling = threading.Event()
+    reconcile = timed.engine._stop_and_reconcile
+
+    async def mark_reconciliation(run: WorkflowRun, *, ended: bool) -> WorkflowRun:
+        reconciling.set()
+        return await reconcile(run, ended=ended)
+
+    monkeypatch.setattr(timed.engine, "_stop_and_reconcile", mark_reconciliation)
+    read = HeldWrite(timed.store, "get_run", monkeypatch, when=lambda _run_id: reconciling.is_set())
+    timed.now += 3600
+    await read.reached()
+    try:
+        assert timed.attempt.state is ScriptRunState.CANCELLED
+        closing = asyncio.create_task(timed.engine.close())
+        await timed.until(lambda: timed.engine.closed)
+        assert not closing.done()
+    finally:
+        await read.release()
+    await closing
+
+    run = timed.store.get_run(timed.run_id)
+    assert (run.state, run.error, run.runtime_seconds_left) == (WorkflowRunState.INTERRUPTED, _OUT_OF_TIME, 0)
+
+
+@pytest.mark.asyncio
 async def test_working_time_does_not_count_while_waiting(timed: WorkflowStack) -> None:
     """Eighty hours of waiting for a person use none of the run's hour."""
     set_run(timed.store, timed.run_id, state=WorkflowRunState.WAITING)
