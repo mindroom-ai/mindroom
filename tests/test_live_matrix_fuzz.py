@@ -897,6 +897,21 @@ def test_fuzz_cli_keeps_its_default_thread_count(monkeypatch: pytest.MonkeyPatch
     assert scenario.thread_count == 45
 
 
+def test_seed_42_journal_gate_keeps_its_workload(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin the gate's generated trace, including appended redaction cleanup probes."""
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["fuzz_live_matrix.py", "--seed", "42", "--steps", "200", "--threads", "45", "--restart-interval", "5"],
+    )
+    scenario = fuzz_live_matrix._scenario_from_args(fuzz_live_matrix._parse_args())
+    kinds = [operation.kind for batch in scenario.batches for operation in batch]
+
+    assert len(scenario.batches) == 27
+    assert len(kinds) == 239
+    assert kinds.count(LiveOperationKind.RESTART_MINDROOM) == 12
+    assert kinds.count(LiveOperationKind.CRASH_MINDROOM) == 12
+
 def _stream_original(event_id: str, source_id: str, timestamp: int, status: str) -> dict[str, Any]:
     """Build one literal canonical Matrix response original."""
     return {
@@ -3348,17 +3363,17 @@ async def test_fuzz_interruption_requires_held_request_and_exact_pending_source(
 
 
 @pytest.mark.parametrize(
-    ("return_code", "reaches_boot"),
+    ("return_code", "killed"),
     [
         pytest.param(-9, True, id="direct-sigkill"),
         pytest.param(0, False, id="clean-exit"),
         pytest.param(137, False, id="wrapper-sigkill"),
     ],
 )
-def test_crash_requires_sigkill_exit_before_boot(
+def test_hard_kill_requires_sigkill_exit_status(
     monkeypatch: pytest.MonkeyPatch,
     return_code: int,
-    reaches_boot: bool,
+    killed: bool,
 ) -> None:
     """Only a proven managed SIGKILL, not a drain or other exit, qualifies as a crash."""
 
@@ -3376,25 +3391,18 @@ def test_crash_requires_sigkill_exit_before_boot(
 
     stack = ManagedTuwunelStack()
     signals: list[tuple[int, int]] = []
-    started: list[int] = []
-    orderly_stops: list[int] = []
     try:
         stack._mindroom_process = cast("Any", Process())
         monkeypatch.setattr(os, "killpg", lambda pid, signum: signals.append((pid, signum)))
-        monkeypatch.setattr(stack, "_start_mindroom", lambda: started.append(1))
-        monkeypatch.setattr(stack, "stop_mindroom", lambda **_kwargs: bool(orderly_stops.append(1)))
 
-        if reaches_boot:
-            stack.crash_mindroom(timeout=7)
-            assert started == [1]
+        if killed:
+            stack._hard_kill(timeout=7)
             assert stack._mindroom_process is None
         else:
             with pytest.raises(RuntimeError, match=f"hard kill exited with status {return_code}"):
-                stack.crash_mindroom(timeout=7)
-            assert started == []
+                stack._hard_kill(timeout=7)
 
         assert signals == [(10, signal.SIGKILL)]
-        assert orderly_stops == []
     finally:
         stack._mindroom_process = None
         stack.close()

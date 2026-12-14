@@ -140,7 +140,7 @@ No router message ever resumes interrupted work: replay continues an interrupted
 `dropped_interrupted_regenerations` counts replies left on a regeneration a restart cut short, whose edit MindRoom then declined because a later message followed.
 
 If even one scheduled interruption cannot prove this hold and exact pending admission, the run fails rather than counting an idle or unrelated restart as coverage.
-`restarts`, `crashes`, and `interruptions_with_work_outstanding` are all in the result JSON, and the third must equal the sum of the first two.
+`interruptions_with_work_outstanding` is the sum of `restarts` and `crashes` in the result JSON; both are counted only after the interruption is proven.
 `restart_drain_incomplete` counts the production `runtime_drain_incomplete_with_durable_dispatch_recovery` marker over the whole run.
 It is reported rather than gated: a graceful restart taken mid-turn is allowed to hand unfinished work to durable recovery, and that the work still comes back is what the reply oracle checks.
 
@@ -212,7 +212,8 @@ The harness derives its deadlines from the outstanding work and measured latency
   Forced kills, unexpected exit status, and missing orderly shutdown evidence still fail the run.
 
 When a wait does fail, the harness reads the run's own `mindroom_data/tracking/event_journal.db` and reports where each missing reply's source event actually stopped: `not_admitted`, `admitted_never_dispatched`, `dispatched_never_sent`, `settled_without_reply`, or `matrix_acknowledged`.
-An ACK names a delivery Matrix accepted, not an observation by the harness. The live reply index separately reports when it saw no exact reply or when a previously observed reply ID was removed, including the redaction event and sender when available.
+An ACK names a delivery Matrix accepted, not an observation by the harness.
+The live reply index separately reports when it saw no exact reply or when a previously observed reply ID was removed, including the redaction event and sender when available.
 Neither an ACK nor a removed reply satisfies the exact reply requirement.
 The report also names the per-room pending depth and the event at the head of the blocked lane.
 
