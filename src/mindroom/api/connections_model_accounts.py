@@ -120,9 +120,8 @@ async def model_accounts(owner: _CurrentOwner) -> ModelAccountsResponse:
 @router.get("/codex/usage")
 async def model_account_usage(owner: _CurrentOwner) -> list[CodexConnectionUsage]:
     """List private consumption for configured slots without probing the provider."""
-    return await asyncio.to_thread(
-        read_codex_connection_usage, owner.config, owner.paths, owner.user_id, _models(owner.config)
-    )
+    slots = _models(owner.config)
+    return await asyncio.to_thread(read_codex_connection_usage, owner.config, owner.paths, owner.user_id, slots)
 
 
 def _configured(request: Request, owner: _Owner, connection: str | None) -> bool:

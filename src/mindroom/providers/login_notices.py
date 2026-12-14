@@ -61,7 +61,10 @@ def disconnected_notice_sent(storage_root: Path, user_id: str, provider: str, co
 
 
 def mark_disconnected_notice_sent(
-    storage_root: Path, user_id: str, provider: str, connection: str | None = None
+    storage_root: Path,
+    user_id: str,
+    provider: str,
+    connection: str | None = None,
 ) -> None:
     """Suppress more notices for this account after a successful send."""
     _notified.add((storage_root.resolve(), user_id, provider, connection))

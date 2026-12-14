@@ -347,22 +347,25 @@ async def test_disconnect_removes_an_unreadable_login(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("slot", [None, "work"])
 async def test_connect_replaces_unreadable_plaintext_with_encrypted_login(
     portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
     device_auth: tuple[asyncio.Event, list[httpx.AsyncClient]],
+    slot: str | None,
 ) -> None:
     paths, headers = portal
     root = paths.storage_root
-    publish_api_payload(main.app, {"models": {"default": _CODEX}})
-    home = user_codex_home(root, _ALICE)
+    publish_api_payload(main.app, {"models": {"default": _CODEX if slot is None else _named(slot)}})
+    home = user_codex_home(root, _ALICE, slot)
+    endpoint = f"{_PATH}/codex/{slot}/connect" if slot else f"{_PATH}/codex/connect"
     write_codex_auth(home, {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 4102444800})}})
-    mark_disconnected_notice_sent(root, _ALICE, "codex")
+    mark_disconnected_notice_sent(root, _ALICE, "codex", slot)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=_ORIGIN) as client:
         try:
             status = await client.get(_PATH, headers=headers["alice"])
             assert status.status_code == 200
             assert not status.json()["accounts"][0]["connected"]
-            started = await client.post(f"{_PATH}/codex/connect", headers=headers["alice"], json={})
+            started = await client.post(endpoint, headers=headers["alice"], json={})
             assert started.status_code == 200
             device_auth[0].set()
             async with asyncio.timeout(5):
@@ -380,12 +383,13 @@ async def test_connect_replaces_unreadable_plaintext_with_encrypted_login(
             assert published.startswith(b"MINDROOM-CREDENTIALS-V1\n")
             assert b"new-access" not in published
             assert b"new-refresh" not in published
-            assert not disconnected_notice_sent(root, _ALICE, "codex")
+            assert not disconnected_notice_sent(root, _ALICE, "codex", slot)
         finally:
             await CODEX_LOGINS.close_all()
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("slot", [None, "work"])
 @pytest.mark.parametrize(
     ("failure", "rejected"),
     [
@@ -402,18 +406,19 @@ async def test_portal_distinguishes_rejected_login_from_refresh_outage(
     monkeypatch: pytest.MonkeyPatch,
     failure: httpx.Response | type[httpx.HTTPError],
     rejected: bool,
+    slot: str | None,
 ) -> None:
     paths, headers = portal
     config = Config.model_validate(
         {
             "models": {
-                "default": {**_CODEX, "fallbacks": ["backup"]},
+                "default": {**(_CODEX if slot is None else _named(slot)), "fallbacks": ["backup"]},
                 "backup": {"provider": "synthetic", "id": "backup", "extra_kwargs": {"chars_per_second": 0}},
             },
         },
     )
     publish_api_payload(main.app, config.model_dump(mode="json"))
-    home = user_codex_home(paths.storage_root, _ALICE)
+    home = user_codex_home(paths.storage_root, _ALICE, slot)
     write_codex_auth(
         home,
         {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 1}), "refresh_token": "saved"}},

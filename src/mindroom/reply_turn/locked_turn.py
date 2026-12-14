@@ -720,7 +720,10 @@ class LockedTurns:
             config, paths = self.deps.runtime.config, self.deps.runtime_paths
             requester = canonical_human_requester_id(request.user_id, config, paths)
             if requester is None or disconnected_notice_sent(
-                paths.storage_root, requester, notice.provider, notice.connection
+                paths.storage_root,
+                requester,
+                notice.provider,
+                notice.connection,
             ):
                 return
             label, _ = model_error_labels(model_payload(config, notice.fallback_model))

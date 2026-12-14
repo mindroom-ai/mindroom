@@ -67,11 +67,11 @@ def _codex_calls(
 
 
 def _limits(
-    paths: RuntimePaths, user_id: str, connection: str | None, now: datetime
-) -> tuple[
-    tuple[PassiveWindow, ...],
-    str | None,
-]:
+    paths: RuntimePaths,
+    user_id: str,
+    connection: str | None,
+    now: datetime,
+) -> tuple[tuple[PassiveWindow, ...], str | None]:
     home = user_codex_home(paths.storage_root, user_id, connection)
     manager = get_runtime_credentials_manager(paths)
     if not codex_login_status(codex_home=home, credentials_manager=manager).signed_in:

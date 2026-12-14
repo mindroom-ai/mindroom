@@ -254,9 +254,8 @@ class _CodexLoginManager:
         can_publish: Callable[[], bool] | None = None,
     ) -> CodexLoginChallenge:
         """Start or reuse a personal device sign-in."""
-        return await self._start_login(
-            runtime_paths, _owner(runtime_paths, user_id, connection), can_publish=can_publish
-        )
+        owner = _owner(runtime_paths, user_id, connection)
+        return await self._start_login(runtime_paths, owner, can_publish=can_publish)
 
     async def start_shared_login(
         self,
