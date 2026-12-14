@@ -115,6 +115,7 @@ from mindroom.response_sources import Owned
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY, MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.session_storage.schema import quote_identifier
 from mindroom.session_storage.types import ConversationSession
+from mindroom.thread_models import set_thread_model_override
 from mindroom.thread_tags import RESOLVED_THREAD_TAG, THREAD_TAGS_EVENT_TYPE
 from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_jobs.runtime import BackgroundOutcome
@@ -330,7 +331,7 @@ class _Environment:
             key = warm_frame_key(store.identity_key, scope, _SESSION)
             remember_fork_frame(key, request)
             if completed:
-                remember_answer_frame(key, run.run_id, request, reply, self.warm_owner, ())
+                remember_answer_frame(key, run.run_id, request, reply, self.warm_owner, ("default", ()))
                 complete_warm_answer(key, run)
         return store
 
@@ -1853,7 +1854,7 @@ def _enable_keep_warm(
     case.model.capabilities = Capabilities(
         prompt_cache=EXTENDED_PROMPT_CACHE,
         prompt_cache_prewarm=True,
-        prompt_cache_credential_version=(),
+        prompt_cache_credential_version=("default", ()),
     )
     model = pipeline_provider(case.model)
     install_model_providers(case.monkeypatch, {"default": model})
@@ -2098,7 +2099,7 @@ async def test_keep_warm_resolves_held_updates_before_slicing_the_answer(
     run.messages[-1].meta = completed.message.meta
     assert store.save_interrupted_record(session, run) == "written"
     key = warm_frame_key(store.identity_key, HistoryScope("agent", "agent"), _SESSION)
-    remember_answer_frame(key, run.run_id, changed, run.messages[-1], case.warm_owner, ())
+    remember_answer_frame(key, run.run_id, changed, run.messages[-1], case.warm_owner, ("default", ()))
     complete_warm_answer(key, run)
     sent_prefix = case.model.requests[-1].messages
     assert len(sent_prefix) == 3  # held system, ordinary user message, appended system update
@@ -2503,7 +2504,7 @@ async def test_replaced_bot_cannot_spend_or_project_warmth(idle_compaction_env: 
     case.model.capabilities = Capabilities(
         prompt_cache=EXTENDED_PROMPT_CACHE,
         prompt_cache_prewarm=True,
-        prompt_cache_credential_version=(),
+        prompt_cache_credential_version=("default", ()),
     )
     orchestrator = _MultiAgentOrchestrator(case.paths, config=case.config)
     bot = _managed_bot(orchestrator, case)
@@ -2566,7 +2567,7 @@ async def test_plugin_only_reload_fences_warm_answers(idle_compaction_env: _Envi
     case.model.capabilities = Capabilities(
         prompt_cache=EXTENDED_PROMPT_CACHE,
         prompt_cache_prewarm=True,
-        prompt_cache_credential_version=(),
+        prompt_cache_credential_version=("default", ()),
     )
     orchestrator = _MultiAgentOrchestrator(case.paths, config=case.config)
     orchestrator.running = True
@@ -2603,7 +2604,9 @@ async def test_plugin_only_reload_fences_warm_answers(idle_compaction_env: _Envi
 @pytest.mark.parametrize("scope", ["defaults", "agents", "teams"])
 @pytest.mark.parametrize("change", ["idle-only", "non-idle-null"])
 def test_config_publication_preserves_only_idle_tuning(
-    idle_compaction_env: _Environment, scope: str, change: str,
+    idle_compaction_env: _Environment,
+    scope: str,
+    change: str,
 ) -> None:
     """Only idle fields may change without revoking completed leases, including authored nulls."""
     case = idle_compaction_env
@@ -2633,7 +2636,7 @@ def test_config_publication_preserves_only_idle_tuning(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "change",
-    [None, "tools", "opt-out", "restart", "model:default", "anthropic", "ANTHROPIC_API_KEY"],
+    [None, "tools", "opt-out", "restart", "model:default", "anthropic", "ANTHROPIC_API_KEY", "alias"],
 )
 async def test_real_turn_keeps_its_claude_wire_prefix_for_the_next_turn(  # noqa: PLR0915 - three observed requests
     idle_compaction_env: _Environment,
@@ -2657,7 +2660,10 @@ async def test_real_turn_keeps_its_claude_wire_prefix_for_the_next_turn(  # noqa
     credentials = get_runtime_shared_credentials_manager(case.paths)
     rotation = change if change in {"model:default", "anthropic", "ANTHROPIC_API_KEY"} else None
     service = rotation or "ANTHROPIC_API_KEY"
-    credentials.save_credentials(service, {"api_key": "test-account-a"})
+    if change == "alias":
+        entry.api_key = "test-account-a"
+    else:
+        credentials.save_credentials(service, {"api_key": "test-account-a"})
 
     def first_turn(request: SentRequest) -> httpx.Response:
         assert request.headers["x-api-key"] == "test-account-a"
@@ -2675,6 +2681,8 @@ async def test_real_turn_keeps_its_claude_wire_prefix_for_the_next_turn(  # noqa
     monkeypatch.setattr(provider_registry, "build_model_provider", build_model_provider)
     entry.id = "claude-sonnet-4-6"
     entry.context_window = 100_000
+    if change == "alias":
+        case.config.models["other"] = entry.model_copy(update={"api_key": "test-account-b"})
     turn = make_turn_context("agent", session_id=_SESSION, room_id=_ROOM, thread_id=_THREAD, requester_id=_REQUESTER)
     bot = _managed_bot(_MultiAgentOrchestrator(case.paths, config=case.config), case)
     runtime = bot.tool_runtime_support.build_turn_context(
@@ -2699,6 +2707,14 @@ async def test_real_turn_keeps_its_claude_wire_prefix_for_the_next_turn(  # noqa
         case.config.defaults.prompt_cache_keep_warm = PromptCacheKeepWarmConfig(enabled=False)
     elif change == "restart":
         _clear_fork_frames()
+    elif change == "alias":
+        set_thread_model_override(
+            case.paths,
+            thread_id=_THREAD,
+            model_name="other",
+            entity_names=["agent"],
+            config=case.config,
+        )
     if change is not None:
         await case.service.sync(case.config)
     case.now += 3180

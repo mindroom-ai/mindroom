@@ -36,7 +36,7 @@ from mindroom.llm.prompt_cache import (
     ELASTIC_PROMPT_CACHE,
     FIXED_5M_PROMPT_CACHE,
 )
-from mindroom.llm.provider import ModelRequest, RequestOverrides, ToolSpec, TurnCompleted
+from mindroom.llm.provider import ModelRequest, RequestOverrides, ToolSpec, TurnCompleted, UsageReported
 from mindroom.llm.request_identity import v2_digest
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
@@ -143,7 +143,7 @@ def _confirm_test_refresh(
 ) -> WarmFrameKey:
     frame = warm_frame_key(key[0], HistoryScope("agent", key[1]), key[2])
     run = RunRecord(run_id="run", status=RunStatus.completed, messages=[answer])
-    remember_answer_frame(frame, run.run_id, ModelRequest(messages=()), answer, owner, ())
+    remember_answer_frame(frame, run.run_id, ModelRequest(messages=()), answer, owner, ("default", ()))
     complete_warm_answer(frame, run)
     lease = lookup_warm_lease(frame, answer)
     assert lease is not None
@@ -323,7 +323,7 @@ def test_claude_prewarm_is_a_narrow_capability(tmp_path: Path, route: str, kwarg
     assert not route_provider(route, tmp_path, Wire(), extra_kwargs=kwargs).capabilities.prompt_cache_prewarm
 
 
-@pytest.mark.parametrize("finish_reason", ["length", "error"])
+@pytest.mark.parametrize("finish_reason", ["length", "error", "list-content"])
 @pytest.mark.parametrize("ttl", [None, "5m"])
 @pytest.mark.asyncio
 async def test_openrouter_prewarm_parses_nonstreaming_completion(
@@ -335,6 +335,7 @@ async def test_openrouter_prewarm_parses_nonstreaming_completion(
     """Preserve provider prefs and reasoning; a zero-limit finish is not a warning, an error still is."""
     hide_provider_environment(monkeypatch)
     model = "anthropic/claude-sonnet-5.5"
+    content = [{"type": "text", "text": "Unexpected"}] if finish_reason == "list-content" else None
     wire = Wire(
         httpx.Response(
             200,
@@ -345,7 +346,11 @@ async def test_openrouter_prewarm_parses_nonstreaming_completion(
                 "provider": "Anthropic",
                 "created": 1,
                 "choices": [
-                    {"index": 0, "finish_reason": finish_reason, "message": {"role": "assistant", "content": None}},
+                    {
+                        "index": 0,
+                        "finish_reason": "length" if finish_reason == "list-content" else finish_reason,
+                        "message": {"role": "assistant", "content": content},
+                    },
                 ],
                 "usage": {
                     "prompt_tokens": 60005,
@@ -392,9 +397,14 @@ async def test_openrouter_prewarm_parses_nonstreaming_completion(
         ),
     )
     with capture_logs() as logs:
-        if finish_reason == "error":
+        if finish_reason != "length":
+            reports = []
             with pytest.raises(ProviderError, match="finish_reason=error"):
-                _ = [event async for event in provider.stream(prewarm)]
+                async for event in provider.stream(prewarm):
+                    reports.append(event)
+            (report,) = reports
+            assert isinstance(report, UsageReported)
+            assert report.usage.tokens.cache_read_tokens == 60_000
         else:
             events = [event async for event in provider.stream(prewarm)]
             assert isinstance(completed := events[-1], TurnCompleted)
@@ -402,7 +412,7 @@ async def test_openrouter_prewarm_parses_nonstreaming_completion(
                 "output_limit",
                 60_000,
             )
-    assert any(log["event"] == "chat_abnormal_finish" for log in logs) == (finish_reason == "error")
+    assert any(log["event"] == "chat_abnormal_finish" for log in logs) == (finish_reason != "length")
     if finish_reason == "length":
         assert any(log["event"] == "LLM usage" and log.get("served_provider") == "Anthropic" for log in logs)
     assert len(wire.requests) == 1
@@ -504,6 +514,9 @@ def test_session_warmth_cannot_cross_model_or_private_requester(
     assert idle(key("@alice:example.org", "gateway")) == 99
     assert model_identity(models["default"]) == model_identity(models["messages_gateway"])
     assert idle(key("@alice:example.org", "messages_gateway")) == 99
+    models["default"].api_key = "test-account-b"
+    assert key("@alice:example.org", "default") is None
+    models["default"].api_key = None
     models["default"].extra_kwargs = {"request_params": {"extra_headers": {"x-workspace": "alternate"}}}
     assert idle(key("@alice:example.org", "default")) == 99
 

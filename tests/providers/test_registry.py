@@ -1013,7 +1013,6 @@ async def test_a_blank_openai_compatible_key_never_falls_back_to_the_shared_one(
     assert wire.requests == []
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("service", ["model:target", "openrouter", "OPENROUTER_API_KEY"])
 def test_paid_cache_credential_version_tracks_openrouter_dashboard_sources(
     runtime_paths: RuntimePaths,
@@ -1053,6 +1052,7 @@ def test_paid_cache_credential_version_tracks_openrouter_dashboard_sources(
     assert build_model_provider(config, runtime_paths, "target").capabilities.prompt_cache_credential_version is None
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("shared_key_in", ["credentials", "environment"])
 async def test_an_azure_model_with_an_ad_token_never_sends_the_shared_key(
     runtime_paths: RuntimePaths,

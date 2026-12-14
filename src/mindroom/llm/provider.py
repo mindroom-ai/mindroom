@@ -48,8 +48,8 @@ class ModelIdentity:
     endpoint: str | None = None
 
 
-# Non-secret dashboard file metadata in service precedence order; () denotes an absent file.
-type CacheCredentialVersion = tuple[tuple[int, ...], ...]
+# Configured model alias and non-secret dashboard file metadata; () denotes an absent file.
+type CacheCredentialVersion = tuple[str, tuple[tuple[int, ...], ...]]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -85,7 +85,7 @@ class Capabilities:
     replay_reset_scope: str | None = None
     prompt_cache: PromptCachePolicy | None = FIXED_5M_PROMPT_CACHE
     prompt_cache_prewarm: bool = False
-    prompt_cache_credential_version: CacheCredentialVersion | None = field(default=None, repr=False)
+    prompt_cache_credential_version: CacheCredentialVersion | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

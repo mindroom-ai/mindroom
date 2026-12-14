@@ -68,12 +68,13 @@ def prompt_cache_credential_version(
     route: str,
     runtime_paths: RuntimePaths,
 ) -> CacheCredentialVersion | None:
-    """Sample only dashboard file metadata for routes that may support paid refresh."""
+    """Bind eligible refresh to a configured model alias and the versions of its dashboard files."""
     if route not in {"anthropic", "openrouter"}:
         return None
+    alias = split_model_reference(model_name)[0]
     manager = get_runtime_shared_credentials_manager(runtime_paths)
     versions: list[tuple[int, ...]] = []
-    for service in (f"model:{split_model_reference(model_name)[0]}", route, PROVIDER_ENV_KEYS[route]):
+    for service in (f"model:{alias}", route, PROVIDER_ENV_KEYS[route]):
         try:
             info = manager.get_credentials_path(service).lstat()
         except FileNotFoundError:
@@ -84,7 +85,7 @@ def prompt_cache_credential_version(
             if not S_ISREG(info.st_mode):
                 return None
             versions.append((info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns))
-    return tuple(versions)
+    return alias, tuple(versions)
 
 
 def dashboard_api_key(model_name: str, runtime_paths: RuntimePaths) -> str | None:

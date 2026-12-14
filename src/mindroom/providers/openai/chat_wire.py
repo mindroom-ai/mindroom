@@ -703,6 +703,7 @@ def chat_completion_parts(reply: Mapping[str, Any]) -> ChatTurnParts:
     if details := [detail for message in messages for detail in message.get("reasoning_details") or ()]:
         provider_data["reasoning_details"] = details
     error = reply.get("error") or any(item.get("error") or item.get("finish_reason") == "error" for item in choices)
+    error = error or any((content := message.get("content")) and not isinstance(content, str) for message in messages)
     usage = _mapping(reply.get("usage"))
     return ChatTurnParts(
         content="".join(text for message in messages if isinstance(text := message.get("content"), str)) or None,

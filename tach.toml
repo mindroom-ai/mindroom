@@ -12542,6 +12542,7 @@ expose = [
     "model_with_dashboard_key",
     "own_api_key",
     "process_env_custom_headers",
+    "prompt_cache_credential_version",
     "resolve_api_key_reference",
     "unset_api_key_variable",
     "uses_alternative_auth",

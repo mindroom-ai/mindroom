@@ -75,7 +75,11 @@ def session_warm_key(
     extra = model.extra_kwargs or {}
     client_params = extra.get("client_params") or {}
     # Only project a hint for plain routes. Custom options can change the account; do not fingerprint secrets.
-    if set(extra) - {"base_url", "extended_cache_time", "client_params"} or set(client_params) - {"base_url"}:
+    if (
+        model.api_key is not None
+        or set(extra) - {"base_url", "extended_cache_time", "client_params"}
+        or set(client_params) - {"base_url"}
+    ):
         return None
     endpoint = (built_endpoint if route == "anthropic" else None) or resolve_base_url(
         route,

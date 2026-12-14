@@ -21,8 +21,8 @@ if TYPE_CHECKING:
     from mindroom.history.types import HistoryScope
     from mindroom.hooks.registry import HookRegistryLifetime
     from mindroom.llm.messages import Message
-    from mindroom.llm.provider import CacheCredentialVersion
     from mindroom.llm.prompt_cache import SessionWarmKey
+    from mindroom.llm.provider import CacheCredentialVersion
     from mindroom.llm.runs import AnyRunRecord
 
 __all__ = [
