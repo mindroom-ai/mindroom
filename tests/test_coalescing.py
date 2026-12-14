@@ -1072,6 +1072,49 @@ async def test_thread_caption_promotes_only_the_upload_burst_it_started() -> Non
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("matches_root", [False, True])
+async def test_room_media_promotion_does_not_rescan_a_text_only_burst(
+    matches_root: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Consecutive text-only singletons must not each compare the same send-time suffix."""
+    gate, _ = _recording_gate(1.0)
+    room_key = requester_coalescing_key("!room:localhost", None, "@user:localhost")
+    thread_id = "$upload:localhost" if matches_root else "$missing:localhost"
+    thread_key = CoalescingKey(room_key.room_id, thread_id, room_key.owner)
+    text_count = 64
+    for index in range(text_count):
+        text = _text_event(f"$text-{index}:localhost", "room text", 1_000_000 + index * 800)
+        await _admit_ready(gate, room_key, _pending(text))
+    await _admit_ready(gate, room_key, _image_pending("$upload:localhost", 2_000_000, submission=_open()))
+    room_queue = gate._gates[room_key].queue
+    upload = room_queue[-1]
+    comparisons = 0
+
+    def count_comparison(earlier: PendingEvent, later: PendingEvent, *, window_seconds: float) -> bool:
+        nonlocal comparisons
+        comparisons += 1
+        return pending_events_sent_together(earlier, later, window_seconds=window_seconds)
+
+    monkeypatch.setattr(gate_module, "pending_events_sent_together", count_comparison)
+    try:
+        thread_gate = gate._promote_pending_room_media(thread_key)
+        if matches_root:
+            assert thread_gate is not None
+            assert len(thread_gate.queue) == 1
+            assert thread_gate.queue[0] is upload
+            assert len(room_queue) == text_count
+            assert comparisons <= text_count * 2
+        else:
+            assert thread_gate is None
+            assert thread_key not in gate._gates
+            assert room_queue[-1] is upload
+            assert comparisons == 0
+    finally:
+        await gate.drain_all()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("already_claimed", [False, True])
 async def test_thread_caption_promotes_only_unclaimed_media_during_room_dispatch(already_claimed: bool) -> None:
     """Only queued media can join a caption while an earlier dispatch owns the room gate."""
