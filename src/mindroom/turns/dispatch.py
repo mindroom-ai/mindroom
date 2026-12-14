@@ -12,7 +12,7 @@ from uuid import uuid4
 from mindroom.ai_policy import entity_ai_policy_scope, with_ai_policy_scope
 from mindroom.attachments.storage import parse_attachment_ids_from_event_source
 from mindroom.authorization import ReplyMembershipPendingError, addressable_responder_names, is_requester_joined_to_room
-from mindroom.background_tasks import create_background_task
+from mindroom.background_tasks import create_background_task, run_coroutine_until_complete
 from mindroom.bot_runtime_view import RunPhase
 from mindroom.constants import (
     ATTACHMENT_IDS_KEY,
@@ -863,7 +863,13 @@ class TurnDispatcher:
         )
         return True
 
-    async def _try_supersede_before_claim(self, prepared: _PreparedTextDispatch, record: TurnRecord) -> bool:
+    async def _try_supersede_before_claim(
+        self,
+        prepared: _PreparedTextDispatch,
+        record: TurnRecord,
+        *,
+        on_superseded: Callable[[], None] | None = None,
+    ) -> bool:
         """Settle a replay a newer answered turn made stale, unless its own reply still needs it."""
         target = prepared.dispatch.target
         event = prepared.turn.event
@@ -889,7 +895,14 @@ class TurnDispatcher:
             routed_revision=revisions.get(record.prompt_source_event_id(route)) if route is not None else None,
         ):
             return False
-        if not await self.deps.visible_responses.settle_superseded_turn(record):
+
+        async def _commit_supersession() -> bool:
+            superseded = await self.deps.visible_responses.settle_superseded_turn(record)
+            if superseded and on_superseded is not None:
+                on_superseded()
+            return superseded
+
+        if not await run_coroutine_until_complete(_commit_supersession()):
             return False
         self.deps.logger.info(
             "Skipping older message — a newer answered turn from same sender in thread superseded it",
@@ -1011,6 +1024,12 @@ class TurnDispatcher:
         )
         own_notices = turn.notices
         handed_off = asyncio.Event()
+        superseded_before_claim = False
+
+        def on_superseded() -> None:
+            nonlocal superseded_before_claim
+            superseded_before_claim = True
+
         response_task = self.deps.response_runner.inbox.track_inbox_response(
             self._execute_response_action(
                 turn.room,
@@ -1028,6 +1047,7 @@ class TurnDispatcher:
                     self._try_supersede_before_claim,
                     prepared,
                     handled_turn,
+                    on_superseded=on_superseded,
                 )
                 if may_be_superseded_by_answered_turn(turn, prepared.dispatch, handled_turn)
                 else None,
@@ -1040,7 +1060,9 @@ class TurnDispatcher:
             ),
             name=f"inbox_response:{turn.event.event_id}",
             room_id=turn.room.room_id,
-            recovery_proof_ready=lambda: self.deps.turn_store.response_recovery_ready(handled_turn),
+            recovery_proof_ready=lambda: (
+                True if superseded_before_claim else self.deps.turn_store.response_recovery_ready(handled_turn)
+            ),
             # The claim moves to the response task, which releases it when it ends. If this dispatch is
             # cancelled while waiting for the lifecycle lock, it must not reopen the source meanwhile.
             claim=take_claim(),

@@ -34,7 +34,7 @@ from mindroom import matrix_content_keys as content_keys
 from mindroom.ai_policy import AIPolicyError
 from mindroom.ai_runtime import queued_message_signal_context, queued_notice_after_tool_batch
 from mindroom.authorization import ReplyMembershipPendingError
-from mindroom.background_tasks import wait_for_background_tasks
+from mindroom.background_tasks import run_coroutine_until_complete, wait_for_background_tasks
 from mindroom.bot_runtime_view import BotRuntimeState, RunPhase
 from mindroom.coalescing.batch import (
     CoalescingKey,
@@ -313,7 +313,7 @@ class _RecordingResponseRunner:
     fixed_replies: list[tuple[ResponseRequest, FixedReply]] = field(default_factory=list)
     response_started: asyncio.Event = field(default_factory=asyncio.Event)
     inbox_tasks: list[asyncio.Task[None]] = field(default_factory=list)
-    recovery_proof_checks: list[Callable[[], Awaitable[bool]]] = field(default_factory=list)
+    recovery_proof_checks: list[Callable[[], bool | Awaitable[bool]]] = field(default_factory=list)
     # The room and exact sources each runner-owned task returns to the journal when it finishes.
     inbox_sources: list[tuple[str, tuple[str, ...]]] = field(default_factory=list)
     claims: list[TurnClaim] = field(default_factory=list)
@@ -335,7 +335,7 @@ class _RecordingResponseRunner:
         *,
         name: str,
         room_id: str,
-        recovery_proof_ready: Callable[[], Awaitable[bool]],
+        recovery_proof_ready: Callable[[], bool | Awaitable[bool]],
         claim: TurnClaim | None = None,
         source_event_ids: tuple[str, ...] = (),
     ) -> asyncio.Task[None]:
@@ -1569,6 +1569,141 @@ async def _answer_prompt(harness: _Harness, event: nio.RoomMessageText, *, threa
         thread_id=thread_id,
         requester_id=_SENDER,
     )
+
+
+def _wire_source_settlement(
+    harness: _Harness,
+    room: nio.MatrixRoom,
+    before_write: Callable[[], Awaitable[None]],
+) -> asyncio.Event:
+    """Wire real ignored-source settlement, with a checkpoint inside an accepted journal write."""
+    released = asyncio.Event()
+    principal = harness.journal_principal
+
+    async def settle_many(source_ids: tuple[str, ...]) -> tuple[str, ...]:
+        async def accepted_write() -> tuple[str, ...]:
+            await before_write()
+            return await principal.settle_many(source_ids)
+
+        # The write queue finishes accepted writes before unwinding a cancelled caller.
+        return await run_coroutine_until_complete(accepted_write())
+
+    journal_dispatcher = JournalDispatcher(
+        store=MagicMock(spec=PrincipalStore, wraps=principal, settle_many=AsyncMock(side_effect=settle_many)),
+        callbacks=MagicMock(spec=JournalCallbacks, replies_ended=lambda _ended: released.set()),
+        room_for_id=lambda _room_id: room,
+    )
+    visible = harness.dispatcher.deps.visible_responses
+    visible.deps = replace(
+        visible.deps,
+        settle_ignored_sources=journal_dispatcher.settle_intentionally_ignored_turn_sources,
+    )
+    return released
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_at", ["before-settlement", "during-settlement", "after-settlement"])
+async def test_orderly_shutdown_recovers_locked_supersession_without_a_reply(tmp_path: Path, cancel_at: str) -> None:
+    """Shutdown can trust locked supersession after it settled the only source, even without a FINAL delivery."""
+    config = _single_agent_config(tmp_path, "thread")
+    harness = _build_harness(config, tmp_path)
+    room = _room_with_members(config, "general")
+    older = _text_event("@general earlier prompt", event_id=_THREAD_ROOT)
+    newer = _text_event("follow up", event_id="$answered", thread_id=_THREAD_ROOT, origin_server_ts=2_000_000)
+    at_cancellation, release_write = asyncio.Event(), asyncio.Event()
+
+    async def before_write() -> None:
+        if cancel_at == "during-settlement":
+            at_cancellation.set()
+            await release_write.wait()
+
+    released = _wire_source_settlement(harness, room, before_write)
+
+    async def lookup_approval(source_event_id: str) -> None:
+        assert source_event_id == older.event_id
+        if cancel_at == "before-settlement" or (cancel_at == "after-settlement" and released.is_set()):
+            at_cancellation.set()
+            await asyncio.Event().wait()
+
+    bot = _bot(tmp_path / "runner", journal_store=harness.journal_store)
+    deps = unwrap_extracted_collaborator(bot._response_runner).deps
+    approval_store = MagicMock(
+        spec=type(deps.approval_store),
+        approval_continuation_for_source=AsyncMock(side_effect=lookup_approval),
+    )
+    runner = runner_for(replace(deps, runtime=harness.runtime, approval_store=approval_store))
+    _replace_harness_deps(harness, response_runner=runner)
+    try:
+        await _admit_prompt(harness, room, older)
+        async with _hold_thread_response(runner.lifecycle_coordinator, sender="@other:localhost"):
+            await harness.ingress.handle_text_event(room, older)
+            assert (await asyncio.wait_for(harness.gate.drain_all(), timeout=2)).completed
+            [task] = runner.inbox._inbox_response_tasks
+            record = await harness.turn_store.get_turn_record(older.event_id)
+            assert record is not None
+            # The newer answer arrives only once the old response is queued, past the pre-plan check.
+            await _admit_prompt(harness, room, newer)
+            await _answer_prompt(harness, newer, thread_id=_THREAD_ROOT)
+
+        await asyncio.wait_for(at_cancellation.wait(), timeout=2)
+        runner.inbox.begin_process_shutdown()
+        release_write.set()
+        assert await runner.inbox.finish_process_shutdown_recovery(timeout_seconds=1)
+        assert task.cancelled()
+        settled = cancel_at != "before-settlement"
+        state = await harness.journal_principal.response_recovery_state(record)
+        assert state.pending_sources == (not settled,)
+        assert (state.reply, state.final_delivery) == (None, None)
+        assert await harness.turn_store.response_recovery_ready(record) is not settled
+        assert released.is_set() is settled
+    finally:
+        release_write.set()
+        if runner.inbox.has_live_inbox_response(older.event_id):
+            runner.inbox.begin_process_shutdown()
+            await runner.inbox.wait_for_source_owned_inbox_responses()
+        await harness.journal_store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settlement_fails", [False, True], ids=["refused", "failed"])
+async def test_unsuccessful_locked_supersession_does_not_certify_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    settlement_fails: bool,
+) -> None:
+    """A refused or failed settlement still has to ask the strict recovery check."""
+    config = _single_agent_config(tmp_path, "thread")
+    harness = _build_harness(config, tmp_path)
+    room = _room_with_members(config, "general")
+    older = _text_event("@general earlier prompt", event_id=_THREAD_ROOT)
+    newer = _text_event("follow up", event_id="$answered", thread_id=_THREAD_ROOT, origin_server_ts=2_000_000)
+    harness.runner.answers = False
+    await _admit_prompt(harness, room, older)
+    await harness.deliver(room, older)
+    await _admit_prompt(harness, room, newer)
+    await _answer_prompt(harness, newer, thread_id=_THREAD_ROOT)
+    check_recovery = AsyncMock(return_value=False)
+    monkeypatch.setattr(harness.turn_store, "response_recovery_ready", check_recovery)
+    settle = AsyncMock(
+        return_value=False,
+        side_effect=RuntimeError("journal unavailable") if settlement_fails else None,
+    )
+    monkeypatch.setattr(harness.dispatcher.deps.visible_responses, "settle_superseded_turn", settle)
+
+    [request] = harness.runner.requests
+    assert request.try_supersede_before_claim is not None
+    if settlement_fails:
+        with pytest.raises(RuntimeError, match="journal unavailable"):
+            await request.try_supersede_before_claim()
+    else:
+        assert not await request.try_supersede_before_claim()
+    settle.assert_awaited_once()
+    [check_proof] = harness.runner.recovery_proof_checks
+    ready = check_proof()
+    assert inspect.isawaitable(ready)
+    assert await ready is False
+    check_recovery.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -6789,7 +6924,9 @@ async def test_handled_thread_alone_does_not_prove_recovery(
 
     assert harness.runner.requests[0].response_envelope.target.resolved_thread_id == event.event_id
     assert await harness.turn_store.is_handled(_ROOM_ID, event.event_id)
-    assert await harness.runner.recovery_proof_checks[0]() is False
+    ready = harness.runner.recovery_proof_checks[0]()
+    assert inspect.isawaitable(ready)
+    assert await ready is False
 
 
 @pytest.mark.asyncio

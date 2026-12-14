@@ -22,9 +22,11 @@ from mindroom.dispatch_source import (
     source_kind_from_content,
 )
 from mindroom.event_journal import answered_turns, turn_rows
+from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.projection import ProjectedEvent
 from mindroom.event_journal.views import PendingTurnView
+from mindroom.interactive_models import InteractivePrompt, interactive_prompt_content
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.turn_record import TurnRecord
 from tests.journal_helpers import PlanRecorder, answer_journal_source, sqlite_plan_database
@@ -311,6 +313,176 @@ async def test_answered_thread_turn_supersession(journal_store: EventJournalStor
 
 
 @pytest.mark.asyncio
+async def test_answered_text_selection_is_not_a_newer_prompt(journal_store: EventJournalStore) -> None:
+    """An answered selection belongs to the question it consumed, not to another pending prompt."""
+    agent = "@general:example.org"
+    principal = journal_store.principal(journal_principal_id("general", agent))
+    turns = journal_store.turn_records("general")
+    await _admit_answer_candidate(
+        principal,
+        event_id=THREAD,
+        sender=ALICE,
+        body="first prompt",
+        kind=EventKind.MESSAGE,
+        timestamp=500,
+        thread_id=None,
+    )
+    question_id = "$question"
+    question = InteractivePrompt("general", "Choose an option", {"1": "one"}, {"1": "One"}, THREAD)
+    content = {"msgtype": "m.text", "body": question.question_text, **interactive_prompt_content(question)}
+    await principal.admit(
+        InboundEvent(
+            question_id,
+            ROOM,
+            THREAD,
+            EventKind.MESSAGE,
+            EventClass.CONTEXT_ONLY,
+            agent,
+            750,
+            {"content": content},
+        ),
+        ProjectedEvent(question_id, ROOM, THREAD, agent, 750, content, replaces_event_id=None, redacts_event_id=None),
+    )
+    await _admit_answer_candidate(
+        principal,
+        event_id=OLDER,
+        sender=ALICE,
+        body="unrelated prompt",
+        kind=EventKind.MESSAGE,
+        timestamp=1_000,
+    )
+    selection_id = "$selection"
+    await _admit_answer_candidate(principal, event_id=selection_id, sender=ALICE, body="1", kind=EventKind.MESSAGE)
+    selection = await principal.claim_interactive_text(source_event_id=selection_id)
+    assert selection is not None
+    assert selection.question_event_id == question_id
+    assert selection.selected_value == "one"
+    await answer_journal_source(
+        principal,
+        turns,
+        event_id=selection_id,
+        room_id=ROOM,
+        thread_id=THREAD,
+        requester_id=ALICE,
+    )
+    assert not await principal.is_pending(selection_id)
+    # Settlement removes the live selection but leaves the one-shot consumption record.
+    selections = await journal_store.backend.read(
+        lambda tx: tx.fetchall("SELECT source_event_id FROM interactive_selections"),
+    )
+    assert not selections
+    consumed = await journal_store.backend.read(
+        lambda tx: tx.fetchone("SELECT consumed_by_source_event_id FROM interactive_questions"),
+    )
+    assert consumed is not None
+    assert consumed["consumed_by_source_event_id"] == selection_id
+    superseded = partial(
+        has_newer_answered_thread_turn,
+        agent_name="general",
+        room_id=ROOM,
+        thread_id=THREAD,
+        event_id=OLDER,
+        source_timestamp_ms=1_000,
+        run_identity=(ALICE, None),
+        source_event_ids=(OLDER,),
+        pending_turns=principal,
+        classify=_classify_answer,
+        has_command_claim=AsyncMock(return_value=False),
+        logger=structlog.get_logger("test"),
+    )
+    assert not await superseded()
+    assert await principal.is_pending(OLDER)
+
+    await _admit_answer_candidate(
+        principal,
+        event_id=NEWER,
+        sender=ALICE,
+        body="later prompt",
+        kind=EventKind.MESSAGE,
+        timestamp=3_000,
+    )
+    await answer_journal_source(principal, turns, event_id=NEWER, room_id=ROOM, thread_id=THREAD, requester_id=ALICE)
+    assert await superseded()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("original_id", "original_thread", "reply_to", "superseded"),
+    [
+        pytest.param("$original", None, None, False, id="room-level-promotion"),
+        pytest.param(THREAD, None, None, True, id="thread-root"),
+        pytest.param("$original", THREAD, None, True, id="thread-message"),
+        pytest.param("$original", None, THREAD, True, id="plain-reply-to-root"),
+    ],
+)
+async def test_older_routed_prompt_must_have_been_authored_in_the_thread(
+    journal_store: EventJournalStore,
+    original_id: str,
+    original_thread: str | None,
+    reply_to: str | None,
+    *,
+    superseded: bool,
+) -> None:
+    """A steward's delivery target cannot make an unrelated top-level prompt part of a thread."""
+    principal = journal_store.principal("general@alice")
+    if reply_to is not None:
+        await _admit_answer_candidate(
+            principal,
+            event_id=THREAD,
+            sender=ALICE,
+            body="thread root",
+            kind=EventKind.MESSAGE,
+            timestamp=500,
+            thread_id=None,
+        )
+    await _admit_answer_candidate(
+        principal,
+        event_id=original_id,
+        sender=ALICE,
+        body="older prompt",
+        kind=EventKind.MESSAGE,
+        timestamp=1_000,
+        thread_id=original_thread,
+        reply_to=reply_to,
+    )
+    await _admit_answer_candidate(
+        principal,
+        event_id=OLDER,
+        sender=MANAGED,
+        body="older prompt",
+        kind=EventKind.ROUTE,
+        timestamp=1_500,
+    )
+    await _admit_answer_candidate(principal, event_id=NEWER, sender=ALICE, body="later prompt", kind=EventKind.MESSAGE)
+    await answer_journal_source(
+        principal,
+        journal_store.turn_records("general"),
+        event_id=NEWER,
+        room_id=ROOM,
+        thread_id=THREAD,
+        requester_id=ALICE,
+    )
+    assert (
+        await has_newer_answered_thread_turn(
+            agent_name="general",
+            room_id=ROOM,
+            thread_id=THREAD,
+            event_id=OLDER,
+            source_timestamp_ms=1_500,
+            run_identity=(ALICE, None),
+            source_event_ids=(OLDER,),
+            discovery_event_ids=(original_id,),
+            routed_event_id=original_id,
+            pending_turns=principal,
+            classify=_classify_answer,
+            has_command_claim=AsyncMock(return_value=False),
+            logger=structlog.get_logger("test"),
+        )
+        is superseded
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("receipt_order", "sources", "discovery", "superseded"),
     [
@@ -451,3 +623,7 @@ def test_answered_turn_query_starts_at_completed_replies_in_the_thread(
         )
     assert "(principal_id=? AND event_id=?)" in receipt_plan, receipt_plan
     assert answer_plan.startswith("SEARCH reply USING INDEX reply_messages_completed_thread"), answer_plan
+    assert (
+        "SEARCH question USING COVERING INDEX sqlite_autoindex_interactive_questions_2 "
+        "(principal_id=? AND consumed_by_source_event_id=?)" in answer_plan
+    ), answer_plan

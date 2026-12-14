@@ -1487,6 +1487,7 @@ class ResponseRunner:
         if prepared.try_supersede_before_claim is not None:
             try:
                 if await prepared.try_supersede_before_claim():
+                    # Supersession already durably settled the reply or sources before claim.
                     return Owned()
             except Exception as error:
                 raise _ReplaySupersessionError(error) from error

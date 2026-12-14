@@ -163,6 +163,12 @@ def answered_thread_turn_sources_after(
             OR (visible.thread_id = ? AND visible.revision_event_id = visible.logical_event_id))
           -- A steward can route an old message after a later one was written. Compare authored timestamps.
           AND ({_AUTHORED_TS}) > ?
+          -- A text selection is not an independent prompt; only its consumption tombstone survives settlement.
+          AND NOT EXISTS (
+              SELECT 1 FROM interactive_questions AS question
+              WHERE question.principal_id = event.principal_id
+                AND question.consumed_by_source_event_id = event.event_id
+          )
           AND NOT EXISTS (
               SELECT 1 FROM event_redactions AS redaction
               WHERE redaction.agent_name = source.agent_name AND redaction.room_id = event.room_id

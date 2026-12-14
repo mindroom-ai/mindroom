@@ -197,6 +197,7 @@ async def _routed_prompt_timestamp(
     pending_turns: PendingTurnView,
     *,
     room_id: str,
+    thread_id: str,
     event_id: str,
     selected_revision: SourceEventRevision | None,
     run_identity: RunIdentity,
@@ -210,10 +211,18 @@ async def _routed_prompt_timestamp(
     selected = selected_revision or (original.created_ts, event_id)
     if selected != (original.revision_ts, original.revision_event_id):
         return None
-    facts = classify(original.sender, {"content": original.content, "type": original.event_type})
+    source: dict[str, object] = {"content": original.content, "type": original.event_type}
+    facts = classify(original.sender, source)
     return (
         max(original.created_ts, original.revision_ts)
         if _is_requester_prompt(facts, original.content, run_identity)
+        and (
+            thread_id in {original.thread_id, original.logical_event_id}
+            or (
+                original.revision_event_id == original.logical_event_id
+                and await _has_retained_thread_relation(pending_turns, room_id, thread_id, source)
+            )
+        )
         else None
     )
 
@@ -245,6 +254,7 @@ async def has_newer_answered_thread_turn(
             event_ts = await _routed_prompt_timestamp(
                 pending_turns,
                 room_id=room_id,
+                thread_id=thread_id,
                 event_id=routed_event_id,
                 selected_revision=routed_revision,
                 run_identity=run_identity,
