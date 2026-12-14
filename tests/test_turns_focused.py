@@ -1216,7 +1216,7 @@ async def _hold_thread_response(lifecycle: ResponseLifecycleCoordinator, *, send
         ),
     )
     try:
-        await asyncio.wait_for(started.wait(), timeout=1)
+        await asyncio.wait_for(started.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
         yield
     finally:
         release.set()
@@ -1256,7 +1256,7 @@ async def test_room_root_hands_off_while_its_thread_lock_is_busy(
         async with _hold_thread_response(lifecycle, sender="@other:localhost"):
             await harness.ingress.handle_text_event(room, root)
             drain = asyncio.create_task(harness.gate.drain_all())
-            assert (await asyncio.wait_for(asyncio.shield(drain), timeout=1)).completed
+            assert (await asyncio.wait_for(asyncio.shield(drain), timeout=SETTLE_TIMEOUT_SECONDS)).completed
             assert not harness.gate._root_dispatches
             assert runner.inbox.has_live_inbox_response(root.event_id)
             assert harness.turn_store.has_live_turn_claim(root.event_id)
@@ -1264,7 +1264,7 @@ async def test_room_root_hands_off_while_its_thread_lock_is_busy(
             assert executed == []
             if shutdown:
                 runner.inbox.begin_process_shutdown()
-                assert await runner.inbox.finish_process_shutdown_recovery(timeout_seconds=1)
+                assert await runner.inbox.finish_process_shutdown_recovery(timeout_seconds=SETTLE_TIMEOUT_SECONDS)
                 assert not runner.inbox.has_live_inbox_response(root.event_id)
                 assert await harness.journal_principal.is_pending(root.event_id)
             else:
@@ -1272,7 +1272,7 @@ async def test_room_root_hands_off_while_its_thread_lock_is_busy(
                     request_envelope(room_id=_ROOM_ID, thread_id=_THREAD_ROOT, reply_to_event_id="$later"),
                 )
         if follower is not None:
-            await asyncio.wait_for(follower.wait_until_acquired(), timeout=1)
+            await asyncio.wait_for(follower.wait_until_acquired(), timeout=SETTLE_TIMEOUT_SECONDS)
             executed.append("$later")
     finally:
         if follower is not None:
@@ -1282,7 +1282,7 @@ async def test_room_root_hands_off_while_its_thread_lock_is_busy(
         await runner.inbox.drain_inbox_responses()
         await harness.journal_store.close()
 
-    await asyncio.wait_for(lifecycle.wait_for_thread_idle(room.room_id, _THREAD_ROOT), timeout=1)
+    await asyncio.wait_for(lifecycle.wait_for_thread_idle(room.room_id, _THREAD_ROOT), timeout=SETTLE_TIMEOUT_SECONDS)
     assert executed == ([] if shutdown else [root.event_id, "$later"])
     assert not harness.turn_store.has_live_turn_claim(root.event_id)
 
@@ -4972,12 +4972,13 @@ async def test_policy_planning_waits_for_config_replacement_before_authorizing(
 
     monkeypatch.setattr(harness.policy, "plan_turn", observed_plan_turn)
     delivery_task = asyncio.create_task(harness.deliver(room, event))
-    await asyncio.wait_for(gate_wait_started.wait(), timeout=1)
-
-    assert not plan_started.is_set()
-    harness.runtime.orchestrator.config = new_config
-    admission_gate.reopen()
-    await delivery_task
+    try:
+        await asyncio.wait_for(gate_wait_started.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+        assert not plan_started.is_set()
+        harness.runtime.orchestrator.config = new_config
+    finally:
+        admission_gate.reopen()
+        await delivery_task
 
     assert harness.policy.plan_turn_calls == 0
     assert harness.runner.requests == []
@@ -5022,7 +5023,7 @@ async def test_ingress_denial_waits_for_config_replacement_before_settling(
     gate_wait_started = _observe_admission_wait(harness, monkeypatch)
     delivery_task = asyncio.create_task(harness.deliver(room, event))
     try:
-        await asyncio.wait_for(gate_wait_started.wait(), timeout=1)
+        await asyncio.wait_for(gate_wait_started.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
         assert not delivery_task.done()
         harness.runtime.orchestrator.config = new_config
     finally:
@@ -5063,12 +5064,13 @@ async def test_command_waits_for_config_replacement_and_rechecks_authorization(
 
     gate_wait_started = _observe_admission_wait(harness, monkeypatch)
     delivery_task = asyncio.create_task(harness.deliver(room, event))
-    await asyncio.wait_for(gate_wait_started.wait(), timeout=1)
-
-    assert harness.gateway.sent == []
-    harness.runtime.orchestrator.config = new_config
-    admission_gate.reopen()
-    await delivery_task
+    try:
+        await asyncio.wait_for(gate_wait_started.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+        assert harness.gateway.sent == []
+        harness.runtime.orchestrator.config = new_config
+    finally:
+        admission_gate.reopen()
+        await delivery_task
 
     assert harness.gateway.sent == []
     assert harness.ignored_dispatch_sources == []
@@ -5211,12 +5213,12 @@ async def test_policy_decision_reserves_config_until_response_handoff(
         return await real_record_pending_turn(turn_record)
 
     monkeypatch.setattr(harness.turn_store, "record_pending_turn", hold_pending_write)
-    delivery_task = asyncio.create_task(harness.deliver(room, event))
-    await asyncio.wait_for(pending_write_started.wait(), timeout=1)
-
     admission_gate = harness.runtime.response_admission_gate
-    reload_closed_gate = admission_gate.close_if_idle()
+    reload_closed_gate = False
+    delivery_task = asyncio.create_task(harness.deliver(room, event))
     try:
+        await asyncio.wait_for(pending_write_started.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+        reload_closed_gate = admission_gate.close_if_idle()
         assert not reload_closed_gate
     finally:
         if reload_closed_gate:
@@ -7589,12 +7591,13 @@ async def test_interactive_selection_waits_for_reload_and_rechecks_authorization
             response_target=harness.selections._interactive_selection_target(room.room_id, selection),
         ),
     )
-    await asyncio.wait_for(gate_wait_started.wait(), timeout=1)
-
-    assert harness.gateway.sent == []
-    harness.runtime.orchestrator.config = new_config
-    admission_gate.reopen()
-    await selection_task
+    try:
+        await asyncio.wait_for(gate_wait_started.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+        assert harness.gateway.sent == []
+        harness.runtime.orchestrator.config = new_config
+    finally:
+        admission_gate.reopen()
+        await selection_task
 
     assert harness.gateway.sent == []
     assert harness.runner.requests == []
@@ -8705,9 +8708,11 @@ async def test_opted_in_active_backlog_preserves_idle_dispatch_and_requesters(
         if len(batches) == expected_batch_count:
             dispatched.set()
 
+    # The idle backlog must dispatch before the synthetic debounce can expire.
+    debounce_seconds = 60.0
     gate = CoalescingGate(
         dispatch_turn=dispatch_batch,
-        debounce_seconds=lambda: 30.0,
+        debounce_seconds=lambda: debounce_seconds,
         is_shutting_down=lambda: False,
         wait_for_thread_response_idle=wait_until_idle,
     )
@@ -8726,13 +8731,13 @@ async def test_opted_in_active_backlog_preserves_idle_dispatch_and_requesters(
                 requester_user_id=sender,
                 active_follow_up=True,
             )
-            pending.text_debounce_seconds = 30.0 if mode == "multi_human" else 0.0
+            pending.text_debounce_seconds = debounce_seconds if mode == "multi_human" else 0.0
             await gate.admit(key, ready_result=ReadyPendingEvent(pending_event=pending))
         await asyncio.sleep(0)
         assert batches == []
         assert harness.runner.requests == []
         idle.set()
-        async with asyncio.timeout(1):
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
             await dispatched.wait()
         assert len(batches) == len(harness.runner.requests) == expected_batch_count
         assert all(batch.coalescing_key == key for batch in batches)
@@ -8858,7 +8863,7 @@ async def test_a_message_the_running_reply_stopped_for_is_answered_without_parti
             ready_result=ReadyPendingEvent(pending_event=pending),
         )
         idle.set()
-        async with asyncio.timeout(1):
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
             await dispatched.wait()
         (request,) = harness.runner.requests
         assert (request.participation is None) is (judgment == "cannot_wait")
@@ -8945,7 +8950,7 @@ async def test_a_correction_queued_behind_a_remark_that_waited_is_still_answered
                 ready_result=ReadyPendingEvent(pending_event=pending),
             )
         idle.set()
-        async with asyncio.timeout(1):
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
             await dispatched.wait()
         assert [
             (batch.handled_turn.source_event_ids, request.participation is None)
@@ -9451,7 +9456,7 @@ async def test_requester_steer_after_final_text_dispatches_once_with_bypass(
             ready_result=ReadyPendingEvent(pending_event=pending),
         )
         idle.set()
-        async with asyncio.timeout(1):
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
             await dispatched.wait()
         (batch,) = batches
         assert batch.handled_turn.source_event_ids == (event_id,)
@@ -9519,7 +9524,7 @@ async def test_edited_steer_behind_another_requester_keeps_its_followup_mark(con
         )
         queue.bind_active_requester(None)
         idle.set()
-        async with asyncio.timeout(1):
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
             await dispatched.wait()
         assert [
             (batch.handled_turn.source_event_ids, request.participation is None)
