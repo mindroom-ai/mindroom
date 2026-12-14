@@ -622,7 +622,7 @@ class _MultiAgentOrchestrator:
             reconcile_room_states=lambda: reconcile_held_room_states(self),
             publication_allowed=lambda: not self.response_admission_gate.closed,
             excluded_unmanaged_room_ids=self._reminders.dm_room_ids,
-            on_new_root_space=self._personal_room_root_space_ready,
+            on_root_space_ready=self._personal_room_root_space_ready,
         )
         self.config_reload = ConfigReloadLifecycle(
             runtime_paths=self.runtime_paths,

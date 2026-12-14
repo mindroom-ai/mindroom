@@ -288,12 +288,12 @@ class PersonalRoomService:
                 await ensure_managed_room_power_levels(self._client(), record.room_id)
                 if human_joined is None:
                     return record.room_id
+                # Publishing the validated room does not depend on welcome or confirmation delivery.
+                await self._link_root_space(record, source_room_id, admin)
                 await self._finish(record, path, source_room_id, human_joined=human_joined)
                 settings = self._require_current_settings(user_id, source_room_id)
                 if source_room_id == record.source_room_id:
                     await self._confirm(record, path, settings, poster or (lambda _sender: source_client))
-                # Run optional linking only after onboarding and notices finish.
-                await self._link_root_space(record, source_room_id, admin)
                 return record.room_id
         except _PolicyChangedError:
             return None
