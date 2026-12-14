@@ -18,6 +18,7 @@ from mindroom.matrix.history_visibility import (
     RoomHistoryState,
     filter_event_ids,
     is_valid_history_timestamp,
+    read_authorization_room_state,
     read_event_timestamp,
     read_event_timestamp_result,
 )
@@ -527,7 +528,7 @@ async def read_room_history_window(
         elif state_events is not None:
             state = RoomHistoryState.from_events(state_events)
         else:
-            response = await context.client.room_get_state(room_id)
+            response = await read_authorization_room_state(context.client, room_id)
             if not isinstance(response, nio.RoomGetStateResponse):
                 return RoomReadHistoryWindow(context, room_id, None)
             state = RoomHistoryState.from_response(response)

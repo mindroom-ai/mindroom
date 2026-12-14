@@ -17,15 +17,25 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable
 
 __all__ = [
+    "AUTHORIZATION_STATE_TYPES",
     "RoomHistory",
     "RoomHistoryState",
     "filter_event_ids",
     "is_valid_history_state",
     "is_valid_history_timestamp",
+    "read_authorization_room_state",
     "read_event_timestamp",
     "read_event_timestamp_result",
     "read_room_history",
 ]
+
+AUTHORIZATION_STATE_TYPES: tuple[str, ...] = (
+    "m.room.create",
+    "m.room.encryption",
+    "m.room.history_visibility",
+    "m.room.tombstone",
+    "m.room.member",
+)
 
 # Matrix's history visibilities from the least strict; a value Matrix does not define counts as `joined`.
 _STRICTNESS = {"world_readable": 0, "shared": 1, "invited": 2, "joined": 3}
@@ -265,6 +275,18 @@ class RoomHistoryState:
         return RoomHistory(self.visibility, joined_at, invited_at, policy_timestamp)
 
 
+async def read_authorization_room_state(
+    client: nio.AsyncClient,
+    room_id: str,
+) -> nio.RoomGetStateResponse | nio.RoomGetStateError:
+    """Fetch authorization state using the client's strict reader, when implemented."""
+    # Instance attribute lookup can manufacture this method on unspecced mocks.
+    reader = getattr(type(client), "room_get_authorization_state", None)
+    if callable(reader):
+        return await reader(client, room_id)
+    return await client.room_get_state(room_id)
+
+
 async def read_room_history(client: nio.AsyncClient, room_id: str, user_id: str) -> RoomHistory | None:
     """Read the room's history visibility and where ``user_id``'s view of it begins; None unless they are joined.
 
@@ -272,7 +294,7 @@ async def read_room_history(client: nio.AsyncClient, room_id: str, user_id: str)
     raises when the homeserver answers either read with an error, except for an earlier event it hides from the bot,
     where the walk stops.
     """
-    response = await client.room_get_state(room_id)
+    response = await read_authorization_room_state(client, room_id)
     if not isinstance(response, nio.RoomGetStateResponse):
         msg = f"Room state read failed: {response}"
         raise RuntimeError(msg)  # noqa: TRY004
