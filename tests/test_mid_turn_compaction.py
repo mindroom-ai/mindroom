@@ -702,6 +702,46 @@ async def test_run_local_handoffs_over_replay_target_do_not_disable_the_next_fol
 
 
 @pytest.mark.asyncio
+async def test_run_local_oversized_stem_stops_before_dispatching_an_over_limit_consumed_handoff(
+    tmp_path: Path,
+    summary_calls: SummaryCalls,
+) -> None:
+    config, paths = _config(tmp_path, context_window=8_000, replay_window_tokens=4_000)
+
+    def report(label: str) -> str:
+        """Return a report that fits alongside the large stem on its own."""
+        return label * 2_500
+
+    model = ScriptedModel(
+        [
+            calls(tool_call("report", "first", label="red ")),
+            calls(tool_call("report", "second", label="new ")),
+            answer("Unexpected dispatch"),
+        ],
+    )
+    pending: list[ModelRequest] = []
+    agent = _Agent(
+        model,
+        config,
+        paths,
+        tools=[report],
+        before_request=(_before_each_request(lambda state: pending.append(state.request())),),
+    )
+
+    with pytest.raises(SummaryBudgetExceededError, match="7,500 available"):
+        await _run(agent, "p" * 16_000)
+
+    _, folded = model.requests
+    assert unread_tool_results_data(folded.messages)["results"][0]["tool_call_id"] == "first"
+    retained = replace(folded, messages=tuple(message for message in folded.messages if not message.ephemeral))
+    assert 4_000 < model.request_tokens(retained) < model.request_tokens(folded) <= 7_500
+    last = pending[-1]
+    without_handoff = replace(last, messages=tuple(message for message in last.messages if not message.ephemeral))
+    assert model.request_tokens(without_handoff) <= 7_500 < model.request_tokens(last)
+    assert len(summary_calls.inputs) == 1
+
+
+@pytest.mark.asyncio
 async def test_empty_output_retry_stops_if_its_notice_pushes_a_protected_handoff_over_budget(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -12,17 +12,17 @@ from mindroom.llm.messages import Message, stable_serialize
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
 
-__all__ = ["UnreadToolResults", "has_unread_tool_results_handoff"]
+__all__ = ["UnreadToolResults", "has_tool_results_handoff"]
 
 _HANDOFF_KEY = "untrusted_tool_results"
 
 
-def has_unread_tool_results_handoff(messages: Sequence[Message]) -> bool:
-    """Check the live tail: an accepted assistant response consumes the protection, not the packet."""
+def has_tool_results_handoff(messages: Sequence[Message], *, unread_only: bool) -> bool:
+    """Find a live handoff, optionally stopping at the answer that consumed its protection."""
     for message in reversed(messages):
         if message.from_history:
             continue
-        if message.role == "assistant":
+        if unread_only and message.role == "assistant":
             break
         if (
             message.ephemeral

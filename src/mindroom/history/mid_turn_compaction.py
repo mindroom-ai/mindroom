@@ -55,7 +55,7 @@ from mindroom.history.tool_pruning import (
     select_mid_turn_tier1_prune_ids,
 )
 from mindroom.history.types import MID_TURN_COMPACTION_QUEUED_TEXT, owner_scope
-from mindroom.history.unread_tool_results import UnreadToolResults, has_unread_tool_results_handoff
+from mindroom.history.unread_tool_results import UnreadToolResults, has_tool_results_handoff
 from mindroom.hooks.types import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE
 from mindroom.llm.messages import (
     is_consumable_runtime_event,
@@ -521,8 +521,14 @@ def _require_text_dispatch_fit(
     raise SummaryBudgetExceededError(msg)
 
 
-async def _check_handoff_retry_budget(compaction: _MidTurnCompaction, request: ModelRequest, limit: int | None) -> None:
-    if limit is not None and has_unread_tool_results_handoff(request.messages):
+async def _check_handoff_budget(
+    compaction: _MidTurnCompaction,
+    request: ModelRequest,
+    limit: int | None,
+    *,
+    unread_only: bool,
+) -> None:
+    if limit is not None and has_tool_results_handoff(request.messages, unread_only=unread_only):
         size = await asyncio.to_thread(compaction._sizer.size, request)
         _require_text_dispatch_fit(compaction.model, request, size, limit)
 
@@ -547,8 +553,6 @@ async def _prepare_request(  # noqa: C901, PLR0912, PLR0915 - fold lifecycle and
     plan = inputs.execution_plan
     messages = state.messages
     live_request = state.request()
-    # A retry can add input before any new exchange is eligible to fold. Keep the packet intact or stop.
-    await _check_handoff_retry_budget(compaction, live_request, plan.fit_limit_tokens)
     scope_fold = compaction.scope_fold
     if scope_fold is not None:
         store, session = scope_fold
@@ -582,7 +586,11 @@ async def _prepare_request(  # noqa: C901, PLR0912, PLR0915 - fold lifecycle and
     ):
         report(failure="compaction is unavailable under the current configuration")
         await _maybe_emit_meter_without_full_size(compaction, state, limit=plan.limit_tokens)
+        # The replay stop does not waive the hard limit. Even consumed handoffs stay live until another fold.
+        await _check_handoff_budget(compaction, state.request(), plan.fit_limit_tokens, unread_only=False)
         return
+    # A retry can add input before any new exchange is eligible to fold. Keep the packet intact or stop.
+    await _check_handoff_budget(compaction, live_request, plan.fit_limit_tokens, unread_only=True)
     request_size = None
     try:
         request_size = await _size_request_if_compaction_due(
