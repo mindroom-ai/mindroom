@@ -1,12 +1,14 @@
 """Tests for schedule management API endpoints."""
 
 import asyncio
+import json
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 from unittest.mock import AsyncMock, patch
+from urllib.parse import parse_qs, urlsplit
 
 import aiohttp
 import httpx
@@ -161,6 +163,88 @@ def test_list_schedules_success(test_client: TestClient) -> None:
     assert tasks_by_id["cron1234"]["thread_id"] is None
     assert tasks_by_id["cron1234"]["history_limit"] == 5
     assert tasks_by_id["cron1234"]["silent"] is True
+
+
+@pytest.mark.parametrize("history_failure", [None, "loop", "forbidden"])
+def test_retained_slot_history(test_client: TestClient, history_failure: str | None) -> None:
+    """Only the opt-in list reads retained settlements, and state wins over history for the same ID."""
+    template = json.loads((Path(__file__).parents[1] / "fixtures/schedule-slot.json").read_text())
+    room_id = "!test_room:localhost"
+    workflow = json.loads(template["content"]["workflow"])
+
+    def event(generation: str, status: str, event_id: str, **envelope: object) -> dict:
+        return {
+            **template,
+            "room_id": room_id,
+            "event_id": f"${event_id}",
+            "sender": SCHEDULE_WRITER_ID,
+            "content": {
+                **template["content"],
+                "task_id": f"s1_abc_defghijklmno_{generation * 16}",
+                "status": status,
+                "workflow": json.dumps({**workflow, "room_id": room_id, "description": event_id}),
+            },
+            **envelope,
+        }
+
+    current = event("N", "pending", "current")
+    retained = event("O", "completed", "retained")
+    client = make_matrix_client_mock()
+    client.access_token = "test-token"  # noqa: S105 - Fake Matrix access token.
+    client.room_get_state.return_value = nio.RoomGetStateResponse([current], room_id)
+    first = [
+        event("N", "cancelled", "superseded"),
+        retained,
+        event("O", "failed", "older-duplicate"),
+        event("P", "pending", "old-pending"),
+        event("U", "failed", "untrusted", sender="@other:localhost"),
+        event("R", "cancelled", "redacted", unsigned={"redacted_because": {}}),
+        event("M", "cancelled", "message", state_key=None),
+        event("K", "cancelled", "wrong-key", state_key="v1:other"),
+    ]
+    tokens = []
+
+    async def send(response_class: type, method: str, path: str, *, response_data: tuple[str]) -> object:
+        assert method == "GET"
+        url = urlsplit(path)
+        assert url.path.endswith("/messages")
+        query = parse_qs(url.query)
+        assert query["dir"] == ["b"]
+        assert json.loads(query["filter"][0]) == {"types": [template["type"]]}
+        assert response_data == (room_id,)
+        token = query.get("from", [None])[0]
+        tokens.append(token)
+        if token is None:
+            payload = {"start": "latest", "end": "gap", "chunk": first}
+        elif token == "gap":  # noqa: S105 - Pagination cursor.
+            payload = {"start": "gap", "end": "past", "chunk": []}
+        elif history_failure == "forbidden":
+            return nio.RoomMessagesError("not in room", "M_FORBIDDEN")
+        else:
+            payload = {"start": "past", "chunk": [event("L", "cancelled", "older")]}
+            if history_failure == "loop":
+                payload["end"] = "gap"
+        return response_class.from_dict(payload, room_id)
+
+    client._send.side_effect = send
+    params = {"room_id": room_id}
+    default = _send_with(test_client, client, "GET", "/api/schedules", params=params)
+    assert default.status_code == 200
+    assert [task["description"] for task in default.json()["tasks"]] == ["current"]
+    client._send.assert_not_awaited()
+
+    response = _send_with(test_client, client, "GET", "/api/schedules", params={**params, "include_cancelled": True})
+    assert response.status_code == 200
+    data = response.json()
+    assert tokens == [None, "gap", "past"]
+    if history_failure:
+        assert not data["tasks"]
+        (error,) = data["unreadable_rooms"]
+        assert error["room_id"] == room_id
+        assert ("cursor" if history_failure == "loop" else "M_FORBIDDEN") in error["error"]
+    else:
+        assert data["unreadable_rooms"] == []
+        assert [task["description"] for task in data["tasks"]] == ["current", "retained", "older"]
 
 
 @pytest.mark.parametrize(
