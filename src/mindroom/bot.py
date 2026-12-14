@@ -2485,7 +2485,7 @@ class AgentBot:
         return PersonalRoomTarget(target.personal_rooms, target.first_sync_complete)
 
     def personal_room_target_ready(self) -> None:
-        """Onboard a user at once where this bot observes onboarding, because their own agent finished its first sync."""
+        """Revisit observed onboarding when its serving agent finishes its first sync."""
         self._personal_room_lifecycle.target_ready()
 
     def personal_room_reply_memberships_published(self) -> None:

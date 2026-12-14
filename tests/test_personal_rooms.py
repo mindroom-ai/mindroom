@@ -52,6 +52,7 @@ from mindroom.matrix.personal_rooms import (
 from mindroom.matrix.room_member_joins import RoomMemberJoin
 from mindroom.matrix.state import MatrixState, update_matrix_state
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.orchestration.config_updates import build_config_update_plan
 from mindroom.orchestration.rooms import RoomSetup
 from mindroom.personal_agents import _append_personal_agent_roster_entry
 from mindroom.personal_room_lifecycle import PersonalRoomLifecycle, PersonalRoomTarget
@@ -65,6 +66,7 @@ from tests.matrix_state_helpers import save_matrix_state
 from tests.runtime_fakes import ready_runtime
 from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.support.common import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD
+from tests.support.config_reload import swap_fleet_bot
 from tests.support.turn_deps import install_runtime_journal_support
 from tests.test_personal_agents_config import BASE as PERSONAL_AGENTS_BASE
 from tests.test_personal_agents_config import _entry as personal_agent_entry
@@ -2073,7 +2075,8 @@ async def test_membership_publication_wakes_only_grant_blocked_onboarding(  # no
     monkeypatch.setattr(target.personal_rooms, "ensure", attempts)
     monkeypatch.setattr(server, "room_get_state", lose_observer)
     if live:
-        await _dispatch_member(router, nio.MatrixRoom(lobby, router.agent_user.user_id), _room_member_event())
+        # Drive the lifecycle once; grant refresh also drains any unsettled journal fixtures.
+        await lifecycle.member_event(nio.MatrixRoom(lobby, router.agent_user.user_id), _room_member_event())
     else:
         lifecycle.schedule_reconciliation()
         await drain()
@@ -2141,10 +2144,10 @@ async def test_room_reload_during_grant_wakeup(
 
     sync.observer_loop_started(runtime.config, observer)  # The old grant cannot authorize the re-invite.
     sync.observer_frame_settled(observer)
-    await _dispatch_member(router, nio.MatrixRoom(lobby, router.agent_user.user_id), _room_member_event())
+    lifecycle = router._personal_room_lifecycle
+    await lifecycle.member_event(nio.MatrixRoom(lobby, router.agent_user.user_id), _room_member_event())
     assert server.membership(personal, alice) == "leave"
 
-    lifecycle = router._personal_room_lifecycle
     read_intent = lifecycle._recorded_intent
     reading, release = threading.Event(), threading.Event()
 
@@ -2170,6 +2173,52 @@ async def test_room_reload_during_grant_wakeup(
         assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=router._runtime_view)
 
     assert server.membership(personal, alice) == ("invite" if enabled else "leave")
+    assert server.create_count == 1
+
+
+@pytest.mark.asyncio
+async def test_static_target_restart_wakes_grant_blocked_reinvite(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The replacement target's first sync unblocks a pending re-invite on the surviving lobby observer."""
+    alice, lobby = "@alice:localhost", "!lobby:localhost"
+    server = MatrixServer()
+    router, target = bots(tmp_path, server, monkeypatch)
+    runtime = router.orchestrator
+    runtime.config.agents["helper"].access = ResponderAccessConfig(members_of_rooms=["lobby"])
+    monkeypatch.setattr(server, "joined_rooms", AsyncMock(return_value=nio.JoinedRoomsResponse([lobby])), raising=False)
+    sync = runtime.agent_reply_membership_sync
+    observer = target.matrix_id.full_id
+    sync.observer_loop_started(runtime.config, observer)
+    sync.observer_frame_settled(observer)
+    assert await runtime.refresh_agent_reply_memberships() == "published"
+    personal = await target.personal_rooms.ensure(alice, lobby, server)
+    assert personal is not None
+    server.set_member(personal, alice, "leave")
+
+    sync.observer_closed(runtime.config, observer, reason="test_restart")
+    await router._personal_room_lifecycle.member_event(
+        nio.MatrixRoom(lobby, router.agent_user.user_id),
+        _room_member_event(),
+    )
+    assert server.membership(personal, alice) == "leave"
+
+    config = runtime.config.model_copy(deep=True)
+    config.agents["helper"].display_name = "New Helper"
+    plan = build_config_update_plan(current_config=runtime.config, new_config=config, bots=runtime.agent_bots)
+    assert plan.restart == {"helper"}
+    swap_fleet_bot(runtime, "helper", None)
+    runtime._publish_config(plan, staged=None)
+    replacement = make_test_agent_bot(target.agent_user, orchestrator=runtime)
+    install_runtime_journal_support(replacement)
+    replacement.client = server
+    sync.observer_loop_started(runtime.config, observer)
+    await replacement._on_ingestion_frame_completion(receipt_new=True)
+    assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS)
+
+    assert runtime.agent_reply_memberships.is_allowed(alice, ["lobby"], runtime.config, router.runtime_paths)
+    assert server.membership(personal, alice) == "invite"
     assert server.create_count == 1
 
 

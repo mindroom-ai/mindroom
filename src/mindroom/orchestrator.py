@@ -1336,7 +1336,10 @@ class _MultiAgentOrchestrator:
     async def handle_bot_ready(self, bot: AgentBot) -> None:
         """Handle bot-ready notifications through the public runtime protocol."""
         self._desktop_shares_changed.set()
-        if self.config.personal_agent_instance(bot.agent_name) is not None:
+        settings = self.config.personal_rooms
+        instance = self.config.personal_agent_instance(bot.agent_name)
+        target = bot.agent_name if instance is None else instance.template
+        if settings is not None and settings.agent == target:
             for observer in self.agent_bots.values():
                 observer.personal_room_target_ready()
         self.turn_recovery.schedule()

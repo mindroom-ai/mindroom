@@ -180,8 +180,14 @@ class PersonalRoomLifecycle:
             self._reconcile_now()
 
     def target_ready(self) -> None:
-        """Reconcile at once because a user's own agent has just finished its first sync."""
-        self._reconcile_now()
+        """Resume onboarding when a serving agent completes its first sync."""
+        settings = self.runtime.config.personal_rooms
+        if settings is not None and self._uses_template(settings):
+            # A pass can skip an unsynced per-user agent, so that user's work needs another look at once.
+            self._reconcile_now()
+        else:
+            # A static target gates the whole pass. Reconsider it without resetting its cooldown or backoffs.
+            self.schedule_reconciliation()
 
     def root_space_ready(self) -> None:
         """Revisit records that may have reconciled before room setup made the root Space available."""
