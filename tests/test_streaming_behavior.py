@@ -690,11 +690,12 @@ class TestStreamingBehavior:
         assert content["m.relates_to"]["event_id"] == "$stream_123"
 
     @pytest.mark.asyncio
-    async def test_oversized_nonterminal_sidecar_edits_are_rate_limited(self) -> None:
-        """Oversized in-progress edits should not burst sidecar uploads while final still sends."""
+    @pytest.mark.parametrize("live", [True, False], ids=["live", "ordinary"])
+    async def test_oversized_nonterminal_sidecar_edits_are_rate_limited(self, *, live: bool) -> None:
+        """Only live streams throttle preparation after a veto; ordinary streams can immediately send a shrink."""
         mock_client = _make_matrix_client_mock()
-        now = {"value": 100.0}
-        delivered_edits: list[dict[str, object]] = []
+        now = 100.0
+        delivered_edits: list[dict[str, Any]] = []
 
         async def delivered_edit(
             _client: nio.AsyncClient,
@@ -715,33 +716,62 @@ class TestStreamingBehavior:
             target=MessageTarget.resolve("!test:localhost", "$thread_123", "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
+            event_id="$stream_123",
+            update_interval=5.0,
+            interval_ramp_seconds=0.0,
             **FakeReplyRecords().hooks(),
         )
-        streaming.event_id = "$stream_123"
         streaming.accumulated_text = "x" * 40000
+        publisher = LivePublisher(client=mock_client, room_id=streaming.room_id, seq=0) if live else None
+        streaming.live = publisher
 
         with (
-            patch("mindroom.matrix.large_messages.monotonic", side_effect=lambda: now["value"]),
+            patch("mindroom.streaming.time.time", side_effect=lambda: now),
+            patch("mindroom.matrix.large_messages.monotonic", side_effect=lambda: now),
             patch("mindroom.streaming.edit_message_result", new=mock_edit),
+            patch.object(streaming, "_prepare_delivery_async", wraps=streaming._prepare_delivery_async) as prepare,
         ):
-            assert await streaming._send_or_edit_message(mock_client)
-            assert mock_edit.await_count == 1
-            # Every oversized edit exceeds 27 KB, so its size-proportional
-            # interval always outlasts the 5 s floor.
+            assert await streaming._send_or_edit_message(mock_client, boundary_refresh=True)
+            ack = streaming._acknowledged_progress
             interval = calculate_event_size(delivered_edits[0]) / 4096
-            assert interval > 5.0
-
-            now["value"] = 100.0 + interval - 1.0
-            streaming.accumulated_text += "y"
-            streaming._count_text_mutation(1)
-            assert await streaming._send_or_edit_message(mock_client)
+            veto_at = now = 100.0 + interval - 1.0
+            if publisher is not None:
+                publisher.seq = 1
+            streaming._append_incremental_text("y")
+            capture = asyncio.get_running_loop().create_future()
+            await streaming._throttled_send(mock_client, capture_completions=(capture,))
             assert mock_edit.await_count == 1
+            assert capture.done()
+            assert capture.result() is None
+            assert streaming.last_delta_at == veto_at
+            assert streaming.last_boundary_refresh_at == 100.0
+            assert streaming._acknowledged_progress is ack
+            assert streaming._committed_live_seq == (0 if live else -1)
+            assert streaming.chars_since_last_update == 1
+            assert streaming.has_uncommitted_presentation()
 
-            now["value"] = 100.0 + interval
-            streaming.accumulated_text += "z"
-            streaming._count_text_mutation(1)
-            assert await streaming._send_or_edit_message(mock_client)
+            if publisher is not None:
+                for offset in (0.5, 1.0, 2.0):
+                    now = veto_at + offset
+                    publisher.seq += 1
+                    streaming._append_incremental_text("z")
+                    await streaming._throttled_send(mock_client)
+                assert prepare.await_count == 2
+                assert mock_edit.await_count == 1
+                assert streaming.last_update == veto_at
+                now = veto_at + streaming.update_interval
+            else:
+                assert streaming.last_update == 100.0
+                now = veto_at + 0.5  # Still under the global cooldown.
+                streaming.accumulated_text = "Short replacement"
+            await streaming._throttled_send(mock_client)
+
+            assert prepare.await_count == 3
             assert mock_edit.await_count == 2
+            assert streaming.completion().acknowledged_body == streaming.accumulated_text
+            assert not streaming.has_uncommitted_presentation()
+            if publisher is not None:
+                assert delivered_edits[-1]["m.new_content"][LIVE_CHECKPOINT_KEY] == publisher.checkpoint()
 
     @pytest.mark.asyncio
     async def test_rate_limited_oversized_nonterminal_edit_resolves_capture_completion(self) -> None:
@@ -3105,20 +3135,26 @@ class TestStreamingBehavior:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("accepted", [True, False], ids=["landed", "failed"])
-    async def test_progress_checkpoint_tracks_the_edit_that_landed(self, *, accepted: bool) -> None:
+    async def test_progress_checkpoint_tracks_the_edit_that_landed(self, *, accepted: bool) -> None:  # noqa: PLR0915
         """While edit A waits for Matrix, buffered B cannot change A's checkpoint or watermark."""
         client = _make_matrix_client_mock()
         entered = asyncio.Event()
         release = asyncio.Event()
         records = FakeReplyRecords()
         visible: list[str] = []
-        sent_entry = _call("search_web")
-        sent_state = {"steps": ["A"]}
+        retained: list[Sequence[ToolTraceEntry]] = []
+        sent_steps = ["A"]
+        sent_entry = ToolTraceEntry(
+            "tool_call_started",
+            "search_web",
+            call=ReportedCall("call-1", "search_web", {"steps": sent_steps}),
+        )
 
-        def note_visible(body: str, _trace: Sequence[ToolTraceEntry]) -> None:
+        def note_visible(body: str, trace: Sequence[ToolTraceEntry]) -> None:
             assert records.writes[-1].kind == "progress_delivered"
             assert streaming.committed_presentation().acknowledged_body == body
             visible.append(body)
+            retained.append(trace)
 
         streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
@@ -3132,7 +3168,7 @@ class TestStreamingBehavior:
         )
         live = LivePublisher(client=client, room_id=streaming.room_id, seq=7)
         streaming.live = live
-        streaming.presentation_state = sent_state
+        streaming.presentation_state = {"steps": sent_steps}
         streaming._presentation.append_tool_trace(sent_entry)
         streaming.apply_chunk("A")
 
@@ -3176,10 +3212,20 @@ class TestStreamingBehavior:
             streaming.require_committed_presentation()
         # Neither the captured write-ahead trace nor the caller's state aliases the checkpoint.
         render_body(records.writes[0].progress.presentation)[1][0].tool_name = "changed after delivery"
-        sent_state["steps"].append("changed after delivery")
-        assert streaming.committed_presentation() == (
-            StreamingPresentation("A", "A", (sent_entry,), {"steps": ["A"]}) if accepted else StreamingPresentation("")
-        )
+        sent_steps.append("source only")
+        if not accepted:
+            assert streaming.committed_presentation() == StreamingPresentation("")
+            return
+        retained_call = retained[0][0].call
+        assert retained_call is not None
+        assert retained_call.tool_args == {"steps": ["A"]}
+        retained_call.tool_args["steps"].append("callback only")
+        committed = streaming.committed_presentation()
+        assert committed == StreamingPresentation("A", "A", (sent_entry,), {"steps": ["A"]})
+        committed_call = committed.tool_trace[0].call
+        assert committed_call is not None
+        assert committed_call.tool_args == {"steps": ["A"]}
+        assert sent_steps == ["A", "source only"]
 
     @pytest.mark.asyncio
     async def test_empty_progress_completes_capture_without_a_write(self) -> None:

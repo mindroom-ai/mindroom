@@ -3,9 +3,10 @@
 import asyncio
 import json
 from collections.abc import AsyncIterator
+from copy import deepcopy
 from pathlib import Path
 from typing import BinaryIO
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import nio
 import pytest
@@ -294,39 +295,59 @@ async def test_an_oversized_progress_edit_uploads_bounded_reasoning() -> None:
     assert REASONING_CONTENT_KEY not in payload
 
 
-def test_long_reasoning_adds_little_to_the_oversized_edit_cooldown(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Reasoning barely lengthens an oversized answer's wait, so it does not hold back answer text."""
-    clock = [1000.0]
-    monkeypatch.setattr("mindroom.matrix.large_messages.monotonic", lambda: clock[0])
+def test_long_reasoning_is_only_measured_for_an_allowed_oversized_edit() -> None:
+    """Only an oversized edit reserving cooldown needs the exact size of bounded reasoning."""
+    now = 1000.0
+    segments = [{"start": 31_999, "after_tool": 0}, {"start": 32_000, "after_tool": 1}]
+    reasoning = {"text": "🧪" * 20_000, "duration_ms": 1, "segments": segments}
 
-    def edit(event_id: str, reasoning: dict[str, object] | None) -> dict[str, object]:
+    def edit(body: str, reasoning: dict[str, object] | None) -> dict[str, object]:
         extra = {REASONING_CONTENT_KEY: reasoning} if reasoning else {}
-        source = {"body": "a" * 40000, "msgtype": "m.notice", STREAM_STATUS_KEY: STREAM_STATUS_STREAMING, **extra}
         return {
-            "body": "* " + "a" * 40000,
+            "body": f"* {body}",
             "msgtype": "m.notice",
             **extra,
-            "m.new_content": source,
-            "m.relates_to": {"rel_type": "m.replace", "event_id": event_id},
+            "m.new_content": {"body": body, "msgtype": "m.notice", STREAM_STATUS_KEY: STREAM_STATUS_STREAMING, **extra},
+            "m.relates_to": {"rel_type": "m.replace", "event_id": "$reasoning"},
         }
 
-    def allowed_after(seconds: float, event_id: str, reasoning: dict[str, object] | None) -> bool:
-        clock[0] = 1000.0
-        assert should_send_oversized_nonterminal_streaming_edit(
-            room_id="!room:server",
-            original_event_id=event_id,
-            edit_content=edit(event_id, reasoning),
-        )
-        clock[0] = 1000.0 + seconds
+    def allowed(payload: dict[str, object]) -> bool:
         return should_send_oversized_nonterminal_streaming_edit(
             room_id="!room:server",
-            original_event_id=event_id,
-            edit_content=edit(event_id, reasoning),
+            original_event_id="$reasoning",
+            edit_content=payload,
         )
 
-    wait = next(seconds for seconds in range(1, 600) if allowed_after(seconds, f"$plain{seconds}", None))
-    # The sidecar carries a bounded part of the reasoning, so it adds a few seconds at most.
-    assert allowed_after(wait + 5, "$reasoning", {"text": "r" * 256_000, "duration_ms": 1})
+    body = "a" * 40_000
+    oversized = edit(body, reasoning)
+    original = deepcopy(oversized)
+    bounded = edit(body, {"text": "🧪" * 16_000 + "…", "duration_ms": 1, "segments": segments[:1]})
+    del bounded[REASONING_CONTENT_KEY]
+    expires_at = now + calculate_event_size(bounded) / 4096
+    with (
+        patch("mindroom.matrix.large_messages.monotonic", side_effect=lambda: now),
+        patch("mindroom.matrix.large_messages.calculate_event_size", wraps=calculate_event_size) as measure,
+    ):
+        assert allowed(oversized)
+        assert measure.call_args.args == (bounded,)
+        now = expires_at - 0.01
+
+        measure.reset_mock()
+        assert not allowed(oversized)
+        assert measure.call_count == 1
+        assert measure.call_args.args == (edit(body, None),)
+
+        measure.reset_mock()
+        assert allowed(edit("Shorter", reasoning))
+        assert measure.call_count == 1
+        assert measure.call_args.args == (edit("Shorter", None),)
+
+        now = expires_at
+        measure.reset_mock()
+        assert allowed(oversized)
+        assert measure.call_count == 2
+
+    assert oversized == original
 
 
 @pytest.mark.asyncio
