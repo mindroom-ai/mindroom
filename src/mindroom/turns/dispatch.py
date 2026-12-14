@@ -82,7 +82,7 @@ from mindroom.thread_summary.schedule import (
     should_queue_thread_summary,
     thread_summary_message_count_hint,
 )
-from mindroom.thread_utils import analyze_message_mentions, get_agents_in_thread, mentions_another_participant
+from mindroom.thread_utils import get_agents_in_thread, mentions_another_participant
 from mindroom.timestamp_formatting import normalize_timestamp_ms
 from mindroom.timing import (
     DispatchPipelineTiming,
@@ -809,27 +809,10 @@ class TurnDispatcher:
             # queue sees an edit that readdresses a queued message after their history was read.
             and not prepared.turn.queues_other_run(prepared.turn.facts.run_identity)
         )
-        context = prepared.dispatch.context
-        thread_history = context.thread_history
-        target = prepared.dispatch.target
-        thread_id = target.resolved_thread_id
-        room_scope_root = target.source_thread_id is None and thread_id is not None
-        if thread_id is not None and prepared.handled_turn.is_coalesced:
-            # A new thread sees its root, not the other room events coalesced with it.
-            if room_scope_root:
-                return False
-            # Promotion moves the batch into the thread, not its sibling uploads into the thread's history.
-            if media_events := prepared.turn.media_events:
-                visible_event_ids = {thread_id, *(message.event_id for message in thread_history)}
-                if any(media.event_id not in visible_event_ids for media in media_events):
-                    return False
-
-        # An addressed successor must not in turn yield to a reply that needs the agent to have answered first.
-        require_explicit_mention = room_scope_root or bool(context.mentioned_agents)
-        history_degraded = is_thread_history_degraded(thread_history)
-        # Dispatch intentionally doesn't read history for a room-scope root. On replay, its
-        # thread can already have a newer pending turn; the local journal can prove that.
-        if history_degraded or (may_be_superseded and room_scope_root):
+        thread_history = prepared.dispatch.context.thread_history
+        thread_id = prepared.dispatch.target.resolved_thread_id
+        if is_thread_history_degraded(thread_history):
+            # Thread history degraded, so only pending journal events can prove a newer message.
             newer_turn_found = await has_newer_unresponded_journal_thread_event(
                 room_id=room.room_id,
                 event=event,
@@ -839,15 +822,11 @@ class TurnDispatcher:
                 pending_turns=self.deps.pending_turns,
                 classify=partial(self.deps.ingress.classify_source, room_id=room.room_id),
                 is_handled=partial(self.deps.turn_store.handled_among, room.room_id),
-                for_another_participant=partial(
-                    self._for_another_participant,
-                    room,
-                    require_explicit_mention=require_explicit_mention,
-                ),
+                for_another_participant=partial(self._for_another_participant, room),
                 has_command_claim=partial(self.deps.turn_policy.has_command_claim, room.room_id),
                 logger=self.deps.logger,
             )
-            if history_degraded and may_be_superseded and not newer_turn_found:
+            if may_be_superseded and not newer_turn_found:
                 self.deps.logger.warning(
                     "Thread replay guard degraded; proceeding without negative newer-message proof",
                     event_id=event.event_id,
@@ -862,7 +841,6 @@ class TurnDispatcher:
                 prepared.turn.facts.run_identity,
                 thread_history,
                 may_be_superseded_by_newer_requester_turn=may_be_superseded,
-                require_explicit_mention=require_explicit_mention,
             )
         if newer_turn_found and await visible_responses.settle_superseded_turn(prepared.handled_turn):
             self.deps.logger.info(
@@ -1098,7 +1076,6 @@ class TurnDispatcher:
         thread_history: Sequence[ResolvedVisibleMessage],
         *,
         may_be_superseded_by_newer_requester_turn: bool,
-        require_explicit_mention: bool,
     ) -> bool:
         """Return True when a newer unresponded message of the same run identity exists."""
         return await has_newer_unresponded_in_thread(
@@ -1109,11 +1086,7 @@ class TurnDispatcher:
             pending_turns=self.deps.pending_turns,
             classify=partial(self.deps.ingress.classify_source, room_id=room.room_id),
             is_handled=partial(self.deps.turn_store.handled_among, room.room_id),
-            for_another_participant=partial(
-                self._for_another_participant,
-                room,
-                require_explicit_mention=require_explicit_mention,
-            ),
+            for_another_participant=partial(self._for_another_participant, room),
             has_command_claim=partial(self.deps.turn_policy.has_command_claim, room.room_id),
             logger=self.deps.logger,
         )
@@ -1124,10 +1097,8 @@ class TurnDispatcher:
         event_id: str,
         source: Mapping[str, object],
         facts: IngressFacts,
-        *,
-        require_explicit_mention: bool = False,
     ) -> bool:
-        """Return whether this candidate may be left unanswered by this agent.
+        """Return whether a message may be for other agents or people only, so this agent may never answer it.
 
         A voice message is judged by the transcript ingress stored for this agent;
         one not transcribed yet could be for anyone. An upload that mentions nobody
@@ -1136,25 +1107,11 @@ class TurnDispatcher:
         """
         voice = await self.deps.turn_store.prepared_voice_for_source(event_id)
         content = voice.to_content() if voice is not None else source.get("content")
-        config, paths = self.deps.runtime.config, self.deps.runtime_paths
-        candidate = {**source, "content": content}
-        if require_explicit_mention:
-            # A pending row cannot tell us whether an unmentioned reply will get an answer:
-            # that depends on who has already spoken in the thread, even in auto rooms.
-            analysis = analyze_message_mentions(
-                candidate,
-                self.deps.matrix_id,
-                config,
-                paths,
-                room=room,
-                trust_skip_mentions=facts.sender_is_managed,
-            )
-            return self.deps.matrix_id not in analysis.mentioned_agents
         mentions = mentions_another_participant(
-            candidate,
+            {**source, "content": content},
             self.deps.matrix_id,
-            config,
-            paths,
+            self.deps.runtime.config,
+            self.deps.runtime_paths,
             room=room,
             requester_user_id=facts.run_requester_id,
             membership_index=self.deps.runtime.agent_reply_memberships,

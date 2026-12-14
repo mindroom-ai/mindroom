@@ -12,8 +12,9 @@ Concurrent preparation was a measured candidate for reducing that delay, not a p
 
 ## Decisions
 
-- Completed root batches and bypass events in a threaded room share the bounded preparation pool because an unrelated root should not delay them.
+- Completed root batches and bypass events that start threads share the bounded preparation pool because an unrelated root should not delay them.
 - Explicit threads, active follow-up queues, and rooms configured as one conversation keep serial dispatch, because their batches are not independent.
+- Silent wakes without a thread also keep serial dispatch within their lane: they deliver to the shared room timeline even in a threaded room.
 - The bound stays at eight: a sixteen-slot trial did not improve the workload and nearly doubled summed preparation time (see [Durable batch controls](#durable-batch-controls)).
 - The change is kept for independently blocked roots and bounded ownership even though it produced no large application speedup.
 

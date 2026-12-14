@@ -1115,9 +1115,20 @@ async def test_room_media_promotion_does_not_rescan_a_text_only_burst(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("already_claimed", [False, True])
-async def test_thread_caption_promotes_only_unclaimed_media_during_room_dispatch(already_claimed: bool) -> None:
-    """Promotion must not take ownership from a serial or detached room dispatch."""
+@pytest.mark.parametrize(
+    ("single_conversation", "already_claimed"),
+    [
+        pytest.param(True, False, id="serial-promotion"),
+        pytest.param(False, False, id="detached-bypass-promotion"),
+        pytest.param(True, True, id="claimed-media"),
+    ],
+)
+async def test_thread_caption_promotes_only_unclaimed_media_during_room_dispatch(
+    *,
+    single_conversation: bool,
+    already_claimed: bool,
+) -> None:
+    """A caption can promote queued media behind either kind of dispatch, but cannot steal claimed media."""
     started = asyncio.Event()
     release = asyncio.Event()
     batches: list[PreparedTurn] = []
@@ -1134,7 +1145,7 @@ async def test_thread_caption_promotes_only_unclaimed_media_during_room_dispatch
         dispatch_turn=dispatch,
         debounce_seconds=lambda: 1.0,
         is_shutting_down=lambda: False,
-        room_scope_is_single_conversation=lambda _room: already_claimed,
+        room_scope_is_single_conversation=lambda _room: single_conversation,
     )
     upload = _image_pending("$upload:localhost", 1_000_000, submission=_final() if already_claimed else _open())
     upload.facts = replace(upload.facts, source_kind=MEDIA_SOURCE_KIND)

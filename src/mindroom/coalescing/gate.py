@@ -1348,7 +1348,8 @@ class CoalescingGate:
     ) -> bool:
         if self._queued_kind(front) is not QueueKind.BYPASS:
             return False
-        parallel_root = self._allows_parallel_root_preparation(key)
+        # A silent wake with no thread targets the shared room timeline, not a new thread.
+        parallel_root = self._allows_parallel_root_preparation(key) and not front.pending_event.facts.silent
         if parallel_root:
             if not await self._wait_for_root_preparation_capacity(gate, front):
                 return True
@@ -1357,7 +1358,7 @@ class CoalescingGate:
             if earlier:
                 await asyncio.wait(earlier)
         # A lane can insert an earlier event, or an edit can change the front's kind.
-        if not gate.queue or self._queued_kind(gate.queue[0]) is not QueueKind.BYPASS:
+        if not gate.queue or gate.queue[0] is not front or self._queued_kind(front) is not QueueKind.BYPASS:
             return True
         claimed_admissions = self._claim_front_events(gate, 1)
         if parallel_root:

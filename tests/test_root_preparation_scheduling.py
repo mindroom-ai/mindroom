@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import nio
@@ -11,6 +12,7 @@ import pytest
 from mindroom.coalescing.batch import CoalescingKey, PreparedTurn, RequesterCoalescingOwner
 from mindroom.coalescing.cleanup import ReadyPendingEvent
 from mindroom.coalescing.gate import _MAX_ROOT_PREPARATIONS, CoalescingGate
+from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from tests.support.turn_inputs import live_turn_claim, make_pending_event, turn_claim_is_live
 from tests.test_turns_focused import _build_harness, _image_event, _room_with_members, _single_agent_config, _text_event
 
@@ -33,6 +35,7 @@ async def _admit_root(
     key: CoalescingKey = _KEY,
     claim: TurnClaim | None = None,
     body: str | None = None,
+    silent: bool = False,
 ) -> None:
     event = nio.RoomMessageText.from_dict(
         {
@@ -43,7 +46,10 @@ async def _admit_root(
             "content": {"msgtype": "m.text", "body": body or event_id},
         },
     )
-    pending = make_pending_event(event, nio.MatrixRoom(key.room_id, "@mindroom:localhost"), source_kind="message")
+    source_kind = SILENT_SCHEDULE_SOURCE_KIND if silent else MESSAGE_SOURCE_KIND
+    pending = make_pending_event(event, nio.MatrixRoom(key.room_id, "@mindroom:localhost"), source_kind=source_kind)
+    if silent:
+        pending.facts = replace(pending.facts, silent=True)
     pending.claim = claim
     await gate.admit(
         key,
@@ -277,6 +283,33 @@ async def test_bypass_is_a_dispatch_barrier_only_within_a_single_conversation(
         release_bypass.set()
         await gate.drain_all()
     assert started == ["$a", "$bypass", "$c"]
+
+
+@pytest.mark.asyncio
+async def test_room_level_silent_wakes_keep_fifo_order_in_a_threaded_room() -> None:
+    """Silent wakes without a thread share the room timeline, even when other BYPASS roots are independent."""
+    first_started, second_started, release_first = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def dispatch(turn: PreparedTurn) -> None:
+        if turn.event.event_id == "$first":
+            first_started.set()
+            await release_first.wait()
+        else:
+            second_started.set()
+
+    gate = CoalescingGate(dispatch_turn=dispatch, debounce_seconds=lambda: 0.0, is_shutting_down=lambda: False)
+    try:
+        await _admit_root(gate, "$first", silent=True)
+        await asyncio.wait_for(first_started.wait(), timeout=1)
+        await _admit_root(gate, "$second", silent=True)
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(second_started.wait(), timeout=0.02)
+        assert gate.has_pending_source_event("$second")
+        release_first.set()
+        await asyncio.wait_for(second_started.wait(), timeout=1)
+    finally:
+        release_first.set()
+        await gate.drain_all()
 
 
 @pytest.mark.asyncio

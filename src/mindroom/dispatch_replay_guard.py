@@ -12,7 +12,7 @@ from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from typing import TYPE_CHECKING, cast
 
 from mindroom.tool_system.events import body_without_tool_markers
-from mindroom.turns.facts import command_for, is_voice_echo, source_disposition_for
+from mindroom.turns.facts import command_for, is_voice_echo
 
 if TYPE_CHECKING:
     import structlog
@@ -105,8 +105,8 @@ async def _is_unresponded_requester_event(
     display artifact rather than a turn, a message that may be for another
     participant -- one mentioning only others, or an upload or untranscribed
     voice message whose addressee is not known yet -- may never become this
-    agent's turn, and commands and goal-specific turns do not answer an
-    earlier ordinary request. None of these can be decided from a column.
+    agent's turn, and a command exits dispatch long before a response would be
+    owed -- so none of the four can be decided from a column.
 
     ``handled`` stays even though a pending row is the journal's own answer
     to "unfinished". The two records settle at different moments: a source is
@@ -130,8 +130,7 @@ async def _is_unresponded_requester_event(
             if isinstance(content, Mapping)
             else body
         )
-        # Ingress handles goal dispositions separately from ordinary slash commands.
-        if command_for(facts, command_text) is not None or source_disposition_for(facts, command_text) is not None:
+        if command_for(facts, command_text) is not None:
             return False
     # Ingress still recovers an already claimed slash command after a plugin removes its spelling.
     return not await has_command_claim(event.event_id)
@@ -151,11 +150,12 @@ async def has_newer_unresponded_journal_thread_event(
     has_command_claim: _CommandClaimLookup,
     logger: structlog.stdlib.BoundLogger,
 ) -> bool:
-    """Return positive journal proof of a newer requester turn without reading thread history.
+    """Return positive journal proof of a newer requester turn for degraded replay history.
 
-    Use this when dispatch history could not be read or for a root that skips
-    reading its own thread. An unreadable journal or an absence of proof lets
-    the older turn run.
+    The negative-proof sibling of ``has_newer_unresponded_in_thread``, for
+    turns whose thread history could not be read. It acts only on proof, so
+    every way of not knowing -- an unreadable journal included -- means the
+    older turn runs.
     """
     if thread_id is None or event.server_timestamp is None or not may_be_superseded_by_newer_requester_turn:
         return False

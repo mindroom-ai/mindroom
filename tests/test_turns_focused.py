@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, fields, replace
 from functools import partial
 from types import SimpleNamespace
@@ -52,7 +52,7 @@ from mindroom.coalescing.ingress_lanes import _IngressAdmissionClosedError
 from mindroom.command_turn_executor import CommandTurnExecutor, CommandTurnExecutorDeps
 from mindroom.commands.parsing import CommandType, command_parser
 from mindroom.config.access import ResponderAccessConfig
-from mindroom.config.agent import AgentConfig, RoomConfig
+from mindroom.config.agent import AgentConfig
 from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig, RouterConfig
@@ -217,7 +217,6 @@ if TYPE_CHECKING:
 
     from mindroom.coalescing.gate import CoalescingDrainResult
     from mindroom.coalescing.ingress_ticket import IngressTicket
-    from mindroom.config.agent import RoomReplyMode
     from mindroom.delivery_gateway import DeliveryGateway, EditTextRequest, SendTextRequest
     from mindroom.hooks.context import MessageEnvelope
     from mindroom.judgment.state import JudgmentRequest
@@ -647,21 +646,6 @@ def _serve_conversation(harness: _Harness, messages: Iterable[ResolvedVisibleMes
     reader = harness.ingress.deps.resolver.deps.conversation_reader
     reader.read.return_value = page
     reader.read_strict.return_value = page
-
-
-def _serve_events(harness: _Harness, events: Iterable[nio.RoomMessage]) -> None:
-    _serve_conversation(
-        harness,
-        [
-            make_visible_message(
-                sender=event.sender,
-                event_id=event.event_id,
-                timestamp=event.server_timestamp,
-                content=event.source["content"],
-            )
-            for event in events
-        ],
-    )
 
 
 def _conversation_reader(thread_history: ThreadHistoryResult | None = None) -> ConversationReader:
@@ -1240,194 +1224,6 @@ async def _hold_thread_response(lifecycle: ResponseLifecycleCoordinator, *, send
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reply_started", [False, True], ids=["root-first", "reply-first"])
-@pytest.mark.parametrize(
-    ("reply_mode", "reply_mentions_agent", "superseded"),
-    [
-        pytest.param("auto", False, False, id="auto-unmentioned"),
-        pytest.param("auto", True, True, id="auto-addressed"),
-        pytest.param("mentions", True, True, id="mentions-addressed"),
-        pytest.param("mentions", False, False, id="mentions-unmentioned"),
-    ],
-)
-async def test_replayed_media_root_needs_a_newer_reply_that_can_answer_independently(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    reply_mode: RoomReplyMode,
-    *,
-    reply_mentions_agent: bool,
-    superseded: bool,
-    reply_started: bool,
-) -> None:
-    """Without thread history, an unmentioned follow-up cannot replace the mention that opens the thread."""
-    config = _single_agent_config(tmp_path, "thread")
-    config.rooms[_ROOM_ID] = RoomConfig(reply_mode=reply_mode)
-    harness = _build_harness(config, tmp_path)
-    lifecycle = ResponseLifecycleCoordinator()
-    monkeypatch.setattr(harness.runner, "lifecycle_coordinator", lifecycle)
-    room = _room_with_members(config, "general")
-    root = _image_event(event_id=_THREAD_ROOT)
-    agent_mention = {"user_ids": [_entity_user_id(config, "general")]}
-    root.source["content"]["m.mentions"] = agent_mention
-    reply = _text_event(
-        "Describe the picture",
-        event_id="$reply",
-        thread_id=_THREAD_ROOT,
-        origin_server_ts=2_000_000,
-    )
-    if reply_mentions_agent:
-        reply.source["content"]["m.mentions"] = agent_mention
-    for event, kind in ((root, EventKind.MEDIA), (reply, EventKind.MESSAGE)):
-        await harness.journal_principal.admit(_inbound_event(room.room_id, event, kind, EventClass.ACTIONABLE))
-
-    async with _hold_thread_response(lifecycle, sender=root.sender) if reply_started else nullcontext():
-        with turn_dispatch_recovery_scope(active=True), capture_logs() as logs:
-            assert await harness.ingress.handle_media_event(room, root) is TurnDispatchOutcome.DEFERRED
-            assert (await asyncio.wait_for(harness.gate.drain_all(), timeout=1)).completed
-        await harness.runner.settle_inbox_responses()
-        assert harness.policy.plan_turn_calls == (0 if superseded else 1)
-        assert [request.response_envelope.source_event_id for request in harness.runner.requests] == (
-            [] if superseded else [root.event_id]
-        )
-        assert harness.ignored_dispatch_sources == ([(root.event_id,)] if superseded else [])
-        assert _skip_logs(logs) == ([(root.event_id, _THREAD_ROOT)] if superseded else [])
-        assert await harness.journal_principal.is_pending(reply.event_id)
-    await harness.journal_store.close()
-
-
-@pytest.mark.asyncio
-async def test_unmentioned_reply_in_multi_human_thread_does_not_supersede_replayed_root(tmp_path: Path) -> None:
-    """An auto room still needs an explicit address once multiple people are talking in a thread."""
-    bob = "@bob:localhost"
-    config = with_responder_access(_single_agent_config(tmp_path, "thread"), "general", users=[_SENDER, bob])
-    harness = _build_harness(config, tmp_path)
-    room = _room_with_members(config, "general")
-    room.add_member(bob, "Bob", None)
-    root = _text_event("Can you help?", event_id=_THREAD_ROOT)
-    root.source["content"]["m.mentions"] = {"user_ids": [_entity_user_id(config, "general")]}
-    other = _text_event(
-        "What happened?",
-        event_id="$bob",
-        thread_id=_THREAD_ROOT,
-        origin_server_ts=2_000_000,
-        sender=bob,
-    )
-    follow_up = _text_event(
-        "The build failed",
-        event_id="$follow-up",
-        thread_id=_THREAD_ROOT,
-        origin_server_ts=3_000_000,
-    )
-    events = (root, other, follow_up)
-    for event in events:
-        await harness.journal_principal.admit(
-            _inbound_event(room.room_id, event, EventKind.MESSAGE, EventClass.ACTIONABLE),
-        )
-    _serve_events(harness, events)
-
-    try:
-        with turn_dispatch_recovery_scope(active=True):
-            for event in events:
-                await harness.deliver(room, event)
-        assert [request.response_envelope.source_event_id for request in harness.runner.requests] == [root.event_id]
-        assert harness.ignored_dispatch_sources == [(other.event_id,), (follow_up.event_id,)]
-    finally:
-        await harness.journal_store.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("promoted", [False, True], ids=["room-root", "promoted-into-thread"])
-async def test_thread_reply_does_not_discard_coalesced_room_root_media(tmp_path: Path, *, promoted: bool) -> None:
-    """A newer thread reply cannot recover an image posted separately at room scope."""
-    config = _single_agent_config(tmp_path, "thread")
-    harness = _build_harness(config, tmp_path, debounce_seconds=30)
-    room = _room_with_members(config, "general")
-    mention = {"user_ids": [_entity_user_id(config, "general")]}
-    image = _image_event(event_id="$image:localhost")
-    root = _image_event(event_id=_THREAD_ROOT) if promoted else None
-    caption = _text_event(
-        "What's in this picture?",
-        event_id="$caption:localhost" if promoted else _THREAD_ROOT,
-        thread_id=_THREAD_ROOT if promoted else None,
-        origin_server_ts=2_000_000,
-    )
-    reply = _text_event(
-        "Look at the foreground",
-        event_id="$reply:localhost",
-        thread_id=_THREAD_ROOT,
-        origin_server_ts=3_000_000,
-    )
-    caption.source["content"]["m.mentions"] = reply.source["content"]["m.mentions"] = mention
-    images = (image, root) if root is not None else (image,)
-    for upload in images:
-        upload.source["content"][constants.SUBMISSION_CONTENT_KEY] = {"id": "image-caption", "more": True}
-        await harness.journal_principal.admit(
-            _inbound_event(room.room_id, upload, EventKind.MEDIA, EventClass.ACTIONABLE),
-        )
-    caption.source["content"][constants.SUBMISSION_CONTENT_KEY] = {"id": "image-caption", "more": False}
-    for event in (caption, reply):
-        await harness.journal_principal.admit(
-            _inbound_event(room.room_id, event, EventKind.MESSAGE, EventClass.ACTIONABLE),
-        )
-    if root is not None:
-        _serve_events(harness, (root, caption, reply))
-
-    try:
-        with turn_dispatch_recovery_scope(active=True):
-            for upload in images:
-                assert await harness.ingress.handle_media_event(room, upload) is TurnDispatchOutcome.DEFERRED
-            await harness.deliver(room, caption)
-            [batch] = harness.gate_batches
-            assert batch.coalescing_key.thread_id == (_THREAD_ROOT if promoted else None)
-            image_ids = tuple(upload.event_id for upload in images)
-            assert batch.handled_turn.source_event_ids == (*image_ids, caption.event_id)
-            await harness.deliver(room, reply)
-        assert [request.reply_to_event_id for request in harness.runner.requests] == [caption.event_id, reply.event_id]
-        preparation = harness.runner.requests[0].payload_preparation
-        assert preparation is not None
-        assert tuple(event.event_id for event in preparation.payload_inputs.media_events) == image_ids
-        assert harness.ignored_dispatch_sources == []
-    finally:
-        await harness.journal_store.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("history_degraded", [False, True], ids=["visible-history", "journal-fallback"])
-async def test_addressed_successor_keeps_opening_request_in_mentions_room(
-    tmp_path: Path,
-    history_degraded: bool,
-) -> None:
-    """An addressed reply can replace the root, but an unmentioned follow-up cannot replace that reply."""
-    config = _single_agent_config(tmp_path, "thread")
-    config.rooms[_ROOM_ID] = RoomConfig(reply_mode="mentions")
-    harness = _build_harness(config, tmp_path)
-    room = _room_with_members(config, "general")
-    mention = {"user_ids": [_entity_user_id(config, "general")]}
-    root = _text_event("Can you help?", event_id=_THREAD_ROOT)
-    reply = _text_event("Inspect the build", event_id="$reply", thread_id=_THREAD_ROOT, origin_server_ts=2_000_000)
-    follow_up = _text_event("It failed", event_id="$follow-up", thread_id=_THREAD_ROOT, origin_server_ts=3_000_000)
-    root.source["content"]["m.mentions"] = reply.source["content"]["m.mentions"] = mention
-    events = (root, reply, follow_up)
-    for event in events:
-        await harness.journal_principal.admit(
-            _inbound_event(room.room_id, event, EventKind.MESSAGE, EventClass.ACTIONABLE),
-        )
-    if history_degraded:
-        _serve_degraded_history(harness)
-    else:
-        _serve_events(harness, events)
-
-    try:
-        with turn_dispatch_recovery_scope(active=True), capture_logs() as logs:
-            for event in events:
-                await harness.deliver(room, event)
-        assert [request.reply_to_event_id for request in harness.runner.requests] == [reply.event_id]
-        assert _skip_logs(logs) == [(root.event_id, _THREAD_ROOT)]
-    finally:
-        await harness.journal_store.close()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("shutdown", [False, True], ids=["fifo", "process-shutdown"])
 async def test_room_root_hands_off_while_its_thread_lock_is_busy(
     tmp_path: Path,
@@ -1596,40 +1392,6 @@ async def test_older_voice_turn_reaches_policy_despite_newer_text(
         assert echo.extra_content[constants.VOICE_SOURCE_EVENT_ID_KEY] == event.event_id
     else:
         assert harness.gateway.sent == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("scope", ["room-root", "visible-history", "journal-fallback"])
-async def test_goal_resume_cannot_supersede_pending_request(tmp_path: Path, scope: str) -> None:
-    """An addressed resume with no saved goal cannot take the place of an ordinary request."""
-    config = _single_agent_config(tmp_path, "thread")
-    harness = _build_harness(config, tmp_path)
-    room = _room_with_members(config, "general")
-    event = _text_event(
-        "Can you inspect the build?",
-        event_id=_THREAD_ROOT if scope == "room-root" else "$request",
-        thread_id=None if scope == "room-root" else _THREAD_ROOT,
-    )
-    resume = _text_event("/goal resume", event_id="$resume", thread_id=_THREAD_ROOT, origin_server_ts=2_000_000)
-    mention = {"user_ids": [_entity_user_id(config, "general")]}
-    event.source["content"]["m.mentions"] = resume.source["content"]["m.mentions"] = mention
-    for pending in (event, resume):
-        await harness.journal_principal.admit(
-            _inbound_event(room.room_id, pending, EventKind.MESSAGE, EventClass.ACTIONABLE),
-        )
-    if scope == "visible-history":
-        _serve_events(harness, (resume,))
-    elif scope == "journal-fallback":
-        _serve_degraded_history(harness)
-
-    try:
-        with turn_dispatch_recovery_scope(active=True), capture_logs() as logs:
-            await harness.deliver(room, event)
-            await harness.deliver(room, resume)
-        assert [request.reply_to_event_id for request in harness.runner.requests] == [event.event_id]
-        assert _skip_logs(logs) == []
-    finally:
-        await harness.journal_store.close()
 
 
 @pytest.mark.asyncio
