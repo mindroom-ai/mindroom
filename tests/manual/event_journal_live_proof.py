@@ -247,22 +247,24 @@ async def prove_recursion_depth(
     """
     root = await _send(client, room_id, _text("depth root"))
     reply = await _send(client, room_id, _threaded(root, "depth reply"))
-    await _send(client, room_id, _edit(reply, "depth reply edited"))
+    edit = await _send(client, room_id, _edit(reply, "depth reply edited"))
 
+    # The public iterator exposes the server's exact report on refusal. The
+    # impossible floor must raise before yielding even the first event.
     reported: int | None = None
-    seen: list[str] = []
-    method, path = nio.Api.room_get_event_relations(
-        client.access_token,
-        room_id,
-        root,
+    depth_enforced = False
+    relations = client.room_get_event_relations(
+        room_id=room_id,
+        event_id=root,
         recurse=True,
+        minimum_recursion_depth=99,
     )
-    async with httpx.AsyncClient(timeout=30) as http:
-        response = await http.request(method, f"{client.homeserver}{path}")
-        response.raise_for_status()
-        body = response.json()
-        reported = body.get("recursion_depth")
-        seen = [event["event_id"] for event in body["chunk"]]
+    try:
+        async with contextlib.aclosing(relations):
+            await anext(relations, None)
+    except nio.InsufficientRecursionDepthError as error:
+        reported = error.reported
+        depth_enforced = True
 
     findings.record(
         "a non-empty recursive page reports recursion_depth",
@@ -284,36 +286,27 @@ async def prove_recursion_depth(
         f" ({'the deepest event it returned' if isinstance(reported, int) and reported < 3 else 'the depth it recursed to'})",
     )
     findings.record(
-        "recursive traversal returns the indirectly related edit",
-        all(event_id in seen for event_id in (reply,)),
-        f"{len(seen)} related events",
-    )
-
-    depth_enforced = True
-    with contextlib.suppress(nio.InsufficientRecursionDepthError):
-        async for _ in client.room_get_event_relations(
-            room_id=room_id,
-            event_id=root,
-            recurse=True,
-            minimum_recursion_depth=99,
-        ):
-            depth_enforced = False
-    findings.record(
         "an impossible depth requirement is refused, not silently met",
         depth_enforced,
     )
 
-    honored = True
-    async for _ in client.room_get_event_relations(
-        room_id=room_id,
-        event_id=root,
-        recurse=True,
-        minimum_recursion_depth=0,
-    ):
-        honored = True
+    seen = [
+        event.event_id
+        async for event in client.room_get_event_relations(
+            room_id=room_id,
+            event_id=root,
+            recurse=True,
+            minimum_recursion_depth=0,
+        )
+    ]
+    findings.record(
+        "recursive traversal returns the reply and its indirectly related edit",
+        reply in seen and edit in seen,
+        f"{len(seen)} related events",
+    )
     findings.record(
         "the requirement MindRoom actually uses is satisfied",
-        honored,
+        bool(seen),
         "recursion_depth=0 means only 'the server honored recurse'",
     )
 
