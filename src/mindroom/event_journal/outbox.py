@@ -44,7 +44,6 @@ if TYPE_CHECKING:
 __all__ = [
     "RUN_SUCCEEDED_RESULT_KEY",
     "acknowledge",
-    "active_run_outcome",
     "claim",
     "claim_active_delivery_ownership",
     "delivery_ownership",
@@ -75,16 +74,6 @@ _OUTBOX_COLUMNS = """
 """
 _DELIVERY_STAGE_VALUES = frozenset(item.value for item in DeliveryStage)
 _UNSET_THREAD = object()
-
-
-def active_run_outcome(delivery: Row, active_epoch: int | None) -> bool | None:
-    """Read the recorded run outcome if the delivery still belongs to the active membership."""
-    # Reconciliation can ACK a stale membership's send only to discard it, not to answer the prompt.
-    if active_epoch is None or delivery["membership_epoch"] != active_epoch:
-        return None
-    result = json.loads(delivery["result_json"])
-    succeeded = result.get(RUN_SUCCEEDED_RESULT_KEY) if isinstance(result, dict) else None
-    return succeeded if type(succeeded) is bool else None
 
 
 def matrix_delivery_payload(

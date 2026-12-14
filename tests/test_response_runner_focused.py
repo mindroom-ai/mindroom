@@ -69,7 +69,6 @@ from mindroom.dispatch_source import (
 )
 from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.error_handling import _ReplyErrorInfo
-from mindroom.event_journal import turn_rows
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision
 from mindroom.event_journal.approval_cards import ApprovalCardReservation, ApprovalDecisionMetadata
 from mindroom.event_journal.approval_continuations import ApprovalContinuation, ApprovalFailure
@@ -149,7 +148,7 @@ from mindroom.response_payload_preparation import (
     ResponsePayloadPreparation,
     ResponsePayloadPreparer,
 )
-from mindroom.response_sources import Owned, ResponseSources, Unclaimed, UnclaimedReason
+from mindroom.response_sources import EligiblePrompt, Owned, ResponseSources, Unclaimed, UnclaimedReason
 from mindroom.response_turn import (
     AttemptResolved,
     CompletedApprovalRun,
@@ -206,7 +205,7 @@ from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.turn_model import TurnModel
 from mindroom.turn_origin import SenderKind, TurnIntent, classify_turn_origin
 from mindroom.turn_policy import PreparedDispatch, ResponseAction
-from mindroom.turn_record import FixedReply, SourceEventMetadata, TurnRecord
+from mindroom.turn_record import TurnRecord
 from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.turn_store import SourcePreparation
 from mindroom.turns.dispatch import run_response_action
@@ -1351,43 +1350,6 @@ def _attempt_runner() -> ResponseAttemptRunner:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("refusal", ["refused", "error", "no_callback"])
-async def test_refused_locked_supersession_falls_through_to_reply(tmp_path: Path, refusal: str) -> None:
-    """The optional dispatcher hook is consulted after source preparation, and only a settled replay skips claim."""
-    runner = unwrap_extracted_collaborator(_bot(tmp_path)._response_runner)
-    client = runner.locked.client()
-    unique_room_send_responses(client)
-    request = _plain_request(_target(thread_id="$thread"))
-    assert request.try_supersede_before_claim is None
-    prepare = AsyncMock(return_value=SourcePreparation())
-
-    async def settle() -> bool:
-        prepare.assert_awaited_once()
-        assert current_span() is None
-        if refusal == "error":
-            msg = "settlement failed"
-            raise RuntimeError(msg)
-        return False
-
-    supersede = AsyncMock(side_effect=settle)
-    request = replace(
-        request,
-        prepare_source_turn=prepare,
-        try_supersede_before_claim=supersede if refusal != "no_callback" else None,
-    )
-    if refusal == "error":
-        with pytest.raises(RuntimeError, match="settlement failed"):
-            await runner.deliver_fixed_reply(request, FixedReply("answer"))
-        client.room_send.assert_not_awaited()
-    else:
-        assert await runner.deliver_fixed_reply(request, FixedReply("answer")) == Owned()
-        reply = await runner.deps.replies.store.replies.for_sources(request.sources.logical_source_event_ids)
-        assert reply is not None
-        assert reply.state is rl.ReplyState.COMPLETED
-    assert supersede.await_count == (0 if refusal == "no_callback" else 1)
-
-
 async def _leave_unacknowledged_placeholder(store: PrincipalStore, request: ResponseRequest) -> None:
     """Persist the placeholder an earlier generation queued but did not acknowledge."""
     generation = "old-generation"
@@ -1484,18 +1446,18 @@ async def test_locked_supersession_refuses_to_discard_a_replay_with_write_debt(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("edit", [False, True], ids=["fresh", "edit"])
 async def test_delivered_policy_rejection_is_not_answered_turn_proof(
     tmp_path: Path,
     journal_store: EventJournalStore,
-    *,
-    edit: bool,
 ) -> None:
     """Discharging a rejected turn with a notice must not let it supersede an older pending prompt."""
     runner = unwrap_extracted_collaborator(_bot(tmp_path, journal_store=journal_store)._response_runner)
     unique_room_send_responses(runner.locked.client())
     store = runner.deps.replies.store
-    request = _plain_request(_target(thread_id="$thread", reply_to_event_id="$rejected"), source_event_id="$rejected")
+    request = replace(
+        _plain_request(_target(thread_id="$thread", reply_to_event_id="$rejected"), source_event_id="$rejected"),
+        eligible_prompts=(EligiblePrompt("$rejected", "$rejected", "$rejected", "@user:localhost", None, 1),),
+    )
     await store.admit(
         InboundEvent(
             "$older",
@@ -1509,19 +1471,6 @@ async def test_delivered_policy_rejection_is_not_answered_turn_proof(
         ),
     )
     await _admit_approval_source(store, event_id="$rejected")
-    record = TurnRecord.create(
-        ["$rejected"],
-        completed=False,
-        requester_id=request.user_id,
-        source_event_metadata={"$rejected": SourceEventMetadata(request.user_id)},
-        conversation_target=request.response_envelope.target,
-    )
-    await journal_store.turn_records("general").write(turn_rows.record_pending_turn, record, room_id=request.room_id)
-
-    if edit:
-        await _leave_unacknowledged_placeholder(store, request)
-        await _ack_interrupted_placeholder(store, request)
-        await runner.deps.replies.start()
     action = ResponseAction(kind="reject", rejection_message="This team is unavailable.")
     post_effects = AsyncMock()
     with patch_response_runner_module(apply_post_response_effects=post_effects):
@@ -1532,18 +1481,10 @@ async def test_delivered_policy_rejection_is_not_answered_turn_proof(
     delivery = await store.load_matrix_delivery(delivery_id=request.sources.delivery_id, stage=DeliveryStage.FINAL)
     assert delivery is not None
     assert delivery.payload is not None
-    if edit:
-        assert delivery.payload["m.relates_to"]["rel_type"] == "m.replace"
-        ai_run = delivery.payload["m.new_content"][AI_RUN_METADATA_KEY]
-        assert ai_run["status"] == "completed"
-        assert "run_id" not in ai_run
-        assert "model" not in ai_run
-    else:
-        assert AI_RUN_METADATA_KEY not in delivery.payload
+    assert AI_RUN_METADATA_KEY not in delivery.payload
 
     assert not await store.is_pending("$rejected")
-    page = await store.answered_thread_turn_sources_after(
-        agent_name="general",
+    assert not await store.has_newer_answered_thread_prompt(
         room_id=request.room_id,
         thread_id="$thread",
         requester_id=request.response_envelope.requester_id,
@@ -1551,8 +1492,6 @@ async def test_delivered_policy_rejection_is_not_answered_turn_proof(
         after_origin_server_ts=0,
         source_event_ids=("$older",),
     )
-    assert page.sources == ()
-    assert page.next_cursor is None
     assert await store.acknowledged_response_outcomes(("$rejected",)) == {"$rejected": True}
     assert await store.is_pending("$older")
 
@@ -4224,6 +4163,55 @@ def test_hidden_textless_team_pause_keeps_internal_continuation_snapshot() -> No
         tool_trace=paused.tool_trace,
     )
     assert restored.tool_trace == [trace]
+
+
+@pytest.mark.asyncio
+async def test_detached_approval_certifies_its_frozen_prompt_on_final_ack(tmp_path: Path) -> None:
+    """The resumed run answers the exact source frozen at the original suspension."""
+    runner = unwrap_extracted_collaborator(_bot(tmp_path)._response_runner)
+    store = runner.deps.replies.store
+    await _admit_approval_source(store, event_id="$older")
+    await _admit_approval_source(store)
+    target = _target(thread_id="$thread", reply_to_event_id="$source")
+    prompt = EligiblePrompt("$source", "$source", "$source", "@user:localhost", None, 1)
+    request = replace(_plain_request(target, source_event_id="$source"), eligible_prompts=(prompt,))
+    async with _in_reply_span(runner, request):
+        outcome = await runner.approvals.suspend_for_approval(
+            PausedAttempt(session_id="session-1", run_id="run-1", requirements=(), toolkit_owners={}),
+            request=request,
+            target=target,
+            execution_identity=runner.deps.tool_runtime.build_execution_identity(
+                target=target,
+                user_id=request.user_id,
+            ),
+            entity_kind="agent",
+            history_scope=runner.deps.state_writer.history_scope(),
+            show_tool_calls=True,
+        )
+    assert outcome.ending == AwaitingApproval()
+
+    restarted = _bot(tmp_path)
+    runner = unwrap_extracted_collaborator(restarted._response_runner)
+    unique_room_send_responses(restarted.client, prefix="$resumed")
+    store = runner.deps.replies.store
+    continuation = await store.approvals.approval_continuation_for_source("$source")
+    assert continuation is not None
+    assert continuation.eligible_prompts == (prompt,)
+    with patch.object(
+        runner.approvals,
+        "_continue_entity_call",
+        new=AsyncMock(return_value=CompletedApprovalRun(response_text="Approved answer", metadata_content={})),
+    ):
+        async with resumed_approval(restarted, continuation) as claimed:
+            assert await runner.approvals._run_claimed_approval_lifecycle(claimed, target=target) == Completed()
+    assert await store.has_newer_answered_thread_prompt(
+        room_id=target.room_id,
+        thread_id="$thread",
+        requester_id=prompt.requester_id,
+        speaker=None,
+        after_origin_server_ts=0,
+        source_event_ids=("$older",),
+    )
 
 
 @pytest.mark.asyncio

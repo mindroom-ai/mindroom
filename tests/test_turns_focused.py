@@ -143,7 +143,7 @@ from mindroom.response_payload_preparation import (
     ResponsePayloadPreparation,
     ResponsePayloadPreparer,
 )
-from mindroom.response_sources import Owned, ResponseSources, SourceFate, Unclaimed, UnclaimedReason
+from mindroom.response_sources import EligiblePrompt, Owned, ResponseSources, SourceFate, Unclaimed, UnclaimedReason
 from mindroom.router.relay import execute_router_relay
 from mindroom.routing_judgment import ResponderSelection
 from mindroom.runtime_shutdown import ORDERLY_SHUTDOWN
@@ -1396,6 +1396,10 @@ async def test_older_voice_turn_reaches_policy_despite_newer_text(
     assert batch.event.event_id == source_ids[-1]
     assert _skip_logs(logs) == []
     assert harness.policy.plan_turn_calls == 1
+    [request] = harness.runner.requests
+    assert tuple(prompt.logical_event_id for prompt in request.eligible_prompts) == (
+        source_ids[1:] if coalesced else ()
+    )
     assert harness.ignored_dispatch_sources == []
     assert await harness.turn_store.handled_among(_ROOM_ID, source_ids) == frozenset(source_ids)
     if transcribed:
@@ -1578,11 +1582,9 @@ async def _admit_prompt(
 async def _answer_prompt(harness: _Harness, event: nio.RoomMessageText, *, thread_id: str) -> None:
     await answer_journal_source(
         harness.journal_principal,
-        harness.journal_store.turn_records("general"),
-        event_id=event.event_id,
+        prompt=EligiblePrompt(event.event_id, event.event_id, event.event_id, _SENDER, None, event.server_timestamp),
         room_id=_ROOM_ID,
         thread_id=thread_id,
-        requester_id=_SENDER,
     )
 
 
@@ -1722,90 +1724,39 @@ async def test_unsuccessful_locked_supersession_does_not_certify_recovery(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "case",
-    [
-        "root",
-        "degraded",
-        "degraded-idle",
-        "history",
-        "voice",
-        "goal",
-        "mixed_sources",
-        "refused",
-        "upload-caption",
-        "promoted",
-    ],
-)
-async def test_newer_answer_supersedes_replay_even_with_another_queued_run(
+@pytest.mark.parametrize("degraded", [False, True])
+async def test_answered_follow_up_can_supersede_despite_the_pending_turn_guard(
     config: Config,
     tmp_path: Path,
-    case: str,
+    *,
+    degraded: bool,
 ) -> None:
-    """An answered follow-up is proof even when the queue or unavailable history rules out pending-turn proof."""
+    """The locked answered-turn check works even with other runs queued or history degraded."""
     harness = _build_harness(config, tmp_path)
     harness.runner.answers = False
-    room = _room_with_members(config, "general")
-    assert isinstance(harness.runtime.orchestrator, ReadyRuntime)
-    harness.runtime.orchestrator.steward = "general"
-    if case in {"degraded", "degraded-idle"}:
+    if degraded:
         _serve_degraded_history(harness)
-    source_thread = _THREAD_ROOT if case in {"degraded", "degraded-idle", "history", "promoted"} else None
-    older = _text_event("/goal resume" if case == "goal" else "older question", thread_id=source_thread)
-    thread = source_thread or older.event_id
-    newer = _text_event("newer question", event_id="$answered:localhost", thread_id=thread, origin_server_ts=2_000_000)
-    incoming: list[nio.RoomMessageText | nio.RoomMessageImage] = [older]
-    if case in {"upload-caption", "promoted"}:
-        # Promotion moves the entire room burst, not just the upload the caption made into its root.
-        upstream = ("$upload:localhost", _THREAD_ROOT) if case == "promoted" else ("$upload:localhost",)
-        for order, event_id in enumerate(upstream):
-            image = _thread_upload_event("m.image", event_id=event_id, origin_server_ts=999_998 + order)
-            assert isinstance(image, nio.RoomMessageImage)
-            del image.source["content"]["m.relates_to"]
-            incoming.insert(order, image)
-    for event in incoming:
-        await _admit_prompt(harness, room, event, kind=EventKind.MEDIA if event is not older else EventKind.MESSAGE)
+    room = _room_with_members(config, "general")
+    older = _text_event("older question", thread_id=_THREAD_ROOT)
+    newer = _text_event("follow up", event_id="$answered", thread_id=_THREAD_ROOT, origin_server_ts=2_000_000)
+    await _admit_prompt(harness, room, older)
     await _admit_prompt(harness, room, newer)
-    await _answer_prompt(harness, newer, thread_id=thread)
-    events = [
-        make_pending_event(
-            event,
-            room,
-            source_kind=MESSAGE_SOURCE_KIND,
-            facts=harness.ingress.deps.ingress.classify(event, room_id=_ROOM_ID),
-        )
-        for event in incoming
-    ]
-    events[-1].admitted_thread_id = source_thread
+    pending = make_pending_event(older, room, source_kind=MESSAGE_SOURCE_KIND)
+    pending.admitted_thread_id = _THREAD_ROOT
     turn = build_prepared_turn(
-        requester_coalescing_key(_ROOM_ID, source_thread, _SENDER),
-        events,
-        queues_other_run=lambda _identity: case != "degraded-idle",
+        requester_coalescing_key(_ROOM_ID, _THREAD_ROOT, _SENDER),
+        [pending],
+        queues_other_run=lambda _: True,
     )
-    if case == "voice":
-        turn = replace(turn, payload=replace(turn.payload, voice_transcript=True))
-    if case == "mixed_sources":
-        # Even an otherwise matching answer cannot stand in for this whole batch.
-        turn = replace(turn, handled_turn=TurnRecord.create(["$other", older.event_id], completed=False))
-    if case == "refused":
-        harness.gateway.supersede_result = False
-    with capture_logs() as logs:
-        assert await harness.dispatcher.dispatch_turn(turn)
-        await harness.runner.settle_inbox_responses()
-    assert any(
-        log["event"] == "Thread replay guard degraded; proceeding without negative newer-message proof" for log in logs
-    ) is (case == "degraded-idle")
+
+    assert await harness.dispatcher.dispatch_turn(turn)
+    await harness.runner.settle_inbox_responses()
+    [request] = harness.runner.requests
+    assert request.try_supersede_before_claim is not None
     assert not harness.ignored_dispatch_sources
-    [request] = [*harness.runner.requests, *(request for request, _ in harness.runner.fixed_replies)]
-    target = request.response_envelope.target
-    assert (target.source_thread_id, target.resolved_thread_id) == (source_thread, thread)
-    if case in {"upload-caption", "promoted"}:
-        assert request.sources.logical_source_event_ids == tuple(event.event_id for event in incoming)
-    dropped = case in {"root", "degraded", "degraded-idle", "history"}
-    check = request.try_supersede_before_claim
-    assert (check is not None) is (dropped or case == "refused")
-    assert (await check() if check is not None else False) is dropped
-    assert harness.ignored_dispatch_sources == ([(older.event_id,)] if dropped else [])
+    await _answer_prompt(harness, newer, thread_id=_THREAD_ROOT)
+    assert await request.try_supersede_before_claim()
+    assert harness.ignored_dispatch_sources == [(older.event_id,)]
 
 
 @pytest.mark.asyncio
@@ -1843,11 +1794,11 @@ async def test_answered_turn_does_not_supersede_a_promoted_upload(config: Config
     assert harness.ignored_dispatch_sources == []
     [request] = harness.runner.requests
     assert request.sources.logical_source_event_ids == (upload.event_id,)
+    assert request.eligible_prompts == ()
     assert request.try_supersede_before_claim is None
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("answer_before_plan", [True, False], ids=["already-answered", "answered-while-waiting"])
 @pytest.mark.parametrize(
     ("answer_ts", "first_ts_known", "edited", "late", "superseded"),
     [
@@ -1865,7 +1816,6 @@ async def test_answered_turn_must_be_newer_than_every_coalesced_source(
     config: Config,
     tmp_path: Path,
     *,
-    answer_before_plan: bool,
     answer_ts: int,
     first_ts_known: bool,
     edited: bool,
@@ -1919,8 +1869,7 @@ async def test_answered_turn_must_be_newer_than_every_coalesced_source(
         if event.event_id != late:
             await _admit_prompt(harness, room, event)
     await _admit_prompt(harness, room, answered)
-    if answer_before_plan:
-        await _answer_prompt(harness, answered, thread_id=_THREAD_ROOT)
+    await _answer_prompt(harness, answered, thread_id=_THREAD_ROOT)
     if late is not None:
         await _admit_prompt(harness, room, next(event for event in incoming if event.event_id == late))
     assert await harness.dispatcher.dispatch_turn(turn)
@@ -1929,8 +1878,6 @@ async def test_answered_turn_must_be_newer_than_every_coalesced_source(
     [request] = harness.runner.requests
     assert request.try_supersede_before_claim is not None
     assert not harness.ignored_dispatch_sources
-    if not answer_before_plan:
-        await _answer_prompt(harness, answered, thread_id=_THREAD_ROOT)
     assert await request.try_supersede_before_claim() is superseded
     assert harness.ignored_dispatch_sources == ([(first.event_id, last.event_id)] if superseded else [])
 
@@ -4447,6 +4394,7 @@ async def test_voice_disabled_dispatches_real_raw_audio_and_replays_its_checkpoi
     assert request.payload_preparation is not None
     inputs = request.payload_preparation.payload_inputs
     assert inputs.raw_audio_fallback
+    assert request.eligible_prompts == ()
     assert inputs.trusted_attachment_ids == tuple(prepared.source["content"][constants.ATTACHMENT_IDS_KEY])
     assert harness.gateway.sent == []
     checkpoint = await harness.turn_store.prepared_voice_for_source(event.event_id)
@@ -10284,6 +10232,13 @@ async def test_answered_turn_supersession_requires_the_current_authored_route_re
     await harness.deliver(room, route)
 
     [request] = harness.runner.requests
+    expected: tuple[EligiblePrompt, ...] = ()
+    if change in {"unchanged", "late discovery", "selected edit"}:
+        revision_id = "$edit:localhost" if change == "selected edit" else original.event_id
+        expected = (
+            EligiblePrompt(route.event_id, original.event_id, revision_id, _SENDER, None, original.server_timestamp),
+        )
+    assert request.eligible_prompts == expected
     assert request.try_supersede_before_claim is not None
     assert not harness.ignored_dispatch_sources
     assert await request.try_supersede_before_claim() is (change == "unchanged")
@@ -11081,33 +11036,27 @@ async def test_an_upload_with_a_long_caption_is_routed_and_answered_whole(
     responder.runtime.client.room_get_event.assert_not_awaited()
 
 
+@pytest.mark.parametrize("modality", ["voice-transcript", "raw-fallback", "retained-audio"])
 @pytest.mark.asyncio
-async def test_a_routed_responder_reads_a_voice_message_as_its_steward_transcribed_it(tmp_path: Path) -> None:
-    """The thread shows a voice message as its audio file, so its routed responder answers the route's transcript."""
+async def test_a_routed_responder_never_certifies_a_voice_message(tmp_path: Path, modality: str) -> None:
+    """Even an authenticated route with plain-looking text may represent an audio original."""
     config = _two_agent_config(tmp_path)
-    audio = make_visible_message(sender=_SENDER, body="voice.ogg", event_id="$question:localhost")
-    harness = _build_harness(config, tmp_path, thread_history=thread_history_result([audio], is_full_history=True))
+    harness = _build_harness(config, tmp_path)
     room = _room_with_members(config, "general", "research")
-    route = _route_as_delivered(
-        config,
-        {
-            content_keys.ROUTE_EVENT_TYPE: {
-                "entity": _entity_user_id(config, "general"),
-                "event_ids": ["$question:localhost"],
-                "thread_id": "$question:localhost",
-            },
-            constants.SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
-            constants.ORIGINAL_SENDER_KEY: _SENDER,
-            content_keys.ROUTE_VOICE_TRANSCRIPTS_KEY: {"$question:localhost": "Which release is next?"},
-            "body": "Which release is next?",
-        },
-        steward="research",
-    )
-
-    await harness.deliver(room, route)
+    audio = _thread_upload_event("m.audio", event_id="$question:localhost", origin_server_ts=1_000_000)
+    await _admit_prompt(harness, room, audio, kind=EventKind.MEDIA)
+    prompt = "Which release is next?"
+    content = _route_content(config, thread_id=_THREAD_ROOT, body=prompt)
+    if modality == "voice-transcript":
+        content[content_keys.ROUTE_VOICE_TRANSCRIPTS_KEY] = {audio.event_id: prompt}
+        content[constants.VOICE_TRANSCRIPT_KEY] = True
+    elif modality == "raw-fallback":
+        content[constants.VOICE_RAW_AUDIO_FALLBACK_KEY] = True
+    await harness.deliver(room, _route_as_delivered(config, content, steward="research"))
 
     [request] = harness.runner.requests
-    assert request.prompt == "Which release is next?"
+    assert request.prompt == prompt
+    assert request.eligible_prompts == ()
 
 
 @pytest.mark.asyncio

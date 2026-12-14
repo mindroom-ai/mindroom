@@ -24,7 +24,14 @@ if TYPE_CHECKING:
     from mindroom.commands.parsing import Command
     from mindroom.tool_system.plugins import ConfigPlugins
 
-__all__ = ["IngressFacts", "RunIdentity", "command_for", "is_voice_echo", "source_disposition_for"]
+__all__ = [
+    "IngressFacts",
+    "RunIdentity",
+    "command_for",
+    "is_authored_prompt",
+    "is_voice_echo",
+    "source_disposition_for",
+]
 
 _USER_RELAY_SOURCE_KINDS: frozenset[str] = frozenset({TRUSTED_INTERNAL_RELAY_SOURCE_KIND, VOICE_SOURCE_KIND})
 _AUTHORED_SOURCE_KINDS = {
@@ -218,6 +225,20 @@ def command_for(facts: IngressFacts, command_text: str, source_count: int = 1) -
     ):
         return None
     return parsed
+
+
+def is_authored_prompt(facts: IngressFacts, text: str) -> bool:
+    """Positive ingress evidence of an ordinary, non-voice human prompt."""
+    return (
+        facts.physical_sender_is_human
+        and facts.origin.intent is TurnIntent.USER_MESSAGE
+        and facts.origin.may_be_superseded_by_newer_requester_turn
+        and facts.source_kind in {MESSAGE_SOURCE_KIND, IMAGE_SOURCE_KIND, MEDIA_SOURCE_KIND}
+        and not (facts.discovery_event_ids or facts.automation_origin or facts.hook_source or facts.contact_refused)
+        and not (facts.aimed_at_owner or facts.recovering_command)
+        and command_for(facts, text) is None
+        and source_disposition_for(facts, text) is None
+    )
 
 
 def source_disposition_for(facts: IngressFacts, text: str) -> SourceDisposition | None:

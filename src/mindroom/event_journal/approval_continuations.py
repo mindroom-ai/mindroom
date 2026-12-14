@@ -17,6 +17,7 @@ from mindroom.history.types import HistoryScope
 from mindroom.redaction import redact_sensitive_text
 from mindroom.reply_lifecycle import ApprovalFailureKind, ReplyState
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
+from mindroom.response_sources import EligiblePrompt
 from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload, serialize_tool_execution_identity
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust
 from mindroom.turn_restrictions import (
@@ -282,6 +283,7 @@ class ApprovalContinuation:
     sources: ResponseSources
     calls: tuple[ApprovalCall, ...]
     state: ApprovalContinuationState
+    eligible_prompts: tuple[EligiblePrompt, ...] = ()
     # Every earlier generation's calls, each decided before the continuation advanced past it, in pause order.
     earlier_calls: tuple[ApprovalCall, ...] = ()
     delegation_storage_bindings: dict[str, dict[str, object]] = field(default_factory=dict)
@@ -361,6 +363,7 @@ def _context(continuation: ApprovalContinuation) -> dict[str, object]:
         "session_id": continuation.session_id,
         "entity_kind": continuation.entity_kind,
         "requester_id": continuation.requester_id,
+        "eligible_prompts": [asdict(prompt) for prompt in continuation.eligible_prompts],
         "delegation_storage_bindings": continuation.delegation_storage_bindings,
         "execution_identity": serialize_tool_execution_identity(continuation.execution_identity),
         "runtime_model_name": continuation.runtime_model_name,
@@ -499,6 +502,7 @@ def _from_rows(
         requester_id=cast("str", stored["requester_id"]),
         response_event_id=reply.event_id,
         sources=span.sources,
+        eligible_prompts=tuple(EligiblePrompt(**prompt) for prompt in stored.get("eligible_prompts", ())),
         final_delivery_id=span.delivery_id,
         calls=tuple(approval_calls.reply_call(call) for call in call_rows if int(call["generation"]) == generation),
         earlier_calls=tuple(

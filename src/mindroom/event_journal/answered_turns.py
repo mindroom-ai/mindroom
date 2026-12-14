@@ -1,79 +1,90 @@
-"""Read durable proof of answered requester turns for the replay guard."""
+"""Per-source answer evidence owned by a completed reply span."""
 
 from __future__ import annotations
 
-import json
-from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
-
-from .identity import encode_thread_id
-from .journal import TURN_BACKED_KIND_PLACEHOLDERS, TURN_BACKED_KIND_VALUES
-from .membership_state import current_active_membership_epoch
-from .outbox import active_run_outcome
+from .identity import agent_of_principal
+from .room_claims import COMMAND_CLAIM_PURPOSE
 
 if TYPE_CHECKING:
+    from mindroom.reply_lifecycle import Reply, Span
+    from mindroom.response_sources import EligiblePrompt
+
     from .backend import Transaction
 
-__all__ = [
-    "DEFAULT_ANSWERED_TURN_LIMIT",
-    "AnsweredThreadTurnPage",
-    "AnsweredThreadTurnSource",
-    "AnsweredTurnCursor",
-    "answered_thread_turn_sources_after",
-]
-
-DEFAULT_ANSWERED_TURN_LIMIT = 32
-_AUTHORED_TS = "CASE WHEN source.discovery_event_id IS NULL THEN event.origin_server_ts ELSE visible.created_ts END"
-
-# The order of an answered source: authored timestamp, journal receipt order, reply span ID.
-type AnsweredTurnCursor = tuple[int, int, str]
+__all__ = ["has_newer_answered_thread_prompt", "record_answered_prompts"]
 
 
-def _is_completed_ai_run_payload(payload_json: str) -> bool:
-    """An acknowledged fixed notice also looks successful, but does not identify an AI run."""
-    try:
-        content = json.loads(payload_json)
-    except json.JSONDecodeError:
-        return False
-    if not isinstance(content, dict):
-        return False
-    relation = content.get("m.relates_to")
-    if isinstance(relation, dict) and relation.get("rel_type") == "m.replace":
-        content = content.get("m.new_content")
-    ai_run = content.get(AI_RUN_METADATA_KEY) if isinstance(content, dict) else None
-    if not isinstance(ai_run, dict) or ai_run.get("status") != "completed":
-        return False
-    run_id = ai_run.get("run_id")
-    return isinstance(run_id, str) and bool(run_id.strip())
+def record_answered_prompts(
+    transaction: Transaction,
+    principal_id: str,
+    reply: Reply,
+    span: Span,
+    prompts: tuple[EligiblePrompt, ...],
+) -> None:
+    """Keep only certified logical sources with receipts consistent with the locked reply's membership."""
+    if reply.thread_id is None:
+        return
+    for prompt in prompts:
+        if prompt.logical_event_id not in span.sources.logical_source_event_ids:
+            continue
+        routed = prompt.logical_event_id != prompt.authored_event_id
+        if routed and (
+            span.sources.logical_source_event_ids != (prompt.logical_event_id,)
+            or span.sources.discovery_event_ids != (prompt.authored_event_id,)
+        ):
+            continue
+        # Look up an original across this principal before checking its room/epoch. A stale receipt
+        # must not masquerade as an original only discovered through history hydration.
+        transaction.execute(
+            """
+            INSERT INTO reply_answered_prompts (
+                principal_id, span_id, logical_event_id, authored_event_id, revision_event_id,
+                room_id, thread_id, membership_epoch, requester_id, speaker, authored_ts,
+                logical_receipt_order, original_receipt_order
+            )
+            SELECT e.principal_id, ?, e.event_id, v.logical_event_id, v.revision_event_id,
+                   e.room_id, ?, e.membership_epoch, ?, ?, v.created_ts, e.receipt_order,
+                   CASE WHEN e.event_id <> v.logical_event_id THEN o.receipt_order END
+            FROM journal_events AS e
+            JOIN visible_messages AS v ON v.principal_id = e.principal_id AND v.room_id = e.room_id
+              AND v.membership_epoch = e.membership_epoch AND v.logical_event_id = ?
+            LEFT JOIN journal_events AS o ON o.principal_id = v.principal_id AND o.event_id = v.logical_event_id
+            WHERE e.principal_id = ? AND e.room_id = ? AND e.membership_epoch = ? AND e.event_id = ?
+              AND v.revision_event_id = ? AND v.created_ts = ? AND v.content_json IS NOT NULL
+              AND ((e.event_id = v.logical_event_id AND e.kind IN ('message', 'media'))
+                OR (e.event_id <> v.logical_event_id AND e.kind = 'route'))
+              AND (o.event_id IS NULL OR (o.room_id = e.room_id AND o.membership_epoch = e.membership_epoch
+                AND o.origin_server_ts = v.created_ts AND o.sender = v.sender AND o.kind IN ('message', 'media')))
+              AND NOT EXISTS (
+                SELECT 1 FROM room_event_claims AS claim
+                WHERE claim.room_id = e.room_id AND claim.purpose = ?
+                  AND claim.event_id IN (e.event_id, v.logical_event_id, v.revision_event_id)
+              )
+            ON CONFLICT (principal_id, span_id, logical_event_id) DO NOTHING
+            """,
+            (
+                span.span_id,
+                reply.thread_id,
+                prompt.requester_id,
+                prompt.speaker,
+                prompt.authored_event_id,
+                principal_id,
+                reply.room_id,
+                reply.membership_epoch,
+                prompt.logical_event_id,
+                prompt.revision_event_id,
+                prompt.authored_ts,
+                COMMAND_CLAIM_PURPOSE,
+            ),
+        )
 
 
-@dataclass(frozen=True, slots=True)
-class AnsweredThreadTurnSource:
-    """A successfully answered source whose retained message can prove its thread."""
-
-    event_id: str
-    discovery_event_id: str | None
-    visible_content_json: str
-    visible_sender: str
-    visible_event_type: str
-    in_thread: bool
-
-
-@dataclass(frozen=True, slots=True)
-class AnsweredThreadTurnPage:
-    """Answer proofs from one bounded read and the cursor past its last scanned row."""
-
-    sources: tuple[AnsweredThreadTurnSource, ...]
-    next_cursor: AnsweredTurnCursor | None
-
-
-def answered_thread_turn_sources_after(
+def has_newer_answered_thread_prompt(
     transaction: Transaction,
     principal_id: str,
     *,
-    agent_name: str,
     room_id: str,
     thread_id: str,
     requester_id: str,
@@ -81,148 +92,67 @@ def answered_thread_turn_sources_after(
     after_origin_server_ts: int,
     source_event_ids: tuple[str, ...],
     discovery_event_ids: tuple[str, ...] = (),
-    before: AnsweredTurnCursor | None = None,
-    limit: int = DEFAULT_ANSWERED_TURN_LIMIT,
-) -> AnsweredThreadTurnPage:
-    """Read a page of answered sources authored and admitted after the candidate's sources.
-
-    Every logical source and selected edit needs a receipt. Discovery aliases may be hydrated
-    without a journal row, but any receipts they have also constrain the proof.
-    """
-    if limit < 1:
-        msg = "Answered turn page limit must be positive"
-        raise ValueError(msg)
-    if not source_event_ids:
-        return AnsweredThreadTurnPage((), None)
-    epoch = current_active_membership_epoch(transaction, principal_id, room_id)
-    if epoch is None:
-        return AnsweredThreadTurnPage((), None)
-    # Authored time alone cannot distinguish replay from a prompt first seen after the answer.
-    required_ids = tuple(dict.fromkeys(source_event_ids))
-    receipt_ids = (*required_ids, *discovery_event_ids)
-    watermark = transaction.fetchone(
+) -> bool:
+    """Prove a newer, acknowledged answer to a still-current prompt in one snapshot."""
+    required = tuple(dict.fromkeys(source_event_ids))
+    if not required:
+        return False
+    optional = tuple(dict.fromkeys(event_id for event_id in discovery_event_ids if event_id not in required))
+    values = ", ".join(["(?, 1)"] * len(required) + ["(?, 0)"] * len(optional))
+    speaker_clause, speaker_params = ("IS NULL", ()) if speaker is None else ("= ?", (speaker,))
+    # Absent membership is epoch zero; a departure fence proves nothing (as in current_active_membership_epoch).
+    # Keep the equality prefix of the lookup index for both speaker forms, then seek by receipt order.
+    row = transaction.fetchone(
         f"""
-        SELECT MAX(receipt_order) AS receipt_order FROM journal_events
-        WHERE principal_id = ? AND room_id = ? AND event_id IN ({", ".join("?" for _ in receipt_ids)})
-        HAVING COUNT(*) FILTER (WHERE event_id IN ({", ".join("?" for _ in required_ids)})) = ?
-        """,  # noqa: S608 - only fixed SQL and generated placeholders
-        (principal_id, room_id, *receipt_ids, *required_ids, len(required_ids)),
-    )
-    if watermark is None:
-        return AnsweredThreadTurnPage((), None)
-    before_clause = ""
-    before_values = ()
-    if before is not None:
-        before_ts, before_receipt_order, before_span_id = before
-        before_clause = f"""
-          AND ({_AUTHORED_TS} < ? OR ({_AUTHORED_TS} = ? AND (
-            event.receipt_order < ? OR (event.receipt_order = ? AND span.span_id < ?)
-          )))
-        """
-        before_values = (before_ts, before_ts, before_receipt_order, before_receipt_order, before_span_id)
-    # CROSS JOIN anchors SQLite on this thread's completed replies, not every source of this principal.
-    rows = transaction.fetchall(
-        f"""
-        SELECT event.event_id, {_AUTHORED_TS} AS authored_ts, event.receipt_order, span.span_id,
-               source.discovery_event_id, visible.content_json AS visible_content_json,
-               visible.sender AS visible_sender, visible.event_type AS visible_event_type,
-               (visible.thread_id = reply.thread_id OR visible.logical_event_id = reply.thread_id) AS in_thread,
-               delivery.membership_epoch, delivery.result_json, delivery.payload_json
-        FROM reply_messages AS reply
-        CROSS JOIN reply_spans AS span
-        CROSS JOIN matrix_delivery_outbox AS delivery
-        CROSS JOIN reply_span_sources AS logical
-        CROSS JOIN journal_events AS event
-        CROSS JOIN turn_sources AS source
-        CROSS JOIN turns AS turn
-        JOIN visible_messages AS visible
-          ON visible.principal_id = event.principal_id AND visible.room_id = event.room_id AND visible.membership_epoch = ?
-          AND visible.logical_event_id = COALESCE(source.discovery_event_id, event.event_id)
-        WHERE reply.principal_id = ? AND reply.entity_name = ? AND reply.room_id = ?
-          AND reply.state = 'completed' AND reply.thread_id IS NOT NULL AND reply.thread_id = ?
-          AND span.principal_id = reply.principal_id AND span.reply_id = reply.reply_id AND span.outcome = 'completed'
-          AND delivery.principal_id = span.principal_id AND delivery.delivery_id = span.delivery_id
-          AND delivery.span_id = span.span_id AND delivery.room_id = reply.room_id
-          AND delivery.stage = 'final' AND delivery.retired = 0
-          AND delivery.acknowledged_event_id IS NOT NULL AND delivery.result_json IS NOT NULL
-          AND delivery.payload_json IS NOT NULL
-          AND logical.principal_id = span.principal_id AND logical.span_id = span.span_id AND logical.role = 'logical'
-          AND event.principal_id = logical.principal_id AND event.event_id = logical.event_id
-          AND event.room_id = reply.room_id AND event.kind IN ({TURN_BACKED_KIND_PLACEHOLDERS})
-          AND event.receipt_order > ?
-          -- turn_sources.sender stores the attributed requester, not the Matrix transport sender.
-          AND source.agent_name = reply.entity_name AND source.event_id = event.event_id
-          AND source.disposition IS NULL AND source.sender = ? AND source.speaker IS NOT DISTINCT FROM ?
-          AND turn.agent_name = source.agent_name AND turn.turn_key = source.turn_key
-          AND turn.room_id = reply.room_id AND turn.completed AND NOT turn.command_execution_started
-          AND turn.requester_id = ?
-          -- A batch can answer in a thread while carrying prompts authored outside it.
-          -- A message with no native thread can still inherit one through its original relations.
-          AND visible.content_json IS NOT NULL
-          AND (visible.thread_id = reply.thread_id OR visible.logical_event_id = reply.thread_id
-            OR (visible.thread_id = ? AND visible.revision_event_id = visible.logical_event_id))
-          -- A steward can route an old message after a later one was written. Compare authored timestamps.
-          AND ({_AUTHORED_TS}) > ?
-          -- A text selection is not an independent prompt even after settlement removes the live selection.
-          AND NOT EXISTS (
-              SELECT 1 FROM interactive_questions AS question
-              WHERE question.principal_id = event.principal_id
-                AND question.consumed_by_source_event_id = event.event_id
-          )
-          AND NOT EXISTS (
-              SELECT 1 FROM event_redactions AS redaction
-              WHERE redaction.agent_name = source.agent_name AND redaction.room_id = event.room_id
-                AND redaction.event_id IN (event.event_id, source.discovery_event_id)
-          )
-          AND (
-              -- A question redaction removes the consumption record, but not the selection span's discovery alias.
-              (source.discovery_event_id IS NULL AND visible.sender = event.sender AND NOT EXISTS (
-                  SELECT 1 FROM reply_span_sources AS discovery
-                  WHERE discovery.principal_id = span.principal_id AND discovery.span_id = span.span_id
-                    AND discovery.role = 'discovery'
-              ))
-              OR (event.kind = 'route' AND EXISTS (
-                  SELECT 1 FROM reply_span_sources AS discovery
-                  WHERE discovery.principal_id = span.principal_id AND discovery.span_id = span.span_id
-                    AND discovery.role = 'discovery' AND discovery.event_id = source.discovery_event_id
-              ))
-          )
-          {before_clause}
-        ORDER BY authored_ts DESC, event.receipt_order DESC, span.span_id DESC
-        LIMIT ?
-        """,  # noqa: S608 - only fixed SQL and generated placeholders
+        WITH source_ids(event_id, mandatory) AS (VALUES {values}), candidate AS (
+            SELECT COALESCE(m.membership_epoch, 0) AS membership_epoch, MAX(e.receipt_order) AS receipt_order
+            FROM journal_events AS e
+            JOIN source_ids AS i ON i.event_id = e.event_id
+            LEFT JOIN room_membership AS m ON m.principal_id = e.principal_id AND m.room_id = e.room_id
+            WHERE e.principal_id = ? AND e.room_id = ? AND COALESCE(m.departure_fenced, 0) = 0
+              AND e.membership_epoch = COALESCE(m.membership_epoch, 0)
+            GROUP BY COALESCE(m.membership_epoch, 0)
+            HAVING COUNT(*) FILTER (WHERE i.mandatory = 1) = ?
+        )
+        SELECT EXISTS (
+            SELECT 1 FROM candidate AS c
+            CROSS JOIN reply_answered_prompts AS p
+            CROSS JOIN reply_spans AS s
+            JOIN reply_messages AS r ON r.principal_id = s.principal_id AND r.reply_id = s.reply_id
+              AND r.state = 'completed'
+            JOIN matrix_delivery_outbox AS d ON d.principal_id = s.principal_id AND d.delivery_id = s.delivery_id
+              AND d.span_id = s.span_id AND d.stage = 'final' AND d.retired = 0
+              AND d.acknowledged_event_id IS NOT NULL AND d.membership_epoch = c.membership_epoch
+            JOIN visible_messages AS v ON v.principal_id = p.principal_id AND v.room_id = p.room_id
+              AND v.logical_event_id = p.authored_event_id AND v.revision_event_id = p.revision_event_id
+              AND v.membership_epoch = c.membership_epoch AND v.content_json IS NOT NULL
+            WHERE p.principal_id = ? AND p.room_id = ? AND p.thread_id = ? AND p.membership_epoch = c.membership_epoch
+              AND p.requester_id = ? AND p.speaker {speaker_clause} AND p.logical_receipt_order > c.receipt_order
+              AND (p.original_receipt_order IS NULL OR p.original_receipt_order > c.receipt_order)
+              AND p.authored_ts > ?
+              AND s.principal_id = p.principal_id AND s.span_id = p.span_id AND s.outcome = 'completed'
+              AND NOT EXISTS (
+                SELECT 1 FROM source_ids WHERE event_id IN (p.logical_event_id, p.authored_event_id, p.revision_event_id)
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM event_redactions AS redaction WHERE redaction.agent_name = ? AND redaction.room_id = p.room_id
+                  AND redaction.event_id IN (p.logical_event_id, p.authored_event_id, p.revision_event_id)
+              )
+        ) AS found
+        """,  # noqa: S608 - generated placeholders and fixed SQL variants
         (
-            epoch,
+            *required,
+            *optional,
             principal_id,
-            agent_name,
+            room_id,
+            len(required),
+            principal_id,
             room_id,
             thread_id,
-            *TURN_BACKED_KIND_VALUES,
-            watermark["receipt_order"],
             requester_id,
-            speaker,
-            requester_id,
-            encode_thread_id(None),
+            *speaker_params,
             after_origin_server_ts,
-            *before_values,
-            limit,
+            agent_of_principal(principal_id),
         ),
     )
-    # A full page can contain no proof; advance past the raw rows, not just the accepted sources.
-    next_cursor = None
-    if len(rows) == limit:
-        last = rows[-1]
-        next_cursor = (last["authored_ts"], last["receipt_order"], last["span_id"])
-    sources = tuple(
-        AnsweredThreadTurnSource(
-            event_id=row["event_id"],
-            discovery_event_id=row["discovery_event_id"],
-            visible_content_json=row["visible_content_json"],
-            visible_sender=row["visible_sender"],
-            visible_event_type=row["visible_event_type"],
-            in_thread=bool(row["in_thread"]),
-        )
-        for row in rows
-        if active_run_outcome(row, epoch) is True and _is_completed_ai_run_payload(row["payload_json"])
-    )
-    return AnsweredThreadTurnPage(sources, next_cursor)
+    return row is not None and bool(row["found"])

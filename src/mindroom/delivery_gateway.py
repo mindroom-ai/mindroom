@@ -153,7 +153,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.provenance import OutboundProvenance
     from mindroom.memory.contracts import MemoryExposure
     from mindroom.response_lifecycle import ResponseHookService
-    from mindroom.response_sources import ResponseSources
+    from mindroom.response_sources import EligiblePrompt, ResponseSources
     from mindroom.streaming import (
         ProgressDelivered,
         ProgressStream,
@@ -530,6 +530,7 @@ class FinalDeliveryRequest:  # noqa: D101
     empty_reply_text: str = ""
     # The run's outcome must survive a shutdown before the FINAL is acknowledged.
     run_succeeded: bool | None = None
+    eligible_prompts: tuple[EligiblePrompt, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -542,6 +543,7 @@ class _PreparedAnswer:
     extra_content: dict[str, Any]
     interactive_metadata: interactive.InteractiveMetadata | None
     frozen_display: Presentation | None = None
+    generated_answer: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1193,6 +1195,7 @@ class DeliveryGateway:
                     placeholder_only=write.placeholder_only,
                     create=write.create,
                     stage=write.stage,
+                    eligible_prompts=write.eligible_prompts,
                     author_generation=None if write.handle is None else write.handle.runtime.generation,
                 ),
                 prepared,
@@ -2189,11 +2192,17 @@ class DeliveryGateway:
                 extra_content=request.extra_content,
             )
 
+        generated = (
+            request.run_succeeded is True
+            and answer.generated_answer
+            and (stream is None or stream.failed_reply is None)
+        )
         reply_write = terminal_write(
             handle,
             answer.canonical,
             state=ReplyState.COMPLETED,
             frozen_display=answer.frozen_display,
+            eligible_prompts=request.eligible_prompts if generated else (),
         )
         extra_content = answer.extra_content
         if reply_write.placeholder_only:
@@ -2328,7 +2337,8 @@ class DeliveryGateway:
             if handle.base.show_tool_calls
             else None
         )
-        if request.empty_reply_text and not text.strip() and not trace:
+        generated_text = bool(text.strip())
+        if request.empty_reply_text and not generated_text and not trace:
             text = request.empty_reply_text
         snapshot = _capture_silent_run(request)
         try:
@@ -2362,6 +2372,7 @@ class DeliveryGateway:
             # Redacting the message would cut the run from history.
             shown = content_keys.without_no_report_lines(draft.response_text)
             draft.response_text = shown or note_segment(NoteKind.NOTHING_TO_SHOW).text
+            generated_text = generated_text and bool(shown)
         elif suppression_reason is not None:
             return await self._suppress_final(
                 request,
@@ -2381,6 +2392,7 @@ class DeliveryGateway:
             trace,
             dict(draft.extra_content or {}),
             interactive_response.interactive_metadata,
+            generated_answer=generated_text and bool(interactive_response.formatted_text.strip()),
         )
 
     async def _prepare_streamed_answer(
@@ -2419,6 +2431,7 @@ class DeliveryGateway:
             extra_content=dict(request.extra_content or {}),
             interactive_metadata=display.interactive_metadata,
             frozen_display=frozen,
+            generated_answer=bool(text.strip() and display.formatted_text.strip()),
         )
 
     async def _suppress_final(

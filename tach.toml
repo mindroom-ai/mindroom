@@ -6708,6 +6708,8 @@ depends_on = [
 path = "mindroom.response_sources"
 depends_on = []
 visibility = [
+    "mindroom.coalescing.batch",
+    "mindroom.dispatch_replay_guard",
     "mindroom.turn_rerun",
     "mindroom.edit_regenerator",
     "mindroom.event_journal",
@@ -11442,6 +11444,7 @@ depends_on = []
 [[modules]]
 path = "mindroom.coalescing.batch"
 depends_on = [
+    "mindroom.response_sources",
     "mindroom.matrix_content_keys",
     "mindroom.matrix.event_info",
     "mindroom.mid_turn",
@@ -11751,6 +11754,8 @@ visibility = [
 [[modules]]
 path = "mindroom.dispatch_replay_guard"
 depends_on = [
+    "mindroom.constants",
+    "mindroom.response_sources",
     "mindroom.matrix.event_info",
     "mindroom.matrix.thread_membership",
     "mindroom.tool_system.events",

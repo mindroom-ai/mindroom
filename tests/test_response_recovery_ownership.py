@@ -27,7 +27,7 @@ from mindroom.reply_presentation import INTERRUPTED_RESPONSE_NOTE, Presentation,
 from mindroom.reply_scope import ReplyRuntime
 from mindroom.reply_turn.inbox import InboxResponses
 from mindroom.response_payload_preparation import DispatchPayloadInputs
-from mindroom.response_sources import ResponseSources
+from mindroom.response_sources import EligiblePrompt, ResponseSources
 from mindroom.turn_policy import PreparedDispatch, ResponseAction
 from mindroom.turn_record import RevisionSnapshotChangedError, TurnRecord
 from mindroom.turn_store import TurnClaim
@@ -573,11 +573,9 @@ async def test_supersede_replay_releases_deferred_sources_without_lost_owner_war
         await admit_dispatch_event(dispatcher, room, newer, EventKind.MESSAGE, EventClass.ACTIONABLE)
         await answer_journal_source(
             principal,
-            journal_store.turn_records("general"),
-            event_id=newer.event_id,
+            prompt=EligiblePrompt(newer.event_id, newer.event_id, newer.event_id, requester, None, 2000),
             room_id=room_id,
             thread_id="$thread",
-            requester_id=requester,
             generation=replies.generation,
         )
 

@@ -58,6 +58,7 @@ from tests.bot_helpers import (
     _hook_plugin,
     make_mock_agent_user,
     make_test_agent_bot,
+    unique_room_send_responses,
 )
 from tests.bot_helpers import (
     dispatch_reaction_durably as _dispatch_reaction,
@@ -67,6 +68,7 @@ from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.journal_helpers import admit_dispatch_event
 from tests.journal_membership_helpers import admit_room_membership
 from tests.reply_span_helpers import paused_for_approval
+from tests.response_runner_helpers import streamed_answer
 from tests.room_settings_helpers import set_room_thread_mode_override
 from tests.runtime_fixture_helpers import make_matrix_client_mock, runtime_paths_for
 from tests.support.approvals import (
@@ -81,8 +83,13 @@ from tests.support.turn_deps import (
     replace_turn_deps,
     unwrap_extracted_collaborator,
 )
-from tests.support.turn_inputs import activate_interactive_prompt, make_ingress_facts, request_envelope
-from tests.support.turn_mocks import record_turn_answered
+from tests.support.turn_inputs import (
+    activate_interactive_prompt,
+    drain_coalescing,
+    make_ingress_facts,
+    request_envelope,
+)
+from tests.support.turn_mocks import patch_response_runner_module, record_turn_answered
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
@@ -2474,6 +2481,84 @@ class TestAgentBot(AgentBotTestBase):
         resolve_pending.assert_awaited_once()
         assert unexpected_hooks == []
         assert await restarted._journal_dispatcher.store.pending() == ()
+
+    @pytest.mark.parametrize("reaction", [False, True], ids=["text", "reaction"])
+    @pytest.mark.asyncio
+    async def test_interactive_answer_never_proves_a_newer_prompt(
+        self,
+        mock_agent_user: AgentMatrixUser,
+        tmp_path: Path,
+        *,
+        reaction: bool,
+    ) -> None:
+        """An acknowledged text or reaction selection is not an independent prompt, even once its question is gone."""
+        config = self._config_for_storage(tmp_path)
+        bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
+        bot.client = make_matrix_client_mock(user_id=bot.matrix_id.full_id)
+        unique_room_send_responses(bot.client)
+        room = nio.MatrixRoom("!test:localhost", bot.matrix_id.full_id)
+        store = bot.journal_principal()
+        thread_relation = {"rel_type": "m.thread", "event_id": "$thread"}
+        older = _message_event("$older")
+        older.source["content"]["m.relates_to"] = thread_relation
+        await admit_dispatch_event(bot._journal_dispatcher, room, older, EventKind.MESSAGE, EventClass.CONTEXT_ONLY)
+        assert (
+            await activate_interactive_prompt(
+                store,
+                question_event_id="$response",
+                room_id=room.room_id,
+                sender=bot.matrix_id.full_id,
+                creator_agent=bot.agent_name,
+                thread_id="$thread",
+                options={"👍": "one"} if reaction else {"1": "one"},
+            )
+            == AdmissionResult.ADMITTED
+        )
+        model = AsyncMock(return_value="Selected option accepted")
+        with patch_response_runner_module(
+            stream_agent_response=streamed_answer(model),
+            should_use_streaming=AsyncMock(return_value=False),
+        ):
+            if reaction:
+                await _dispatch_reaction(bot, room, _reaction_event("👍", "$selection", timestamp=2_000))
+            else:
+                text = _message_event("$selection")
+                text.body = "1"
+                text.server_timestamp = text.source["origin_server_ts"] = 2_000
+                text.source["content"].update({"body": "1", "m.relates_to": thread_relation})
+                await admit_dispatch_event(
+                    bot._journal_dispatcher,
+                    room,
+                    text,
+                    EventKind.MESSAGE,
+                    EventClass.ACTIONABLE,
+                )
+                await bot._turn_ingress.handle_text_event(room, text)
+            await drain_coalescing(bot)
+        model.assert_awaited_once()
+        delivery = await store.load_matrix_delivery(delivery_id="$selection", stage=DeliveryStage.FINAL)
+        assert delivery is not None
+        assert delivery.acknowledged_event_id is not None
+        redaction = nio.RedactionEvent.from_dict(
+            {
+                "type": "m.room.redaction",
+                "sender": "@user:localhost",
+                "event_id": "$redaction",
+                "origin_server_ts": 3_000,
+                "redacts": "$response",
+                "content": {},
+            },
+        )
+        assert isinstance(redaction, nio.RedactionEvent)
+        await admit_dispatch_event(bot._journal_dispatcher, room, redaction, EventKind.REDACTION, EventClass.ACTIONABLE)
+        assert not await store.has_newer_answered_thread_prompt(
+            room_id=room.room_id,
+            thread_id="$thread",
+            requester_id="@user:localhost",
+            speaker=None,
+            after_origin_server_ts=2,
+            source_event_ids=(older.event_id,),
+        )
 
     @pytest.mark.asyncio
     async def test_interrupted_interactive_reaction_replays_only_its_durable_consumer(

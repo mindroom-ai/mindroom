@@ -33,6 +33,8 @@ from .principal_rows import PrincipalRows
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
+    from mindroom.response_sources import EligiblePrompt
+
     from .backend import Transaction
     from .models import MatrixDelivery
 
@@ -761,6 +763,7 @@ class ReplyRowRequest:
     stage: rl.WriteStage | None = None
     # The bot instance of the span's own task, when it writes the row.
     author_generation: str | None = None
+    eligible_prompts: tuple[EligiblePrompt, ...] = ()
 
     def __post_init__(self) -> None:
         """Require exactly one of a rule for an existing reply and a reply to create."""

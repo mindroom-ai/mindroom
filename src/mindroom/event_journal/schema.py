@@ -602,6 +602,26 @@ _TABLES = (
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS reply_answered_prompts (
+        principal_id TEXT NOT NULL,
+        span_id TEXT NOT NULL,
+        logical_event_id TEXT NOT NULL,
+        authored_event_id TEXT NOT NULL,
+        revision_event_id TEXT NOT NULL,
+        room_id TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        membership_epoch BIGINT NOT NULL,
+        requester_id TEXT NOT NULL,
+        speaker TEXT,
+        authored_ts BIGINT NOT NULL,
+        logical_receipt_order BIGINT NOT NULL,
+        original_receipt_order BIGINT,
+        PRIMARY KEY (principal_id, span_id, logical_event_id),
+        FOREIGN KEY (principal_id, span_id)
+            REFERENCES reply_spans (principal_id, span_id) ON DELETE CASCADE
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS reply_tool_calls (
         principal_id TEXT NOT NULL,
         span_id TEXT NOT NULL,
@@ -913,8 +933,11 @@ _INDEXES = (
     CREATE INDEX IF NOT EXISTS reply_messages_room ON reply_messages (principal_id, room_id, state)
     """,
     """
-    CREATE INDEX IF NOT EXISTS reply_messages_completed_thread ON reply_messages (principal_id, room_id, thread_id)
-    WHERE state = 'completed' AND thread_id IS NOT NULL
+    CREATE INDEX IF NOT EXISTS reply_answered_prompts_lookup
+    ON reply_answered_prompts (
+        principal_id, room_id, thread_id, membership_epoch,
+        requester_id, speaker, logical_receipt_order, authored_ts
+    )
     """,
     """
     CREATE INDEX IF NOT EXISTS reply_messages_state ON reply_messages (principal_id, state, created_at_ns)

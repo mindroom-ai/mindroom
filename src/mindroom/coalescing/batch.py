@@ -28,10 +28,11 @@ from mindroom.matrix_content_keys import DURABLE_DELIVERY_ID_KEY, ROUTE_DISPOSIT
 from mindroom.mid_turn import MidTurnMode, coalesced_mid_turn_mode, mid_turn_mode
 from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY, parse_thread_model_choice
 from mindroom.prompt_message_tags import render_msg_tag
+from mindroom.response_sources import EligiblePrompt
 from mindroom.timestamp_formatting import normalize_timestamp_ms
 from mindroom.turn_record import SourceDisposition, SourceEventMetadata, TurnRecord
 from mindroom.turn_restrictions import TurnRestrictions
-from mindroom.turns.facts import command_for, source_disposition_for
+from mindroom.turns.facts import command_for, is_authored_prompt, source_disposition_for
 
 if TYPE_CHECKING:
     import nio
@@ -181,6 +182,7 @@ class PreparedTurn:
     detach_notices: Callable[[], None] = field(default=lambda: None, compare=False)
     # Combined composer mid-turn mode of the batch for lock-race notice registration.
     mid_turn_mode: MidTurnMode = MidTurnMode.AUTO
+    eligible_prompts: tuple[tuple[EligiblePrompt, str | None], ...] = ()
 
 
 _COALESCED_MESSAGES_INTRO = (
@@ -338,22 +340,16 @@ def _render_coalesced_prompt(
     )
 
 
-def _batch_payload_metadata(pending_events: list[PendingEvent]) -> DispatchPayloadMetadata:
-    """Aggregate canonical per-event payload metadata for one prepared turn.
+def _payload_metadata(pending: PendingEvent) -> DispatchPayloadMetadata:
+    return payload_metadata_from_source(
+        pending.event.source,
+        trust_internal_metadata=pending.event.payload_trusted or pending.facts.sender_is_managed,
+        media_caption=dispatch_prompt_for_event(pending.event) if pending.event.raw_event is not None else None,
+    )
 
-    Mentions come only from events that do not ask receivers to ignore them, so a
-    file sent with that flag cannot erase the mention in text batched with it.
-    """
-    event_metadata = [
-        payload_metadata_from_source(
-            pending_event.event.source,
-            trust_internal_metadata=pending_event.event.payload_trusted or pending_event.facts.sender_is_managed,
-            media_caption=(
-                dispatch_prompt_for_event(pending_event.event) if pending_event.event.raw_event is not None else None
-            ),
-        )
-        for pending_event in pending_events
-    ]
+
+def _batch_payload_metadata(event_metadata: list[DispatchPayloadMetadata]) -> DispatchPayloadMetadata:
+    """Mentions from a file sent with the skip flag cannot erase the mention in text batched with it."""
     return DispatchPayloadMetadata(
         attachment_ids=tuple(
             merge_attachment_ids(*(list(metadata.attachment_ids or ()) for metadata in event_metadata)),
@@ -457,6 +453,21 @@ def _source_disposition(pending: PendingEvent, prompt: str) -> SourceDisposition
     return source_disposition_for(pending.facts, prompt)
 
 
+def _eligible_prompt(pending: PendingEvent, payload: DispatchPayloadMetadata, prompt: str) -> EligiblePrompt | None:
+    event, facts = pending.event, pending.facts
+    timestamp = event.server_timestamp
+    if (
+        timestamp is None
+        or pending.selection is not None
+        or payload.voice_transcript
+        or payload.raw_audio_fallback
+        or event.source.get("content", {}).get("msgtype") == "m.audio"
+        or not is_authored_prompt(facts, prompt)
+    ):
+        return None
+    return EligiblePrompt(event.event_id, event.event_id, event.event_id, *facts.run_identity, int(timestamp))
+
+
 def _batch_source_event_metadata(ordered_pending_events: list[PendingEvent]) -> dict[str, SourceEventMetadata]:
     return {
         pending_event.event.event_id: SourceEventMetadata(
@@ -529,6 +540,7 @@ def build_prepared_turn(
         alias for pending_event in ordered_pending_events for alias in pending_event.facts.discovery_event_ids
     )
     facts = _batch_facts(ordered_pending_events)
+    event_metadata = [_payload_metadata(pending) for pending in ordered_pending_events]
 
     def detach_notices() -> None:
         for pending_event in ordered_pending_events:
@@ -570,7 +582,13 @@ def build_prepared_turn(
         ),
         active_follow_up=active_follow_up,
         stopped_reply=any(event.notice.stopped_reply for event in ordered_pending_events if event.notice is not None),
-        payload=_batch_payload_metadata(ordered_pending_events),
+        payload=_batch_payload_metadata(event_metadata),
+        eligible_prompts=tuple(
+            (candidate, pending.admitted_thread_id)
+            for pending, payload in zip(ordered_pending_events, event_metadata, strict=True)
+            if (candidate := _eligible_prompt(pending, payload, source_event_prompts[pending.event.event_id]))
+            is not None
+        ),
         current_prompt_is_structured=prompt_rendering.is_structured,
         media_events=tuple(
             pending_event.event.raw_event

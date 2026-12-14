@@ -14,7 +14,7 @@ from mindroom.constants import ATTACHMENT_IDS_KEY
 from mindroom.matrix.typing import typing_indicator
 from mindroom.mid_turn import MidTurnMode
 from mindroom.owner_run_options import OwnerRun, owner_run_invocation
-from mindroom.response_sources import ResponseSources
+from mindroom.response_sources import EligiblePrompt, ResponseSources
 from mindroom.turn_record import SourceDisposition
 
 if TYPE_CHECKING:
@@ -104,6 +104,7 @@ class ResponseRequest:
     prompt: str
     response_envelope: MessageEnvelope
     sources: ResponseSources
+    eligible_prompts: tuple[EligiblePrompt, ...] = ()
     participation: ParticipationConfig | None = None
     disposition: SourceDisposition | None = None
     mention_names: tuple[str, ...] = ()

@@ -31,6 +31,7 @@ from mindroom.dispatch_replay_guard import (
     may_be_superseded_by_answered_turn,
     may_be_superseded_static,
     newest_source_timestamp,
+    routed_eligible_prompt,
 )
 from mindroom.dispatch_source import (
     EXTERNAL_TRIGGER_SOURCE_KIND,
@@ -70,11 +71,8 @@ from mindroom.matrix_content_keys import (
 )
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_admission import ResponseAdmissionRefusedError
-from mindroom.response_payload_preparation import (
-    DispatchPayloadInputs,
-    ResponsePayloadPreparation,
-)
-from mindroom.response_sources import ResponseSources
+from mindroom.response_payload_preparation import DispatchPayloadInputs, ResponsePayloadPreparation
+from mindroom.response_sources import EligiblePrompt, ResponseSources
 from mindroom.router.relay import execute_router_relay
 from mindroom.teams.formation import TeamIntent
 from mindroom.thread_models import apply_root_thread_model, copy_thread_model_override
@@ -941,20 +939,19 @@ class TurnDispatcher:
         route = prepared.turn.facts.routed_event_id
         revisions = record.source_event_revisions or {}
         if not await has_newer_answered_thread_turn(
-            agent_name=self.deps.agent_name,
             room_id=target.room_id,
             thread_id=target.resolved_thread_id,
             event_id=event.event_id,
             source_timestamp_ms=newest_source_timestamp(record, event.server_timestamp),
             run_identity=prepared.turn.facts.run_identity,
             source_event_ids=(
+                event.event_id,
                 *record.source_event_ids,
                 *(revision_id for source_id, (_, revision_id) in revisions.items() if revision_id != source_id),
             ),
             discovery_event_ids=record.discovery_event_ids,
             pending_turns=self.deps.pending_turns,
             classify=partial(self.deps.ingress.classify_source, room_id=target.room_id),
-            has_command_claim=partial(self.deps.turn_policy.has_command_claim, target.room_id),
             logger=self.deps.logger,
             routed_event_id=route,
             routed_revision=revisions.get(record.prompt_source_event_id(route)) if route is not None else None,
@@ -1081,6 +1078,46 @@ class TurnDispatcher:
         handoff_on_reservation = (
             turn.coalescing_key.thread_id is None and prepared.dispatch.target.resolved_thread_id is not None
         )
+        thread_id = prepared.dispatch.target.resolved_thread_id
+        identity = (prepared.dispatch.requester_user_id, prepared.dispatch.envelope.origin.speaker_id)
+        eligible_prompts: tuple[EligiblePrompt, ...] = ()
+        certify_route = None
+        if thread_id is not None and response_action.kind in {"individual", "team"} and turn.selection is None:
+            if (
+                turn.facts.human_route
+                and len(turn.facts.routed_event_ids) == 1
+                and not (
+                    payload_inputs.raw_audio_fallback
+                    or payload_inputs.voice_transcript
+                    or handled_turn.is_coalesced
+                    or turn.event.source.get("content", {}).get(ROUTE_VOICE_TRANSCRIPTS_KEY)
+                )
+            ):
+                certify_route = partial(
+                    routed_eligible_prompt,
+                    pending_turns=self.deps.pending_turns,
+                    room_id=prepared.dispatch.target.room_id,
+                    thread_id=thread_id,
+                    logical_event_id=turn.event.event_id,
+                    event_id=turn.facts.routed_event_ids[0],
+                    original_sender=turn.facts.original_sender,
+                    run_identity=identity,
+                    classify=partial(self.deps.ingress.classify_source, room_id=turn.room.room_id),
+                    logger=self.deps.logger,
+                )
+            elif not handled_turn.is_coalesced or (
+                turn.all_sources_in_coalescing_thread and turn.coalescing_key.thread_id == thread_id
+            ):
+                revisions = handled_turn.source_event_revisions or {}
+                eligible_prompts = tuple(
+                    replace(
+                        prompt,
+                        revision_event_id=revisions.get(prompt.logical_event_id, (0, prompt.logical_event_id))[1],
+                    )
+                    for prompt, admitted in turn.eligible_prompts
+                    if (prompt.requester_id, prompt.speaker) == identity
+                    and (admitted == thread_id or (admitted is None and prompt.authored_event_id == thread_id))
+                )
         own_notices = turn.notices
         handed_off = asyncio.Event()
         superseded_before_claim = False
@@ -1111,6 +1148,8 @@ class TurnDispatcher:
                 if not fixed and may_be_superseded_by_answered_turn(turn, prepared.dispatch, handled_turn)
                 else None,
                 human_route=turn.facts.human_route,
+                eligible_prompts=eligible_prompts,
+                certify_route=certify_route,
                 mention_names=turn.facts.mention_names,
                 on_model_response_selected=on_model_response_selected
                 if routed and response_action.kind in {"individual", "team"}
@@ -1512,6 +1551,8 @@ class TurnDispatcher:
         on_participation_approved: Callable[[], Awaitable[None]] | None = None,
         try_supersede_before_claim: Callable[[], Awaitable[bool]] | None = None,
         human_route: bool = False,
+        eligible_prompts: tuple[EligiblePrompt, ...] = (),
+        certify_route: Callable[[SourceEventRevision | None], Awaitable[tuple[EligiblePrompt, ...]]] | None = None,
         mention_names: tuple[str, ...] = (),
         on_model_response_selected: Callable[[], Awaitable[None]] | None = None,
         notices: tuple[QueuedHumanNoticeReservation, ...] = (),
@@ -1567,6 +1608,7 @@ class TurnDispatcher:
                     context_ready_monotonic=context_ready_monotonic,
                     routed_revision=routed_revision,
                     human_route=human_route,
+                    certify_route=certify_route,
                     commit_routed_edit=commit_routed_edit,
                     on_model_response_selected=on_model_response_selected,
                     select_team_mode=team is not None and team.intent is not TeamIntent.CONFIGURED_TEAM,
@@ -1585,6 +1627,11 @@ class TurnDispatcher:
                     ),
                     logical_source_event_ids=handled_turn.source_event_ids,
                     discovery_event_ids=handled_turn.discovery_event_ids,
+                ),
+                eligible_prompts=(
+                    await payload_preparation.routed_eligible_prompts()
+                    if certify_route is not None and payload_preparation is not None
+                    else eligible_prompts
                 ),
                 prompt_source_event_ids=route_ids,
                 user_id=dispatch.requester_user_id,

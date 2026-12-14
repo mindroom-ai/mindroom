@@ -10,7 +10,19 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from mindroom.turn_store import SourcePreparation
 
-__all__ = ["Owned", "ResponseSources", "SourceFate", "Unclaimed", "UnclaimedReason"]
+__all__ = ["EligiblePrompt", "Owned", "ResponseSources", "SourceFate", "Unclaimed", "UnclaimedReason"]
+
+
+@dataclass(frozen=True, slots=True)
+class EligiblePrompt:
+    """Authored source evidence selected for a generative response, not part of execution identity."""
+
+    logical_event_id: str
+    authored_event_id: str
+    revision_event_id: str
+    requester_id: str
+    speaker: str | None
+    authored_ts: int
 
 
 def _validate_event_ids(field_name: str, event_ids: tuple[str, ...], *, required: bool) -> None:

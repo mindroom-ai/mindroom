@@ -45,7 +45,6 @@ if TYPE_CHECKING:
     from mindroom.interactive_models import InteractiveSelection
     from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
-    from .answered_turns import AnsweredThreadTurnPage, AnsweredTurnCursor
     from .approval_signals import ApprovalSignals
     from .models import (
         AdmissionFacts,
@@ -231,10 +230,9 @@ class PendingTurnView(PrincipalRows):
         """Read the latest retained revision of a message without any Matrix reads."""
         return await self._read(reads.read_retained_message, room_id=room_id, event_id=event_id)
 
-    async def answered_thread_turn_sources_after(
+    async def has_newer_answered_thread_prompt(
         self,
         *,
-        agent_name: str,
         room_id: str,
         thread_id: str,
         requester_id: str,
@@ -242,13 +240,10 @@ class PendingTurnView(PrincipalRows):
         after_origin_server_ts: int,
         source_event_ids: tuple[str, ...],
         discovery_event_ids: tuple[str, ...] = (),
-        before: AnsweredTurnCursor | None = None,
-        limit: int = answered_turns.DEFAULT_ANSWERED_TURN_LIMIT,
-    ) -> AnsweredThreadTurnPage:
-        """Return a page of newer sources with positive answer proof for this agent and thread."""
+    ) -> bool:
+        """Return whether the active thread contains a newer prompt with durable answer proof."""
         return await self._read(
-            answered_turns.answered_thread_turn_sources_after,
-            agent_name=agent_name,
+            answered_turns.has_newer_answered_thread_prompt,
             room_id=room_id,
             thread_id=thread_id,
             requester_id=requester_id,
@@ -256,8 +251,6 @@ class PendingTurnView(PrincipalRows):
             after_origin_server_ts=after_origin_server_ts,
             source_event_ids=source_event_ids,
             discovery_event_ids=discovery_event_ids,
-            before=before,
-            limit=limit,
         )
 
 

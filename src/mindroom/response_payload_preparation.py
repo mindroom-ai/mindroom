@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     from mindroom.ingress_validation import IngressValidator
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.reply_turn.request import ResponseRequest
+    from mindroom.response_sources import EligiblePrompt
     from mindroom.turn_policy import PreparedDispatch
     from mindroom.turn_record import SourceDisposition, SourceEventRevision
 
@@ -73,6 +74,18 @@ def _steered_follow_up_prompt(prompt: str) -> str:
     still opens the model's copy and is read once.
     """
     return f"{prompt.rstrip()}\n\n{_STEER_CONTINUATION_LINE}"
+
+
+def _routed_revision_tuple(selected: object) -> SourceEventRevision | None:
+    """Decode the selected revision stored in a route's ingress content."""
+    if (
+        isinstance(selected, (tuple, list))
+        and len(selected) == 2
+        and type(selected[0]) is int
+        and isinstance(selected[1], str)
+    ):
+        return selected[0], selected[1]
+    return None
 
 
 @dataclass(frozen=True)
@@ -121,9 +134,17 @@ class ResponsePayloadPreparation:
     # A route's ``ROUTE_REVISION_KEY`` as it arrived: which edit of its lone message its prompt is.
     routed_revision: Any = None
     human_route: bool = False
+    certify_route: Callable[[SourceEventRevision | None], Awaitable[tuple[EligiblePrompt, ...]]] | None = None
     commit_routed_edit: _CommitRoutedEdit | None = None
     on_model_response_selected: Callable[[], Awaitable[None]] | None = None
     select_team_mode: bool = False
+
+    async def routed_eligible_prompts(self) -> tuple[EligiblePrompt, ...]:
+        """Certify the selected route revision, or nothing if the revision is malformed or unproven."""
+        revision = _routed_revision_tuple(self.routed_revision)
+        if self.certify_route is None or (self.routed_revision is not None and revision is None):
+            return ()
+        return await self.certify_route(revision)
 
 
 @dataclass
@@ -146,12 +167,7 @@ class ResponsePayloadPreparer:
         sources = await latest_visible_sources(runtime.client, request.room_id, route_ids, request.thread_history)
         if len(route_ids) == 1 and (source := sources.get(route_ids[0])) is not None:
             revision = (source.edited_timestamp or 0, source.latest_event_id)
-            selected = preparation.routed_revision
-            read = (
-                tuple(selected)
-                if isinstance(selected, list) and [type(part) for part in selected] == [int, str]
-                else (0, "")
-            )
+            read = _routed_revision_tuple(preparation.routed_revision) or (0, "")
             if revision < read:
                 sources.clear()  # Never describe stale mentions beside the newer text the steward supplied.
             elif source.edited_timestamp and revision > read and source.content.get("msgtype") == "m.text":
@@ -160,6 +176,7 @@ class ResponsePayloadPreparer:
         unjoined = unjoined_mentions_in_sources(sources.values(), preparation.room, runtime.config, deps.runtime_paths)
         return replace(
             request,
+            eligible_prompts=await preparation.routed_eligible_prompts(),
             payload_preparation=replace(
                 preparation,
                 dispatch=replace(
@@ -207,6 +224,7 @@ class ResponsePayloadPreparer:
             replace(
                 preparation,
                 prompt=source.body,
+                routed_revision=revision,
                 dispatch=replace(dispatch, envelope=replace(dispatch.envelope, body=source.body)),
             ),
         )

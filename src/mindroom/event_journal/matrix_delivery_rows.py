@@ -8,6 +8,7 @@ visible -- so no crash can leave one without the other.
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -15,7 +16,7 @@ from mindroom import reply_lifecycle as rl
 from mindroom.matrix_content_keys import SILENT_SCHEDULE_RUN_EVENT_TYPE
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
-from . import journal, outbox, replies, reply_messages, reply_spans, turn_rows
+from . import answered_turns, journal, outbox, replies, reply_messages, reply_spans, turn_rows
 from .identity import agent_of_principal
 from .membership_state import (
     claim_active_membership_epoch,
@@ -23,7 +24,12 @@ from .membership_state import (
     current_active_membership_epoch,
     current_membership_epoch,
 )
-from .models import DeliveryAcknowledgement, FinalAnswerEnqueue, PermanentDeliveryFailure, ReplyRowFacts
+from .models import (
+    DeliveryAcknowledgement,
+    FinalAnswerEnqueue,
+    PermanentDeliveryFailure,
+    ReplyRowFacts,
+)
 from .projection import discard_delivery_event, project
 from .replies import AppliedTransition, ReplyRowEnqueue
 
@@ -376,8 +382,13 @@ def acknowledged_response_outcomes(
             """,
             (principal_id, event_id),
         ):
-            epoch = current_active_membership_epoch(transaction, principal_id, row["room_id"])
-            if (succeeded := outbox.active_run_outcome(row, epoch)) is not None:
+            succeeded = json.loads(row["result_json"]).get(outbox.RUN_SUCCEEDED_RESULT_KEY)
+            # Reconciliation can ACK a stale membership's send only to discard it, not to answer the prompt.
+            if type(succeeded) is bool and row["membership_epoch"] == current_active_membership_epoch(
+                transaction,
+                principal_id,
+                row["room_id"],
+            ):
                 outcomes[event_id] = succeeded
                 break
     return outcomes
@@ -595,6 +606,15 @@ def enqueue_reply_row(
     if transaction_id is None:
         raise ReplyRowRefusedError
     applied = replies.apply(transaction, principal_id, transition)
+    if (
+        stage is DeliveryStage.FINAL
+        and request.eligible_prompts
+        and any(
+            ended.span_id == span.span_id and ended.outcome is rl.SpanOutcome.COMPLETED
+            for ended in applied.transition.spans
+        )
+    ):
+        answered_turns.record_answered_prompts(transaction, principal_id, reply, span, request.eligible_prompts)
     return ReplyRowEnqueue(
         applied=applied,
         delivery_id=delivery_id,

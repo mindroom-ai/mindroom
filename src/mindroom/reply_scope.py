@@ -52,7 +52,7 @@ from mindroom.reply_presentation import (
     render_body,
     with_answer,
 )
-from mindroom.response_sources import ResponseSources
+from mindroom.response_sources import EligiblePrompt, ResponseSources
 from mindroom.stop import SpanRegistry
 from mindroom.tool_system.call_record import recording_tool_calls, tool_call_summary_only
 from mindroom.tool_system.context_scope import current_tool_call
@@ -884,6 +884,7 @@ class ReplyWrite:
     enqueue: ReplyRowEnqueuer | None = None
     # Cleanup for an already-terminal reply can leave its send to recovery.
     cancellable_send: bool = False
+    eligible_prompts: tuple[EligiblePrompt, ...] = ()
 
     @property
     def reply_id(self) -> str:
@@ -1007,6 +1008,7 @@ def terminal_write(
     state: rl.ReplyState,
     ending: Cancelled | Failed | None = None,
     frozen_display: Presentation | None = None,
+    eligible_prompts: tuple[EligiblePrompt, ...] = (),
 ) -> ReplyWrite:
     """Return the span's terminal row for one reply state, as finish, stopped, or a delivery failure decides it.
 
@@ -1033,6 +1035,7 @@ def terminal_write(
     return ReplyWrite(
         span=handle.span,
         handle=handle,
+        eligible_prompts=eligible_prompts,
         stage=rl.WriteStage.EDIT if state is rl.ReplyState.ACTIVE else rl.WriteStage.FINAL,
         shown=shown,
         # A note is not a placeholder: a later suppression must not redact it.

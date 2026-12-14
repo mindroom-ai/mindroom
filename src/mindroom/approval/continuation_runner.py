@@ -482,6 +482,7 @@ class ApprovalContinuationRunner:
                 requester_id=requester_id,
                 response_event_id=response_event_id,
                 sources=request.sources,
+                eligible_prompts=request.eligible_prompts,
                 final_delivery_id=shown.handle.span.delivery_id,
                 calls=plan.calls,
                 state=continuation_state,
@@ -1036,6 +1037,7 @@ class ApprovalContinuationRunner:
                     live_checkpoint=progress.live_checkpoint if progress is not None else None,
                     empty_reply_text=model_call_limit_notice(recorder, quiet=request.quiet),
                     run_succeeded=True,
+                    eligible_prompts=request.eligible_prompts,
                 ),
             )
             return replace(outcome, login_fallback=result.login_fallback), current
@@ -1306,6 +1308,7 @@ class ApprovalContinuationRunner:
             prompt=envelope.body,
             response_envelope=envelope,
             sources=continuation.sources,
+            eligible_prompts=continuation.eligible_prompts,
             existing_event_id=continuation.response_event_id,
             user_id=continuation.requester_id,
             attachment_ids=continuation.attachment_ids,

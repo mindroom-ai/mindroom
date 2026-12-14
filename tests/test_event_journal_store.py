@@ -95,7 +95,7 @@ from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
 from mindroom.matrix.polls import PollAnswer, PollStart, build_poll_start_content
 from mindroom.reply_lifecycle import ApprovalFailureKind, ReplyState
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
-from mindroom.response_sources import ResponseSources
+from mindroom.response_sources import EligiblePrompt, ResponseSources
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_record import TurnRecord
 from mindroom.turn_restrictions import (
@@ -6713,17 +6713,26 @@ class TestApprovalContinuations:
         assert saved.attachment_ids == ("att_input",)
         assert saved.runtime_attachment_ids == ("att_first", "att_second", "att_third")
 
-    async def test_legacy_continuation_has_no_runtime_attachments(self, alice: PrincipalStore) -> None:
-        """An older paused row still loads with its incoming attachments and no runtime grants."""
+    async def test_legacy_continuation_omits_new_context_fields(self, alice: PrincipalStore) -> None:
+        """An older paused row keeps its incoming attachments without gaining new evidence or grants."""
         await self.admit_sources(alice)
-        await paused_for_approval(alice, replace(self.continuation(), attachment_ids=("att_input",)))
+        await paused_for_approval(
+            alice,
+            replace(
+                self.continuation(),
+                attachment_ids=("att_input",),
+                eligible_prompts=(EligiblePrompt("$source", "$source", "$edit", "@alice:localhost", None, 1),),
+            ),
+        )
         context = await self.stored_context(alice)
+        del context["eligible_prompts"]
         del context["runtime_attachment_ids"]
         await self.store_context(alice, context)
         loaded = await alice.approvals.approval_continuation("approval-1")
         assert loaded is not None
         assert loaded.attachment_ids == ("att_input",)
         assert loaded.runtime_attachment_ids == ()
+        assert loaded.eligible_prompts == ()
 
     @staticmethod
     async def stored_context(store: PrincipalStore) -> dict[str, Any]:

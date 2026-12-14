@@ -1,18 +1,12 @@
-"""Replay-guard checks for dispatch sequencing.
-
-Each check logs the newer requester turn it finds as a candidate, because its
-caller decides whether that turn supersedes the older one; the live Matrix fuzz
-harness reads these lines as evidence that survives a restart cutting that
-decision short.
-"""
+"""Pending-turn and acknowledged-answer proofs for dispatch sequencing."""
 
 from __future__ import annotations
 
-import json
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
+from mindroom.constants import VOICE_RAW_AUDIO_FALLBACK_KEY, VOICE_TRANSCRIPT_KEY
 from mindroom.matrix.event_info import EventInfo, event_type_supports_thread_relations
 from mindroom.matrix.thread_membership import (
     ThreadMembershipAccess,
@@ -20,17 +14,17 @@ from mindroom.matrix.thread_membership import (
     ThreadResolutionState,
     resolve_event_thread_membership,
 )
+from mindroom.response_sources import EligiblePrompt
 from mindroom.tool_system.events import body_without_tool_markers
 from mindroom.turn_record import SourceDisposition
-from mindroom.turns.facts import command_for, is_voice_echo, source_disposition_for
+from mindroom.turns.facts import command_for, is_authored_prompt, is_voice_echo, source_disposition_for
 
 if TYPE_CHECKING:
     import structlog
 
     from mindroom.coalescing.batch import PreparedTurn
     from mindroom.dispatch_handoff import PreparedIngress
-    from mindroom.event_journal.answered_turns import AnsweredThreadTurnSource, AnsweredTurnCursor
-    from mindroom.event_journal.models import JournalEvent
+    from mindroom.event_journal.models import JournalEvent, VisibleMessage
     from mindroom.event_journal.views import PendingTurnView
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.turn_policy import PreparedDispatch
@@ -44,6 +38,7 @@ __all__ = [
     "may_be_superseded_by_answered_turn",
     "may_be_superseded_static",
     "newest_source_timestamp",
+    "routed_eligible_prompt",
 ]
 
 # Classify a stored item from its sender and Matrix source the way ingress classifies a live event.
@@ -125,10 +120,10 @@ async def _has_retained_thread_relation(
     pending_turns: PendingTurnView,
     room_id: str,
     thread_id: str,
-    source: dict[str, object],
+    original: VisibleMessage,
 ) -> bool:
     """Follow ingress's relation rules using only the active journal projection."""
-    if not event_type_supports_thread_relations(source.get("type")):
+    if not event_type_supports_thread_relations(original.event_type):
         return False
 
     async def fetch_event_info(room_id: str, event_id: str) -> EventInfo | None:
@@ -154,43 +149,32 @@ async def _has_retained_thread_relation(
 
     resolution = await resolve_event_thread_membership(
         room_id,
-        EventInfo.from_event(source),
+        EventInfo.from_event({"content": original.content, "type": original.event_type}),
         access=ThreadMembershipAccess(lookup_thread_id, fetch_event_info, prove_thread_root),
     )
     return resolution.thread_id == thread_id
 
 
-async def _is_answered_requester_prompt(
-    candidate: AnsweredThreadTurnSource,
-    run_identity: RunIdentity,
-    classify: _Classify,
-    *,
+async def _retained_routed_original(
     pending_turns: PendingTurnView,
+    *,
     room_id: str,
     thread_id: str,
-    excluded: tuple[str, ...],
-    has_command_claim: _CommandClaimLookup,
-    logger: structlog.stdlib.BoundLogger,
-) -> bool:
-    if candidate.discovery_event_id in excluded:
-        return False
-    try:
-        content = json.loads(candidate.visible_content_json)
-        if not isinstance(content, dict):
-            return False
-        source: dict[str, object] = {"content": content, "type": candidate.visible_event_type}
-        if not _is_requester_prompt(classify(candidate.visible_sender, source), content, run_identity) or not (
-            candidate.in_thread or await _has_retained_thread_relation(pending_turns, room_id, thread_id, source)
-        ):
-            logger.debug("No requester prompt proof for answered turn", candidate_event_id=candidate.event_id)
-            return False
-    except (TypeError, ValueError):
-        logger.debug("Unreadable answered turn payload", candidate_event_id=candidate.event_id)
-        return False
-    return not (
-        await has_command_claim(candidate.event_id)
-        or (candidate.discovery_event_id is not None and await has_command_claim(candidate.discovery_event_id))
-    )
+    event_id: str,
+    selected_revision: SourceEventRevision | None,
+) -> VisibleMessage | None:
+    original = await pending_turns.read_retained_message(room_id=room_id, event_id=event_id)
+    if original is None:
+        return None
+    selected = selected_revision or (original.created_ts, event_id)
+    if selected != (original.revision_ts, original.revision_event_id):
+        return None
+    if thread_id in {original.thread_id, event_id} or (
+        original.revision_event_id == event_id
+        and await _has_retained_thread_relation(pending_turns, room_id, thread_id, original)
+    ):
+        return original
+    return None
 
 
 async def _routed_prompt_timestamp(
@@ -203,33 +187,72 @@ async def _routed_prompt_timestamp(
     run_identity: RunIdentity,
     classify: _Classify,
 ) -> int | None:
-    # A replay's hidden route is not the authored prompt. If its revision no longer matches,
-    # leave the turn to the locked route refresh, which may discover an authored goal change.
-    original = await pending_turns.read_retained_message(room_id=room_id, event_id=event_id)
+    # A replay's hidden route is not the authored prompt. A changed revision needs locked route refresh.
+    original = await _retained_routed_original(
+        pending_turns,
+        room_id=room_id,
+        thread_id=thread_id,
+        event_id=event_id,
+        selected_revision=selected_revision,
+    )
     if original is None:
         return None
-    selected = selected_revision or (original.created_ts, event_id)
-    if selected != (original.revision_ts, original.revision_event_id):
-        return None
-    source: dict[str, object] = {"content": original.content, "type": original.event_type}
-    facts = classify(original.sender, source)
+    facts = classify(original.sender, {"content": original.content, "type": original.event_type})
     return (
         max(original.created_ts, original.revision_ts)
         if _is_requester_prompt(facts, original.content, run_identity)
-        and (
-            thread_id in {original.thread_id, original.logical_event_id}
-            or (
-                original.revision_event_id == original.logical_event_id
-                and await _has_retained_thread_relation(pending_turns, room_id, thread_id, source)
-            )
-        )
         else None
     )
 
 
+async def routed_eligible_prompt(
+    selected_revision: SourceEventRevision | None,
+    *,
+    pending_turns: PendingTurnView,
+    room_id: str,
+    thread_id: str,
+    logical_event_id: str,
+    event_id: str,
+    original_sender: str | None,
+    run_identity: RunIdentity,
+    classify: _Classify,
+    logger: structlog.stdlib.BoundLogger,
+) -> tuple[EligiblePrompt, ...]:
+    """Certify the retained human original selected by an authenticated, single-original route."""
+    try:
+        original = await _retained_routed_original(
+            pending_turns,
+            room_id=room_id,
+            thread_id=thread_id,
+            event_id=event_id,
+            selected_revision=selected_revision,
+        )
+        if original is not None and original.sender == original_sender:
+            content = original.content
+            facts = classify(original.sender, {"content": content, "type": original.event_type})
+            if (
+                facts.run_identity == run_identity
+                and content.get("msgtype") != "m.audio"
+                and not (content.get(VOICE_TRANSCRIPT_KEY) or content.get(VOICE_RAW_AUDIO_FALLBACK_KEY))
+                and isinstance(body := content.get("body"), str)
+                and is_authored_prompt(facts, body_without_tool_markers(body, content))
+            ):
+                return (
+                    EligiblePrompt(
+                        logical_event_id,
+                        event_id,
+                        original.revision_event_id,
+                        *run_identity,
+                        original.created_ts,
+                    ),
+                )
+    except Exception:
+        logger.exception("Could not verify a routed prompt for answer projection", event_id=event_id)
+    return ()
+
+
 async def has_newer_answered_thread_turn(
     *,
-    agent_name: str,
     room_id: str,
     thread_id: str | None,
     event_id: str,
@@ -238,7 +261,6 @@ async def has_newer_answered_thread_turn(
     source_event_ids: tuple[str, ...],
     pending_turns: PendingTurnView,
     classify: _Classify,
-    has_command_claim: _CommandClaimLookup,
     logger: structlog.stdlib.BoundLogger,
     discovery_event_ids: tuple[str, ...] = (),
     routed_event_id: str | None = None,
@@ -247,7 +269,6 @@ async def has_newer_answered_thread_turn(
     """Find a durably answered requester prompt newer than the sources it would supersede."""
     if thread_id is None:
         return False
-    excluded = (event_id, *source_event_ids, *discovery_event_ids)
     try:
         event_ts = source_timestamp_ms
         if routed_event_id is not None:
@@ -263,42 +284,15 @@ async def has_newer_answered_thread_turn(
         if event_ts is None:
             logger.debug("No authored timestamp proof for replay", event_id=event_id)
             return False
-        before: AnsweredTurnCursor | None = None
-        while True:
-            page = await pending_turns.answered_thread_turn_sources_after(
-                agent_name=agent_name,
-                room_id=room_id,
-                thread_id=thread_id,
-                requester_id=run_identity[0],
-                speaker=run_identity[1],
-                after_origin_server_ts=int(event_ts),
-                source_event_ids=source_event_ids,
-                discovery_event_ids=discovery_event_ids,
-                before=before,
-            )
-            for candidate in page.sources:
-                if not await _is_answered_requester_prompt(
-                    candidate,
-                    run_identity,
-                    classify,
-                    pending_turns=pending_turns,
-                    room_id=room_id,
-                    thread_id=thread_id,
-                    excluded=excluded,
-                    has_command_claim=has_command_claim,
-                    logger=logger,
-                ):
-                    continue
-                logger.info(
-                    "Newer answered thread turn may supersede older message",
-                    older_event_id=event_id,
-                    newer_event_id=candidate.event_id,
-                    thread_id=thread_id,
-                )
-                return True
-            before = page.next_cursor
-            if before is None:
-                return False
+        return await pending_turns.has_newer_answered_thread_prompt(
+            room_id=room_id,
+            thread_id=thread_id,
+            requester_id=run_identity[0],
+            speaker=run_identity[1],
+            after_origin_server_ts=int(event_ts),
+            source_event_ids=source_event_ids,
+            discovery_event_ids=discovery_event_ids,
+        )
     except Exception:
         logger.exception("Failed to verify newer answered thread turns", event_id=event_id, thread_id=thread_id)
     return False

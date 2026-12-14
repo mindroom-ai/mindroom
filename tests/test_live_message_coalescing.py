@@ -8,7 +8,7 @@ import time
 from contextlib import nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal, cast, get_args
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import nio
 import pytest
@@ -30,7 +30,7 @@ from mindroom.coalescing.cleanup import ReadyPendingEvent
 from mindroom.coalescing.gate import CoalescingGate
 from mindroom.coalescing.ingress_lanes import ReceiptLaneKey
 from mindroom.commands.parsing import CommandType
-from mindroom.config.agent import AgentConfig
+from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
 from mindroom.config.runtime import validate_config_with_runtime
@@ -95,6 +95,7 @@ from mindroom.reply_lifecycle import ReplyState
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.response_payload_preparation import ResponsePayloadPreparer
 from mindroom.response_sources import Owned, SourceFate
+from mindroom.runtime_shutdown import ORDERLY_SHUTDOWN
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.turn_policy import DispatchPlan, PreparedDispatch
 from mindroom.turn_record import SourceEventMetadata, TurnRecord
@@ -102,9 +103,9 @@ from mindroom.turns.dispatch import TurnDispatcher, _attachment_parts
 from mindroom.turns.facts import command_for
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import make_test_agent_bot, unique_room_send_responses
-from tests.journal_helpers import admit_dispatch_event, answer_journal_source
+from tests.journal_helpers import admit_dispatch_event
 from tests.response_attempt_helpers import install_direct_response_admission
-from tests.response_runner_helpers import streamed_answer
+from tests.response_runner_helpers import failed_answer, streamed_answer
 from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_matrix_client_mock,
@@ -145,6 +146,7 @@ def _make_config(
     *,
     debounce_ms: int = 10,
     other_agent_names: tuple[str, ...] = (),
+    team: bool = False,
 ) -> Config:
     """Build a config with configurable live coalescing timings."""
     return bind_runtime_paths(
@@ -154,7 +156,16 @@ def _make_config(
                     "test_agent": AgentConfig(display_name="TestAgent", rooms=["!room:localhost"]),
                     **{name: AgentConfig(display_name=name.title()) for name in other_agent_names},
                 },
-                teams={},
+                teams={
+                    "helpers": TeamConfig(
+                        display_name="Helpers",
+                        role="Help",
+                        agents=["test_agent"],
+                        rooms=["!room:localhost"],
+                    ),
+                }
+                if team
+                else {},
                 models={"default": ModelConfig(provider="openai", id="test-model")},
                 defaults=DefaultsConfig(
                     coalescing={
@@ -175,12 +186,17 @@ def _make_bot(
     other_agent_names: tuple[str, ...] = (),
 ) -> AgentBot:
     """Create a bot instance wired to a temporary runtime root."""
-    config = _make_config(tmp_path, debounce_ms=debounce_ms, other_agent_names=other_agent_names)
+    config = _make_config(
+        tmp_path,
+        debounce_ms=debounce_ms,
+        other_agent_names=other_agent_names,
+        team=agent_name == "helpers",
+    )
     agent_user = AgentMatrixUser(
         agent_name=agent_name,
         password=TEST_PASSWORD,
         display_name="TestAgent",
-        user_id=f"@mindroom_{agent_name}:localhost",
+        user_id=entity_identity_registry(config, runtime_paths_for(config)).current_id(agent_name).full_id,
     )
     bot = make_test_agent_bot(agent_user, config, runtime_paths_for(config), rooms=["!room:localhost"])
     bot.client = make_matrix_client_mock(user_id=agent_user.user_id)
@@ -2095,50 +2111,106 @@ async def test_follow_up_run_is_superseded_only_when_no_other_requester_waits(
     assert runs == [(sender, body) for _event_id, body, sender, _timestamp in messages[:answered_count]]
 
 
+@pytest.mark.parametrize(
+    ("mode", "older_state"),
+    [
+        ("collected", "pending"),
+        ("streamed", "interrupted"),
+        ("team", "pending"),
+        ("collected", "late"),
+        ("empty-fallback", "pending"),
+        ("failed-stream", "pending"),
+    ],
+)
 @pytest.mark.asyncio
-@pytest.mark.parametrize("late", [False, True], ids=["prior-admitted", "late-first-seen"])
-async def test_answered_follow_up_supersedes_only_a_prior_admitted_prompt(tmp_path: Path, *, late: bool) -> None:
-    """The same authored timestamps can describe either a replay or a prompt first decrypted after the answer."""
-    bot = _make_bot(tmp_path, debounce_ms=0)
+async def test_answered_follow_up_supersedes_only_a_prior_admitted_prompt(
+    tmp_path: Path,
+    mode: str,
+    older_state: str,
+) -> None:
+    """Only a real, acknowledged answer can settle a prior queued or interrupted prompt."""
+    agent_name = "helpers" if mode == "team" else "test_agent"
+    bot = _make_bot(tmp_path, debounce_ms=0, agent_name=agent_name)
     unique_room_send_responses(bot.client)
     room = _make_room(joined_user_id=bot.matrix_id.full_id)
-    principal = bot.journal_principal()
     older = _text_event(event_id="$older", body="Earlier question", thread_id="$thread", server_timestamp=1_000)
     newer = _text_event(event_id="$newer", body="Later question", thread_id="$thread", server_timestamp=2_000)
-    if not late:
+    if mode == "team":
+        for event in (older, newer):
+            event.source["content"]["m.mentions"] = {"user_ids": [bot.matrix_id.full_id]}
+    if older_state != "late":
         await admit_dispatch_event(bot._journal_dispatcher, room, older, EventKind.MESSAGE, EventClass.ACTIONABLE)
+    if older_state == "interrupted":
+        bot = await _interrupt_and_restart(bot, room, older, tmp_path)
+    principal = bot.journal_principal()
     await admit_dispatch_event(bot._journal_dispatcher, room, newer, EventKind.MESSAGE, EventClass.ACTIONABLE)
-    runner = unwrap_extracted_collaborator(bot._response_runner)
-    await answer_journal_source(
-        principal,
-        bot._journal_store.turn_records(bot.agent_name),
-        event_id=newer.event_id,
-        room_id=room.room_id,
-        thread_id="$thread",
-        requester_id=newer.sender,
-        generation=runner.deps.replies.generation,
-    )
-    if late:
-        await admit_dispatch_event(bot._journal_dispatcher, room, older, EventKind.MESSAGE, EventClass.ACTIONABLE)
-
-    answer = AsyncMock(return_value="Answer to the earlier question")
+    answer = AsyncMock(return_value="" if mode == "empty-fallback" else "Generated answer")
+    model = streamed_answer(answer)
     with patch_response_runner_module(
-        stream_agent_response=streamed_answer(answer),
+        stream_agent_response=failed_answer("Model error") if mode == "failed-stream" else model,
+        team_response_stream=model,
+        should_use_streaming=AsyncMock(return_value=mode in {"streamed", "failed-stream"}),
+        model_call_limit_notice=Mock(return_value="No more model calls" if mode == "empty-fallback" else ""),
+    ):
+        await bot._turn_ingress.handle_text_event(room, newer)
+        await drain_coalescing(bot)
+    if mode != "failed-stream":
+        answer.assert_awaited_once()
+        assert not await principal.is_pending(newer.event_id)
+    should_supersede = older_state != "late" and mode not in {"empty-fallback", "failed-stream"}
+    if older_state == "late":
+        await admit_dispatch_event(bot._journal_dispatcher, room, older, EventKind.MESSAGE, EventClass.ACTIONABLE)
+    answer.reset_mock()
+    answer.return_value = "Recovered answer"
+    with patch_response_runner_module(
+        stream_agent_response=model,
+        team_response_stream=model,
         should_use_streaming=AsyncMock(return_value=False),
     ):
         await bot._turn_ingress.handle_text_event(room, older)
         await drain_coalescing(bot)
 
     assert not await principal.is_pending(older.event_id)
+    assert answer.await_count == int(not should_supersede)
     reply = await principal.replies.for_sources((older.event_id,))
-    if late:
-        answer.assert_awaited_once()
+    if older_state == "interrupted":
         assert reply is not None
-        assert reply.state is ReplyState.COMPLETED
-        assert reply.event_id is not None
+        assert reply.state is not ReplyState.COMPLETED
     else:
-        answer.assert_not_awaited()
-        assert reply is None
+        assert (reply is None) is should_supersede
+
+
+async def _interrupt_and_restart(
+    bot: AgentBot,
+    room: nio.MatrixRoom,
+    event: nio.RoomMessageText,
+    tmp_path: Path,
+) -> AgentBot:
+    started = asyncio.Event()
+
+    async def hold(*_args: object, **_kwargs: object) -> AsyncIterator[str]:
+        yield "Some progress"
+        started.set()
+        await asyncio.Future()
+
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    with patch_response_runner_module(
+        stream_agent_response=hold,
+        should_use_streaming=AsyncMock(return_value=True),
+    ):
+        await bot._turn_ingress.handle_text_event(room, event)
+        async with asyncio.timeout(5):
+            await started.wait()
+            await _wait_for(lambda: bot.client.room_send.called)
+        await runner.inbox.drain_inbox_responses(cancel_after_seconds=0.2, shutdown_intent=ORDERLY_SHUTDOWN)
+    old_reply = await bot.journal_principal().replies.for_sources((event.event_id,))
+    assert old_reply is not None
+    assert not old_reply.terminal
+    assert await bot.journal_principal().is_pending(event.event_id)
+    restarted = _make_bot(tmp_path, debounce_ms=0)
+    unique_room_send_responses(restarted.client, prefix="$after-restart")
+    await restarted._take_over_replies()
+    return restarted
 
 
 @pytest.mark.parametrize("research_acts_for_alice", [False, True])
