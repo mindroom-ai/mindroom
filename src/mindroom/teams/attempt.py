@@ -127,7 +127,7 @@ class TeamAttempt:
         apply_team_event(self.presentation, event)
         return True
 
-    def show_unshown_handover(self, run: AnyRunRecord) -> None:
+    def _show_unshown_handover(self, run: AnyRunRecord) -> None:
         """Add to ``run``'s slot what the run hands over and its events did not show.
 
         The team run is the leader, whose text only the consensus holds; a member run goes to its member's slot and is
@@ -142,16 +142,20 @@ class TeamAttempt:
             handover = _unshown_handover(run, streamed=run.run_id in self.streamed_member_runs)
             self.presentation.append_member(member_id, handover, separate=True)
 
-    def show_failure_reasons(self, record: TeamRunRecord) -> None:
-        """Add the reason each failed run of ``record``, the team run or a member run, recorded, credentials redacted.
+    def reconcile_handovers(
+        self,
+        record: TeamRunRecord,
+        *,
+        failures_only: bool = False,
+        skip_run_ids: frozenset[str] = frozenset(),
+    ) -> None:
+        """Add terminal handovers the document did not stream, including recorded failure reasons.
 
-        A turn shows its runs' deltas and, once the team run ends however it ends, each failed run's reason, as a
-        resumed reply shows it (``show_unshown_handover``): a failed leader's in the consensus, a failed member's in
-        its slot.
+        A resume skips members whose handovers were already reconciled before the pause.
         """
         for run in (record, *record.ended_member_runs):
-            if run.status is RunStatus.error:
-                self.show_unshown_handover(run)
+            if run.run_id not in skip_run_ids and (not failures_only or run.status is RunStatus.error):
+                self._show_unshown_handover(run)
 
     def chunk(self, *, finished: bool) -> StructuredStreamChunk | None:
         """Return the rendered document as a stream chunk, or None while it is still empty.

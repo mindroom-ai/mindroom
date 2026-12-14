@@ -819,7 +819,7 @@ class LockedTurns:
     ) -> ResponseLifecycle:
         """Build one request's response lifecycle, with the identity its hooks and delivery carry."""
         if (handle := current_span()) is not None:
-            handle.silent_schedule = request.silent_schedule if request.response_envelope.origin.silent else None
+            handle.silent_schedule = request.response_envelope.origin.silent_reply_metadata(request.silent_schedule)
         return ResponseLifecycle(
             ResponseLifecycleDeps(
                 response_hooks=self.deps.delivery_gateway.deps.response_hooks,

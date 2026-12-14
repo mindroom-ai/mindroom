@@ -1030,7 +1030,7 @@ class ApprovalContinuationRunner:
                     identity=identity,
                     tool_trace=tool_trace if claimed.show_tool_calls else None,
                     hidden_tool_trace=(
-                        tuple(tool_trace) if request.silent_schedule and not claimed.show_tool_calls else ()
+                        tuple(tool_trace) if claimed.origin.silent and not claimed.show_tool_calls else ()
                     ),
                     extra_content=merge_response_extra_content(result.metadata_content, claimed.attachment_ids),
                     live_checkpoint=progress.live_checkpoint if progress is not None else None,
@@ -1987,7 +1987,7 @@ class ApprovalContinuationRunner:
             model_name=current.runtime_model_name,
             error_info=failure.error_info if failure.kind is ApprovalFailureKind.ERROR else None,
             turn_restrictions=current.origin.restrictions,
-            silent_schedule=current.silent_schedule if current.origin.silent else None,
+            silent_schedule=current.origin.silent_reply_metadata(current.silent_schedule),
         )
         # The reply's records show the note; the finish ends the reply.
         return written and await self.deps.replies.finish_approval(current.approval_id)

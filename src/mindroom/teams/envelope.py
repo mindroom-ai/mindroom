@@ -844,6 +844,8 @@ class _TeamTurn:
             on_model_resolved=on_model_resolved,
             live_ai_run=live_ai_run,
         )
+        quiet = self.ctx.allow_no_report_response
+        visible_check = self.spec.allow_standalone_no_report and not quiet
         shown: str | None = None
         try:
             async with closing_async_stream(events):
@@ -870,11 +872,9 @@ class _TeamTurn:
             )
             return
         finally:
-            # A failed run's deltas never show why it failed. However the team run ended, finished, failed, or stopped,
-            # it stored its record before its events ended, and the document adds each failed run's reason from it, so
-            # the reply and what the turn records show the reason.
+            # A visible check also needs completion-only findings before settling or freezing a pause.
             if (stored := attempt.records.record) is not None:
-                attempt.show_failure_reasons(stored)
+                attempt.reconcile_handovers(stored, failures_only=not visible_check)
         record = attempt.terminal_record()
         if record.status is RunStatus.paused:
             paused = self.resolve_paused(attempt, record)
@@ -886,10 +886,9 @@ class _TeamTurn:
                 )
             yield AttemptResolved(paused)
             return
-        quiet = self.ctx.allow_no_report_response
         silent_answer = (
             settle_team_no_report(attempt.presentation, record, record.ended_member_runs, quiet=quiet)
-            if quiet or self.spec.allow_standalone_no_report
+            if quiet or visible_check
             else None
         )
         if silent_answer is not None:

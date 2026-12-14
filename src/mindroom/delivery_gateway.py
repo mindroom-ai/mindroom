@@ -2076,8 +2076,9 @@ class DeliveryGateway:
             SOURCE_KIND_KEY: request.identity.response_envelope.source_kind,
             content_keys.SILENT_SCHEDULE_RUN_CONTENT_KEY: metadata,
             **ai_run_content,
-            **await _silent_run_trace(handle, captured_trace),
         }
+        if silent or handle.base.show_tool_calls:
+            content.update(await _silent_run_trace(handle, captured_trace))
         if thread_id := source.get("thread_id"):
             content["m.relates_to"] = {"rel_type": "m.reference", "event_id": thread_id}
         client = self._ready_client()
@@ -2164,8 +2165,8 @@ class DeliveryGateway:
         if handle is None or handle.exited:
             return _refused_reply_outcome(None, request, request.tool_trace, request.extra_content)
         handle.base = handle.base.with_turn_restrictions(request.identity.response_envelope.origin.restrictions)
-        handle.silent_schedule = (
-            request.identity.silent_schedule if request.identity.response_envelope.origin.silent else None
+        handle.silent_schedule = request.identity.response_envelope.origin.silent_reply_metadata(
+            request.identity.silent_schedule,
         )
         streamed_answer = stream if stream is not None and (stream.span.text.strip() or handle.base.segments) else None
         if streamed_answer is not None:
@@ -2455,9 +2456,12 @@ class DeliveryGateway:
     ) -> FinalDeliveryOutcome:
         """A before-response hook raised for a reply span."""
         reply = await self.deps.outbox.replies.load(handle.reply_id)
-        silent = request.identity.response_envelope.origin.silent
-        if silent and reply is not None and (reply.event_id is None or reply.placeholder_only):
-            # A silent wake reports its failure durably.
+        identity = request.identity
+        automation = identity.response_envelope.origin.silent or (
+            identity.silent_schedule is not None and not identity.contact_turn
+        )
+        if automation and reply is not None and (reply.event_id is None or reply.placeholder_only):
+            # A collected wake may not have a placeholder, but still reports its failure durably.
             note = note_segment(NoteKind.ERROR, _BEFORE_RESPONSE_HOOK_FAILURE_TEXT)
             return await self._end_reply_span_with_note(
                 handle,

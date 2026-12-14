@@ -289,7 +289,7 @@ def settle_team_no_report(
     """Return the bare leader answer for delivery to withhold only when the entire team reports nothing.
 
     Inspect raw handovers, before team labels and tool markers. A visible wake needs an explicit standalone
-    marker from its leader; an empty member slot is fine, but any substantive member finding keeps the report.
+    marker from its leader and successful members. An empty member handover is fine only when its run completed.
     """
     answer = (record.handover_content or "").strip()
     matches = is_silent_schedule_no_report_response if quiet else is_standalone_no_reply
@@ -297,7 +297,9 @@ def settle_team_no_report(
     if not quiet and (record.status is not RunStatus.completed or not leader_no_report):
         return None
     if leader_no_report and all(
-        not (text := (run.handover_content or "").strip()) or matches(text) for run in member_runs
+        (quiet or run.status is RunStatus.completed)
+        and (not (text := (run.handover_content or "").strip()) or matches(text))
+        for run in member_runs
     ):
         return answer
     _strip_no_report_lines(presentation)
@@ -322,19 +324,6 @@ async def _build_paused_members(team: TeamSpec, paused: TeamRunRecord) -> None:
     for member in team.members:
         if member.id in paused_members:
             await member.ensure_built()
-
-
-def _show_resumed_handovers(
-    attempt: TeamAttempt,
-    continued: TeamRunRecord,
-    pre_pause_finished_ids: frozenset[str],
-) -> None:
-    """Append unshown handover text for the leader and member runs that executed during this resume."""
-    for run in (
-        continued,
-        *(member for member in continued.ended_member_runs if member.run_id not in pre_pause_finished_ids),
-    ):
-        attempt.show_unshown_handover(run)
 
 
 def hydrate_team_member_runs(
@@ -593,9 +582,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
                     if attempt.apply(event):
                         await publish_team_presentation(progress, presentation)
         continued = attempt.terminal_record()
-        # Each resumed run's slot shows what the run hands over beyond its pause and its events did not show, such as
-        # a failed member run's reason; pre-pause finished members already rendered into the restored presentation.
-        _show_resumed_handovers(attempt, continued, pre_pause_finished_ids)
+        attempt.reconcile_handovers(continued, skip_run_ids=pre_pause_finished_ids)
         paused = paused_attempt_from_response(continued, toolkit_owners=built.spec.tool_owners())
         if paused is not None:
             return continued_team_pause(presentation, paused, hide_no_report_lines=quiet or allow_standalone_no_report)

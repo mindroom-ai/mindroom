@@ -1414,12 +1414,20 @@ async def test_silent_trigger_wake_dispatches_and_settles_in_matrix(
 
 
 @pytest.mark.parametrize(
-    ("source_kind", "id_metadata", "task_id", "thread_id", "show_tool_calls"),
+    ("source_kind", "id_metadata", "task_id", "thread_id", "show_tool_calls", "failed_tool"),
     [
-        (SCHEDULED_SOURCE_KIND, {"io.mindroom.scheduled_task_id": "poll"}, "poll", _SOURCE, True),
-        (SCHEDULED_SOURCE_KIND, {}, _SOURCE, _SOURCE, False),
-        (REACTIVE_TRIGGER_SOURCE_KIND, {"io.mindroom.reactive_trigger.id": "reactive"}, "reactive", "$thread", False),
-        (EXTERNAL_TRIGGER_SOURCE_KIND, {"io.mindroom.external_trigger.id": "callback"}, "callback", None, False),
+        (SCHEDULED_SOURCE_KIND, {"io.mindroom.scheduled_task_id": "poll"}, "poll", _SOURCE, True, False),
+        (SCHEDULED_SOURCE_KIND, {}, _SOURCE, _SOURCE, False, False),
+        (
+            REACTIVE_TRIGGER_SOURCE_KIND,
+            {"io.mindroom.reactive_trigger.id": "reactive"},
+            "reactive",
+            "$thread",
+            False,
+            False,
+        ),
+        (EXTERNAL_TRIGGER_SOURCE_KIND, {"io.mindroom.external_trigger.id": "callback"}, "callback", None, False, False),
+        pytest.param(EXTERNAL_TRIGGER_SOURCE_KIND, {}, _SOURCE, None, True, True, id="completed-after-tool-error"),
     ],
 )
 async def test_visible_automation_no_reply_audits_without_showing_a_reply(
@@ -1430,8 +1438,14 @@ async def test_visible_automation_no_reply_audits_without_showing_a_reply(
     task_id: str,
     thread_id: str | None,
     show_tool_calls: bool,
+    failed_tool: bool,
 ) -> None:
     """A visible, addressed wake does real work but emits only one audit for a standalone marker."""
+    tool = (
+        tool_call("unavailable_tool", "check")
+        if failed_tool
+        else tool_call("calculate", "check", action="multiply", a=6, b=7)
+    )
     turn = await _turn(
         tmp_path,
         monkeypatch,
@@ -1441,7 +1455,7 @@ async def test_visible_automation_no_reply_audits_without_showing_a_reply(
         tools=["calculator"],
         scripts={
             "default": [
-                calls(tool_call("calculate", "check", action="multiply", a=6, b=7)),
+                calls(tool),
                 answer("  no_REpLy  ", usage(42, 3)),
             ],
         },
@@ -1481,10 +1495,16 @@ async def test_visible_automation_no_reply_audits_without_showing_a_reply(
     assert 0 < run["started_at_ms"] <= run["ended_at_ms"]
     assert audit[AI_RUN_METADATA_KEY]["status"] == "completed"
     assert audit[AI_RUN_METADATA_KEY]["usage"]["total_tokens"] == 45
-    [call] = _trace_events(audit)
-    assert call["tool_call_id"] == "check"
-    assert "42" in call["result_preview"]
-    assert (await turn.reply()).event_id is None
+    reply = await turn.reply()
+    assert reply.event_id is None
+    if show_tool_calls:
+        [call] = _trace_events(audit)
+        assert call["tool_call_id"] == "check"
+        assert bool(call.get("is_error")) is failed_tool
+        assert ("does not exist" if failed_tool else "42") in call["result_preview"]
+    else:
+        assert await turn.bot._reply_runtime.reply_tool_calls(reply.reply_id)
+        assert TOOL_TRACE_CONTENT_KEY not in audit
     assert not await turn.pending()
     assert turn.bot.client.room_typing.await_args_list
     turn.bot.client.room_redact.assert_not_awaited()
@@ -1492,7 +1512,7 @@ async def test_visible_automation_no_reply_audits_without_showing_a_reply(
 
 @pytest.mark.parametrize(
     "scenario",
-    ["report", "empty", "error", "preparation-error", "hook-veto", "hook-wake", "relay", "untrusted"],
+    ["report", "empty", "error", "preparation-error", "hook-veto", "hook-error", "hook-wake", "relay", "untrusted"],
 )
 async def test_visible_automation_no_reply_excludes_reports_and_non_automation(
     tmp_path: Path,
@@ -1516,6 +1536,10 @@ async def test_visible_automation_no_reply_excludes_reports_and_non_automation(
             AsyncMock(side_effect=RuntimeError("model exploded")),
         )
     turn.hooks.suppress = scenario == "hook-veto"
+    if scenario == "hook-error":
+        # Plugin callback exceptions are normally isolated; exercise an exception escaping the hook service.
+        hooks = turn.runner.deps.delivery_gateway.deps.response_hooks
+        monkeypatch.setattr(hooks, "apply_before_response", AsyncMock(side_effect=RuntimeError("hook down")))
     sender = turn.bot.matrix_id.full_id
     content = {
         "body": "Check disk usage",
@@ -1535,6 +1559,10 @@ async def test_visible_automation_no_reply_excludes_reports_and_non_automation(
     assert not turn.homeserver.audits
     if scenario == "hook-veto":
         assert not turn.homeserver.bodies
+    elif scenario == "hook-error":
+        assert turn.homeserver.bodies == ["Response failed. Please retry."]
+        assert SILENT_SCHEDULE_RUN_CONTENT_KEY not in turn.homeserver.writes[0]
+        assert (await turn.reply()).state is rl.ReplyState.FAILED
     elif scenario in {"report", "empty", "error", "preparation-error"}:
         assert turn.homeserver.bodies == [_MODEL_ERROR if scenario.endswith("error") else text]
         [report] = turn.homeserver.writes
@@ -1599,11 +1627,13 @@ async def test_visible_automation_no_reply_completes_its_approval_in_place(
 @pytest.mark.usefixtures("echo_tool")
 @pytest.mark.parametrize("approval", [False, True], ids=["whole", "approved"])
 @pytest.mark.parametrize(
-    ("leader_answer", "finding", "report"),
+    ("leader_answer", "writer_answer", "checker_answer", "report"),
     [
-        pytest.param("  no_REpLy  ", "NO_REPLY", None, id="no-report"),
-        pytest.param("NO_REPLY", "Disk full.\n\nNO_REPLY", "Disk full.", id="member-report"),
-        pytest.param("All checks passed.\n\nNO_REPLY", "NO_REPLY", "All checks passed.", id="leader-report"),
+        pytest.param("  no_REpLy  ", "NO_REPLY", "NO_REPLY", None, id="no-report"),
+        pytest.param("NO_REPLY", "Disk full.\n\nNO_REPLY", "NO_REPLY", "Disk full.", id="writer-report"),
+        pytest.param("NO_REPLY", "NO_REPLY", "Disk full.", "Disk full.", id="checker-report"),
+        pytest.param("NO_REPLY", None, "NO_REPLY", "No team response generated.", id="failed-member"),
+        pytest.param("All clear.\n\nNO_REPLY", "NO_REPLY", "NO_REPLY", "All clear.", id="leader-report"),
     ],
 )
 async def test_a_direct_visible_team_wake_checks_the_whole_team_for_findings(
@@ -1611,16 +1641,19 @@ async def test_a_direct_visible_team_wake_checks_the_whole_team_for_findings(
     monkeypatch: pytest.MonkeyPatch,
     approval: bool,
     leader_answer: str,
-    finding: str,
+    writer_answer: str | None,
+    checker_answer: str,
     report: str | None,
 ) -> None:
-    """A direct team wake audits only a standalone marker with no member findings, also after an approval."""
+    """A direct team wake audits a standalone marker only when every member succeeded without findings."""
 
-    # A provider can return its answer only at completion, leaving no document chunks with the hidden tool trace.
     def provider_answer(text: str) -> list[ScriptStep]:
-        if not approval and report is None:
-            return [TurnCompleted(message=Message(role="assistant", content=text), stop_reason="end")]
-        return answer(text)
+        return [TurnCompleted(message=Message(role="assistant", content=text), stop_reason="end")]
+
+    if writer_answer is None:
+        # Drive a real failed member run, with diagnostic text absent from its handover.
+        monkeypatch.setattr("mindroom.agent_loop.run.failure_text", lambda _: "")
+    writer_terminal = [Await(_explode)] if writer_answer is None else provider_answer(writer_answer)
 
     turn = await _turn(
         tmp_path,
@@ -1634,8 +1667,8 @@ async def test_a_direct_visible_team_wake_checks_the_whole_team_for_findings(
                 calls(tool_call("delegate_task_to_members", "call-all", task="Check")),
                 provider_answer(leader_answer),
             ],
-            "writer-model": [calls(tool_call("echo", "inspect", text="hi")), provider_answer("NO_REPLY")],
-            "checker-model": [provider_answer(finding)],
+            "writer-model": [calls(tool_call("echo", "inspect", text="hi")), writer_terminal],
+            "checker-model": [provider_answer(checker_answer)],
         },
     )
     turn.bot.config.agents["writer"].tools = [_ECHO_TOOL]
@@ -1670,7 +1703,7 @@ async def test_a_direct_visible_team_wake_checks_the_whole_team_for_findings(
         if report is None:
             assert final == "Done."
         else:
-            assert report in final
+            assert final.count(report) == 1
         assert "NO_REPLY" not in waiting
         reply = await turn.reply()
         assert turn.homeserver.writes[-1]["m.relates_to"]["event_id"] == reply.event_id
@@ -1680,11 +1713,13 @@ async def test_a_direct_visible_team_wake_checks_the_whole_team_for_findings(
         assert not turn.homeserver.bodies
         [audit] = turn.homeserver.audits.values()
         assert audit[SILENT_SCHEDULE_RUN_CONTENT_KEY]["outcome"] == "no_report"
-        assert {"inspect", "call-all"} <= {event["tool_call_id"] for event in _trace_events(audit)}
+        assert TOOL_TRACE_CONTENT_KEY not in audit
     else:
         [final] = turn.homeserver.bodies
         assert report in final
         assert not turn.homeserver.audits
+    if leader_answer.strip().upper() == "NO_REPLY":
+        assert all("NO_REPLY" not in body.upper() for body in turn.homeserver.bodies)
 
 
 @pytest.mark.parametrize("failure", ["unavailable", "lost-ack", "shutdown", "replaced-device"])

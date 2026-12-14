@@ -888,7 +888,7 @@ class ResponseRunner:
             # replays them, or the resolution of the reply's earlier writes retries them.
             return Owned()
         slot.handle = handle
-        handle.silent_schedule = request.silent_schedule if request.response_envelope.origin.silent else None
+        handle.silent_schedule = request.response_envelope.origin.silent_reply_metadata(request.silent_schedule)
         if handle.span.kind in {rl.SpanKind.REPLAY, rl.SpanKind.REGENERATION}:
             # The retained answer can include inputs no longer present in the replayed source revision.
             envelope = request.response_envelope
@@ -2805,7 +2805,9 @@ class ResponseRunner:
                 response_text=response_text,
                 identity=response_identity,
                 tool_trace=tool_trace if runtime.show_tool_calls else None,
-                hidden_tool_trace=tuple(tool_trace) if request.silent_schedule and not runtime.show_tool_calls else (),
+                hidden_tool_trace=(
+                    tuple(tool_trace) if request.response_envelope.origin.silent and not runtime.show_tool_calls else ()
+                ),
                 extra_content=final_extra_content(),
                 empty_reply_text=model_call_limit_notice(recorder, quiet=request.quiet),
                 run_succeeded=recorder.outcome == "completed",
