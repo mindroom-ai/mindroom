@@ -1,0 +1,16 @@
+{
+  "type": "com.mindroom.scheduled.slot",
+  "state_key": "v1:abc_defghijklmno",
+  "content": {
+    "task_id": "s1_abc_defghijklmno_ABC_DEFGHIJKLMNO",
+    "workflow": "{\"schedule_type\":\"once\",\"execute_at\":\"2030-01-02T12:00:00Z\",\"message\":\"Check the example\",\"description\":\"Check the example\",\"created_by\":\"@example:example.org\",\"thread_id\":\"$example-thread\",\"room_id\":\"!example:example.org\"}",
+    "owner": "@mindroom_example:example.org",
+    "status": "pending",
+    "revision": "10a37270-587c-4e25-bc66-a844370fad50",
+    "created_at": "2030-01-01T12:00:00+00:00"
+  },
+  "sender": "@mindroom_router:example.org",
+  "room_id": "!example:example.org",
+  "event_id": "$example-schedule-slot",
+  "origin_server_ts": 1893499200000
+}
