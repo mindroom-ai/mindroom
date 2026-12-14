@@ -40,7 +40,7 @@ from mindroom.script_runs.models import (
     script_worker_key_for_run,
     utc_timestamp,
 )
-from mindroom.script_runs.policy import known_script_function_keys, resolve_current_script_tool
+from mindroom.script_runs.policy import resolve_current_script_tool, script_function_candidates
 from mindroom.script_runs.reasons import WORKFLOW_AUTO_RESUME_REASONS
 from mindroom.script_runs.store import (
     ScriptCallConflictError,
@@ -386,7 +386,7 @@ class ScriptToolBroker:
                         correlation_id=f"background-script:{run.run_id}:{request.call_id}",
                     )
                     if (
-                        next(known_script_function_keys(context, name, run_kind="script", owner=key.toolkit), None)
+                        next(script_function_candidates(context, name, run_kind="script", owner=key.toolkit), None)
                         is None
                     ):
                         raise ScriptCapabilityError(_CALL_UNAVAILABLE) from None

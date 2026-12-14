@@ -24,10 +24,10 @@ if TYPE_CHECKING:
 
 __all__ = [
     "CurrentScriptTool",
-    "known_script_function_keys",
     "resolve_current_script_tool",
     "resolve_script_launch_grants",
     "resolve_script_launch_toolkit_names",
+    "script_function_candidates",
 ]
 
 
@@ -121,14 +121,15 @@ def resolve_current_script_tool(
     return CurrentScriptTool(toolkit, function)
 
 
-def known_script_function_keys(
+def script_function_candidates(
     context: ToolExecutionContext,
     name: str,
     *,
     run_kind: RunKind,
     owner: str | None = None,
-) -> Iterator[ToolKey]:
-    """Read known, configured candidates without constructing unrelated toolkits."""
+    keep_toolkit: Callable[[str], bool] | None = None,
+) -> Iterator[ToolKey | None]:
+    """Read configured candidates without building, retaining uncertainty for an unqualified selector."""
     # Keep script-run state imports independent of runtime resolution, as in toolkit construction below.
     from mindroom.runtime_resolution import resolve_agent_execution  # noqa: PLC0415
 
@@ -141,7 +142,7 @@ def known_script_function_keys(
         context.execution_identity,
     ).worker_target
     for entry in entries:
-        if owner is not None and entry.name != owner:
+        if (owner is not None and entry.name != owner) or (keep_toolkit is not None and not keep_toolkit(entry.name)):
             continue
         metadata = agent_tools.tools.entries[entry.name]
         if metadata.mcp_server_id is None and metadata.function_names and name not in metadata.function_names:
@@ -151,9 +152,13 @@ def known_script_function_keys(
         try:
             names, _ = agent_tools.functions_for(entry, context.runtime_paths, target, published_mcp=True)
         except (OSError, ValueError, TypeError):
-            continue
+            if owner is not None:
+                continue
+            names = None
         # A plain run already has an exact launch grant even if this owner supplies no static names.
-        if (names is None and owner is not None) or (names is not None and name in names):
+        if names is None and owner is None:
+            yield None
+        elif names is None or name in names:
             yield ToolKey(entry.name, name)
 
 

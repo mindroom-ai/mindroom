@@ -20,7 +20,7 @@ from mindroom.delegation.state import RUN_SUBAGENT, SubagentPersona
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.faults import hold
 from mindroom.script_runs.models import TERMINAL_SCRIPT_RUN_STATES, ScriptToolGrant, utc_timestamp
-from mindroom.script_runs.policy import known_script_function_keys
+from mindroom.script_runs.policy import script_function_candidates
 from mindroom.script_runs.store import (
     ScriptCallNotFoundError,
     ScriptCallRateLimitError,
@@ -213,10 +213,11 @@ def _workflow_toolkit(context: ToolExecutionContext, run: WorkflowRun, function:
     kept = cast("list[str] | None", (run.persona or {}).get("tools"))
     key = exact_function_key(
         function,
-        (
-            key
-            for key in known_script_function_keys(context, function, run_kind="workflow")
-            if kept is None or persona_allows(tuple(kept), key.toolkit, key.function)
+        script_function_candidates(
+            context,
+            function,
+            run_kind="workflow",
+            keep_toolkit=None if kept is None else lambda toolkit: persona_allows(tuple(kept), toolkit, function),
         ),
     )
     return key.toolkit if key is not None else None

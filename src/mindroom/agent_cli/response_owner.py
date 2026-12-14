@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from dataclasses import replace
 from difflib import get_close_matches
+from functools import partial
 from typing import TYPE_CHECKING, TypedDict
 
 from mindroom.agent_cli.session import (
@@ -21,7 +22,7 @@ from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog, Unkn
 from mindroom.tool_system.runtime_context import DetachedToolRuntime
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping
+    from collections.abc import Awaitable, Callable, Iterable, Mapping
 
     from mindroom.agent_cli.lifetime import CliTurnLifetime
     from mindroom.agent_cli.turn import ContextDocument
@@ -79,13 +80,13 @@ def tool_catalog(
 
 
 async def _toolkit_suggestion(
-    catalog: PreparedAgentToolCatalog,
+    bindings: Iterable[PreparedAgentToolBinding],
     name: str,
     expected_target: ResolvedWorkerTarget,
 ) -> str | None:
     # Only a prepared function can be checked live. A typo must never materialize a deferred toolkit.
     authorized: set[str] = set()
-    for binding in catalog.bindings():
+    for binding in bindings:
         if binding.key.toolkit in authorized:
             continue
         try:
@@ -129,7 +130,7 @@ def _build_cli_authorizer(
             except UnknownToolkitError as exc:
                 # An empty materialization isn't a typo; don't look at other owners to resolve it.
                 if not deferred_shorthand and (
-                    suggestion := await _toolkit_suggestion(current, exc.toolkit, expected_target)
+                    suggestion := await _toolkit_suggestion(current.bindings(), exc.toolkit, expected_target)
                 ):
                     raise UnknownToolkitError(exc.toolkit, suggestion=suggestion) from None
                 raise
@@ -203,6 +204,7 @@ def bind_response_owner(
         ),
         catalog=catalog,
         authorize=authorize,
+        suggest_toolkit=partial(_toolkit_suggestion, expected_target=expected_target),
         context=context_documents,
         output_file_policy=output_file_policy,
         delegation_depth=delegation_depth,

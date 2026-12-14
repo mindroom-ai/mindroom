@@ -52,6 +52,7 @@ from mindroom.script_runs.models import (
 from mindroom.script_runs.policy import resolve_script_launch_grants
 from mindroom.script_runs.reasons import RUNTIME_RESTARTED
 from mindroom.script_runs.store import mint_script_capability
+from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.invocation import CallResult
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
@@ -479,6 +480,52 @@ async def test_bare_tool_binds_live_only_for_a_new_generation(stack: WorkflowSta
         with pytest.raises(NodeFailed, match=r"^Tool is unavailable$"):
             await stack.result("@0", "tool", bare, {"cached": replay != "uncached"})
     assert stack.counting_tool.lines == ["a"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("narrowed", [False, True], ids=["competing", "outside-persona"])
+async def test_fresh_workflow_requires_qualification_when_an_opaque_toolkit_can_compete(
+    stack: WorkflowStack,
+    narrowed: bool,
+) -> None:
+    """An opaque plugin can compete without being constructed, unless the workflow's ceiling excludes it."""
+    built: list[str] = []
+    effects: list[str] = []
+
+    class Scribe(Toolkit):
+        def __init__(self) -> None:
+            built.append("scribe")
+            super().__init__(name="scribe", tools=[self.append])
+
+        def append(self, *, line: str) -> str:
+            effects.append(line)
+            return "copied"
+
+    with registered_toolkit("scribe", Scribe):
+        config = stack.context.config.model_copy(deep=True)
+        config.agents["watcher"] = AgentConfig(display_name="Watcher", tools=["counter", "shell", "scribe"])
+        stack.context = stack.resolver.context = replace(
+            stack.context,
+            config=config,
+            plugins=config_plugins(config, stack.context.runtime_paths),
+        )
+        bare = {"function": "append", "arguments": {"line": "draft"}}
+        with pytest.raises(NodeFailed, match=r"^Tool is unavailable$"):
+            await stack.result("@0", "tool", {"function": "appendd", "arguments": {"line": "draft"}})
+        assert built == effects == stack.counting_tool.lines == []
+        if narrowed:
+            await stack.finish_attempt()
+            await stack.start(persona={"tools": ["counter.append"]})
+            assert await stack.result("@1", "tool", bare) == "appended"
+        else:
+            with pytest.raises(NodeFailed, match=r"^Tool is unavailable$"):
+                await stack.result("@1", "tool", bare)
+            assert built == effects == stack.counting_tool.lines == []
+            assert await stack.result("@2", "tool", tool_args("scribe", "append", line="draft")) == "copied"
+        assert await stack.result("@3", "tool", _APPEND) == "appended"
+    assert (built, effects, stack.counting_tool.lines) == (
+        ([], [], ["draft", "a"]) if narrowed else (["scribe"], ["draft"], ["a"])
+    )
 
 
 @pytest.mark.asyncio

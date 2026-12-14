@@ -2549,6 +2549,31 @@ async def test_bare_tool_host_failures_hide_the_owner(
 
 
 @pytest.mark.asyncio
+async def test_bare_completed_failure_without_safe_detail_does_not_claim_unavailability(
+    authority: DetachedRequesterContext,
+) -> None:
+    """Both helpers distinguish an authorized failure from a missing or denied function."""
+    effects: list[str] = []
+
+    def catalogue(*, subject: str) -> str:
+        effects.append(subject)
+        msg = "private host payload"
+        raise RuntimeError(msg)
+
+    result = await _script_result(
+        f"{_REFUSAL}\nprint(refusal(lambda: tool('catalogue', subject='map'), 'tool did not raise'))\n"
+        "batch([('catalogue', {'subject': 'chart'})])",
+        authority,
+        adapt_toolkit(Toolkit(name="observatory", tools=[catalogue]), key="observatory"),
+    )
+    assert effects == ["map", "chart"]
+    assert result.count("Tool failed or rejected its arguments") == 2
+    assert "not available" not in result
+    assert "observatory" not in result
+    assert "private host payload" not in result
+
+
+@pytest.mark.asyncio
 async def test_guest_tool_wait_does_not_spend_compute_budget(
     authority: DetachedRequesterContext,
     monkeypatch: pytest.MonkeyPatch,

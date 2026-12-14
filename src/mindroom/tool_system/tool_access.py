@@ -92,9 +92,9 @@ class ToolKey:
     function: str
 
 
-def exact_function_key(name: str, keys: Iterable[ToolKey]) -> ToolKey | None:
-    """Match an exposed name over a caller's eligible identities, without choosing between owners."""
-    matches = {key for key in keys if key.function == name}
+def exact_function_key(name: str, keys: Iterable[ToolKey | None]) -> ToolKey | None:
+    """Match one exposed name only when no other candidate could own it (None denotes an opaque candidate)."""
+    matches = {key for key in keys if key is None or key.function == name}
     if len(matches) > 1:
         msg = "Tool is unavailable"
         raise UnknownToolError(msg)

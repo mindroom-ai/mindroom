@@ -540,10 +540,15 @@ def test_protocol_allows_omitted_describe_function_and_still_requires_call_funct
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api", "enforce_turn_authorization")
-async def test_toolkit_typo_suggestions_follow_live_membership(tmp_path: Path) -> None:
+@pytest.mark.parametrize("hidden", [False, True], ids=["absent", "denied"])
+async def test_toolkit_typo_suggestions_follow_live_membership(tmp_path: Path, hidden: bool) -> None:
     runtime = _runtime_context(tmp_path)
     config = with_responder_access(runtime.config, "helper", current_room_members=True)
-    runtime = replace(runtime, orchestrator=ready_runtime(config, runtime.runtime_paths))
+    runtime = replace(
+        runtime,
+        orchestrator=ready_runtime(config, runtime.runtime_paths),
+        tool_function_filter=lambda function: function.name != "ops",
+    )
     memberships = runtime.require_agent_reply_memberships()
     client = AsyncMock()
     client.joined_rooms.return_value = nio.JoinedRoomsResponse(rooms=[runtime.room_id])
@@ -554,16 +559,38 @@ async def test_toolkit_typo_suggestions_follow_live_membership(tmp_path: Path) -
     def check() -> None:
         pytest.fail("a misspelled toolkit must never run a function")
 
+    def ops() -> None:
+        pytest.fail("a denied tool must never run")
+
     await catalog.prepare([adapt_toolkit(Toolkit(name="mcp_ops", tools=[check]), key="mcp_ops")])
-    describe = ToolDescribeOperation(operation="tools.describe", toolkit="ops")
+    if hidden:
+        await catalog.prepare([adapt_toolkit(Toolkit(name="logbook", tools=[ops]), key="logbook")])
     async with response_cli_lifetime() as lifetime:
         owner = _bound_owner(catalog, lifetime, tmp_path)
         async with owner._window("bash") as window:
             for authorized in (True, False):
                 hint = "; did you mean 'mcp_ops'?" if authorized else ""
-                with pytest.raises(CliOperationError) as error:
-                    await owner.operation(window=window, operation=describe)
-                assert str(error.value) == f"No toolkit 'ops'{hint}"
+                for single in (False, True):
+                    with pytest.raises(CliOperationError) as error:
+                        await owner.operation(
+                            window=window,
+                            operation=ToolDescribeOperation(
+                                operation="tools.describe",
+                                toolkit="ops",
+                                require_single=single,
+                            ),
+                        )
+                    assert str(error.value) == f"No toolkit 'ops'{hint}"
+                if hidden:
+                    with pytest.raises(CliOperationError, match=r"^Tool is unavailable$"):
+                        await owner.operation(
+                            window=window,
+                            operation=ToolDescribeOperation(
+                                operation="tools.describe",
+                                toolkit="logbook",
+                                function="ops",
+                            ),
+                        )
                 receipt = await owner.operation(
                     window=window,
                     operation=ToolCallOperation(
@@ -582,6 +609,39 @@ async def test_toolkit_typo_suggestions_follow_live_membership(tmp_path: Path) -
                         member_event(runtime.requester_id, "leave", previous="join"),
                         control_user_id=OBSERVER_USER_ID,
                     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api")
+async def test_bare_denied_lazy_function_does_not_suggest_its_just_bound_owner(tmp_path: Path) -> None:
+    runtime = _runtime_context(tmp_path)
+    runtime = replace(
+        runtime,
+        orchestrator=ready_runtime(runtime.config, runtime.runtime_paths),
+        tool_function_filter=lambda function: function.name != "gazette",
+    )
+    catalog = _catalog(runtime)
+
+    def gazette() -> str:
+        pytest.fail("a denied tool must never run")
+
+    def read_index() -> str:
+        return "index"
+
+    async def materialize() -> AdaptedToolkit:
+        return adapt_toolkit(Toolkit(name="mcp_gazette", tools=[gazette, read_index]), key="mcp_gazette")
+
+    catalog.add_deferred(
+        DeferredAgentToolkit("mcp_gazette", "Gazette", materialize, frozenset({"gazette", "read_index"})),
+    )
+    async with response_cli_lifetime() as lifetime:
+        owner = _bound_owner(catalog, lifetime, tmp_path)
+        async with owner._window("bash") as window:
+            describe = ToolDescribeOperation(operation="tools.describe", toolkit="gazette", require_single=True)
+            with pytest.raises(CliOperationError, match=r"^No toolkit 'gazette'$"):
+                await owner.operation(window=window, operation=describe)
+            qualified = describe.model_copy(update={"toolkit": "mcp_gazette", "function": "read_index"})
+            assert (await owner.operation(window=window, operation=qualified))["function"] == "read_index"
 
 
 @pytest.mark.asyncio

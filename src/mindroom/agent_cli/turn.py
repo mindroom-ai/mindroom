@@ -62,6 +62,7 @@ from mindroom.tool_system.agent_tool_calls import (
     AgentToolCallStep,
     AgentToolCallWaiting,
     AmbiguousToolkitError,
+    UnknownToolkitError,
     execute_agent_shell_call,
     execute_agent_tool_call,
     structured_result_preview,
@@ -241,6 +242,7 @@ class LiveTurnTools(TurnToolBridge):
         refresh_scheduler: KnowledgeRefreshScheduler | None,
         sandbox_only: bool = False,
         run_child: ChildResponseRunner | None = None,
+        suggest_toolkit: Callable[[tuple[PreparedAgentToolBinding, ...], str], Awaitable[str | None]] | None = None,
     ) -> None:
         if owner.execution_identity != catalog.effective_execution_identity:
             msg = "CLI catalog execution identity does not match its turn owner"
@@ -254,6 +256,7 @@ class LiveTurnTools(TurnToolBridge):
         # Called with this owner, so it holds no reference back to it: that would be a reference cycle, which keeps
         # the turn's whole tool catalog until the cyclic garbage collector runs.
         self._authorize = authorize
+        self._suggest_toolkit = suggest_toolkit
         self._context = dict(context)
         self._output_file_policy = output_file_policy
         # Media from admitted calls, kept per owning Bash window until that window's result is built.
@@ -1122,6 +1125,8 @@ class LiveTurnTools(TurnToolBridge):
         if (operation.require_single or not (keys or deferred)) and (
             key := self.catalog.exact_key(operation.toolkit)
         ) is not None:
+            # Don't hint at a toolkit that this inferred lookup itself had to materialize.
+            prior = self.catalog.bindings() if self.catalog.has_deferred_toolkit(key.toolkit) else None
             try:
                 if (keys and key not in keys) or (deferred and key.toolkit != toolkit):
                     # Only the named toolkit can compete with the exact name as a singleton shorthand.
@@ -1135,7 +1140,11 @@ class LiveTurnTools(TurnToolBridge):
                 return await self._describe_function(key)
             except (CliOperationError, _StaleAttemptError):
                 raise
-            except (PermissionError, ValueError) as exc:
+            except (PermissionError, ValueError, RuntimeError) as exc:
+                if not (keys or deferred):
+                    candidates = self.catalog.bindings() if prior is None else prior
+                    suggestion = await self._suggest_toolkit(candidates, toolkit) if self._suggest_toolkit else None
+                    raise UnknownToolkitError(toolkit, suggestion=suggestion) from None
                 msg = "Tool is unavailable"
                 raise CliOperationError(msg) from exc
         return await self._describe_toolkit(toolkit, require_single=operation.require_single)

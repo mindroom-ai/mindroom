@@ -90,12 +90,14 @@ class DeferredAgentToolkit:
     """Metadata and the owning turn's normal factory; listing never calls it.
 
     Factory includes normal configuration, filtering, approval policy, and adaptation to the tools the loop runs.
+    None means the toolkit's eligible functions cannot be enumerated without building it.
     """
 
     name: str
     description: str
     materialize: Callable[[], Awaitable[AdaptedToolkit]]
-    functions: frozenset[str] = frozenset()
+    functions: frozenset[str] | None = None
+    eligible: Callable[[str], bool] = lambda _: True
 
 
 @dataclass(frozen=True, slots=True)
@@ -403,7 +405,11 @@ class PreparedAgentToolCatalog:
     def exact_key(self, name: str) -> ToolKey | None:
         """Find an exact function without building toolkits; deferred hits still need binding and authorization."""
         self._check_open()
-        deferred = (ToolKey(item.name, name) for item in self._deferred.values() if name in item.functions)
+        deferred = (
+            None if item.functions is None else ToolKey(item.name, name)
+            for item in self._deferred.values()
+            if (item.functions is None or name in item.functions) and item.eligible(name)
+        )
         return exact_function_key(name, (*self._bindings, *deferred))
 
     def prepared_keys(self, toolkit: str) -> tuple[ToolKey, ...]:

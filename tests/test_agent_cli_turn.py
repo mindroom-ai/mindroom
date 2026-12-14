@@ -2502,7 +2502,7 @@ def _deferred_toolkit(
     tools: list[object],
     loaded: list[str] | None = None,
     *,
-    functions: frozenset[str] = frozenset(),
+    functions: frozenset[str] | None = None,
 ) -> DeferredAgentToolkit:
     async def factory():
         if loaded is not None:
@@ -2536,7 +2536,7 @@ async def test_describe_without_function_resolves_singletons_and_dedups_overflow
                 ("attachments", ("attachments", "attachment")),
                 ("workflow", ("workflow", "workflow_write")),
             ):
-                op = ToolDescribeOperation(operation="tools.describe", toolkit=toolkit)
+                op = ToolDescribeOperation(operation="tools.describe", toolkit=toolkit, require_single=True)
                 described = await owner.operation(window=window, operation=op)
                 assert (described["toolkit"], described["function"]) == expected
                 assert "output_schema" not in described
@@ -2586,7 +2586,9 @@ async def test_exact_function_collision_uses_bound_toolkit_cardinality(
             functions=frozenset({"read_index", "read_entry"}),
         ),
     )
-    catalog.add_deferred(_deferred_toolkit("unrelated", [_named_tool("read_other")], loaded))
+    catalog.add_deferred(
+        _deferred_toolkit("unrelated", [_named_tool("read_other")], loaded, functions=frozenset({"read_other"})),
+    )
     owner = live_turn_tools_for_test(
         CliTurnOwner(catalog.runtime_context.execution_identity, "turn", "run"),
         catalog=catalog,
@@ -2716,11 +2718,14 @@ async def test_single_function_resolution_rejects_ambiguous_missing_and_empty_to
         [
             _toolkit("multi", _named_tool("beta"), _named_tool("alpha")),
             _toolkit("collision", _named_tool("solo")),
-            _toolkit("other", _named_tool("collision"), _named_tool("file")),
+            _toolkit("other", _named_tool("collision"), _named_tool("file"), _named_tool("press_copy")),
             _toolkit("filesystem", _named_tool("read_file")),
         ],
     )
-    catalog.add_deferred(_deferred_toolkit("empty", [], loaded))
+    catalog.add_deferred(_deferred_toolkit("empty", [], loaded, functions=frozenset()))
+    catalog.add_deferred(
+        _deferred_toolkit("press", [_named_tool("press_copy")], loaded, functions=frozenset({"press_copy"})),
+    )
     owner = live_turn_tools_for_test(
         CliTurnOwner(catalog.runtime_context.execution_identity, "turn", "run"),
         catalog=catalog,
@@ -2733,6 +2738,7 @@ async def test_single_function_resolution_rejects_ambiguous_missing_and_empty_to
                 ("multi", r"^Toolkit 'multi' has multiple functions: alpha, beta; specify TOOLKIT\.FUNCTION$"),
                 ("collision", r"^Tool is unavailable$"),
                 ("file", r"^Tool is unavailable$"),
+                ("press_copy", r"^Tool is unavailable$"),
                 ("missing", r"^No toolkit 'missing'$"),
                 ("empty", r"^No toolkit 'empty'$"),
                 ("empty", r"^No toolkit 'empty'$"),

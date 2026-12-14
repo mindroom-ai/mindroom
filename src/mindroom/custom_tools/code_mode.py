@@ -572,6 +572,11 @@ class _ScriptCalls:
                         if isinstance(event, AgentToolCallMedia):
                             pending_media = event.media
                         elif isinstance(event, AgentToolCallStep) and event.kind == "completed":
+                            failure = (
+                                failure
+                                if isinstance(selector, ToolKey)
+                                else "Tool failed or rejected its arguments; check the tool's schema."
+                            )
                             result, err = await self._finish_step(index, binding, event, pending_media)
                             if err is None:
                                 return result

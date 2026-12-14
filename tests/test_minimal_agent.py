@@ -23,8 +23,13 @@ from mindroom.agent_cli.minimal_agent import (
     prepare_minimal_catalog,
     presented_build,
 )
-from mindroom.agent_cli.protocol import ToolCallOperation, ToolListOperation
-from mindroom.agent_cli.session import MAX_CLI_GRANT_LIFETIME_NS, CliAuthenticationError, TurnToolRegistry
+from mindroom.agent_cli.protocol import ToolCallOperation, ToolDescribeOperation, ToolListOperation
+from mindroom.agent_cli.session import (
+    MAX_CLI_GRANT_LIFETIME_NS,
+    CliAuthenticationError,
+    CliOperationError,
+    TurnToolRegistry,
+)
 from mindroom.agent_cli.shell_contract import AgentCliShellEnv
 from mindroom.agent_loop.model_loop import NO_HOOKS
 from mindroom.agent_loop.run import run_agent
@@ -854,6 +859,100 @@ async def test_deferred_catalog_uses_normal_builder_without_opening_unrelated_to
             assert any(item["toolkit"] == "duckduckgo" and item.get("deferred") for item in catalog.metadata())
         finally:
             await catalog.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api")
+@pytest.mark.parametrize("excluded", [False, True], ids=["opaque", "allowlisted"])
+async def test_minimal_bare_call_needs_a_unique_owner_without_opening_opaque_plugins(
+    tmp_path: Path,
+    excluded: bool,
+) -> None:
+    built: list[str] = []
+    effects: list[tuple[str, int]] = []
+
+    class Almanac(Toolkit):
+        owner = "almanac"
+
+        def __init__(self) -> None:
+            built.append(self.owner)
+            super().__init__(name=self.owner, tools=[self.estimate_tide, self.local_time])
+
+        def estimate_tide(self, *, hour: int) -> str:
+            effects.append((self.owner, hour))
+            return self.owner
+
+        def local_time(self) -> str:
+            return self.owner
+
+    class Observatory(Almanac):
+        owner = "observatory"
+
+    runtime = _runtime_context(tmp_path, cli_registry=TurnToolRegistry())
+    with (
+        registered_toolkit("almanac", Almanac, function_names=("estimate_tide", "local_time")),
+        registered_toolkit("observatory", Observatory),
+    ):
+        observatory = {"defer": True, "include_tools": ["local_time"]} if excluded else {"defer": True}
+        runtime.config.agents["helper"].tools = ["shell", {"almanac": {"defer": True}}, {"observatory": observatory}]
+        build = agents.create_agent(
+            "helper",
+            runtime.config,
+            runtime.runtime_paths,
+            runtime.execution_identity,
+            agent_mode="minimal",
+            knowledge=None,
+            model=turn_model(runtime.config, runtime.runtime_paths, "helper"),
+            plugins=config_plugins(runtime.config, runtime.runtime_paths),
+        )
+        with tool_runtime_context(runtime):
+            async with response_cli_lifetime() as lifetime:
+                await _attempt(build, runtime, _session(runtime))
+                owner = lifetime.owner
+                assert owner is not None
+                async with owner._window("bash") as window:
+
+                    async def call(toolkit: str, function: str | None = None) -> str:
+                        described = await owner.operation(
+                            window=window,
+                            operation=ToolDescribeOperation(
+                                operation="tools.describe",
+                                toolkit=toolkit,
+                                function=function,
+                                require_single=True,
+                            ),
+                        )
+                        call_id = uuid4()
+                        await owner.operation(
+                            window=window,
+                            operation=ToolCallOperation(
+                                operation="tools.call",
+                                toolkit=described["toolkit"],
+                                function=described["function"],
+                                call_id=call_id,
+                                arguments={"hour": 7},
+                            ),
+                        )
+                        receipt = await settled_receipt(owner, str(call_id))
+                        assert receipt["status"] == "completed", receipt
+                        outcome = receipt["outcome"]
+                        assert isinstance(outcome, str)
+                        return outcome
+
+                    with pytest.raises(CliOperationError):
+                        await call("estimate_tides")
+                    assert built == effects == []
+                    if excluded:
+                        assert await call("estimate_tide") == "almanac"
+                        assert built == ["almanac"]
+                    else:
+                        with pytest.raises(CliOperationError, match=r"^Tool is unavailable$"):
+                            await call("estimate_tide")
+                        assert built == effects == []
+                        assert await call("observatory", "estimate_tide") == "observatory"
+                    assert await call("almanac", "estimate_tide") == "almanac"
+    assert built == (["almanac"] if excluded else ["observatory", "almanac"])
+    assert effects == ([("almanac", 7)] * 2 if excluded else [("observatory", 7), ("almanac", 7)])
 
 
 @pytest.mark.asyncio

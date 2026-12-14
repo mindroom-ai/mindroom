@@ -1775,14 +1775,16 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
             )
         except (KeyError, OSError, ValueError, TypeError):
             functions = None  # The normal qualified path still owns construction and error handling.
-        known = frozenset(
-            function
-            for function in functions or ()
-            if function not in reserved
-            and (room_tools or offered_without_room(name, function))
-            and (narrowed_tools is None or persona_allows(narrowed_tools, name, function))
-        )
-        cli_deferred.append(DeferredAgentToolkit(name, metadata.description if metadata else "", materialize, known))
+
+        def eligible(function: str, toolkit: str = name) -> bool:
+            return (
+                function not in reserved
+                and (room_tools or offered_without_room(toolkit, function))
+                and (narrowed_tools is None or persona_allows(narrowed_tools, toolkit, function))
+            )
+
+        description = metadata.description if metadata else ""
+        cli_deferred.append(DeferredAgentToolkit(name, description, materialize, functions, eligible))
     prompt_tools = (
         _PromptToolCapabilities()
         if sandboxed
