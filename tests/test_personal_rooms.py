@@ -1556,11 +1556,14 @@ async def _finish_root_space_setup(
     monkeypatch: pytest.MonkeyPatch,
     *,
     managed_links_succeeded: bool = True,
+    setup_error: type[BaseException] | None = None,
 ) -> None:
     """Complete room setup after the first personal-room pass, as can happen at startup."""
 
     def ensure_space(*_args: Any, **_kwargs: Any) -> str | None:
         update_matrix_state(steward.runtime_paths, lambda state: state.set_space_room_id(space))
+        if setup_error is not None:
+            raise setup_error
         return space if managed_links_succeeded else None
 
     ensure = AsyncMock(side_effect=ensure_space)
@@ -1573,7 +1576,11 @@ async def _finish_root_space_setup(
         reconcile_room_states=AsyncMock(),
         on_root_space_ready=steward.root_space_ready,
     )
-    await setup.link_root_space(room_ids)
+    if setup_error is None:
+        await setup.link_root_space(room_ids)
+    else:
+        with pytest.raises(setup_error):
+            await setup.link_root_space(room_ids)
     assert ensure.await_count == int(bool(room_ids))
     assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=steward.runtime)
 
@@ -1581,7 +1588,7 @@ async def _finish_root_space_setup(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "unavailable",
-    [None, "space", "limited", "queued", "template", "baseline"],
+    [None, "space", "space-timeout", "space-cancelled", "limited", "queued", "template", "baseline"],
 )
 async def test_root_space_links_eligible_existing_and_new_personal_rooms(  # noqa: PLR0915 - one shared stateful flow
     tmp_path: Path,
@@ -1622,7 +1629,9 @@ async def test_root_space_links_eligible_existing_and_new_personal_rooms(  # noq
         return await server.room_get_state_event(room_id, event_type, state_key)
 
     monkeypatch.setattr(admin, "room_get_state_event", read_child)
-    if unavailable == "space":
+    setup_error = {"space-timeout": TimeoutError, "space-cancelled": asyncio.CancelledError}.get(unavailable or "")
+    missing_space = unavailable == "space" or setup_error is not None
+    if missing_space:
         update_matrix_state(router.runtime_paths, lambda state: state.set_space_room_id(None))
     elif unavailable:
         put_child = admin.room_put_state
@@ -1646,7 +1655,9 @@ async def test_root_space_links_eligible_existing_and_new_personal_rooms(  # noq
     expected_notices = {"Hello @bob:localhost", "Ready @bob:localhost"}
     assert expected_notices <= {message["content"]["body"] for message in server.messages.values()}
     assert expected_notices <= notices_at_first_read.get("!personal2:localhost", expected_notices)
-    linked = [*expected, {**child, "state_key": "!personal2:localhost"}]
+    linked = (
+        expected if unavailable == "space-cancelled" else [*expected, {**child, "state_key": "!personal2:localhost"}]
+    )
     assert server.state[space] == (expected if unavailable else linked)
     assert server.membership("!personal2:localhost", admin.user_id) is None
 
@@ -1664,9 +1675,16 @@ async def test_root_space_links_eligible_existing_and_new_personal_rooms(  # noq
     notices = server.messages.copy()
     invite = AsyncMock(wraps=server.room_invite)
     monkeypatch.setattr(server, "room_invite", invite)
-    if unavailable == "space":
+    if missing_space:
         assert router._settled()
-        await _finish_root_space_setup(router, {"lobby": lobby}, space, monkeypatch, managed_links_succeeded=False)
+        await _finish_root_space_setup(
+            router,
+            {"lobby": lobby},
+            space,
+            monkeypatch,
+            managed_links_succeeded=False,
+            setup_error=setup_error,
+        )
     elif unavailable:
         monkeypatch.setattr(admin, "room_put_state", put_child)
         monkeypatch.setattr("mindroom.personal_room_lifecycle.monotonic", lambda: 1_000_000_000.0)

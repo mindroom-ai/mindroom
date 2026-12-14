@@ -240,19 +240,19 @@ class RoomSetup:
         if client is None or not config.matrix_space.enabled:
             return
         root_space_id = None
-        if room_ids:
-            root_space_id = await ensure_root_space(
-                client,
-                config,
-                self.runtime_paths,
-                room_ids,
-                admin_user_ids=_root_space_admin_user_ids(config),
-            )
-        # The Space may already be persisted even if managed-room setup was skipped or failed.
-        if config.matrix_space.include_personal_rooms and (
-            root_space_id or matrix_state_for_runtime(self.runtime_paths).space_room_id
-        ):
-            self.on_root_space_ready()
+        try:
+            if room_ids:
+                root_space_id = await ensure_root_space(
+                    client,
+                    config,
+                    self.runtime_paths,
+                    room_ids,
+                    admin_user_ids=_root_space_admin_user_ids(config),
+                )
+        except Exception:
+            self._notify_saved_root_space(config)
+            raise
+        self._notify_saved_root_space(config)
         if root_space_id is None:
             return
         invite_user_ids = _root_space_user_ids_to_invite(config)
@@ -265,6 +265,10 @@ class RoomSetup:
             logger.warning("room_invitations_skipped_members_unavailable", room_id=root_space_id)
             return
         await _invite_missing(client, root_space_id, invite_user_ids, snapshot.present_user_ids())
+
+    def _notify_saved_root_space(self, config: Config) -> None:
+        if config.matrix_space.include_personal_rooms and matrix_state_for_runtime(self.runtime_paths).space_room_id:
+            self.on_root_space_ready()
 
     async def ensure_server_emoji_room(self) -> None:
         """Create and maintain the optional server custom emoji room through the owner account."""

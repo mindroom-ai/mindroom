@@ -1342,6 +1342,8 @@ class _MultiAgentOrchestrator:
         self.turn_recovery.schedule()
 
     def _personal_room_root_space_ready(self) -> None:
+        if self._stopping:
+            return
         for bot in self.agent_bots.values():
             bot.personal_room_root_space_ready()
 
