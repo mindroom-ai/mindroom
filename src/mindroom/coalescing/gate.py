@@ -360,14 +360,15 @@ class CoalescingGate:
         lane_key: ReceiptLaneKey,
         *,
         receipt_time: float | None = None,
+        submission_id: str | None = None,
     ) -> LaneSlot:
         """Reserve receipt order in one sender lane before resolution can finish."""
         drain_context = self._active_drain_context
         if self._is_bounded_drain(drain_context):
             assert drain_context is not None
             drain_context.result.released_reservation_count += 1
-            return IngressLanes.closed_slot(lane_key, receipt_time=receipt_time)
-        return self._lanes.enter(lane_key, receipt_time=receipt_time)
+            return IngressLanes.closed_slot(lane_key, receipt_time=receipt_time, submission_id=submission_id)
+        return self._lanes.enter(lane_key, receipt_time=receipt_time, submission_id=submission_id)
 
     def submit_lane_slot(
         self,

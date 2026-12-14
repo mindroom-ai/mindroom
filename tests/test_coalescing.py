@@ -1998,7 +1998,7 @@ async def test_edit_cannot_give_an_opening_model_pick_a_replacement_relation() -
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("later_thread_id", "later_submission_id"),
-    [(None, None), ("$other-thread:localhost", None), ("$other-thread:localhost", "upload-2")],
+    [(None, None), (None, "upload-2"), ("$other-thread:localhost", None), ("$other-thread:localhost", "upload-2")],
 )
 async def test_an_expired_submission_does_not_wait_for_later_lane_work(
     monkeypatch: pytest.MonkeyPatch,
@@ -2015,7 +2015,10 @@ async def test_an_expired_submission_does_not_wait_for_later_lane_work(
     with capture_logs() as logs:
         await _admit_ready(gate, key, _image_pending("$upload:localhost", 1_000_000, submission=_open()))
         await asyncio.sleep(0.02)
-        later_slot = gate.enter_lane(ReceiptLaneKey(room_id=key.room_id, sender_id=owner.requester_user_id))
+        later_slot = gate.enter_lane(
+            ReceiptLaneKey(room_id=key.room_id, sender_id=owner.requester_user_id),
+            submission_id=later_submission_id,
+        )
         if later_thread_id is not None:
             sub = _final(later_submission_id) if later_submission_id is not None else None
             later = _image_pending("$later:localhost", 1_000_020, submission=sub)
@@ -2037,6 +2040,48 @@ async def test_an_expired_submission_does_not_wait_for_later_lane_work(
         gate.release_lane_slot(later_slot)
     release.set()
     await gate.drain_all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("release_slot", [False, True], ids=["admit", "release"])
+async def test_expired_submission_waits_for_unloaded_same_submission_slot(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    release_slot: bool,
+) -> None:
+    """A final event resolving its conversation holds the batch past the bound, unless released."""
+    monkeypatch.setattr(gate_module, "_SUBMISSION_WAIT_SECONDS", 0.05)
+    gate, batches = _recording_gate(60.0)
+    key = requester_coalescing_key("!room:localhost", "$thread:localhost", "@user:localhost")
+    lane = ReceiptLaneKey(room_id=key.room_id, sender_id="@user:localhost")
+    receipt_time = time.monotonic() - 1.0  # Already past the quiet deadline, without sleeping for it.
+    wait = AsyncMock(wraps=gate._wait_for_lane_slots)
+    monkeypatch.setattr(gate, "_wait_for_lane_slots", wait)
+    root_id, final_id = "$upload:localhost", "$caption:localhost"
+
+    with capture_logs() as logs:
+        await _admit_ready(gate, key, _image_pending(root_id, 1_000_000, submission=_open()), receipt_time=receipt_time)
+        slot = gate.enter_lane(lane, receipt_time=receipt_time + 0.01, submission_id="upload-1")
+        try:
+            await _wait_for(lambda: wait.await_count > 0 or bool(batches))
+            assert batches == []
+            assert slot.delivery is None
+
+            if release_slot:
+                gate.release_lane_slot(slot)
+            else:
+                final = _pending(_text_event(final_id, "caption", 1_000_010, submission=_final()))
+                gate.submit_lane_slot(slot, key=key, source_event_id=final_id, ready_result=ReadyPendingEvent(final))
+            await _wait_for(lambda: bool(batches))
+        finally:
+            gate.release_lane_slot(slot)
+            await gate.drain_all()
+
+    expected_ids = (root_id,) if release_slot else (root_id, final_id)
+    assert [batch.handled_turn.source_event_ids for batch in batches] == [expected_ids]
+    assert [log["submission_id"] for log in logs if log["event"] == "coalescing_gate_submission_timed_out"] == (
+        ["upload-1"] if release_slot else []
+    )
 
 
 @pytest.mark.asyncio
@@ -2069,7 +2114,7 @@ async def test_open_submission_waits_past_bound_for_in_flight_same_submission_sl
             CoalescingKey("!room:localhost", upload_thread_id, owner),
             _image_pending("$upload:localhost", 1_000_000, submission=_open()),
         )
-        slot = gate.enter_lane(lane_key)
+        slot = gate.enter_lane(lane_key, submission_id=None if via_ready_caption else "upload-1")
         if via_ready_caption:
             gate.submit_lane_slot(
                 slot,
@@ -2094,8 +2139,9 @@ async def test_open_submission_waits_past_bound_for_in_flight_same_submission_sl
                 key=follow_key,
                 source_event_id="$follow:localhost",
                 ready_task=asyncio.create_task(_ready_after(release, voice)),
-                submission_id="upload-1",
             )
+            assert slot.delivery is not None
+            assert slot.delivery.submission_id == "upload-1"
         await asyncio.sleep(0.12)
         assert batches == []
         assert not [log for log in logs if log["event"] == "coalescing_gate_submission_timed_out"]

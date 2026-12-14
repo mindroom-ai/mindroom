@@ -614,16 +614,24 @@ async def maybe_generate_prompt_summary(  # noqa: PLR0911
     It is None too with ``prompt_as_shown``, for a routed prompt whose turn holds no text: the thread's own shows it.
     """
     baselines = schedule.THREAD_SUMMARY_BASELINES
-    if (prompt is not None and not prompt.strip()) or not baselines.claim_provisional_title(room_id, thread_id):
+    if (prompt is not None and not prompt.strip()) or not baselines.claim_provisional_title(
+        room_id,
+        thread_id,
+        prompt_event_ids,
+    ):
         return
     try:
         async with baselines.lock(room_id, thread_id):
             # A baseline means this process already summarized the thread, maybe
             # before that notice reached any history read. A prompt title only
             # covers the wait for the first reply, so a delivered reply makes it stale.
-            if baselines.count(room_id, thread_id) > 0 or baselines.provisional_title_superseded(room_id, thread_id):
+            if (
+                baselines.count(room_id, thread_id) > 0
+                or baselines.provisional_title_superseded(room_id, thread_id)
+                or baselines.provisional_title_delivered(room_id, thread_id)
+            ):
                 return
-            # The claim stops this process's other bots. Another runtime's title,
+            # The claim stops duplicate attempts for these prompts. Another runtime's title,
             # or a pin from Chat, may not have reached this client's sync yet, so
             # read the server's history before claiming absence.
             history = await refetched_thread_history(
@@ -699,13 +707,14 @@ async def maybe_generate_prompt_summary(  # noqa: PLR0911
             if not history.is_full_history:
                 return
             # Everything that made the thread eligible can change while the model
-            # runs: another title or pin, a resolution, or a deleted or edited prompt.
-            if await untitled_prompt(history) is None:
+            # runs: another title or pin, a resolution, a deleted or edited prompt, or a delivered reply.
+            if (
+                await untitled_prompt(history) is None
+                or baselines.provisional_title_superseded(room_id, thread_id)
+                or baselines.provisional_title_delivered(room_id, thread_id)
+            ):
                 return
-            # The reply can be delivered while the model runs; its post-reply pass titles the thread instead.
-            if baselines.provisional_title_superseded(room_id, thread_id):
-                return
-            await send_thread_summary_notice(
+            delivered = await send_thread_summary_notice(
                 client,
                 room_id,
                 thread_id,
@@ -715,6 +724,8 @@ async def maybe_generate_prompt_summary(  # noqa: PLR0911
                 conversation_reader,
                 provenance=_AUTOMATIC_TITLE_OUTPUT,
             )
+            if delivered is not None:
+                baselines.mark_provisional_title_delivered(room_id, thread_id)
     except Exception:
         logger.exception("Prompt thread summary failed", room_id=room_id, thread_id=thread_id)
 

@@ -46,17 +46,27 @@ class _ThreadSummaryBaselines:
         default_factory=lambda: defaultdict(asyncio.Lock),
         init=False,
     )
-    _provisional_titles: set[tuple[str, str]] = field(default_factory=set, init=False)
+    _provisional_titles: set[tuple[str, str, frozenset[str]]] = field(default_factory=set, init=False)
+    _delivered_provisional_titles: set[tuple[str, str]] = field(default_factory=set, init=False)
     _superseded_provisional_titles: set[tuple[str, str]] = field(default_factory=set, init=False)
     _retry_after: dict[tuple[str, str], float] = field(default_factory=dict, init=False)
     _finalized: set[tuple[str, str]] = field(default_factory=set, init=False)
 
-    def claim_provisional_title(self, room_id: str, thread_id: str) -> bool:
-        """Claim one thread's single prompt-only title attempt, so only the first responder in the process makes it."""
-        if (room_id, thread_id) in self._provisional_titles:
+    def claim_provisional_title(self, room_id: str, thread_id: str, prompt_event_ids: Collection[str]) -> bool:
+        """Claim one attempt per prompt set, leaving a larger split opening eligible if the earlier set was stale."""
+        key = (room_id, thread_id, frozenset(prompt_event_ids))
+        if key in self._provisional_titles:
             return False
-        self._provisional_titles.add((room_id, thread_id))
+        self._provisional_titles.add(key)
         return True
+
+    def mark_provisional_title_delivered(self, room_id: str, thread_id: str) -> None:
+        """Record a successful send before the provisional title reaches sync."""
+        self._delivered_provisional_titles.add((room_id, thread_id))
+
+    def provisional_title_delivered(self, room_id: str, thread_id: str) -> bool:
+        """Return whether this process already sent a provisional title for the thread."""
+        return (room_id, thread_id) in self._delivered_provisional_titles
 
     def supersede_provisional_title(self, room_id: str, thread_id: str) -> None:
         """Mark one thread's reply as delivered, so a prompt-only title not yet sent is stale and must not be."""

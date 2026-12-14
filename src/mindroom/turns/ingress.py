@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol
@@ -17,6 +18,7 @@ from mindroom.coalescing.batch import (
 )
 from mindroom.coalescing.ingress_lanes import ReceiptLaneKey
 from mindroom.coalescing.ingress_ticket import IngressTicket
+from mindroom.coalescing.policy import submission_marker_from_source
 from mindroom.commands.parsing import CommandType, command_input
 from mindroom.config.judgment_resolution import participation as agent_participation
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
@@ -123,6 +125,12 @@ def _media_source_kind(event: MatrixMediaEvent) -> str | None:
     return IMAGE_SOURCE_KIND if is_image_message_event(event) else MEDIA_SOURCE_KIND
 
 
+def _submission_id_from_source(source: object) -> str | None:
+    """Return a valid composer submission ID from an ingress event source."""
+    marker = submission_marker_from_source(source) if isinstance(source, Mapping) else None
+    return marker.submission_id if marker is not None else None
+
+
 @dataclass(frozen=True)
 class TurnIngressDeps:
     """Collaborators needed to admit inbound text and media events."""
@@ -172,6 +180,7 @@ class TurnIngress:
         requester_user_id: str,
         *,
         receipt_time: float | None = None,
+        submission_id: str | None = None,
     ) -> IngressTicket:
         """Reserve receipt order for one prompt-like Matrix ingress item."""
         return IngressTicket(
@@ -179,6 +188,7 @@ class TurnIngress:
             slot=self.deps.coalescing_gate.enter_lane(
                 ReceiptLaneKey(room_id=room.room_id, sender_id=requester_user_id),
                 receipt_time=receipt_time,
+                submission_id=submission_id,
             ),
             turn_store=self.deps.turn_store,
         )
@@ -625,6 +635,8 @@ class TurnIngress:
         key: CoalescingKey,
     ) -> float:
         """Resolve adaptive eligibility before queue admission without delaying ordinary text."""
+        if submission_marker_from_source(event.source) is not None:
+            return 0.0  # Marked events use the composer's submission window instead.
         participation = agent_participation(self.deps.runtime.config, self.deps.agent_name)
         if (
             participation is None
@@ -732,7 +744,12 @@ class TurnIngress:
         if approval_card_event_id is not None and is_process_active_approval_card(approval_card_event_id):
             # The approval lookup awaits, so a reply that falls through to a turn takes its place in the lane first:
             # a later message cannot overtake it.
-            ticket = self.reserve_prompt_ingress_order(room, facts.lane_requester_id, receipt_time=receipt_time)
+            ticket = self.reserve_prompt_ingress_order(
+                room,
+                facts.lane_requester_id,
+                receipt_time=receipt_time,
+                submission_id=None if is_edit else _submission_id_from_source(turn_event.source),
+            )
         try:
             if await self._approval_reply_consumed(room, event):
                 # Its card answers it, so a message that waited for the approval is not skipped as older than it.
@@ -806,7 +823,12 @@ class TurnIngress:
         )
         attach_dispatch_pipeline_timing(event.source, dispatch_timing)
         if ticket is None:
-            ticket = self.reserve_prompt_ingress_order(room, facts.lane_requester_id, receipt_time=receipt_time)
+            ticket = self.reserve_prompt_ingress_order(
+                room,
+                facts.lane_requester_id,
+                receipt_time=receipt_time,
+                submission_id=None if is_edit else _submission_id_from_source(turn_event.source),
+            )
         try:
             if is_edit:
                 ticket.close()
@@ -890,7 +912,12 @@ class TurnIngress:
             )
             return TurnDispatchOutcome.INTENTIONALLY_IGNORED
         await ensure_room_membership_synced(self._client(), room, sender_id=facts.lane_requester_id)
-        ticket = self.reserve_prompt_ingress_order(room, facts.lane_requester_id, receipt_time=receipt_time)
+        ticket = self.reserve_prompt_ingress_order(
+            room,
+            facts.lane_requester_id,
+            receipt_time=receipt_time,
+            submission_id=_submission_id_from_source(event.source),
+        )
         try:
             claimed = await ticket.claim_turn(TurnRecord.create([event.event_id], completed=False))
             if claimed is not None:

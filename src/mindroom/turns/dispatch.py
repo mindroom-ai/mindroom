@@ -43,6 +43,7 @@ from mindroom.matrix.thread_diagnostics import is_thread_history_degraded
 from mindroom.matrix.thread_forks import fork_parent_thread_id, fork_reference
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.matrix_content_keys import (
+    NON_TURN_META_NOTICE_CONTENT_KEYS,
     ROUTE_EVENT_TYPE,
     ROUTE_HAS_MEDIA_KEY,
     ROUTE_PROMPT_FILE_KEY,
@@ -55,6 +56,7 @@ from mindroom.matrix_content_keys import (
     SCHEDULED_HISTORY_LIMIT_KEY,
     SCHEDULED_MODEL_KEY,
     SILENT_SCHEDULE_RUN_CONTENT_KEY,
+    THREAD_SUMMARY_CONTENT_KEY,
 )
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_admission import ResponseAdmissionRefusedError
@@ -96,7 +98,7 @@ from mindroom.turn_record import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 
     import nio
     import structlog
@@ -183,6 +185,67 @@ def _coalesced_prompt_summary_inputs(
     source_prompts = turn.handled_turn.source_event_prompts or {}
     prompt = "\n".join(source_prompts[event_id] for event_id in prompt_event_ids if event_id in source_prompts)
     return prompt, prompt_event_ids
+
+
+def _split_opening_prompt_summary_inputs(
+    prepared: _PreparedTextDispatch,
+    thread_id: str,
+    *,
+    trusted_sender_ids: Collection[str],
+) -> tuple[str, tuple[str, ...]] | None:
+    """Reconstruct the unanswered opening when the answering turn does not include the root."""
+    turn, context = prepared.turn, prepared.dispatch.context
+    if turn.facts.sender_is_managed or turn.payload.raw_audio_fallback:
+        return None
+    history = context.thread_history
+    if (
+        is_thread_history_degraded(history)
+        or (isinstance(history, ThreadHistoryResult) and not history.is_full_history)
+        or fork_parent_thread_id(history, thread_id) is not None
+    ):
+        return None
+    root_index = next(
+        (i for i, m in enumerate(history) if m.event_id == thread_id and m.room_id in (None, turn.room.room_id)),
+        None,
+    )
+    if root_index is None:
+        return None
+    own_history = [
+        m
+        for m in history[root_index:]
+        if not (m.sender in trusted_sender_ids and any(key in m.content for key in NON_TURN_META_NOTICE_CONTENT_KEYS))
+    ]
+    if any(
+        THREAD_SUMMARY_CONTENT_KEY in m.content
+        or m.event_id in context.command_event_ids
+        or m.latest_event_id != m.event_id
+        or m.sender != turn.facts.physical_sender
+        for m in own_history
+    ):
+        return None
+
+    current_ids = turn.handled_turn.source_event_ids if turn.handled_turn.is_coalesced else (turn.event.event_id,)
+    current_id_set = set(current_ids)
+    # The dispatch snapshot may not contain the current turn. Either way, the server reread verifies the exact set.
+    split = next((i for i, m in enumerate(own_history) if m.event_id in current_id_set), len(own_history))
+    earlier = own_history[:split]
+    if (
+        not earlier
+        or earlier[0].event_id != thread_id
+        or any(m.event_id not in current_id_set for m in own_history[split:])
+    ):
+        return None
+
+    prompt_parts = [m.body for m in earlier if m.body]
+    if turn.handled_turn.is_coalesced:
+        source_prompts = turn.handled_turn.source_event_prompts or {}
+        prompt_parts.extend(source_prompts[event_id] for event_id in current_ids if event_id in source_prompts)
+    else:
+        body = turn.event.body
+        prompt_parts.append(body.removeprefix(VOICE_PREFIX) if turn.payload.voice_transcript else body)
+    prompt = "\n".join(prompt_parts)
+    all_prompt_event_ids = (*(m.event_id for m in earlier), *current_ids)
+    return (prompt, all_prompt_event_ids) if prompt.strip() else None
 
 
 def _apply_root_thread_model(
@@ -539,7 +602,9 @@ class TurnDispatcher:
         ):
             return
         prompt: str | None
-        prompt_event_ids = turn.handled_turn.source_event_ids
+        prompt_event_ids = (
+            turn.handled_turn.source_event_ids if turn.handled_turn.is_coalesced else (turn.event.event_id,)
+        )
         routed_event_ids = turn.facts.routed_event_ids
         if routed_event_ids:
             unreadable = turn.payload.raw_audio_fallback or turn.event.source["content"].get(ROUTE_TOO_LARGE_KEY)
@@ -548,15 +613,23 @@ class TurnDispatcher:
             # The person's messages are titled as the thread shows them.
             prompt = None
             prompt_event_ids = routed_event_ids
+        elif thread_id not in prompt_event_ids:
+            split = _split_opening_prompt_summary_inputs(
+                prepared,
+                thread_id,
+                trusted_sender_ids=current_internal_sender_ids(self.deps.runtime.config, self.deps.runtime_paths),
+            )
+            if split is None:
+                return
+            prompt, prompt_event_ids = split
         elif turn.handled_turn.is_coalesced:
             coalesced = _coalesced_prompt_summary_inputs(turn, thread_id, prepared.dispatch.context.thread_history)
             if coalesced is None:
                 return
             prompt, prompt_event_ids = coalesced
-        elif thread_id != turn.event.event_id or turn.payload.raw_audio_fallback:
+        elif turn.payload.raw_audio_fallback:
             return
         else:
-            prompt_event_ids = (thread_id,)
             # A single-event turn has no coalescing wrapper or reply enrichment;
             # voice normalization has already replaced the audio filename with text.
             prompt = turn.event.body

@@ -2930,9 +2930,10 @@ async def test_a_reply_that_is_no_approval_answer_is_classified_once_and_dispatc
     harness = _build_harness(config, tmp_path)
     room = _room_with_members(config, "general")
     event = _approval_reply()
+    event.source["content"][constants.SUBMISSION_CONTENT_KEY] = {"id": "reply-submission"}
     classified: list[str] = []
     onboarding_requesters: list[str] = []
-    reservations: list[str] = []
+    reservations: list[tuple[str, str | None]] = []
     classify_event = IngressValidator.classify
 
     def classify(validator: IngressValidator, inbound: nio.RoomMessageText, **kwargs: str | None) -> IngressFacts:
@@ -2946,8 +2947,9 @@ async def test_a_reply_that_is_no_approval_answer_is_classified_once_and_dispatc
     reserve = harness.ingress.reserve_prompt_ingress_order
 
     def record_reservation(room: nio.MatrixRoom, requester_user_id: str, **kwargs: object) -> IngressTicket:
-        reservations.append(requester_user_id)
-        return reserve(room, requester_user_id, **kwargs)
+        ticket = reserve(room, requester_user_id, **kwargs)
+        reservations.append((requester_user_id, ticket.slot.submission_id))
+        return ticket
 
     monkeypatch.setattr(IngressValidator, "classify", classify)
     _replace_harness_deps(harness, personal_room_command=onboarding)
@@ -2959,7 +2961,7 @@ async def test_a_reply_that_is_no_approval_answer_is_classified_once_and_dispatc
 
     assert classified == [event.event_id]
     assert onboarding_requesters == [_SENDER]
-    assert reservations == [_SENDER]
+    assert reservations == [(_SENDER, "reply-submission")]
     assert [batch.handled_turn.source_event_ids for batch in harness.gate_batches] == [(event.event_id,)]
 
 
@@ -8405,6 +8407,55 @@ async def test_adaptive_debounce_rejects_ineligible_text_before_history(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("marker", "expected_seconds"),
+    [(None, 1.0), ({"id": ""}, 1.0), ({"id": "upload", "more": True}, 0.0), ({"id": "upload", "more": False}, 0.0)],
+    ids=["unmarked", "malformed", "open", "final"],
+)
+async def test_adaptive_debounce_skips_context_for_valid_submission_markers(
+    config: Config,
+    tmp_path: Path,
+    marker: object,
+    expected_seconds: float,
+) -> None:
+    """Composer submissions use their own wait, even in a thread eligible for adaptive participation."""
+    config.agents["general"].participation = ParticipationConfig(debounce_seconds=1)
+    history = thread_history_result(
+        [
+            make_visible_message(sender="@other:localhost", body="earlier", event_id=_THREAD_ROOT),
+            make_visible_message(sender=_entity_user_id(config, "general"), body="answer", event_id="$answer"),
+        ],
+        is_full_history=True,
+    )
+    harness = _build_harness(config, tmp_path, thread_history=history)
+    room = _room_with_members(config, "general", "research")
+    room.add_member("@other:localhost", "Other", None)
+    event = _text_event("follow-up", thread_id=_THREAD_ROOT)
+    if marker is not None:
+        event.source["content"][constants.SUBMISSION_CONTENT_KEY] = marker
+    prepared = PreparedIngress(event.sender, event.event_id, event.body, event.source)
+    resolver = harness.ingress.deps.resolver
+    with (
+        patch.object(resolver, "extract_mention_context", wraps=resolver.extract_mention_context) as mentions,
+        patch.object(resolver, "extract_dispatch_context", wraps=resolver.extract_dispatch_context) as dispatch,
+    ):
+        seconds = await harness.ingress._adaptive_text_debounce_seconds(
+            prepared,
+            room,
+            facts=make_ingress_facts(_SENDER),
+            key=requester_coalescing_key(room.room_id, _THREAD_ROOT, _SENDER),
+        )
+
+    assert seconds == expected_seconds
+    if expected_seconds:
+        mentions.assert_awaited()
+        dispatch.assert_awaited_once()
+    else:
+        mentions.assert_not_awaited()
+        dispatch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("local_unread", "claimed"), [(False, False), (True, False), (False, True)])
 async def test_adaptive_debounce_uses_only_local_fork_participation(
     config: Config,
@@ -8832,6 +8883,7 @@ async def test_an_edit_before_the_turn_starts_changes_what_it_answers_unless_an_
         "m.mentions": mentions,
     }
     edit.source["content"]["m.relates_to"] = {"rel_type": "m.replace", "event_id": original.event_id}
+    edit.source["content"][constants.SUBMISSION_CONTENT_KEY] = {"id": "not-a-submission"}
     key = CoalescingKey(_ROOM_ID, _THREAD_ROOT, RequesterCoalescingOwner(sender))
 
     # The message waits out a debounce in its queue, as an agent's participation delay holds it.
@@ -8843,7 +8895,10 @@ async def test_an_edit_before_the_turn_starts_changes_what_it_answers_unless_an_
                 await asyncio.sleep(0.001)
 
         await asyncio.wait_for(queued(), timeout=5)
-        outcome = await harness.ingress.handle_text_event(room, edit)
+        with patch.object(harness.gate, "enter_lane", wraps=harness.gate.enter_lane) as reserve:
+            outcome = await harness.ingress.handle_text_event(room, edit)
+        reserve.assert_called_once()
+        assert reserve.call_args.kwargs["submission_id"] is None
         await harness.gate.drain_all()
     await harness.runner.settle_inbox_responses()
 
@@ -10811,6 +10866,7 @@ async def test_voice_ingress_forwards_submission_id_to_lane_slot(
     await harness.ingress.handle_media_event(room, event)
 
     [slot] = harness.gate.lanes.unsettled_slots()
+    assert slot.submission_id == expected_submission_id
     assert slot.delivery is not None
     assert slot.delivery.source_event_id == event.event_id
     assert slot.delivery.submission_id == expected_submission_id
