@@ -11602,7 +11602,6 @@ depends_on = [
     "mindroom.turns.queued_notice",
     "mindroom.coalescing.batch",
     "mindroom.coalescing.ingress_lanes",
-    "mindroom.coalescing.policy",
     "mindroom.thread_utils",
     "mindroom.coalescing.cleanup",
 ]

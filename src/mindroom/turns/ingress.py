@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol
@@ -77,7 +76,7 @@ from mindroom.turns.facts import command_for, is_voice_echo
 from mindroom.turns.queued_notice import mark_waiting_for_approval
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Mapping
 
     import nio
     import structlog
@@ -125,9 +124,9 @@ def _media_source_kind(event: MatrixMediaEvent) -> str | None:
     return IMAGE_SOURCE_KIND if is_image_message_event(event) else MEDIA_SOURCE_KIND
 
 
-def _submission_id_from_source(source: object) -> str | None:
+def _submission_id_from_source(source: Mapping[str, Any]) -> str | None:
     """Return a valid composer submission ID from an ingress event source."""
-    marker = submission_marker_from_source(source) if isinstance(source, Mapping) else None
+    marker = submission_marker_from_source(source)
     return marker.submission_id if marker is not None else None
 
 

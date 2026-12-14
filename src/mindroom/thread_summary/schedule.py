@@ -47,7 +47,6 @@ class _ThreadSummaryBaselines:
         init=False,
     )
     _provisional_titles: set[tuple[str, str, frozenset[str]]] = field(default_factory=set, init=False)
-    _delivered_provisional_titles: set[tuple[str, str]] = field(default_factory=set, init=False)
     _superseded_provisional_titles: set[tuple[str, str]] = field(default_factory=set, init=False)
     _retry_after: dict[tuple[str, str], float] = field(default_factory=dict, init=False)
     _finalized: set[tuple[str, str]] = field(default_factory=set, init=False)
@@ -60,20 +59,12 @@ class _ThreadSummaryBaselines:
         self._provisional_titles.add(key)
         return True
 
-    def mark_provisional_title_delivered(self, room_id: str, thread_id: str) -> None:
-        """Record a successful send before the provisional title reaches sync."""
-        self._delivered_provisional_titles.add((room_id, thread_id))
-
-    def provisional_title_delivered(self, room_id: str, thread_id: str) -> bool:
-        """Return whether this process already sent a provisional title for the thread."""
-        return (room_id, thread_id) in self._delivered_provisional_titles
-
     def supersede_provisional_title(self, room_id: str, thread_id: str) -> None:
-        """Mark one thread's reply as delivered, so a prompt-only title not yet sent is stale and must not be."""
+        """Block further prompt-only titles after delivering a reply or sending a provisional title."""
         self._superseded_provisional_titles.add((room_id, thread_id))
 
     def provisional_title_superseded(self, room_id: str, thread_id: str) -> bool:
-        """Return whether a reply in one thread was delivered, which makes a prompt-only title stale."""
+        """Return whether a delivered reply or a sent provisional title rules out further prompt-only titles."""
         return (room_id, thread_id) in self._superseded_provisional_titles
 
     def lock(self, room_id: str, thread_id: str) -> asyncio.Lock:

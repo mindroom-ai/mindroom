@@ -10849,7 +10849,7 @@ async def test_voice_ingress_forwards_submission_id_to_lane_slot(
     marker: object,
     expected_submission_id: str | None,
 ) -> None:
-    """VoiceIngress.admit forwards the raw audio event's submission_id onto its unsettled lane slot."""
+    """Voice media admission preserves the raw audio event's submission ID on the lane slot and its delivery."""
     harness = _build_harness(config, tmp_path)
     room = _room_with_members(config, "general")
     event = _thread_upload_event("m.audio", event_id="$voice-sub:localhost", origin_server_ts=1_000_000)

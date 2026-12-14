@@ -170,8 +170,6 @@ def _coalesced_prompt_summary_inputs(
 ) -> tuple[str | None, tuple[str, ...]] | None:
     """Resolve ``(prompt, prompt_event_ids)`` for a coalesced first turn, or None to skip."""
     prompt_event_ids = turn.handled_turn.source_event_ids
-    if thread_id not in prompt_event_ids:
-        return None
     if _same_room_fork_parent_thread_id(thread_history, thread_id, room_id=turn.room.room_id) is not None:
         # A same-room fork's first title is its parent's, which needs no prompt, only its root.
         return None, (thread_id,)
