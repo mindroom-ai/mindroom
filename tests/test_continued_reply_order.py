@@ -99,7 +99,13 @@ async def _settled(bot: AgentBot, *source_ids: str) -> None:
                 await asyncio.sleep(0.01)
 
 
-async def _interrupt(path: Path, event: nio.Event, *, visible: bool = True) -> rl.Reply:
+async def _interrupt(
+    path: Path,
+    event: nio.Event,
+    *,
+    visible: bool = True,
+    quoted_parent: str | None = None,
+) -> rl.Reply:
     async def stream(ctx: ResponseTurnContext, *_args: object, **_kwargs: object) -> AsyncIterator[str]:
         assert ctx.reply_to_event_id == event.event_id
         yield _PARTIAL
@@ -111,8 +117,13 @@ async def _interrupt(path: Path, event: nio.Event, *, visible: bool = True) -> r
         typing_indicator=_noop_typing,
     ):
         async with _bot(path, "$before-") as bot:
-            if event.event_id != _ROOT:
-                await _admit(bot, _text_event(event_id=_ROOT, body="Inventory", server_timestamp=_AT), actionable=False)
+            context_id = quoted_parent or (_ROOT if event.event_id != _ROOT else None)
+            if context_id is not None:
+                await _admit(
+                    bot,
+                    _text_event(event_id=context_id, body="Inventory", server_timestamp=_AT),
+                    actionable=False,
+                )
             await seed_hydrated_conversation(bot, room_id=_ROOM, thread_id=_ROOT)
             _start_replay(bot)
             await _admit(bot, event)
@@ -170,11 +181,17 @@ async def _assert_idle(bot: AgentBot, thread_id: str | None, *source_ids: str) -
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("older", [_ROOT, "$interrupted"], ids=["root-overtake", "pending-thread-prompt"])
+@pytest.mark.parametrize(
+    ("older", "quoted"),
+    [(_ROOT, False), ("$interrupted", False), (_ROOT, True)],
+    ids=["root-overtake", "pending-thread-prompt", "quoted-room-reply"],
+)
 async def test_interrupted_reply_completes_in_place_before_queued_prompt(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     older: str,
+    *,
+    quoted: bool,
 ) -> None:
     """An unrelated root can answer while interrupted work prepares in the same room."""
     source = _text_event(
@@ -183,7 +200,11 @@ async def test_interrupted_reply_completes_in_place_before_queued_prompt(
         server_timestamp=_AT + 1,
         thread_id=None if older == _ROOT else _ROOT,
     )
-    shown = await _interrupt(tmp_path, source)
+    parent = "$quoted-parent" if quoted else None
+    if parent is not None:
+        source.source["content"]["m.relates_to"] = {"m.in_reply_to": {"event_id": parent}}
+    shown = await _interrupt(tmp_path, source, quoted_parent=parent)
+    assert shown.thread_id == _ROOT
     order: list[str | None] = []
 
     async def stream(ctx: ResponseTurnContext, *_args: object, **_kwargs: object) -> AsyncIterator[str]:

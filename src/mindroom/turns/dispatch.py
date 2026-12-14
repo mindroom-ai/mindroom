@@ -23,7 +23,7 @@ from mindroom.constants import (
     VOICE_TRANSCRIPT_KEY,
     RuntimePaths,
 )
-from mindroom.dispatch_handoff import PreparedIngress
+from mindroom.dispatch_handoff import PreparedIngress, room_level_context_event
 from mindroom.dispatch_replay_guard import (
     has_newer_unresponded_in_thread,
     has_newer_unresponded_journal_thread_event,
@@ -134,16 +134,6 @@ if TYPE_CHECKING:
     from mindroom.voice.visible_voice_echo import VisibleVoiceEchoLifecycle
 
 __all__ = ["TurnDispatchDeps", "TurnDispatcher", "run_response_action"]
-
-
-def _room_level_context_event(event: PreparedIngress) -> PreparedIngress:
-    """Return an event view without its Matrix relation, so a turn decided room-level is targeted like a plain message."""
-    content = event.source.get("content")
-    if not isinstance(content, dict) or "m.relates_to" not in content:
-        return event
-    stripped_content = dict(content)
-    stripped_content.pop("m.relates_to", None)
-    return replace(event, source={**event.source, "content": stripped_content})
 
 
 _PASSIVE_THREAD_SUMMARY_MAX_EVENT_AGE_MS = 3_600_000
@@ -1334,7 +1324,7 @@ class TurnDispatcher:
         room, event, facts, handled_turn = turn.room, turn.event, turn.facts, turn.handled_turn
         requester_user_id = facts.run_requester_id
         thread_id = turn.coalescing_key.thread_id
-        context_event = _room_level_context_event(event) if thread_id is None else event
+        context_event = room_level_context_event(event) if thread_id is None else event
         if await self._settle_unmentioned_managed_sender_before_hydration(turn, context_event):
             return None
         target_start = time.monotonic()

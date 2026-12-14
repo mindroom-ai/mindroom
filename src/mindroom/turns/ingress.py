@@ -26,6 +26,7 @@ from mindroom.dispatch_handoff import (
     PreparedIngress,
     dispatch_prompt_for_event,
     prepare_media_ingress,
+    room_level_context_event,
 )
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_active
 from mindroom.dispatch_source import (
@@ -260,14 +261,26 @@ class TurnIngress:
         conversations = self.deps.response_runner.lifecycle_coordinator
         key = target.lifecycle_key
         same_scope = key.thread_id == coalescing_thread_id
-        # A room-lane upload/submission may still move with its caption. Do not pin its provisional root.
-        own_root = key.thread_id == event.event_id and event.raw_event is None and ticket.slot.submission_id is None
-        if (
-            ticket.claim is not None
-            and (same_scope or own_root)
-            and (finish := conversations.hold_interrupted_replay(key, event.event_id)) is not None
-        ):
-            ticket.claim.replay_preparations.append((key, finish))
+        if ticket.claim is not None and event.event_id in conversations.interrupted_targets:
+            ordering_key = key
+            if coalescing_thread_id is None and (room_event := room_level_context_event(event)) is not event:
+                # Dispatch targets a room-lane singleton without its quote. Keep ingress policy on the original target.
+                ordering_key = self.deps.resolver.build_message_target(
+                    room_id=room.room_id,
+                    thread_id=None,
+                    reply_to_event_id=target.reply_to_event_id,
+                    event_source=room_event.source,
+                ).lifecycle_key
+            # A room-lane upload/submission may still move with its caption. Do not pin its provisional root.
+            own_root = (
+                ordering_key.thread_id == event.event_id
+                and event.raw_event is None
+                and ticket.slot.submission_id is None
+            )
+            if (ordering_key.thread_id == coalescing_thread_id or own_root) and (
+                finish := conversations.hold_interrupted_replay(ordering_key, event.event_id)
+            ) is not None:
+                ticket.claim.replay_preparations.append((ordering_key, finish))
         # A message for someone else, or one the room's reply mode leaves to nobody, must not cut this agent's running
         # response short or show that it waits for this agent.
         may_be_for_me = not self.deps.turn_policy.not_for_this_agent(room, event.source, target, envelope)
