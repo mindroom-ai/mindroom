@@ -59,6 +59,7 @@ class ModelAccountsResponse(BaseModel):
 @dataclass(frozen=True, slots=True)
 class _Owner:
     user_id: str
+    authenticated_id: str
     paths: RuntimePaths
     config: Config
 
@@ -87,7 +88,7 @@ async def _owner(request: Request, response: Response) -> _Owner:
     user_id = canonical_human_requester_id(auth_user.matrix_user_id, config, paths)
     if user_id is None:
         raise HTTPException(403, "Model accounts require a human requester", headers=CONNECTIONS_HEADERS)
-    return _Owner(user_id, paths, config)
+    return _Owner(user_id, auth_user.matrix_user_id, paths, config)
 
 
 _CurrentOwner = Annotated[_Owner, Depends(_owner)]
@@ -130,7 +131,7 @@ def _configured(request: Request, owner: _Owner, connection: str | None) -> bool
     return (
         snapshot.runtime_paths == owner.paths
         and config is not None
-        and canonical_human_requester_id(owner.user_id, config, owner.paths) == owner.user_id
+        and canonical_human_requester_id(owner.authenticated_id, config, owner.paths) == owner.user_id
         and connection in _models(config)
     )
 

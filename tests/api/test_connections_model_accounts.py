@@ -389,6 +389,51 @@ async def test_connect_replaces_unreadable_plaintext_with_encrypted_login(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("new_owner", [None, _BOB], ids=["removed", "reassigned"])
+async def test_alias_revoked_during_named_reconnect_leaves_saved_login(
+    portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
+    device_auth: tuple[asyncio.Event, list[httpx.AsyncClient]],
+    new_owner: str | None,
+) -> None:
+    paths, headers = portal
+    alias = "@alicealias:example.org"
+    models = {"default": _named("work")}
+    publish_api_payload(main.app, {"models": models, "authorization": {"aliases": {_ALICE: [alias]}}})
+    manager = get_runtime_credentials_manager(paths)
+    home = user_codex_home(paths.storage_root, _ALICE, "work")
+    write_codex_auth(
+        home,
+        {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 4102444800})}},
+        credentials_manager=manager,
+    )
+    original = codex_login_owner(codex_home=home, credentials_manager=manager)
+    assert original is not None
+
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=_ORIGIN) as client:
+            started = await client.post(f"{_PATH}/codex/work/connect", headers=headers["alicealias"], json={})
+            assert started.status_code == 200
+            assert started.json()["status"] == "pending"
+            aliases = {new_owner: [alias]} if new_owner is not None else {}
+            publish_api_payload(main.app, {"models": models, "authorization": {"aliases": aliases}})
+            device_auth[0].set()
+            async with asyncio.timeout(5):
+                while True:
+                    status = await client.get(_PATH, headers=headers["alice"])
+                    assert status.status_code == 200
+                    [account] = status.json()["accounts"]
+                    challenge = account["challenge"] or {}
+                    if challenge.get("status") != "pending":
+                        break
+                    await asyncio.sleep(0.01)
+            assert account["connected"]
+            assert codex_login_owner(codex_home=home, credentials_manager=manager) == original
+            assert challenge.get("status") != "completed"
+    finally:
+        await CODEX_LOGINS.close_all()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("slot", [None, "work"])
 @pytest.mark.parametrize(
     ("failure", "rejected"),

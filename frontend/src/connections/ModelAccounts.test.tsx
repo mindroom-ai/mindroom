@@ -484,6 +484,7 @@ it("uses an administrator-specific 403 message and keeps status retry available"
 it("keeps named rows, sign-ins and usage independent", async () => {
   const reportedAt = "2026-12-14T16:29:47Z";
   const resetsAt = "2026-12-14T19:41:52Z";
+  vi.setSystemTime(new Date(reportedAt));
   const time = new Intl.DateTimeFormat(undefined, {
     dateStyle: "medium",
     timeStyle: "short",
@@ -598,4 +599,49 @@ it("keeps named rows, sign-ins and usage independent", async () => {
   }
   expect(row("work").queryByText("5-hour window:")).not.toBeInTheDocument();
   expect(row("work").getByText("Not connected")).toBeVisible();
+});
+
+it("expires each reported allowance locally without refreshing accounts or usage", async () => {
+  const observedAt = new Date("2026-12-14T16:00:00Z");
+  vi.setSystemTime(observedAt);
+  vi.mocked(fetch).mockImplementation(async (url) => {
+    if (url === path) return json({ accounts: [connected] });
+    if (url !== `${path}/codex/usage`)
+      throw new Error(`Unexpected request: ${url}`);
+    return new Response(
+      JSON.stringify([
+        {
+          connection: null,
+          reported_tokens_7d: 1234,
+          limits_observed_at: observedAt.toISOString(),
+          windows: [
+            {
+              id: "five-hour",
+              label: "5-hour window",
+              used_percent: 25,
+              resets_at: new Date(+observedAt + 1_000).toISOString(),
+            },
+            {
+              id: "weekly",
+              label: "Weekly window",
+              used_percent: 60,
+              resets_at: new Date(+observedAt + 3_000).toISOString(),
+            },
+          ],
+        },
+      ]),
+    );
+  });
+  await show();
+  expect(screen.getByText(/5-hour window:/)).toBeVisible();
+  expect(screen.getByText(/Weekly window:/)).toBeVisible();
+  await advance(999);
+  expect(screen.getByText(/5-hour window:/)).toBeVisible();
+  await advance(1);
+  expect(screen.queryByText(/5-hour window:/)).not.toBeInTheDocument();
+  expect(screen.getByText(/Weekly window:/)).toBeVisible();
+  await advance(2_000);
+  expect(screen.queryByText(/ChatGPT allowance/)).not.toBeInTheDocument();
+  expect(screen.getByText(/1,234 tokens/)).toBeVisible();
+  expect(fetch).toHaveBeenCalledTimes(2);
 });
