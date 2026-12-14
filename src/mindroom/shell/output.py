@@ -414,7 +414,7 @@ def format_auto_background_message(
         # The log worker appends the final [MindRoom: ...] line after flushing accepted output.
         f"Wait: (end=$((SECONDS+110)); until ! kill -0 {pid} 2>/dev/null "
         f"&& [[ $(tail -n 1 -- {absolute_path} 2>/dev/null) == '[MindRoom: '*']' ]]; do "
-        "((SECONDS<end)) || { echo 'Timed out waiting for the background log.' >&2; exit 1; }; sleep 2; done) "
+        "((SECONDS<end)) || { echo 'Wait deadline reached; showing partial log.'; break; }; sleep 2; done) "
         f"&& tail -n 200 -- {absolute_path}",
         f"Stop: kill -- -{pid}",
         lifetime_line,

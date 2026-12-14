@@ -19,8 +19,8 @@ from mindroom.shell import background_log
 from mindroom.shell.background_log import BackgroundLogPolicy
 from mindroom.shell.background_scope import shell_background_scope
 from mindroom.shell.registry import ProcessRegistry
-from mindroom.shell.runner import ActiveCommand
-from tests.test_shell_async import _parse_background_receipt, _workspace_shell_entrypoint
+from mindroom.shell.runner import ActiveCommand, run_foreground
+from tests.test_shell_async import _parse_background_receipt, _wait_for_log_marker, _workspace_shell_entrypoint
 
 if TYPE_CHECKING:
     import re
@@ -365,6 +365,43 @@ async def test_receipt_wait_tails_final_output_even_after_process_exits_first(
         if follow_up is not None and follow_up.returncode is None:
             follow_up.kill()
             await follow_up.wait()
+
+
+@pytest.mark.asyncio
+async def test_receipt_wait_returns_partial_tail_at_deadline(
+    tmp_path: Path,
+    registry: ProcessRegistry,
+    cat_input: tuple[int, BinaryIO],
+) -> None:
+    """Run the receipt with an accelerated clock while the background process stays alive."""
+    reader, writer = cat_input
+    result = await registry.spawn_background(
+        namespace="test",
+        argv=["/bin/cat"],
+        env={},
+        cwd=None,
+        stdin=reader,
+        background_log=BackgroundLogPolicy(log_dir=str(tmp_path)),
+    )
+    assert result.handle is not None
+    record = registry.get_process("test", result.handle)
+    assert record is not None
+    writer.write(b"older line\n" + b"retained\n" * 199 + b"latest line\n")
+    log_path = next(tmp_path.glob("*.log"))
+    assert "latest line\n" in await _wait_for_log_marker(log_path, "latest line\n")
+
+    wait = next(line.removeprefix("Wait: ") for line in result.message.splitlines() if line.startswith("Wait: "))
+    follow_up = await run_foreground(
+        argv=["/bin/bash", "-c", "sleep() { SECONDS=$((SECONDS+110)); }; " + wait],
+        env={"PATH": os.defpath},
+        cwd=None,
+        timeout=5.0,
+    )
+    assert record.process.returncode is None
+    notice, *tail = follow_up.message.splitlines()
+    assert tail == ["retained"] * 199 + ["latest line"]
+    assert "partial" in notice.lower()
+    assert follow_up.return_code == 0
 
 
 @pytest.mark.asyncio
