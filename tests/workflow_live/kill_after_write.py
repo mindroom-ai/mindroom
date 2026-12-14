@@ -450,6 +450,24 @@ def outcome(deployment: Deployment, run: dict[str, Any]) -> str:
     return f"attempt={run['attempt']} run={run['state']} deliveries={deployment.deliveries(str(run['job_id']))}"
 
 
+def _wait_for_initial_reply(deployment: Deployment, token: str, root: str, barrier: str) -> None:
+    found = deployment.run(token)
+    helper = deployment.state.get("agents", {}).get("helper")
+    if found is None or not found[0]["job_id"] or not helper:
+        msg = f"cannot check the initial Helper reply for {root} at {barrier}: missing workflow job or Helper login"
+        raise LiveError(msg)
+    run_id, job_id = found[0]["run_id"], found[0]["job_id"]
+    try:
+        until(
+            f"the confirmed initial Helper reply for {root} and run {run_id} with a running, unconsumed job at {barrier}",
+            lambda: deployment.initial_reply_completed(f"helper@{helper}", root, run_id, job_id),
+            120,
+        )
+    except LiveError as error:
+        msg = f"{error}; {deployment.job_diagnostic(job_id)}"
+        raise LiveError(msg) from error
+
+
 def main() -> int:
     """Run the fault once and print its result line; exit 0 when it is the expected one."""
     parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n", 1)[0])
@@ -475,23 +493,18 @@ def main() -> int:
     deployment.give_workflow_toolkit()
     backend.stop()
     backend.start(MINDROOM_WORKFLOW_FAULT_DIR=str(faults))
-    root = start_run(deployment, _WRITE_ONCE.format(counter=counter, report=report), token, dev)
-    until(f"the {barrier} barrier", (faults / f"{barrier}.reached").exists, 300)
-    found = deployment.run(token)
-    helper = deployment.state.get("agents", {}).get("helper")
-    if found is None or not found[0]["job_id"] or not helper:
-        msg = f"cannot check the initial Helper reply for {root} at {barrier}: missing workflow job or Helper login"
-        raise LiveError(msg)
-    run_id, job_id = found[0]["run_id"], found[0]["job_id"]
     try:
-        until(
-            f"the confirmed initial Helper reply for {root} and run {run_id} with a running, unconsumed job at {barrier}",
-            lambda: deployment.initial_reply_completed(f"helper@{helper}", root, run_id, job_id),
-            120,
-        )
-    except LiveError as error:
-        msg = f"{error}; {deployment.job_diagnostic(job_id)}"
-        raise LiveError(msg) from error
+        root = start_run(deployment, _WRITE_ONCE.format(counter=counter, report=report), token, dev)
+        until(f"the {barrier} barrier", (faults / f"{barrier}.reached").exists, 300)
+        _wait_for_initial_reply(deployment, token, root, barrier)
+    except (Exception, KeyboardInterrupt):
+        try:
+            if backend.running:
+                backend.stop()
+        except (Exception, KeyboardInterrupt) as cleanup_error:
+            say(f"could not gracefully stop the fault backend: {cleanup_error}")
+        say(f"tear down slot {deployment.slot} before reuse")
+        raise
     say(f"the write stands at {barrier}; killing the backend (process {backend.pid})")
     killed = backend.pid
     backend.kill()

@@ -45,9 +45,10 @@ Each prints one result line on stdout and exits 0 when that line is the expected
 - `reports` is the number of agent replies in the thread that carry the run's result, so it counts successful reports only.
 
 `kill_after_write.py` waits for the barrier's own `.reached` file and never for the line in the counter file.
-With either barrier held after the tool's effect, the script waits for the Helper's exact starting source to settle
-with a confirmed run-ID answer and the workflow job still running and unconsumed. It times out without killing if
-that check fails. This keeps a replay of the starting turn from competing for the recovered job's result.
+With either barrier held after the tool's effect, the script waits for the Helper's exact starting source to settle with a confirmed run-ID answer and the workflow job still running and unconsumed.
+This keeps a replay of the starting turn from competing for the recovered job's result.
+If the pre-kill checks fail, the script attempts a bounded graceful stop without releasing the held barrier or restarting the backend.
+Tear down the slot before reusing it.
 The barriers are `script_runs.faults.hold`, which does nothing unless `MINDROOM_WORKFLOW_FAULT_DIR` is set.
 The script restarts the backend with that variable set, and starts it without the variable after the kill.
 
