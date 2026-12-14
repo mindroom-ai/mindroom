@@ -253,6 +253,28 @@ def _reply_body(
     return body, trace if shown.show_tool_calls else ()
 
 
+def _stream_answer(
+    stream: StreamCompletion,
+    identity: ResponseIdentity,
+    *,
+    has_base: bool,
+) -> tuple[str, bool]:
+    """Pick the terminal body and whether it belongs to streamed or whole-answer hooks."""
+    span = stream.span
+    candidate = stream.canonical_final_body_candidate or ""
+    streamed = bool(span.text.strip() or has_base)
+    text = span.text if span.text.strip() else candidate
+    if identity.silent_schedule is None or stream.failed_reply is not None:
+        return text, streamed
+    # A team's terminal candidate was withheld separately from its projected slot progress.
+    prose = strip_matching_visible_tool_markers(span.text, span.tool_trace)
+    if identity.response_kind == "team" or not prose.strip():
+        text = candidate or text
+    if candidate or prose.strip():
+        streamed = streamed and bool(without_no_reply_prefix(prose, ()).strip())
+    return text, streamed
+
+
 def _with_note(shown: Presentation, note: Segment) -> Presentation:
     """Return what a reply shows with one note: below its content, or instead of content Matrix refused."""
     if note.note is NoteKind.DELIVERY_FAILED:
@@ -2164,7 +2186,7 @@ class DeliveryGateway:
         if stream is not None and stream.record_live_presentation is not None and not _answer_owed(current_span()):
             await stream.record_live_presentation()
 
-    async def _deliver_final(self, request: FinalDeliveryRequest) -> FinalDeliveryOutcome:  # noqa: C901, PLR0911, PLR0912
+    async def _deliver_final(self, request: FinalDeliveryRequest) -> FinalDeliveryOutcome:  # noqa: C901, PLR0911
         """Prepare the answer, then write a single terminal row for its reply."""
         stream = request.stream_completion
         edited_event_id = (stream.event_id if stream is not None else None) or request.existing_event_id
@@ -2181,15 +2203,13 @@ class DeliveryGateway:
         handle.silent_schedule = request.identity.response_envelope.origin.silent_reply_metadata(
             request.identity.silent_schedule,
         )
-        text = request.response_text if stream is None else stream.canonical_final_body_candidate or ""
-        streamed_answer = stream if stream is not None and (stream.span.text.strip() or handle.base.segments) else None
-        if stream is not None and request.identity.silent_schedule is not None:
-            streamed_text, trace = stream.span.text, stream.span.tool_trace
-            text = streamed_text if strip_matching_visible_tool_markers(streamed_text, trace).strip() else text
-            if without_no_reply_prefix(text, trace) != text:
-                streamed_answer = None  # Withheld text still belongs to whole-answer hooks.
-        if streamed_answer is not None:
-            answer = await self._prepare_streamed_answer(request, handle, streamed_answer)
+        text, streamed_answer = (
+            (request.response_text, False)
+            if stream is None
+            else _stream_answer(stream, request.identity, has_base=bool(handle.base.segments))
+        )
+        if stream is not None and streamed_answer:
+            answer = await self._prepare_streamed_answer(request, handle, stream, text=text)
         elif stream is None or text or stream.canonical_final_body_candidate is not None or request.empty_reply_text:
             prepared = await self._prepare_whole_answer(request, handle, text=text)
             if isinstance(prepared, FinalDeliveryOutcome):
@@ -2279,12 +2299,12 @@ class DeliveryGateway:
                 tool_trace=answer.trace,
                 extra_content=extra_content,
             )
-        prior_event_id = request.existing_event_id if streamed_answer is not None else edited_event_id
+        prior_event_id = request.existing_event_id if streamed_answer else edited_event_id
         return FinalDeliveryOutcome(
             ending=Completed(),
             event_id=delivered.event_id,
             is_visible_response=True,
-            final_visible_body=delivered.body if streamed_answer is not None else answer.body,
+            final_visible_body=delivered.body if streamed_answer else answer.body,
             delivery_kind="sent" if prior_event_id is None else "edited",
             tool_trace=answer.trace,
             extra_content={**extra_content, **prompt_content},
@@ -2399,10 +2419,11 @@ class DeliveryGateway:
         request: FinalDeliveryRequest,
         handle: SpanHandle,
         stream: StreamCompletion,
+        *,
+        text: str,
     ) -> _PreparedAnswer:
         """Compose and transform the whole streamed display without changing the span's raw answer."""
         span = stream.span
-        text = span.text if span.text.strip() else stream.canonical_final_body_candidate or ""
         canonical = handle.presentation(text, span.tool_trace, team_state=span.team_state)
         answer = current_answer(canonical, handle.span_id) or span
         raw_body, trace = render_stream_body(canonical, answer, has_base=bool(handle.base.segments))

@@ -239,6 +239,7 @@ class _Homeserver:
     release: asyncio.Event = field(default_factory=asyncio.Event)
     # Text whose first write the server fails, as an unreachable homeserver does.
     fail_text: str | None = None
+    lose_pending_ack: bool = False
     # How many writes that end a reply (``completed`` status) the server fails next, as an unreachable homeserver does.
     fail_completed: int = 0
     # Text the server refuses in every write that is still streaming, as a homeserver that keeps refusing an edit does.
@@ -272,6 +273,8 @@ class _Homeserver:
         event_id = self.events.setdefault(tx_id or f"anon-{len(self.events)}", f"$sent{len(self.events)}")
         if message_type == "m.room.message":
             self.writes.append(content)
+            if self.lose_pending_ack and content.get(STREAM_STATUS_KEY) == "pending":
+                return nio.RoomSendError(message="lost response", status_code="M_UNKNOWN")
             if self.hold_text is not None and self.hold_text in _body(content):
                 self.hold_text = None
                 self.held.set()
@@ -1621,6 +1624,61 @@ async def test_visible_automation_no_reply_audits_without_showing_a_reply(
     assert _SOURCE not in redacted
 
 
+@pytest.mark.parametrize("recover_early", [False, True], ids=["after-settlement", "before-settlement"])
+async def test_visible_no_report_audits_even_when_the_pending_create_lost_its_ack(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    recover_early: bool,
+) -> None:
+    """One no-report audit settles the source whether recovery confirms the placeholder before or after it."""
+    running, release = asyncio.Event(), asyncio.Event()
+
+    async def finish_check() -> None:
+        running.set()
+        await release.wait()
+
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        scripts={"default": [[Await(finish_check), *answer("NO_REPLY")]]},
+    )
+    turn.bot.config.defaults.enable_streaming = False
+    turn.homeserver.lose_pending_ack = True
+    request = _auditable_schedule(_plain_request(_target(thread_id="$thread")), visible=True)
+    run = asyncio.create_task(turn.runner.generate_response(request))
+    try:
+        await asyncio.wait_for(running.wait(), timeout=10)
+        assert set(turn.homeserver.statuses) == {"pending"}
+        [parent] = turn.homeserver.events.values()
+        assert (await turn.reply()).event_id is None
+        assert await turn.pending()
+        if recover_early:
+            turn.homeserver.lose_pending_ack = False
+            assert (await turn.bot._delivery_gateway.recover_deliveries()).recovered == 1
+            assert (await turn.reply()).event_id == parent
+    finally:
+        release.set()
+        assert await asyncio.wait_for(run, timeout=10) == Owned()
+
+    assert await turn.span_outcomes() == [rl.SpanOutcome.SUPPRESSED]
+    assert not await turn.pending()
+    assert (await turn.reply()).event_id is None
+    [audit] = turn.homeserver.audits.values()
+    assert audit[SUPPRESS_PUSH_KEY] is True
+    assert audit["m.relates_to"] == {"rel_type": "m.reference", "event_id": "$thread"}
+    assert audit[SILENT_SCHEDULE_RUN_CONTENT_KEY]["outcome"] == "no_report"
+    turn.homeserver.lose_pending_ack = False
+    assert (await turn.bot._delivery_gateway.recover_deliveries()).recovered == int(not recover_early)
+    assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=turn.bot._runtime_view)
+    assert (await turn.bot._delivery_gateway.recover_deliveries()).complete
+    assert parent in {call.args[1] for call in turn.bot.client.room_redact.await_args_list}
+    assert (await turn.reply()).event_id is None
+    assert len(turn.homeserver.audit_attempts) == len(turn.models["default"].requests) == 1
+    [run_record] = stored_runs(turn.bot.config, turn.bot.runtime_paths, request.response_envelope.target.session_id)
+    assert (run_record.metadata or {}).get(MATRIX_RESPONSE_EVENT_ID_METADATA_KEY) is None
+
+
 @pytest.mark.parametrize(
     "scenario",
     [
@@ -1897,6 +1955,37 @@ async def test_a_direct_visible_team_wake_checks_the_whole_team_for_findings(
     assert all("NO_REPLY" not in body.replace(report or "", "").upper() for body in turn.homeserver.bodies)
 
 
+@pytest.mark.parametrize("hook", ["keep", "rewrite", "veto"])
+async def test_a_visible_team_wake_applies_whole_answer_hooks_to_a_held_prefix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hook: str,
+) -> None:
+    """A leader's withheld `No` is not visible merely because its final document has headings."""
+    scripts = _team_scripts(consensus=answer("No"))
+    scripts["writer-model"] = scripts["checker-model"] = [answer("NO_REPLY")]
+    turn = await _turn(tmp_path, monkeypatch, streaming=True, scripts=scripts)
+    turn.hooks.suppress = hook == "veto"
+    if hook == "rewrite":
+        turn.hooks.rewrite = "Nothing changed."
+    request = _auditable_schedule(_plain_request(_target()), visible=True)
+    assert await _team_reply(turn, request) == Owned()
+
+    assert turn.hooks.names == (["before", "cancelled"] if hook == "veto" else ["before", "after"])
+    assert turn.hooks.payload("before")["text"].endswith("\n\nNo")
+    assert not any(body.endswith("\n\nNo") for body in turn.homeserver.bodies[:-1])
+    assert all("NO_REPLY" not in body.upper() for body in turn.homeserver.bodies)
+    assert not await turn.pending()
+    if hook == "veto":
+        assert (await turn.reply()).event_id is None
+        assert (await turn.reply()).state is rl.ReplyState.GONE
+        assert all(not body.endswith("\n\nNo") for body in turn.homeserver.bodies)
+    else:
+        assert not turn.homeserver.audits
+        expected = "Nothing changed." if hook == "rewrite" else turn.hooks.payload("before")["text"]
+        assert turn.homeserver.bodies[-1] == expected
+
+
 @pytest.mark.parametrize("failure", ["unavailable", "lost-ack", "shutdown", "replaced-device"])
 async def test_silent_schedule_retry_only_resends_the_frozen_audit(
     tmp_path: Path,
@@ -2051,18 +2140,19 @@ async def test_automation_no_report_after_restarting_a_tool_run(  # noqa: PLR091
     earlier_text: str | None,
 ) -> None:
     """An audit keeps prior tool work but can't retire a parent that showed a finding."""
-    running = asyncio.Event()
+    running, release = asyncio.Event(), asyncio.Event()
     visible = earlier_text is not None
 
     async def echo(_self: _EchoTools, text: str) -> str:
-        """Echo text, blocking only the visible attempt that gets cut short."""
-        if visible and text == "before":
+        """Block after showing tool progress on each of the first two attempts."""
+        if visible:
             running.set()
-            await asyncio.Event().wait()
+            await release.wait()
         return f"echoed {text}"
 
     monkeypatch.setattr(_EchoTools, "echo", echo)
     before = calls(tool_call("echo", "before", text="before"), content=earlier_text)
+    middle = calls(tool_call("echo", "middle", text="middle"))
     after = calls(tool_call("echo", "after", text="after"))
     turn = await _turn(
         tmp_path,
@@ -2070,31 +2160,52 @@ async def test_automation_no_report_after_restarting_a_tool_run(  # noqa: PLR091
         streaming=False,
         show_tool_calls=visible,
         tools=[_ECHO_TOOL],
-        scripts={"default": [before, *([] if visible else [[_blocks(running)]]), after, answer("NO_REPLY")]},
+        scripts={"default": [before, *([middle] if visible else [[_blocks(running)]]), after, answer("NO_REPLY")]},
     )
     request = _auditable_schedule(_plain_request(_target()), visible=visible)
+    checkpoints: list[Presentation] = []
+
+    async def checkpoint() -> None:
+        await _wait_shown(turn, f"`echo` [{len(checkpoints) + 1}]")
+        shown = await turn.reply()
+        checkpoints.append(decode_presentation(shown.possibly_shown or shown.presentation))
+
+    for _ in range(2 if visible else 1):
+        running.clear()
+        response = asyncio.create_task(turn.runner.generate_response(request))
+        try:
+            await asyncio.wait_for(running.wait(), timeout=10)
+            if visible:
+                await checkpoint()
+                assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=turn.bot._runtime_view)
+        finally:
+            request_task_cancel(response, process_shutdown=True)
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(response, timeout=10)
+        prior = await turn.reply()
+        await _restart_reply_runtime(turn)
+    turn.homeserver.audit_failure = "lost-ack" if earlier_text == "" else None
+    running.clear()
     response = asyncio.create_task(turn.runner.generate_response(request))
     try:
-        await asyncio.wait_for(running.wait(), timeout=10)
         if visible:
-            await _wait_shown(turn, earlier_text or "echo")
-            assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=turn.bot._runtime_view)
+            await asyncio.wait_for(running.wait(), timeout=10)
+            await checkpoint()
     finally:
-        request_task_cancel(response, process_shutdown=True)
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(response, timeout=10)
-    prior = await turn.reply()
-    await _restart_reply_runtime(turn)
-    if visible and not earlier_text:
-        turn.homeserver.audit_failure = "lost-ack"
-    assert await turn.runner.generate_response(request) == Owned()
+        release.set()
+        assert await asyncio.wait_for(response, timeout=10) == Owned()
     assert not await turn.pending()
     assert all("NO_REPLY" not in body.upper() for body in turn.homeserver.bodies)
     final = await turn.reply()
     redacted = {call.args[1] for call in turn.bot.client.room_redact.await_args_list}
+    assert final.state is (rl.ReplyState.COMPLETED if earlier_text else rl.ReplyState.GONE)
+    for index, checkpoint in enumerate(checkpoints, start=1):
+        body, trace = render_body(checkpoint)
+        assert [call.tool_call_id for call in trace] == ["before", "middle", "after"][:index]
+        assert body.count(_RESTART_INTERRUPTED_RESPONSE_NOTE) == index - 1
+        assert [segment.kind for segment in checkpoint.segments] == ["answer", *(["note", "answer"] * (index - 1))]
     if earlier_text:
         assert not turn.homeserver.audits
-        assert final.state is rl.ReplyState.COMPLETED
         assert final.event_id == prior.event_id
         assert earlier_text in turn.homeserver.bodies[-1]
         assert prior.event_id not in redacted
@@ -2103,7 +2214,6 @@ async def test_automation_no_report_after_restarting_a_tool_run(  # noqa: PLR091
         assert prior.event_id is not None
         assert prior.stop_button_event_id is not None
         assert {prior.event_id, prior.stop_button_event_id} <= redacted
-        assert final.state is rl.ReplyState.GONE
         assert final.event_id is None
         assert not final.redaction_pending
         assert (await turn.bot._delivery_gateway.recover_deliveries()).recovered == 1
@@ -2113,17 +2223,15 @@ async def test_automation_no_report_after_restarting_a_tool_run(  # noqa: PLR091
     else:
         assert not turn.homeserver.writes
     [content] = turn.homeserver.audits.values()
-    assert await turn.span_outcomes() == [rl.SpanOutcome.LOST, rl.SpanOutcome.SUPPRESSED]
+    assert await turn.span_outcomes() == [rl.SpanOutcome.LOST] * (2 if visible else 1) + [rl.SpanOutcome.SUPPRESSED]
     events = _trace_events(content)
-    assert [(call["tool_name"], call["tool_call_id"]) for call in events] == [
-        ("echo", "before"),
-        ("echo", "after"),
-    ]
-    if visible:
-        assert events[0]["type"] == "tool_call_started"
-    else:
-        assert "echoed before" in events[0]["result_preview"]
-    assert "echoed after" in events[1]["result_preview"]
+    call_ids = ["before", "middle", "after"] if visible else ["before", "after"]
+    assert [(call["tool_name"], call["tool_call_id"]) for call in events] == [("echo", call) for call in call_ids]
+    assert [event["type"] for event in events[:-1]] == (
+        ["tool_call_started", "tool_call_started"] if visible else ["tool_call_completed"]
+    )
+    assert visible or "echoed before" in events[0]["result_preview"]
+    assert "echoed after" in events[-1]["result_preview"]
 
 
 async def test_silent_schedule_audit_completes_a_started_record_from_the_captured_trace(

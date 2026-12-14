@@ -961,10 +961,11 @@ def write_acknowledged(
             stray = _touch(_with_redactions(reply, event_id), now_ns)
             return Transition(outcome=Outcome.APPLIED, reply=stray, unmodeled="second_create_acknowledged")
         if reply.event_id is None:
-            updated = replace(updated, event_id=event_id)
-            if reply.state is ReplyState.GONE and membership_current:
-                # Created after the reply was given up: the late event is removed,
-                # unless the room was left, which drops everything owed to it.
+            redact_late_create = reply.state is ReplyState.GONE and membership_current
+            if not redact_late_create or not write.placeholder_only:
+                updated = replace(updated, event_id=event_id)
+            if redact_late_create:
+                # A late event must be removed, without binding a retired placeholder as an answer.
                 updated = _with_redactions(updated, event_id)
     if updated.confirmed_seq is None or write.sequence > updated.confirmed_seq:
         updated = replace(updated, confirmed_seq=write.sequence)

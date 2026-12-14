@@ -547,6 +547,13 @@ class _StreamingResponse:
     def apply_chunk(self, chunk: StreamInputChunk) -> tuple[int, ...] | None:
         """Reduce an answer chunk and sample the delivery clock once for every text mutation."""
         self._presentation.show_tool_calls = self.show_tool_calls
+        if isinstance(chunk, FailedReply):
+            self._failed_reply = chunk
+            if self.hold_no_reply and not self.replaces_text:
+                # The diagnostic ends the stream, but it is not a continuation of held model text.
+                self.accumulated_text = without_no_reply_prefix(self.accumulated_text, self.tool_trace)
+                if not self.accumulated_text:
+                    chunk = replace(chunk, text=chunk.text.lstrip("\r\n"))
         weights = self._presentation.apply_chunk(chunk)
         for weight in weights or ():
             self._count_text_mutation(weight)
@@ -562,7 +569,7 @@ class _StreamingResponse:
         )
 
     def _visible_span(self, span: Segment) -> Segment:
-        if not self.hold_no_reply:
+        if not self.hold_no_reply or self._failed_reply is not None:
             return span
         text = without_no_reply_prefix(span.text, span.tool_trace)
         return span if text == span.text else replace(span, text=text)
@@ -1473,7 +1480,7 @@ async def _flush_phase_boundary_if_needed(
     await completion
 
 
-async def _consume_streaming_chunks(  # noqa: C901, PLR0912 - one branch per chunk or delivery trigger
+async def _consume_streaming_chunks(  # noqa: C901 - one branch per chunk or delivery trigger
     response_stream: AsyncIterator[StreamInputChunk],
     streaming: _StreamingResponse,
     delivery_queue: asyncio.Queue[_DeliveryRequest | None],
@@ -1503,8 +1510,6 @@ async def _consume_streaming_chunks(  # noqa: C901, PLR0912 - one branch per chu
                 await _flush_phase_boundary_if_needed(streaming, delivery_queue)
             prior_delta_at = streaming.last_delta_at
             weights = streaming.apply_chunk(chunk)
-            if isinstance(chunk, FailedReply):
-                streaming._failed_reply = chunk
             if hidden_start:
                 cleared_failures = any(
                     warmup.last_event.phase == "failed" for warmup in streaming._warmup_state.active_warmups.values()

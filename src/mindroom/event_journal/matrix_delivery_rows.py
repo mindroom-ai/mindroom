@@ -235,7 +235,14 @@ def settle_silent_run(
             and transition.reply.state is rl.ReplyState.GONE
             and transition.reply.event_id is None
             and (reply.event_id is None or reply.event_id in transition.reply.redaction_pending)
-            and not replies.has_unresolved_rows(transaction, principal_id, reply_id)
+            # An unacknowledged placeholder can still be redacted on recovery. Other writes may carry a report.
+            and all(
+                stage is DeliveryStage.INITIAL
+                and (row := outbox.load(transaction, principal_id, delivery_id=row_id, stage=stage)) is not None
+                and row.reply_row is not None
+                and row.reply_row.placeholder_only
+                for row_id, stage in outbox.unresolved_reply_rows(transaction, principal_id, reply_id)
+            )
         ):
             # The trigger authorizes the send. The audit is not a reply row and never binds a visible event.
             enqueued = (

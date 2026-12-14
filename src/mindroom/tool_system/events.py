@@ -190,6 +190,8 @@ class StructuredStreamChunk:
     presentation_state: dict[str, object] | None = None
     # The latest output of each running call, by call ID, which only live frames show.
     tool_progress: dict[str, str] | None = None
+    # A completed document the final delivery owns, not a progress snapshot.
+    terminal_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -539,6 +541,9 @@ class CollectedStreamPresentation:
 
     def _apply_document(self, chunk: StructuredStreamChunk) -> tuple[int, ...] | None:
         if self.live:
+            if chunk.terminal_only:
+                self.canonical_final_body_candidate = chunk.content
+                return None
             # A normal stream may interleave deltas with structured snapshots. Unlike an approval
             # progress publication, a snapshot is not authoritative over a longer trace.
             if chunk.tool_trace is not None:

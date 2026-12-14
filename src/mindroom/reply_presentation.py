@@ -333,34 +333,24 @@ def _cut_short(work: Segment) -> Segment:
     return replace(work, text=text, tool_trace=trace)
 
 
-def _shown_work(possibly_shown: Presentation) -> Segment | None:
-    """Return the work a stopped reply may have shown, without its notes.
-
-    Trailing cancel, interruption, restart, and error notes are dropped, so a
-    reply interrupted twice before its continuation showed anything carries
-    one restart note, not two. ``None`` means only a placeholder or notes.
-    """
-    body, trace = _combined(possibly_shown.segments, possibly_shown.placeholder)
-    note = possibly_shown.trailing_note
-    if note is not None and note.note is not NoteKind.APPROVAL_WAIT:
-        body = f"{body}\n\n{note.text}" if body else note.text
-    body = body.rstrip()
-    text = clean_partial_reply_text("" if body == possibly_shown.placeholder else body)
-    if not text and not trace:
-        return None
-    return _cut_short(Segment(kind="answer", text=text, tool_trace=trace))
-
-
 def after_restart(possibly_shown: Presentation, *, config_change: bool = False) -> Presentation:
-    """Return what a replay continues below: the shown work and the restart note, or nothing.
-
-    A reply that showed only its placeholder is replaced rather than
-    annotated, as a continued stream is.
-    """
-    work = _shown_work(possibly_shown)
-    if work is None:
+    """Continue below the shown work, keeping earlier notes between answers, not in them."""
+    work: list[Segment] = []
+    for segment in possibly_shown.segments:
+        if segment.kind == "note":
+            work.append(segment)
+            continue
+        text = segment.text.rstrip()
+        if text == possibly_shown.placeholder or not any(char.isalnum() for char in text):
+            text = ""
+        if text or segment.tool_trace:
+            work.append(_cut_short(replace(segment, text=text)))
+    # If the last replay showed nothing, replace its note rather than stacking another beneath it.
+    while work and work[-1].kind == "note":
+        work.pop()
+    if not work:
         return replace(possibly_shown, segments=(), trailing_note=None, ai_run=None)
-    return replace(possibly_shown, segments=(work, restart_note(config_change=config_change)), trailing_note=None)
+    return replace(possibly_shown, segments=(*work, restart_note(config_change=config_change)), trailing_note=None)
 
 
 def with_answer(presentation: Presentation, answer: Segment) -> Presentation:

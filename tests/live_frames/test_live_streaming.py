@@ -41,6 +41,8 @@ from mindroom.message_target import MessageTarget
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import PROGRESS_PLACEHOLDER, Presentation, Segment, after_restart, render_body
 from mindroom.reply_scope import current_span
+from mindroom.response_sources import Owned
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.streaming import (
     StreamCompletion,
     _StreamingResponse,
@@ -66,7 +68,10 @@ from tests.runtime_fixture_helpers import (
 from tests.streaming_helpers import FakeReplyRecords
 from tests.test_reply_endings_characterization import (  # noqa: F401 - echo_tool is a pytest fixture
     _ECHO_TOOL,
+    _auditable_schedule,
+    _explode,
     _respond_auto_approved,
+    _trace_events,
     _turn,
     echo_tool,
 )
@@ -918,6 +923,63 @@ async def test_no_reply_prefix_stays_out_of_frames_and_checkpoints(tmp_path: Pat
     assert all("no_" not in str(frame).casefold() for frame in frames.sent)
     assert edits.contents
     assert all("no_" not in content["body"].casefold() for content in edits.contents)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("automation", "partial", "held"),
+    [
+        pytest.param(True, "no_", True, id="prefix"),
+        pytest.param(True, "NO_REPLY", True, id="marker"),
+        pytest.param(True, "Partial finding.", False, id="finding"),
+        pytest.param(False, "NO_REPLY", False, id="ordinary-reply"),
+    ],
+)
+async def test_provider_failure_keeps_the_diagnostic_but_not_held_automation_text(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    frames: _Frames,
+    automation: bool,
+    partial: str,
+    held: bool,
+) -> None:
+    """Composing a diagnostic must not expose the token that progress was holding."""
+
+    async def fail_after_progress() -> None:
+        await asyncio.wait_for(_until(_shown_by(frames, "inspect" if held else partial)), timeout=5)
+        await _explode()
+
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        tools=["calculator"],
+        scripts={
+            "default": [
+                calls(tool_call("calculate", "inspect", action="multiply", a=6, b=7)),
+                [ProviderTextDelta(partial), Await(fail_after_progress)],
+            ],
+        },
+    )
+    request = _plain_request(_target())
+    if automation:
+        request = _auditable_schedule(request, visible=True)
+    assert await turn.runner.generate_response(request) == Owned()
+
+    wire = visible_content_from_content(turn.homeserver.writes[-1])
+    assert turn.homeserver.statuses[-1] == STREAM_STATUS_COMPLETED
+    assert wire[AI_RUN_METADATA_KEY]["status"] == "error"
+    assert wire[LIVE_CHECKPOINT_KEY] == {"sid": frames.sent[-1]["sid"], "seq": frames.sent[-1]["seq"]}
+    assert "model exploded" in wire["body"]
+    [entry] = _trace_events(wire)
+    assert "42" in entry["result_preview"]
+    assert not turn.homeserver.audits
+    assert not await turn.pending()
+    if held:
+        assert all(partial.casefold() not in body.casefold() for body in turn.homeserver.bodies)
+        assert not _shown_by(frames, partial)()
+    else:
+        assert partial in wire["body"]
 
 
 @pytest.mark.asyncio
