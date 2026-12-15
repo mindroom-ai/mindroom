@@ -14,7 +14,7 @@
   --color-muted: var(--embed-surface);
   --color-muted-foreground: var(--embed-muted);
   --color-border: var(--embed-border);
-  --color-input: var(--embed-border);
+  --color-input: var(--embed-control-line);
   --color-card: var(--embed-card);
   --color-card-foreground: var(--embed-foreground);
   --color-popover: var(--embed-card);
@@ -42,7 +42,16 @@
     --mindroom-connections-accent-foreground,
     #fff
   );
-  --embed-card: color-mix(in srgb, var(--embed-background) 85%, #fff);
+  --embed-card: var(
+    --mindroom-connections-card,
+    color-mix(in srgb, var(--embed-background) 85%, #fff)
+  );
+  --embed-control-line: color-mix(
+    in oklab,
+    var(--embed-border) 38%,
+    var(--embed-foreground)
+  );
+  --embed-scrim: var(--mindroom-connections-scrim, rgb(27 23 42 / 44%));
   --embed-destructive: #ae2722;
   display: grid;
   grid-template-rows: minmax(0, 1fr) 0;
@@ -67,7 +76,15 @@
     --mindroom-connections-accent-foreground,
     #21172f
   );
-  --embed-card: color-mix(in srgb, var(--embed-background) 94%, #fff);
+  --embed-card: var(
+    --mindroom-connections-card,
+    color-mix(in srgb, var(--embed-background) 94%, #fff)
+  );
+  --embed-control-line: color-mix(
+    in oklab,
+    var(--embed-border) 53%,
+    var(--embed-foreground)
+  );
   --embed-destructive: #ff9a91;
   color-scheme: dark;
 }
@@ -79,26 +96,69 @@
 }
 
 .glass-panel,
-.glass-control,
-.glass-input,
 .glass-overlay {
   border: 1px solid var(--embed-border);
   background: var(--embed-card);
 }
 
-.glass-input:hover:not(:disabled, [readonly]),
-.glass-control:hover:not(:disabled) {
-  background: var(--embed-surface);
+.glass-control,
+.glass-input {
+  border: 1px solid var(--embed-control-line);
+  border-radius: 0.625rem;
+  background: color-mix(in srgb, var(--embed-card) 76%, var(--embed-surface));
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease;
+}
+
+.glass-input {
+  background: color-mix(
+    in srgb,
+    var(--embed-background) 65%,
+    var(--embed-card)
+  );
+}
+
+.glass-control:hover:not(:disabled),
+.glass-control:active:not(:disabled) {
+  background: color-mix(in srgb, var(--embed-primary) 12%, var(--embed-card));
+  border-color: var(--embed-primary);
 }
 
 .glass-overlay {
   box-shadow: 0 16px 44px -14px rgb(0 0 0 / 35%);
 }
 
+/* Radix Overlay carries these position utilities inside the embed portal. */
+[data-connections-overlays] > .fixed.inset-0[data-state] {
+  background: color-mix(in srgb, var(--embed-scrim) 94%, var(--embed-card));
+  backdrop-filter: blur(3px) saturate(115%);
+}
+
 .glass-overlay[role="dialog"] {
+  background: color-mix(in srgb, var(--embed-card) 94%, transparent);
+  backdrop-filter: blur(12px) saturate(130%);
+  border-radius: 1rem;
   max-inline-size: min(32rem, calc(100% - 2rem));
   max-block-size: calc(100dvh - 2rem - var(--app-inset-top, 0px));
   overflow: auto;
+}
+
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
+  [data-connections-overlays] > .fixed.inset-0[data-state],
+  .glass-overlay[role="dialog"] {
+    backdrop-filter: none;
+  }
+
+  .glass-overlay[role="dialog"] {
+    background: var(--embed-card);
+  }
+}
+
+@media (forced-colors: active) {
+  :is(.glass-input, .glass-control):focus-visible {
+    outline: 2px solid Highlight !important;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
