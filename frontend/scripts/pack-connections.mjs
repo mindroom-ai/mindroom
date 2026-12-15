@@ -52,9 +52,13 @@ try {
     `${JSON.stringify(manifest, null, 2)}\n`,
   );
   copyFileSync(join(root, "../LICENSE"), join(stage, "LICENSE"));
+  copyFileSync(
+    join(root, "node_modules/tailwindcss/LICENSE"),
+    join(stage, "LICENSE-Tailwind"),
+  );
   writeFileSync(
     join(stage, "NOTICE"),
-    `MindRoom Connections UI\n\nSource: https://github.com/mindroom-ai/mindroom/tree/${revision}/frontend/src/connections\n`,
+    `MindRoom Connections UI\n\nSource: https://github.com/mindroom-ai/mindroom/tree/${revision}/frontend/src/connections\n\nThis package includes compiled Tailwind CSS (MIT). See LICENSE-Tailwind.\n`,
   );
   mkdirSync(out, { recursive: true });
   run("npm", "pack", stage, "--pack-destination", out, "--ignore-scripts");
