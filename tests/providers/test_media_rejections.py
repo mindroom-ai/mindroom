@@ -33,6 +33,7 @@ from mindroom.llm.media import Audio, File, Image, Video, image_format
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, complete
 from mindroom.llm.request_context import bind_request_headers
+from mindroom.model_defaults import OPENROUTER_BASE_URL_DEFAULT
 from mindroom.prompts import INLINE_MEDIA_FALLBACK_PROMPT
 from mindroom.providers.anthropic import messages as claude_messages
 from mindroom.providers.errors import part_at, path_tokens
@@ -1054,24 +1055,33 @@ def _openrouter_zip_tool_reply(api: str | None, step: int) -> httpx.Response:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("api", "sole", "bound"),
-    [(None, False, False), ("responses", False, False), (None, True, False), (None, False, True)],
-    ids=["chat", "responses", "sole-file", "bound-route"],
+    ("api", "sole", "bound", "alias"),
+    [
+        (None, False, False, False),
+        ("responses", False, False, False),
+        (None, True, False, False),
+        (None, False, True, False),
+        (None, False, False, True),
+        ("responses", False, False, True),
+    ],
+    ids=["chat", "responses", "sole-file", "bound-route", "chat-endpoint-alias", "responses-endpoint-alias"],
 )
 async def test_openrouter_retries_without_the_zip_and_does_not_replay_it_in_the_same_loop(
     tmp_path: Path,
     api: str | None,
     sole: bool,
     bound: bool,
+    alias: bool,
 ) -> None:
     """The retry preserves a same-named PDF; later steps omit the ZIP only within this loop and route."""
     spec = replace(
         FAMILIES["openai_chat" if api is None else "openai_responses"],
         config={
-            "provider": "openrouter",
+            "provider": "openai" if alias else "openrouter",
             "id": "openai/gpt-6-astra",
             "api_key": "test-key",
-            **({"api": api} if api else {}),
+            **({"api": api or "chat_completions"} if api or alias else {}),
+            **({"extra_kwargs": {"base_url": OPENROUTER_BASE_URL_DEFAULT}} if alias else {}),
         },
     )
     files = [_ZIP] if sole else [_ZIP, _REPORT]

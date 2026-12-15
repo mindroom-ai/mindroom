@@ -240,8 +240,7 @@ def attribute_openrouter_file_rejection(
 ) -> bool:
     """Handle OpenRouter's wrapped file validator without interpreting either of its rewritten paths."""
     if (
-        identity.provider.casefold() != "openrouter"
-        or identity.endpoint != OPENROUTER_BASE_URL_DEFAULT
+        identity.endpoint != OPENROUTER_BASE_URL_DEFAULT
         or not isinstance(failure, InvalidRequest)
         or failure.status_code != 400
         or (validator := _OPENROUTER_FILE_VALIDATOR.fullmatch(str(failure))) is None

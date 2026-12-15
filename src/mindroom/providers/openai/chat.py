@@ -304,6 +304,14 @@ class ChatAdapter:
         inline_file_ids: Mapping[int, str] | None,
         dispatched: str | None,
     ) -> None:
+        if inline_file_ids is not None and attribute_openrouter_file_rejection(
+            failure,
+            sdk_request_body(kwargs, SDK_OPTION_KEYS),
+            inline_file_ids,
+            identity=self.identity,
+            learning_route=dispatched if request.rejected_inline_files is not None else None,
+        ):
+            return
         if self.wire.route != "openrouter":
             failure.rejected_media = rejected_media(
                 error,
@@ -313,20 +321,15 @@ class ChatAdapter:
                 provider=self.identity.provider,
                 endpoint=self.identity.endpoint,
             )
-        elif not attribute_openrouter_file_rejection(
-            failure,
-            sdk_request_body(kwargs, SDK_OPTION_KEYS),
-            inline_file_ids,
-            identity=self.identity,
-            learning_route=dispatched if request.rejected_inline_files is not None else None,
-        ):
+        else:
             # A download code can still name a kind, even though the upstream path was rewritten.
             failure.rejected_media = rejected_download_media(failure, request.messages, openrouter_error=error)
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         """Send one Chat Completions request and yield its deltas, usage, and finished turn."""
         timer = TurnTimer(text_decode_only=self.wire.route == "openrouter")
-        inline_file_ids: dict[int, str] | None = {} if self.wire.route == "openrouter" else None
+        openrouter = is_openrouter_endpoint(self.wire.route, self.wire.endpoint)
+        inline_file_ids: dict[int, str] | None = {} if openrouter else None
         # Reading and encoding attachments can be slow, so the body is built off the event loop.
         kwargs, injected = apply_request_headers(
             await asyncio.to_thread(self._request_kwargs, request, for_dispatch=True, inline_file_ids=inline_file_ids),
@@ -335,7 +338,7 @@ class ChatAdapter:
             kwargs,
             self.identity.id,
             chat_completions=True,
-            openrouter=is_openrouter_endpoint(self.wire.route, self.wire.endpoint),
+            openrouter=openrouter,
         )
         reject_native_tools(request.tool_choice, native, provider=self.identity.provider)
         timer.decode_unreliable = native is not None
