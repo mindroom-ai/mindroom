@@ -407,6 +407,7 @@ def initialize_api_app(api_app: FastAPI, runtime_paths: constants.RuntimePaths) 
             snapshot=ApiSnapshot(generation=0, runtime_paths=runtime_paths),
         )
     elif config_lifecycle.publish_runtime_paths(app_state.api_state, runtime_paths):
+        app_state.connections_sessions = None
         app_state.external_trigger_runtime = None
         app_state.dictation_limiter = None
         app_state.composer_limiter = None
@@ -427,7 +428,9 @@ def unbind_embedded_runtime(api_app: FastAPI) -> None:
     bind_workflow_engine(api_app, None)
     bind_script_tool_broker(api_app, None)
     bind_agent_cli_registry(api_app, None)
-    ensure_app_state(api_app).embedded = None
+    app_state = ensure_app_state(api_app)
+    app_state.connections_sessions = None
+    app_state.embedded = None
 
 
 @asynccontextmanager
@@ -451,6 +454,7 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     async with gateway_lifespan(_app):
         yield
 
+    app_state.connections_sessions = None
     withdraw_computer_runtime(_app)
     stop_event.set()
     worker_cleanup.cancel()

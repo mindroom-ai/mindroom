@@ -8,6 +8,7 @@ import re
 import socket
 import threading
 import time
+from contextlib import nullcontext
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any
@@ -498,8 +499,9 @@ def test_android_http_origin_can_be_listed_but_policy_changes_apply_to_live_toke
     assert client.get(_ME, headers=headers).status_code == 200
     _serve(signin)
     denied = client.get(_ME, headers=headers)
-    assert denied.status_code == 403
+    assert denied.status_code == 401
     assert "access-control-allow-origin" not in denied.headers
+    assert _exchange(client, "https://localhost").status_code == 403
     _serve(signin, MINDROOM_CONNECTIONS_ALLOWED_ORIGINS="[]")
     assert _exchange(client, _NATIVE).status_code == 403
 
@@ -599,6 +601,31 @@ def test_raw_authorization_jwt_preserves_upstream_connections_auth(signin: dict[
         assert response.headers.get("www-authenticate") == "Bearer"
     duplicate = client.get(_ME, headers=[("Authorization", jwt), ("authorization", "Bearer invalid")])
     assert duplicate.status_code == 401
+
+
+@pytest.mark.parametrize("boundary", ["lifespan", "unbind", "runtime-paths"])
+def test_connections_bearer_expires_at_the_runtime_boundary(
+    signin: dict[str, Any],
+    binding_homeserver: ComputerPeer,
+    boundary: str,
+) -> None:
+    """Reusing the app with the same origin and eligible user still requires a fresh token."""
+    client = signin["client"]
+    with client if boundary == "lifespan" else nullcontext():
+        headers = _bearer(client, binding_homeserver)
+        assert client.get(_ME, headers=headers).status_code == 200
+
+    if boundary == "unbind":
+        main.unbind_embedded_runtime(main.app)
+        _serve(signin)
+    elif boundary == "runtime-paths":
+        _serve(signin, MINDROOM_NAMESPACE="replacement")
+
+    with client if boundary == "lifespan" else nullcontext():
+        expired = client.get(_ME, headers=headers)
+        assert expired.status_code == 401, expired.text
+        assert expired.headers.get("www-authenticate") == "Bearer"
+        assert client.get(_ME, headers=_bearer(client, binding_homeserver)).status_code == 200
 
 
 def test_expired_connections_token_does_not_fall_back_to_the_portal_session(
