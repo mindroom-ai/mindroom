@@ -5192,6 +5192,7 @@ Facts are embedded with [`memory.embedder`](https://docs.mindroom.chat/memory/#e
 Each agent or private instance has a separate persistent store under `knowledge_graph/relate/` in the storage directory, and MindRoom keeps only a bounded number open at once.
 Changing the embedder, raising `knowledge_graph.generation`, or upgrading from FalkorDB or another incompatible storage format starts empty graphs that rebuild from conversations active within `backfill_days`, which pays for extraction again, charged to each conversation's requester.
 Graph edits are not replayed during a rebuild; old graphs and ingestion progress stay on disk, so rolling back the backend or returning to an earlier generation can still use them.
+For an in-place RelateDB upgrade, follow the [backup and rollback instructions](https://docs.mindroom.chat/deployment/upgrades/#upgrading-embedded-relatedb-from-101-to-150).
 Replies and voice calls already running when you raise the generation keep reading the old graphs until they finish.
 
 ## What Goes Into the Graph
@@ -30778,6 +30779,12 @@ Upgrading from FalkorDB starts an empty RelateDB store for each scope under `kno
 The stores rebuild from conversations active within `knowledge_graph.ingest.backfill_days`, with repeated extraction charged to each conversation's requester.
 The upgrade leaves the old FalkorDB graph files and ingestion cursors untouched under `knowledge_graph/`.
 See [Knowledge Graph](https://docs.mindroom.chat/knowledge-graph/) for details.
+
+## Upgrading embedded RelateDB from 1.0.1 to 1.5.0
+
+Before upgrading, stop all MindRoom processes that can write to the store and back up `knowledge_graph/relate/` from the storage directory.
+RelateDB upgrades the store format on the first writable open, even if no graph data is written.
+To roll back, stop the writers again and restore the pre-upgrade backup before restarting the older version; simply downgrading the package will not reopen the upgraded stores, and graph changes made since the backup will be lost.
 
 ## Upgrading to the `filesystem` toolkit
 
