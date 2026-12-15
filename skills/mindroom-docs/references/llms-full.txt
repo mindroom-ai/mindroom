@@ -30276,7 +30276,10 @@ alert if  median(metric) over 10 minutes > 20
 ```
 
 When it fires, look for [`event_loop_stall_detected`](#event_loop_stall_detected) records, which carry the blocking stack of long stalls.
-Every stall above `MINDROOM_EVENT_LOOP_STALL_STACK_THRESHOLD_SECONDS` (default `0.25`, `0` or a negative value disables) also logs one `event_loop_stall_stack` record with the blocking stack and the stall's `lag_ms` once it ends, at most once every 10 seconds.
+When the watcher observes lag above `MINDROOM_EVENT_LOOP_STALL_STACK_THRESHOLD_SECONDS` (default `0.25`, `0` or a negative value disables), it can sample the blocking stack once per delayed heartbeat and log it as `event_loop_stall_stack` on recovery.
+A 10-second cooldown limits subsecond noise, but a heartbeat at least one second late can bypass it if the configured stack threshold is also exceeded.
+`lag_ms` is the total delay and `stack_lag_ms` is the delay when sampled.
+`suppressed_count` counts observed stalls since the previous capture that recovered without a stack because of the cooldown.
 Compare the frequency of `event_loop_gc_collection` records, which report garbage collections slower than 50 ms.
 Repeated `large_streaming_edit_preview_prepared` records with a growing `original_size_bytes` in one room point at one long streaming response.
 Setting `MINDROOM_EVENT_LOOP_STALL_THRESHOLD_SECONDS` to `0` or a negative value disables stall detection and this summary.
