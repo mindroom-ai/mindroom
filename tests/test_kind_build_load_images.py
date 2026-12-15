@@ -27,6 +27,8 @@ from pathlib import Path
 
 state = Path(os.environ["SMOKE_TEST_STATE"])
 mode = os.environ["SMOKE_TEST_MODE"]
+script_pid = int(os.environ["SMOKE_TEST_SCRIPT_PID"])
+tool = Path(sys.argv[0]).name
 args = sys.argv[1:]
 with (state / "calls.jsonl").open("a") as calls:
     print(json.dumps(args), file=calls)
@@ -55,21 +57,84 @@ def wait_for_cleanup():
 
 def cancel_archive(stage):
     if mode == f"cancel-{stage}":
-        script_pid = os.getppid()
         model_plugin()
         mark_on_term(stage)
         os.kill(script_pid, int(os.environ["SMOKE_TEST_SIGNAL"]))
         wait_for_cleanup()
 
 
-if args[0] == "version":
+def await_started(*names):
+    deadline = time.monotonic() + 5
+    while not all((state / f"{name}.started").exists() for name in names):
+        if time.monotonic() > deadline:
+            sys.exit(f"phases did not start in parallel: {names}")
+        time.sleep(0.01)
+
+
+def phase(name, *, after=(), alongside=()):
+    assert all((state / f"{other}.done").exists() for other in after), (name, after)
+    print(f"start {name}", flush=True)
+    if mode == "smoke-cancel" and name == "instance":
+        model_plugin()
+    mark_on_term(name)
+    (state / f"{name}.started").touch()
+    await_started(*alongside)
+    if mode == "smoke-cancel" and name in {"instance", "compose", "shell-reach"}:
+        if name == "instance":
+            os.kill(script_pid, signal.SIGTERM)
+        wait_for_cleanup()
+    print(f"end {name}", file=sys.stderr)
+    if mode == f"smoke-fail-{name}":
+        sys.exit(23)
+    (state / f"{name}.done").touch()
+
+
+image_names = ("platform-frontend", "platform-backend", "mindroom", "mindroom-minimal", "mindroom-tuwunel")
+in_smoke = mode.startswith("smoke")
+if tool == "kind" and args[:2] == ["create", "cluster"]:
+    assert args[args.index("--config") + 1].endswith("/kind-config-smoke.yaml")
+    phase("kind-create", alongside=image_names)
+elif tool == "kind" and args[:2] == ["delete", "cluster"]:
+    pass
+elif tool == "kubectl":
+    if args[:2] == ["rollout", "status"]:
+        phase("kind-ready", alongside=("save",))
+elif tool == "helm":
+    if args[0] == "upgrade":
+        phase("install", after=("load",), alongside=("shell-reach",))
+elif tool == "uv":
+    if args[:2] == ["build", "--wheel"]:
+        phase("wheel", after=image_names, alongside=("load",))
+    else:
+        module = args[args.index("-m") + 1].rsplit(".", 1)[-1]
+        if module == "smoke_mindroom_stack":
+            assert args[-1] == "stack-checkout"
+            assert int(os.environ["STACK_SYNAPSE_PORT"]) != 18008
+            assert int(os.environ["STACK_MINDROOM_PORT"]) != 18765
+            phase("compose", after=("save", "wheel", "sandbox", "platform"), alongside=("instance",))
+        elif module == "smoke_tailnet_ssh_worker":
+            phase("shell-reach", after=("load",), alongside=("instance", "compose"))
+        elif module == "smoke_instance":
+            phase("instance", after=("install", "platform"), alongside=("compose", "shell-reach"))
+        else:
+            name = {"smoke_platform_images": "platform", "smoke_local_instance_sandbox": "sandbox"}[module]
+            after = (*image_names, "save", "probe-mindroom", "probe-mindroom-minimal") if name == "sandbox" else image_names
+            phase(name, after=after, alongside=("load",))
+elif args[0] == "run":
+    assert args[-2:] == ["mindroom", "version"]
+    phase(f"probe-{args[2].rsplit('/', 1)[-1].split(':')[0]}", after=image_names, alongside=("save",))
+elif args[0] == "version":
     print("linux/arm64")
 elif args[:2] == ["image", "save"]:
     Path(args[args.index("--output") + 1]).touch()
     cancel_archive("save")
+    if in_smoke:
+        phase("save", after=image_names)
 elif args[:2] == ["load", "image-archive"]:
     assert Path(args[2]).is_file()
     cancel_archive("load")
+    if in_smoke:
+        phase("load", after=("kind-ready", "save"), alongside=("sandbox", "platform"))
 else:
     image = args[args.index("-t") + 1] if "-t" in args else args[-1]
     name = image.rsplit("/", 1)[-1].split(":")[0]
@@ -87,13 +152,48 @@ else:
         time.sleep(0.01)
     if mode == "cancel-build":
         if name == "mindroom-tuwunel":
-            os.kill(os.getppid(), int(os.environ["SMOKE_TEST_SIGNAL"]))
+            os.kill(script_pid, int(os.environ["SMOKE_TEST_SIGNAL"]))
         wait_for_cleanup()
+    if in_smoke:
+        await_started("kind-create")
+    (state / f"{name}.done").touch()
     print(f"end {name}", file=sys.stderr)
     if mode == "failure" and name == "platform-backend":
         print("synthetic build failure", file=sys.stderr)
         sys.exit(17)
 """
+
+
+def _fake_tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> Path:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    for name in ("docker", "kind", "kubectl", "helm", "uv"):
+        command = tmp_path / name
+        command.write_text(f"#!{sys.executable}\n{_FAKE_TOOL}", encoding="utf-8")
+        command.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    monkeypatch.setenv("TMPDIR", str(scratch))
+    monkeypatch.setenv("SMOKE_TEST_STATE", str(tmp_path))
+    monkeypatch.setenv("SMOKE_TEST_MODE", mode)
+    return scratch
+
+
+def _run_script(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            "bash",
+            "-c",
+            'export SMOKE_TEST_SCRIPT_PID=$$; exec bash "$@"',
+            "bash",
+            "cluster/k8s/kind/build_load_images.sh",
+            *args,
+        ],
+        cwd=_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=20,
+    )
 
 
 def _expected_image_jobs(mode: str) -> list[list[str]]:
@@ -139,16 +239,7 @@ def test_build_load_images(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Start each image job together, then import one archive only on success."""
-    scratch = tmp_path / "scratch"
-    scratch.mkdir()
-    for name in ("docker", "kind"):
-        command = tmp_path / name
-        command.write_text(f"#!{sys.executable}\n{_FAKE_TOOL}", encoding="utf-8")
-        command.chmod(0o755)
-    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
-    monkeypatch.setenv("TMPDIR", str(scratch))
-    monkeypatch.setenv("SMOKE_TEST_STATE", str(tmp_path))
-    monkeypatch.setenv("SMOKE_TEST_MODE", mode)
+    scratch = _fake_tools(tmp_path, monkeypatch, mode)
     monkeypatch.setenv("TUWUNEL_IMAGE", _IMAGES["mindroom-tuwunel"])
     monkeypatch.setenv("BUILD_PLATFORM_IMAGES", "0" if mode == "pull" else "1")
     monkeypatch.setenv("BUILD_MINDROOM_IMAGES", "0" if mode == "pull" else "1")
@@ -164,14 +255,7 @@ def test_build_load_images(
         monkeypatch.setenv("SMOKE_TEST_SIGNAL", str(int(cancel_signal)))
         expected_status = 128 + cancel_signal
 
-    result = subprocess.run(
-        ["bash", "cluster/k8s/kind/build_load_images.sh"],
-        cwd=_ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=20,
-    )
+    result = _run_script()
     assert result.returncode == expected_status, result.stdout + result.stderr
     assert not list(scratch.iterdir()), "The temporary logs and archive must be cleaned up"
     stopped = {path.stem for path in tmp_path.glob("*.stopped")}
@@ -205,3 +289,29 @@ def test_build_load_images(
         *[image for name, image in _IMAGES.items() if name != "mindroom-minimal"],
     ]
     assert loads == ([] if mode == "cancel-save" else [["load", "image-archive", archive, "--name", "mindroom"]])
+
+
+@pytest.mark.parametrize(
+    ("mode", "status"),
+    [("smoke", 0), ("smoke-fail-load", 23), ("smoke-fail-compose", 23), ("smoke-cancel", 143)],
+)
+def test_smoke_stacks_overlap(mode: str, status: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Parallel stages meet their barriers without crossing image, port, or cluster prerequisites."""
+    scratch = _fake_tools(tmp_path, monkeypatch, mode)
+    result = _run_script("--smoke", "stack-checkout")
+    assert result.returncode == status, result.stdout + result.stderr
+    assert not list(scratch.iterdir())
+
+    for name in ("kind-create", "kind-ready", "save", "load"):
+        assert f"start {name}\nend {name}\n" in result.stdout
+    if mode == "smoke-fail-load":
+        assert not (tmp_path / "shell-reach.started").exists()
+        assert not (tmp_path / "install.started").exists()
+        return
+    for name in ("wheel", "probe-mindroom", "probe-mindroom-minimal", "sandbox", "platform", "install"):
+        assert f"start {name}\nend {name}\n" in result.stdout
+    if mode == "smoke-cancel":
+        assert {p.stem for p in tmp_path.glob("*.stopped")} == {"instance", "compose", "shell-reach"}
+    else:
+        for name in ("shell-reach", "instance", "compose"):
+            assert f"start {name}\nend {name}\n" in result.stdout
