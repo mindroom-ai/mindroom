@@ -30,7 +30,7 @@ from mindroom.room_steward import room_steward
 from mindroom.runtime_shutdown import SYNC_SHUTDOWN_PREPARATION_TIMEOUT_SECONDS
 from mindroom.scheduling import executor as scheduling_executor
 from mindroom.scheduling.errors import ScheduledTaskStateReadError, ScheduledTaskStorageError, SchedulingError
-from mindroom.scheduling.legacy_upgrade import pending_legacy_events, recover_room
+from mindroom.scheduling.legacy_upgrade import pending_legacy_events, recover_room, retained_owner
 from mindroom.scheduling.ownership import room_from_state
 from mindroom.scheduling.recurring_schedule import (
     RecurringCheckpointUnavailableError,
@@ -175,8 +175,10 @@ class ScheduledTaskRuntime:
         client: nio.AsyncClient,
         room: nio.MatrixRoom,
         task: ScheduledTaskRecord,
+        *,
+        from_legacy_source: bool = False,
     ) -> bool:
-        """Admit one verified slot, including one published after its owner's restore."""
+        """Restore the bot's own slot; only conversion of a current legacy source can delegate admission."""
         owner_id = task.owner_id or ""
         owner = entity_identity_registry(self.config_provider(), self.runtime_paths).current_entity_name_for_user_id(
             owner_id,
@@ -194,11 +196,7 @@ class ScheduledTaskRuntime:
                     owner_id=owner_id,
                 )
             return False
-        # A steward can complete a move after the owner already recovered this room.
-        migrated_for_joined_owner = (
-            task.legacy_id is not None and owner_id in room.users and owner_id not in room.invited_users
-        )
-        if owner == bot.agent_name or migrated_for_joined_owner:
+        if owner == bot.agent_name or (from_legacy_source and await retained_owner(self, room, owner, owner_id)):
             return await self._restore_task(owner, client, task)
         return False
 
@@ -376,11 +374,15 @@ class ScheduledTaskRuntime:
         with self._tracked(bot):
             yield bot.client
 
-    def _ready_bot(self, entity_name: str) -> AgentBot | None:
+    def _live_bot(self, entity_name: str) -> AgentBot | None:
         bot = self.bots().get(entity_name)
-        if bot is None or bot in self._fenced or not bot.running or not bot.first_sync_complete or bot.client is None:
+        if bot is None or bot in self._fenced or not bot.running or bot.client is None:
             return None
         return bot
+
+    def _ready_bot(self, entity_name: str) -> AgentBot | None:
+        bot = self._live_bot(entity_name)
+        return bot if bot is not None and bot.first_sync_complete else None
 
     @contextmanager
     def _tracked(self, bot: AgentBot) -> Iterator[None]:

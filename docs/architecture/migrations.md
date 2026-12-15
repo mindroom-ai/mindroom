@@ -41,7 +41,11 @@ Immutable Matrix events, unrecoverable compaction provenance, and multi-GB histo
 Pending schedules converge when a joined room is restored, not when the local storage stamp changes.
 The [schedule bridge](../dev/2026-12-15-schedule-upgrade-design.md) publishes a reusable slot before retiring its old state, because the homeserver cannot atomically replace two keys.
 Retire this converter only after deployments have booted the bridge and a room-state check finds no unresolved pending sources or old writers; an installation's local format stamp cannot prove either.
-Native slots recover on the normal joined-room path. Only pending legacy candidates go to a bot-owned upgrade task, using the room snapshot already read. Router-owned work can move only to a joined responder the room lifecycle positively expects to keep. Without an eligible heir, the source stays pending for another validated room restore. Remove this nomination and `scheduling/legacy_upgrade.py` with the converter, not the joined-room restore.
+Existing slots recover on the normal owner-only joined-room path, including slots with legacy IDs; removed-owner settlement still applies.
+Only pending legacy candidates go to a bot-owned upgrade task, using the room snapshot already read.
+Only a verified slot with an exact pending source can be started by the bridge on another live, joined owner's behalf, and the room lifecycle must positively expect to keep that owner.
+Router-owned work uses the same retention check to elect an heir. Without an eligible heir, the source stays pending for another validated room restore.
+Remove this nomination, delegated admission and `scheduling/legacy_upgrade.py` with the converter, not the joined-room restore.
 Opt-in settled history is independent of that cutoff.
 
 ## Dependency-owned migrations

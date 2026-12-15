@@ -7,11 +7,13 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import nio
 import pytest
+from aiohttp import ClientResponse
 
+from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix_content_keys import (
     SCHEDULED_SLOT_EVENT_TYPE,
     SCHEDULED_TASK_EVENT_TYPE,
@@ -128,6 +130,31 @@ async def test_concurrent_legacy_recovery_with_stale_snapshots_publishes_and_sta
 
 
 @pytest.mark.asyncio
+async def test_owners_join_snapshot_can_recover_a_slot_committed_during_the_join(tmp_path: Path) -> None:
+    """A validated owner with an older snapshot must not miss a slot the steward couldn't admit for them."""
+    config, paths, ids = config_and_ids(tmp_path, "general", "helper")
+    room = SharedRoom({ids["general"]: 50, ids["helper"]: 100})
+    owner = scheduling_bot(room.client(ids["general"]), agent_name="general")
+    steward = scheduling_bot(room.client(ids["helper"]), agent_name="helper")
+    runtime = fleet_runtime(paths, config, {"general": owner, "helper": steward})
+    source = SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID
+    room._put(*source, {"workflow": make_workflow(due=False).model_dump_json()}, ids["general"])
+    room._put("m.room.member", ids["general"], {"membership": "invite"}, ids["helper"])
+    steward_snapshot = nio.RoomGetStateResponse(list(room.events.values()), ROOM_ID)
+    steward.client.room_get_state = AsyncMock(return_value=steward_snapshot)
+    room._put("m.room.member", ids["general"], {"membership": "join"}, ids["general"])
+    owner_snapshot = nio.RoomGetStateResponse(list(room.events.values()), ROOM_ID)
+    owner.client.room_get_state = AsyncMock(return_value=owner_snapshot)
+    try:
+        assert await restore_schedules(runtime, steward, ROOM_ID) == 0
+        assert room.events[source]["content"] == {}
+        assert await restore_schedules(runtime, owner, ROOM_ID) == 1
+        assert list(runtime._runners) == [migrated_slot_id(ROOM_ID, LEGACY_TASK_ID)]
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
 async def test_committed_legacy_schedules_finish_while_one_source_retirement_stalls(tmp_path: Path) -> None:
     """The old key's cleanup cannot delay admission or settlement, including of a sibling source."""
     config, paths, ids = config_and_ids(tmp_path)
@@ -191,14 +218,23 @@ async def test_restore_recovers_a_committed_upgrade_after_a_transport_failure(
     )
     read, write = client.room_get_state_event.side_effect, client.room_put_state.side_effect
     unavailable = 0
+    transport = MindRoomAsyncClient(
+        client.homeserver,
+        client.user_id,
+        config=nio.AsyncClientConfig(max_timeouts=1, backoff_factor=0),
+    )
+    transport.access_token = "test-token"  # noqa: S105
+    response = Mock(spec=ClientResponse, status=200, content_type="application/json", content_disposition=None)
+    response.json = AsyncMock(return_value={"event_id": "$published"})
+    wire = AsyncMock(side_effect=[TimeoutError, response] if lose_write_response else [response])
 
     async def publish(**kwargs: Any) -> object:  # noqa: ANN401
         nonlocal unavailable
         result = await write(**kwargs)
         if kwargs["event_type"] == SCHEDULED_SLOT_EVENT_TYPE:
-            if lose_write_response:
-                raise TimeoutError
-            unavailable = 2
+            if not lose_write_response:
+                unavailable = 2
+            return await transport.room_put_state(**kwargs)
         return result
 
     async def verify(**kwargs: Any) -> object:  # noqa: ANN401
@@ -211,7 +247,9 @@ async def test_restore_recovers_a_committed_upgrade_after_a_transport_failure(
     client.room_put_state.side_effect = publish
     client.room_get_state_event.side_effect = verify
     try:
-        assert await restore_schedules(runtime, bot, ROOM_ID) == 1
+        with patch.object(transport, "send", new=wire):
+            assert await restore_schedules(runtime, bot, ROOM_ID) == 1
+        wire.assert_awaited_once()
         assert list(runtime._runners) == [slot_id]
         assert [call.kwargs["event_type"] for call in client.room_put_state.await_args_list] == [
             SCHEDULED_SLOT_EVENT_TYPE,
@@ -498,6 +536,8 @@ async def test_early_owner_restore_can_finish_through_a_stewards_later_join(tmp_
     room = SharedRoom({ids["general"]: 0, ids["helper"]: 100})
     owner = scheduling_bot(room.client(ids["general"]), agent_name="general")
     steward = scheduling_bot(room.client(ids["helper"]), agent_name="helper")
+    owner.retains_joined_room.return_value = True
+    owner.first_sync_complete = False
     steward.running = steward.first_sync_complete = False
     steward.client.rooms = {}
     runtime = fleet_runtime(paths, config, {"general": owner, "helper": steward})

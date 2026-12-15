@@ -227,8 +227,9 @@ Ordinary lists show pending schedules without looking through the timeline.
 ### Scheduled Task Restoration
 
 The agent or team that saved a schedule runs it: it posts the trigger when the schedule is due.
-A schedule saved by an earlier release that the router ran moves to the first agent or team its message mentions that is joined to the room and may post its trigger, else to the one with the lowest Matrix ID that may.
-It stays pending while no agent or team in the room may post its trigger.
+A schedule that the router ran in an earlier release moves to the first mentioned agent or team that is joined, expected to stay in the room, and allowed to post its trigger. If it mentions no eligible responder, it goes to the eligible agent or team with the lowest Matrix ID.
+It stays pending while no such agent or team is available.
+For other pending schedules, the upgrade keeps the stored owner. If the owner is still configured but no longer expected to stay in that room, the schedule waits for the owner to restore the room again.
 Every agent restores the schedules it runs in a room when it joins that room, at startup, when it accepts an invitation, or when it joins a [room listed under one of its rooms](https://docs.mindroom.chat/rooms/#rooms-under-a-room), and its own pending configuration previews when `/config` is enabled.
 Schedules keep running when their agent restarts, for example after a config edit: a one-time task that came due during the restart runs once the agent is back, and a recurring task runs the occurrence that came due if it is still within the catch-up window.
 A one-time task missed by less than 24 hours runs once its agent's Matrix sync is ready; an older one is marked failed instead.

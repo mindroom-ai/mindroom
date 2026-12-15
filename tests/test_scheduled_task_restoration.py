@@ -29,12 +29,13 @@ from mindroom.event_journal.models import (
 from mindroom.matrix.client_room_admin import RoomJoinOutcome
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix_content_keys import SCHEDULED_TASK_EVENT_TYPE
-from mindroom.scheduling.slots import migrated_slot_id
+from mindroom.scheduling.slots import migrated_slot_id, schedule_address
 from tests.bot_helpers import make_test_agent_bot
 from tests.runtime_fixture_helpers import bind_runtime_paths, make_matrix_client_mock, runtime_paths_for
 from tests.scheduling_helpers import (
     TASK_ID,
     SharedRoom,
+    delivered_workflow,
     make_workflow,
     persist_schedule_writer,
     scheduled_task_state_event,
@@ -237,14 +238,14 @@ async def test_sync_invite_does_not_give_a_router_schedule_to_an_outgoing_agent(
     source = SCHEDULED_TASK_EVENT_TYPE, "old"
     room._put(*source, {"workflow": workflow.model_dump_json()}, router_id)
     helper.client = client = room.client(helper_id)
+    helper.running = True
     client.rooms = {}
     invitation = _cache_current_invite(helper, room_id, router_id)
     event = nio.InviteEvent.parse_event(
         {"type": "m.room.member", "sender": router_id, "state_key": helper_id, "content": {"membership": "invite"}},
     )
     assert isinstance(event, nio.InviteEvent)
-    setup = helper.orchestrator._rooms
-    runtime = helper.orchestrator.scheduled_tasks
+    setup, runtime = helper.orchestrator._rooms, helper.orchestrator.scheduled_tasks
     runtime.bots = lambda: bots
     restore.side_effect = partial(type(runtime).restore_room, runtime)
     invited, finish = asyncio.Event(), asyncio.Event()
@@ -298,6 +299,7 @@ async def test_router_schedule_retries_when_a_dm_responder_joins(tmp_path: Path,
     router_id, helper_id = router.agent_user.user_id, helper.agent_user.user_id
     room = SharedRoom({router_id: 100, helper_id: 60}, room_id=room_id)
     router.client, helper.client = room.client(router_id), room.client(helper_id)
+    helper.running = True
     room._put("m.room.member", helper_id, {"membership": "invite"}, router_id)
     source = SCHEDULED_TASK_EVENT_TYPE, "old"
     payload = {"workflow": make_workflow(due=False).model_copy(update={"room_id": room_id}).model_dump_json()}
@@ -348,11 +350,13 @@ async def test_failed_router_dm_probe_preserves_eligible_heir_and_independent_sc
     room = SharedRoom({bot.agent_user.user_id: 100 for bot in bots.values()}, room_id=room_id)
     for bot in bots.values():
         bot.client = room.client(bot.agent_user.user_id)
+    candidate.running = owner.running = True
     assert candidate.client is not None
     payload = {"workflow": make_workflow(due=False).model_copy(update={"room_id": room_id}).model_dump_json()}
     source = SCHEDULED_TASK_EVENT_TYPE, "router-source"
     room._put(*source, payload, router.agent_user.user_id)
-    room._put(SCHEDULED_TASK_EVENT_TYPE, "agent-source", payload, owner.agent_user.user_id)
+    independent = SCHEDULED_TASK_EVENT_TYPE, "agent-source"
+    room._put(*independent, payload, owner.agent_user.user_id)
     runtime = router.orchestrator.scheduled_tasks
     runtime.bots = lambda: bots
     restore.side_effect = partial(type(runtime).restore_room, runtime)
@@ -362,14 +366,80 @@ async def test_failed_router_dm_probe_preserves_eligible_heir_and_independent_sc
             await router._restore_joined_room(room_id)
             assert await wait_for_background_tasks(timeout=2, owner=router._runtime_view)
         probe.assert_awaited_once()
-        expected_slots = {migrated_slot_id(room_id, "agent-source")}
+        agent_slot = migrated_slot_id(room_id, independent[1])
+        router_slot = migrated_slot_id(room_id, source[1])
         if retained_alternate:
-            router_slot = migrated_slot_id(room_id, source[1])
-            expected_slots.add(router_slot)
             assert room.task(router_slot)["content"]["owner"] == owner.agent_user.user_id
+            assert set(runtime._runners) == {agent_slot, router_slot}
+        else:
+            assert schedule_address(router_slot) not in room.events
+            assert not runtime._runners
         assert room.events[source]["content"] == ({} if retained_alternate else payload)
-        assert set(runtime._runners) == expected_slots
-        assert room.events[SCHEDULED_TASK_EVENT_TYPE, "agent-source"]["content"] == {}
+        assert room.events[independent]["content"] == {}
+        content = room.task(agent_slot)["content"]
+        assert (content["status"], content["owner"]) == ("pending", owner.agent_user.user_id)
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["slot", "legacy", "partial"])
+async def test_router_startup_leaves_the_outgoing_owners_overdue_schedule_pending(
+    tmp_path: Path,
+    bot_factory: _BotFactory,
+    state: str,
+) -> None:
+    """The router's early join is not a validated restore for a responder awaiting cleanup."""
+    room_id = "!outgoing:localhost"
+    config = _bind_runtime(Config(agents={"owner": AgentConfig(display_name="Owner")}), tmp_path)
+    router, restore_router = bot_factory(ROUTER_AGENT_NAME, config, ())
+    owner, restore_owner = bot_factory("owner", config, (room_id,))
+    router_id, owner_id = router.agent_user.user_id, owner.agent_user.user_id
+    room = SharedRoom({router_id: 100, owner_id: 60}, room_id=room_id)
+    router.client, owner.client = room.client(router_id), room.client(owner_id)
+    owner.running = owner._first_sync_done = True
+    source = SCHEDULED_TASK_EVENT_TYPE, "old"
+    slot = migrated_slot_id(room_id, source[1])
+    payload = {
+        "workflow": make_workflow().model_copy(update={"room_id": room_id}).model_dump_json(),
+        "status": "pending",
+    }
+    if state != "slot":
+        room._put(*source, payload, owner_id)
+    if state != "legacy":
+        room._put(
+            *schedule_address(slot),
+            {**payload, "owner": owner_id, "task_id": slot, "legacy_id": source[1], "revision": "r"},
+            router_id,
+        )
+    runtime = router.orchestrator.scheduled_tasks
+    runtime.bots = lambda: {ROUTER_AGENT_NAME: router, "owner": owner}
+    restore_router.side_effect = restore_owner.side_effect = partial(type(runtime).restore_room, runtime)
+    try:
+        with (
+            patch("mindroom.scheduling.executor.execute_scheduled_workflow", new=delivered_workflow()) as execute,
+            patch.object(owner, "retains_joined_room", wraps=owner.retains_joined_room) as retains,
+        ):
+            await router._restore_joined_room(room_id)
+            assert await wait_for_background_tasks(timeout=2, owner=router._runtime_view)
+            assert not runtime._runners
+            execute.assert_not_awaited()
+            content = room.task(slot)["content"]
+            assert (content["status"], content["owner"]) == ("pending", owner_id)
+            if state == "slot":
+                retains.assert_not_awaited()
+            else:
+                retains.assert_awaited_once_with(room_id)
+                assert room.events[source]["content"] == {}
+
+            config.agents["owner"] = AgentConfig(display_name="Owner", rooms=[room_id])
+            await owner._restore_joined_room(room_id)
+            if runner := runtime._runners.get(slot):
+                await asyncio.wait_for(runner[1], timeout=2)
+            assert room.task(slot)["content"]["status"] == "completed"
+            execute.assert_awaited_once()
+            assert execute.await_args.args[0] is owner.client
+            assert execute.await_args.args[6] == source[1]
     finally:
         await runtime.stop()
 
