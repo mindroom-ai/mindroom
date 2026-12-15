@@ -346,20 +346,25 @@ async def test_running_bot_ready_hook_leaves_the_shutdown_budget_to_reply_cleanu
     """Stopping cancels a bot:ready hook still running at once, so the replies drained after it keep their time."""
     bot = _agent_bot(tmp_path)
     bot.client = AsyncMock()
-    entered, release = asyncio.Event(), asyncio.Event()
+    entered, release, cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     # The hook's own timeout must not fire within the pytest watchdog.
     @hook(EVENT_BOT_READY, timeout_ms=120_000)
     async def on_ready(_ctx: AgentLifecycleContext) -> None:
         entered.set()
-        await release.wait()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
 
     async def wait_after_hook_cancel(*, owner: object, **_kwargs: object) -> bool:
         # Prove shutdown has already requested cancellation; the wait's timeout would cancel the hook too.
         assert hook_task.cancelling() or hook_task.cancelled(), "shutdown must cancel bot:ready before waiting"
-        return await wait_for_background_tasks(owner=owner)
+        return await wait_for_background_tasks(timeout=None, owner=owner)
 
     def drain_after_hook_cancel(**_kwargs: object) -> bool:
+        assert cancelled.is_set(), "bot:ready callback did not receive cancellation before reply cleanup began"
         assert hook_task.cancelled(), "bot:ready hook was still running when reply cleanup began"
         return True
 
@@ -369,13 +374,13 @@ async def test_running_bot_ready_hook_leaves_the_shutdown_budget_to_reply_cleanu
     with (
         patch("mindroom.bot.mark_matrix_sync_success", return_value=datetime.now(UTC)),
         patch("mindroom.runtime_shutdown.time", monotonic=lambda: 0.0),
-        patch("mindroom.bot.wait_for_background_tasks", side_effect=wait_after_hook_cancel),
+        patch("mindroom.bot.wait_for_background_tasks", new=wait_after_hook_cancel),
         patch.object(bot._response_runner.inbox, "drain_inbox_responses", drain),
     ):
-        await _complete_frame(bot)
-        hook_task = bot._bot_ready_hooks_task
-        assert hook_task is not None
         try:
+            await _complete_frame(bot)
+            hook_task = bot._bot_ready_hooks_task
+            assert hook_task is not None
             await asyncio.wait_for(entered.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
             bot._sync_shutdown_budget = ShutdownBudget.start(1.0)
             await bot.prepare_for_sync_shutdown()
