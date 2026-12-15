@@ -1792,12 +1792,7 @@ class AgentBot:
                 self._request_call_reconciliation(room_id)
         if joined != (admission.previous_membership == "join"):
             self.steward_duties.mark_joined_for_room_state(room_id)
-            if (
-                joined
-                and admission.source is DepartureSource.REPORTED
-                and self.first_sync_complete
-                and self.accepting_work
-            ):
+            if joined and admission.source is DepartureSource.REPORTED and self.first_sync_complete:
                 # First-sync baselines and local joins already have a validated setup path.
                 self._queue_schedule_recovery((room_id,), epoch=position.membership_epoch)
         if not joined and admission.previous_membership == "join":
@@ -1816,7 +1811,7 @@ class AgentBot:
         if self._ingestion_session is not None:
             await subscribe_sliding_rooms(self._ingestion_session, self.config, self.rooms)
 
-    async def awaiting_sliding_room_state(self, room_id: str) -> bool:
+    async def awaiting_room_state(self, room_id: str) -> bool:
         """Check this generation's room readiness without waiting for a future sync."""
         session = self._ingestion_session
         return session is None or self.matrix_session_poisoned or await awaits_room_state(session, room_id)

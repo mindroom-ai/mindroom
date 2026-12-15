@@ -1270,7 +1270,9 @@ async def test_cancel_all_scheduled_tasks_rereads_each_task_before_cancelling(
 ) -> None:
     """A task that stopped being a pending MindRoom task after the room snapshot is left alone."""
     client = make_matrix_client_mock(user_id=SCHEDULE_WRITER_ID)
+    task_id = "s1_task100000000000_943be81e20336c53"
     workflow = ScheduledWorkflow(
+        created_by="@user:server",
         schedule_type="once",
         execute_at=datetime.now(UTC) + timedelta(minutes=5),
         message="cancel all",
@@ -1279,19 +1281,19 @@ async def test_cancel_all_scheduled_tasks_rereads_each_task_before_cancelling(
         thread_id="$thread",
     )
     content = {
-        "task_id": "s1_task100000000000_943be81e20336c53",
+        "task_id": task_id,
         "workflow": workflow.model_dump_json(),
         "status": "pending",
     }
     serve_full_room_state(
         client,
         "!test:server",
-        [scheduled_task_state_event("s1_task100000000000_943be81e20336c53", content)],
+        [scheduled_task_state_event(task_id, content)],
     )
     client.room_get_state_event = AsyncMock(
         return_value=nio.RoomGetStateEventResponse(
-            slot_content("s1_task100000000000_943be81e20336c53", {**content, "status": status}),
-            *schedule_address("s1_task100000000000_943be81e20336c53"),
+            slot_content(task_id, {**content, "status": status}),
+            *schedule_address(task_id),
             "!test:server",
         ),
     )
@@ -1304,6 +1306,12 @@ async def test_cancel_all_scheduled_tasks_rereads_each_task_before_cancelling(
     )
 
     assert result == "No scheduled tasks to cancel."
+    event_type, state_key = schedule_address(task_id)
+    client.room_get_state_event.assert_awaited_once_with(
+        room_id="!test:server",
+        event_type=event_type,
+        state_key=state_key,
+    )
     client.room_put_state.assert_not_awaited()
 
 

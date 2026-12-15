@@ -34,6 +34,7 @@ from mindroom.tool_system.runtime_context import ToolRuntimeContext
 from tests.identity_helpers import persist_entity_accounts
 from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_matrix_client_mock
 from tests.scheduling_helpers import (
+    SharedRoom,
     run_cron_task,
     run_once_task,
     runnable_task,
@@ -863,29 +864,9 @@ async def test_running_schedule_stops_after_live_human_alias_revocation(  # noqa
         await journal.close()
 
 
-# Which bot runs a task: the bot that saves it, and for a stored task the router owned, an agent from the room's state.
-
 _OWNER_ROOM = "!owners:server"
 _ROUTER_ID = "@mindroom_router:server"
-_ALPHA, _BETA, _ZETA = "@mindroom_alpha:server", "@mindroom_beta:server", "@mindroom_zeta:server"
-
-
-def _owner_room_state(members: dict[str, int]) -> list[dict[str, Any]]:
-    """Return a room's full state: each member joined at its power level."""
-    events = [("m.room.power_levels", "", {"users": members, "state_default": 50})]
-    events += [("m.room.member", member, {"membership": "join"}) for member in members]
-    return [
-        {
-            "type": event_type,
-            "state_key": state_key,
-            "content": content,
-            "sender": next(iter(members)),
-            "event_id": f"${event_type}:{state_key}",
-            "origin_server_ts": 1,
-            "room_id": _OWNER_ROOM,
-        }
-        for event_type, state_key, content in events
-    ]
+_ALPHA = "@mindroom_alpha:server"
 
 
 def test_owner_room_view_parses_only_matrix_state() -> None:
@@ -893,7 +874,7 @@ def test_owner_room_view_parses_only_matrix_state() -> None:
     finished = [
         scheduled_task_state_event(f"s1_test000000000000_{index:016d}", {"status": "completed"}) for index in range(3)
     ]
-    state = _owner_room_state({_ROUTER_ID: 100, _ALPHA: 0})
+    state = SharedRoom({_ROUTER_ID: 100, _ALPHA: 0}, room_id=_OWNER_ROOM).events.values()
 
     with patch.object(nio.Event, "parse_event", wraps=nio.Event.parse_event) as parse:
         room = ownership.room_from_state(_OWNER_ROOM, _ALPHA, [*finished, *state])

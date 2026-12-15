@@ -929,9 +929,8 @@ async def put_schedule_state(
 ) -> None:
     """Write scheduled-task state as the room's steward, whose power there no other running bot exceeds.
 
-    ``client`` writes only where there is no runtime to name a steward.
-    A room without a steward, or whose steward lacks the power, gets the moderator-rights answer; any other failure
-    may succeed on a retry.
+    Without a cached steward, the runtime can lend only the exact calling bot's client. Matrix still enforces power.
+    Refusals give the moderator-rights answer; other failures may succeed on retry.
     """
     event_type, state_key = address
     with nullcontext(client) if writers is None else writers.lend_client(room_id, client) as writer:
@@ -1726,11 +1725,11 @@ async def cancel_all_scheduled_tasks(
         SchedulingError: When the room's state cannot be read, or when every cancellation failed.
 
     """
-    response = await _room_state_for_tasks(client, room_id, SCHEDULED_TASK_EVENT_TYPES)
+    tasks = await get_scheduled_tasks_for_room(client, room_id, runtime_paths)
     cancelled_count = pending_upgrades = 0
     failures: list[ScheduledTaskStateRefusedError | None] = []
 
-    for task in task_records(room_id, response, runtime_paths, include_unresolved_legacy=True):
+    for task in tasks:
         task_id = task.task_id
         slot_id = slot_id_for_handle(room_id, task_id)
         # The room snapshot only picks candidates; each task is re-read under its lock,

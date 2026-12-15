@@ -390,6 +390,7 @@ def scheduling_bot(
     bot.running = True
     bot.first_sync_complete = True
     bot.retains_joined_room.return_value = False
+    bot.awaiting_room_state.return_value = False
     bot.conversation_reader = conversation_reader if conversation_reader is not None else AsyncMock()
     bot.hook_context.matrix_admin.return_value = matrix_admin
     return bot

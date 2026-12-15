@@ -427,6 +427,7 @@ async def test_router_startup_leaves_the_outgoing_owners_overdue_schedule_pendin
         with (
             patch("mindroom.scheduling.executor.execute_scheduled_workflow", new=delivered_workflow()) as execute,
             patch.object(owner, "retains_joined_room", wraps=owner.retains_joined_room) as retains,
+            patch.object(owner, "awaiting_room_state", new=AsyncMock(return_value=False)),
         ):
             await router._restore_joined_room(room_id)
             assert await wait_for_background_tasks(timeout=2, owner=router._runtime_view)

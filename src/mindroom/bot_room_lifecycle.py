@@ -612,8 +612,8 @@ class BotRoomLifecycle:
         if removed:
             self._logger().info("contacts_removed_as_agent_leaves", contact_ids=removed)
 
-    async def _retained_room_ids(self, invited: frozenset[str]) -> set[str]:
-        rooms = self.deps.get_retained_room_ids() | invited
+    async def _retained_room_ids(self) -> set[str]:
+        rooms = set(self.deps.get_retained_room_ids())
         config, name = self._config(), self.deps.agent_name
         if agent_party(config, name) is not None:
             rooms.update(await asyncio.to_thread(contact_room_ids, config, self.deps.runtime_paths, name))
@@ -627,11 +627,13 @@ class BotRoomLifecycle:
             self.deps.runtime_paths,
         ):
             return True
-        # A followed room can have an intent on disk before its canonical parent has been validated.
-        async with self._lock_for_room(self._invite_join_locks, room_id):
-            invited = await asyncio.to_thread(self.invited_room_ids, confirmed_only=True)
-            if room_id in await self._retained_room_ids(invited):
-                return True
+        if room_id in await self._retained_room_ids():
+            return True
+        if room_id in await asyncio.to_thread(self.invited_room_ids, confirmed_only=True):
+            # A listed-room intent is not proof until its canonical parent has been validated.
+            async with self._lock_for_room(self._invite_join_locks, room_id):
+                if room_id in await asyncio.to_thread(self.invited_room_ids, confirmed_only=True):
+                    return True
         try:
             return await is_dm_room(self._client(), room_id) is True
         except (TimeoutError, ClientError, nio.LocalProtocolError):
@@ -652,7 +654,7 @@ class BotRoomLifecycle:
         configured_rooms = set(self.deps.get_configured_rooms())
         exclusions = await self.deps.get_cleanup_exclusions()
         invited = await self._invited_room_ids_after_joined_invites()
-        retained = configured_rooms | await self._retained_room_ids(frozenset())
+        retained = configured_rooms | await self._retained_room_ids()
         # Invites have their own join callbacks. Cleanup can also protect unconfirmed invitations and personal rooms.
         protected = retained | exclusions | invited
         kept = current_rooms & retained

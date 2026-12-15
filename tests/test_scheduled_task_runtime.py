@@ -493,10 +493,12 @@ async def test_restore_names_a_room_whose_state_it_cannot_read(tmp_path: Path) -
 @pytest.mark.asyncio
 @pytest.mark.parametrize("agent_may_write", [True, False])
 @pytest.mark.parametrize("task_id", [LEGACY_TASK_ID, _SLOT_ID])
+@pytest.mark.parametrize("cached", [True, False])
 async def test_restore_fails_a_task_whose_owner_was_removed_while_mindroom_was_down(
     tmp_path: Path,
     agent_may_write: bool,
     task_id: str,
+    cached: bool,
 ) -> None:
     """A restoring bot that may write schedule state fails a task whose owner is no longer configured."""
     config, runtime_paths, ids = config_and_ids(tmp_path)
@@ -530,6 +532,8 @@ async def test_restore_fails_a_task_whose_owner_was_removed_while_mindroom_was_d
         room.events["m.room.power_levels", ""]["content"]["events"][SCHEDULED_SLOT_EVENT_TYPE] = 100
     room._put(task_type, key, content, retired_id)
     client = room.client(ids["general"])
+    if not cached:
+        client.rooms.clear()
     bot = scheduling_bot(client, agent_name="general")
     runtime = fleet_runtime(runtime_paths, config, {"general": bot})
 

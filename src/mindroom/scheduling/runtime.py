@@ -392,11 +392,13 @@ class ScheduledTaskRuntime:
         The loan counts as that bot's operation in flight, so its stop waits for it within the stop's bound.
         A stopping bot is eligible only when it is the bot whose ``own`` client asks. Removal settlement can pass
         its batch's prepared steward as that client for one state write.
-        None is lent where no such bot runs.
+        With no cached steward, only the exact running bot supplying ``own`` may ask Matrix to authorize the write.
         """
         bots = {name: bot for name, bot in self.bots().items() if bot not in self._fenced or bot.client is own}
         running = (bot for bot in bots.values() if bot.running and bot.client is not None)
         bot = next(running, None) if room_id is None else room_steward(bots, room_id)
+        if bot is None and own is not None:
+            bot = next((candidate for candidate in running if candidate.client is own), None)
         if bot is None or bot.client is None:
             yield None
             return
@@ -538,19 +540,21 @@ class _TaskRunner:
         )
 
     async def _delivery_room_ready(self) -> bool:
-        """Request unsynced Sliding rooms before an encrypted trigger can use the owner's client."""
-        if self.runtime.config_provider().matrix_sync.mode != "sliding":
-            return True
+        """Wait for the sender's required room state, subscribing only for Sliding Sync."""
+        sliding = self.runtime.config_provider().matrix_sync.mode == "sliding"
         async with self.runtime.operation(self.owner) as (bot, client):
             try:
                 if self.room_id in client.rooms:
-                    if not await bot.awaiting_sliding_room_state(self.room_id):
+                    if not await bot.awaiting_room_state(self.room_id):
                         return True
+                elif not sliding:
+                    return True  # Keep Classic's existing absent-room HTTP delivery path.
                 else:
                     match await resolve_room_encryption_outcome(client, self.room_id, operation="scheduled_trigger"):
                         case False | MatrixDeliveryFailure(kind=MatrixDeliveryFailureKind.ENCRYPTION_GUARD):
                             return True  # Plaintext bypass or a definitive delivery error, not a sync wait.
-                await bot.ensure_sliding_room_subscription(self.room_id)
+                if sliding:
+                    await bot.ensure_sliding_room_subscription(self.room_id)
             except (TimeoutError, ClientError, nio.LocalProtocolError):
                 pass  # The existing due loop retries readiness without arming or sending.
         return False
@@ -701,23 +705,22 @@ class _TaskRunner:
         approval_state: ScheduledApprovalArmState = "none"
         try:
             while True:
-                while True:
-                    latest_task = await self._runnable_task()
-                    if not latest_task:
-                        with bound_log_context(**current_target.log_context):
-                            logger.info("One-time task is no longer pending, stopping", task_id=task_id)
+                latest_task = await self._runnable_task()
+                if not latest_task:
+                    with bound_log_context(**current_target.log_context):
+                        logger.info("One-time task is no longer pending, stopping", task_id=task_id)
+                    return
+
+                workflow = latest_task.workflow
+                current_target = MessageTarget.for_scheduled_task(workflow)
+                with bound_log_context(**current_target.log_context):
+                    execute_at = workflow.execute_at
+                    if not execute_at:
+                        logger.error("No execution time provided for one-time task", task_id=task_id)
                         return
 
-                    workflow = latest_task.workflow
-                    current_target = MessageTarget.for_scheduled_task(workflow)
-                    with bound_log_context(**current_target.log_context):
-                        execute_at = workflow.execute_at
-                        if not execute_at:
-                            logger.error("No execution time provided for one-time task", task_id=task_id)
-                            return
-
-                        if await self._wait_until_due(latest_task, execute_at):
-                            break
+                    if not await self._wait_until_due(latest_task, execute_at):
+                        continue
 
                 latest_pending_task = latest_task
                 with bound_log_context(**current_target.log_context):

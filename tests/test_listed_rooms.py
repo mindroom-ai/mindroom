@@ -6,7 +6,7 @@ import asyncio
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import nio
 import pytest
@@ -462,7 +462,24 @@ async def test_a_room_taken_out_of_the_config_that_is_still_listed_is_kept(tmp_p
     )
     bot.lifecycle.deps = replace(bot.lifecycle.deps, get_configured_rooms=lambda: [PARENT, OTHER_ROOM])
 
-    assert await bot.lifecycle.leave_unconfigured_rooms({ROOM}) == {ROOM}
+    checking, resume = asyncio.Event(), asyncio.Event()
+    retained = bot.lifecycle._retained_room_ids
+
+    async def read_retention() -> set[str]:
+        if not checking.is_set():
+            checking.set()
+            await resume.wait()
+        return await retained()
+
+    async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+        with patch.object(bot.lifecycle, "_retained_room_ids", side_effect=read_retention):
+            observing = group.create_task(bot.lifecycle.retains_joined_room(ROOM))
+            await checking.wait()
+            try:
+                assert await bot.lifecycle.leave_unconfigured_rooms({ROOM}) == {ROOM}
+            finally:
+                resume.set()
+            assert await observing
     await bot.lifecycle.join_configured_rooms()
     await bot.lifecycle.leave_unconfigured_rooms()
     await bot.settle()

@@ -91,7 +91,7 @@ async def recover_room(
             async with schedule_state_address_lock(client, room_id, address):
                 with single_attempt_transport():
                     current = await read_schedule_event(client, room_id, address)
-                    if _same_event(source, current) and trusted_schedule_content(room_id, current, authors) is not None:
+                    if _same_trusted_source(room_id, source, current, authors):
                         await _write(client, room, address, {}, authors, runtime)
         except SchedulingError as error:
             logger.warning("scheduled_task_upgrade_blocked", room_id=room_id, task_id=old_id, error=str(error))
@@ -109,11 +109,17 @@ def _joined(room: nio.MatrixRoom, user_id: str) -> bool:
     return user_id in room.users and user_id not in room.invited_users
 
 
-def _same_event(expected: dict[str, object], current: dict[str, object] | None) -> bool:
+def _same_trusted_source(
+    room_id: str,
+    expected: dict[str, object],
+    current: dict[str, object] | None,
+    authors: frozenset[str],
+) -> bool:
     return (
         current is not None
         and isinstance(current.get("event_id"), str)
         and all(expected.get(key) == current.get(key) for key in ("event_id", "sender", "content"))
+        and trusted_schedule_content(room_id, current, authors) is not None
     )
 
 
@@ -171,9 +177,7 @@ async def _publish_legacy_slot(
     source, destination = (SCHEDULED_TASK_EVENT_TYPE, old_id), schedule_address(slot_id)
     async with schedule_state_address_lock(client, room_id, destination):
         current = await read_schedule_event(client, room_id, source)
-        source_current = (
-            _same_event(candidate, current) and trusted_schedule_content(room_id, current, authors) is not None
-        )
+        source_current = _same_trusted_source(room_id, candidate, current, authors)
         event = await read_schedule_event(client, room_id, destination)
         if event is None:
             if not source_current:
