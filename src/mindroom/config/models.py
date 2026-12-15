@@ -66,6 +66,7 @@ __all__ = [
     "TOOL_PRESETS",
     "BackgroundToolJobsConfig",
     "CoalescingConfig",
+    "CodexPaidOverflowConfig",
     "CompactionConfig",
     "CompactionOverrideConfig",
     "DebugConfig",
@@ -1139,6 +1140,13 @@ class ReasoningConfig(BaseModel):
         return f"levels: {', '.join(self.levels)}; default {self.default}"
 
 
+class CodexPaidOverflowConfig(BaseModel, extra="forbid"):
+    """Exact model aliases for paid routes after verified subscription exhaustion."""
+
+    openai: str
+    openrouter: str | None = None
+
+
 class ModelConfig(BaseModel):
     """Configuration for an AI model."""
 
@@ -1358,6 +1366,12 @@ class ModelConfig(BaseModel):
     def requires_included_usage(self) -> bool:
         """Whether this Codex model may send only when its included allowance is verified."""
         return (self.extra_kwargs or {}).get("require_included_usage") is True
+
+    @property
+    def codex_paid_overflow(self) -> CodexPaidOverflowConfig | None:
+        """The explicit paid-overflow destinations, if enabled for this model."""
+        raw = (self.extra_kwargs or {}).get("paid_overflow")
+        return CodexPaidOverflowConfig.model_validate(raw) if raw is not None else None
 
     def configured_destination(self) -> tuple[object, ...]:
         """Return the settings that identify this provider destination, excluding metadata and fallbacks."""

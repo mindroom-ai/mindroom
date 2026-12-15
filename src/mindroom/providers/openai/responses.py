@@ -52,6 +52,7 @@ from mindroom.providers.openai.errors import (
     provider_error,
     rejected_media,
     sdk_failures,
+    track_direct_openai_send,
 )
 from mindroom.providers.openai.replay_estimate import (
     responses_body_parts,
@@ -533,8 +534,10 @@ class ResponsesAdapter:
         accumulator: ResponsesStream,
         timer: TurnTimer,
         auth: CodexClientAuth | None,
+        request: ModelRequest,
     ) -> AsyncIterator[StreamEvent]:
-        sdk_stream = await client.responses.create(**with_large_fields_untyped(kwargs, ("input", "tools")))
+        with track_direct_openai_send(request):
+            sdk_stream = await client.responses.create(**with_large_fields_untyped(kwargs, ("input", "tools")))
         if self.wire.route == "codex":
             headers = getattr(getattr(sdk_stream, "response", None), "headers", None)
             if isinstance(headers, Mapping):
@@ -639,7 +642,7 @@ class ResponsesAdapter:
                 encrypted_owner=encrypted_owner,
             )
             await self._before_send(request, kwargs, client, auth)
-            events = self._streamed(client, kwargs, accumulator, timer, auth)
+            events = self._streamed(client, kwargs, accumulator, timer, auth, request)
             async with closing_async_stream(events):
                 async for event in events:
                     yield event

@@ -275,6 +275,7 @@ class ResponsesSettings(_WireSettings):
     codex_home: str | None = field(default=None, metadata=SECRET)
     connection: str | None = field(default=None, metadata=SECRET)
     require_included_usage: bool = False
+    paid_overflow: dict[str, str | None] | None = None
     prompt_cache_key: str | None = None
     session_id: str | None = None
     default_instructions: str | None = None
@@ -356,6 +357,7 @@ CODEX_FIELDS = RESPONSES_FIELDS - CODEX_REJECTED_FIELDS | {
     "codex_home",
     "connection",
     "require_included_usage",
+    "paid_overflow",
     "prompt_cache_key",
     "session_id",
     "default_instructions",

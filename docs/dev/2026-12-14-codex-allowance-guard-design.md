@@ -1,7 +1,8 @@
 # Included usage only for named Codex connections
 
 A named ChatGPT sign-in can opt out of new Codex sends when its included allowance runs out, without changing any billing settings.
-Every alias for that sign-in must agree, and a protected model cannot automatically switch to another route.
+Every alias for that sign-in must agree, and a protected model cannot use ordinary fallbacks.
+[Paid overflow](2026-12-15-codex-paid-overflow-design.md) is a separate opt-in and never changes the selected subscription.
 Admission requires a fresh ordinary-usage grant from the official usage endpoint using the exact login selected for that send, even for retries, tool follow-ups and compaction.
 This adds one read per attempt and stops protected sends during a usage-service outage; it cannot reserve allowance or prevent concurrent or in-flight requests from crossing the limit before reporting catches up.
 
