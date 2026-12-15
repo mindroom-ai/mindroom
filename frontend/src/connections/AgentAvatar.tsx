@@ -45,7 +45,7 @@ export function AgentAvatar({
   ) : (
     <span
       aria-hidden="true"
-      className={`flex size-9 shrink-0 items-center justify-center rounded-[28%] ${personalTone ?? "bg-secondary text-muted-foreground"} ${embedded ? "border border-border" : ""}`}
+      className={`flex size-9 shrink-0 items-center justify-center rounded-[28%] ${personalTone ?? "bg-secondary text-muted-foreground"} border border-border`}
     >
       {fallback}
     </span>
