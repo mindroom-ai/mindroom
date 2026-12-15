@@ -260,7 +260,7 @@ class AgentBot:
     last_sync_time: datetime | None
     _last_sync_monotonic: float | None
     _first_sync_done: bool
-    _kept_rooms_before_first_sync: frozenset[str]
+    _kept_rooms_pending_sync: set[str]
     _bot_ready_hooks_task: asyncio.Task[None] | None = None
     _sync_shutdown_budget: ShutdownBudget | None
     _deferred_stop_required: bool
@@ -328,7 +328,7 @@ class AgentBot:
         self.last_sync_time = None
         self._last_sync_monotonic = None
         self._first_sync_done = False
-        self._kept_rooms_before_first_sync = frozenset()
+        self._kept_rooms_pending_sync = set()
         self._orchestrator_ready_handled = False
         # The Matrix device this bot sends as, captured at login rather than
         # read off the client per send. A transaction ID only deduplicates
@@ -1377,7 +1377,7 @@ class AgentBot:
                 target_membership=target_membership,
                 read_position=self.journal_principal().ingestion_membership_position,
                 admission_progress=self._ingestion_admission_progress,
-                subscribe_awaited_rooms=lambda: subscribe_sliding_rooms(session, self.config, self.rooms),
+                subscribe_awaited_rooms=lambda: self._refresh_sliding_subscriptions(session),
                 is_authorized=is_authorized,
                 on_http_error=on_http_error,
             )
@@ -1770,9 +1770,10 @@ class AgentBot:
             if (
                 joined
                 and admission.source is DepartureSource.REPORTED
-                and (self.first_sync_complete or room_id in self._kept_rooms_before_first_sync)
+                and (self.first_sync_complete or room_id in self._kept_rooms_pending_sync)
             ):
                 self.orchestrator.scheduled_tasks.queue_room_recovery(self, {room_id}, epoch=position.membership_epoch)
+        self._kept_rooms_pending_sync.discard(room_id)
         if not joined and admission.previous_membership == "join":
             await self._reply_runtime.departed(room_id)
             if (runtime := get_background_runtime(self.runtime_paths)) is not None:
@@ -1785,12 +1786,11 @@ class AgentBot:
         """Join the rooms this entity belongs in and leave the ones it no longer does."""
         remaining = await self._room_lifecycle.join_configured_rooms()
         kept = await self._room_lifecycle.leave_unconfigured_rooms(remaining)
-        if not self.first_sync_complete:
-            # The first frame can admit a rejoin of a kept room whose journal still says leave at setup.
-            self._kept_rooms_before_first_sync = frozenset(kept)
+        # Keep cleanup-confirmed rooms until observed, including rejoins outside Sliding's discovery list.
+        self._kept_rooms_pending_sync = kept.copy()
         self.orchestrator.scheduled_tasks.queue_room_recovery(self, kept)
         if self._ingestion_session is not None:
-            await subscribe_sliding_rooms(self._ingestion_session, self.config, self.rooms)
+            await self._refresh_sliding_subscriptions(self._ingestion_session)
 
     async def has_initial_room_state(self, room_id: str) -> bool:
         """Check the sending session's room readiness without waiting for a future sync."""
@@ -1811,7 +1811,12 @@ class AgentBot:
             or self.matrix_session_poisoned
         ):
             return
-        await subscribe_sliding_rooms(session, self.config, (*self.rooms, room_id))
+        await self._refresh_sliding_subscriptions(session, room_id)
+
+    async def _refresh_sliding_subscriptions(self, session: DurableSync, *additional_rooms: str) -> None:
+        if self.config.matrix_sync.mode == "sliding":
+            unobserved = self._kept_rooms_pending_sync.difference(session.client.rooms)
+            await subscribe_sliding_rooms(session, self.config, (*self.rooms, *additional_rooms, *unobserved))
 
     async def _register_call_manager_callbacks(self, client: nio.AsyncClient) -> None:
         """Build the optional call manager and wire its Matrix callbacks."""
@@ -1888,9 +1893,8 @@ class AgentBot:
         client = self.client
         if client is not None:
             await self._room_lifecycle.observe_trusted_sync_rooms(client.rooms)
+            self._kept_rooms_pending_sync.difference_update(client.rooms)
         self._first_sync_done = self._first_sync_done or receipt_new
-        if first_sync_response:
-            self._kept_rooms_before_first_sync = frozenset()
         await self._run_sync_response_side_effects(
             receipt_new=receipt_new,
             first_sync_response=first_sync_response,
@@ -2134,7 +2138,7 @@ class AgentBot:
         self.last_sync_time = None
         self._last_sync_monotonic = None
         self._first_sync_done = False
-        self._kept_rooms_before_first_sync = frozenset()
+        self._kept_rooms_pending_sync = set()
         self._orchestrator_ready_handled = False
         clear_matrix_sync_state(self.agent_name)
         await self._emit_agent_lifecycle_event(EVENT_AGENT_STOPPED, stop_reason=shutdown_intent.stop_reason)

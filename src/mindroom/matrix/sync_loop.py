@@ -47,13 +47,12 @@ async def probe_initial_room_state(session: DurableSync, room_id: str) -> bool |
             ready = await session.wait_for_room_ready(room_id)
     except TimeoutError:
         return None
-    # Pinned nio can send to a known encrypted rejoin before the Sliding frame that establishes its
+    # Pinned nio can send to a known encrypted rejoin before the sync frame that establishes its
     # receive baseline. Use nio's existing baseline, the same one it uses to classify history.
     if (
         ready
         and (room := session.client.rooms.get(room_id)) is not None
         and room.encrypted
-        and session.config.sliding is not None
         and session._metadata.get(room_id, {}).get("baseline") is not True
     ):
         return None

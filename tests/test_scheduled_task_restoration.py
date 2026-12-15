@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
@@ -56,7 +57,7 @@ from tests.support.turn_deps import install_runtime_journal_support
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
-    from typing import Any
+    from typing import Any, Literal
 
     from mindroom.bot import AgentBot
 
@@ -166,6 +167,28 @@ async def native_bot(tmp_path: Path) -> AsyncIterator[AgentBot]:
         await runtime._workflow_runtime.close_store()
         if runtime._open_journal is not None:
             await runtime._open_journal.close()
+
+
+@asynccontextmanager
+async def _owned_schedule_source(bot: AgentBot, store_path: Path) -> AsyncIterator[DurableSync]:
+    principal = bot.journal_principal()
+    consumer = await principal.load_or_create_ingestion_consumer(new_generation=uuid4())
+    client = nio.AsyncClient("https://localhost", bot.agent_user.user_id, device_id="DEVICE")
+    client.restore_login(bot.agent_user.user_id, "DEVICE", "token")
+    session = open_durable_sync(
+        client,
+        consumer_id=consumer.generation,
+        store_path=store_path,
+        config=DurableSyncConfig(sliding=SlidingSyncConfig() if bot.config.matrix_sync.mode == "sliding" else None),
+    )
+    bot.client, bot._ingestion_session = client, session
+    skip_crypto_maintenance(session)
+    try:
+        await principal.bind_ingestion_stream(generation=consumer.generation, stream_id=session.stream_id)
+        yield session
+    finally:
+        await session.close()
+        await client.close()
 
 
 def _joined_member(*, direct: bool = False) -> dict[str, object]:
@@ -324,6 +347,107 @@ async def test_first_frame_rejoin_recovers_only_positively_kept_native_reminder(
     assert runtime._runners[NATIVE_SLOT_ID][0].room_id == kept
 
 
+def _serve_retained_rejoin(
+    session: DurableSync,
+    kept: str,
+    excluded: str,
+    requests: asyncio.Queue[set[str]],
+    release: asyncio.Event,
+) -> None:
+    """Advertise an uncached DM in inventory but reveal its rejoin only through an explicit subscription."""
+    client = session.client
+    client.joined_rooms = AsyncMock(return_value=nio.JoinedRoomsResponse([kept, excluded]))
+    client.list_direct_rooms = AsyncMock(return_value=nio.DirectRoomsErrorResponse("No m.direct", "M_NOT_FOUND"))
+    serve_room_schedule_state(
+        client,
+        kept,
+        [_joined_member(direct=True), _native_reminder(kept, client.user_id)],
+        sender=client.user_id,
+    )
+    own_join = _joined_member() | {"state_key": client.user_id, "sender": client.user_id, "event_id": "$dm_rejoin"}
+
+    first = True
+
+    async def request(_method: str, path: str, body: str | None = None, **_kwargs: object) -> bytes:
+        nonlocal first
+        assert "/sync" in path
+        if "pos=rejoin" in path:
+            await asyncio.Event().wait()
+        subscriptions = set(json.loads(body or "{}").get("room_subscriptions", {}))
+        requests.put_nowait(subscriptions)
+        if first:
+            first = False
+            return b'{"pos":"empty"}'
+        await release.wait()
+        assert kept in subscriptions
+        return json.dumps(
+            {"pos": "rejoin", "rooms": {kept: {"initial": True, "required_state": [own_join]}}},
+        ).encode()
+
+    session._transport.request = request
+
+
+@pytest.mark.asyncio
+async def test_retained_rejoin_outside_sliding_discovery_recovers_after_restart(
+    native_bot: AgentBot,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A kept DM must still be subscribed after an unrelated frame and subscription refresh."""
+    bot = native_bot
+    bot._first_sync_done = False
+    bot.config.matrix_sync = MatrixSyncConfig(mode="sliding")
+    principal = bot.journal_principal()
+    kept, other = "!uncached-dm:localhost", "!other:localhost"
+    store = tmp_path / "retained-source"
+    async with _owned_schedule_source(bot, store) as previous:
+        previous._transport.request = AsyncMock(return_value=b"{}")
+        assert await previous.change_membership(
+            operation_id=uuid4(),
+            room_id=kept,
+            previous_membership="leave",
+            previous_epoch=0,
+            current_membership="leave",
+        )
+        assert await _consume_one_ingestion_batch(previous, principal, account_id=previous.client.user_id) is not None
+
+    requests: asyncio.Queue[set[str]] = asyncio.Queue()
+    frames: asyncio.Queue[None] = asyncio.Queue()
+    release = asyncio.Event()
+    effects = AsyncMock(side_effect=lambda **_kwargs: frames.put_nowait(None))
+    monkeypatch.setattr(bot, "_run_sync_response_side_effects", effects)
+    async with _owned_schedule_source(bot, store) as session:
+        client = session.client
+        assert await principal.ingestion_membership_position(kept) == RoomMembershipPosition("leave", 0)
+        assert not client.rooms
+        excluded = "!unconfirmed:localhost"
+        bot._room_lifecycle.deps = replace(
+            bot._room_lifecycle.deps, get_cleanup_exclusions=AsyncMock(return_value={excluded}),
+        )
+        _serve_retained_rejoin(session, kept, excluded, requests, release)
+        runtime = bot.orchestrator.scheduled_tasks
+        async with asyncio.timeout(5):
+            await bot.ensure_rooms()
+            assert await wait_for_background_tasks(timeout=1, owner=bot._runtime_view)
+            assert not runtime._runners  # A stale leave cannot authorize restoration before sync.
+            sync = asyncio.create_task(bot.sync_forever())
+            try:
+                assert await requests.get() == {kept}
+                await frames.get()
+                await bot.ensure_sliding_room_subscription(other)
+                while other not in (subscriptions := await requests.get()):
+                    assert kept in subscriptions
+                assert subscriptions == {kept, other}
+                release.set()
+                await frames.get()
+                assert await wait_for_background_tasks(timeout=1, owner=bot._runtime_view)
+                assert runtime._runners[NATIVE_SLOT_ID][0].room_id == kept
+            finally:
+                sync.cancel()
+                await asyncio.gather(sync, return_exceptions=True)
+                await runtime.stop()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("interruption", ["shutdown", "new_epoch", "leave_during_read"])
 async def test_reported_join_recovery_is_detached_and_epoch_bound(native_bot: AgentBot, interruption: str) -> None:
@@ -443,25 +567,30 @@ async def _rejoin_known_encrypted_room(
     subscribed: asyncio.Event,
     release: asyncio.Event,
 ) -> None:
-    """Run nio's local rejoin against a server holding back the room's first Sliding frame."""
+    """Run nio's local rejoin against a server holding back the room's first frame."""
     client = session.client
     client.encrypted_rooms.add(room_id)  # nio remembers rooms whose encryption it has already seen.
     own_join = _joined_member() | {"state_key": client.user_id, "sender": client.user_id, "event_id": "$own_rejoin"}
-    frame = json.dumps({"pos": "initial", "rooms": {room_id: {"initial": True, "required_state": [own_join]}}}).encode()
+    sliding = session.config.sliding is not None
+    frame = json.dumps(
+        {"pos": "initial", "rooms": {room_id: {"initial": True, "required_state": [own_join]}}}
+        if sliding
+        else {"next_batch": "initial", "rooms": {"join": {room_id: {"state": {"events": [own_join]}}}}},
+    ).encode()
 
     async def request(_method: str, path: str, body: str | None = None, **_kwargs: object) -> bytes:
         if "/join/" in path:
             return b"{}"
         assert "/sync" in path
-        if room_id not in json.loads(body or "{}").get("room_subscriptions", {}):
-            await release.wait()  # This long poll is cancelled when the room subscription is added.
-            return b'{"pos":"unsubscribed"}'
-        subscribed.set()
+        if sliding:
+            if room_id not in json.loads(body or "{}").get("room_subscriptions", {}):
+                await release.wait()  # This long poll is cancelled when the room subscription is added.
+                return b'{"pos":"unsubscribed"}'
+            subscribed.set()
         await release.wait()
         return frame
 
     session._transport.request = request
-    skip_crypto_maintenance(session)
 
     assert await session.change_membership(
         operation_id=uuid4(),
@@ -476,26 +605,33 @@ async def _rejoin_known_encrypted_room(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["sliding", "classic"])
 async def test_due_native_reminder_waits_for_encrypted_rejoin_frame(
     native_bot: AgentBot,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    mode: Literal["sliding", "classic"],
 ) -> None:
     """A known-encrypted join can already send, but a trigger sent before its first room frame becomes history."""
     bot = native_bot
-    bot.config.matrix_sync = MatrixSyncConfig(mode="sliding")
-    client = nio.AsyncClient("https://localhost", bot.agent_user.user_id, device_id="DEVICE")
-    client.restore_login(bot.agent_user.user_id, "DEVICE", "token")
-    bot.client = client
+    bot.config.matrix_sync = MatrixSyncConfig(mode=mode)
+    async with _owned_schedule_source(bot, tmp_path / "encrypted-rejoin") as session:
+        await _exercise_encrypted_rejoin(bot, session, monkeypatch)
+
+
+async def _exercise_encrypted_rejoin(bot: AgentBot, session: DurableSync, monkeypatch: pytest.MonkeyPatch) -> None:
+    client = session.client
     room_id = "!encrypted-rejoin:localhost"
-    session = open_durable_sync(
-        client,
-        consumer_id=uuid4(),
-        store_path=tmp_path / "encrypted-rejoin",
-        config=DurableSyncConfig(sliding=SlidingSyncConfig()),
-    )
-    bot._ingestion_session = session
     attempted, release = asyncio.Event(), asyncio.Event()
+    probe = bot.has_initial_room_state
+
+    async def observe_probe(room_id: str) -> bool:
+        ready = await probe(room_id)
+        if not ready and session.config.sliding is None:
+            attempted.set()  # Classic has no subscription request marking the wait.
+        return ready
+
+    monkeypatch.setattr(bot, "has_initial_room_state", observe_probe)
     monkeypatch.setattr(scheduling_runtime, "_TASK_STATE_POLL_INTERVAL_SECONDS", 0.001)
     slot = _native_reminder(room_id, client.user_id, execute_at=datetime.now(UTC), pre_approved_call=True)
     serve_room_schedule_state(client, room_id, [slot, _joined_member()], sender=client.user_id)
@@ -535,8 +671,6 @@ async def test_due_native_reminder_waits_for_encrypted_rejoin_frame(
                 await asyncio.gather(source, return_exceptions=True)
     finally:
         await runtime.stop()
-        await session.close()
-        await client.close()
 
 
 def _serve_due_slot(
