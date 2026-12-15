@@ -17,11 +17,17 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 import nio
+from aiohttp import ClientError
 
 from mindroom.approval import manager as approval_manager
 from mindroom.entity_resolution import entity_identity_registry, persisted_bot_user_ids
 from mindroom.failure_text import failure_text
 from mindroom.logging_config import bound_log_context, get_logger
+from mindroom.matrix.client_delivery import (
+    MatrixDeliveryFailure,
+    MatrixDeliveryFailureKind,
+    resolve_room_encryption_outcome,
+)
 from mindroom.matrix_content_keys import SCHEDULED_SLOT_EVENT_TYPE, SCHEDULED_TASK_EVENT_TYPES
 from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.message_target import MessageTarget
@@ -531,6 +537,22 @@ class _TaskRunner:
             cron_timezone=scheduled_cron_timezone(workflow),
         )
 
+    async def _delivery_room_ready(self) -> bool:
+        """Request unsynced Sliding rooms before an encrypted trigger can use the owner's client."""
+        if self.runtime.config_provider().matrix_sync.mode != "sliding":
+            return True
+        async with self.runtime.operation(self.owner) as (bot, client):
+            if self.room_id in client.rooms:
+                return True
+            try:
+                match await resolve_room_encryption_outcome(client, self.room_id, operation="scheduled_trigger"):
+                    case False | MatrixDeliveryFailure(kind=MatrixDeliveryFailureKind.ENCRYPTION_GUARD):
+                        return True  # Plaintext bypass or a definitive delivery error, not a sync wait.
+                await bot.ensure_sliding_room_subscription(self.room_id)
+            except (TimeoutError, ClientError, nio.LocalProtocolError):
+                pass  # The existing due loop retries readiness without arming or sending.
+        return False
+
     async def _execute(
         self,
         task: ScheduledTaskRecord,
@@ -605,6 +627,7 @@ class _TaskRunner:
         replans from the edited workflow and a cancellation ends the runner.
         """
         task_id = self.task_id
+        poll_interval = _TASK_STATE_POLL_INTERVAL_SECONDS
         current_target = MessageTarget.for_scheduled_task(workflow)
         try:
             while True:
@@ -625,16 +648,16 @@ class _TaskRunner:
                     try:
                         occurrence = await self._plan_occurrence(latest_task, cron_string)
                     except RecurringCheckpointUnavailableError:
-                        await asyncio.sleep(_TASK_STATE_POLL_INTERVAL_SECONDS)
+                        await asyncio.sleep(poll_interval)
                         continue
                     delay = (occurrence.checkpoint.next_run_at - datetime.now(UTC)).total_seconds()
-                    if delay > 0:
-                        await asyncio.sleep(min(delay, _TASK_STATE_POLL_INTERVAL_SECONDS))
+                    if delay > 0 or not await self._delivery_room_ready():
+                        await asyncio.sleep(min(delay, poll_interval) if delay > 0 else poll_interval)
                         continue
 
                     outcome = await self._execute(latest_task, occurrence)
                     if outcome.status in {"retry", "held"}:
-                        await asyncio.sleep(_TASK_STATE_POLL_INTERVAL_SECONDS)
+                        await asyncio.sleep(poll_interval)
                         continue
                     await complete_recurring_occurrence(
                         occurrence,
@@ -680,7 +703,9 @@ class _TaskRunner:
 
                         delay = (execute_at - datetime.now(UTC)).total_seconds()
                         if delay <= 0:
-                            break
+                            if await self._delivery_room_ready():
+                                break
+                            delay = _TASK_STATE_POLL_INTERVAL_SECONDS
                         await asyncio.sleep(min(delay, _TASK_STATE_POLL_INTERVAL_SECONDS))
 
                 latest_pending_task = latest_task

@@ -10132,6 +10132,7 @@ depends_on = [
     "mindroom.scheduling.legacy_upgrade",
     "mindroom.approval.manager",
     "mindroom.matrix_content_keys",
+    "mindroom.matrix.client_delivery",
     "mindroom.entity_resolution",
     "mindroom.failure_text",
     "mindroom.room_steward",

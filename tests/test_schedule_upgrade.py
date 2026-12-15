@@ -13,6 +13,7 @@ import nio
 import pytest
 from aiohttp import ClientResponse
 
+from mindroom.config.matrix import MatrixSyncConfig
 from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix_content_keys import (
     SCHEDULED_SLOT_EVENT_TYPE,
@@ -20,6 +21,8 @@ from mindroom.matrix_content_keys import (
     SCHEDULED_TASK_EVENT_TYPES,
 )
 from mindroom.message_target import MessageTarget
+from mindroom.scheduling import executor as scheduling_executor
+from mindroom.scheduling import runtime as scheduling_runtime
 from mindroom.scheduling.errors import ScheduledTaskNotFoundError, SchedulingError
 from mindroom.scheduling.recurring_schedule import plan_recurring_occurrence, prepare_recurring_delivery
 from mindroom.scheduling.slots import migrated_slot_id, new_slot_task_id, schedule_address
@@ -53,6 +56,8 @@ from tests.scheduling_helpers import (
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from mindroom.scheduling.recurring_schedule import RecurringOccurrence
 
 
 @pytest.mark.asyncio
@@ -661,6 +666,129 @@ async def test_early_owner_restore_can_finish_through_a_stewards_later_join(tmp_
     assert runtime._runners[slot_id][0].owner == "general"
     assert room.task(slot_id)["sender"] == ids["helper"]
     await runtime.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("encrypted", "recurring"), [(True, False), (False, False), (True, True)])
+async def test_upgraded_schedule_waits_for_its_sending_owners_encrypted_sliding_room(  # noqa: C901, PLR0915
+    tmp_path: Path,
+    encrypted: bool,
+    recurring: bool,
+) -> None:
+    """The steward's cached state cannot send for the actual owner; proven plaintext still bypasses the cache."""
+    config, paths, ids = config_and_ids(tmp_path, "general", "helper")
+    config.matrix_sync = MatrixSyncConfig(mode="sliding")
+    config.scheduler_catch_up_grace_seconds = 3600
+    room = SharedRoom({ids["general"]: 50, ids["helper"]: 100})
+    client, steward_client = room.client(ids["general"]), room.client(ids["helper"])
+    client.rooms.clear()
+    client.olm = Mock()
+    owner = scheduling_bot(client, agent_name="general")
+    steward = scheduling_bot(steward_client, agent_name="helper")
+    owner.retains_joined_room.return_value = True
+    runtime = fleet_runtime(paths, config, {"general": owner, "helper": steward})
+    if encrypted:
+        steward_client.rooms[ROOM_ID].encrypted = True
+        room._put("m.room.encryption", "", {"algorithm": "m.megolm.v1.aes-sha2"}, ids["helper"])
+    workflow = make_workflow().model_copy(
+        update={"pre_approved_call": not recurring, "thread_id": None, "new_thread": True},
+    )
+    if recurring:
+        workflow = workflow.model_copy(
+            update={"schedule_type": "cron", "execute_at": None, "cron_schedule": CronSchedule()},
+        )
+        await plan_recurring_occurrence(
+            paths,
+            homeserver=client.homeserver,
+            sender=client.user_id,
+            room_id=ROOM_ID,
+            task_id=LEGACY_TASK_ID,
+            workflow_json=workflow.model_dump_json(),
+            cron="* * * * *",
+            now=datetime.now(UTC) - timedelta(minutes=2),
+            grace_seconds=3600,
+        )
+    room._put(SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID, {"workflow": workflow.model_dump_json()}, ids["general"])
+    activity, subscribed, settled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def subscribe(room_id: str) -> None:
+        assert room_id == ROOM_ID
+        activity.set()
+        if owner.ensure_sliding_room_subscription.await_count == 1:
+            msg = "subscription transport unavailable"
+            raise TimeoutError(msg)
+        subscribed.set()
+
+    async def send(
+        sending_client: nio.AsyncClient,
+        room_id: str,
+        _content: object,
+        *,
+        cache_bypass: bool,
+        **_kwargs: object,
+    ) -> nio.RoomSendResponse | None:
+        activity.set()
+        assert sending_client is client
+        if room_id not in client.rooms and not cache_bypass:
+            return None  # nio cannot encrypt for an unobserved room.
+        assert cache_bypass is not encrypted
+        return nio.RoomSendResponse("$delivered", room_id)
+
+    complete = scheduling_runtime.complete_recurring_occurrence
+
+    async def checkpoint(occurrence: RecurringOccurrence, cron: str, now: datetime, *, cron_timezone: str) -> None:
+        await complete(occurrence, cron, now, cron_timezone=cron_timezone)
+        settled.set()
+
+    owner.ensure_sliding_room_subscription.side_effect = subscribe
+    try:
+        with (
+            patch("mindroom.scheduling.runtime._arm_scheduled_call", new=AsyncMock(return_value="armed")) as arm,
+            patch.object(
+                scheduling_executor,
+                "_prepare_scheduled_trigger",
+                wraps=scheduling_executor._prepare_scheduled_trigger,
+            ) as trigger,
+            patch.object(
+                scheduling_executor.client_delivery,
+                "_send_prepared_room_message",
+                new=AsyncMock(side_effect=send),
+            ) as wire,
+            patch.object(
+                scheduling_runtime,
+                "complete_recurring_occurrence",
+                new=AsyncMock(side_effect=checkpoint),
+            ) as advance,
+            patch.object(scheduling_runtime, "_TASK_STATE_POLL_INTERVAL_SECONDS", 0.05),
+        ):
+            assert await restore_schedules(runtime, steward, ROOM_ID) == 1
+            slot = migrated_slot_id(ROOM_ID, LEGACY_TASK_ID)
+            async with asyncio.timeout(4):
+                if encrypted:
+                    await activity.wait()
+                    owner.ensure_sliding_room_subscription.assert_awaited()
+                    assert room.task(slot)["content"]["status"] == "pending"
+                    arm.assert_not_awaited()
+                    trigger.assert_not_awaited()
+                    wire.assert_not_awaited()
+                    advance.assert_not_awaited()
+                    await subscribed.wait()
+                    client.rooms[ROOM_ID] = nio.MatrixRoom(ROOM_ID, client.user_id, encrypted=True)
+                else:
+                    owner.ensure_sliding_room_subscription.assert_not_awaited()
+                if recurring:
+                    await settled.wait()
+                    advance.assert_awaited_once()
+                else:
+                    if runner := runtime._runners.get(slot):
+                        await runner[1]
+                    assert room.task(slot)["content"]["status"] == "completed"
+                    arm.assert_awaited_once_with(LEGACY_TASK_ID, workflow, config)
+                wire.assert_awaited_once()
+                trigger.assert_awaited_once()
+                steward.ensure_sliding_room_subscription.assert_not_awaited()
+    finally:
+        await runtime.stop()
 
 
 @pytest.mark.asyncio
