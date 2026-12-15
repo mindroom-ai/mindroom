@@ -19977,7 +19977,9 @@ Without either, the portal sends the browser to the first web origin explicitly 
 Current web Chat only follows a server hint automatically if it exactly matches a configured or saved origin; otherwise select the correct server where offered.
 An older sign-in link without a server hint can still use one unambiguous room-discovered server when the homeserver binds tokens and there is no configured or saved server.
 HTTPS Chat can open an HTTP localhost portal in a separate window rather than signing in in the same tab.
-On a shared origin, upgrade Chat alongside MindRoom and route `/manage-connections/` to Chat, not the backend.
+On a shared origin, update web Chat first.
+Before updating MindRoom, verify that `/manage-connections/` opens in Chat on both navigation and reload and that `/connections` still reaches the standalone backend.
+If the browser is still running an older copy of Chat, reload Chat to get the update, then reopen the original report or portal link.
 Older split-origin Chat ignores the server hint and signs in automatically only when it finds one server.
 If two Connections tabs, on any of its pages, are signed in as different accounts, the older tab refuses further requests and asks the user to reload.
 
