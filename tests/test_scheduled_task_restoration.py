@@ -422,7 +422,8 @@ async def test_retained_rejoin_outside_sliding_discovery_recovers_after_restart(
         assert not client.rooms
         excluded = "!unconfirmed:localhost"
         bot._room_lifecycle.deps = replace(
-            bot._room_lifecycle.deps, get_cleanup_exclusions=AsyncMock(return_value={excluded}),
+            bot._room_lifecycle.deps,
+            get_cleanup_exclusions=AsyncMock(return_value={excluded}),
         )
         _serve_retained_rejoin(session, kept, excluded, requests, release)
         runtime = bot.orchestrator.scheduled_tasks
