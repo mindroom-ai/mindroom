@@ -44,6 +44,9 @@ from mindroom.run_metadata_keys import (
     GOAL_START_INVOCATION_METADATA_KEY,
     MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY,
     OWNER_RUN_METADATA_KEY,
+    PAUSED_COMPACTION_KEY,
+    PAUSED_HANDOFF_KEY,
+    PAUSED_TOOL_NOTICES_KEY,
     PRIOR_USAGE_RUN_METADATA_KEY,
 )
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -537,6 +540,9 @@ def test_build_summary_input_normal_run_omits_empty_filtered_metadata() -> None:
     run.metadata = {
         MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY: {"$request": "x" * 1_000},
         "model_params": {"temperature": 0.2},
+        PAUSED_COMPACTION_KEY: True,
+        PAUSED_HANDOFF_KEY: True,
+        PAUSED_TOOL_NOTICES_KEY: {"result": "The sample review finished."},
     }
 
     summary_input, included_runs = build_summary_input(

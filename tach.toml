@@ -5483,7 +5483,13 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.history.compaction_status"
-depends_on = ["mindroom.history.types", "mindroom.history.unread_tool_results", "mindroom.hooks.enrichment", "mindroom.llm"]
+depends_on = [
+    "mindroom.history.types",
+    "mindroom.history.unread_tool_results",
+    "mindroom.hooks.enrichment",
+    "mindroom.llm",
+    "mindroom.run_metadata_keys",
+]
 visibility = ["mindroom.loop_hooks", "mindroom.history.mid_turn_compaction"]
 
 [[modules]]

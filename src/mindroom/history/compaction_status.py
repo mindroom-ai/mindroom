@@ -9,9 +9,10 @@ from mindroom.history.unread_tool_results import tool_results_handoff
 from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.llm.messages import COMPACTION_STATUS_KEY, is_compaction_status_message, stable_serialize
 from mindroom.llm.runs import TeamRunRecord
+from mindroom.run_metadata_keys import PAUSED_COMPACTION_KEY, PAUSED_HANDOFF_KEY, PAUSED_TOOL_NOTICES_KEY
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Sequence
+    from collections.abc import Collection, Iterator, Sequence
 
     from mindroom.agent_loop.spec import RunContext
     from mindroom.llm.messages import Message
@@ -21,13 +22,11 @@ __all__ = [
     "carry_live_compaction_request",
     "reconcile_orphaned_compaction_results",
     "report_compaction_status",
+    "restore_paused_tool_notices",
     "settle_compaction_at_loop_end",
     "take_paused_handoff_marker",
 ]
 
-# An owner has one coalesced request in its scope, even if no direct tool result names it.
-_PAUSED_COMPACTION_KEY = "mindroom_pending_compaction"
-_PAUSED_HANDOFF_KEY = "mindroom_paused_after_tool_results_handoff"
 _PAUSE_SKIP = "Mid-turn compaction skipped: the run paused before compaction could run."
 _END_SKIP = "Mid-turn compaction skipped: the run ended before compaction could run."
 _INTERRUPTED_SKIP = "Mid-turn compaction skipped: the run was interrupted before compaction could finish."
@@ -118,7 +117,7 @@ def report_compaction_status(
 def carry_live_compaction_request(record: AnyRunRecord, run: RunContext, *, resuming: bool) -> None:
     """Only a same-turn resume still has its fold in memory, so it need not report losing it."""
     if resuming and run.compaction_requests and record.metadata is not None:
-        record.metadata.pop(_PAUSED_COMPACTION_KEY, None)
+        record.metadata.pop(PAUSED_COMPACTION_KEY, None)
 
 
 def reconcile_orphaned_compaction_results(
@@ -134,7 +133,7 @@ def reconcile_orphaned_compaction_results(
     candidates = {call_id: message for call_id, message in trailing.items() if call_id not in active_call_ids}
     rewritten = _rewrite_results(record, candidates, _PAUSE_SKIP)
     lost_request = (record.metadata or {}).pop(
-        _PAUSED_COMPACTION_KEY,
+        PAUSED_COMPACTION_KEY,
         False,
     )
     if lost_request and not rewritten:
@@ -143,7 +142,45 @@ def reconcile_orphaned_compaction_results(
 
 def take_paused_handoff_marker(record: AnyRunRecord) -> bool:
     """Consume the marker that a paused request's transient prefix cannot be restored."""
-    return (record.metadata or {}).pop(_PAUSED_HANDOFF_KEY, False) is True
+    return (record.metadata or {}).pop(PAUSED_HANDOFF_KEY, False) is True
+
+
+def _unread_tool_messages(messages: Sequence[Message]) -> Iterator[Message]:
+    for message in reversed(messages):
+        if message.from_history:
+            continue
+        if message.role == "assistant":
+            break
+        if message.role == "tool" and not message.ephemeral:
+            yield message
+
+
+def restore_paused_tool_notices(messages: Sequence[Message], record: AnyRunRecord) -> None:
+    """Restore runtime suffix tracking without touching the already persisted message text."""
+    notices = (record.metadata or {}).pop(PAUSED_TOOL_NOTICES_KEY, None)
+    if not isinstance(notices, dict):
+        return
+    for message in _unread_tool_messages(messages):
+        saved = notices.get(message.id)
+        if not isinstance(saved, str) or not saved:
+            continue
+        current = message.appended_tool_notice
+        if not current:
+            message.appended_tool_notice = saved
+        elif current != saved and not current.startswith(f"{saved}\n\n"):
+            message.appended_tool_notice = f"{saved}\n\n{current}"
+
+
+def _save_paused_handoff_state(messages: Sequence[Message], record: AnyRunRecord) -> None:
+    # Another pause can arrive before a request hook restores the preceding one.
+    restore_paused_tool_notices(messages, record)
+    notices = {
+        message.id: notice for message in _unread_tool_messages(messages) if (notice := message.appended_tool_notice)
+    }
+    if notices:
+        record.metadata = {**(record.metadata or {}), PAUSED_TOOL_NOTICES_KEY: notices}
+    if tool_results_handoff(messages, consumed=True) is not None:
+        record.metadata = {**(record.metadata or {}), PAUSED_HANDOFF_KEY: True}
 
 
 def settle_compaction_at_loop_end(
@@ -156,8 +193,11 @@ def settle_compaction_at_loop_end(
     results_unsent: bool,
 ) -> None:
     """Remember a pending fold and lost prefix on a pause, or settle work the owner won't request again."""
-    if paused and tool_results_handoff(messages, consumed=True) is not None:
-        record.metadata = {**(record.metadata or {}), _PAUSED_HANDOFF_KEY: True}
+    if paused:
+        _save_paused_handoff_state(messages, record)
+    elif record.metadata is not None:
+        record.metadata.pop(PAUSED_TOOL_NOTICES_KEY, None)
+        record.metadata.pop(PAUSED_HANDOFF_KEY, None)
     team = isinstance(record, TeamRunRecord)
     scope = run.history_scope
     if scope is not None and scope.kind == "team" and not team:
@@ -171,7 +211,7 @@ def settle_compaction_at_loop_end(
     request = requests.get(scope) if requests is not None else None
     if paused:
         if request is not None:
-            record.metadata = {**(record.metadata or {}), _PAUSED_COMPACTION_KEY: True}
+            record.metadata = {**(record.metadata or {}), PAUSED_COMPACTION_KEY: True}
         return
     if request is not None and request.results_sent:
         results_unsent = False

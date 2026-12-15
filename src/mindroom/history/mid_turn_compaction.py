@@ -32,6 +32,7 @@ from mindroom.history.compaction import (
 from mindroom.history.compaction_status import (
     reconcile_orphaned_compaction_results,
     report_compaction_status,
+    restore_paused_tool_notices,
     take_paused_handoff_marker,
 )
 from mindroom.history.context_gauge import ContextMeterTelemetry, context_gauge, should_size_meter
@@ -520,6 +521,7 @@ async def _prepare_request(  # noqa: C901, PLR0912, PLR0915 - fold lifecycle and
     )
 
     messages = state.messages
+    restore_paused_tool_notices(messages, state.record)
     live_request = state.request()
     repair_prefix = take_paused_handoff_marker(state.record) and _has_protected_prefix(compaction.model, live_request)
     if repair_prefix and policy is not None:
@@ -628,7 +630,7 @@ async def _prepare_request(  # noqa: C901, PLR0912, PLR0915 - fold lifecycle and
             size = await asyncio.to_thread(compaction._sizer.size, current_request)
             if size.tokens > plan.fit_limit_tokens:
                 candidate = replace(current_request, messages=tuple(without_handoff(current_request.messages, packet)))
-                size = await asyncio.to_thread(compaction._sizer.size, candidate)
+                size = await asyncio.to_thread(compaction._sizer.size_after_pruning, current_request, size, candidate)
                 if size.tokens <= plan.fit_limit_tokens:
                     messages[:] = without_handoff(messages, packet)
     return SendRequest()
@@ -1183,34 +1185,23 @@ def _fit_rewrite(
     limit = replay_limit
     if limit is None or (hard_limit is not None and hard_limit < limit):
         limit = hard_limit
-    if not scoped and limit is not None and limit != hard_limit:
-        stem = [*messages[: layout.leading], *layout.before_summary, summary, *layout.after_summary]
+    before, after = _place_handoff(messages, layout, summary, unread)
+    has_handoff = bool(unread.results or unread.media)
+    if not has_handoff or (not scoped and limit is not None and limit != hard_limit):
+        stem = [*before, *after]
         stem_tokens = size_request(stem)
         # Only the retained rewrite can justify exceeding replay, not the packet alone.
-        if stem_tokens > limit:
+        if not scoped and limit is not None and stem_tokens > limit:
             limit = hard_limit
-        if not (unread.results or unread.media):
+        if not has_handoff:
             return _Rewrite(stem, stem_tokens, limit)
-    rewritten, tokens = _size_rewrite(messages, layout, summary, unread, size_request, limit)
-    return _Rewrite(rewritten, tokens, limit)
-
-
-def _size_rewrite(
-    messages: Sequence[Message],
-    layout: _Layout,
-    summary: Message,
-    unread: UnreadToolResults,
-    size_request: Callable[[list[Message]], int],
-    target: int | None,
-) -> tuple[list[Message], int]:
-    """Size a complete rewrite with the best fitting handoff."""
-    before, after = _place_handoff(messages, layout, summary, unread)
 
     def size(handoff: list[Message]) -> tuple[list[Message], int]:
         rewritten = [*before, *handoff, *after]
         return rewritten, size_request(rewritten)
 
-    return unread.fit(size, target) if unread.results or unread.media else size([])
+    rewritten, tokens = unread.fit(size, limit)
+    return _Rewrite(rewritten, tokens, limit)
 
 
 def _place_handoff(

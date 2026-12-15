@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from html import escape
 from typing import TYPE_CHECKING
 
 from mindroom.history.tool_pruning import is_inline_prunable_tool_output, tool_output_recovery_receipt
@@ -104,10 +105,12 @@ class UnreadToolResults:
 
     def reservation(self, counter: TokenCounter) -> list[Message]:
         """Estimate the minimum packet without searching the provider's rendering for a fit."""
+
+        def record_tokens(record: dict[str, object]) -> int:
+            return count(counter, escape(stable_serialize(record), quote=False))
+
         chosen = [
-            compact
-            if count(counter, stable_serialize(compact)) < count(counter, stable_serialize(original))
-            else original
+            compact if record_tokens(compact) < record_tokens(original) else original
             for original, compact in zip(self._records(compact=False), self._records(compact=True), strict=True)
         ]
         return self._render(chosen, media=False)

@@ -41,6 +41,7 @@ from mindroom.llm.media import Image
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import CONTEXT_GAUGE_KEY, Message, is_compaction_status_message, is_context_gauge_message
 from mindroom.llm.provider import DeferredTools, ModelIdentity, ModelRequest, NativeCompactionReplay, TurnCompleted
+from mindroom.llm.request_identity import request_prefixes
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import Decoded, MessageMetrics, ProviderCall, RunMetrics, TokenCounts
 from mindroom.prompt_message_tags import render_msg_tag
@@ -303,6 +304,50 @@ async def test_handoff_eviction_only_removes_consumed_unprotected_packets_that_r
         assert sized == [tuple(messages), without_packet]
     else:
         assert sized == ([tuple(messages)] if case == "already-fits" else [])
+
+
+@pytest.mark.asyncio
+async def test_handoff_eviction_does_not_lose_the_reported_request_size(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Removing the packet invalidates the matching prefix but does not free all the reported tokens."""
+    config, paths = _small_window_config(tmp_path)
+    assert config.defaults.compaction is not None
+    config.defaults.compaction.enabled = False
+    model = ScriptedModel([], identity=ModelIdentity(id="test-model", provider="OpenAI"))
+    prompt = Message(role="user", content="Inspect the sample.")
+    packet = replace(
+        runtime_enrichment_message("untrusted_tool_results", "Sample result", event="notice"),
+        ephemeral=True,
+    )
+    reply = Message(role="assistant", content="Seen.", metrics=usage(4_000, 1))
+    original = ModelRequest(messages=(prompt, packet, reply))
+    reply.meta = replace(reply.meta, request_identity=request_prefixes(model, original)[2])
+    candidate = replace(original, messages=(prompt, reply))
+
+    def size(request: ModelRequest, *, start: int = 0) -> int:
+        return 10 if start else (400 if packet in request.messages else 200)
+
+    monkeypatch.setattr(model, "request_tokens", size)
+    sizer = RequestSizer(model, "openai")
+    before = sizer.size(original)
+    assert before.reported
+    local = sizer.size(candidate)
+    assert not local.reported
+    assert local.tokens < 3_500 < sizer.size_after_pruning(original, before, candidate).tokens
+
+    state = LoopState(
+        messages=list(original.messages),
+        offered=PreparedTools(functions={}),
+        tools=(),
+        run=context(),
+        record=RunRecord(run_id="sample"),
+        request_index=0,
+        request_template=EMPTY_REQUEST,
+    )
+    assert await _run_local_hook(config, paths, model)(state) == SendRequest()
+    assert state.messages == list(original.messages)
 
 
 def _responses_body(request: ModelRequest) -> dict[str, object]:

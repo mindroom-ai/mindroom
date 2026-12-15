@@ -4607,17 +4607,19 @@ async def test_scoped_summary_budget_rejection_before_rewrite_sends_oversized_or
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("payload", ['"' * 6, "<x>" * 3], ids=["json-escaped", "xml-escaped"])
 async def test_scoped_summary_reserves_the_provider_sized_recovery_packet(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     summary_calls: SummaryCalls,
+    payload: str,
 ) -> None:
     config, paths = _config(tmp_path)
     store = seeded_storage(config, paths)
 
     def sample() -> str:
-        """Return text shorter than the receipt before JSON escaping, but larger once serialized."""
-        return '"' * 6
+        """Return text shorter than the receipt before escaping, but larger once framed."""
+        return payload
 
     model = ScriptedModel(
         [calls(tool_call("sample", "example")), answer("Task complete")],

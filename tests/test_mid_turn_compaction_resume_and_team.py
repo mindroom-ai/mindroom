@@ -27,12 +27,14 @@ from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
+from mindroom.history.compaction_status import settle_compaction_at_loop_end
 from mindroom.history.replay import configured_replay_plan
 from mindroom.history.request_messages import TurnMessages, build_request, replayed_history
 from mindroom.history.storage import new_scope_session
 from mindroom.history.summary_call import SummaryBudgetExceededError
 from mindroom.history.summary_message import is_compaction_summary
 from mindroom.history.types import MID_TURN_COMPACTION_QUEUED_TEXT, CompactionOutcome
+from mindroom.history.unread_tool_results import tool_results_handoff
 from mindroom.llm.errors import ModelSafeguardRefusal
 from mindroom.llm.events import RunFinished
 from mindroom.llm.messages import Message, is_compaction_status_message
@@ -45,6 +47,7 @@ from mindroom.providers import registry
 from mindroom.providers.anthropic.wire import format_claude_messages
 from mindroom.providers.claude_wire_blocks import CLAUDE_BLOCKS_KEY
 from mindroom.response_turn import CompletedApprovalRun, ResponsePausedForApproval
+from mindroom.run_metadata_keys import PAUSED_TOOL_NOTICES_KEY
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.store import persist_to
@@ -91,6 +94,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.agent_loop.build import AgentBuild
+    from mindroom.agent_loop.model_loop import AfterToolBatchHook
     from mindroom.constants import RuntimePaths
     from mindroom.llm.events import RunEvent
     from mindroom.llm.provider import ModelRequest, StreamEvent
@@ -276,7 +280,12 @@ def _resumable(
     return _Resumable(build, config, paths, store, session, replays_history)
 
 
-async def _run_first_leg(agent: _Resumable, *, ctx: RunContext | None = None) -> RunRecord:
+async def _run_first_leg(
+    agent: _Resumable,
+    *,
+    ctx: RunContext | None = None,
+    after_tool_batch: AfterToolBatchHook | None = None,
+) -> RunRecord:
     """Run the first leg of a turn as a reply does and return its terminal record."""
     build = agent.build
     turn = TurnMessages(prompt=Message(role="user", content="Do the task"))
@@ -286,21 +295,24 @@ async def _run_first_leg(agent: _Resumable, *, ctx: RunContext | None = None) ->
         if agent.replays_history
         else ([], None)
     )
+    hooks = agent_loop_hooks(
+        build,
+        HookTurn(
+            config=agent.config,
+            runtime_paths=agent.runtime_paths,
+            model_name="default",
+            storage=RunStorage(store=agent.store, session=agent.session, scope=TEST_AGENT_SCOPE),
+            replay_plan=plan if agent.replays_history else None,
+            prompt_id=turn.prompt.id,
+        ),
+    )
+    if after_tool_batch is not None:
+        hooks = replace(hooks, after_tool_batch=(*hooks.after_tool_batch, after_tool_batch))
     events = run_agent(
         replace(build.spec, system_messages=prompt_for_turn(build)),
         build_request(summary=summary, history=history, turn=turn, media=MediaInputs()),
         ctx=ctx or RunContext(run_id=str(uuid4()), session=agent.session),
-        hooks=agent_loop_hooks(
-            build,
-            HookTurn(
-                config=agent.config,
-                runtime_paths=agent.runtime_paths,
-                model_name="default",
-                storage=RunStorage(store=agent.store, session=agent.session, scope=TEST_AGENT_SCOPE),
-                replay_plan=plan if agent.replays_history else None,
-                prompt_id=turn.prompt.id,
-            ),
-        ),
+        hooks=hooks,
         persist=persist_to(agent.store, agent.session),
         request_template=build.request_template,
     )
@@ -382,6 +394,68 @@ def _assert_compaction_result(record: RunRecord, expected: str) -> None:
     assert result.tool_name == execution.tool_name == "compact_context"
     assert result.content == execution.result == expected
     assert not execution.is_error
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("resume_probe", "summary_calls")
+@pytest.mark.parametrize("resume_from", ["live", "persisted", "paused-again"])
+async def test_approval_resume_preserves_appended_notice_in_compacted_tool_receipt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    resume_from: str,
+) -> None:
+    """A compacted result retains the runtime suffix even though the message codec excludes its tracking field."""
+    first_notice = "The sample review finished."
+    next_notice = "The sample is ready for inspection."
+
+    def oversized_probe(_self: _ResumeProbeToolkit) -> str:
+        """Return a sample too large for inline replay."""
+        return "sample " * 8_000
+
+    async def append_notice(_messages: list[Message], results: Sequence[Message]) -> None:
+        [result] = results
+        assert result.tool_call_id == "sample"
+        result.append_plain_tool_notice(first_notice)
+
+    monkeypatch.setattr(_ResumeProbeToolkit, "probe", oversized_probe)
+    model = ScriptedModel([calls(tool_call("probe", "sample"), tool_call("approve_me", "approval")), answer("Done")])
+
+    def size(request: ModelRequest, *, start: int = 0) -> int:
+        # Only the compact receipt, not the original result, fits the test route.
+        del start
+        if any(m.role == "tool" and m.tool_call_id == "sample" for m in request.messages):
+            return 4_100
+        if packet := tool_results_handoff(request.messages):
+            [sample] = [
+                entry for entry in unread_tool_results_data([packet])["results"] if entry["tool_call_id"] == "sample"
+            ]
+            if "content" in sample:
+                return 3_501
+        return 200
+
+    monkeypatch.setattr(model, "request_tokens", size)
+    agent = _resumable(tmp_path, monkeypatch, model)
+    paused = await _run_first_leg(agent, after_tool_batch=append_notice)
+    assert paused.status is RunStatus.paused
+    if resume_from != "live":
+        paused = RunRecord.from_dict(paused.to_dict())
+    [result] = [message for message in paused.messages if message.tool_call_id == "sample"]
+    assert result.appended_tool_notice == (first_notice if resume_from == "live" else None)
+    result.append_plain_tool_notice(next_notice)
+    if resume_from == "paused-again":
+        ctx = RunContext(run_id=paused.run_id, session=agent.session)
+        settle_compaction_at_loop_end(paused.messages, paused, ctx, paused=True, interrupted=False, results_unsent=True)
+        paused = RunRecord.from_dict(paused.to_dict())
+
+    record = await _resume(agent, paused)
+
+    assert record.status is RunStatus.completed
+    assert PAUSED_TOOL_NOTICES_KEY not in (record.metadata or {})
+    assert _summaries(model.requests[1].messages)
+    handoff = unread_tool_results_data(model.requests[1].messages)
+    [receipt] = [entry for entry in handoff["results"] if entry["tool_call_id"] == "sample"]
+    assert "content" not in receipt
+    assert receipt["appended_notice"] == f"{first_notice}\n\n{next_notice}"
 
 
 @pytest.mark.asyncio

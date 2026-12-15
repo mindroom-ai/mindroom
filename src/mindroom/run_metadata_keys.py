@@ -20,6 +20,9 @@ __all__ = [
     "MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY",
     "MINDROOM_HISTORY_METADATA_KEY",
     "OWNER_RUN_METADATA_KEY",
+    "PAUSED_COMPACTION_KEY",
+    "PAUSED_HANDOFF_KEY",
+    "PAUSED_TOOL_NOTICES_KEY",
     "PRIOR_USAGE_BY_RUN_METADATA_KEY",
     "PRIOR_USAGE_RUN_METADATA_KEY",
     "RECEIVED_DELEGATIONS_KEY",
@@ -55,6 +58,11 @@ DIRECT_CHILD_RUNS_KEY = "mindroom_direct_child_runs"
 LEGACY_COST_ID = "legacy"
 # The recovered runs a turn's replay continued, which its answer's message is linked to as well.
 CONTINUED_RUNS_METADATA_KEY = "mindroom_continued_runs"
+
+# Resume-only compaction state that crosses an approval pause in the stored run.
+PAUSED_COMPACTION_KEY = "mindroom_pending_compaction"
+PAUSED_HANDOFF_KEY = "mindroom_paused_after_tool_results_handoff"
+PAUSED_TOOL_NOTICES_KEY = "mindroom_paused_unread_tool_notices"
 
 MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY = "matrix_turn_discovery_event_ids"
 MATRIX_EVENT_ID_METADATA_KEY = "matrix_event_id"
