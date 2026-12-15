@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING
 import pytest
 
 from mindroom.agent_loop.tools import _NO_OUTPUT_TEXT
-from mindroom.history.compaction_status import restore_paused_tool_notices, settle_compaction_at_loop_end
 from mindroom.history.request_messages import build_resume_request
 from mindroom.history.types import HistoryScope
 from mindroom.llm.errors import ProviderError
@@ -22,7 +21,6 @@ from mindroom.llm.events import ToolCompleted, ToolStarted
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import TextDelta, TurnCompleted
 from mindroom.llm.runs import RunStatus, TeamRunRecord, ToolExecution
-from mindroom.run_metadata_keys import PAUSED_TOOL_NOTICES_KEY
 from mindroom.session_storage.agent_storage import create_state_storage
 from mindroom.session_storage.schema import TableNames
 from mindroom.teams import delegate_tools
@@ -756,60 +754,6 @@ async def test_a_collaborate_resume_routes_each_approval_to_the_member_that_wait
     assert record.tools[0].result == "Agent Writer: Writer: 42\n\nAgent Checker: Checker: 42"
     assert leader.requests[-1].messages[-1].content == record.tools[0].result
     assert record.requirements == []
-
-
-@pytest.mark.parametrize("new_notice", [None, "A second review finished."])
-async def test_a_delegation_answer_consumes_only_its_own_saved_notice(new_notice: str | None) -> None:
-    """An in-memory suffix is not repeated; a newer suffix follows the saved one and siblings keep theirs."""
-    notice = "The review finished."
-    sibling_notice = "The estimate is ready."
-    leader = scripted(
-        "leader-model",
-        calls(
-            tool_call("add", "sibling", a=1, b=2),
-            tool_call("delegate_task_to_member", "delegation", member_id="checker", task="Check it"),
-        ),
-        answer("All done."),
-    )
-    checker = scripted("checker-model", calls(tool_call("multiply", "check", a=6, b=7)), answer("Done."))
-    team = squad(leader, scripted("writer-model"), checker, leader_toolkits=(calculator(gate_multiply=False),))
-    ctx = run_context("r", SQUAD)
-    _, paused = await collect(start_team(team, prompt("Review the result."), ctx=ctx))
-    assert paused.status is RunStatus.paused
-    tools = {message.tool_call_id: message for message in paused.messages if message.role == "tool"}
-    delegation, sibling = tools["delegation"], tools["sibling"]
-    delegation.append_plain_tool_notice(notice)
-    sibling.append_plain_tool_notice(sibling_notice)
-    settle_compaction_at_loop_end(paused.messages, paused, ctx, paused=True, interrupted=False, results_unsent=True)
-    sibling.appended_tool_notice = None
-    if new_notice is not None:
-        delegation.appended_tool_notice = None  # Simulate the message codec, then a new notice on the resumed message.
-        delegation.append_plain_tool_notice(new_notice)
-
-    _, record = await collect(
-        resume_team(
-            team,
-            paused,
-            _resume_request(paused),
-            context=lambda run_id: run_context(run_id, SQUAD),
-            approved={("checker", "check"): approval("check", "multiply", {"a": 6, "b": 7}, agent="checker")},
-        ),
-    )
-
-    sent = leader.requests[-1].messages
-    [answered] = [message for message in sent if message.tool_call_id == "delegation"]
-    suffix = f"{notice}\n\n{new_notice}" if new_notice is not None else notice
-    assert answered.content == f"Done.\n\n{suffix}"
-    assert answered.appended_tool_notice == suffix
-    assert paused.metadata is not None
-    assert paused.metadata[PAUSED_TOOL_NOTICES_KEY] == {delegation.id: notice, sibling.id: sibling_notice}
-    assert record.metadata is not None
-    assert record.metadata[PAUSED_TOOL_NOTICES_KEY] == {sibling.id: sibling_notice}
-    # This low-level runner has no hooks; the production request hook does this for the sibling.
-    restore_paused_tool_notices(sent, record)
-    [restored] = [message for message in sent if message.tool_call_id == "sibling"]
-    assert restored.appended_tool_notice == sibling_notice
-    assert PAUSED_TOOL_NOTICES_KEY not in record.metadata
 
 
 @pytest.mark.parametrize("both_pause", [True, False], ids=["both-paused", "one-paused"])

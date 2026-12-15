@@ -35,7 +35,6 @@ from mindroom.tool_system.toolkits import adapt_toolkit
 from tests.delegation_helpers import registered_report_tool, turn_tool_context
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.fakes.summary_model import summary_model
-from tests.history_helpers import unread_tool_results_data
 from tests.scripted_agent_helpers import PROBE_TOOL, registered_probe_tools
 from tests.support.turn_mocks import install_model_providers
 from tests.test_background_subagent_behavior import _IDENTITY, _Conversation
@@ -125,7 +124,7 @@ async def test_steer_during_tool_batch_appends_after_results(tmp_path: Path, mon
 
 
 @pytest.mark.asyncio
-async def test_unread_steering_triggers_compaction_without_being_folded(  # noqa: PLR0915 - parent and child interleave
+async def test_unread_steering_triggers_compaction_without_being_folded(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -176,7 +175,7 @@ async def test_unread_steering_triggers_compaction_without_being_folded(  # noqa
         Message(role="assistant", tool_calls=[report_call]),
         Message(role="tool", content=tool_result, tool_name="write_report", tool_call_id="report"),
     )
-    summary_message, handoff, unread = compacted.messages[-3:]
+    unread = compacted.messages[-1]
     assert (
         model.request_tokens(replace(saw_older, messages=with_tool))
         <= budget
@@ -186,9 +185,7 @@ async def test_unread_steering_triggers_compaction_without_being_folded(  # noqa
     )
     assert (unread.role, unread.content) == ("user", f"[PARENT STEERING UPDATE from leader]\n{unread_steer}")
     assert model.request_tokens(compacted) <= budget
-    assert is_compaction_summary(summary_message)
-    [result] = unread_tool_results_data([handoff])["results"]
-    assert (result["tool_name"], result["tool_call_id"]) == ("write_report", "report")
+    assert is_compaction_summary(compacted.messages[-2])
     assert [
         message for message in compacted.messages if message.role == "tool" or is_parent_steering_message(message)
     ] == [unread]

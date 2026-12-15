@@ -35,14 +35,14 @@ from mindroom.tool_system.events import CollectedStreamPresentation, deserialize
 from mindroom.tool_system.output_files import ToolOutputFilePolicy
 from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.tool_function import ToolValue
-from mindroom.tool_system.toolkits import adapt_toolkit, configure_toolkit_functions
+from mindroom.tool_system.toolkits import adapt_toolkit
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.minimal_agent_fixtures import cli_window
 from tests.support.turn_inputs import live_turn_tools_for_test
 from tests.test_agent_tool_calls import _catalog, _toolkit
 
 
-async def _run(tmp_path, result, *, policy=None, capture_policy=None):  # noqa: C901
+async def _run(tmp_path, result, *, policy=None):  # noqa: C901
 
     hooks = []
 
@@ -73,10 +73,9 @@ async def _run(tmp_path, result, *, policy=None, capture_policy=None):  # noqa: 
         )
         return "shell done"
 
-    media = configure_toolkit_functions(Toolkit(name="media", tools=[produce]), output_files=capture_policy)
     catalog = await _catalog(
         tmp_path,
-        [_toolkit("shell", run_shell_command), adapt_toolkit(media)],
+        [_toolkit("shell", run_shell_command), _toolkit("media", produce)],
         middleware=(hook,),
     )
     catalog.authority = replace(catalog.runtime_context, storage_path=tmp_path / "storage")

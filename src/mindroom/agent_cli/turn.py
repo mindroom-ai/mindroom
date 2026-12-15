@@ -50,7 +50,6 @@ from mindroom.agent_cli.session import (
     TurnToolBridge,
 )
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION, bound_agent_cli_shell_env
-from mindroom.approval.tool_owners import check_prepared_catalog_authority
 from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.cancellation import current_task_is_process_shutdown, request_task_cancel, task_is_process_shutdown
 from mindroom.llm.events import ReportedCall, ToolCallOrigin, ToolCompleted, ToolStarted
@@ -287,27 +286,6 @@ class LiveTurnTools(TurnToolBridge):
     def gateway_only(self) -> bool:
         """Whether this owner's shell reaches CLI routes via the isolated gateway listener."""
         return self.shell_env is not None and self.shell_env.gateway_only
-
-    def can_call_through_bash(self, key: ToolKey, *, run_id: str) -> bool:
-        """Check the live attempt's prepared Bash route without admitting a call or stopping the run."""
-        catalog = self.catalog
-        if (
-            catalog.run.run_id != run_id
-            or self.shell_env is None
-            or self._revoked
-            or self._binding_retired
-            or self.control_calls
-            or not catalog.can_admit_calls(2)
-        ):
-            return False
-        for target in (ToolKey("shell", SHELL_FUNCTION), key):
-            if target not in catalog.prepared_keys(target.toolkit):
-                return False
-            try:
-                check_prepared_catalog_authority(catalog, key=target)
-            except PermissionError:
-                return False
-        return True
 
     def window_parent(self, window: str) -> str | None:
         """Return the logical parent call ID of an open window without exposing its secret."""

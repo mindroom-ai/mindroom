@@ -365,7 +365,6 @@ visibility = [
     "mindroom.response_turn",
     "mindroom.agent_cli.cli_shell_agent",
     "mindroom.agent_cli.cli_shell_window",
-    "mindroom.loop_hooks",
 ]
 
 [[interfaces]]
@@ -483,7 +482,6 @@ expose = [
 [[modules]]
 path = "mindroom.agent_cli.turn"
 depends_on = [
-    "mindroom.approval.tool_owners",
     "mindroom.tool_system.runtime_context",
     "mindroom.agent_cli.approval",
     "mindroom.agent_cli.delegation",
@@ -1839,7 +1837,6 @@ visibility = ["mindroom.ai", "mindroom.approval.execution", "mindroom.delegation
 path = "mindroom.loop_hooks"
 depends_on = [
     "mindroom.workflow_runs.peer_delivery",
-    "mindroom.agent_cli.lifetime",
     "mindroom.ai_policy",
     "mindroom.agent_loop",
     "mindroom.ai_runtime",
@@ -1860,7 +1857,6 @@ depends_on = [
     "mindroom.tool_jobs.consumption",
     "mindroom.tool_jobs.execution",
     "mindroom.tool_jobs.notices",
-    "mindroom.tool_system.tool_access",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.tool_hooks",
     "mindroom.usage.storage",
@@ -1901,7 +1897,6 @@ depends_on = [
     "mindroom.authorization",
 ]
 visibility = [
-    "mindroom.agent_cli.turn",
     "mindroom.workflow_runs.peer_delivery",
     "mindroom.custom_tools.code_mode",
     "mindroom.agent_cli.cli_approval_recovery",
@@ -5483,14 +5478,8 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.history.compaction_status"
-depends_on = [
-    "mindroom.history.types",
-    "mindroom.history.unread_tool_results",
-    "mindroom.hooks.enrichment",
-    "mindroom.llm",
-    "mindroom.run_metadata_keys",
-]
-visibility = ["mindroom.loop_hooks", "mindroom.history.mid_turn_compaction", "mindroom.teams.runtime"]
+depends_on = ["mindroom.history.types", "mindroom.hooks.enrichment", "mindroom.llm"]
+visibility = ["mindroom.loop_hooks", "mindroom.history.mid_turn_compaction"]
 
 [[modules]]
 path = "mindroom.history.manual"
@@ -5530,15 +5519,9 @@ visibility = [
     "mindroom.history.storage",
     "mindroom.execution_preparation",
     "mindroom.history.tool_output_lookup",
-    "mindroom.history.unread_tool_results",
     "mindroom.history.types",
     "mindroom.loop_hooks",
 ]
-
-[[modules]]
-path = "mindroom.history.unread_tool_results"
-depends_on = ["mindroom.history.tool_pruning", "mindroom.hooks.enrichment", "mindroom.llm", "mindroom.token_counting.counts"]
-visibility = ["mindroom.history.compaction_status", "mindroom.history.mid_turn_compaction"]
 
 [[modules]]
 path = "mindroom.history.request_messages"
@@ -7007,7 +6990,6 @@ visibility = ["mindroom.teams.runtime"]
 path = "mindroom.teams.runtime"
 depends_on = [
     "mindroom.agent_loop",
-    "mindroom.history.compaction_status",
     "mindroom.history.request_messages",
     "mindroom.history.tool_output_lookup",
     "mindroom.llm",
@@ -17749,7 +17731,6 @@ depends_on = [
     "mindroom.run_telemetry",
     "mindroom.history.message_content",
     "mindroom.history.tool_pruning",
-    "mindroom.history.unread_tool_results",
     "mindroom.history.compaction",
     "mindroom.history.conversation_text",
     "mindroom.agent_loop",
@@ -17762,13 +17743,11 @@ depends_on = [
     "mindroom.history.runtime",
     "mindroom.history.storage",
     "mindroom.history.summarizer",
-    "mindroom.history.summary_call",
     "mindroom.history.summary_fork",
     "mindroom.history.warm_frames",
     "mindroom.history.summary_message",
     "mindroom.history.types",
     "mindroom.llm",
-    "mindroom.providers.claude_wire_blocks",
     "mindroom.usage.storage",
     "mindroom.token_counting.counts",
     "mindroom.logging_config",

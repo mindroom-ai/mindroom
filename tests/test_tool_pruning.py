@@ -13,7 +13,6 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom.agent_cli.json_io import canonical_json
-from mindroom.agent_cli.protocol import ToolCallReceipt
 from mindroom.config.models import CompactionConfig
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.replay import prompt_visible_history, scope_visible_runs
@@ -31,10 +30,8 @@ from mindroom.history.tool_pruning import (
     select_cold_turn_prune_ids,
     select_mid_turn_tier1_prune_ids,
     select_pre_reply_tier1_prune_ids,
-    tool_output_recovery_receipt,
 )
 from mindroom.history.types import with_pruned_tool_outputs
-from mindroom.history.unread_tool_results import UnreadToolResults
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message, stable_serialize
 from mindroom.llm.prompt_cache import PromptCacheStatus
@@ -43,13 +40,7 @@ from mindroom.llm.request_identity import request_prefixes
 from mindroom.llm.runs import RunStatus
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.session_storage.agent_storage import create_session_storage
-from mindroom.shell.output import (
-    ShellOutputBuffer,
-    format_auto_background_message,
-    format_shell_completion,
-    format_shell_success,
-    format_shell_timeout,
-)
+from mindroom.shell.output import ShellOutputBuffer, format_auto_background_message, format_shell_completion
 from mindroom.tool_system.output_files import (
     ToolOutputFilePolicy,
     ToolOutputFileRequest,
@@ -65,7 +56,6 @@ from tests.history_helpers import (
     _session,
     stamp_request_identity,
     summary_tool_work,
-    unread_tool_results_data,
 )
 from tests.support.sessions import seed_session
 from tests.support.turn_mocks import install_model_providers
@@ -165,39 +155,21 @@ def test_unknown_projection_version_is_inert() -> None:
         _render_pruned_tool_output(raw, version=future_version)
 
 
-@pytest.mark.parametrize("encoding", ["json", "invocation-repr", "escaped-envelope-key"])
+@pytest.mark.parametrize("serialize", [json.dumps, str], ids=["json", "invocation-repr"])
 def test_saved_receipt_keeps_the_path_and_original_file_size_not_the_preview(
     tmp_path: Path,
-    encoding: str,
+    serialize: Callable[[object], str],
 ) -> None:
     """The auto-save writer returns a dict; normal invocation exposes it as str(result.value)."""
     content = "Tool's full output\n" * 2000
     request = ToolOutputFileRequest(ToolOutputFilePolicy(tmp_path, auto_save_threshold_bytes=100), "test_tool", None)
     receipt = finalize_tool_output_file(request, content)
     assert isinstance(receipt, dict)
-    text = str(receipt) if encoding == "invocation-repr" else json.dumps(receipt)
-    if encoding == "escaped-envelope-key":
-        text = text.replace("mindroom_tool_output", r"mindroom_tool_\u006futput")
-    _assert_replay_keeps_artifact(tmp_path, text, receipt["mindroom_tool_output"], content)
+    _assert_replay_keeps_artifact(tmp_path, serialize(receipt), receipt["mindroom_tool_output"], content)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("worker", "status", "notes"),
-    [
-        ("[worker: sampler]\n", "success", {}),
-        ("[worker: sampler, started]\n", "success", {}),
-        ("", "failure", {"shell_exit_code": 1}),
-        ("[worker: sampler, started]\n", "timeout", {"shell_timed_out": True}),
-    ],
-    ids=["worker-only", "worker-started", "exit-code", "worker-timeout"],
-)
-async def test_cli_outcome_keeps_the_path_from_the_live_response_receipt(
-    tmp_path: Path,
-    worker: str,
-    status: str,
-    notes: dict[str, object],
-) -> None:
+async def test_cli_outcome_keeps_the_path_from_the_live_response_receipt(tmp_path: Path) -> None:
     """The live CLI projects the outcome before wrapping it in the response receipt sent on the wire."""
     content = "Long CLI output\n" * 2000
     root = tmp_path / "workspace"
@@ -209,98 +181,10 @@ async def test_cli_outcome_keeps_the_path_from_the_live_response_receipt(
         text = canonical_json(receipt)
         _assert_replay_keeps_artifact(root, text, outcome, content)
 
-        stderr, notice = "Sample warning", "Sample job finished."
-        output = (
-            format_shell_timeout(text, stderr, timeout=1.5, no_output_file=True)
-            if status == "timeout"
-            else format_shell_completion(text, stderr, return_code=int(status == "failure"))
-        )
-        wrapped = _result("shell", f"{worker}{output}\n\n{notice}")
-        wrapped.appended_tool_notice = notice
-        assert len(wrapped.get_content_string().encode()) > 2048
-        assert not select_pre_reply_tier1_prune_ids([_run("old", wrapped), _run("new")], already_pruned={})
-        assert apply_pruned_tool_outputs([wrapped], {wrapped.id: _VERSION}) == [wrapped]
-        recovered = _overflow_handoff_record(wrapped)
-        assert recovered["status"] == "saved_to_file"
-        assert recovered["path"] == outcome["path"]
-        assert recovered["bytes"] == outcome["bytes"]
-        assert recovered["appended_notice"] == notice
-        assert {key: recovered[key] for key in ("shell_exit_code", "shell_timed_out") if key in recovered} == notes
-    finally:
-        await owner.close()
-
-
-def _overflow_handoff_record(result: Message, *, lookup: bool = True, budget: int | None = None) -> dict[str, object]:
-    """Run the projection with room for recovery data but not the original tool payload."""
-    unread = UnreadToolResults(((1, result),), (), lookup=lambda: lookup, keep_verbatim=frozenset())
-
-    def size(messages: list[Message]) -> tuple[list[Message], int]:
-        return messages, sum(len(message.get_content_string()) for message in messages)
-
-    _, full_tokens = unread.fit(size, None)
-    target = full_tokens - 1 if budget is None else budget
-    compacted, compacted_tokens = unread.fit(size, target)
-    assert compacted_tokens <= target < full_tokens
-    [record] = unread_tool_results_data(compacted)["results"]
-    assert "content" not in record
-    return record
-
-
-@pytest.mark.parametrize("separator", ["\n", "\n\n"], ids=["newline", "blank-line"])
-@pytest.mark.parametrize("full", [False, True], ids=["minimal", "full"])
-def test_unread_shell_handoff_keeps_both_cli_capture_receipts(separator: str, full: bool) -> None:
-    """A single Bash result may carry several file paths and cannot be recovered through lookup."""
-    saved = [
-        {"status": "saved_to_file", "path": "outputs/first.txt", "bytes": 8192},
-        {"status": "saved_to_file", "path": "outputs/second.txt", "bytes": 4096},
-    ]
-    if full:
-        saved[0].update(subagent_receipt="child-1", handoff="sample-a.txt", notices="Note A")
-        saved[1].update(subagent_receipt="child-2", handoff="sample-b.txt", notices="Note B")
-    lines = []
-    for index, artifact in enumerate(saved, start=1):
-        capture = {**artifact, "preview": "sample preview \u2028" * 156 + "data"}
-        receipt = {"status": "completed", "outcome": {"mindroom_tool_output": capture}}
-        if full:
-            receipt = ToolCallReceipt.model_validate(
-                {
-                    **receipt,
-                    "call_id": f"00000000-0000-4000-8000-{index:012d}",
-                    "toolkit": "sample",
-                    "function": "produce",
-                },
-            ).model_dump(mode="json")
-        lines.append(canonical_json(receipt))
-    stdout = separator.join(lines)
-    notice = "A sample job finished."
-    output = format_shell_completion(stdout, "Sample warning.\n\nNot a job notice.", return_code=1)
-    result = _result("shell", f"[worker: sampler]\n{output}\n\n{notice}")
-    result.appended_tool_notice = notice
-    recovered = _overflow_handoff_record(result, budget=750)
-    assert recovered.get("receipts") == saved
-    assert recovered["appended_notice"] == notice
-    assert recovered["shell_exit_code"] == 1
-    assert not {"reader", "preview", "notices", "handoff", "subagent_receipt"}.intersection(recovered)
-    assert tool_output_recovery_receipt(f"{stdout}\nExtra stdout.") == "verbatim"
-
-
-@pytest.mark.asyncio
-async def test_live_cli_serialized_capture_rejection_is_not_recallable_in_handoff(tmp_path: Path) -> None:
-    """A rejection raised during tool capture reaches the CLI as text, not a saved artifact."""
-    policy = ToolOutputFilePolicy(tmp_path / "workspace", max_bytes=512, auto_save_threshold_bytes=256)
-    owner, _, receipt = await run_cli_tool(tmp_path, "sample " * 100, capture_policy=policy)
-    try:
-        assert receipt["status"] == "completed"
-        assert isinstance(receipt["outcome"], str)
-        stdout = format_shell_completion(canonical_json(receipt), "Sample warning", return_code=0)
-        notice = "Sample job finished."
-        result = _result("shell", f"[worker: sampler]\n{stdout}\n\n{notice}")
-        result.appended_tool_notice = notice
-        recovered = _overflow_handoff_record(result)
-        assert recovered["status"] == "original_not_captured"
-        assert recovered["appended_notice"] == notice
-        assert "shell_timed_out" not in recovered
-        assert "reader" not in recovered
+        failed = _result("shell", format_shell_completion(text, None, return_code=1))
+        assert len(failed.get_content_string().encode()) > 2048
+        assert not select_pre_reply_tier1_prune_ids([_run("old", failed), _run("new")], already_pruned={})
+        assert apply_pruned_tool_outputs([failed], {failed.id: _VERSION}) == [failed]
     finally:
         await owner.close()
 
@@ -354,7 +238,6 @@ def test_shell_parser_and_projection_preserve_status_and_the_spill_reference(
     path = f"/workspace/mindroom_tool_outputs/shell-spill-{'a' * 32}.txt"
     clause = f"{saved} saved to {path}"
     text = f"{header}[{clipped}{clause} (inspect in parts with read_file offset/limit or grep/sed).]\n{_RESULT}"
-    assert tool_output_recovery_receipt(text) == {"status": "saved_to_file", "receipt": f"{header}{clause}"}
     assert is_inline_prunable_tool_output(_result("quoted", f"quoted, not a receipt\n{text}"))
     text += '\n{"mindroom_tool_output": {"status": "saved_to_file", "path": "printed-by-command.txt"}}'
 
@@ -390,14 +273,14 @@ def test_canonical_shell_receipts_preserve_partial_capture_and_legacy_projection
 
 
 @pytest.mark.parametrize("header", ["", "[worker: sandbox]\n"], ids=["local", "worker"])
-def test_auto_background_log_receipt_survives_without_the_preview(tmp_path: Path, header: str) -> None:
-    """Ordinary replay keeps the whole receipt; a folded handoff keeps the status and quoted log path."""
+def test_auto_background_log_receipt_stays_verbatim(tmp_path: Path, header: str) -> None:
+    """A verbose background response still carries the log path and live process controls."""
     stdout = ShellOutputBuffer()
     stdout.append(_RESULT)
     text = header + format_auto_background_message(
         pid=123,
         timeout=2.5,
-        log_path=tmp_path / "sample logs" / "123-abcdef01.log",
+        log_path=tmp_path / ".mindroom" / "shell-logs" / "123-abcdef01.log",
         display_root=str(tmp_path),
         max_runtime_seconds=None,
         no_output_path=None,
@@ -410,12 +293,6 @@ def test_auto_background_log_receipt_survives_without_the_preview(tmp_path: Path
     assert not is_inline_prunable_tool_output(raw)
     assert not select_pre_reply_tier1_prune_ids([_run("old", raw), _run("new")], already_pruned={})
     assert apply_pruned_tool_outputs([raw], {raw.id: _VERSION}) == [raw]
-    recovered = _overflow_handoff_record(raw)
-    assert recovered["status"] == "running_in_background"
-    assert recovered["receipt"] == (
-        header + "Still running after 2.5s; moved to the background (PID 123).\nLog: 'sample logs/123-abcdef01.log'"
-    )
-    assert "reader" not in recovered
 
 
 def test_selection_protects_recent_results_even_if_they_would_not_be_pruned() -> None:
@@ -853,106 +730,3 @@ def test_metadata_updates_merge_without_reversion_and_garbage_collect_only_known
     assert read_scope_state(scope.reload()).force_compact_before_next_run
     update_pruned_tool_outputs(scope.store, session=stale, add_ids=[], live_ids=set())
     assert scope.reload().metadata == {"mindroom_history": {"force_compact_before_next_run": True}}
-
-
-@pytest.mark.parametrize("serializer", [json.dumps, repr])
-@pytest.mark.parametrize("shape", ["bare", "nested", "serialized-outcome"])
-def test_capture_rejection_is_not_a_recovery_reference(serializer: Callable[[object], str], shape: str) -> None:
-    """A saved rejection receipt is not the rejected payload, even with an appended notice."""
-    receipt = {"mindroom_tool_output": {"status": "error", "error": "Capture rejected"}}
-    outcome = serializer(receipt) if shape == "serialized-outcome" else receipt
-    notice = "A sample job finished."
-    content = serializer(receipt if shape == "bare" else {"outcome": outcome}) + f"\n\n{notice}"
-    assert tool_output_recovery_receipt(content, appended_notice=notice) == {
-        "status": "original_not_captured",
-        "appended_notice": notice,
-    }
-
-
-@pytest.mark.parametrize("saved", [True, False], ids=["saved", "rejected"])
-@pytest.mark.parametrize("marked", [False, True], ids=["stdout-only", "marked-notice"])
-def test_shell_handoff_discards_stdout_after_a_capture_receipt(saved: bool, marked: bool) -> None:
-    """A long stdout tail is not a notice and cannot crowd the capture receipt out of the handoff."""
-    artifact = {"status": "saved_to_file", "path": "outputs/measurements.txt", "bytes": 4321}
-    envelope = {**artifact, "preview": "Sample."} if saved else {"status": "error", "error": "Capture rejected"}
-    stdout = ShellOutputBuffer()
-    stdout.append(json.dumps({"mindroom_tool_output": envelope}) + "\n\n" + "Sample measurement: 14 mL.\n" * 1050)
-    result = _result("shell", format_shell_success(stdout, ShellOutputBuffer()))
-    expected = artifact if saved else {"status": "original_not_captured"}
-    if marked:
-        notice = "A sample job finished."
-        result.content = f"{result.content}\n\n{notice}"
-        result.appended_tool_notice = notice
-        expected = {**expected, "appended_notice": notice}
-    assert _overflow_handoff_record(result, budget=640) == {
-        "ordinal": 1,
-        "tool_name": result.tool_name,
-        "tool_call_id": result.tool_call_id,
-        "message_id": result.id,
-        "is_error": False,
-        **expected,
-    }
-
-
-@pytest.mark.parametrize("saved", [True, False], ids=["saved", "rejected"])
-@pytest.mark.parametrize("tail_stdout", [False, True], ids=["stderr-only", "both-streams"])
-def test_tailed_shell_receipt_remains_recoverable(saved: bool, tail_stdout: bool) -> None:
-    """A complete stdout receipt follows the shell's notices for whichever streams were tailed."""
-    envelope = (
-        {"status": "saved_to_file", "path": "outputs/sample.txt", "bytes": 8192, "preview": "sample " * 700}
-        if saved
-        else {"status": "error", "error": "capture rejected: " + "sample " * 700}
-    )
-    stdout, stderr = ShellOutputBuffer(), ShellOutputBuffer()
-    if tail_stdout:
-        stdout.append("older output\n")
-    stdout.append(json.dumps({"outcome": {"mindroom_tool_output": envelope}}) + "\n")
-    stderr.append("first\nsecond\nthird\n")
-    text = "[worker: sampler, started]\n" + format_shell_success(stdout, stderr, tail=1)
-    recovered = _overflow_handoff_record(_result("shell", text))
-    assert recovered["status"] == ("saved_to_file" if saved else "original_not_captured")
-    assert recovered.get("path") == ("outputs/sample.txt" if saved else None)
-    assert "reader" not in recovered
-    assert "shell_timed_out" not in recovered
-
-
-def test_oversized_inline_result_keeps_the_jobs_notice_without_lookup() -> None:
-    """The runtime already delivered this notice; the compact packet must not silently drop it."""
-    notice = "Subagent needs the missing sample report."
-    result = _result("plain", "sample output " * 1_000 + f"\n\n{notice}")
-    result.appended_tool_notice = notice
-    recovered = _overflow_handoff_record(result, lookup=False)
-    assert recovered["status"] == "unavailable"
-    assert recovered["appended_notice"] == notice
-    assert "reader" not in recovered
-
-
-def test_multiline_shell_stderr_is_not_an_appended_job_notice() -> None:
-    """Stderr is payload, even when a blank line separates its paragraphs."""
-    saved = {"status": "saved_to_file", "path": "outputs/sample.txt", "bytes": 32768}
-    text = format_shell_completion(
-        json.dumps({"mindroom_tool_output": saved}),
-        "A warning.\n\n" + "Another line of stderr.\n" * 2000,
-        return_code=1,
-    )
-    assert tool_output_recovery_receipt(text) == {**saved, "shell_exit_code": 1}
-
-
-@pytest.mark.parametrize("serializer", [json.dumps, repr])
-def test_nested_saved_receipt_preserves_appended_job_notice(serializer: Callable[[object], str]) -> None:
-    """The compact handoff retains references and notes, without changing v1/v2 replay."""
-    saved = {
-        "status": "saved_to_file",
-        "path": "outputs/sample report.txt",
-        "bytes": 4096,
-        "truncated_at_bytes": 4096,
-        "exit_code": 1,
-        "notices": "Earlier sample job finished.",
-    }
-    notice = "A sample job finished.\n\nAnother sample job finished."
-    content = serializer({"outcome": {"mindroom_tool_output": {**saved, "preview": "sample " * 500}}})
-    raw = _result("shell", f"{content}\n\n{notice}")
-    recovered = tool_output_recovery_receipt(raw.get_content_string(), appended_notice=notice)
-    assert recovered == {**saved, "appended_notice": notice}
-    for version in (1, 2):
-        assert apply_pruned_tool_outputs([raw], {raw.id: version}) == [raw]

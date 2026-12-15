@@ -27,32 +27,25 @@ from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
-from mindroom.history.compaction_status import settle_compaction_at_loop_end
 from mindroom.history.replay import configured_replay_plan
 from mindroom.history.request_messages import TurnMessages, build_request, replayed_history
 from mindroom.history.storage import new_scope_session
-from mindroom.history.summary_call import SummaryBudgetExceededError
 from mindroom.history.summary_message import is_compaction_summary
 from mindroom.history.types import MID_TURN_COMPACTION_QUEUED_TEXT, CompactionOutcome
-from mindroom.history.unread_tool_results import tool_results_handoff
 from mindroom.llm.errors import ModelSafeguardRefusal
 from mindroom.llm.events import RunFinished
 from mindroom.llm.messages import Message, is_compaction_status_message
 from mindroom.llm.provider import TurnCompleted
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import MessageMetrics, TokenCounts
-from mindroom.loop_hooks import HookTurn, agent_loop_hooks, leader_loop_hooks
+from mindroom.loop_hooks import HookTurn, agent_loop_hooks
 from mindroom.media_inputs import MediaInputs
 from mindroom.providers import registry
-from mindroom.providers.anthropic.wire import format_claude_messages
-from mindroom.providers.claude_wire_blocks import CLAUDE_BLOCKS_KEY
-from mindroom.response_turn import CompletedApprovalRun, PausedAttempt, ResponsePausedForApproval
-from mindroom.run_metadata_keys import PAUSED_HANDOFF_KEY, PAUSED_TOOL_NOTICES_KEY
+from mindroom.response_turn import CompletedApprovalRun, ResponsePausedForApproval
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.store import persist_to
 from mindroom.session_storage.summary_rows import folded_tool_call_ids
-from mindroom.teams import envelope as team_envelope
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import DetachedRequesterContext, detached_authority_scope, live_config_context
@@ -74,7 +67,6 @@ from tests.history_helpers import (
     log_of,
     seeded_storage,
     summary_rows_of,
-    unread_tool_results_data,
 )
 from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 from tests.scripted_agent_helpers import registered_toolkit
@@ -95,13 +87,11 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.agent_loop.build import AgentBuild
-    from mindroom.agent_loop.model_loop import AfterToolBatchHook, LoopHooks
     from mindroom.constants import RuntimePaths
     from mindroom.llm.events import RunEvent
     from mindroom.llm.provider import ModelRequest, StreamEvent
     from mindroom.session_storage.store import ConversationStore
     from mindroom.session_storage.types import ConversationSession
-    from mindroom.teams.members import BuiltTeam
     from tests.fakes.scripted_model import ScriptStep
 
 # Metadata a follow-up after an approval resume seeds from the resumed run, including that run's folded usage.
@@ -172,30 +162,10 @@ def resume_probe() -> Iterator[None]:
 class _PausingLoop(ToolLoopModel):
     """A tool loop whose fifth response calls ``approve_me``, which pauses the run for approval."""
 
-    approval_fallback = False
-
     def respond(self, number: int, request: ModelRequest) -> Message:
         message = super().respond(number, request)
         if number == 5 and message.tool_calls:
             message.tool_calls[0]["function"]["name"] = "approve_me"
-            if self.approval_fallback:
-                message.meta = replace(message.meta, fallback_model="backup")
-        return message
-
-
-class _SignedPausingLoop(_PausingLoop):
-    """Sign the response that sees the handoff and waits for an approval."""
-
-    def respond(self, number: int, request: ModelRequest) -> Message:
-        message = super().respond(number, request)
-        if number == 5:
-            [call] = message.tool_calls or ()
-            message.provider_data = {
-                CLAUDE_BLOCKS_KEY: [
-                    {"type": "thinking", "thinking": "Review the sample.", "signature": "signed-paused-prefix"},
-                    {"type": "tool_use", "id": call["id"], "name": "approve_me", "input": {}},
-                ],
-            }
         return message
 
 
@@ -286,12 +256,7 @@ def _resumable(
     return _Resumable(build, config, paths, store, session, replays_history)
 
 
-async def _run_first_leg(
-    agent: _Resumable,
-    *,
-    ctx: RunContext | None = None,
-    after_tool_batch: AfterToolBatchHook | None = None,
-) -> RunRecord:
+async def _run_first_leg(agent: _Resumable, *, ctx: RunContext | None = None) -> RunRecord:
     """Run the first leg of a turn as a reply does and return its terminal record."""
     build = agent.build
     turn = TurnMessages(prompt=Message(role="user", content="Do the task"))
@@ -301,24 +266,21 @@ async def _run_first_leg(
         if agent.replays_history
         else ([], None)
     )
-    hooks = agent_loop_hooks(
-        build,
-        HookTurn(
-            config=agent.config,
-            runtime_paths=agent.runtime_paths,
-            model_name="default",
-            storage=RunStorage(store=agent.store, session=agent.session, scope=TEST_AGENT_SCOPE),
-            replay_plan=plan if agent.replays_history else None,
-            prompt_id=turn.prompt.id,
-        ),
-    )
-    if after_tool_batch is not None:
-        hooks = replace(hooks, after_tool_batch=(*hooks.after_tool_batch, after_tool_batch))
     events = run_agent(
         replace(build.spec, system_messages=prompt_for_turn(build)),
         build_request(summary=summary, history=history, turn=turn, media=MediaInputs()),
         ctx=ctx or RunContext(run_id=str(uuid4()), session=agent.session),
-        hooks=hooks,
+        hooks=agent_loop_hooks(
+            build,
+            HookTurn(
+                config=agent.config,
+                runtime_paths=agent.runtime_paths,
+                model_name="default",
+                storage=RunStorage(store=agent.store, session=agent.session, scope=TEST_AGENT_SCOPE),
+                replay_plan=plan if agent.replays_history else None,
+                prompt_id=turn.prompt.id,
+            ),
+        ),
         persist=persist_to(agent.store, agent.session),
         request_template=build.request_template,
     )
@@ -400,68 +362,6 @@ def _assert_compaction_result(record: RunRecord, expected: str) -> None:
     assert result.tool_name == execution.tool_name == "compact_context"
     assert result.content == execution.result == expected
     assert not execution.is_error
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("resume_probe", "summary_calls")
-@pytest.mark.parametrize("resume_from", ["live", "persisted", "paused-again"])
-async def test_approval_resume_preserves_appended_notice_in_compacted_tool_receipt(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    resume_from: str,
-) -> None:
-    """A compacted result retains the runtime suffix even though the message codec excludes its tracking field."""
-    first_notice = "The sample review finished."
-    next_notice = "The sample is ready for inspection."
-
-    def oversized_probe(_self: _ResumeProbeToolkit) -> str:
-        """Return a sample too large for inline replay."""
-        return "sample " * 8_000
-
-    async def append_notice(_messages: list[Message], results: Sequence[Message]) -> None:
-        [result] = results
-        assert result.tool_call_id == "sample"
-        result.append_plain_tool_notice(first_notice)
-
-    monkeypatch.setattr(_ResumeProbeToolkit, "probe", oversized_probe)
-    model = ScriptedModel([calls(tool_call("probe", "sample"), tool_call("approve_me", "approval")), answer("Done")])
-
-    def size(request: ModelRequest, *, start: int = 0) -> int:
-        # Only the compact receipt, not the original result, fits the test route.
-        del start
-        if any(m.role == "tool" and m.tool_call_id == "sample" for m in request.messages):
-            return 4_100
-        if packet := tool_results_handoff(request.messages):
-            [sample] = [
-                entry for entry in unread_tool_results_data([packet])["results"] if entry["tool_call_id"] == "sample"
-            ]
-            if "content" in sample:
-                return 3_501
-        return 200
-
-    monkeypatch.setattr(model, "request_tokens", size)
-    agent = _resumable(tmp_path, monkeypatch, model)
-    paused = await _run_first_leg(agent, after_tool_batch=append_notice)
-    assert paused.status is RunStatus.paused
-    if resume_from != "live":
-        paused = RunRecord.from_dict(paused.to_dict())
-    [result] = [message for message in paused.messages if message.tool_call_id == "sample"]
-    assert result.appended_tool_notice == (first_notice if resume_from == "live" else None)
-    result.append_plain_tool_notice(next_notice)
-    if resume_from == "paused-again":
-        ctx = RunContext(run_id=paused.run_id, session=agent.session)
-        settle_compaction_at_loop_end(paused.messages, paused, ctx, paused=True, interrupted=False, results_unsent=True)
-        paused = RunRecord.from_dict(paused.to_dict())
-
-    record = await _resume(agent, paused)
-
-    assert record.status is RunStatus.completed
-    assert PAUSED_TOOL_NOTICES_KEY not in (record.metadata or {})
-    assert _summaries(model.requests[1].messages)
-    handoff = unread_tool_results_data(model.requests[1].messages)
-    [receipt] = [entry for entry in handoff["results"] if entry["tool_call_id"] == "sample"]
-    assert "content" not in receipt
-    assert receipt["appended_notice"] == f"{first_notice}\n\n{next_notice}"
 
 
 @pytest.mark.asyncio
@@ -808,99 +708,8 @@ async def test_approval_resume_after_mid_turn_compaction(
     [summary] = _summaries(resumed.messages)
     [paused_summary] = _summaries(paused_request.messages)
     assert summary.content == paused_summary.content
-    assert any(message.ephemeral for message in paused_request.messages)
-    assert not any(message.ephemeral for message in resumed.messages)
-    paused_contents = [str(message.content) for message in paused_request.messages if not message.ephemeral]
+    paused_contents = [str(message.content) for message in paused_request.messages]
     assert [str(message.content) for message in resumed.messages][: len(paused_contents)] == paused_contents
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("resume_probe")
-@pytest.mark.parametrize("fallback", [False, True], ids=["strict-lead", "signed-fallback"])
-@pytest.mark.parametrize("scoped", [False, True], ids=["run-local-pause", "scoped-pause"])
-@pytest.mark.parametrize("fail_repair", [False, True], ids=["repair-succeeds", "repair-fails"])
-async def test_signed_approval_after_a_handoff_requires_a_fresh_fold(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    summary_calls: SummaryCalls,
-    *,
-    fallback: bool,
-    scoped: bool,
-    fail_repair: bool,
-) -> None:
-    """A restored approval may not pair its signature with a prefix missing the model-only packet."""
-    model = _SignedPausingLoop(tool_rounds=6)
-    model.approval_fallback = fallback
-    if not fallback:
-        model.capabilities = replace(model.capabilities, strict_thinking_prefix=lambda _request: True)
-    agent = _resumable(tmp_path, monkeypatch, model, replays_history=scoped)
-
-    paused = await _pause(agent)
-    before = len(model.requests)
-    [unread] = unread_tool_results_data(model.requests[-1].messages)["results"]
-    assert unread["tool_name"] == "probe"
-    session = agent.store.load_session("session-1")
-    assert session is not None
-    stored = next(run for run in session.runs if run.run_id == paused.run_id)
-    assert isinstance(stored, RunRecord)
-    assert all(not message.ephemeral for message in stored.messages)
-    [signed] = [message for message in stored.messages if CLAUDE_BLOCKS_KEY in (message.provider_data or {})]
-    [call] = signed.tool_calls or ()
-    if fail_repair:
-        rows = summary_rows_of(agent.store, TEST_AGENT_SCOPE.key)
-        summary_calls.fail = True
-        with pytest.raises(SummaryBudgetExceededError, match=r"signed tool exchange.*missing handoff prefix"):
-            await _resume(agent, stored)
-        assert len(model.requests) == before
-        assert summary_rows_of(agent.store, TEST_AGENT_SCOPE.key) == rows
-        return
-
-    result = await _resume(agent, stored)
-
-    assert result.status is RunStatus.completed
-    first = model.requests[before]
-    wire = format_claude_messages(
-        first.messages,
-        append_trailing_user_message=True,
-        earlier_thinking=False,
-        provider="Bedrock Claude",
-    )
-    assert "signed-paused-prefix" not in str(wire.messages)
-    [approval] = unread_tool_results_data(first.messages)["results"]
-    assert approval["tool_call_id"] == call["id"]
-    assert approval["content"] == "approved"
-    assert any("approve_me" in xml for xml in summary_calls.inputs)
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("resume_probe")
-async def test_unsigned_fallback_approval_after_a_handoff_resumes_without_a_repair_fold(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    summary_calls: SummaryCalls,
-) -> None:
-    model = _PausingLoop(tool_rounds=5)
-    model.approval_fallback = True
-    agent = _resumable(tmp_path, monkeypatch, model)
-
-    paused = RunRecord.from_dict((await _pause(agent)).to_dict())
-    assert tool_results_handoff(model.requests[-1].messages) is not None
-    assert (paused.metadata or {}).get(PAUSED_HANDOFF_KEY) is True
-    reply = paused.messages[-1]
-    assert reply.meta.fallback_model == "backup"
-    assert CLAUDE_BLOCKS_KEY not in (reply.provider_data or {})
-    [call] = reply.tool_calls or ()
-    before = len(model.requests)
-    summary_count = len(summary_calls.inputs)
-    summary_calls.fail = True
-
-    result = await _resume(agent, paused)
-
-    assert result.status is RunStatus.completed
-    assert len(summary_calls.inputs) == summary_count
-    [resumed] = model.requests[before:]
-    [approval] = [message for message in resumed.messages if message.tool_call_id == call["id"]]
-    assert approval.content == "approved"
 
 
 @pytest.mark.asyncio
@@ -1267,132 +1076,6 @@ async def test_team_approval_resume_after_mid_turn_compaction(
     assert stored is not None
     assert stored.summary is not None
     assert stored.summary.text == rows[-1].summary
-
-
-def _assert_delegation_notice(
-    resumed: ModelRequest,
-    delegation: str,
-    *,
-    delivery: str,
-    expected: str,
-    notice: str,
-) -> None:
-    if delivery == "uncompacted":
-        [updated] = [m for m in resumed.messages if m.tool_call_id == delegation]
-        assert updated.content == expected
-        assert updated.appended_tool_notice == notice
-        assert tool_results_handoff(resumed.messages) is None
-        return
-    [entry] = unread_tool_results_data(resumed.messages)["results"]
-    assert entry["tool_call_id"] == delegation
-    if delivery == "receipt":
-        assert "content" not in entry
-        assert entry["appended_notice"] == notice
-    else:
-        assert entry["content"] == expected
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("squad_probe", "summary_calls")
-@pytest.mark.parametrize(
-    ("mode", "repauses", "delivery"),
-    [
-        ("coordinate", False, "uncompacted"),
-        ("coordinate", False, "verbatim"),
-        ("coordinate", False, "receipt"),
-        ("collaborate", False, "verbatim"),
-        ("collaborate", True, "verbatim"),
-    ],
-)
-async def test_saved_team_approval_preserves_the_delegation_notice_once(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    mode: str,
-    *,
-    repauses: bool,
-    delivery: str,
-) -> None:
-    """A notice acknowledged on the pause stays on the completed delegation, in whichever form the leader reads it."""
-    notice = "The background sample review finished."
-    delegation = "call-team"
-    collaborate = mode == "collaborate"
-    writer_check = calls(tool_call("touch", "touch-w", label="draft"))
-    checker_recheck = calls(tool_call("touch", "touch-c2", label="recheck"))
-    member_answer = "sample " * 8_000 if delivery == "receipt" else "Done."
-    team = squad_turn(
-        tmp_path,
-        monkeypatch,
-        leader=[
-            calls(tool_call("delegate_task_to_members", delegation, task="Review it"))
-            if collaborate
-            else _delegation(delegation, "checker", "Review it"),
-            answer("Leader done."),
-        ],
-        writer=[writer_check, answer("Drafted.")] if collaborate else [],
-        checker=[
-            calls(tool_call("touch", "touch-c", label="check")),
-            *([checker_recheck] if repauses else []),
-            answer(member_answer),
-        ],
-        mode=mode,
-        approval_rules=[ApprovalRuleConfig(match="touch", action="require_approval")],
-        context_window=4_000,
-    )
-
-    def with_job_notice(built: BuiltTeam, turn: HookTurn) -> LoopHooks:
-        hooks = leader_loop_hooks(built, turn)
-
-        async def append_notice(_messages: list[Message], results: Sequence[Message]) -> None:
-            # Inject the acknowledged update at the same boundary as the job notice hook.
-            for message in results:
-                if message.tool_call_id == delegation:
-                    message.append_plain_tool_notice(notice)
-
-        return replace(hooks, after_tool_batch=(*hooks.after_tool_batch, append_notice))
-
-    def size(request: ModelRequest, *, start: int = 0) -> int:
-        del start
-        if delivery != "uncompacted" and any(
-            m.role == "tool" and m.tool_call_id == delegation for m in request.messages
-        ):
-            return 4_100
-        if delivery == "receipt" and (packet := tool_results_handoff(request.messages)) is not None:
-            [result] = unread_tool_results_data([packet])["results"]
-            return 3_501 if "content" in result else 200
-        return 200
-
-    monkeypatch.setattr(team_envelope, "leader_loop_hooks", with_job_notice)
-    leader = team.models["default"]
-    monkeypatch.setattr(leader, "request_tokens", size)
-    with pytest.raises(ResponsePausedForApproval) as raised:
-        await team.stream(show_tool_calls=False)
-    paused, _ = team.stored_runs()
-    [message] = [m for m in paused.messages if m.tool_call_id == delegation]
-    assert message.get_content_string().endswith(f"\n\n{notice}")
-    assert message.appended_tool_notice is None  # SQLite supplies the suffix only through run metadata.
-    assert paused.metadata is not None
-    assert paused.metadata[PAUSED_TOOL_NOTICES_KEY] == {message.id: notice}
-
-    approvals = (member_approval("touch-w", "draft", agent="writer"),) if collaborate else ()
-    result = await team.resume(
-        raised.value.paused,
-        approved=True,
-        approvals=(*approvals, member_approval("touch-c", "check")),
-    )
-    if repauses:
-        assert isinstance(result, PausedAttempt)
-        paused, _ = team.stored_runs()
-        assert paused.metadata is not None
-        assert paused.metadata[PAUSED_TOOL_NOTICES_KEY] == {message.id: notice}
-        result = await team.resume(result, approved=True, approvals=(member_approval("touch-c2", "recheck"),))
-
-    assert isinstance(result, CompletedApprovalRun)
-    _, resumed = leader.requests
-    prefix = "Agent Writer: Drafted.\n\nAgent Checker: " if collaborate else ""
-    expected = f"{prefix}{member_answer}\n\n{notice}"
-    _assert_delegation_notice(resumed, delegation, delivery=delivery, expected=expected, notice=notice)
-    completed, _ = team.stored_runs()
-    assert PAUSED_TOOL_NOTICES_KEY not in (completed.metadata or {})
 
 
 @pytest.mark.asyncio

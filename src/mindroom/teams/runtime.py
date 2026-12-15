@@ -29,7 +29,6 @@ from mindroom.agent_loop.run import (
     started_run_fields,
 )
 from mindroom.agent_loop.tools import PreparedTools, sorted_specs, tool_result_content
-from mindroom.history.compaction_status import take_paused_tool_notice
 from mindroom.history.request_messages import build_resume_request
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolStarted
@@ -270,15 +269,7 @@ def _answer_delegation(
     for index in reversed(range(len(messages))):
         message = messages[index]
         if message.role == "tool" and message.tool_call_id == call.tool_call_id:
-            notice = take_paused_tool_notice(message, record)
-            updated = replace(
-                message,
-                content=tool_result_content(call.result, is_error=call.is_error),
-                appended_tool_notice=None,
-            )
-            if notice:
-                updated.append_plain_tool_notice(notice)
-            messages[index] = updated
+            messages[index] = replace(message, content=tool_result_content(call.result, is_error=call.is_error))
             return
 
 

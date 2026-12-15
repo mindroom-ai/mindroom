@@ -33,7 +33,6 @@ __all__ = [
     "select_pre_reply_tier1_prune_ids",
     "tier1_min_headroom",
     "tier1_pruning_avoids_compaction",
-    "tool_output_recovery_receipt",
 ]
 
 logger = get_logger(__name__)
@@ -44,29 +43,7 @@ _TOOL_OUTPUT_PRUNE_MIN_BYTES = 2_048
 _SAVED_OUTPUT_KEY = "mindroom_tool_output"
 _PROTECTED_TOOL_NAMES = frozenset({"tool_search", "read_tool_output"})
 _PLACEHOLDER = "[Earlier tool output omitted from replay ("
-_WORKER_HEADER = r"\[worker: [^\n]*\]\n"
-_SHELL_RESULT_HEADER = rf"(?:{_WORKER_HEADER})?(?:(?:Exit code -?[0-9]+|Stopped after [0-9.e+-]+s\.)\n)?"
-_SHELL_RECEIPT_WRAPPER = re.compile(
-    r"(?:Exit code (?P<code>-?[1-9][0-9]{0,9})|"
-    r"Stopped after [0-9]+(?:\.[0-9]+)?(?:e[+-][0-9]+)?s\.(?: No output file was saved\.)?)\nOutput:\n",
-)
-
-
-def _shell_omission_notice(stream: str) -> re.Pattern[str]:
-    """Match the leading line emitted by ShellOutputBuffer.render_parts, not arbitrary output."""
-    noun = stream or "output"
-    line_kind = f"{stream} lines" if stream else "lines"
-    tail = rf"Showing the last [0-9]+ of [0-9]+ {line_kind}"
-    return re.compile(
-        rf"\A\[(?:{tail}\. Pass a larger tail, or narrow the command\."
-        rf"|(?:{noun.capitalize()}|{tail}; {noun}) truncated to the last "
-        r"(?:[0-9]+ bytes(?: and [0-9]+ lines)?|[0-9]+ lines)\. Redirect command output to a file for complete results\.)\]\n",
-    )
-
-
-_STDOUT_OMISSION = _shell_omission_notice("")
-_STDERR_OMISSION = _shell_omission_notice("stderr")
-
+_SHELL_RESULT_HEADER = r"(?:\[worker: [^\n]*\]\n)?(?:(?:Exit code -?[0-9]+|Stopped after [0-9.e+-]+s\.)\n)?"
 # LEGACY_COMPAT: Plain-text shell spill receipts (introduced in v2026.11.716).
 # Legacy format: a generated spill name in the leading shell receipt line, after optional worker/status headers.
 # Last legacy release: v2026.11.734; unified spills use the canonical saved_to_file envelope instead.
@@ -150,7 +127,7 @@ def is_inline_prunable_tool_output(message: Message, *, folded: bool = False) ->
     return text is not None and _tool_output_source(text) == "inline"
 
 
-def _output_dict(text: str, *, allow_literal: bool) -> dict[str, object] | None:
+def _saved_output(text: str) -> tuple[str, int, dict[str, object]] | None:
     text = text.lstrip()
     if not text.startswith("{"):
         return None
@@ -160,36 +137,16 @@ def _output_dict(text: str, *, allow_literal: bool) -> dict[str, object] | None:
         return None
     except ValueError:
         try:
-            receipt = literal_eval(text) if allow_literal else None
+            receipt = literal_eval(text) if _looks_like_saved_output(text) else None
         except (SyntaxError, ValueError, TypeError, RecursionError, MemoryError):
             return None
-    return receipt if isinstance(receipt, dict) else None
-
-
-def _output_envelope(
-    text: str,
-    *,
-    allow_literal: bool,
-    serialized_outcome: bool = False,
-    cli_line: bool = False,
-) -> dict[str, object] | None:
-    receipt = _output_dict(text, allow_literal=allow_literal)
-    if receipt is None:
+    if not isinstance(receipt, dict):
         return None
-    if cli_line and (receipt.get("status") != "completed" or _SAVED_OUTPUT_KEY in receipt):
-        return None
-    if _SAVED_OUTPUT_KEY not in receipt:
-        outcome = receipt.get("outcome")
-        if serialized_outcome and isinstance(outcome, str):
-            outcome = _output_dict(outcome, allow_literal=True)
-        if isinstance(outcome, dict):
-            receipt = outcome
+    outcome = receipt.get("outcome")
+    if _SAVED_OUTPUT_KEY not in receipt and isinstance(outcome, dict):
+        receipt = outcome
     envelope = receipt.get(_SAVED_OUTPUT_KEY)
-    return envelope if isinstance(envelope, dict) else None
-
-
-def _saved_output_fields(envelope: dict[str, object] | None) -> tuple[str, int, dict[str, object]] | None:
-    if envelope is not None and envelope.get("status") == "saved_to_file":
+    if isinstance(envelope, dict) and envelope.get("status") == "saved_to_file":
         path, size = envelope.get("path"), envelope.get("bytes")
         if isinstance(path, str) and path.strip() and type(size) is int and size >= 0:
             return path, size, envelope
@@ -199,87 +156,11 @@ def _saved_output_fields(envelope: dict[str, object] | None) -> tuple[str, int, 
 def _tool_output_source(
     text: str,
 ) -> tuple[str, int, dict[str, object]] | re.Match[str] | Literal["inline", "verbatim"]:
-    if saved := _saved_output_fields(_output_envelope(text, allow_literal=_looks_like_saved_output(text))):
+    if saved := _saved_output(text):
         return saved
     if spill := _LEGACY_SPILL.match(text):
         return spill
     return "verbatim" if _AUTO_BACKGROUND.match(text) is not None or _looks_like_saved_output(text) else "inline"
-
-
-def _cli_capture_batch(stdout: str) -> dict[str, object] | Literal["verbatim"] | None:
-    if _SAVED_OUTPUT_KEY not in stdout:
-        return None
-    # CLI prints one JSON object per LF; a preview may contain Unicode line separators.
-    lines = [line for line in stdout.split("\n") if line.strip()]
-    if sum(line.lstrip().startswith("{") and (_SAVED_OUTPUT_KEY in line or '"outcome":' in line) for line in lines) < 2:
-        return None
-    receipts = []
-    for line in lines:
-        envelope = _output_envelope(line, allow_literal=False, serialized_outcome=True, cli_line=True)
-        if envelope is None or (receipt := _capture_receipt(envelope)) is None:
-            return "verbatim"  # Never publish only part of a possible batch.
-        receipts.append(receipt)
-    return {"status": "multiple_captures", "receipts": receipts}
-
-
-def _receipt_stdout(body: str) -> dict[str, object] | Literal["verbatim"] | None:
-    stdout, _, _ = body.partition("\nStderr:\n")
-    envelope = _output_envelope(stdout, allow_literal=True, serialized_outcome=True)
-    if envelope is None:
-        if batch := _cli_capture_batch(stdout):
-            return batch
-        head, separator, _ = stdout.lstrip().partition("\n\n")
-        if separator:
-            envelope = _output_envelope(head, allow_literal=True, serialized_outcome=True)
-    if envelope is None:
-        return None
-    return _capture_receipt(envelope)
-
-
-def tool_output_recovery_receipt(
-    text: str,
-    *,
-    appended_notice: str | None = None,
-) -> dict[str, object] | Literal["verbatim"] | None:
-    """Project recoverable captures, or keep an ambiguous batch verbatim."""
-    if spill := _LEGACY_SPILL.match(text):
-        return {"status": "saved_to_file", "receipt": f"{spill['header']}{spill['saved_clause']}"}
-    if background := _AUTO_BACKGROUND.match(text):
-        path, _, _ = text[background.end() :].partition("\n")
-        log = path.removesuffix(" (receives ongoing stdout+stderr and ends with the exit status).")
-        if log and log != path:
-            return {"status": "running_in_background", "receipt": f"{background[0]}{log}"}
-    notice = ""
-    if appended_notice and text.endswith(suffix := f"\n\n{appended_notice}"):
-        text = text.removesuffix(suffix)
-        notice = appended_notice
-    text = re.sub(rf"\A{_WORKER_HEADER}", "", text, count=1)
-    shell = _SHELL_RECEIPT_WRAPPER.match(text)
-    body = _STDOUT_OMISSION.sub("", text[shell.end() :] if shell is not None else text, count=1)
-    if shell is None:
-        # Successful completions place the stderr notice before stdout, after any stdout notice.
-        body = _STDERR_OMISSION.sub("", body, count=1)
-    receipt = _receipt_stdout(body)
-    if not isinstance(receipt, dict):
-        return receipt
-    if notice:
-        receipt["appended_notice"] = notice
-    if shell is not None:
-        if (code := shell["code"]) is not None:
-            receipt["shell_exit_code"] = int(code)
-        else:
-            receipt["shell_timed_out"] = True
-    return receipt
-
-
-def _capture_receipt(envelope: dict[str, object]) -> dict[str, object] | None:
-    notes = {key: envelope[key] for key in ("notices", "handoff", "subagent_receipt") if key in envelope}
-    if _saved_output_fields(envelope) is not None:
-        keys = ("status", "path", "bytes", "exit_code", "timed_out", "truncated_at_bytes")
-        return {**{key: envelope[key] for key in keys if key in envelope}, **notes}
-    if envelope.get("status") == "error" and isinstance(envelope.get("error"), str):
-        return {"status": "original_not_captured", **notes}
-    return None
 
 
 def _render_saved_output(path: str, size: int, envelope: dict[str, object]) -> str:

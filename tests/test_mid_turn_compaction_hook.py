@@ -4,10 +4,9 @@ from __future__ import annotations
 
 from dataclasses import replace
 from decimal import Decimal
-from functools import partial
 from html import unescape
 from time import monotonic, time
-from typing import TYPE_CHECKING, Never
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -36,12 +35,9 @@ from mindroom.history.types import (
     ResolvedReplayPlan,
 )
 from mindroom.hooks.enrichment import runtime_enrichment_message
-from mindroom.llm.errors import ModelSafeguardRefusal, ProviderUnavailable
-from mindroom.llm.media import Image
-from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.errors import ModelSafeguardRefusal
 from mindroom.llm.messages import CONTEXT_GAUGE_KEY, Message, is_compaction_status_message, is_context_gauge_message
 from mindroom.llm.provider import DeferredTools, ModelIdentity, ModelRequest, NativeCompactionReplay, TurnCompleted
-from mindroom.llm.request_identity import request_prefixes
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import Decoded, MessageMetrics, ProviderCall, RunMetrics, TokenCounts
 from mindroom.prompt_message_tags import render_msg_tag
@@ -49,7 +45,6 @@ from mindroom.providers import registry as provider_registry
 from mindroom.providers.identity import model_identity
 from mindroom.providers.openai.responses_wire import ResponsesWire, request_replay, responses_request_kwargs
 from mindroom.providers.openai.settings import ResponsesSettings
-from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.run_storage import RunStorage
@@ -107,7 +102,7 @@ async def test_a_text_fallback_on_a_native_route_stops_asking_the_provider_to_co
     On the Responses wire that means no ``context_management`` and the route's own storage setting again; a failed
     fallback changes nothing, so the provider keeps compacting.
     """
-    config, runtime_paths = _small_window_config(tmp_path, context_window=30_000)
+    config, runtime_paths = _small_window_config(tmp_path)
 
     install_model_providers(monkeypatch, {"summary": summary_model()})
 
@@ -154,7 +149,7 @@ async def test_a_text_fallback_on_a_native_route_stops_asking_the_provider_to_co
         assert second.native_compaction is None
         assert "context_management" not in second_body
         assert second_body["store"] is True
-        assert is_compaction_summary(second.messages[-2])
+        assert is_compaction_summary(second.messages[-1])
 
 
 @pytest.mark.asyncio
@@ -188,166 +183,7 @@ async def test_a_later_loop_of_the_run_sizes_and_falls_back_by_its_own_request_s
         )
 
     assert [request.native_compaction for request in model.requests] == [_NATIVE, None, _NATIVE, None]
-    assert [any(is_compaction_summary(message) for message in request.messages) for request in model.requests] == [
-        False,
-        True,
-        False,
-        True,
-    ]
-
-
-@pytest.mark.asyncio
-async def test_failed_fold_leaves_the_uncompacted_request_eligible_for_fallback(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The lead may fail on the full request, but the pre-request hook must let the backup try it."""
-    config, paths = _small_window_config(tmp_path)
-    install_model_providers(monkeypatch, {"summary": summary_model()})
-    attempts = 0
-
-    async def fail_fold(*_args: object, **_kwargs: object) -> Never:
-        nonlocal attempts
-        attempts += 1
-        msg = "Summary unavailable"
-        raise RuntimeError(msg)
-
-    async def reject_primary() -> None:
-        msg = "Primary unavailable"
-        raise ProviderUnavailable(msg, provider="Synthetic")
-
-    primary = ScriptedModel([calls(tool_call("probe", "sample"), metrics=usage(4_100, 1)), [Await(reject_primary)]])
-    backup = ScriptedModel([answer("Done on backup.")], identity=ModelIdentity(id="backup", provider="Synthetic"))
-    model = WrappedProvider(
-        inner=primary,
-        stage=partial(
-            fallback_stream,
-            model_name="default",
-            cooldown_key="failed-fold-primary",
-            chain=(ChainModel("backup", 12_000, lambda: backup, "failed-fold-backup"),),
-        ),
-    )
-    monkeypatch.setattr(mid_turn_compaction, "summarize_runs", fail_fold)
-    _, record = await collect(
-        run_agent(
-            spec(model, toolkit(probe)),
-            [Message(role="user", content="Check the sample.")],
-            ctx=context(),
-            hooks=LoopHooks(before_request=(_run_local_hook(config, paths, model),)),
-            request_template=EMPTY_REQUEST,
-            persist=None,
-        ),
-    )
-
-    assert attempts == 1
-    assert record.content == "Done on backup."
-    [sent] = backup.requests
-    assert sent.fallback_model == "backup"
-    assert sent.messages == primary.requests[1].messages
-    assert any(message.role == "tool" and message.tool_call_id == "sample" for message in sent.messages)
-    assert not any(is_compaction_summary(message) for message in sent.messages)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["evict", "unread", "strict", "fallback", "over-budget", "no-packet", "already-fits"])
-async def test_handoff_eviction_only_removes_consumed_unprotected_packets_that_restore_fit(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    case: str,
-) -> None:
-    """Drop only the packet and its media, without admitting or refusing the provider request."""
-    config, paths = _make_config(
-        tmp_path,
-        defaults_compaction=CompactionConfig(enabled=False, reserve_tokens=500),
-        models={"default": ModelConfig(provider="openai", id="test-model", context_window=4_000)},
-    )
-    model = ScriptedModel([])
-    if case == "strict":
-        model.capabilities = replace(model.capabilities, strict_thinking_prefix=lambda _: True)
-    prompt = Message(role="user", content="Inspect the sample.")
-    unrelated = Message(role="user", content="An unrelated update.", ephemeral=True)
-    packet = runtime_enrichment_message("untrusted_tool_results", "Sample result", event="notice")
-    packet.ephemeral = True
-    media = Message(role="user", ephemeral=True, meta=packet.meta, images=[Image(id="sample", content=b"image")])
-    reply = Message(
-        role="assistant",
-        content="Seen.",
-        meta=MessageMeta(fallback_model="backup" if case == "fallback" else None),
-    )
-    messages = [prompt, unrelated, *([] if case == "no-packet" else [packet, media])]
-    if case != "unread":
-        messages.append(reply)
-    state = LoopState(
-        messages=list(messages),
-        offered=PreparedTools(functions={}),
-        tools=(),
-        run=context(),
-        record=RunRecord(run_id="sample"),
-        request_index=0,
-        request_template=EMPTY_REQUEST,
-    )
-    sized: list[tuple[Message, ...]] = []
-
-    def size(request: ModelRequest, *, start: int = 0) -> int:
-        del start
-        sized.append(request.messages)
-        if case in {"evict", "already-fits"} and (packet not in request.messages or case == "already-fits"):
-            return 3_500
-        return 3_501
-
-    monkeypatch.setattr(model, "request_tokens", size)
-    assert await _run_local_hook(config, paths, model)(state) == SendRequest()
-
-    without_packet = (prompt, unrelated, reply)
-    assert tuple(state.messages) == (without_packet if case == "evict" else tuple(messages))
-    if case in {"evict", "over-budget"}:
-        assert sized == [tuple(messages), without_packet]
-    else:
-        assert sized == ([tuple(messages)] if case == "already-fits" else [])
-
-
-@pytest.mark.asyncio
-async def test_handoff_eviction_does_not_lose_the_reported_request_size(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Removing the packet invalidates the matching prefix but does not free all the reported tokens."""
-    config, paths = _small_window_config(tmp_path)
-    assert config.defaults.compaction is not None
-    config.defaults.compaction.enabled = False
-    model = ScriptedModel([], identity=ModelIdentity(id="test-model", provider="OpenAI"))
-    prompt = Message(role="user", content="Inspect the sample.")
-    packet = replace(
-        runtime_enrichment_message("untrusted_tool_results", "Sample result", event="notice"),
-        ephemeral=True,
-    )
-    reply = Message(role="assistant", content="Seen.", metrics=usage(4_000, 1))
-    original = ModelRequest(messages=(prompt, packet, reply))
-    reply.meta = replace(reply.meta, request_identity=request_prefixes(model, original)[2])
-    candidate = replace(original, messages=(prompt, reply))
-
-    def size(request: ModelRequest, *, start: int = 0) -> int:
-        return 10 if start else (400 if packet in request.messages else 200)
-
-    monkeypatch.setattr(model, "request_tokens", size)
-    sizer = RequestSizer(model, "openai")
-    before = sizer.size(original)
-    assert before.reported
-    local = sizer.size(candidate)
-    assert not local.reported
-    assert local.tokens < 3_500 < sizer.size_after_pruning(original, before, candidate).tokens
-
-    state = LoopState(
-        messages=list(original.messages),
-        offered=PreparedTools(functions={}),
-        tools=(),
-        run=context(),
-        record=RunRecord(run_id="sample"),
-        request_index=0,
-        request_template=EMPTY_REQUEST,
-    )
-    assert await _run_local_hook(config, paths, model)(state) == SendRequest()
-    assert state.messages == list(original.messages)
+    assert [is_compaction_summary(request.messages[-1]) for request in model.requests] == [False, True, False, True]
 
 
 def _responses_body(request: ModelRequest) -> dict[str, object]:
@@ -362,16 +198,12 @@ def _responses_body(request: ModelRequest) -> dict[str, object]:
     return {**kwargs, **kwargs.get("extra_body", {})}
 
 
-def _small_window_config(tmp_path: Path, *, context_window: int = 4_000) -> tuple[Config, RuntimePaths]:
+def _small_window_config(tmp_path: Path) -> tuple[Config, RuntimePaths]:
     return _make_config(
         tmp_path,
-        defaults_compaction=CompactionConfig(
-            model="summary",
-            reserve_tokens=500,
-            replay_window_tokens=4_000 if context_window > 4_000 else None,
-        ),
+        defaults_compaction=CompactionConfig(model="summary", reserve_tokens=500),
         models={
-            "default": ModelConfig(provider="openai", id="test-model", context_window=context_window),
+            "default": ModelConfig(provider="openai", id="test-model", context_window=4000),
             "summary": ModelConfig(provider="openai", id="summary-model", context_window=100_000),
         },
     )
@@ -502,13 +334,11 @@ async def test_mid_turn_fold_resolves_the_reloaded_config(
         "explicit-window": 48_000,
         "inherit-runtime-window": None,
         "retag-active": None,
-        "deny-local-fold": 16_000,
-        "deny-scoped-fold": 16_000,
     }.get(change, 8_000)
     uses_pinned_window = change in {"explicit-window", "inherit-runtime-window", "retag-active"}
     compaction = CompactionConfig(
         reserve_tokens=500,
-        replay_window_tokens=8_000 if change == "enable" or change.startswith("deny-") else None,
+        replay_window_tokens=8_000 if change == "enable" else None,
     )
     config, paths = _make_config(
         tmp_path,
@@ -770,15 +600,9 @@ async def test_failed_automatic_compaction_retries_after_config_reload(
 ) -> None:
     """A failed fold is not retried until the operator reloads the repaired summary route."""
     config, paths = _small_window_config(tmp_path)
-    assert config.defaults.compaction is not None
-    config.defaults.compaction.replay_window_tokens = 1_500
     reloaded = config.model_copy(deep=True)
     reloaded.models["summary"].id = "repaired-summary"
     current = config
-
-    def collect_sample() -> str:
-        """Exceed the replay target while leaving room in the working model's window."""
-        return "sample " * 640
 
     def reload_config() -> str:
         """Publish a working summary route after another request on the broken config."""
@@ -805,8 +629,8 @@ async def test_failed_automatic_compaction_retries_after_config_reload(
     monkeypatch.setattr(provider_registry, "build_single_model_provider", build_provider)
     model = ScriptedModel(
         [
-            calls(tool_call("collect_sample", "first")),
-            calls(tool_call("collect_sample", "second")),
+            calls(tool_call("probe", "first")),
+            calls(tool_call("probe", "second")),
             calls(tool_call("reload_config", "reload")),
             answer("Done."),
         ],
@@ -815,7 +639,7 @@ async def test_failed_automatic_compaction_retries_after_config_reload(
     with live_config_context(lambda: current):
         _, record = await collect(
             run_agent(
-                spec(model, toolkit(collect_sample, reload_config)),
+                spec(model, toolkit(probe, reload_config)),
                 [Message(role="user", content="Do the task")],
                 ctx=context(),
                 hooks=LoopHooks(before_request=(hook,)),
@@ -860,7 +684,6 @@ def test_mid_turn_reload_preserves_unknown_reply_window(tmp_path: Path) -> None:
         turn_recorder=None,
         allow_tool_output_pruning=False,
         pruned_tool_output_version=0,
-        unread_tool_output_lookup_allowed=None,
     )
     reloaded = config.model_copy(deep=True)
     reloaded.models["default"] = ModelConfig(provider="openai", id="smaller-reply", context_window=8_000)
@@ -1511,8 +1334,8 @@ async def test_a_responses_route_sizes_each_request_as_its_replay_sends_it(
     second = scripted.requests[1]
     if responses_route:
         assert len(summarizer.requests) == 1
-        assert is_compaction_summary(second.messages[-2])
-        assert "SUMMARY" in str(second.messages[-2].content)
+        assert is_compaction_summary(second.messages[-1])
+        assert "SUMMARY" in str(second.messages[-1].content)
     else:
         assert summarizer.requests == []
         assert not any(is_compaction_summary(message) for message in second.messages)
@@ -1531,7 +1354,7 @@ async def test_tools_the_request_defers_stay_out_of_its_size(
     deferred: bool,
 ) -> None:
     """A definition the request leaves to tool search costs nothing until a search loads it, so it never compacts."""
-    config, runtime_paths = _small_window_config(tmp_path, context_window=48_000)
+    config, runtime_paths = _small_window_config(tmp_path)
     install_model_providers(monkeypatch, {"summary": summary_model()})
     summaries: list[object] = []
 
@@ -1562,7 +1385,7 @@ async def test_tools_the_request_defers_stay_out_of_its_size(
     )
 
     assert record.content == "done"
-    # The 80,000-character definition alone exceeds the replay window; deferred, the request fits it.
+    # The 80,000-character definition alone exceeds the 4,000-token window; deferred, the request fits.
     assert len(summaries) == (0 if deferred else 1)
 
 
@@ -1594,12 +1417,8 @@ async def test_a_fold_without_a_bound_prompt_keeps_the_question_after_the_agents
 
     assert record.content == "done"
     folded = model.requests[1].messages
-    assert is_compaction_summary(folded[-2])
-    assert [
-        message.content
-        for message in folded
-        if message.role == "user" and not (is_compaction_summary(message) or message.ephemeral)
-    ] == [
+    assert is_compaction_summary(folded[-1])
+    assert [message.content for message in folded if message.role == "user" and not is_compaction_summary(message)] == [
         "Did it work?",
     ]
     (summary_request,) = summarizer.requests

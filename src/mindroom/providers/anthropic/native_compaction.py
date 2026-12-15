@@ -33,8 +33,6 @@ if TYPE_CHECKING:
 COMPACTION_BETA: Final = "compact-2026-01-12"
 ON_DEMAND_COMPACTION_BETA: Final = "compact-2026-09-04"
 _COMPACTION_EDIT_TYPE = "compact_20260112"
-_EPHEMERAL_THINKING_KEY = "claude_thinking_with_ephemeral_input"
-_THINKING_BLOCK_TYPES = frozenset({"thinking", "redacted_thinking"})
 # Claude requires at least this many input tokens before it compacts.
 MIN_COMPACTION_THRESHOLD = 50_000
 _NATIVE_COMPACTION_ROUTES: frozenset[ClaudeRouteKind] = frozenset({"anthropic", "vertexai_claude"})
@@ -143,9 +141,8 @@ def native_replay_messages_for_route(
 
     Also returns whether the projection replays a stored checkpoint of ``route``. Thinking after a removed
     checkpoint is signed against a different prefix, so its whole later chain is dropped on routes that do not
-    replay that checkpoint; a response produced after fallback starts a new valid chain. Thinking bound to
-    ephemeral input is dropped only from the historical response that saw it. Legacy manual thinking requires
-    unchanged thinking inside a tool turn and predates prefix binding, so it keeps every signed block.
+    replay that checkpoint; a response produced after fallback starts a new valid chain. Legacy manual thinking
+    requires unchanged thinking inside a tool turn and predates prefix binding, so it keeps every block.
     Unsigned thinking never replays. Each change is to a turn's stored blocks, the only part of a stored Claude turn
     that replays. The input messages are not mutated.
     """
@@ -171,9 +168,8 @@ def native_replay_messages_for_route(
         elif (matches := native_replay_route_matches(message, thinking_route)) is not None:
             stale_thinking = not matches
         dropped_types = {"compaction"}
-        ephemeral_thinking = message.from_history and data.get(_EPHEMERAL_THINKING_KEY) is True
-        if (stale_thinking or ephemeral_thinking) and not manual_thinking:
-            dropped_types.update(_THINKING_BLOCK_TYPES)
+        if stale_thinking and not manual_thinking:
+            dropped_types.update({"thinking", "redacted_thinking"})
         if items:
             replayed = [item for item in items if not _is_unsigned_thinking(item)]
         elif isinstance(blocks, list):
@@ -193,14 +189,13 @@ def record_native_checkpoint_on(
     *,
     checkpoint_prefix: bool,
 ) -> None:
-    """Record a response's native checkpoint and whether its thinking was bound to ephemeral input."""
+    """Record ``meta.native_compaction`` on one completed assistant message, from its response blocks."""
     provider_data = message.provider_data or {}
     # An operator-authored edit can return a raw summary even with managed compaction off.
     if request.has_ephemeral_messages and CLAUDE_BLOCKS_KEY in provider_data:
-        blocks = provider_data[CLAUDE_BLOCKS_KEY]
-        provider_data[CLAUDE_BLOCKS_KEY] = [block for block in blocks if block.get("type") != "compaction"]
-        if any(block.get("type") in _THINKING_BLOCK_TYPES for block in blocks):
-            provider_data[_EPHEMERAL_THINKING_KEY] = True
+        provider_data[CLAUDE_BLOCKS_KEY] = [
+            block for block in provider_data[CLAUDE_BLOCKS_KEY] if block.get("type") != "compaction"
+        ]
     # The API serializes a no-op compaction with a null summary, which the stored blocks omit; restore the
     # explicit marker so the shared selector sees the no-op rather than an opaque payload.
     items = [

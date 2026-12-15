@@ -23,17 +23,13 @@ from mindroom.delegation.parent_updates import (
     render_parent_handoff,
     serialize_parent_channel,
 )
-from mindroom.history.compaction_status import report_compaction_status
 from mindroom.history.summary_input import build_summary_input
-from mindroom.history.tool_pruning import tool_output_recovery_receipt
 from mindroom.history.turn_recorder import TurnRecorder
-from mindroom.history.unread_tool_results import UnreadToolResults
 from mindroom.llm.messages import Message
-from mindroom.llm.runs import RunRecord, ToolExecution
+from mindroom.llm.runs import RunRecord
 from mindroom.prompts import BACKGROUND_JOBS_ENDED_NOTICE
 from mindroom.response_turn import TurnContinuationRunState
 from mindroom.session_storage.agent_storage import create_session_storage
-from mindroom.shell.output import format_shell_completion
 from mindroom.token_counting.counts import utf8_byte_bound
 from mindroom.tool_jobs.consumption import set_consumption_storage
 from mindroom.tool_jobs.conversation_key import ConversationKey
@@ -52,7 +48,6 @@ from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.toolkits import adapt_callable
 from tests.delegation_helpers import _delegate_runtime_context, _runtime_paths
 from tests.fakes.scripted_model import ScriptedModel, ScriptStep, answer, calls, tool_call
-from tests.history_helpers import unread_tool_results_data
 from tests.support.turn_mocks import make_turn_context
 from tests.tool_job_helpers import (
     always_owned,
@@ -167,75 +162,6 @@ async def _after_tool_batch_notice(context: ToolRuntimeContext) -> str:
 
 
 @pytest.mark.asyncio
-async def test_job_notice_on_shell_receipt_is_distinct_from_stderr(tmp_path: Path) -> None:
-    """A plain job notice survives compaction without copying the stderr it followed."""
-    conversation = await _conversation(tmp_path)
-    try:
-        await conversation.start("job_a")
-        await conversation.end("job_a")
-        saved = {"status": "saved_to_file", "path": "outputs/sample.txt", "bytes": 4096}
-        text = format_shell_completion(
-            json.dumps({"mindroom_tool_output": saved}),
-            "warn\n\nmore stderr",
-            return_code=0,
-        )
-        result = Message(role="tool", content=text)
-        with tool_runtime_context(conversation.context), job_notice_context(JobNotices()):
-            await job_notice_hook(conversation.context.recipient)([result], [result])
-
-        notice = f"`job_a` (tool_job_a) completed\n{BACKGROUND_JOBS_ENDED_NOTICE}"
-        assert result.get_content_string() == f"{text}\n\n{notice}"
-        receipt = tool_output_recovery_receipt(result.get_content_string(), appended_notice=result.appended_tool_notice)
-        assert receipt == {
-            **saved,
-            "appended_notice": notice,
-        }
-        assert "appended_tool_notice" not in result.to_dict()
-    finally:
-        await conversation.runtime.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_successive_plain_job_notices_accumulate_on_one_result(tmp_path: Path) -> None:
-    """Each hook invocation adds just its new notice to the result and live provenance."""
-    conversation = await _conversation(tmp_path)
-    result = Message(role="tool", content="Sample output")
-    jobs = ("sample_a", "sample_b")
-    try:
-        with tool_runtime_context(conversation.context), job_notice_context(JobNotices()):
-            hook = job_notice_hook(conversation.context.recipient)
-            for job in jobs:
-                await conversation.start(job)
-                await conversation.end(job)
-                await hook([result], [result])
-        notices = "\n\n".join(f"`{job}` (tool_{job}) completed\n{BACKGROUND_JOBS_ENDED_NOTICE}" for job in jobs)
-        assert result.appended_tool_notice == notices
-        assert result.content == f"Sample output\n\n{notices}"
-        assert "appended_tool_notice" not in result.to_dict()
-    finally:
-        await conversation.runtime.shutdown()
-
-
-def test_strict_compaction_statuses_accumulate_on_a_saved_result() -> None:
-    """Strict status appends keep capture coordinates, with both notices marked and the execution in sync."""
-    saved = {"status": "saved_to_file", "path": "outputs/summary.txt", "bytes": 137}
-    text = json.dumps({"mindroom_tool_output": saved})
-    execution = ToolExecution(tool_name="shell", tool_call_id="sample", result=text)
-    result = Message(role="tool", tool_name="shell", tool_call_id="sample", content=text)
-    run = RunRecord(run_id="sample", tools=[execution])
-    statuses = ("Compaction skipped for this batch.", "Compaction will be retried.")
-    for status in statuses:
-        report_compaction_status([result], run, (), status, strict=True)
-    notices = "\n\n".join(statuses)
-    assert result.appended_tool_notice == notices
-    assert result.content == execution.result == f"{text}\n\n{notices}"
-    assert tool_output_recovery_receipt(result.get_content_string(), appended_notice=result.appended_tool_notice) == {
-        **saved,
-        "appended_notice": notices,
-    }
-
-
-@pytest.mark.asyncio
 async def test_jobs_that_end_between_steps_are_reported_once_together(tmp_path: Path) -> None:
     """Two jobs ending during one tool call make one notice on its result, and the next result has none."""
     conversation = await _conversation(tmp_path)
@@ -260,12 +186,7 @@ async def test_jobs_that_end_between_steps_are_reported_once_together(tmp_path: 
         await conversation.runtime.shutdown()
 
 
-_SAMPLE_REPORT = "Sample observation. " * 500
-_SAVED_SAMPLE = {"status": "saved_to_file", "path": "report.txt", "bytes": 12, "preview": _SAMPLE_REPORT}
-
-
 @pytest.mark.asyncio
-@pytest.mark.parametrize("lookup_enabled", [True, False])
 @pytest.mark.parametrize(
     ("tool_name", "envelope"),
     [
@@ -274,7 +195,7 @@ _SAVED_SAMPLE = {"status": "saved_to_file", "path": "report.txt", "bytes": 12, "
             {
                 "run_id": "workflow-1",
                 "status": "completed",
-                "report": json.dumps({"sample": _SAMPLE_REPORT}),
+                "report": '{"ok": true}',
                 "runtime": {"status": "completed"},
                 "nodes": [],
                 "notice": "1 call failed, handled by script (n1)",
@@ -283,23 +204,18 @@ _SAVED_SAMPLE = {"status": "saved_to_file", "path": "report.txt", "bytes": 12, "
         ),
         pytest.param(
             "workflow_write",
-            {"run_id": "workflow-2", "status": "completed", "report": {"sample": _SAMPLE_REPORT}, "runtime": {}},
+            {"run_id": "workflow-2", "status": "completed", "report": {"ok": True}, "runtime": {}},
             id="headless-workflow",
         ),
         pytest.param(
             "workflow_write",
-            {"run_id": "workflow-3", "status": "failed", "error": _SAMPLE_REPORT, "runtime": {}},
+            {"run_id": "workflow-3", "status": "failed", "error": "Workflow failed", "runtime": {}},
             id="failed-headless-workflow",
-        ),
-        pytest.param(
-            "job",
-            {"run_id": "job-1", "status": "completed", "report": _SAMPLE_REPORT, "runtime": {}},
-            id="collected-job",
         ),
         pytest.param(
             "run_subagent",
             {
-                "result": _SAMPLE_REPORT,
+                "result": '{"ok": true}',
                 "runtime": {"status": "completed"},
                 "receipt": "Subagent ID: child-1",
                 "handoff": "Subagent notes:\n- update: Check the second file.",
@@ -310,7 +226,9 @@ _SAVED_SAMPLE = {"status": "saved_to_file", "path": "report.txt", "bytes": 12, "
             "continue_subagent",
             {
                 "mindroom_tool_output": {
-                    **_SAVED_SAMPLE,
+                    "status": "saved_to_file",
+                    "path": "report.txt",
+                    "bytes": 12,
                     "format": "text",
                     "runtime": {"status": "completed"},
                     "subagent_receipt": "Subagent ID: child-1",
@@ -319,11 +237,10 @@ _SAVED_SAMPLE = {"status": "saved_to_file", "path": "report.txt", "bytes": 12, "
             },
             id="delegation-file",
         ),
-        pytest.param("write_report", {"mindroom_tool_output": _SAVED_SAMPLE}, id="ordinary-file"),
         pytest.param(
-            "shell",
-            {"mindroom_tool_output": {"status": "error", "error": "Capture rejected: " + _SAMPLE_REPORT}},
-            id="capture-rejected",
+            "write_report",
+            {"mindroom_tool_output": {"status": "saved_to_file", "path": "report.txt", "bytes": 12, "format": "text"}},
+            id="ordinary-file",
         ),
     ],
 )
@@ -331,8 +248,6 @@ async def test_background_notice_keeps_structured_delivery_json(
     tmp_path: Path,
     tool_name: str,
     envelope: dict[str, object],
-    *,
-    lookup_enabled: bool,
 ) -> None:
     """A separate job ending does not alter a structured report, receipt, or child's handoff."""
     conversation = await _conversation(tmp_path)
@@ -348,39 +263,12 @@ async def test_background_notice_keeps_structured_delivery_json(
         await conversation.start("job_a")
         with tool_runtime_context(conversation.context), job_notice_context(JobNotices()):
             response = await run_job_turn(job_actor(), model, "work", generated=generated)
-        [result] = [message for message in response.messages if message.role == "tool"]
-        message = result.get_content_string()
+        [message] = _tool_results(response)
         delivery = literal_eval(message) if tool_name == "write_report" else json.loads(message)
         notice = delivery.get("mindroom_tool_output", delivery).pop("notices")
         assert "`job_a`" in notice
         assert BACKGROUND_JOBS_ENDED_NOTICE in notice
         assert delivery == envelope
-
-        capture = envelope.get("mindroom_tool_output")
-        status_note = "Compaction skipped for this batch."
-        if isinstance(capture, dict):
-            report_compaction_status([result], response, (), status_note, strict=True)
-        assert "appended_tool_notice" not in result.to_dict()
-
-        def size(messages: list[Message]) -> tuple[list[Message], int]:
-            return messages, sum(len(message.get_content_string()) for message in messages)
-
-        unread = UnreadToolResults(((1, result),), (), lookup=lambda: lookup_enabled, keep_verbatim=frozenset())
-        handoff, measured = unread.fit(size, 1024)
-        [projected] = unread_tool_results_data(handoff)["results"]
-        assert measured <= 1024
-        assert "content" not in projected
-        if isinstance(capture, dict):
-            expected_status = "saved_to_file" if capture["status"] == "saved_to_file" else "original_not_captured"
-            assert projected["status"] == expected_status
-            assert projected["notices"] == notice
-            assert projected["appended_notice"] == status_note
-            if "subagent_receipt" in capture:
-                assert projected["subagent_receipt"] == capture["subagent_receipt"]
-        else:
-            assert projected["status"] == ("available" if lookup_enabled else "unavailable")
-            assert projected.get("appended_notice") == notice
-        assert json.dumps(projected).count("`job_a`") == 1
     finally:
         await conversation.runtime.shutdown()
 

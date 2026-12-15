@@ -11,7 +11,6 @@ import sqlite3
 from collections.abc import AsyncIterator, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field, replace
-from html import unescape
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -105,16 +104,6 @@ if TYPE_CHECKING:
 
 
 _DEFAULT_TEST_COMPACTION = CompactionConfig()
-
-
-def unread_tool_results_data(messages: Sequence[Message]) -> dict[str, Any]:
-    """Decode the ephemeral handoff and verify its runtime framing."""
-    [packet] = [m for m in messages if m.ephemeral and 'key="untrusted_tool_results"' in m.get_content_string()]
-    assert packet.role == "user"
-    assert packet.meta.runtime_event == "notice"
-    text = packet.get_content_string()
-    data = text.split('cache_policy="volatile">\n', 1)[1].split("\n</item>", 1)[0]
-    return json.loads(unescape(data))
 
 
 def codex_history_model(slot: str | None, *fallbacks: str) -> ModelConfig:

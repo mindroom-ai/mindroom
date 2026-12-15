@@ -31,15 +31,13 @@ from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import RunContext
 from mindroom.agent_modes import resolve_agent_mode, set_agent_mode
 from mindroom.config.agent import AgentConfig, RoomConfig
-from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.generated_agents import GeneratedAgentInfo
 from mindroom.config.main import Config
-from mindroom.config.models import BackgroundToolJobsConfig, CompactionConfig, ModelConfig
+from mindroom.config.models import BackgroundToolJobsConfig, ModelConfig
 from mindroom.constants import primary_records_dir, resolve_runtime_paths
 from mindroom.dispatch_source import HOOK_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.error_handling import MinimalModeUnavailableError, describe_reply_error
-from mindroom.history.summary_message import is_compaction_summary
 from mindroom.hooks.enrichment import is_transient_context
 from mindroom.hooks.types import EnrichmentItem
 from mindroom.llm.events import RunFinished
@@ -62,9 +60,6 @@ from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_access import ToolKey, UnknownToolError
 from mindroom.turn_restrictions import TurnRestrictions
 from tests.access_schema_support import membership_index, with_responder_access
-from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
-from tests.fakes.summary_model import summary_model, summary_steps
-from tests.history_helpers import unread_tool_results_data
 from tests.identity_helpers import persist_entity_accounts
 from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a pytest fixture
     ScriptedProvider,
@@ -980,104 +975,6 @@ async def test_real_response_requests_only_bash_after_deferred_call_and_history(
     replayed_ids = {call["id"] for message in replay for call in message.tool_calls or ()}
     assert any(message.tool_call_id in replayed_ids for message in replay), replay
     assert all("calculate" not in str(message.tool_calls or []) for message in replay)
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("agent_cli_api")
-@pytest.mark.parametrize(
-    ("limit", "edit", "expected"),
-    [
-        (2, None, "unavailable"),
-        (3, None, "unavailable"),
-        (4, None, "available"),
-        (4, "catalog", "unavailable"),
-        (4, "run_shell_command", "unavailable"),
-        (4, "read_tool_output", "unavailable"),
-        (4, "unrelated_tool", "available"),
-    ],
-)
-async def test_compaction_handoff_uses_the_live_minimal_catalog_authority_and_budget(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    limit: int,
-    edit: str | None,
-    expected: str,
-) -> None:
-    registry = TurnToolRegistry()
-    runtime = _runtime_context(tmp_path, cli_registry=registry)
-    config = runtime.config
-    config.agents["helper"] = AgentConfig(
-        display_name="Helper",
-        tools=["shell", "calculator"],
-        max_tool_calls_per_turn=limit,
-    )
-    config.defaults.compaction = CompactionConfig(enabled=True, model="summary", reserve_tokens=500)
-    config.models["default"].context_window = 4_000
-    config.models["summary"] = ModelConfig(provider="openai", id="summary-model", context_window=100_000)
-    persist_entity_accounts(config, runtime.runtime_paths)
-    current = config
-    runtime = replace(runtime, config_provider=lambda: current)
-    owners = []
-
-    async def reload() -> None:
-        nonlocal current
-        if edit is None:
-            return
-        current = config.model_copy(deep=True)
-        if edit == "catalog":
-            current.agents["helper"].tools = ["shell"]
-        else:
-            current.tool_approval.rules = [ApprovalRuleConfig(match=edit, action="require_approval")]
-
-    async def run_shell_command(args: str, kill_after: int = 120, tail: int = 100) -> str:
-        owner = shell_cli_owner(registry)
-        owners.append(owner)
-        call_id = uuid4()
-        await owner.operation(
-            window=cli_window(),
-            operation=ToolCallOperation(
-                operation="tools.call",
-                toolkit="calculator",
-                function="calculate",
-                arguments={"action": "add", "a": 2, "b": 3},
-                call_id=call_id,
-            ),
-        )
-        assert (await settled_receipt(owner, str(call_id)))["status"] == "completed"
-        if edit != "read_tool_output":
-            await reload()
-        return "sample report " * 2_000
-
-    async def check_probe_did_not_dispatch() -> None:
-        [owner] = owners
-        assert not owner.control_calls
-        assert owner.catalog.can_admit_calls(limit - 2)
-        assert not owner.catalog.can_admit_calls(limit - 1)
-
-    model = ScriptedModel(
-        [
-            calls(tool_call("bash", "collect", command="collect-sample")),
-            [Await(check_probe_did_not_dispatch), *answer("done")],
-        ],
-    )
-    # Reload the reader's policy during the summary, after the reservation was sized.
-    summary = (
-        summary_model([Await(reload), *summary_steps("Short sample report.")])
-        if edit == "read_tool_output"
-        else summary_model()
-    )
-    install_model_providers(monkeypatch, {"default": model, "summary": summary})
-    install_scripted_shell(monkeypatch, run_shell_command)
-    ctx = replace(_turn_context(), agent_mode="minimal", run_id=None, execution_identity=runtime.execution_identity)
-    with tool_runtime_context(runtime):
-        result = await ai.ai_response(ctx, runtime.runtime_paths, config)
-
-    assert result.text.endswith("done")
-    _, rewritten = model.requests
-    assert any(is_compaction_summary(message) for message in rewritten.messages)
-    [output] = unread_tool_results_data(rewritten.messages)["results"]
-    assert output["status"] == expected
-    assert output.get("reader") == ("read_tool_output" if expected == "available" else None)
 
 
 @pytest.mark.asyncio

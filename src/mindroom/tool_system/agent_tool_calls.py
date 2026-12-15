@@ -271,11 +271,6 @@ class PreparedAgentToolCatalog:
         """Check the exact prepared binding, including its live catalog lifetime."""
         return not self._closed and self._bindings.get(binding.key) is binding
 
-    def can_admit_calls(self, count: int = 1) -> bool:
-        """Whether the open catalog has budget for the given number of calls."""
-        limit = self.max_tool_calls_per_turn
-        return not self._closed and (limit is None or self._call_count + count <= limit)
-
     @asynccontextmanager
     async def dispatch(
         self,
@@ -624,7 +619,8 @@ def _admit_call(
             validate_tool_arguments(validation_parameters, arguments, nullable_optional_parameters=nullable)
     except InvalidToolArgumentsError as exc:
         return _failure(binding, call_id, arguments, _invalid_arguments_reason(binding, arguments) or str(exc))
-    if not catalog.can_admit_calls():
+    limit = catalog.max_tool_calls_per_turn
+    if limit is not None and catalog._call_count >= limit:
         return _failure(binding, call_id, arguments, "Tool call limit reached")
     denial = check_turn_restrictions(
         catalog.authority.turn_restrictions,

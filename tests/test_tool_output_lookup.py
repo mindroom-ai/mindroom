@@ -655,7 +655,6 @@ async def test_lookup_in_minimal_or_sandbox_builds(tmp_path: Path, surface: str)
     """Only ordinary minimal hides lookup behind Bash; sandboxes have no CLI."""
     runtime = _cli_runtime(tmp_path)
     build = _lookup_build(tmp_path, surface, runtime)
-    assert offered_tool_output_version(build.spec) == 2
     if surface.endswith("-sandbox"):
         assert not build.surface.cli_shell
         if surface == "minimal-sandbox":
@@ -667,7 +666,6 @@ async def test_lookup_in_minimal_or_sandbox_builds(tmp_path: Path, surface: str)
         return
 
     assert set(presented_build(build).spec.functions) == {"bash"}
-    assert offered_tool_output_version(presented_build(build).spec) == 1
     turn = minimal_turn(build, session_preamble="", transient_memory="", system_enrichment=(), transient_enrichment=())
     assert _NAME in system_text(turn.system_messages)
     session = _session("s1", agent_id=build.spec.id)

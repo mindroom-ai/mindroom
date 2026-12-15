@@ -24,7 +24,6 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from mindroom import ai_runtime
-from mindroom.agent_cli.lifetime import current_cli_lifetime
 from mindroom.agent_loop.model_loop import LoopHooks, SendRequest, StreamSteerHook
 from mindroom.agent_loop.output_limit import OutputLimitPolicy
 from mindroom.agent_loop.tools import PlannedCall, decline_planned_call, failed_answer
@@ -59,7 +58,6 @@ from mindroom.tool_jobs.consumption import acknowledge_saved_run
 from mindroom.tool_jobs.execution import agent_tool_middleware, job_definitions_hook
 from mindroom.tool_jobs.notices import clear_turn_start_job_notes, job_notice_hook
 from mindroom.tool_system.runtime_context import live_runtime_config
-from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.tool_hooks import resolve_tool_batch_hooks
 from mindroom.usage.storage import carry_request_usage
 from mindroom.workflow_runs.peer_delivery import peer_mail_hooks
@@ -147,21 +145,6 @@ def offered_tool_output_version(spec: AgentSpec) -> int:
     )
 
 
-def _cli_tool_output_lookup_allowed(state: LoopState) -> bool:
-    lifetime = current_cli_lifetime()
-    owner = lifetime.owner if lifetime is not None else None
-    return owner is not None and owner.can_call_through_bash(
-        ToolKey(READ_TOOL_OUTPUT_NAME, READ_TOOL_OUTPUT_NAME),
-        run_id=state.record.run_id,
-    )
-
-
-def _tool_output_lookup(spec: AgentSpec, *, via_cli: bool = False) -> Callable[[LoopState], bool] | None:
-    if offered_tool_output_version(spec) != PRUNED_TOOL_OUTPUT_VERSION:
-        return None
-    return _cli_tool_output_lookup_allowed if via_cli else lambda _: True
-
-
 def agent_loop_hooks(
     build: AgentBuild,
     turn: HookTurn,
@@ -198,10 +181,6 @@ def agent_loop_hooks(
     hooks = _loop_hooks(
         turn,
         model=build.spec.model,
-        unread_tool_output_lookup_allowed=_tool_output_lookup(
-            build.spec,
-            via_cli=build.surface.mode == "minimal" and build.surface.worker_sandbox is None,
-        ),
         scope=HistoryScope(kind="agent", scope_id=agent_name),
         history_settings=build.history_settings,
         deferred_tools=build.request_template.deferred_tools,
@@ -264,7 +243,6 @@ def leader_loop_hooks(built: BuiltTeam, turn: HookTurn) -> LoopHooks:
     return _loop_hooks(
         turn,
         model=built.spec.leader.model,
-        unread_tool_output_lookup_allowed=_tool_output_lookup(built.spec.leader),
         scope=HistoryScope(kind="team", scope_id=built.spec.leader.id),
         history_settings=built.history_settings,
         deferred_tools=DeferredTools(),
@@ -320,7 +298,6 @@ def _loop_hooks(
     turn: HookTurn,
     *,
     model: ModelProvider,
-    unread_tool_output_lookup_allowed: Callable[[LoopState], bool] | None,
     scope: HistoryScope,
     history_settings: ResolvedHistorySettings,
     deferred_tools: DeferredTools,
@@ -378,7 +355,6 @@ def _loop_hooks(
     control = turn.loop_control
     if control is not None:
         before_request.append(control.before_compaction)
-
     before_request.append(
         mid_turn_compaction_hook(
             config=turn.config,
@@ -396,7 +372,6 @@ def _loop_hooks(
             inputs=turn.history_inputs,
             allow_tool_output_pruning=turn.allow_tool_output_pruning,
             pruned_tool_output_version=turn.pruned_tool_output_version,
-            unread_tool_output_lookup_allowed=unread_tool_output_lookup_allowed,
             on_handoff_folded=clear_turn_start_job_notes,
             show_tool_limit=show_tool_limit,
             child_limits=_child_meter_limits,
