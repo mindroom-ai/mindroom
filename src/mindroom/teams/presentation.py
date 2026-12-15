@@ -337,7 +337,7 @@ class TeamStreamPresentation:
             part.before = transform(part.before)
         self._set_slot_text(slot, transform(self._slot_text(slot)))
 
-    def normalize_restored_markers(self) -> dict[str | None, str]:
+    def normalize_restored_markers(self) -> None:
         """Apply the old visible approval's standalone-slot rule to its raw v3 snapshot."""
         # LEGACY_COMPAT: the v3 writer before per-run projection froze raw slots but displayed filtered copies.
         # Last legacy writer: the pre-projection v3 format (unchanged schema); remove only standalone slot markers.
@@ -345,18 +345,14 @@ class TeamStreamPresentation:
         slots = (*self.member_ids, None)
         document = "\n\n".join(self._slot_text(slot) for slot in slots)
         verified = self.show_tool_calls and tool_markers_match_trace(document, self.tool_trace)
-        shown: dict[str | None, str] = {}
         for slot in slots:
             text = self._slot_text(slot)
             prose = strip_visible_tool_markers(text) if verified else text
-            shown[slot] = prose
             if is_standalone_no_reply(prose):
-                shown[slot] = ""
                 markers = "\n\n".join(line for line in text.splitlines() if is_visible_tool_marker_line(line))
                 self._set_slot_text(slot, markers)
                 if not markers:
                     self.separate_next_slots.discard(slot)
-        return shown
 
     def document(self, *, progress: bool) -> TeamStreamPresentation:
         """Materialize decided paragraphs for display, without exposing undecided ones in a snapshot."""

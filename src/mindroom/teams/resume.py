@@ -251,8 +251,8 @@ def continued_team_pause(
 
     Each call waits in the slot ``pending_call_slot`` names, the rule the approval card anchors by too. The approval
     card of a member's own delegation call adds no marker: the member's slot already shows that call pending under
-    its own id, and the resume finishes it there. Every other call waits under its own id. When no-report lines
-    are hidden, the frozen document still keeps them so the resume reads each run as it was.
+    its own id, and the resume finishes it there. Every other call waits under its own id. A quiet check still
+    keeps its hidden no-report lines in the frozen document for the resume.
     """
     member_ids = presentation.member_ids
     for requirement in paused.requirements:
@@ -577,13 +577,13 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
                     if attempt.apply(event) and progress is not None:
                         await progress(attempt.chunk(finished=False))
         continued = attempt.terminal_record()
-        presentation = presentation.document(progress=False)
         paused = paused_attempt_from_response(continued, toolkit_owners=built.spec.tool_owners())
         if paused is not None:
-            return continued_team_pause(presentation, paused, quiet=quiet)
+            return continued_team_pause(attempt.pause_document(), paused, quiet=quiet)
         if continued.status is not RunStatus.completed:
             # Paused on a call no approval asks about and no delegation answers, as the agent resume fails on it.
             raise pause_without_approval_error(continued, entity_label="team")
+        presentation = presentation.document(progress=False)
         if show_tool_calls:
             tool_trace_collector.extend(presentation.tool_trace)
         # Each member run of this team run is a stored row of it, the resume's updated in place; read only when needed.

@@ -1940,10 +1940,10 @@ async def test_a_direct_visible_team_wake_checks_the_whole_team_for_findings(
         assert turn.homeserver.statuses[0] == "pending"
         assert turn.homeserver.statuses[-1] == "completed"
         final = turn.homeserver.bodies[-1]
-        assert not any(
-            status == "pending" and "**Writer**: No" in body
+        assert any(
+            status == "pending" and "**Writer**: No" in body.splitlines()
             for status, body in zip(turn.homeserver.statuses, turn.homeserver.bodies, strict=True)
-        )
+        ) is (writer_prefix is not None)
         if checker_answer == _CHECKER_OUTPUT:
             assert any(_CHECKER_OUTPUT in body for body in turn.homeserver.bodies[:-1])
         if report is None:
@@ -2963,11 +2963,13 @@ async def test_a_silent_schedule_s_resumed_finding_that_streamed_no_text_is_show
 
 @pytest.mark.usefixtures("echo_tool")
 @pytest.mark.parametrize(
-    ("legacy", "show_tool_calls"),
+    ("legacy", "show_tool_calls", "second_pause"),
     [
-        pytest.param(False, True, id="current"),
-        pytest.param(True, True, id="legacy"),
-        pytest.param(True, False, id="legacy-hidden-tools"),
+        pytest.param(False, True, False, id="current"),
+        pytest.param(False, False, False, id="current-hidden-tools"),
+        pytest.param(True, True, False, id="legacy"),
+        pytest.param(True, False, False, id="legacy-hidden-tools"),
+        pytest.param(False, True, True, id="marker-at-second-pause"),
     ],
 )
 async def test_a_visible_team_approval_restores_the_shown_document_not_its_raw_no_report_slot(
@@ -2975,17 +2977,27 @@ async def test_a_visible_team_approval_restores_the_shown_document_not_its_raw_n
     monkeypatch: pytest.MonkeyPatch,
     legacy: bool,
     show_tool_calls: bool,
+    second_pause: bool,
 ) -> None:
-    """A v3 pause hid the checker's marker only in its displayed copy; its raw slot must not resurface."""
+    """A pause keeps a genuine `No` in order, but not a standalone marker, even across a v3 restore."""
+    prior = "Checked the logs." if legacy else ""
+    approvals = [calls(tool_call("echo", "approve", text="hi"), content=None if second_pause else "No")]
+    if second_pause:
+        approvals.append(calls(tool_call("echo", "again", text="again"), content="NO_REPLY"))
     turn = await _turn(
         tmp_path,
         monkeypatch,
         streaming=True,
         show_tool_calls=show_tool_calls,
         scripts={
-            "default": [calls(tool_call("delegate_task_to_members", "call-all", task="Check")), answer("NO_REPLY")],
-            "writer-model": [calls(tool_call("echo", "approve", text="hi"), content="No"), answer("Disk full.")],
+            "default": [
+                *([calls(tool_call("delegate_task_to_members", "earlier", task="Check the logs"))] if legacy else []),
+                calls(tool_call("delegate_task_to_members", "call-all", task="Check disk usage")),
+                answer("NO_REPLY"),
+            ],
+            "writer-model": [*([answer(prior)] if legacy else []), *approvals, answer("Disk full.")],
             "checker-model": [
+                *([answer("NO_REPLY")] if legacy else []),
                 calls(tool_call("calculate", "inspect", action="multiply", a=6, b=7)),
                 answer("NO_REPLY"),
             ],
@@ -2994,26 +3006,41 @@ async def test_a_visible_team_approval_restores_the_shown_document_not_its_raw_n
     turn.bot.config.agents["writer"].tools = [_ECHO_TOOL]
     turn.bot.config.agents["checker"].tools = ["calculator"]
 
+    echo = "\n\n🔧 `echo` [1]" if show_tool_calls else ""
+    writer_text = f"{prior}\n\nNo" if legacy else "No"
+    waiting_writer = f"{writer_text}{echo}{' ⏳' if show_tool_calls else ''}"
+
     def freeze(presentation: TeamStreamPresentation, paused: PausedAttempt, *, quiet: bool) -> PausedAttempt:
+        # A v3 writer kept mixed member prose as shown, but stored a completed checker marker it did not display.
         saved = continued_team_pause(presentation, paused, quiet=quiet)
-        if not legacy:
-            return saved
-        raw_checker = f"{presentation.per_member['checker'].rstrip()}\n\nNO_REPLY".lstrip()
-        raw = replace(presentation, per_member=presentation.per_member | {"checker": raw_checker})
+        shown = replace(presentation, per_member=presentation.per_member | {"writer": waiting_writer})
+        raw_checker = f"{shown.per_member['checker'].rstrip()}\n\nNO_REPLY".lstrip()
+        raw = replace(shown, per_member=shown.per_member | {"checker": raw_checker})
         state = saved.response_presentation_state | {"members": raw.to_state()["members"]}
-        return replace(saved, response_presentation_state=state)
+        return replace(saved, response_text=shown.render_body(finished=False), response_presentation_state=state)
 
-    with patch("mindroom.teams.envelope.continued_team_pause", side_effect=freeze):
-        await _respond_auto_approved(turn, _auditable_schedule(_plain_request(_target()), visible=True), team=True)
+    if legacy:
+        monkeypatch.setattr("mindroom.teams.envelope.continued_team_pause", freeze)
+    await _respond_auto_approved(turn, _auditable_schedule(_plain_request(_target()), visible=True), team=True)
 
-    assert "pending" in turn.homeserver.statuses
+    waiting = [
+        body
+        for status, body in zip(turn.homeserver.statuses, turn.homeserver.bodies, strict=True)
+        if status == "pending"
+    ]
     assert any("Disk full." in body for body in turn.homeserver.bodies[:-1])
     assert all("NO_REPLY" not in body for body in turn.homeserver.bodies)
     final = turn.homeserver.bodies[-1]
     assert turn.homeserver.statuses[-1] == "completed"
     assert final.count("Disk full.") == 1
-    assert sum(line in {"No", "**Writer**: No"} for line in final.splitlines()) == 1
-    assert ("🔧 `calculate` [2]" in final) is show_tool_calls
+    if second_pause:
+        assert any("🔧 `echo` [2] ⏳" in body for body in waiting)
+    else:
+        assert f"**Writer**: {writer_text}{echo}\n\nDisk full." in final
+        assert sum(line in {"No", "**Writer**: No"} for line in final.splitlines()) == 1
+        assert any(f"**Writer**: {waiting_writer}" in body for body in waiting)
+    checker_index = 3 if second_pause else 2
+    assert (f"🔧 `calculate` [{checker_index}]" in final) is show_tool_calls
     assert (await turn.reply()).state is rl.ReplyState.COMPLETED
 
 

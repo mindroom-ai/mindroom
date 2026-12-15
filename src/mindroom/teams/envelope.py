@@ -873,7 +873,6 @@ class _TeamTurn:
             )
             return
         record = attempt.terminal_record()
-        attempt.presentation = attempt.presentation.document(progress=False)
         if record.status is RunStatus.paused:
             paused = self.resolve_paused(attempt, record)
             if paused.response_text or shown is not None:
@@ -884,6 +883,7 @@ class _TeamTurn:
                 )
             yield AttemptResolved(paused)
             return
+        attempt.presentation = attempt.presentation.document(progress=False)
         silent_answer = (
             settle_team_no_report(attempt.presentation, record, record.ended_member_runs, quiet=quiet)
             if quiet or visible_check
@@ -933,7 +933,7 @@ class _TeamTurn:
         if paused is None:
             raise pause_without_approval_error(record, entity_label="team")
         return replace(
-            continued_team_pause(attempt.presentation, paused, quiet=self.ctx.allow_no_report_response),
+            continued_team_pause(attempt.pause_document(), paused, quiet=self.ctx.allow_no_report_response),
             runtime_model_name=attempt.runtime_model_name,
             team_member_model_names=tuple(sorted(attempt.members.model_names.items())),
         )

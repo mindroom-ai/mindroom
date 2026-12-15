@@ -55,7 +55,7 @@ class TeamAttempt:
     prepared_history: PreparedHistoryState | None
     records: TerminalRecord[TeamRunRecord] = field(default_factory=partial(TerminalRecord, TeamRunRecord))
     hold_no_reply: bool = False
-    # A live run's reserved prefix, or whether it has streamed new, unambiguous prose.
+    # A run's reserved prefix, or whether its prose streamed here (True) or was restored (False).
     _run_text: dict[str, DeferredTeamText | bool] = field(default_factory=dict, init=False, repr=False)
 
     login_fallback: FallbackLoginCapture = field(default_factory=FallbackLoginCapture, init=False)
@@ -88,30 +88,21 @@ class TeamAttempt:
         shown = self.presentation.document(progress=status is not RunStatus.error)
         return shown.text_without_tool_markers(finished=status is RunStatus.completed)
 
+    def pause_document(self) -> TeamStreamPresentation:
+        """Settle held prose at the durable paragraph break, before the pending calls are added."""
+        for part in self._run_text.values():
+            if isinstance(part, DeferredTeamText) and part.text.strip() and not is_standalone_no_reply(part.text):
+                part.visibility = "decided"
+        self.presentation = self.presentation.document(progress=False)
+        return self.presentation
+
     def restore_paused_text(self, paused: TeamRunRecord) -> None:
-        """Normalize the old displayed slots and seed only the still-ambiguous legs of this approval."""
+        """Sanitize legacy slots; a run with carried prose no longer needs to hold its prefix."""
         if not self.hold_no_reply:
             return
-        saved = self.presentation.normalize_restored_markers()
-        earlier = {
-            (run.agent_id, (run.content or "").strip())
-            for run in paused.ended_member_runs
-            if run.status is RunStatus.completed
-        }
+        self.presentation.normalize_restored_markers()
         for run in (paused, *paused.member_responses):
-            text = (run.content or "").strip()
-            if not text:
-                continue
-            slot = (
-                None
-                if isinstance(run, TeamRunRecord)
-                else self.presentation.resolve_member_id(run.agent_id, run.agent_display_name)
-            )
-            if is_no_reply_prefix(text) and (text != saved[slot].strip() or (slot, text) in earlier):
-                part = self.presentation.reserve_text(slot)
-                part.text = f"{text}\n\n"
-                self._run_text[run.run_id] = part
-            else:
+            if (text := (run.content or "").strip()) and not is_standalone_no_reply(text):
                 self._run_text[run.run_id] = False
 
     def _project_delta(self, slot: str | None, run_id: str, delta: TextDelta) -> TextDelta | None:
@@ -139,16 +130,15 @@ class TeamAttempt:
         if not failed and (state is True or (not self.hold_no_reply and self.prepared_history is not None)):
             return
         part = state if isinstance(state, DeferredTeamText) else None
-        raw = run.handover_content
-        marker = self.hold_no_reply and not failed and is_standalone_no_reply(raw or "")
-        handover = raw if part is not None else run.new_handover_content
+        handover = run.new_handover_content
+        marker = self.hold_no_reply and state is not False and not failed and is_standalone_no_reply(handover or "")
         if part is not None and (failed or marker or not handover):
             self.presentation.resolve_prefix(slot, part, discard=True)
             part = None
         if not handover or marker:
             return
         if part is not None and part.text.endswith("\n\n") and handover.startswith(part.text):
-            # A completion-only answer followed the reserved text across a tool or approval.
+            # A completion-only answer followed the reserved text across a tool.
             part.visibility = "decided"
             handover = handover.removeprefix(part.text)
             part = None
