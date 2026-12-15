@@ -430,9 +430,9 @@ class _Rewrite:
 
 @dataclass(frozen=True)
 class _Fold:
-    """A validated fold's request size and optional deferred commit callback."""
+    """A validated fold's retained replay size and optional deferred commit callback."""
 
-    rewritten_tokens: int
+    replay_tokens: int
     commit: Callable[[], Awaitable[None]] | None = None
 
 
@@ -731,7 +731,7 @@ async def _finish_fold(
         client_triggered=compaction.model.capabilities.native_compaction_client_triggered,
     )
     limit = policy.inputs.execution_plan.limit_tokens
-    if limit is not None and fold.rewritten_tokens > limit:
+    if limit is not None and fold.replay_tokens > limit:
         # What stays (system prompt, tools, summary, prompt) exceeds the replay window on its own; compacting again
         # would only summarize each new tool result before the model ever saw it.
         logger.warning(
@@ -877,6 +877,7 @@ async def _summarize(  # noqa: C901 - budget, validation, and the two commit own
     has_handoff = bool(unread.results or unread.media)
 
     def prepare_rewrite(summary: Message) -> _Rewrite:
+        hard_limit = plan.fit_limit_tokens
         rewrite = _fit_rewrite(
             messages,
             layout,
@@ -884,10 +885,17 @@ async def _summarize(  # noqa: C901 - budget, validation, and the two commit own
             unread,
             size_request,
             replay_limit=limit,
-            hard_limit=plan.fit_limit_tokens,
+            hard_limit=hard_limit,
             scoped=scope_fold is not None,
         )
-        rewrite.require_fit(summary, policy.sizer.model, hard_limit=plan.fit_limit_tokens)
+        # Keep the best measured rewrite if replay alone misses and the original cannot fit the provider.
+        if not (
+            scope_fold is None
+            and has_handoff
+            and hard_limit is not None
+            and rewrite.tokens <= hard_limit < request_tokens
+        ):
+            rewrite.require_fit(summary, policy.sizer.model, hard_limit=hard_limit)
         return rewrite
 
     try:
@@ -986,7 +994,8 @@ async def _summarize(  # noqa: C901 - budget, validation, and the two commit own
                     workspace_root=workspace_root,
                 )
 
-            return _Fold(rewritten_tokens, commit=commit_run_local)
+            stem_tokens = rewritten_tokens if prepared.stem_tokens is None else prepared.stem_tokens
+            return _Fold(min(stem_tokens, rewritten_tokens), commit=commit_run_local)
         store, session = scope_fold
         return await _compact_scope(
             compaction,
@@ -1220,7 +1229,7 @@ def _fit_rewrite(
     if not has_handoff or (not scoped and limit is not None and limit != hard_limit):
         stem = [*before, *after]
         stem_tokens = size_request(stem)
-        # Only the retained rewrite can justify exceeding replay, not the packet alone.
+        # Only the retained stem can move the search off the replay target.
         if not scoped and limit is not None and stem_tokens > limit:
             limit = hard_limit
         if not has_handoff:

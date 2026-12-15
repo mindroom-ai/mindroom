@@ -735,15 +735,17 @@ async def test_oversized_batches_survive_empty_retry_then_drop_on_next_committed
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("oversized", [False, True], ids=["original-fits-provider", "original-exceeds-provider"])
 async def test_run_local_handoffs_fit_the_replay_target_when_the_retained_stem_fits(
     tmp_path: Path,
     summary_calls: SummaryCalls,
+    oversized: bool,
 ) -> None:
     config, paths = _config(tmp_path, context_window=8_000, replay_window_tokens=4_000)
 
     def report(label: str) -> str:
-        """Return a report that is larger than the replay target, but fits the hard window on its own."""
-        return label * 4_400
+        """Return a report that exceeds replay, and for the larger case also the provider limit."""
+        return label * (8_900 if oversized else 4_400)
 
     model = ScriptedModel(
         [
@@ -764,8 +766,8 @@ async def test_run_local_handoffs_fit_the_replay_target_when_the_retained_stem_f
 
     assert record.content == "Done"
     _, first, second = model.requests
-    assert 3_500 < originals[1] <= 7_500
-    assert 3_500 < originals[2] <= 7_500
+    assert all(tokens > 3_500 for tokens in originals[1:])
+    assert [tokens > 7_500 for tokens in originals[1:]] == [oversized, oversized]
     for request, call_id, label in ((first, "first", "red "), (second, "second", "new ")):
         [result] = unread_tool_results_data(request.messages)["results"]
         assert result["tool_call_id"] == call_id
@@ -1799,22 +1801,26 @@ async def test_rewritten_request_over_the_limit_raises_the_summary_budget_error(
 
 
 @pytest.mark.asyncio
-async def test_run_local_replay_only_rewrite_miss_sends_the_original(
+@pytest.mark.parametrize("original_tokens", [4_100, 8_940], ids=["original-fits-provider", "original-exceeds-provider"])
+async def test_run_local_replay_only_rewrite_miss_respects_provider_limit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     summary_calls: SummaryCalls,
+    original_tokens: int,
 ) -> None:
     config, paths = _config(tmp_path, context_window=8_000, replay_window_tokens=4_000)
-    model = ScriptedModel([calls(tool_call("probe", "sample")), answer("Done")])
+    model = ScriptedModel([calls(tool_call("probe", "first")), calls(tool_call("probe", "second")), answer("Done")])
     sized_rewrites: list[int] = []
 
     def size(request: ModelRequest, *, start: int = 0) -> int:
         del start
         if any(message.role == "tool" for message in request.messages):
-            return 4_100
-        if tool_results_handoff(request.messages) and any(is_compaction_summary(m) for m in request.messages):
-            sized_rewrites.append(3_501)
-            return 3_501  # Too large for replay (3,500), below the actual fit limit (7,500).
+            return original_tokens
+        if any(is_compaction_summary(message) for message in request.messages):
+            if tool_results_handoff(request.messages):
+                sized_rewrites.append(3_550)
+                return 3_550  # Too large for replay (3,500), below the provider's fit limit (7,500).
+            return 3_450
         return 200
 
     monkeypatch.setattr(model, "request_tokens", size)
@@ -1825,11 +1831,20 @@ async def test_run_local_replay_only_rewrite_miss_sends_the_original(
     assert record.content == "Done"
     assert summary_calls.inputs
     assert sized_rewrites
-    assert not observed
-    assert COMPACTED_REQUESTS_METADATA_KEY not in (record.metadata or {})
-    _, sent = model.requests
-    assert sent.messages[-1].role == "tool"
-    assert not any(is_compaction_summary(message) for message in sent.messages)
+    _, first, second = model.requests
+    if original_tokens <= 7_500:
+        assert not observed
+        assert COMPACTED_REQUESTS_METADATA_KEY not in (record.metadata or {})
+        for sent in (first, second):
+            assert sent.messages[-1].role == "tool"
+            assert not any(is_compaction_summary(message) for message in sent.messages)
+    else:
+        # The transient packet exceeds replay but must not stop the next automatic fold.
+        assert [model.request_tokens(sent) for sent in (first, second)] == [3_550, 3_550]
+        for sent, call_id in ((first, "first"), (second, "second")):
+            [result] = unread_tool_results_data(sent.messages)["results"]
+            assert result["tool_call_id"] == call_id
+        assert [ctx.token_count_after for ctx in observed if ctx.token_count_after is not None] == [3_550, 3_550]
 
 
 @pytest.mark.asyncio
