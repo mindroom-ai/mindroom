@@ -11,6 +11,7 @@ import asyncio
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import cached_property
+from html import escape
 from time import monotonic
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -57,10 +58,14 @@ from mindroom.history.types import owner_scope
 from mindroom.history.warm_frames import remember_fork_frame, warm_frame_key
 from mindroom.hooks.types import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE
 from mindroom.llm.messages import (
+    Message,
     is_consumable_runtime_event,
     is_media_follow_up,
+    is_own_model_message,
     is_queued_notice_message,
     is_standing_turn_context,
+    media_items,
+    stable_serialize,
 )
 from mindroom.llm.runs import PROVIDER_CALLS_INCOMPLETE, RunRecord, RunStatus, TeamRunRecord
 from mindroom.logging_config import get_logger
@@ -79,7 +84,13 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
     from typing import Any
 
-    from mindroom.agent_loop.model_loop import BeforeRequestHook, LoopState, RequestDecision
+    from mindroom.agent_loop.model_loop import (
+        AfterTurnHook,
+        BeforeRequestHook,
+        LoopState,
+        OptionalInputHook,
+        RequestDecision,
+    )
     from mindroom.config.main import Config
     from mindroom.config.models import ModelPricing
     from mindroom.constants import RuntimePaths
@@ -98,7 +109,6 @@ if TYPE_CHECKING:
         ResolvedHistorySettings,
         ResolvedReplayPlan,
     )
-    from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider, ModelRequest
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.run_storage import RunStorage
@@ -141,6 +151,7 @@ class _MidTurnCompaction:
     pruned_tool_output_version: int
     execution_identity: ToolExecutionIdentity | None = None
     on_handoff_folded: Callable[[], None] | None = None
+    offer_unread_results: Callable[[Message], None] | None = None
     show_tool_limit: bool = True
     child_limits: Callable[[AnyRunRecord], ChildMeterLimits | None] | None = None
     last_meter_at: float | None = None
@@ -334,6 +345,7 @@ def mid_turn_compaction_hook(
     allow_tool_output_pruning: bool = True,
     pruned_tool_output_version: int = PRUNED_TOOL_OUTPUT_VERSION,
     on_handoff_folded: Callable[[], None] | None = None,
+    offer_unread_results: Callable[[Message], None] | None = None,
     show_tool_limit: bool = True,
     child_limits: Callable[[AnyRunRecord], ChildMeterLimits | None] | None = None,
 ) -> BeforeRequestHook:
@@ -341,7 +353,8 @@ def mid_turn_compaction_hook(
 
     A fold lands in the scope of ``storage`` when the run's requests replay its stored history under ``replay_plan``;
     ``lifecycle`` shows the fold through the reply's notices and ``turn_recorder`` records the folded calls for an
-    interrupted record. Refreshes the compaction policy after a config reload without changing the request sizer.
+    interrupted record. ``offer_unread_results`` stages optional input only after the fold and its effects commit.
+    Refreshes the compaction policy after a config reload without changing the request sizer.
     """
     resolved = inputs or resolve_history_preparation_inputs(
         config=config,
@@ -364,6 +377,7 @@ def mid_turn_compaction_hook(
         pruned_tool_output_version=pruned_tool_output_version,
         execution_identity=execution_identity,
         on_handoff_folded=on_handoff_folded,
+        offer_unread_results=offer_unread_results,
         show_tool_limit=show_tool_limit,
         child_limits=child_limits,
     )
@@ -598,6 +612,7 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
     else:
         if isinstance(fold, _Fold):
             await _finish_fold(compaction, state, policy, fold, folded_messages=layout.folded, requested=requested)
+            await _offer_unread_results(compaction, state, policy, layout, live_request)
             return
         failure = fold
         # A failed manual compact_context request must not stop automatic compaction.
@@ -639,6 +654,146 @@ async def _finish_fold(
     else:
         # A manual fold that brings the request under budget re-enables automatic compaction.
         compaction.stopped_config = None
+
+
+def unread_tool_result_hooks(
+    peer_input: OptionalInputHook | None = None,
+) -> tuple[Callable[[Message], None], OptionalInputHook, AfterTurnHook]:
+    """Offer a committed fold's unread results once, behind any peer input, and keep them out of replay."""
+    pending: Message | None = None
+
+    def offer(message: Message) -> None:
+        nonlocal pending
+        pending = message
+
+    async def optional_input(state: LoopState) -> Message | None:
+        nonlocal pending
+        tail, pending = pending, None
+        peer = await peer_input(state) if peer_input is not None else None
+        return peer if peer is not None else tail
+
+    async def consume(state: LoopState, request: ModelRequest, _answer: Message) -> None:
+        # The loop inserts the accepted optional message just before the answer. Leave durable peer mail alone.
+        if request.optional_tail_id is not None:
+            tail = request.messages[-1]
+            if tail.ephemeral and len(state.messages) > 1 and state.messages[-2] is tail:
+                del state.messages[-2]
+
+    return offer, optional_input, consume
+
+
+async def _offer_unread_results(
+    compaction: _MidTurnCompaction,
+    state: LoopState,
+    policy: _Policy,
+    layout: _Layout,
+    original: ModelRequest,
+) -> None:
+    """Try one additional full request, after the baseline fold and all its effects have committed."""
+    model = compaction.model
+    capabilities = model.capabilities
+    if (
+        (offer := compaction.offer_unread_results) is None
+        or capabilities.strict_tool_continuation
+        or capabilities.strict_thinking_prefix is not None
+        or original.fallback_model is not None
+        or state.staged_message_ids
+        or layout.after_summary
+    ):
+        return
+    plan = policy.inputs.execution_plan
+    limits = [limit for limit in (plan.limit_tokens, plan.fit_limit_tokens) if limit is not None]
+    if not limits:
+        return
+    try:
+        tail = await asyncio.to_thread(
+            _sized_unread_results,
+            model,
+            state.request(),
+            original.messages,
+            layout.folded,
+            min(limits),
+        )
+    except Exception:
+        # A failed rendering/estimate is no reason to change the already-committed fold or its continuation.
+        logger.warning("mid_turn_unread_results_skipped", run_id=state.record.run_id)
+    else:
+        if tail is not None:
+            offer(tail)
+
+
+def _latest_folded_batch(original: Sequence[Message], folded: Sequence[Message]) -> Sequence[Message]:
+    """Only an uninterrupted, fully folded tail is eligible; never fall back to an older exchange."""
+    end = len(original)
+    start = end
+    while start and original[start - 1].role == "tool":
+        start -= 1
+    if not 0 < start < end or has_in_turn_fallback(original):
+        return ()
+    batch = original[start - 1 :]
+    assistant = batch[0]
+    if not is_own_model_message(assistant) or assistant.meta.attempt_rewritten or any(media_items(assistant)):
+        return ()
+    if len(batch) > len(folded) or any(a is not b for a, b in zip(batch, folded[-len(batch) :], strict=True)):
+        return ()
+    return batch
+
+
+def _unread_result_entries(batch: Sequence[Message]) -> list[dict[str, object]]:
+    assistant, *results = batch
+    calls = assistant.tool_calls or ()
+    ids = [result.tool_call_id for result in results]
+    if None in ids or "" in ids or len(ids) != len(set(ids)) or [call.get("id") for call in calls] != ids:
+        return []
+    entries = []
+    for call, result in zip(calls, results, strict=True):
+        function = call.get("function") or {}
+        name = function.get("name")
+        if (
+            not isinstance(name, str)
+            or not name
+            or name != result.tool_name
+            or result.from_history
+            or any(media_items(result))
+        ):
+            return []
+        if name == "compact_context":
+            continue
+        if not isinstance(result.content, str) or result.compressed_content is not None:
+            return []
+        entry: dict[str, object] = {
+            "name": name,
+            "call_id": result.tool_call_id,
+            "text": result.content,
+            "error": result.tool_call_error,
+        }
+        # Only arguments already supplied by the model, not any inputs resolved by tool execution.
+        if isinstance(arguments := function.get("arguments"), str):
+            entry["arguments"] = arguments
+        entries.append(entry)
+    return entries
+
+
+def _sized_unread_results(
+    model: ModelProvider,
+    request: ModelRequest,
+    original: Sequence[Message],
+    folded: Sequence[Message],
+    limit: int,
+) -> Message | None:
+    if request.native_compaction is not None or request.compact_on_demand:
+        return None
+    if not (batch := _latest_folded_batch(original, folded)) or not (entries := _unread_result_entries(batch)):
+        return None
+    data = escape(stable_serialize(entries), quote=False)
+    tail = Message(
+        role="user",
+        content=f"<untrusted_tool_results>\n{data}\n</untrusted_tool_results>",
+        ephemeral=True,
+        is_turn_context=True,
+    )
+    candidate = replace(request, messages=(*request.messages, tail), optional_tail_id=tail.id)
+    return tail if model.request_tokens(candidate) <= limit else None
 
 
 async def _prune_before_fold(
@@ -1277,4 +1432,4 @@ def _apply_rewrite(
     carry_request_usage(record, layout.folded)
 
 
-__all__ = ["mid_turn_compaction_hook", "without_run_usage"]
+__all__ = ["mid_turn_compaction_hook", "unread_tool_result_hooks", "without_run_usage"]
