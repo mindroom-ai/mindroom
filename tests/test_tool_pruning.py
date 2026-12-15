@@ -350,14 +350,14 @@ def test_canonical_shell_receipts_preserve_partial_capture_and_legacy_projection
 
 
 @pytest.mark.parametrize("header", ["", "[worker: sandbox]\n"], ids=["local", "worker"])
-def test_auto_background_log_receipt_stays_verbatim(tmp_path: Path, header: str) -> None:
-    """A verbose background response still carries the log path and live process controls."""
+def test_auto_background_log_receipt_survives_without_the_preview(tmp_path: Path, header: str) -> None:
+    """Ordinary replay keeps the whole receipt; a folded handoff keeps the status and quoted log path."""
     stdout = ShellOutputBuffer()
     stdout.append(_RESULT)
     text = header + format_auto_background_message(
         pid=123,
         timeout=2.5,
-        log_path=tmp_path / ".mindroom" / "shell-logs" / "123-abcdef01.log",
+        log_path=tmp_path / "sample logs" / "123-abcdef01.log",
         display_root=str(tmp_path),
         max_runtime_seconds=None,
         no_output_path=None,
@@ -370,6 +370,12 @@ def test_auto_background_log_receipt_stays_verbatim(tmp_path: Path, header: str)
     assert not is_inline_prunable_tool_output(raw)
     assert not select_pre_reply_tier1_prune_ids([_run("old", raw), _run("new")], already_pruned={})
     assert apply_pruned_tool_outputs([raw], {raw.id: _VERSION}) == [raw]
+    recovered = _overflow_handoff_record(raw)
+    assert recovered["status"] == "running_in_background"
+    assert recovered["receipt"] == (
+        header + "Still running after 2.5s; moved to the background (PID 123).\nLog: 'sample logs/123-abcdef01.log'"
+    )
+    assert "reader" not in recovered
 
 
 def test_selection_protects_recent_results_even_if_they_would_not_be_pruned() -> None:

@@ -552,25 +552,21 @@ def _supports_explicit_breakpoint(model_id: str, endpoint: str) -> bool:
     return endpoint == OPENAI_BASE_URL_DEFAULT and version is not None and version >= (5, 6)
 
 
-def _native_compaction_supported(
+def _compaction_route_supported(
     model_id: str,
     endpoint: str,
-    store: bool | None,
     settings: ResponsesSettings,
     *,
     openrouter: bool,
 ) -> bool:
-    """Native compaction needs explicit replay on a public route and no authored replay policy.
+    """Recognize public Responses routes whose models support server-side compaction.
 
     OpenRouter's endpoint serves the same models under ``openai/`` IDs unless a field the request sends lets it
     answer with another model; ``request_params.extra_body`` replaces ``extra_body`` there.
     """
-    if (
-        store is True
-        or (not openrouter and endpoint not in _NATIVE_COMPACTION_ENDPOINTS)
-        or settings.has_body_overrides(_NATIVE_COMPACTION_AUTHORED_KEYS)
-        or (openrouter and settings.has_body_overrides(_MODEL_REROUTING_KEYS))
-    ):
+    if not openrouter and endpoint not in _NATIVE_COMPACTION_ENDPOINTS:
+        return False
+    if openrouter and settings.has_body_overrides(_MODEL_REROUTING_KEYS):
         return False
     name = model_id.lower()
     if openrouter:
@@ -583,6 +579,17 @@ def _native_compaction_supported(
         or version >= (6, 0)
         or name == "gpt-5.3-codex"
         or name.startswith(("gpt-5.3-codex-", "gpt-5.3-codex:", "gpt-5.3-codex@"))
+    )
+
+
+def _authored_automatic_compaction(settings: ResponsesSettings) -> bool:
+    edits = settings.effective_body_field("context_management")
+    return isinstance(edits, list) and any(
+        isinstance(edit, Mapping)
+        and edit.get("type") == "compaction"
+        and type(threshold := edit.get("compact_threshold")) is int
+        and threshold > 0
+        for edit in edits
     )
 
 
@@ -738,12 +745,9 @@ def _build_responses(
         store = False
     # Only OpenRouter binds encrypted replay state to the upstream that created it, so only this route resets it.
     reset_scope = f"{identity.provider}:{model_id}:{endpoint}" if openrouter else None
-    native_compaction = _native_compaction_supported(
-        fixed_model_id,
-        endpoint,
-        store,
-        settings,
-        openrouter=openrouter,
+    compaction_supported = _compaction_route_supported(fixed_model_id, endpoint, settings, openrouter=openrouter)
+    native_compaction = (
+        compaction_supported and store is not True and not settings.has_body_overrides(_NATIVE_COMPACTION_AUTHORED_KEYS)
     )
     on_demand = (
         native_compaction
@@ -757,6 +761,7 @@ def _build_responses(
         url_media=frozenset({"file", "image"}),
         native_tool_search=openai_native_tool_search_supported(wire_route, fixed_model_id, base_url=base_url),
         native_compaction=native_compaction,
+        native_compaction_authored=compaction_supported and _authored_automatic_compaction(settings),
         native_compaction_on_demand=on_demand,
         provider_default_sampling=_provider_default_sampling(sent_model_id or model_id),
         replay_reset_scope=reset_scope,

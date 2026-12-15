@@ -400,10 +400,20 @@ def without_run_usage(metadata: dict[str, Any] | None) -> dict[str, Any] | None:
 
 
 @dataclass(frozen=True)
+class _Rewrite:
+    """The fitted portable request and the limit it must still meet at dispatch."""
+
+    messages: list[Message]
+    tokens: int
+    limit: int | None
+
+
+@dataclass(frozen=True)
 class _Fold:
     """A validated fold's request size and optional deferred commit callback."""
 
     rewritten_tokens: int
+    fit_limit: int | None
     commit: Callable[[], Awaitable[None]] | None = None
 
 
@@ -601,7 +611,7 @@ async def _prepare_request(  # noqa: C901, PLR0912, PLR0915 - fold lifecycle and
         else:
             if isinstance(fold, _Fold):
                 await _finish_fold(compaction, state, policy, fold, folded_messages=layout.folded, requested=requested)
-                return SendRequest()
+                return _check_dispatch(compaction, state, fold.fit_limit)
             failure = fold
             if failure is not None and not requested:
                 compaction.stopped_config = policy.config
@@ -643,11 +653,13 @@ async def _prepare_request(  # noqa: C901, PLR0912, PLR0915 - fold lifecycle and
         raise SummaryBudgetExceededError(msg)
     # Check the request after reporting and any remaining preparation. Keep checking a stopped run even after
     # evicting a consumed packet: the next tool result can exceed the hard limit without triggering another fold.
-    if plan.fit_limit_tokens is not None and (
-        requested or failure is not None or compaction.stopped_config is not None or tool_results_handoff(messages)
-    ):
-        return SendRequest(admit=partial(_admit_dispatch, compaction, state, limit=plan.fit_limit_tokens))
+    if requested or failure is not None or compaction.stopped_config is not None or tool_results_handoff(messages):
+        return _check_dispatch(compaction, state, plan.fit_limit_tokens)
     return SendRequest()
+
+
+def _check_dispatch(compaction: _MidTurnCompaction, state: LoopState, limit: int | None) -> SendRequest:
+    return SendRequest(admit=None if limit is None else partial(_admit_dispatch, compaction, state, limit=limit))
 
 
 def _unread_results(
@@ -848,32 +860,26 @@ async def _summarize(  # noqa: C901 - budget, validation, and the two commit own
         # The rewrite replays no checkpoint, which the summary replaced.
         return compaction.model.request_tokens(replace(state.request(rewritten), native_compaction=None))
 
-    def prepare_rewrite(summary: Message) -> tuple[list[Message], int]:
-        hard = plan.fit_limit_tokens
-        target = limit
-        if target is None or (hard is not None and hard < target):
-            target = hard
-        elif (
-            scope_fold is None
-            and target != hard
-            and (
-                not (unread.results or unread.media)
-                or size_request(
-                    [*messages[: layout.leading], *layout.before_summary, summary, *layout.after_summary],
-                )
-                > target
-            )
-        ):
-            # Only the retained rewrite can justify exceeding replay, not the new packet alone.
-            target = hard
-        rewritten, tokens = _size_rewrite(messages, layout, summary, unread, size_request, target)
-        if target is not None and tokens > target:
+    has_handoff = bool(unread.results or unread.media)
+
+    def prepare_rewrite(summary: Message) -> _Rewrite:
+        rewrite = _fit_rewrite(
+            messages,
+            layout,
+            summary,
+            unread,
+            size_request,
+            replay_limit=limit,
+            hard_limit=plan.fit_limit_tokens,
+            scoped=scope_fold is not None,
+        )
+        if rewrite.limit is not None and rewrite.tokens > rewrite.limit:
             summary_tokens = count(policy.sizer.model.token_counter, str(summary.content))
             raise HistorySummaryBudgetError(
                 summary_tokens=summary_tokens,
-                available_tokens=max(0, target - (tokens - summary_tokens)),
+                available_tokens=max(0, rewrite.limit - (rewrite.tokens - summary_tokens)),
             )
-        return rewritten, tokens
+        return rewrite
 
     try:
         # What the fold keeps is this reply's static prompt, so the summary gets the history budget left beside it.
@@ -883,7 +889,7 @@ async def _summarize(  # noqa: C901 - budget, validation, and the two commit own
             logger.warning("Request exceeds its window without history; not compacting", run_id=record.run_id)
             return "non-history turn content already fills the context window"
         budget_limit = limit if limit is not None and kept_tokens < limit else plan.fit_limit_tokens
-        if unread.results or unread.media:
+        if has_handoff:
             # Measure the smallest candidate with the actual provider, in its final position but without the summary.
             _, kept_tokens = await asyncio.to_thread(_size_rewrite, messages, layout, None, unread, size_request, 0)
         max_summary_tokens = None if budget_limit is None else max(0, budget_limit - kept_tokens)
@@ -895,7 +901,7 @@ async def _summarize(  # noqa: C901 - budget, validation, and the two commit own
                 *(_snapshot_run(record, [message], None) for message in layout.history),
                 *_snapshots(record, layout, inputs),
             ]
-            prepared: tuple[list[Message], int] | None = None
+            prepared: _Rewrite | None = None
 
             def validate_final_summary(summary: str) -> None:
                 nonlocal prepared
@@ -924,7 +930,7 @@ async def _summarize(  # noqa: C901 - budget, validation, and the two commit own
                 validate_final_summary=validate_final_summary,
             )
             assert prepared is not None
-            rewritten, rewritten_tokens = prepared
+            rewritten, rewritten_tokens = prepared.messages, prepared.tokens
             compacted_run_count = 1 if (layout.folded and not layout.history) else None
 
             async def commit_run_local() -> None:
@@ -967,7 +973,7 @@ async def _summarize(  # noqa: C901 - budget, validation, and the two commit own
                     workspace_root=workspace_root,
                 )
 
-            return _Fold(rewritten_tokens, commit=commit_run_local)
+            return _Fold(rewritten_tokens, prepared.limit, commit=commit_run_local)
         store, session = scope_fold
         return await _compact_scope(
             compaction,
@@ -1036,7 +1042,7 @@ async def _compact_scope(
     record: AnyRunRecord,
     request_tokens: int,
     live_request: ModelRequest,
-    prepare_rewrite: Callable[[Message], tuple[list[Message], int]],
+    prepare_rewrite: Callable[[Message], _Rewrite],
     *,
     store: ConversationStore,
     session: ConversationSession,
@@ -1067,12 +1073,12 @@ async def _compact_scope(
     )
     fold = _fold(record, layout)
     folded_calls = _folded_calls(fold)
-    prepared: list[Message] | None = None
+    prepared: _Rewrite | None = None
 
     def size_rewritten(summary: str) -> int:
         nonlocal prepared
-        prepared, rewritten_tokens = prepare_rewrite(compaction_summary_message(summary, run_local=False))
-        return rewritten_tokens
+        prepared = prepare_rewrite(compaction_summary_message(summary, run_local=False))
+        return prepared.tokens
 
     def on_commit() -> None:
         # Runs together with the row's commit, so a stopped or failed reply's record leaves the folded calls out.
@@ -1081,7 +1087,7 @@ async def _compact_scope(
             compaction.turn_recorder.record_folded_tool_calls(folded_calls, prompt_folded=layout.prompt_folded)
         if layout.handoff_folded and compaction.on_handoff_folded is not None:
             compaction.on_handoff_folded()
-        _apply_rewrite(messages, prepared, layout, record, mark_stem=True)
+        _apply_rewrite(messages, prepared.messages, layout, record, mark_stem=True)
         on_committed()
 
     plan = inputs.execution_plan
@@ -1158,7 +1164,8 @@ async def _compact_scope(
         raise ConversationChangedError
     if result.outcome is None:
         return result.failure_reason or "no summary was committed"
-    return _Fold(result.outcome.after_tokens)
+    assert prepared is not None
+    return _Fold(result.outcome.after_tokens, prepared.limit)
 
 
 def _fold(record: AnyRunRecord, layout: _Layout) -> Fold:
@@ -1178,6 +1185,33 @@ def _folded_calls(fold: Fold) -> set[str]:
         [message.to_dict() for message in fold.messages],
         [tool.to_dict() for member in members if member.run_id in fold.member_run_ids for tool in member.tools or []],
     )
+
+
+def _fit_rewrite(
+    messages: Sequence[Message],
+    layout: _Layout,
+    summary: Message,
+    unread: UnreadToolResults,
+    size_request: Callable[[list[Message]], int],
+    *,
+    replay_limit: int | None,
+    hard_limit: int | None,
+    scoped: bool,
+) -> _Rewrite:
+    """Size the best portable rewrite and retain the limit for final dispatch."""
+    limit = replay_limit
+    if limit is None or (hard_limit is not None and hard_limit < limit):
+        limit = hard_limit
+    if not scoped and limit is not None and limit != hard_limit:
+        stem = [*messages[: layout.leading], *layout.before_summary, summary, *layout.after_summary]
+        stem_tokens = size_request(stem)
+        # Only the retained rewrite can justify exceeding replay, not the packet alone.
+        if stem_tokens > limit:
+            limit = hard_limit
+        if not (unread.results or unread.media):
+            return _Rewrite(stem, stem_tokens, limit)
+    rewritten, tokens = _size_rewrite(messages, layout, summary, unread, size_request, limit)
+    return _Rewrite(rewritten, tokens, limit)
 
 
 def _size_rewrite(

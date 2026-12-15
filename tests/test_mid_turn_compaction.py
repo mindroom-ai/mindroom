@@ -779,6 +779,57 @@ async def test_run_local_oversized_stem_checks_fit_after_removing_the_consumed_h
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scoped", [False, True], ids=["run-local", "scoped"])
+@pytest.mark.parametrize("final_tokens", [3_500, 3_501], ids=["fits", "overflows"])
+async def test_first_dispatch_after_fold_checks_the_request_with_optional_input(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    summary_calls: SummaryCalls,
+    scoped: bool,
+    final_tokens: int,
+) -> None:
+    config, paths = _config(tmp_path, context_window=8_000, replay_window_tokens=4_000)
+    model = ScriptedModel([calls(tool_call("probe", "sample")), answer("Done")])
+    optional = Message(role="user", content="Also consider this sample.")
+    size_request = model.request_tokens
+
+    async def optional_input(state: LoopState) -> Message | None:
+        return optional if any(is_compaction_summary(message) for message in state.messages) else None
+
+    def size(request: ModelRequest, *, start: int = 0) -> int:
+        if any(m.role == "tool" for m in request.messages):
+            return 4_100
+        has_summary = any(is_compaction_summary(message) for message in request.messages)
+        if has_summary and tool_results_handoff(request.messages) is not None:
+            return final_tokens if request.optional_tail_id == optional.id else 3_485
+        return size_request(request, start=start)
+
+    monkeypatch.setattr(model, "request_tokens", size)
+    agent = (
+        _scoped_agent(
+            model,
+            config,
+            paths,
+            seeded_storage(config, paths),
+            optional_input=optional_input,
+        )
+        if scoped
+        else _Agent(model, config, paths, optional_input=optional_input)
+    )
+    if final_tokens == 3_500:
+        assert (await _run(agent, "Review the sample report.")).content == "Done"
+        sent = model.requests[-1]
+        assert sent.optional_tail_id == optional.id
+        assert sent.messages[-1] is optional
+        assert unread_tool_results_data(sent.messages)["results"][0]["tool_call_id"] == "sample"
+    else:
+        with pytest.raises(SummaryBudgetExceededError, match="3,501 estimated tokens; 3,500 available"):
+            await _run(agent, "Review the sample report.")
+        assert len(model.requests) == 1
+    assert len(summary_calls.inputs) == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("retry_tokens", "optional_retry_input"),
     [(3_500, False), (3_501, False), (3_501, True)],
@@ -1074,7 +1125,14 @@ async def test_a_request_compacts_only_once_its_size_exceeds_the_limit(
     config, paths = _config(tmp_path)
     # The model's window minus the reserve.
     limit = 3_500
-    monkeypatch.setattr(RequestSizer, "size", lambda _self, _request: RequestSize(limit + over, reported=True))
+    size_request = RequestSizer.size
+
+    def size(sizer: RequestSizer, request: ModelRequest) -> RequestSize:
+        if any(is_compaction_summary(message) for message in request.messages):
+            return size_request(sizer, request)
+        return RequestSize(limit + over, reported=True)
+
+    monkeypatch.setattr(RequestSizer, "size", size)
 
     await _run(_Agent(ToolLoopModel(tool_rounds=2), config, paths), "Do the task")
 
@@ -2793,8 +2851,8 @@ class _SizeRecordingLoop(ToolLoopModel):
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("summary_calls")
-async def test_a_scoped_fold_sizes_the_request_it_rewrote_once(tmp_path: Path) -> None:
-    """A scoped fold estimates the request it rewrote once."""
+async def test_a_scoped_fold_fits_the_rewrite_then_checks_the_final_request(tmp_path: Path) -> None:
+    """The pre-commit fit and the final dispatch check each measure the unchanged rewrite once."""
     config, paths = _config(tmp_path)
     storage = seeded_storage(config, paths)
     model = _SizeRecordingLoop(tool_rounds=5)
@@ -2802,7 +2860,7 @@ async def test_a_scoped_fold_sizes_the_request_it_rewrote_once(tmp_path: Path) -
     await _run(_scoped_agent(model, config, paths, storage), "Do the task")
 
     rewritten = next(request for request in model.requests if any(map(is_compaction_summary, request.messages)))
-    assert model.sized.count(tuple(message.id for message in rewritten.messages)) == 1
+    assert model.sized.count(tuple(message.id for message in rewritten.messages)) == 2
 
 
 @pytest.mark.asyncio

@@ -216,9 +216,14 @@ def _receipt_stdout(body: str, notice: str) -> tuple[dict[str, object] | None, s
 
 
 def tool_output_recovery_receipt(text: str, *, appended_notice: str | None = None) -> dict[str, object] | None:
-    """Describe a saved or rejected capture without mistaking a rejection receipt for the original payload."""
+    """Describe a running command or a saved or rejected capture without including its preview."""
     if spill := _LEGACY_SPILL.match(text):
         return {"status": "saved_to_file", "receipt": f"{spill['header']}{spill['saved_clause']}"}
+    if background := _AUTO_BACKGROUND.match(text):
+        path, _, _ = text[background.end() :].partition("\n")
+        log = path.removesuffix(" (receives ongoing stdout+stderr and ends with the exit status).")
+        if log and log != path:
+            return {"status": "running_in_background", "receipt": f"{background[0]}{log}"}
     notice = ""
     if appended_notice and text.endswith(suffix := f"\n\n{appended_notice}"):
         text = text.removesuffix(suffix)
@@ -240,6 +245,10 @@ def tool_output_recovery_receipt(text: str, *, appended_notice: str | None = Non
             notes["shell_exit_code"] = int(code)
         else:
             notes["shell_timed_out"] = True
+    return _capture_receipt(envelope, notes)
+
+
+def _capture_receipt(envelope: dict[str, object], notes: dict[str, object]) -> dict[str, object] | None:
     if _saved_output_fields(envelope) is not None:
         keys = ("status", "path", "bytes", "exit_code", "timed_out", "truncated_at_bytes")
         return {**{key: envelope[key] for key in keys if key in envelope}, **notes}
