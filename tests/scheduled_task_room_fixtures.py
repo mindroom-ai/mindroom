@@ -44,7 +44,11 @@ def bind_schedule_runtime(config: Config, tmp_path: Path) -> Config:
 
 
 def make_schedule_bot(
-    agent_name: str, config: Config, joined_room_ids: tuple[str, ...], *, user_id: str | None = None,
+    agent_name: str,
+    config: Config,
+    joined_room_ids: tuple[str, ...],
+    *,
+    user_id: str | None = None,
 ) -> AgentBot:
     """Build a bot with real journal and schedule owners."""
     user = AgentMatrixUser(

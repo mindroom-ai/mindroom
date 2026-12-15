@@ -170,7 +170,10 @@ def _hold_retained_frame(
     trigger: asyncio.Queue[dict[str, object]] = asyncio.Queue()
 
     async def send(
-        room_id: str, message_type: str, content: dict[str, object], **_kwargs: object,
+        room_id: str,
+        message_type: str,
+        content: dict[str, object],
+        **_kwargs: object,
     ) -> nio.RoomSendResponse:
         event_id = "$native_trigger"
         trigger.put_nowait(
