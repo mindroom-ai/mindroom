@@ -516,7 +516,7 @@ Matrix sync callback
 | `history/turn_recorder.py` | `TurnRecorder`: what one turn did, which the turn driver writes, and the interrupted-replay snapshot the driver stores when the turn stops |
 | `history/legacy_stored_tool_calls.py` | Tool-call shapes earlier releases stored, which the conversion to storage v2 stores in the current shape in every message a converted run replays |
 | `history/tool_pruning.py` | Versioned replay-only placeholders and selection rules for large stored tool results |
-| `history/tool_output_lookup.py` | Binds retrieval of visible pruned inline results to the run's stored conversation and scope |
+| `history/tool_output_lookup.py` | Binds inline result recall to the attempt's delivered direct results, its folds, and its stored conversation scope |
 | `history/summary_fork.py` | Cache-warm fork compaction eligibility, prompt construction, and fold-basis verification |
 | `history/warm_frames.py` | Bounded replay-frame memo shared by manual and idle compaction, keyed by store, scope, and session |
 | `history/summary_message.py` | The compaction summary as a user message: its text, its scope or run-local marker, and the marker that replays the scope's summary after a mid-turn compacted prompt |
@@ -702,7 +702,7 @@ Matrix sync callback
 | `custom_tools/todo_template_render.py` | Full-Jinja rendering of workspace todo templates in a short-lived, memory- and CPU-limited child process |
 | `custom_tools/calculator.py` | Native calculator toolkit (`calculate`) with bounded `factorial` and `is_prime` arguments |
 | `custom_tools/sleep.py` | Native sleep toolkit with pauses capped at 300 seconds |
-| `custom_tools/read_tool_output.py` | `read_tool_output`: bounded paging and literal search of pruned inline results |
+| `custom_tools/read_tool_output.py` | `read_tool_output`: bounded paging and literal search of current, pruned, and compacted inline results |
 | `thread_export/workspace_sync.py` | Always-on debounced runner that keeps `<workspace>/thread_exports/` current through the live bots' clients and journal principals |
 | `background_tasks.py` | Background task management for non-blocking operations, and `SupervisedLoop`, which restarts a crashed long-running loop with backoff |
 | `desktop/share_publication.py` | Renewable discovery for applied Desktop pairing shares, proven by the authenticated agents themselves; not an authorization source |

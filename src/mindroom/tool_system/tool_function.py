@@ -36,6 +36,7 @@ __all__ = [
     "SERVICE_ARGUMENT",
     "SERVICE_REQUIRES_MANAGED_CALL",
     "AdaptedToolkit",
+    "BackgroundJobHandle",
     "BoundToolRun",
     "ToolFunction",
     "ToolGate",
@@ -320,6 +321,12 @@ async def close_toolkits(closes: list[ToolkitClose]) -> None:
     """Close what ``connect_toolkits`` connected, the last one first, emptying ``closes``."""
     while closes:
         await closes.pop()()
+
+
+class BackgroundJobHandle(str):
+    """A job receipt, not a returned result, with the same text on the wire."""
+
+    __slots__ = ()
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

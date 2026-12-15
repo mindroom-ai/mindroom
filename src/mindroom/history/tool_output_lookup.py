@@ -1,10 +1,11 @@
-"""Bind recall of pruned and compacted inline tool output to one running turn."""
+"""Bind recall of current, pruned and compacted inline tool output to one running turn."""
 
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from itertools import islice
+from itertools import chain, islice
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.history.tool_pruning import SUPPORTED_PRUNED_TOOL_OUTPUT_VERSIONS, is_inline_prunable_tool_output
@@ -12,7 +13,7 @@ from mindroom.session_storage.types import ConversationSession
 
 if TYPE_CHECKING:
     import re
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Iterator
 
     from mindroom.history.types import HistoryScope, ResolvedReplayPlan
     from mindroom.llm.messages import Message
@@ -35,11 +36,21 @@ class PrunedToolOutputLookupResult:
 
 @dataclass(slots=True)
 class ToolOutputReader:
-    """Read one scope's disk history and this run's own in-memory folds, never another run's buffer."""
+    """Read one scope's disk history and this attempt's delivered results and folds."""
 
     stored: tuple[ConversationStore, str, HistoryScope] | None
     include_folded: bool
     _run_local: list[Message] = field(default_factory=list, repr=False, compare=False)
+    _live: tuple[Message, ...] = field(default=(), init=False, repr=False, compare=False)
+
+    @contextmanager
+    def expose_live(self, messages: Iterable[Message]) -> Iterator[None]:
+        """Expose the accepted request's direct results only while dispatching its batch."""
+        self._live = tuple(messages)
+        try:
+            yield
+        finally:
+            self._live = ()
 
     def disable_disk_fold_recall(self) -> None:
         """Fence disk folds at an approval boundary without discarding this run's own folds."""
@@ -47,6 +58,7 @@ class ToolOutputReader:
 
     def clear_run_local(self) -> None:
         """Drop the private buffer when the attempt ends, even if its CLI catalog stays alive."""
+        self._live = ()
         self._run_local.clear()
 
     def remember_folded(self, messages: Iterable[Message]) -> None:
@@ -107,7 +119,7 @@ class ToolOutputReader:
             islice(
                 (
                     message
-                    for message in reversed(self._run_local)
+                    for message in chain(reversed(self._live), reversed(self._run_local))
                     if (tool_call_id is None or message.tool_call_id == tool_call_id)
                     and (message_id is None or message.id == message_id)
                     and accepts(message, folded=True)

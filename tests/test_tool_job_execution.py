@@ -25,6 +25,7 @@ from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig
 from mindroom.custom_tools.job import JobTools
 from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
+from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.hooks.context import HookBindings, ToolBeforeCallContext, ToolResultTransformContext
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
@@ -77,6 +78,7 @@ from mindroom.tool_system.call_record import recording_tool_calls
 from mindroom.tool_system.context_scope import current_call
 from mindroom.tool_system.invocation import ToolCallContext
 from mindroom.tool_system.metadata import get_tool_by_name
+from mindroom.tool_system.owner_tools import tool_output_offer
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolFunction, ToolGate, ToolOutcome, ToolValue
@@ -1684,12 +1686,25 @@ async def test_a_call_whose_access_resolves_during_its_wait_returns_its_handle(
         actor = job_actor(*tools.values())
     else:
         actor = job_actor(job_tool(pay))
-    model = ScriptedModel([calls(tool_call("pay", "pay-call")), answer("done")])
+    model = ScriptedModel(
+        [
+            calls(tool_call("pay", "pay-call")),
+            calls(tool_call("read_tool_output", "lookup", tool_call_id="pay-call")),
+            answer("done"),
+        ],
+    )
     try:
         async with execution_resources():
             with tool_runtime_context(context):
-                record = await run_job_turn(actor, model, "Pay")
-        [tool] = record.tools
+                record = await run_job_turn(
+                    actor,
+                    model,
+                    "Pay",
+                    generated=tool_output_offer().project().functions,
+                    tool_output_reader=bind_tool_output_reader(None),
+                )
+        tool, recall = record.tools
+        assert str(recall.result).startswith("No retained tool output")
         assert ran == ["paid"]
         assert not tool.is_error
         tool_result = str(tool.result)

@@ -27,6 +27,7 @@ from mindroom.tool_system.tool_access import InvalidToolArgumentsError, validate
 from mindroom.tool_system.tool_function import (
     SERVICE_ARGUMENT,
     SERVICE_REQUIRES_MANAGED_CALL,
+    BackgroundJobHandle,
     ToolOutcome,
     check_turn_restrictions,
     read_service,
@@ -202,6 +203,7 @@ class PlannedCall:
     index: int = 0
     stage: int = 0
     answer: Message | None = None
+    live_recall: bool = False
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -540,6 +542,13 @@ async def _run_call(
         execution.counts_as_tool_failure = outcome.counts_as_tool_failure
         execution.stop_after_call = outcome.stop_after_call
         call.answer = tool_result_message(execution, media=outcome)
+        # Refusals never ran, and media cease to be marked on the answer after the batch settles.
+        call.live_recall = (
+            outcome.refused_by is None
+            and outcome.saved_output is None
+            and not isinstance(outcome.content, BackgroundJobHandle)
+            and not any(outcome.media())
+        )
     emit((call, call.answer))
 
 

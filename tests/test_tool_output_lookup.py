@@ -13,14 +13,16 @@ from typing import TYPE_CHECKING
 import pytest
 
 from mindroom.agent_cli.minimal_agent import minimal_turn, prepare_minimal_catalog, presented_build
-from mindroom.agent_loop.model_loop import LoopHooks
-from mindroom.agent_loop.run import run_agent
+from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks
+from mindroom.agent_loop.run import resume_agent, run_agent
 from mindroom.agent_loop.spec import RunContext
 from mindroom.agents import create_agent
 from mindroom.ai import ai_response
 from mindroom.approval.resume import resume_inputs
 from mindroom.config.agent import AgentConfig
 from mindroom.dispatch_source import ScheduledHistoryBudget
+from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
+from mindroom.history.request_messages import build_resume_request
 from mindroom.history.storage import remove_history_of_redacted_events, update_pruned_tool_outputs
 from mindroom.history.tool_output_lookup import PrunedToolOutputLookupResult, ToolOutputReader, bind_tool_output_reader
 from mindroom.history.tool_pruning import apply_pruned_tool_outputs
@@ -43,6 +45,7 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.workers.models import WorkerSandboxConfig
+from tests.agent_loop.helpers import collect, context, gated, spec, toolkit
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.history_helpers import TEST_AGENT_SCOPE, _make_config, _session, seed_folded_tool_output
 from tests.session_storage.test_store import _summary
@@ -604,6 +607,86 @@ async def test_lookup_is_discoverable_without_prompt_hint(
         m.tool_name == _NAME and source.get_content_string()[:20] in m.get_content_string()
         for m in model.requests[-1].messages
     )
+
+
+@pytest.mark.asyncio
+async def test_live_lookup_does_not_adopt_paused_input() -> None:
+    """An approved call's newly dispatched result qualifies; pre-pause inline text does not."""
+
+    def before_pause() -> str:
+        return "paused sample"
+
+    def after_approval() -> str:
+        return "approved sample"
+
+    model = ScriptedModel(
+        [
+            calls(tool_call("before_pause", "old"), tool_call("after_approval", "new")),
+            calls(tool_call(_NAME, "find", query="sample")),
+            answer("done"),
+        ],
+    )
+    reader = bind_tool_output_reader(None)
+    ctx = replace(context(), tool_output_reader=reader)
+    agent = spec(model, toolkit(before_pause), gated(after_approval), tool_output_offer().project())
+    _, paused = await collect(
+        run_agent(
+            agent,
+            [Message(role="user", content="Collect samples")],
+            ctx=ctx,
+            persist=None,
+            request_template=EMPTY_REQUEST,
+        ),
+    )
+    assert paused.status is RunStatus.paused
+    (requirement,) = paused.requirements
+    execution = requirement.tool_execution
+    approval = ApprovalCall(
+        tool_call_id=execution.tool_call_id,
+        tool_name=execution.tool_name,
+        invoking_agent=agent.id,
+        toolkit_name="gated",
+        arguments_digest=approval_arguments_digest(execution.tool_args),
+        expires_at_ns=0,
+    )
+    _, finished = await collect(
+        resume_agent(
+            agent,
+            paused,
+            build_resume_request(paused=paused.messages, summary=None, history=[]),
+            approved=[approval],
+            denied={},
+            external_results={},
+            context=lambda run_id: replace(ctx, run_id=run_id),
+            hooks=LoopHooks(),
+            persist=None,
+            request_template=EMPTY_REQUEST,
+        ),
+    )
+    assert finished.status is RunStatus.completed
+    assert any(message.tool_call_id == "old" and not message.from_history for message in model.requests[1].messages)
+    lookup = next(message.get_content_string() for message in finished.messages if message.tool_call_id == "find")
+    assert "approved sample" in lookup
+    assert "paused sample" not in lookup
+
+
+@pytest.mark.asyncio
+async def test_live_lookup_prefers_live_then_folds_and_refuses_ambiguous_call_ids(store: ConversationStore) -> None:
+    """Copies of one message count once, but a reused call ID stays ambiguous across sources."""
+    stored = _result("stored", "copper marker " * 300)
+    session = _seed(store, _run("stored", stored), marks={stored.id: 2})
+    reader = bind_tool_output_reader(RunStorage(store, session, _SCOPE))
+    live = replace(stored, id="live", content="live copper marker")
+    folded = _result("folded", "folded copper marker")
+    reader.remember_folded([live, folded])
+
+    with reader.expose_live([live]):
+        matches = await reader.search(re.compile("copper marker"), 0, None, 4)
+        assert [message.id for message, _span in matches] == [live.id, folded.id, stored.id]
+        assert (await reader("call-stored", None)).status == "ambiguous"
+        assert (await reader("call-stored", live.id)).content == live.content
+        reader.clear_run_local()
+        assert (await reader("call-stored", None)).content == stored.content
 
 
 @pytest.mark.asyncio

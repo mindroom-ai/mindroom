@@ -384,7 +384,9 @@ def model_tool_outcome(function: ToolFunction, result: CallResult) -> ToolOutcom
         return ToolOutcome(content=result.failure_text, stop_after_call=function.stop_after_call, is_error=True)
     if isinstance(result.value, ToolOutcome):
         return replace(result.value, stop_after_call=function.stop_after_call or result.value.stop_after_call)
-    value = result.value if isinstance(result.value, ToolValue) else ToolValue(content=str(result.value))
+    value = result.value
+    if not isinstance(value, ToolValue):
+        value = ToolValue(content=value if isinstance(value, str) else str(value))
     return tool_outcome(
         value,
         stop_after_call=function.stop_after_call,
