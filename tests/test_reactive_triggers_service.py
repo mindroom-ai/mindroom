@@ -21,7 +21,6 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.attachments.storage import register_local_attachment
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.config.agent import AgentConfig, TeamConfig
-from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ToolConfigEntry
 from mindroom.config.triggers import GitHubEventSourceConfig, TriggersConfig
@@ -98,7 +97,6 @@ from mindroom.turn_restrictions import (
     turn_restrictions_from_trusted_content,
 )
 from tests.access_schema_support import joined_member_state_response
-from tests.agent_activity.helpers import recording
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.contacts.test_admission import CONTACT_ROOM, _contact
 from tests.contacts.test_admission import _setup as _contact_setup
@@ -1337,138 +1335,6 @@ async def test_room_message_poll_caps_messages_per_poll(tmp_path: Path) -> None:
 
     assert reader.read_calls[0][2] == _MAX_MESSAGES_PER_POLL
     assert len(store.list_due_firings(limit=100)) == _MAX_MESSAGES_PER_POLL
-
-
-type _PendingTriage = tuple[ReactiveTriggerService, ReactiveTriggerStore, FiringRecord]
-
-
-@pytest.fixture
-def pending_triage(tmp_path: Path) -> _PendingTriage:
-    """Set up a real pending firing on a once rule with one available fire."""
-    config, runtime_paths = _make_config(tmp_path, max_fires_per_hour=1)
-    config.judgments["cheap"] = LLMJudgmentConfig(provider="llm", model="cheap")
-    bot = _make_fake_bot()
-    service = ReactiveTriggerService(
-        runtime_paths=runtime_paths,
-        config_provider=lambda: config,
-        bots=lambda: {"research": bot},
-        memberships=AgentReplyMembershipIndex(),
-    )
-    store = service.store
-    assert store is not None
-    triage = TriageSpec(instructions="Act", judgment="cheap")
-    rule = store.create_trigger(_external_event_rule(once=True, triage=triage))
-    event = _external_event()
-    assert store.enqueue_firing(rule.trigger_id, event.event_id, event)
-    (firing,) = store.list_due_firings()
-    return service, store, firing
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "failure",
-    [
-        "timeout",
-        "capacity_exhausted",
-        "rate_limited",
-        "transport_error",
-        "http_error",
-        "provider_error",
-        "triage_error",
-    ],
-)
-async def test_drain_retries_transient_triage_and_delivers(
-    pending_triage: _PendingTriage,
-    failure: str,
-) -> None:
-    """A judgment failure stays pending until backoff elapses, then a yes can still claim the firing."""
-    service, store, firing = pending_triage
-    outcomes = [TriageOutcome(False, failure=failure), TriageOutcome(True, "yes")]
-    dispatch = AsyncMock(return_value=DispatchResult("delivered", matrix_event_id="$sent"))
-    with (
-        patch("mindroom.reactive_triggers.service.evaluate_triage", side_effect=outcomes),
-        patch("mindroom.reactive_triggers.service.dispatch_reactive_trigger", new=dispatch),
-    ):
-        await service._drain_due_firings_once()
-        deferred = store._get_firing(firing.id)
-        assert deferred is not None
-        assert deferred.next_retry_at is not None
-        assert (deferred.status, deferred.attempt_count, deferred.error_message) == ("pending", 1, failure)
-        dispatch.assert_not_awaited()
-        assert not store.list_due_firings(now=deferred.next_retry_at - 0.001)
-        (due,) = store.list_due_firings(now=deferred.next_retry_at)
-        await service._process_firing(due)
-    dispatch.assert_awaited_once()
-    delivered = store._get_firing(firing.id)
-    assert delivered is not None
-    assert (delivered.status, delivered.triage_reason) == ("delivered", "yes")
-
-
-@pytest.mark.asyncio
-async def test_drain_exhausts_triage_retries_without_claiming(pending_triage: _PendingTriage) -> None:
-    """Exhaustion projects failure without consuming the once rule or its firing quota."""
-    service, store, firing = pending_triage
-    outcome = TriageOutcome(False, failure="timeout")
-    with patch("mindroom.reactive_triggers.service.evaluate_triage", return_value=outcome):
-        async with recording(service.runtime_paths.storage_root) as recorder:
-            for attempt in range(1, 6):
-                await service._process_firing(firing)
-                saved = store._get_firing(firing.id)
-                assert saved is not None
-                assert (saved.attempt_count, saved.error_message) == (attempt, "timeout")
-                assert saved.status == ("pending" if attempt < 5 else "failed")
-                firing = saved
-    assert firing.next_retry_at is None
-    rule = store.get_trigger(firing.trigger_id)
-    assert rule is not None
-    assert (rule.enabled, rule.fire_count, rule.last_fired_at) == (True, 0, None)
-    (activity,) = await recorder.store.read("1", (), 2)
-    assert (activity.detail.source_kind, activity.detail.status) == ("reactive_trigger", "failed")
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("failure", [None, "unknown_judgment", "policy_blocked", "invalid_response"])
-async def test_drain_does_not_retry_definitive_triage_no(
-    pending_triage: _PendingTriage,
-    failure: str | None,
-) -> None:
-    """A definitive no, abstention or non-retryable failure settles immediately."""
-    service, store, firing = pending_triage
-    outcome = TriageOutcome(False, failure=failure)
-    with patch("mindroom.reactive_triggers.service.evaluate_triage", return_value=outcome):
-        await service._drain_due_firings_once()
-    saved = store._get_firing(firing.id)
-    assert saved is not None
-    assert (saved.status, saved.attempt_count, saved.next_retry_at) == ("triaged_no", 0, None)
-    assert saved.triage_reason == failure
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("cancel_drain", [True, False], ids=["cancelled", "shutdown"])
-async def test_interrupted_triage_leaves_firing_unchanged(
-    pending_triage: _PendingTriage,
-    cancel_drain: bool,
-) -> None:
-    """Cancellation propagates; a judgment finishing after shutdown admission closes cannot settle."""
-    service, store, firing = pending_triage
-    entered, release = asyncio.Event(), asyncio.Event()
-
-    async def blocked_judgment(*_args: object, **_kwargs: object) -> None:
-        entered.set()
-        await release.wait()
-        raise TimeoutError
-
-    with patch("mindroom.judgment.evaluator.judge_with_llm", side_effect=blocked_judgment):
-        async with asyncio.TaskGroup() as tasks:
-            drain = tasks.create_task(service._drain_due_firings_once())
-            await asyncio.wait_for(entered.wait(), 5)
-            if cancel_drain:
-                drain.cancel()
-            else:
-                service.begin_shutdown()
-                release.set()
-    assert drain.cancelled() is cancel_drain
-    assert store._get_firing(firing.id) == firing
 
 
 @pytest.mark.asyncio

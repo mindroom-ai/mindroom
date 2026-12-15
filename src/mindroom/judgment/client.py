@@ -191,14 +191,16 @@ def _closed_failures() -> Iterator[None]:
     try:
         yield
     except httpx.TimeoutException as error:
-        raise JudgmentError(failure="timeout") from error
+        raise JudgmentError(failure="timeout", retryable=True) from error
     except _ResponseTooLargeError as error:
         raise JudgmentError(failure="response_too_large") from error
     except httpx.HTTPStatusError as error:
-        failure = "rate_limited" if error.response.status_code in {429, 529} else "http_error"
-        raise JudgmentError(failure) from error
+        status = error.response.status_code
+        if status in {429, 529}:
+            raise JudgmentError(failure="rate_limited", retryable=True) from error
+        raise JudgmentError(failure="http_error", retryable=status == 408 or 500 <= status < 600) from error
     except httpx.HTTPError as error:
-        raise JudgmentError(failure="transport_error") from error
+        raise JudgmentError(failure="transport_error", retryable=True) from error
     except JudgmentModelDriftError as error:
         raise JudgmentError(failure="model_drift") from error
     except InvalidJudgmentResponseError as error:

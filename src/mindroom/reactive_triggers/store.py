@@ -1442,6 +1442,7 @@ class ReactiveTriggerStore:
                 UPDATE trigger_firings
                 SET status = 'triaged_no',
                     triage_reason = ?,
+                    error_message = NULL,
                     next_retry_at = NULL,
                     updated_at = ?
                 WHERE id = ? AND status = 'pending'

@@ -109,19 +109,6 @@ _MAX_FIRINGS_PER_DRAIN = 50
 _MAX_OBSERVED_STATE_EVENTS = 2048
 _STORE_PERSIST_ERRORS = (ReactiveTriggerStoreError, sqlite3.Error)
 
-# Retry only known infrastructure failures; all other outcomes continue to fail closed.
-_RETRYABLE_TRIAGE_FAILURES = frozenset(
-    {
-        "capacity_exhausted",
-        "http_error",  # The judgment client groups non-rate-limit HTTP status errors here.
-        "provider_error",
-        "rate_limited",
-        "timeout",
-        "transport_error",
-        "triage_error",
-    },
-)
-
 _MessageDecision = Literal["allow", "skip", "hold"]
 
 
@@ -1625,7 +1612,7 @@ class ReactiveTriggerService:
         if retry == "failed":
             self._project_firing_activity(firing, rule, config, "failed")
 
-    async def _check_pending_access(
+    async def _check_pending_access(  # noqa: PLR0911 - stop before mutating after each awaited access check
         self,
         *,
         firing: FiringRecord,
@@ -1653,6 +1640,8 @@ class ReactiveTriggerService:
             memberships=self.memberships,
             room_states=room_states,
         )
+        if self._process_shutting_down:
+            return False
         if target_rejection is not None:
             await self._apply_pending_rejection(
                 firing,
@@ -1670,9 +1659,10 @@ class ReactiveTriggerService:
                 firing.id,
                 policy_max_fires_per_hour=config.triggers.max_fires_per_hour,
             )
+            if self._process_shutting_down or guard_status == "missing":
+                return False
             if guard_status != "ok":
-                if guard_status != "missing":
-                    await self._skip_firing(firing, rule, config, guard_status)
+                await self._skip_firing(firing, rule, config, guard_status)
                 return False
 
         source_bot = target_bot if isinstance(rule.source, ExternalEventSourceSpec) else self._pick_bot_for_source(rule)
@@ -1686,6 +1676,8 @@ class ReactiveTriggerService:
             known_room_states=room_states,
             event_sources=self.event_sources,
         )
+        if self._process_shutting_down:
+            return False
         if source_rejection is not None:
             await self._apply_pending_rejection(
                 firing,
@@ -1708,7 +1700,12 @@ class ReactiveTriggerService:
         """Validate policy/target/guards/source access, run optional triage, recheck config, and atomically claim."""
         assert self._store is not None
         store = self._store
-        if not await self._check_pending_access(firing=firing, rule=rule, config=config, check_claim_guards=True):
+        if self._process_shutting_down or not await self._check_pending_access(
+            firing=firing,
+            rule=rule,
+            config=config,
+            check_claim_guards=True,
+        ):
             return False, None
 
         triage_reason: str | None = None
@@ -1733,7 +1730,7 @@ class ReactiveTriggerService:
                 return False, None
             if not outcome.act:
                 failure = outcome.failure
-                if failure is not None and failure in _RETRYABLE_TRIAGE_FAILURES:
+                if outcome.retryable and failure is not None:
                     await run_coroutine_until_complete(self._record_pending_retry(firing, rule, config, failure))
                 else:
                     await self._run_store_update_safe(store.mark_triaged_no, firing.id, failure or outcome.reason)
@@ -1743,6 +1740,8 @@ class ReactiveTriggerService:
             if not await self._check_pending_access(firing=firing, rule=rule, config=config, check_claim_guards=False):
                 return False, None
 
+        if self._process_shutting_down:
+            return False, None
         claim_status = await asyncio.to_thread(
             store.claim_firing,
             firing.id,
