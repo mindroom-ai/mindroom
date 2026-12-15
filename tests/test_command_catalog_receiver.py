@@ -272,12 +272,21 @@ async def test_bounds_apply_before_queueing_and_expired_work_releases_slots(
     assert [event.sender for _, event in queued] == [users[0]] * 4 + [users[1]] * 4
 
     now[0] += 12.0
-    while queued:
-        callback, event = queued.popleft()
-        await callback(event)
+    with capture_logs() as logs:
+        while queued:
+            callback, event = queued.popleft()
+            await callback(event)
     harness.client.joined_members.assert_not_awaited()
-    await harness.callback(_request(sender=users[2], device="A"))
-    assert len(queued) == 1
+    with capture_logs() as retry_logs:
+        await harness.callback(_request(device="B", request_id="0"))
+    assert not queued
+    assert [entry["reason"] for entry in retry_logs] == ["duplicate_expired"]
+    assert [(log["reason"], log["phase"], log["queue_ms"], log["phase_ms"], log["elapsed_ms"]) for log in logs] == [
+        ("timeout", "queue", 12000, 12000, 12000),
+    ] * 8
+    await harness.callback(_request(device="B", request_id="fresh"))
+    await harness.callback(_request(sender=users[2], device="A"))  # A previous admission refusal is not an expiry.
+    assert len(queued) == 2
 
 
 @pytest.mark.asyncio
@@ -308,31 +317,35 @@ async def test_completed_requests_share_a_rate_window_and_tracked_users_expire(
     assert harness.client.joined_members.await_count == 9
 
 
+@pytest.mark.parametrize("phase", ["scope", "encrypted_send"])
 @pytest.mark.asyncio
-async def test_deadline_cancels_membership_work(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A hung homeserver does not hold a discovery slot after the deadline."""
-    monkeypatch.setattr("mindroom.command_catalog_receiver._DEADLINE_SECONDS", 0.01)
+async def test_deadline_cancels_work_and_suppresses_duplicate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+) -> None:
+    """A hung homeserver does not hold a slot or receive work again for the expired request."""
+    monkeypatch.setattr("mindroom.command_catalog_receiver._DEADLINE_SECONDS", 0.15)
     harness = _setup(tmp_path)
 
-    async def stall(_room_id: str) -> None:
+    async def stall(*_args: object, **_kwargs: object) -> None:
         await asyncio.Event().wait()
 
-    harness.client.joined_members.side_effect = stall
+    blocked = harness.client.joined_members if phase == "scope" else harness.client.encrypted_to_device
+    blocked.side_effect = stall
     with capture_logs() as logs:
         await harness.callback(_request())
-    assert logs == [
-        {
-            "event": "command_catalog_dropped",
-            "log_level": "info",
-            "reason": "timeout",
-            "sender": USER,
-            "room_id": ROOM,
-            "request_id": "r1",
-        },
-    ]
+    blocked.assert_awaited_once()
+    blocked.reset_mock(side_effect=True)
+    harness.client.encrypted_to_device.reset_mock()
+    with capture_logs() as retry_logs:
+        await harness.callback(_request())
     harness.client.encrypted_to_device.assert_not_awaited()
-    harness.client.joined_members.side_effect = None
-    await harness.callback(_request())  # Same request can now be admitted again.
+    assert [entry["reason"] for entry in retry_logs] == ["duplicate_expired"]
+    [timeout] = logs
+    assert (timeout["event"], timeout["reason"], timeout["phase"]) == ("command_catalog_dropped", "timeout", phase)
+    assert 0 <= timeout["queue_ms"] < timeout["phase_ms"] <= timeout["elapsed_ms"]
+    await harness.callback(_request(request_id="fresh"))
     harness.client.encrypted_to_device.assert_awaited_once()
 
 
@@ -347,6 +360,9 @@ async def test_inner_timeout_is_logged_as_catalog_failure(tmp_path: Path) -> Non
         {"event": "command_catalog_failed", "log_level": "warning", "sender": USER, "error_type": "TimeoutError"},
     ]
     harness.client.encrypted_to_device.assert_not_awaited()
+    harness.client.joined_members.side_effect = None
+    await harness.callback(_request())
+    harness.client.encrypted_to_device.assert_awaited_once()
 
 
 @pytest.mark.asyncio
