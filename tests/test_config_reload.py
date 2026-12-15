@@ -1264,6 +1264,40 @@ async def test_watcher_reload_drops_stale_revision_after_waiting_for_config_lock
 
 
 @pytest.mark.asyncio
+async def test_plugin_watcher_idles_until_cancelled_once_shutdown_begins(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A watcher that returned at shutdown would be restarted with a warning, so it idles until cancelled."""
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_SCAN_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_TREE_DEBOUNCE_SECONDS", 0.01)
+    plugin_root = tmp_path / "plugins" / "demo"
+    plugin_root.mkdir(parents=True)
+    (plugin_root / "mindroom.plugin.json").write_text(
+        '{"name": "demo", "hooks_module": "hooks.py", "skills": []}',
+        encoding="utf-8",
+    )
+    (plugin_root / "hooks.py").write_text("VALUE = 1\n", encoding="utf-8")
+    config = _runtime_bound_config(Config(plugins=["./plugins/demo"]), tmp_path)
+    orchestrator = _MultiAgentOrchestrator(runtime_paths_for(config), config=config)
+    orchestrator.running = True
+    orchestrator.reload_plugins_now = AsyncMock()
+    watcher_task = asyncio.create_task(watch_plugins_task(orchestrator))
+    try:
+        await asyncio.sleep(0.05)
+        orchestrator.running = False
+        (plugin_root / "hooks.py").write_text("VALUE = 2\n", encoding="utf-8")
+        await asyncio.sleep(0.1)
+        assert not watcher_task.done()
+    finally:
+        watcher_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await watcher_task
+
+    orchestrator.reload_plugins_now.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("shutdown_during_scan", [False, True])
 async def test_plugin_watcher_idles_after_shutdown_request_during_api_drain(
     monkeypatch: pytest.MonkeyPatch,
