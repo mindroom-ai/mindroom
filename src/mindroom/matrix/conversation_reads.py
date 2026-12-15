@@ -336,6 +336,10 @@ class ConversationReader:
             exclude_event_types=POLL_START_EVENT_TYPES,
         )
 
+    async def recent_room_messages(self, *, room_id: str, limit: int) -> RoomPage:
+        """Read a bounded recent sample across threads without initiating a history walk."""
+        return await self.store.read_room_after(room_id=room_id, after=None, limit=limit, newest_first=True)
+
     async def latest_room_cursor(
         self,
         room_id: str,

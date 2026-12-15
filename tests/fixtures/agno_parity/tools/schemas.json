@@ -13353,6 +13353,44 @@
     "guidance": "Persistent shells in your workspace that people in the room can watch (and type in where config allows). Use for stateful or visible work (dev servers, REPLs, interactive tools, long builds). terminal_write: `open` starts one, `run` runs one command line, `send` types keys (e.g. <ctrl-c>, exit<enter>). terminal_read: `read` shows recent output, `list` lists all.",
     "functions": []
   },
+  "thread_links": {
+    "instructions": null,
+    "guidance": null,
+    "functions": [
+      {
+        "name": "thread_links",
+        "description": "List links from this thread, or link/unlink a counterpart. Lists cover indexed and recent evidence, not all history.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": [
+                "list",
+                "link",
+                "unlink"
+              ],
+              "description": "List evidence, add a manual link, or remove only manual links."
+            },
+            "thread_id": {
+              "type": "string",
+              "description": "Counterpart root or reply ID. Required to link or unlink; filters a list if supplied."
+            },
+            "room_id": {
+              "type": "string",
+              "description": "Counterpart Matrix room ID, alias or name. Defaults to this room."
+            }
+          },
+          "required": [
+            "action"
+          ]
+        },
+        "strict": false,
+        "gate": null,
+        "stop_after_tool_call": false
+      }
+    ]
+  },
   "thread_model": {
     "instructions": null,
     "guidance": null,

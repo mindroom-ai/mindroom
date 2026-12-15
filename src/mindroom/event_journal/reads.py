@@ -228,6 +228,7 @@ def read_room_after(
     limit: int,
     until_ts: int | None = None,
     exclude_event_types: tuple[str, ...] = (),
+    newest_first: bool = False,
 ) -> RoomPage:
     """Return what a room holds after a cursor, every thread and the room level together, oldest first.
 
@@ -236,6 +237,7 @@ def read_room_after(
     clock runs ahead; ``None`` reads up to the room's newest. ``more`` says
     whether messages follow the page's rows, past its limit or its budgets.
     Excluded event types do not count toward ``limit`` or ``more``.
+    ``newest_first`` selects a bounded recent head and is not used with ``after``.
     The page is bounded by ``limit`` and by the same content budgets as
     ``read_conversation``, so a caller continues from ``last_cursor``. A thread
     root has no thread relation of its own and is stored at the room level, so
@@ -249,6 +251,9 @@ def read_room_after(
     and ``last_cursor`` is ``None``, which means no progress: keep your cursor,
     never start over.
     """
+    if newest_first and after is not None:
+        msg = "A recent room read does not accept an ascending cursor"
+        raise ValueError(msg)
     if limit <= 0:
         msg = "A room read requires a positive limit"
         raise ValueError(msg)
@@ -258,13 +263,14 @@ def read_room_after(
         cursor_clause += _ROOM_UNTIL_CLAUSE
         cursor_params = (*cursor_params, until_ts)
     cursor_clause += _excluded_event_types_clause(exclude_event_types)
+    order = "created_ts DESC, logical_event_id DESC" if newest_first else "created_ts, logical_event_id"
     # One row past the limit says whether more follow.
     sizes = tuple(
         transaction.fetchall(
             f"""
             SELECT {_PAGE_SIZE_COLUMNS} FROM visible_messages
             WHERE principal_id = ? AND room_id = ?{cursor_clause}
-            ORDER BY created_ts, logical_event_id
+            ORDER BY {order}
             LIMIT ?
             """,  # noqa: S608 - a fixed column list and a fixed clause, not input
             (principal_id, room_id, *cursor_params, *exclude_event_types, limit + 1),

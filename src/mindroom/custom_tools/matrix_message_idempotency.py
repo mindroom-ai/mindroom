@@ -16,6 +16,9 @@ from pydantic import BaseModel, ConfigDict, Field
 from mindroom.authorization import is_sender_allowed_for_responder
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.custom_tools.attachment_helpers import requester_joined_target_room
+from mindroom.custom_tools.matrix_message_origin import (
+    RemoteOrigin,  # noqa: TC001 - Pydantic validates the persisted intent.
+)
 from mindroom.durable_write import create_directory_durable, write_json_file_durable
 from mindroom.file_locks import async_exclusive_file_lock
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, prepare_message_content, send_frozen_outcome
@@ -63,6 +66,7 @@ class _Intent(BaseModel):
     thread_id: str | None
     starts_thread: bool
     title: str | None = None
+    remote_origin: RemoteOrigin | None = None
     title_turn_restrictions: object = None
     event_id: str | None = None
     completed_at: float | None = None
@@ -109,7 +113,7 @@ def _serialize_state(state: _State) -> dict[str, Any]:
     for key, row in payload["sends"].items():
         if "title_turn_restrictions" not in state.sends[key].model_fields_set:
             row.pop("title_turn_restrictions")
-        for field in ("title", "title_event_id"):
+        for field in ("title", "title_event_id", "remote_origin"):
             if row[field] is None:
                 row.pop(field)
     return payload
@@ -188,6 +192,7 @@ class MatrixMessageSendClaim:
         thread_id: str | None,
         starts_thread: bool,
         title: str | None = None,
+        remote_origin: RemoteOrigin | None = None,
     ) -> None:
         """Persist exactly the payload Matrix will receive before attempting delivery."""
         context = self.context
@@ -206,6 +211,7 @@ class MatrixMessageSendClaim:
             thread_id=thread_id,
             starts_thread=starts_thread,
             title=title,
+            remote_origin=remote_origin,
         )
         if title is not None and (denials := provenance.restrictions.derived().to_dict()) is not None:
             self.state.sends[self.key].title_turn_restrictions = denials

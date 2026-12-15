@@ -18,6 +18,7 @@ from mindroom.custom_tools.attachments import (
     send_resolved_attachments,
 )
 from mindroom.custom_tools.matrix_message_idempotency import MatrixMessageIdempotencyError
+from mindroom.custom_tools.matrix_message_origin import prepare_origin, publish_origin
 from mindroom.custom_tools.room_read_history import read_room_history_window
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.interactive import parse_and_format_interactive
@@ -200,6 +201,7 @@ class MatrixMessageOperations:
         recipient_name: str | None = None,
         starts_thread: bool = False,
         title: str | None = None,
+        attach_origin: bool = True,
     ) -> str | None:
         latest_thread_event_id = await context.conversation_reader.latest_thread_event_id(
             room_id=room_id,
@@ -224,6 +226,12 @@ class MatrixMessageOperations:
                 acting_requester = context.requester_id
         if attachment_ids:
             extra_content[ATTACHMENT_IDS_KEY] = attachment_ids
+        origin_content, remote_origin = (
+            await prepare_origin(context, room_id, thread_id, starts_thread=starts_thread)
+            if attach_origin
+            else ({}, None)
+        )
+        extra_content.update(origin_content)
         content = room_message_formatter(context.client, room_id, context.config, context.runtime_paths)(
             f"{recipient_user_id} {text}".strip() if recipient_user_id else text,
             thread_event_id=thread_id,
@@ -244,11 +252,17 @@ class MatrixMessageOperations:
                 thread_id=thread_id,
                 starts_thread=starts_thread,
                 title=title,
+                remote_origin=remote_origin,
             )
             event_id, _ = await send_claim.deliver()
+            assert send_claim.intent is not None
+            await publish_origin(context, remote_origin, transaction_id=f"{send_claim.intent.transaction_id}-origin")
             return event_id
         delivered = await send_message_result(context.client, room_id, content, provenance=provenance)
-        return delivered.event_id if delivered is not None else None
+        if delivered is None:
+            return None
+        await publish_origin(context, remote_origin)
+        return delivered.event_id
 
     async def _send_message_attachments(
         self,
@@ -259,8 +273,15 @@ class MatrixMessageOperations:
         room_mode: bool,
         needs_thread: bool,
         suppress_push: bool = False,
+        attach_origin: bool = False,
     ) -> str | None:
         thread_id = state.thread_id
+        starts = thread_id is None and not room_mode and (needs_thread or len(attachments) > 1)
+        origin_content, remote_origin = (
+            await prepare_origin(context, state.room_id, thread_id, starts_thread=starts)
+            if attach_origin
+            else ({}, None)
+        )
         if thread_id is None and not room_mode:
             if state.event_id is not None:
                 thread_id = state.event_id
@@ -271,7 +292,11 @@ class MatrixMessageOperations:
                     thread_id=None,
                     attachments=attachments[:1],
                     suppress_push=suppress_push,
+                    first_message_content=origin_content or None,
                 )
+                if first_ids:
+                    await publish_origin(context, remote_origin)
+                origin_content, remote_origin = {}, None
                 state.attachment_event_ids.extend(first_ids)
                 if error is not None or not first_ids:
                     return error or "Failed to send the first attachment."
@@ -288,7 +313,10 @@ class MatrixMessageOperations:
                     state.attachment_event_ids[-1] if state.attachment_event_ids else state.event_id
                 ),
                 suppress_push=suppress_push,
+                first_message_content=origin_content or None,
             )
+            if sent_ids:
+                await publish_origin(context, remote_origin)
             state.attachment_event_ids.extend(sent_ids)
             return error
         return None
@@ -398,6 +426,11 @@ class MatrixMessageOperations:
     ) -> MatrixMessageOperationResult:
         if send_claim is not None and send_claim.intent is not None:
             event_id, resolved_thread_id = await send_claim.deliver()
+            await publish_origin(
+                context,
+                send_claim.intent.remote_origin,
+                transaction_id=f"{send_claim.intent.transaction_id}-origin",
+            )
             return await self._complete_send(
                 context,
                 _MessageSendState(room_id=room_id, thread_id=resolved_thread_id, event_id=event_id),
@@ -456,6 +489,9 @@ class MatrixMessageOperations:
             )
 
         # An agent must receive the files before the message that dispatches it.
+        media_starts_thread = (
+            recipient_user_id is not None and bool(resolved) and state.thread_id is None and not room_mode
+        )
         if recipient_user_id is not None and resolved:
             error = await self._send_message_attachments(
                 context,
@@ -464,6 +500,7 @@ class MatrixMessageOperations:
                 room_mode=room_mode,
                 needs_thread=True,
                 suppress_push=True,
+                attach_origin=media_starts_thread,
             )
             if error is not None:
                 return self._result("error", action="send", message=error, **asdict(state))
@@ -485,6 +522,7 @@ class MatrixMessageOperations:
                         state.attachment_event_ids[-1] if state.attachment_event_ids else None
                     ),
                     title=title,
+                    attach_origin=not media_starts_thread,
                 )
             if state.event_id is None:
                 return self._result(
@@ -502,6 +540,7 @@ class MatrixMessageOperations:
                 resolved,
                 room_mode=room_mode,
                 needs_thread=new_thread,
+                attach_origin=not sent_text,
             )
             if error is not None:
                 return self._result("error", action="send", message=error, **asdict(state))

@@ -1,0 +1,138 @@
+"""Read, create, and remove visible links from the current Matrix thread."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import TYPE_CHECKING, Literal
+
+from mindroom.custom_tools.attachment_helpers import resolve_requested_room_id
+from mindroom.custom_tools.thread_link_access import LINK_READ_ERRORS, LinkAccess
+from mindroom.custom_tools.thread_link_reads import active_manual_ids, collect_thread_links, read_local_markers
+from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
+from mindroom.matrix.client_delivery import send_message_result
+from mindroom.matrix.provenance import TurnOutput
+from mindroom.matrix.thread_links import LINK_EVENT_TYPE, Endpoint, LinkMarker, link_content, new_link_id
+from mindroom.matrix_content_keys import SUPPRESS_PUSH_KEY
+from mindroom.tool_system.authoring import Toolkit
+
+if TYPE_CHECKING:
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
+
+__all__ = ["ThreadLinksTools"]
+
+
+def _payload(status: str, **fields: object) -> str:
+    return custom_tool_payload("thread_links", status, False, **fields)
+
+
+async def _write_marker(
+    ctx: ToolRuntimeContext,
+    endpoint: Endpoint,
+    op: Literal["link", "unlink"],
+    link_id: str,
+) -> bool:
+    try:
+        async with asyncio.timeout(10):
+            return (
+                await send_message_result(
+                    ctx.client,
+                    endpoint.room_id,
+                    {**link_content(LinkMarker(op, link_id, endpoint.thread_id)), SUPPRESS_PUSH_KEY: True},
+                    provenance=TurnOutput(ctx.turn_restrictions),
+                    message_type=LINK_EVENT_TYPE,
+                )
+                is not None
+            )
+    except (*LINK_READ_ERRORS, TimeoutError):
+        return False
+
+
+async def _mutate(access: LinkAccess, action: Literal["link", "unlink"], focus: Endpoint, other: Endpoint) -> str:
+    a, b = await asyncio.gather(read_local_markers(access, focus), read_local_markers(access, other))
+    if not a[1] or not b[1]:
+        return _payload("error", action=action, message="Could not verify both endpoints' link records.")
+    existing = active_manual_ids(a[0] | b[0], focus, other)
+    if action == "link":
+        if existing:
+            return _payload("ok", action=action, changed=False)
+        link_id = new_link_id()
+        for endpoint in (focus, other):
+            if not await _write_marker(access.context, endpoint, action, link_id):
+                return _payload("error", action=action, message="Could not confirm both halves of the link.")
+    else:
+        for link_id in existing:
+            written = await asyncio.gather(
+                *(_write_marker(access.context, ep, action, link_id) for ep in (focus, other)),
+            )
+            if not any(written):
+                return _payload("error", action=action, message="Could not confirm removal of every manual link.")
+    return _payload("ok", action=action, changed=action == "link" or bool(existing))
+
+
+class ThreadLinksTools(Toolkit):
+    """Operate on Matrix links without exposing unrelated threads or conversation text."""
+
+    offer_background_after = False
+    offer_output_path = False
+
+    def __init__(self) -> None:
+        super().__init__(name="thread_links", tools=[self.thread_links])
+
+    async def thread_links(
+        self,
+        action: Literal["list", "link", "unlink"],
+        thread_id: str | None = None,
+        room_id: str | None = None,
+    ) -> str:
+        """List links from this thread, or link/unlink a counterpart. Lists cover indexed and recent evidence, not all history.
+
+        Args:
+            action: List evidence, add a manual link, or remove only manual links.
+            thread_id: Counterpart root or reply ID. Required to link or unlink; filters a list if supplied.
+            room_id: Counterpart Matrix room ID, alias or name. Defaults to this room.
+
+        """
+        if action not in ("list", "link", "unlink") or (
+            thread_id is None and (action != "list" or room_id is not None)
+        ):
+            return _payload("error", message="Choose list, link, or unlink. Supply thread_id to select a counterpart.")
+        if isinstance(ctx := tool_context_or_error(_payload, "Thread links"), str):
+            return ctx
+        try:
+            access = LinkAccess(ctx)
+            focus, other = await _select_endpoints(access, thread_id, room_id)
+            if focus is None:
+                return _payload("error", action=action, message="No accessible current thread or distinct counterpart.")
+            if action == "list":
+                return _payload(
+                    "ok",
+                    action=action,
+                    coverage="partial",
+                    links=await collect_thread_links(access, focus, other),
+                )
+            assert other is not None
+            async with asyncio.timeout(30):
+                return await _mutate(access, action, focus, other)
+        except (*LINK_READ_ERRORS, TimeoutError):
+            return _payload("error", action=action, message="Could not verify thread link access or delivery.")
+
+
+async def _select_endpoints(
+    access: LinkAccess,
+    thread_id: str | None,
+    room_id: str | None,
+) -> tuple[Endpoint | None, Endpoint | None]:
+    ctx = access.context
+    async with asyncio.timeout(10):
+        if ctx.resolved_thread_id is None:
+            return None, None
+        current = await access.endpoint(ctx.room_id, ctx.resolved_thread_id)
+        if current is None or current[0].thread_id != ctx.resolved_thread_id:
+            return None, None
+        if thread_id is None:
+            return current[0], None
+        target_room, _ = await resolve_requested_room_id(ctx, room_id)
+        other = await access.endpoint(target_room, thread_id) if target_room is not None else None
+        if other is None or current[0] == other[0]:
+            return None, None
+        return current[0], other[0]

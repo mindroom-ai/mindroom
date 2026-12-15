@@ -481,6 +481,7 @@ async def send_resolved_attachments(
     attachments: list[_ResolvedSendAttachment],
     known_latest_thread_event_id: str | None = None,
     suppress_push: bool = False,
+    first_message_content: dict[str, object] | None = None,
 ) -> tuple[list[str], str | None]:
     """Send retained files or already-encrypted Matrix media while preserving order.
 
@@ -504,6 +505,7 @@ async def send_resolved_attachments(
     if suppress_push:
         extra_content[SUPPRESS_PUSH_KEY] = True
     for attachment in attachments:
+        outgoing = extra_content | (first_message_content or {}) if not attachment_event_ids else dict(extra_content)
         if isinstance(attachment, AttachmentRecord):
             outcome = await send_file_message_outcome(
                 context.client,
@@ -514,7 +516,7 @@ async def send_resolved_attachments(
                 mimetype=attachment.mime_type,
                 thread_id=thread_id,
                 latest_thread_event_id=latest_thread_event_id,
-                extra_content=dict(extra_content),
+                extra_content=outgoing,
             )
             if (too_large := _too_large_detail(outcome)) is not None:
                 return attachment_event_ids, too_large
@@ -527,7 +529,7 @@ async def send_resolved_attachments(
                 provenance=TurnOutput(context.turn_restrictions),
                 thread_id=thread_id,
                 latest_thread_event_id=latest_thread_event_id,
-                extra_content=dict(extra_content),
+                extra_content=outgoing,
             )
         if attachment_event_id is None:
             return attachment_event_ids, f"Failed to send attachment: {attachment.attachment_id}"

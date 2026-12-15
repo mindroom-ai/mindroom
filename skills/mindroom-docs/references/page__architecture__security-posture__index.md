@@ -43,6 +43,8 @@ These checks control event visibility, not the text a sender included: user-auth
 Restricted search checks up to 10 homeserver pages per call. If the scan cap is reached before the requested number of visible results is found, the response omits the continuation cursor unless a visible page must be replayed. Counts report only the visible results returned.
 `thread_move` also enforces the requester’s room history visibility: it only copies a source thread the requester can read in full.
 It does not copy thread tags to the destination. Tags stay on the source thread, where resolving it ends any active snooze.
+`thread_links` requires a human requester joined to both rooms and verifies the visibility of the evidence and the linked messages.
+Cross-room links are shown only when the output audience can read the evidence. Cross-room marker events contain local event IDs and an opaque pairing ID, never a foreign room ID, message ID, or copy of a conversation. Contact rooms are excluded.
 
 ## Protecting the primary from worker code
 
