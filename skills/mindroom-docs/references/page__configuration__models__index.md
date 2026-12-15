@@ -623,6 +623,9 @@ A larger `num_ctx` needs more memory on the Ollama server.
 
 Use `provider: synthetic` to run normal MindRoom conversations without an API key or model server, for example for load testing.
 The model streams a repeatable random amount of Lorem Ipsum at a fixed rate, and when the agent has the `shell` tool it occasionally calls `run_shell_command` with `echo hi` before continuing.
+Use this standalone configuration for a separate test instance.
+To add the test agent to an existing configuration, keep `models.default` unchanged so it still powers thread summaries and room topics.
+Give the synthetic model a separate alias, such as `synthetic`, and set `agents.load_test.model` to that alias.
 The `extra_kwargs` values below are the defaults:
 
 ```yaml

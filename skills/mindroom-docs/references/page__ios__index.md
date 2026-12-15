@@ -20,8 +20,9 @@ When adding a homeserver, the native iOS app does not discover its [Cloudflare A
 If the app already has a saved policy, it can still prompt you to renew Access when you sign out.
 If Access protects the homeserver's Matrix endpoints, use MindRoom Chat in a browser instead; see [Cloudflare Access & Tunnel](https://docs.mindroom.chat/deployment/cloudflare-access/) for the web setup.
 
-If the app already has a saved Access policy for the homeserver, it uses that policy to suppress new push registrations or request `event_id_only`, which omits message content.
-Putting a homeserver behind Access does not by itself change how notifications are registered or update existing registrations.
+If the app has a saved Access policy that allows push, it requests `event_id_only` when registering or updating a registration.
+If the saved policy does not allow push, the app does not register.
+Moving a homeserver behind Access does not by itself update existing push registrations.
 Before moving a homeserver behind Access, have the homeserver operator remove existing `full` registrations with the public push gateway for iOS (`chat.mindroom.app`) and Android (`com.mindroom_ai.app`), because they can send unencrypted event content.
 Removing those registrations does not prevent a client without a saved Access policy from registering in `full` again.
 For app builds you control, configure `event_id_only` or disable push explicitly.

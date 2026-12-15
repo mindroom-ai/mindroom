@@ -63,7 +63,8 @@ Mobile clients use MindRoom's open-source push gateway at `https://push.mindroom
 - **Data in transit**: The gateway is a stateless relay with no database; it forwards delivery payloads and device push tokens to Apple Push Notification service (APNs) or Google Firebase Cloud Messaging (FCM), which process notifications under Apple's and Google's respective privacy policies.
   To render notifications with the default `full` format, the gateway can receive unencrypted event content and details such as room and event IDs, unread counts, and sender or room information; it does not receive plaintext for encrypted messages.
   The `event_id_only` format omits message content, sender display names, and room names.
-  If the client has a saved Cloudflare Access policy that allows push, it requests this format for new registrations, but existing registrations are not changed automatically.
+  Moving a homeserver behind Cloudflare Access does not by itself update existing push registrations.
+  If the client has a saved Access policy that allows push, it requests `event_id_only` when registering or updating a registration.
 - **Logging and retention**: Starting with the 2026-12-01 logging cutover, HTTP access and per-push delivery logging are disabled, and push payloads are not stored.
   Unexpected service or upstream dispatch errors may still be logged at `ERROR` level, with best-effort scrubbing of recognized tokens, Matrix identifiers, and IP addresses.
   Pre-cutover logs age out under existing log and backup retention schedules, but manually retained backups persist until removed.
