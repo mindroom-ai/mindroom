@@ -79,7 +79,12 @@ from mindroom.script_runs.launch_contract import GATEWAY_URL_ENV, RUN_ID_ENV, TO
 from mindroom.script_runs.manager import ScriptRunManager, ScriptRunManagerError
 from mindroom.script_runs.models import ScriptCallState, ScriptRunRecord, ScriptRunState, ScriptToolGrant, utc_timestamp
 from mindroom.script_runs.policy import resolve_current_script_tool
-from mindroom.script_runs.reasons import MAX_RUNTIME_EXCEEDED, PROCESS_EXIT_OBSERVED, SUPERVISOR_UNAVAILABLE
+from mindroom.script_runs.reasons import (
+    MAX_RUNTIME_EXCEEDED,
+    PROCESS_EXIT_OBSERVED,
+    RUNTIME_SHUTDOWN,
+    SUPERVISOR_UNAVAILABLE,
+)
 from mindroom.script_runs.store import ScriptRunStore, ScriptRunStoreError, mint_script_capability
 from mindroom.script_runs.transport import GatewayTransportError, ScriptGatewayTransport
 from mindroom.script_runs.worker_client import ScriptWorkerClient
@@ -1463,6 +1468,55 @@ async def test_script_check_prepare_timeout_defers_poll(tmp_path: Path, monkeypa
         cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
         assert (cp.consecutive_errors, cp.next_poll_at, cp.last_error_code) == (0, 1030.0, "prepare_timeout")
         assert h.trig_store.list_due_health_notices() == []
+
+
+@_LINUX_ONLY
+@pytest.mark.asyncio
+async def test_process_shutdown_hands_active_script_check_to_script_runtime(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A worker tick must release its slot before bounded script runtime cleanup begins."""
+    tick_waiting, cleanup_started, release_cleanup = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def wait_for_tick(*_args: object, **_kwargs: object) -> None:
+        tick_waiting.set()
+        await asyncio.Event().wait()
+
+    async def blocked_cancel(_broker: ScriptToolBroker, _run_id: str) -> None:
+        cleanup_started.set()
+        await release_cleanup.wait()
+
+    monkeypatch.setattr(sc_mod._ScriptCheckRunner, "_wait_for_tick", wait_for_tick)
+    monkeypatch.setattr(ScriptToolBroker, "cancel_run", blocked_cancel)
+    async with _live_harness(tmp_path, tools=["triggers", "script"]) as h:
+        _create_live_rule(h, "sc_shutdown", _SRC)
+        lifecycle = ScriptRuntimeLifecycle(
+            runtime_paths=h.ctx.runtime_paths,
+            store=h.script_store,
+            broker=h.broker,
+            manager=h.manager,
+            resolver=h.resolver,
+            config_provider=lambda: h.ctx.config,
+            worker_lease_provider=lambda _loc: None,
+            api_enabled=False,
+        )
+        try:
+            await h.service._schedule_script_check_poll()
+            await asyncio.wait_for(tick_waiting.wait(), timeout=5.0)
+            [run] = h.script_store.list_runs(include_finished=False)
+            assert h.broker.has_active_check_tick(run.run_id)
+
+            h.service.begin_shutdown()
+            await asyncio.wait_for(h.service.stop_script_checks(drain_cleanup=False), timeout=2.0)
+            assert not h.broker.has_active_check_tick(run.run_id)
+            assert not cleanup_started.is_set()
+
+            await asyncio.wait_for(lifecycle.shutdown(timeout_seconds=1.0), timeout=4.0)
+            assert cleanup_started.is_set()
+            assert h.script_store.get_run(run.run_id).cancellation_reason == RUNTIME_SHUTDOWN
+        finally:
+            release_cleanup.set()
 
 
 @pytest.mark.asyncio

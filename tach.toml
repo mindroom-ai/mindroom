@@ -6303,6 +6303,7 @@ depends_on = [
 path = "mindroom.orchestration.script_checks"
 depends_on = [
     "mindroom.background_tasks",
+    "mindroom.cancellation",
     "mindroom.reactive_triggers.monty_check",
     "mindroom.reactive_triggers.models",
     "mindroom.reactive_triggers.script_check",
@@ -18325,6 +18326,7 @@ visibility = ["mindroom.custom_tools.triggers", "mindroom.orchestration.script_c
 [[modules]]
 path = "mindroom.reactive_triggers.script_check_poller"
 depends_on = [
+    "mindroom.cancellation",
     "mindroom.reactive_triggers.models",
     "mindroom.reactive_triggers.script_check",
     "mindroom.logging_config",
