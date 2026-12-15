@@ -674,19 +674,27 @@ async def test_early_owner_restore_can_finish_through_a_stewards_later_join(tmp_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("encrypted", "recurring"), [(True, False), (False, False), (True, True)])
+@pytest.mark.parametrize(
+    ("encrypted", "recurring", "partial_cache"),
+    [(True, False, False), (False, False, False), (True, True, False), (True, False, True)],
+)
 async def test_upgraded_schedule_waits_for_its_sending_owners_encrypted_sliding_room(  # noqa: C901, PLR0915
     tmp_path: Path,
     encrypted: bool,
     recurring: bool,
+    partial_cache: bool,
 ) -> None:
     """The steward's cached state cannot send for the actual owner; proven plaintext still bypasses the cache."""
     config, paths, ids = config_and_ids(tmp_path, "general", "helper")
     config.matrix_sync = MatrixSyncConfig(mode="sliding")
-    config.scheduler_catch_up_grace_seconds = 3600
+    config.scheduler_catch_up_grace_seconds = 0
+    scheduled_at = datetime.now(UTC).replace(second=0, microsecond=0)
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = scheduled_at
     room = SharedRoom({ids["general"]: 50, ids["helper"]: 100})
     client, steward_client = room.client(ids["general"]), room.client(ids["helper"])
-    client.rooms.clear()
+    if not partial_cache:
+        client.rooms.clear()
     client.olm = Mock()
     owner = scheduling_bot(client, agent_name="general")
     steward = scheduling_bot(steward_client, agent_name="helper")
@@ -710,8 +718,8 @@ async def test_upgraded_schedule_waits_for_its_sending_owners_encrypted_sliding_
             task_id=LEGACY_TASK_ID,
             workflow_json=workflow.model_dump_json(),
             cron="* * * * *",
-            now=datetime.now(UTC) - timedelta(minutes=2),
-            grace_seconds=3600,
+            now=scheduled_at - timedelta(minutes=1),
+            grace_seconds=0,
         )
     room._put(SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID, {"workflow": workflow.model_dump_json()}, ids["general"])
     activity, subscribed, settled = asyncio.Event(), asyncio.Event(), asyncio.Event()
@@ -720,6 +728,7 @@ async def test_upgraded_schedule_waits_for_its_sending_owners_encrypted_sliding_
         assert room_id == ROOM_ID
         activity.set()
         if owner.ensure_sliding_room_subscription.await_count == 1:
+            clock.now.return_value = scheduled_at + timedelta(seconds=1)
             msg = "subscription transport unavailable"
             raise TimeoutError(msg)
         subscribed.set()
@@ -734,15 +743,18 @@ async def test_upgraded_schedule_waits_for_its_sending_owners_encrypted_sliding_
     ) -> nio.RoomSendResponse | None:
         activity.set()
         assert sending_client is client
-        if room_id not in client.rooms and not cache_bypass:
-            return None  # nio cannot encrypt for an unobserved room.
+        cached = client.rooms.get(room_id)
+        if not cache_bypass and (cached is None or (encrypted and not cached.encrypted)):
+            return None  # nio cannot send before the cached room has its state.
         assert cache_bypass is not encrypted
         return nio.RoomSendResponse("$delivered", room_id)
 
     async def checkpoint(occurrence: RecurringOccurrence, cron: str, now: datetime, *, cron_timezone: str) -> None:
+        assert occurrence.checkpoint.next_run_at == scheduled_at
         await complete_recurring_occurrence(occurrence, cron, now, cron_timezone=cron_timezone)
         settled.set()
 
+    owner.awaiting_sliding_room_state.side_effect = lambda room_id: not client.rooms[room_id].encrypted
     owner.ensure_sliding_room_subscription.side_effect = subscribe
     try:
         with (
@@ -763,6 +775,7 @@ async def test_upgraded_schedule_waits_for_its_sending_owners_encrypted_sliding_
                 new=AsyncMock(side_effect=checkpoint),
             ) as advance,
             patch.object(scheduling_runtime, "_TASK_STATE_POLL_INTERVAL_SECONDS", 0.05),
+            patch.object(scheduling_runtime, "datetime", clock if recurring else datetime),
         ):
             assert await restore_schedules(runtime, steward, ROOM_ID) == 1
             slot = migrated_slot_id(ROOM_ID, LEGACY_TASK_ID)

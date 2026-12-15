@@ -42,7 +42,7 @@ from mindroom.matrix.presence import build_agent_status_message, set_presence_st
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.state import resolve_room_aliases
 from mindroom.matrix.sync_continuity import SyncContinuityStore
-from mindroom.matrix.sync_loop import bot_ingestion_config, subscribe_sliding_rooms
+from mindroom.matrix.sync_loop import awaits_room_state, bot_ingestion_config, subscribe_sliding_rooms
 from mindroom.matrix.users import AgentMatrixUser, login_agent_owned_session
 from mindroom.matrix_rtc.call_manager import CallManager, maybe_build_call_manager
 from mindroom.message_target import MessageTarget
@@ -1815,6 +1815,11 @@ class AgentBot:
         self._queue_schedule_recovery(kept)
         if self._ingestion_session is not None:
             await subscribe_sliding_rooms(self._ingestion_session, self.config, self.rooms)
+
+    async def awaiting_sliding_room_state(self, room_id: str) -> bool:
+        """Check this generation's room readiness without waiting for a future sync."""
+        session = self._ingestion_session
+        return session is None or self.matrix_session_poisoned or await awaits_room_state(session, room_id)
 
     async def ensure_sliding_room_subscription(self, room_id: str) -> None:
         """Ensure this bot's Sliding Sync session subscribes to one additional joined room."""

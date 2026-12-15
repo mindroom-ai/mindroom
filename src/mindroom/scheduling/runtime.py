@@ -542,16 +542,33 @@ class _TaskRunner:
         if self.runtime.config_provider().matrix_sync.mode != "sliding":
             return True
         async with self.runtime.operation(self.owner) as (bot, client):
-            if self.room_id in client.rooms:
-                return True
             try:
-                match await resolve_room_encryption_outcome(client, self.room_id, operation="scheduled_trigger"):
-                    case False | MatrixDeliveryFailure(kind=MatrixDeliveryFailureKind.ENCRYPTION_GUARD):
-                        return True  # Plaintext bypass or a definitive delivery error, not a sync wait.
+                if self.room_id in client.rooms:
+                    if not await bot.awaiting_sliding_room_state(self.room_id):
+                        return True
+                else:
+                    match await resolve_room_encryption_outcome(client, self.room_id, operation="scheduled_trigger"):
+                        case False | MatrixDeliveryFailure(kind=MatrixDeliveryFailureKind.ENCRYPTION_GUARD):
+                            return True  # Plaintext bypass or a definitive delivery error, not a sync wait.
                 await bot.ensure_sliding_room_subscription(self.room_id)
             except (TimeoutError, ClientError, nio.LocalProtocolError):
                 pass  # The existing due loop retries readiness without arming or sending.
         return False
+
+    async def _wait_until_due(self, task: ScheduledTaskRecord, when: datetime) -> bool:
+        delay = (when - datetime.now(UTC)).total_seconds()
+        if delay > 0:
+            await asyncio.sleep(min(delay, _TASK_STATE_POLL_INTERVAL_SECONDS))
+            return False
+        if await self._delivery_room_ready():
+            return True
+        # Keep the selected occurrence while its owner's room catches up, even with zero catch-up grace.
+        while True:
+            await asyncio.sleep(_TASK_STATE_POLL_INTERVAL_SECONDS)
+            if await self._runnable_task() != task:
+                return False
+            if await self._delivery_room_ready():
+                return await self._runnable_task() == task
 
     async def _execute(
         self,
@@ -650,9 +667,7 @@ class _TaskRunner:
                     except RecurringCheckpointUnavailableError:
                         await asyncio.sleep(poll_interval)
                         continue
-                    delay = (occurrence.checkpoint.next_run_at - datetime.now(UTC)).total_seconds()
-                    if delay > 0 or not await self._delivery_room_ready():
-                        await asyncio.sleep(min(delay, poll_interval) if delay > 0 else poll_interval)
+                    if not await self._wait_until_due(latest_task, occurrence.checkpoint.next_run_at):
                         continue
 
                     outcome = await self._execute(latest_task, occurrence)
@@ -701,12 +716,8 @@ class _TaskRunner:
                             logger.error("No execution time provided for one-time task", task_id=task_id)
                             return
 
-                        delay = (execute_at - datetime.now(UTC)).total_seconds()
-                        if delay <= 0:
-                            if await self._delivery_room_ready():
-                                break
-                            delay = _TASK_STATE_POLL_INTERVAL_SECONDS
-                        await asyncio.sleep(min(delay, _TASK_STATE_POLL_INTERVAL_SECONDS))
+                        if await self._wait_until_due(latest_task, execute_at):
+                            break
 
                 latest_pending_task = latest_task
                 with bound_log_context(**current_target.log_context):
