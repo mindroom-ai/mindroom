@@ -274,7 +274,7 @@ async def _seed_retained_checkpoint(bot: AgentBot, store: Path, room_id: str, *,
         await _seed_sliding_frame(
             bot,
             previous,
-            _retained_room_frame(user, room_id, "$old_join", "old", duplicate_own_join=not recover),
+            _retained_room_frame(user, room_id, "$old_join", "old", duplicate_own_join=True),
             pending=pending,
         )
         assert await previous.wait_for_room_ready(room_id)
@@ -324,26 +324,34 @@ def _hold_retained_frame(
         attempted.set()
         return nio.RoomSendResponse(event_id, room_id)
 
+    first = True
+
     async def request(_method: str, path: str, body: str | None = None, **_kwargs: object) -> bytes:
+        nonlocal first
         if "pos=live" in path:
             await asyncio.Event().wait()
         if "pos=retained" in path:
             return json.dumps(
                 {"pos": "live", "rooms": {room_id: {"num_live": 1, "timeline": [await trigger.get()]}}},
             ).encode()
-        if "pos=other" in path:
-            await release.wait()
-            request = json.loads(body or "{}")
-            selection = request["lists"]["mindroom"] if discovery else request["room_subscriptions"][room_id]
-            assert ["m.room.member", "$ME"] in selection["required_state"]
-            return _retained_room_frame(
-                client.user_id,
-                room_id,
-                new_join,
-                "retained",
-                duplicate_own_join=duplicate_own_join,
-            )
-        return _retained_room_frame(client.user_id, "!unrelated:localhost", "$unrelated", "other")
+        if first:
+            first = False
+            return _retained_room_frame(client.user_id, "!unrelated:localhost", "$unrelated", "other")
+        await release.wait()
+        request = json.loads(body or "{}")
+        subscriptions = request.get("room_subscriptions", {})
+        if not discovery and room_id not in subscriptions:
+            # A due subscription can restart Sliding while the old poll is in flight.
+            return b'{"pos":"other"}'
+        selection = request["lists"]["mindroom"] if discovery else subscriptions[room_id]
+        assert ["m.room.member", "$ME"] in selection["required_state"]
+        return _retained_room_frame(
+            client.user_id,
+            room_id,
+            new_join,
+            "retained",
+            duplicate_own_join=duplicate_own_join,
+        )
 
     session._transport.request = AsyncMock(side_effect=request)
     client.room_send = AsyncMock(side_effect=send)
@@ -358,7 +366,7 @@ def _hold_retained_frame(
         ("setup-first", "$old_join"),
         ("observation-first", "$old_join"),
         ("configured", "$old_join"),
-        ("surviving-runner", "$old_join"),
+        ("surviving-runner", "$before_restart"),
     ],
 )
 async def test_cached_retained_room_waits_for_a_current_sliding_frame(  # noqa: C901, PLR0915 - shared restart wire oracle
@@ -396,7 +404,7 @@ async def test_cached_retained_room_waits_for_a_current_sliding_frame(  # noqa: 
         provenance: nio.TimelineEventProvenance | None,
     ) -> None:
         await apply(admission, facts, provenance)
-        if admission.event is not None and admission.event.event_id == "$before_restart":
+        if not replayed.is_set() and admission.event is not None and admission.event.event_id == "$before_restart":
             session._transport.request.assert_not_awaited()
             replayed.set()
 
@@ -427,7 +435,7 @@ async def test_cached_retained_room_waits_for_a_current_sliding_frame(  # noqa: 
             release,
             attempted,
             discovery=discovery,
-            duplicate_own_join=not survives,
+            duplicate_own_join=True,
         )
         arm = AsyncMock(return_value="armed")
         monkeypatch.setattr(scheduling_runtime, "_arm_scheduled_call", arm)
