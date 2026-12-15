@@ -91,44 +91,35 @@ async def sole_owner(tmp_path: Path) -> AsyncIterator[_SoleOwner]:
 
 
 @pytest.mark.asyncio
-async def test_restore_moves_pending_legacy_task_once(tmp_path: Path) -> None:
+async def test_restore_moves_pending_legacy_task_once(sole_owner: _SoleOwner) -> None:
     """Cold recovery moves one task without changing its workflow, and subsequent recovery writes nothing."""
-    config, runtime_paths, ids = config_and_ids(tmp_path)
-    room = SharedRoom({ids["general"]: 100})
-    client = room.client(ids["general"])
-    bot = scheduling_bot(client, agent_name="general")
-    runtime = fleet_runtime(runtime_paths, config, {"general": bot})
-    workflow = make_workflow(due=False).model_dump_json()
-    room._put(
-        "com.mindroom.scheduled.task",
-        "old-reminder",
-        {"status": "pending", "workflow": workflow, "revision": "original"},
-        ids["general"],
-    )
+    room, bot, client, runtime = sole_owner
+    source = SCHEDULED_TASK_EVENT_TYPE, "old-reminder"
+    workflow = make_workflow(due=False).model_dump_json(indent=2)
+    room._put(*source, {"workflow": workflow, "revision": "original"}, client.user_id)
 
     assert await restore_schedules(runtime, bot, ROOM_ID) == 1
     await runtime.stop()
-    pending_slots = [
-        event["content"]
-        for (kind, _key), event in room.events.items()
-        if kind == SCHEDULED_SLOT_EVENT_TYPE and event["content"].get("status") == "pending"
-    ]
-    pending_sources = [
-        event
-        for (kind, _key), event in room.events.items()
-        if kind == "com.mindroom.scheduled.task" and event["content"].get("status") == "pending"
-    ]
-    assert len(pending_slots) == 1
-    assert pending_slots[0]["workflow"] == workflow
-    assert pending_slots[0]["revision"] == "original"
-    assert pending_slots[0]["owner"] == ids["general"]
-    assert not pending_sources
+    # Pin the persistent address and generation independently of the migration helper.
+    slot_id = "s1_hDkr-QLbK-FJxKcc_wwUqIrvik1ixKmva"
+    assert room.task(slot_id)["content"] == {
+        "task_id": slot_id,
+        "legacy_id": "old-reminder",
+        "workflow": workflow,
+        "revision": "original",
+        "owner": client.user_id,
+        "status": "pending",
+    }
+    assert room.events[source]["content"] == {}
     writes_after_upgrade = client.room_put_state.await_count
+    assert writes_after_upgrade == 2
 
-    restarted = fleet_runtime(runtime_paths, config, {"general": bot})
-    assert await restore_schedules(restarted, bot, ROOM_ID) == 1
-    await restarted.stop()
-    assert client.room_put_state.await_count == writes_after_upgrade
+    restarted = fleet_runtime(runtime.runtime_paths, runtime.config_provider(), {"general": bot})
+    try:
+        assert await restore_schedules(restarted, bot, ROOM_ID) == 1
+        assert client.room_put_state.await_count == writes_after_upgrade
+    finally:
+        await restarted.stop()
 
 
 @pytest.mark.asyncio
@@ -203,19 +194,16 @@ async def test_owners_join_snapshot_can_recover_a_slot_committed_during_the_join
 
 
 @pytest.mark.asyncio
-async def test_committed_legacy_schedules_finish_while_one_source_retirement_stalls(tmp_path: Path) -> None:
+async def test_committed_legacy_schedules_finish_while_one_source_retirement_stalls(sole_owner: _SoleOwner) -> None:
     """The old key's cleanup cannot delay admission or settlement, including of a sibling source."""
-    config, paths, ids = config_and_ids(tmp_path)
-    room = SharedRoom({ids["general"]: 100})
-    bot = scheduling_bot(room.client(ids["general"]), agent_name="general")
-    runtime = fleet_runtime(paths, config, {"general": bot})
+    room, bot, client, runtime = sole_owner
     old_ids = (LEGACY_TASK_ID, "other-reminder")
     slots = {schedule_address(migrated_slot_id(ROOM_ID, old_id)): asyncio.Event() for old_id in old_ids}
     payload = {"workflow": make_workflow().model_dump_json()}
     for old_id in old_ids:
-        room._put(SCHEDULED_TASK_EVENT_TYPE, old_id, payload, ids["general"])
+        room._put(SCHEDULED_TASK_EVENT_TYPE, old_id, payload, client.user_id)
     started, release = asyncio.Event(), asyncio.Event()
-    write = bot.client.room_put_state.side_effect
+    write = client.room_put_state.side_effect
 
     async def hold_retirement(**kwargs: Any) -> object:  # noqa: ANN401
         address = kwargs["event_type"], kwargs["state_key"]
@@ -227,22 +215,19 @@ async def test_committed_legacy_schedules_finish_while_one_source_retirement_sta
             slots[address].set()
         return outcome
 
-    bot.client.room_put_state.side_effect = hold_retirement
-    try:
-        with patch("mindroom.scheduling.executor.execute_scheduled_workflow", new=delivered_workflow()) as execute:
-            async with asyncio.timeout(3), asyncio.TaskGroup() as group:
-                restored = group.create_task(restore_schedules(runtime, bot, ROOM_ID))
-                await started.wait()
-                try:
-                    await asyncio.gather(*(completed.wait() for completed in slots.values()))
-                    assert room.events[SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID]["content"] == payload
-                    assert sorted(call.args[6] for call in execute.await_args_list) == sorted(old_ids)
-                finally:
-                    release.set()
-            assert restored.result() == 2
-        assert room.events[SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID]["content"] == {}
-    finally:
-        await runtime.stop()
+    client.room_put_state.side_effect = hold_retirement
+    with patch("mindroom.scheduling.executor.execute_scheduled_workflow", new=delivered_workflow()) as execute:
+        async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+            restored = group.create_task(restore_schedules(runtime, bot, ROOM_ID))
+            await started.wait()
+            try:
+                await asyncio.gather(*(completed.wait() for completed in slots.values()))
+                assert room.events[SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID]["content"] == payload
+                assert sorted(call.args[6] for call in execute.await_args_list) == sorted(old_ids)
+            finally:
+                release.set()
+        assert restored.result() == 2
+    assert room.events[SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID]["content"] == {}
 
 
 @pytest.mark.asyncio
@@ -415,17 +400,13 @@ async def test_restore_recovers_a_committed_upgrade_after_a_transport_failure(
 
 
 @pytest.mark.asyncio
-async def test_restore_admits_native_and_migrated_slots_before_finishing_the_batch(tmp_path: Path) -> None:
+async def test_restore_admits_native_and_migrated_slots_before_finishing_the_batch(sole_owner: _SoleOwner) -> None:
     """An independent conversion waiting on Matrix cannot keep known pending slots from running."""
-    config, paths, ids = config_and_ids(tmp_path)
-    room = SharedRoom({ids["general"]: 100})
-    client = room.client(ids["general"])
-    bot = scheduling_bot(client, agent_name="general")
-    runtime = fleet_runtime(paths, config, {"general": bot})
+    room, bot, client, runtime = sole_owner
     workflow = make_workflow(due=False)
     await save_task(runtime, client, workflow)
     for old_id in (LEGACY_TASK_ID, "slow-legacy"):
-        room._put(SCHEDULED_TASK_EVENT_TYPE, old_id, {"workflow": workflow.model_dump_json()}, ids["general"])
+        room._put(SCHEDULED_TASK_EVENT_TYPE, old_id, {"workflow": workflow.model_dump_json()}, client.user_id)
     slow_entered, release = asyncio.Event(), asyncio.Event()
     read = client.room_get_state_event.side_effect
 
@@ -436,15 +417,12 @@ async def test_restore_admits_native_and_migrated_slots_before_finishing_the_bat
         return await read(**kwargs)
 
     client.room_get_state_event.side_effect = delay
-    try:
-        async with asyncio.timeout(3), asyncio.TaskGroup() as group:
-            restore = group.create_task(restore_schedules(runtime, bot, ROOM_ID))
-            await slow_entered.wait()
-            assert set(runtime._runners) == {TASK_ID, migrated_slot_id(ROOM_ID, LEGACY_TASK_ID)}
-            release.set()
-        assert restore.result() == 3
-    finally:
-        await runtime.stop()
+    async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+        restore = group.create_task(restore_schedules(runtime, bot, ROOM_ID))
+        await slow_entered.wait()
+        assert set(runtime._runners) == {TASK_ID, migrated_slot_id(ROOM_ID, LEGACY_TASK_ID)}
+        release.set()
+    assert restore.result() == 3
 
 
 @pytest.mark.asyncio
@@ -527,6 +505,7 @@ async def test_one_shot_obeys_the_existing_age_limit_while_waiting_for_room_stat
         ("malformed source", "invalid .*repair"),
         ("forged source", "not found"),
         ("malformed slot", "upgrade"),
+        ("unreadable slot", "Failed to get scheduled task"),
         ("foreign slot", "upgrade"),
         ("reused slot", "not found"),
         ("refused", "moderator rights"),
@@ -545,7 +524,14 @@ async def test_legacy_cancellation_leaves_blocked_state_untouched(
     if blocked == "malformed source":
         payload["workflow"] = "invalid JSON"
     room._put(*source, payload, "@other:localhost" if blocked == "forged source" else client.user_id)
-    if blocked.endswith(" slot"):
+    if blocked == "unreadable slot":
+        client.room_get_state_event.side_effect = None
+        client.room_get_state_event.return_value = nio.RoomGetStateEventError(
+            "unavailable",
+            "M_NOT_FOUND",
+            http_status=503,
+        )
+    elif blocked.endswith(" slot"):
         generation = new_slot_task_id(reuse=slot) if blocked == "reused slot" else slot
         content = slot_content(generation, {**payload, "status": "pending"}, owner=client.user_id)
         if blocked != "reused slot":
@@ -611,19 +597,15 @@ async def test_cancel_all_reports_partial_success_with_a_blocked_upgrade(sole_ow
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure_type", list(SCHEDULED_TASK_EVENT_TYPES))
 async def test_interrupted_upgrade_keeps_other_work_and_does_not_republish_a_newer_edit(
-    tmp_path: Path,
+    sole_owner: _SoleOwner,
     failure_type: str,
 ) -> None:
     """A refused publication leaves the source; refused cleanup leaves the canonical slot usable and authoritative."""
-    config, paths, ids = config_and_ids(tmp_path)
-    room = SharedRoom({ids["general"]: 100})
-    client = room.client(ids["general"])
-    bot = scheduling_bot(client, agent_name="general")
-    bots = {"general": bot}
-    current = fleet_runtime(paths, config, bots)
+    room, bot, client, current = sole_owner
+    paths, config = current.runtime_paths, current.config_provider()
     workflow = make_workflow(due=False)
     await save_task(current, client, workflow)
-    room._put(SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID, {"workflow": workflow.model_dump_json()}, ids["general"])
+    room._put(SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID, {"workflow": workflow.model_dump_json()}, client.user_id)
     write = client.room_put_state.side_effect
 
     async def fail(**kwargs: Any) -> object:  # noqa: ANN401
@@ -651,34 +633,33 @@ async def test_interrupted_upgrade_keeps_other_work_and_does_not_republish_a_new
     finally:
         await current.stop()
     assert room.events[SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID]["content"]["workflow"] == workflow.model_dump_json()
-    restarted = fleet_runtime(paths, config, bots)
-    assert await restore_schedules(restarted, bot, ROOM_ID) == 2
-    recovered = await get_scheduled_task(client, ROOM_ID, LEGACY_TASK_ID, paths)
-    assert recovered is not None
-    assert recovered.workflow.message == (
-        workflow.message if failure_type == SCHEDULED_SLOT_EVENT_TYPE else "Newer edit"
-    )
-    assert room.events[SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID]["content"] == {}
-    await restarted.stop()
+    restarted = fleet_runtime(paths, config, {"general": bot})
+    try:
+        assert await restore_schedules(restarted, bot, ROOM_ID) == 2
+        recovered = await get_scheduled_task(client, ROOM_ID, LEGACY_TASK_ID, paths)
+        assert recovered is not None
+        assert recovered.workflow.message == (
+            workflow.message if failure_type == SCHEDULED_SLOT_EVENT_TYPE else "Newer edit"
+        )
+        assert room.events[SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID]["content"] == {}
+    finally:
+        await restarted.stop()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("source_read_fails", [False, True])
 async def test_creation_reuses_a_settled_migrated_slot_only_after_source_cleanup(
-    tmp_path: Path,
+    sole_owner: _SoleOwner,
     source_read_fails: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A settled generation keeps its physical address until it has retired the old source."""
-    config, paths, ids = config_and_ids(tmp_path)
-    room = SharedRoom({ids["general"]: 60})
-    client = room.client(ids["general"])
-    bot = scheduling_bot(client, agent_name="general")
-    runtime = fleet_runtime(paths, config, {"general": bot})
+    room, bot, client, runtime = sole_owner
+    config, paths = runtime.config_provider(), runtime.runtime_paths
     source = SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID
     powers = room.events["m.room.power_levels", ""]["content"]
-    powers["events"] = {SCHEDULED_TASK_EVENT_TYPE: 100}
-    room._put(*source, {"workflow": make_workflow(due=False).model_dump_json()}, ids["general"])
+    powers["events"] = {SCHEDULED_TASK_EVENT_TYPE: 101}
+    room._put(*source, {"workflow": make_workflow(due=False).model_dump_json()}, client.user_id)
     context = make_test_tool_runtime_context(
         agent_name="general",
         conversation_reader=make_conversation_reader_mock(),
@@ -702,66 +683,60 @@ async def test_creation_reuses_a_settled_migrated_slot_only_after_source_cleanup
             return nio.RoomGetStateEventError("forbidden", "M_FORBIDDEN")
         return await read(room_id, event_type, state_key)
 
-    try:
-        assert await restore_schedules(runtime, bot, ROOM_ID) == 1
-        [migrated_id] = runtime._runners
-        await cancel_scheduled_task(client, ROOM_ID, LEGACY_TASK_ID, paths, runtime)
-        client.room_get_state_event.side_effect = read_source_if_visible
+    assert await restore_schedules(runtime, bot, ROOM_ID) == 1
+    [migrated_id] = runtime._runners
+    await cancel_scheduled_task(client, ROOM_ID, LEGACY_TASK_ID, paths, runtime)
+    client.room_get_state_event.side_effect = read_source_if_visible
 
-        await schedule_task(context, message="Before cleanup", delay_seconds=60, new_thread=False)
+    await schedule_task(context, message="Before cleanup", delay_seconds=60, new_thread=False)
 
-        assert room.task(migrated_id)["content"]["task_id"] == migrated_id
-        assert room.task(migrated_id)["content"]["status"] == "cancelled"
-        assert room.events[source]["content"]
-        assert len(await get_scheduled_tasks_for_room(client, ROOM_ID, paths)) == 1
+    assert room.task(migrated_id)["content"]["task_id"] == migrated_id
+    assert room.task(migrated_id)["content"]["status"] == "cancelled"
+    assert room.events[source]["content"]
+    assert len(await get_scheduled_tasks_for_room(client, ROOM_ID, paths)) == 1
 
-        client.room_get_state_event.side_effect = read
-        powers["events"] = {}
-        assert await restore_schedules(runtime, bot, ROOM_ID) == 1
-        assert room.events[source]["content"] == {}
+    client.room_get_state_event.side_effect = read
+    powers["events"] = {}
+    assert await restore_schedules(runtime, bot, ROOM_ID) == 1
+    assert room.events[source]["content"] == {}
 
-        await schedule_task(context, message="After cleanup", delay_seconds=60, new_thread=False)
+    await schedule_task(context, message="After cleanup", delay_seconds=60, new_thread=False)
 
-        replacement = room.task(migrated_id)["content"]
-        assert replacement["status"] == "pending"
-        assert replacement["task_id"] != migrated_id
-        assert await get_scheduled_task(client, ROOM_ID, LEGACY_TASK_ID, paths) is None
-    finally:
-        await runtime.stop()
+    replacement = room.task(migrated_id)["content"]
+    assert replacement["status"] == "pending"
+    assert replacement["task_id"] != migrated_id
+    assert await get_scheduled_task(client, ROOM_ID, LEGACY_TASK_ID, paths) is None
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_old_handle", [True, False])
 async def test_cancelled_migration_cannot_reanimate_from_a_pending_source_after_slot_reuse(
-    tmp_path: Path,
+    sole_owner: _SoleOwner,
     use_old_handle: bool,
 ) -> None:
     """Cancellation uses either handle, but neither reaches the next occupant, even with cleanup still blocked."""
-    config, paths, ids = config_and_ids(tmp_path)
-    room = SharedRoom({ids["general"]: 60})
-    bot = scheduling_bot(room.client(ids["general"]), agent_name="general")
-    runtime = fleet_runtime(paths, config, {"general": bot})
-    room.events["m.room.power_levels", ""]["content"]["events"] = {SCHEDULED_TASK_EVENT_TYPE: 100}
+    room, bot, client, runtime = sole_owner
+    config, paths = runtime.config_provider(), runtime.runtime_paths
+    room.events["m.room.power_levels", ""]["content"]["events"] = {SCHEDULED_TASK_EVENT_TYPE: 101}
     workflow = make_workflow(due=False)
-    room._put(SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID, {"workflow": workflow.model_dump_json()}, ids["general"])
+    room._put(SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID, {"workflow": workflow.model_dump_json()}, client.user_id)
     assert await restore_schedules(runtime, bot, ROOM_ID) == 1
     [slot_id] = runtime._runners
     handle = LEGACY_TASK_ID if use_old_handle else slot_id
-    assert await cancel_scheduled_task(bot.client, ROOM_ID, handle, paths, runtime) == f"✅ Cancelled task `{handle}`"
+    assert await cancel_scheduled_task(client, ROOM_ID, handle, paths, runtime) == f"✅ Cancelled task `{handle}`"
     assert not runtime._runners
     assert room.task(slot_id)["content"]["status"] == "cancelled"
     assert await restore_schedules(runtime, bot, ROOM_ID) == 0  # Source is still present, but the settlement wins.
 
     successor = new_slot_task_id(reuse=slot_id)
-    await persist_scheduled_task_state(bot.client, ROOM_ID, successor, workflow, config=config, owner_id=ids["general"])
+    await persist_scheduled_task_state(client, ROOM_ID, successor, workflow, config=config, owner_id=client.user_id)
     room.events["m.room.power_levels", ""]["content"]["events"] = {}
-    writes = bot.client.room_put_state.await_count
+    writes = client.room_put_state.await_count
     assert await restore_schedules(runtime, bot, ROOM_ID) == 1
     assert list(runtime._runners) == [successor]
     with pytest.raises(ScheduledTaskNotFoundError):
-        await cancel_scheduled_task(bot.client, ROOM_ID, handle, paths, runtime)
-    assert bot.client.room_put_state.await_count == writes
-    await runtime.stop()
+        await cancel_scheduled_task(client, ROOM_ID, handle, paths, runtime)
+    assert client.room_put_state.await_count == writes
 
 
 @pytest.mark.asyncio

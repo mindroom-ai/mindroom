@@ -23,6 +23,7 @@ from mindroom.scheduling.tasks import (
     decode_legacy_pending,
     decode_slot_event,
     migrated_slot_content,
+    pending_legacy_key,
     put_schedule_state,
     read_schedule_event,
     schedule_state_address_lock,
@@ -48,17 +49,7 @@ def pending_legacy_events(
     authors: frozenset[str],
 ) -> list[dict[str, object]]:
     """Nominate pending legacy state without copying or parsing settled payloads."""
-    return [
-        event
-        for event in events
-        if isinstance(event, dict)
-        and event.get("type") == SCHEDULED_TASK_EVENT_TYPE
-        and isinstance(event.get("state_key"), str)
-        and isinstance(content := event.get("content"), dict)
-        and content
-        and content.get("status", "pending") == "pending"
-        and trusted_schedule_content(room_id, event, authors) is not None
-    ]
+    return [event for event in events if pending_legacy_key(room_id, event, authors) is not None]
 
 
 async def recover_room(
@@ -179,11 +170,9 @@ async def _publish_legacy_slot(
 ) -> tuple[ScheduledTaskRecord, bool] | None:
     """Read or publish the canonical slot and report whether this is still the exact legacy source."""
     room_id = room.room_id
-    legacy = decode_legacy_pending(room_id, candidate, authors)
-    if legacy is None:
+    old_id = pending_legacy_key(room_id, candidate, authors)
+    if old_id is None or (task := decode_legacy_pending(room_id, old_id, candidate)) is None:
         return None
-    task, payload = legacy
-    old_id = task.task_id
     slot_id = migrated_slot_id(room_id, old_id)
     source, destination = (SCHEDULED_TASK_EVENT_TYPE, old_id), schedule_address(slot_id)
     async with schedule_state_address_lock(client, room_id, destination):
@@ -194,7 +183,8 @@ async def _publish_legacy_slot(
             if not source_current:
                 return None
             owner = await _slot_owner(task, room, runtime)
-            content = migrated_slot_content(task, payload, slot_id, candidate["event_id"], owner)
+            assert current is not None  # Exact and trusted, as proved by source_current.
+            content = migrated_slot_content(task, current, slot_id, owner=owner)
             try:
                 with single_attempt_transport(retry_rate_limits=True):
                     await _write(client, room, destination, content, authors, runtime)
@@ -210,7 +200,7 @@ async def _publish_legacy_slot(
                 )
             event = await _verify_publication(client, room_id, destination)
         decoded = decode_slot_event(room_id, event, authors) if event is not None else None
-        if decoded is None or decoded.task_id != slot_id or decoded.legacy_id != old_id:
+        if decoded is None or decoded.legacy_id != old_id:
             logger.warning("scheduled_task_upgrade_destination_unverified", room_id=room_id, task_id=old_id)
             return None
         # The source may have been retired since the owner's join snapshot. The slot is then native recovery only.

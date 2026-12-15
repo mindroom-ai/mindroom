@@ -1416,8 +1416,19 @@ async def test_list_unresolved_legacy_tasks_without_exposing_them_to_restore(tmp
     client = AsyncMock()
     serve_full_room_state(client, room_id, mixed_schedule_observation_events(room_id))
 
-    result = await list_scheduled_tasks(client, room_id, paths, Config())
+    with patch.object(
+        scheduling,
+        "_parse_scheduled_task_record",
+        wraps=scheduling._parse_scheduled_task_record,
+    ) as parse:
+        result = await list_scheduled_tasks(client, room_id, paths, Config())
 
+    assert parse.call_count == 3
+    assert {call.args[1] for call in parse.call_args_list} == {
+        "old-open",
+        migrated_slot_id(room_id, "old-moved"),
+        migrated_slot_id(room_id, "old-done"),
+    }
     assert "`old-open`" in result
     assert "Upgrade pending" in result
     assert f"`{migrated_slot_id(room_id, 'old-moved')}`" in result
