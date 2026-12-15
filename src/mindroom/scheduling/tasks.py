@@ -43,6 +43,7 @@ from mindroom.matrix.state_failures import StateFailure, state_failure
 from mindroom.matrix_content_keys import (
     SCHEDULED_SLOT_EVENT_TYPE,
     SCHEDULED_TASK_EVENT_TYPE,
+    SCHEDULED_TASK_EVENT_TYPES,
 )
 from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.scheduling.errors import (
@@ -50,6 +51,7 @@ from mindroom.scheduling.errors import (
     ScheduledTaskStateReadError,
     ScheduledTaskStateRefusedError,
     ScheduledTaskStorageError,
+    ScheduledTaskUpgradePendingError,
     SchedulingError,
     refused_for_power,
 )
@@ -770,19 +772,43 @@ async def read_schedule_event(
     return event
 
 
+def _pending_legacy_id(room_id: str, event: object, authors: frozenset[str]) -> str | None:
+    if not isinstance(event, dict) or event.get("type") != SCHEDULED_TASK_EVENT_TYPE:
+        return None
+    content = trusted_schedule_content(room_id, event, authors)
+    legacy = legacy_task_content(event, content) if content else None
+    if legacy is None or legacy[1]["status"] != "pending":
+        return None
+    task = _parse_scheduled_task_record(room_id, *legacy)
+    if task is None or task.workflow.room_id != room_id:
+        return None
+    workflow = task.workflow
+    return (
+        task.task_id if (workflow.execute_at if workflow.schedule_type == "once" else workflow.cron_schedule) else None
+    )
+
+
 async def _read_scheduled_task_state(
     client: nio.AsyncClient,
     room_id: str,
     task_id: str,
     runtime_paths: RuntimePaths,
+    *,
+    report_pending_upgrade: bool = False,
 ) -> tuple[ScheduledTaskRecord, dict[str, object]] | None:
     slot_id = task_id if is_slot_task_id(task_id) else migrated_slot_id(room_id, task_id)
     event = await read_schedule_event(client, room_id, schedule_address(slot_id))
-    if event is None:
+    authors = persisted_bot_user_ids(runtime_paths)
+    record = decode_slot_event(room_id, event, authors) if event is not None else None
+    if record is None:
+        if report_pending_upgrade and slot_id != task_id:
+            legacy = await read_schedule_event(client, room_id, (SCHEDULED_TASK_EVENT_TYPE, task_id))
+            if _pending_legacy_id(room_id, legacy, authors) is not None:
+                raise ScheduledTaskUpgradePendingError(task_id)
         return None
-    record = decode_slot_event(room_id, event, persisted_bot_user_ids(runtime_paths))
-    if record is None or record.task_id != slot_id or task_id not in (record.task_id, record.legacy_id):
+    if record.task_id != slot_id or task_id not in (record.task_id, record.legacy_id):
         return None
+    assert event is not None
     content = event["content"]
     assert isinstance(content, dict)  # Checked by decode_slot_event.
     return record, content
@@ -840,11 +866,13 @@ async def require_scheduled_task(
     task_id: str,
     runtime_paths: RuntimePaths,
 ) -> ScheduledTaskRecord:
-    """Return a stored runtime-authored task, or raise ScheduledTaskNotFoundError when the room does not store it."""
-    task = await get_scheduled_task(client, room_id, task_id, runtime_paths)
-    if task is None:
+    """Read the task to edit, distinguishing a missing handle from a pending upgrade."""
+    slot_id = task_id if is_slot_task_id(task_id) else migrated_slot_id(room_id, task_id)
+    async with scheduled_task_state_lock(client, room_id, slot_id):
+        stored = await _read_scheduled_task_state(client, room_id, task_id, runtime_paths, report_pending_upgrade=True)
+    if stored is None:
         raise ScheduledTaskNotFoundError(task_id)
-    return task
+    return stored[0]
 
 
 async def put_schedule_state(
@@ -1620,7 +1648,7 @@ async def cancel_scheduled_task(
     """
     slot_id = task_id if is_slot_task_id(task_id) else migrated_slot_id(room_id, task_id)
     async with scheduled_task_state_lock(client, room_id, slot_id):
-        stored = await _read_scheduled_task_state(client, room_id, task_id, runtime_paths)
+        stored = await _read_scheduled_task_state(client, room_id, task_id, runtime_paths, report_pending_upgrade=True)
         if stored is None:
             raise ScheduledTaskNotFoundError(task_id)
         record, content = stored
@@ -1639,6 +1667,20 @@ async def cancel_scheduled_task(
     return f"✅ Cancelled task `{task_id}`"
 
 
+def _pending_cancellation_handles(
+    room_id: str,
+    response: nio.RoomGetStateResponse,
+    runtime_paths: RuntimePaths,
+) -> dict[str, str]:
+    """Nominate slot generations and discover pending legacy handles missing from the slot snapshot."""
+    handles = {task.task_id: task.task_id for task in task_records(room_id, response, runtime_paths)}
+    authors = persisted_bot_user_ids(runtime_paths)
+    for event in response.events:
+        if (legacy_id := _pending_legacy_id(room_id, event, authors)) is not None:
+            handles.setdefault(migrated_slot_id(room_id, legacy_id), legacy_id)
+    return handles
+
+
 async def cancel_all_scheduled_tasks(
     client: nio.AsyncClient,
     room_id: str,
@@ -1651,39 +1693,43 @@ async def cancel_all_scheduled_tasks(
         SchedulingError: When the room's state cannot be read, or when every cancellation failed.
 
     """
-    response = await _room_state_for_tasks(client, room_id)
-    cancelled_count = 0
+    response = await _room_state_for_tasks(client, room_id, SCHEDULED_TASK_EVENT_TYPES)
+    cancelled_count = pending_upgrades = 0
     failures: list[ScheduledTaskStateRefusedError | None] = []
-    runtime_account_ids = persisted_bot_user_ids(runtime_paths)
 
-    for event in response.events:
-        candidate = decode_slot_event(room_id, event, runtime_account_ids)
-        if candidate is None or candidate.status != "pending":
-            continue
-        task_id = candidate.task_id
+    for slot_id, task_id in _pending_cancellation_handles(room_id, response, runtime_paths).items():
         # The room snapshot only picks candidates; each task is re-read under its lock,
         # so an edit that is still writing cannot land after the cancellation.
         try:
-            async with scheduled_task_state_lock(client, room_id, task_id):
-                current = await _read_scheduled_task_state(client, room_id, task_id, runtime_paths)
+            async with scheduled_task_state_lock(client, room_id, slot_id):
+                current = await _read_scheduled_task_state(
+                    client,
+                    room_id,
+                    task_id,
+                    runtime_paths,
+                    report_pending_upgrade=True,
+                )
                 if current is None or current[0].status != "pending":
                     continue
                 await _cancel_stored_task(client, room_id, *current, task_runtime)
             cancelled_count += 1
             logger.info("scheduled_task_cancelled", task_id=task_id)
+        except ScheduledTaskUpgradePendingError:
+            pending_upgrades += 1
         except Exception as error:
             logger.exception("scheduled_task_cancel_failed", task_id=task_id)
             failures.append(refused_for_power(error))
-    if cancelled_count == 0:
-        if failures and (refusal := failures[0]) is not None and all(failures):
-            raise refusal
-        if failures:
-            msg = f"Failed to cancel {len(failures)} scheduled task(s)"
-            raise SchedulingError(msg)
-        return "No scheduled tasks to cancel."
 
-    result = f"✅ Cancelled {cancelled_count} scheduled task(s)"
+    warnings = []
     if failures:
-        result += f"\n⚠️ Failed to cancel {len(failures)} task(s)"
-
-    return result
+        noun = "task(s)" if cancelled_count else "scheduled task(s)"
+        warnings.append(f"Failed to cancel {len(failures)} {noun}")
+    if pending_upgrades:
+        warnings.append(f"{pending_upgrades} legacy task(s) not cancelled: schedule upgrade pending. Try again later.")
+    if cancelled_count:
+        return "\n⚠️ ".join([f"✅ Cancelled {cancelled_count} scheduled task(s)", *warnings])
+    if failures and not pending_upgrades and all(failures) and (refusal := failures[0]) is not None:
+        raise refusal
+    if warnings:
+        raise SchedulingError(". ".join(warnings))
+    return "No scheduled tasks to cancel."

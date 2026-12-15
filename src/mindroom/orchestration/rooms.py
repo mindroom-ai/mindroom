@@ -165,6 +165,11 @@ class RoomSetup:
     publication_allowed: Callable[[], bool] = field(default=lambda: True)
     excluded_unmanaged_room_ids: Callable[[], Awaitable[set[str] | None]] | None = None
     on_root_space_ready: Callable[[], None] = field(default=lambda: None)
+    _memberships_ready: asyncio.Event = field(default_factory=asyncio.Event, init=False)
+
+    async def wait_for_initial_memberships(self) -> None:
+        """Keep a live join from assigning a legacy schedule using pre-startup membership."""
+        await self._memberships_ready.wait()
 
     async def setup(self, bots: list[AgentBot]) -> None:
         """Setup rooms and ensure all bots have correct memberships.
@@ -204,6 +209,11 @@ class RoomSetup:
             )
 
         await asyncio.gather(*(bot.ensure_rooms() for bot in bots if bot.agent_name != ROUTER_AGENT_NAME))
+
+        # The router joins first to administer rooms. Only elect schedule heirs after responders
+        # have joined or left and the managed power reconciliation has finished.
+        self._memberships_ready.set()
+        await asyncio.gather(*(bot.restore_room_schedules() for bot in bots))
 
         await self.refresh_agent_reply_memberships()
         await self.publish_room_state()

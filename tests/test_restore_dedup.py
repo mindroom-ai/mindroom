@@ -13,12 +13,14 @@ import pytest
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.scheduling.runtime import _MISSED_TASK_MAX_AGE_SECONDS, _TaskRunner
+from mindroom.scheduling.slots import schedule_address
 from mindroom.scheduling.tasks import ScheduledWorkflow
 from tests.runtime_fixture_helpers import make_matrix_client_mock
 from tests.scheduling_helpers import (
     persist_schedule_writer,
     schedule_runtime_paths,
     scheduled_task_runtime,
+    scheduled_task_state_event,
     scheduling_bot,
     serve_room_schedule_state,
 )
@@ -30,18 +32,16 @@ if TYPE_CHECKING:
     from mindroom.scheduling.runtime import ScheduledTaskRuntime
 
 _SCHEDULE_WRITER_ID = "@s:server"
+_TASK_IDS = tuple(f"s1_{idx:016d}_{idx:016d}" for idx in range(4))
 
 
-def _make_state_event(state_key: str, workflow: ScheduledWorkflow, status: str = "pending", idx: int = 1) -> dict:
-    """Build a Matrix state event dict for a scheduled task."""
-    return {
-        "type": "com.mindroom.scheduled.task",
-        "state_key": state_key,
-        "content": {"workflow": workflow.model_dump_json(), "status": status},
-        "event_id": f"$e{idx}",
-        "sender": _SCHEDULE_WRITER_ID,
-        "origin_server_ts": idx,
-    }
+def _make_state_event(workflow: ScheduledWorkflow, status: str = "pending", idx: int = 0) -> dict:
+    return scheduled_task_state_event(
+        _TASK_IDS[idx],
+        {"workflow": workflow.model_dump_json(), "status": status, "owner": _SCHEDULE_WRITER_ID},
+        room_id="!r:server",
+        sender=_SCHEDULE_WRITER_ID,
+    )
 
 
 def _once(execute_at: datetime, description: str = "Task") -> ScheduledWorkflow:
@@ -89,9 +89,9 @@ async def test_restore_executes_recent_missed_once_and_skips_invalid_cron(tmp_pa
         thread_id="$t",
     )
     client = _agent_client(
-        _make_state_event("id1", _once(datetime.now(UTC) - timedelta(minutes=10)), idx=1),
-        _make_state_event("id2", cron, idx=2),
-        _make_state_event("id3", cron, status="cancelled", idx=3),
+        _make_state_event(_once(datetime.now(UTC) - timedelta(minutes=10)), idx=1),
+        _make_state_event(cron, idx=2),
+        _make_state_event(cron, status="cancelled", idx=3),
     )
     runtime, bot = _restoring_agent(tmp_path, client)
 
@@ -101,14 +101,14 @@ async def test_restore_executes_recent_missed_once_and_skips_invalid_cron(tmp_pa
     # recent past once-task is restored; invalid cron and cancelled cron are skipped
     assert restored == 1
     start.assert_called_once()
-    assert start.call_args.args[:2] == ("general", "id1")
+    assert start.call_args.args[:2] == ("general", _TASK_IDS[1])
 
 
 @pytest.mark.asyncio
 async def test_restore_marks_ancient_missed_task_as_failed(tmp_path: Path) -> None:
     """One-time task older than the grace period should be marked as failed."""
     ancient_once = _once(datetime.now(UTC) - timedelta(seconds=_MISSED_TASK_MAX_AGE_SECONDS + 3600), "Ancient task")
-    client = _agent_client(_make_state_event("id-ancient", ancient_once))
+    client = _agent_client(_make_state_event(ancient_once))
     runtime, bot = _restoring_agent(tmp_path, client)
 
     restored = await runtime.restore_room(bot, "!r:server")
@@ -117,16 +117,16 @@ async def test_restore_marks_ancient_missed_task_as_failed(tmp_path: Path) -> No
     assert not runtime._runners
     client.room_put_state.assert_awaited_once()
     call_kwargs = client.room_put_state.call_args
-    assert call_kwargs.kwargs["content"]["task_id"] == "id-ancient"
+    assert call_kwargs.kwargs["content"]["task_id"] == _TASK_IDS[0]
     assert call_kwargs.kwargs["content"]["status"] == "failed"
-    assert call_kwargs.kwargs["state_key"] == "id-ancient"
+    assert call_kwargs.kwargs["state_key"] == schedule_address(_TASK_IDS[0])[1]
 
 
 @pytest.mark.asyncio
 async def test_restore_marks_ancient_missed_task_failed_through_the_room_steward(tmp_path: Path) -> None:
     """The failure write goes through the room's steward, not through the restoring bot the room would refuse."""
     ancient_once = _once(datetime.now(UTC) - timedelta(seconds=_MISSED_TASK_MAX_AGE_SECONDS + 3600), "Ancient task")
-    client = _agent_client(_make_state_event("id-ancient", ancient_once))
+    client = _agent_client(_make_state_event(ancient_once))
     client.room_put_state.return_value = nio.RoomPutStateError("forbidden", "M_FORBIDDEN")
     writer = make_matrix_client_mock(user_id="@mindroom_helper:server")
     room = nio.MatrixRoom("!r:server", writer.user_id)
@@ -141,7 +141,7 @@ async def test_restore_marks_ancient_missed_task_failed_through_the_room_steward
     client.room_put_state.assert_not_awaited()
     writer.room_put_state.assert_awaited_once()
     content = writer.room_put_state.call_args.kwargs["content"]
-    assert content["task_id"] == "id-ancient"
+    assert content["task_id"] == _TASK_IDS[0]
     assert content["status"] == "failed"
     assert content["workflow"] == ancient_once.model_dump_json()
 
@@ -149,7 +149,7 @@ async def test_restore_marks_ancient_missed_task_failed_through_the_room_steward
 @pytest.mark.asyncio
 async def test_restore_future_task_still_works(tmp_path: Path) -> None:
     """Future one-time tasks should be restored normally."""
-    client = _agent_client(_make_state_event("id-future", _once(datetime.now(UTC) + timedelta(hours=2))))
+    client = _agent_client(_make_state_event(_once(datetime.now(UTC) + timedelta(hours=2))))
     runtime, bot = _restoring_agent(tmp_path, client)
 
     with patch.object(runtime, "_start_runner", return_value=True) as start:
@@ -162,7 +162,7 @@ async def test_restore_future_task_still_works(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_restore_on_every_join_starts_each_task_once(tmp_path: Path) -> None:
     """Joining a room again, by any path, never starts a second runner for a task that already runs."""
-    client = _agent_client(_make_state_event("id1", _once(datetime.now(UTC) + timedelta(minutes=10))))
+    client = _agent_client(_make_state_event(_once(datetime.now(UTC) + timedelta(minutes=10)), idx=1))
     runtime, bot = _restoring_agent(tmp_path, client)
     started = asyncio.Event()
 
@@ -172,10 +172,10 @@ async def test_restore_on_every_join_starts_each_task_once(tmp_path: Path) -> No
 
     with patch.object(_TaskRunner, "run_once", wait_forever):
         first = await runtime.restore_room(bot, "!r:server")
-        await started.wait()
+        await asyncio.wait_for(started.wait(), timeout=2)
         second = await runtime.restore_room(bot, "!r:server")
         runners = dict(runtime._runners)
         await runtime.stop()
 
     assert (first, second) == (1, 0)
-    assert list(runners) == ["id1"]
+    assert list(runners) == [_TASK_IDS[1]]

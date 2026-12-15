@@ -49,7 +49,7 @@ from mindroom.scheduling.tasks import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
     from contextlib import AbstractAsyncContextManager
 
     from mindroom.bot import AgentBot
@@ -88,6 +88,7 @@ class ScheduledTaskRuntime:
     # The hook registry schedule:fired hooks run under; runners outlive their owners' restarts, so it ends with this
     # runtime's stop rather than with any bot generation.
     hooks: HookRegistryLifetime
+    wait_for_initial_memberships: Callable[[], Awaitable[None]] | None = None
     _runners: dict[str, tuple[_TaskRunner, asyncio.Task[None]]] = field(default_factory=dict, init=False)
     # Bots that are stopping; a replacement bot is a new object and is never fenced.
     _fenced: weakref.WeakSet[AgentBot] = field(default_factory=weakref.WeakSet, init=False)
@@ -128,6 +129,13 @@ class ScheduledTaskRuntime:
         if running is not None:
             running[1].cancel()
 
+    async def restore_live_join(self, bot: AgentBot, room_id: str) -> None:
+        """Restore in the background, after initial room policy and membership are reconciled."""
+        if self.wait_for_initial_memberships is not None:
+            await self.wait_for_initial_memberships()
+        if room_id in (await bot.current_joined_room_ids() or ()):
+            await self.restore_room(bot, room_id)
+
     async def restore_room(self, bot: AgentBot, room_id: str) -> int:
         """Upgrade pending legacy tasks and restore this bot's room schedules; return how many runners started."""
         client = bot.client
@@ -152,46 +160,51 @@ class ScheduledTaskRuntime:
         if not isinstance(response, nio.RoomGetStateResponse) or response.room_id != room_id:
             logger.warning("scheduled_task_room_state_unread", room_id=room_id, error=str(response))
             return 0
-        tasks = {task.task_id: task for task in task_records(room_id, response, self.runtime_paths)}
+        tasks = task_records(room_id, response, self.runtime_paths)
         sources = pending_legacy_events(response.events)
         if not tasks and not sources:
             return 0
         room = room_from_state(room_id, client.user_id, response.events)
-        upgraded_ids = set()
+        restored = 0
+        for task in tasks:
+            restored += await self._restore_owned_task(bot, client, room, task)
         for source in sources:
             task = await upgrade_legacy_event(client, room, source, self)
             if task is not None:
-                tasks[task.task_id] = task
-                upgraded_ids.add(task.task_id)
-        registry = entity_identity_registry(self.config_provider(), self.runtime_paths)
-        restored = 0
-        for task in tasks.values():
-            owner_id = task.owner_id or ""
-            owner = registry.current_entity_name_for_user_id(owner_id)
-            if owner is None:
-                with self.lend_client(room_id) as writer:
-                    writer_id = (writer or client).user_id
-                if room.power_levels.can_user_send_state(writer_id, SCHEDULED_SLOT_EVENT_TYPE):
-                    await self._fail_owner_removed_task(bot, room_id, task.task_id, owner_id)
-                else:
-                    logger.warning(
-                        "scheduled_task_of_removed_owner_skipped",
-                        room_id=room_id,
-                        task_id=task.task_id,
-                        owner_id=owner_id,
-                    )
-                continue
-            # A steward can complete a move after the owner already recovered this room.
-            converted_for_joined_owner = (
-                task.task_id in upgraded_ids and owner_id in room.users and owner_id not in room.invited_users
-            )
-            if (owner == bot.agent_name or converted_for_joined_owner) and await self._restore_task(
-                owner,
-                client,
-                task,
-            ):
-                restored += 1
+                restored += await self._restore_owned_task(bot, client, room, task)
         return restored
+
+    async def _restore_owned_task(
+        self,
+        bot: AgentBot,
+        client: nio.AsyncClient,
+        room: nio.MatrixRoom,
+        task: ScheduledTaskRecord,
+    ) -> bool:
+        owner_id = task.owner_id or ""
+        owner = entity_identity_registry(self.config_provider(), self.runtime_paths).current_entity_name_for_user_id(
+            owner_id,
+        )
+        if owner is None:
+            with self.lend_client(room.room_id) as writer:
+                writer_id = (writer or client).user_id
+            if room.power_levels.can_user_send_state(writer_id, SCHEDULED_SLOT_EVENT_TYPE):
+                await self._fail_owner_removed_task(bot, room.room_id, task.task_id, owner_id)
+            else:
+                logger.warning(
+                    "scheduled_task_of_removed_owner_skipped",
+                    room_id=room.room_id,
+                    task_id=task.task_id,
+                    owner_id=owner_id,
+                )
+            return False
+        # A steward can complete a move after the owner already recovered this room.
+        migrated_for_joined_owner = (
+            task.legacy_id is not None and owner_id in room.users and owner_id not in room.invited_users
+        )
+        if owner == bot.agent_name or migrated_for_joined_owner:
+            return await self._restore_task(owner, client, task)
+        return False
 
     async def _restore_task(
         self,

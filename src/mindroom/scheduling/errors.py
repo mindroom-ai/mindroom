@@ -9,6 +9,7 @@ __all__ = [
     "ScheduledTaskStateReadError",
     "ScheduledTaskStateRefusedError",
     "ScheduledTaskStorageError",
+    "ScheduledTaskUpgradePendingError",
     "SchedulingError",
     "refused_for_power",
 ]
@@ -23,6 +24,13 @@ class ScheduledTaskNotFoundError(SchedulingError):
 
     def __init__(self, task_id: str) -> None:
         super().__init__(f"Task `{task_id}` not found.")
+
+
+class ScheduledTaskUpgradePendingError(SchedulingError):
+    """A pending legacy task cannot be mutated until its slot is available."""
+
+    def __init__(self, task_id: str) -> None:
+        super().__init__(f"Task `{task_id}` is still pending a schedule upgrade and was not changed. Try again later.")
 
 
 class ScheduledTaskStorageError(SchedulingError):

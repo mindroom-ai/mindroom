@@ -22,7 +22,7 @@ from mindroom.contacts.turns import contact_room
 from mindroom.email_invites.receiver import revoke_orphaned_sends
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.legacy_ledger import legacy_responses_file_path
-from mindroom.event_journal.models import AdmissionResult, EventClass, EventKind, InboundEvent
+from mindroom.event_journal.models import AdmissionResult, DepartureSource, EventClass, EventKind, InboundEvent
 from mindroom.hooks.context import AgentLifecycleContext, HookContextSupport
 from mindroom.hooks.execution import emit
 from mindroom.hooks.ingress import IngressHookRunner
@@ -411,6 +411,7 @@ class AgentBot:
                 admit_response=self._runtime_view.admission_fence,
                 on_configured_room_joined=self._post_join_room_setup,
                 on_room_joined=self._restore_joined_room,
+                recover_joined_schedules=self._queue_joined_schedule_recovery,
                 publish_server_state=self._publish_server_state,
                 get_conversation_reader=lambda: self._conversation_reader,
                 get_agent_bot=lambda name: self.orchestrator.agent_bots.get(name),
@@ -1281,10 +1282,21 @@ class AgentBot:
         await self.steward_duties.room_joined(room_id)
 
     async def _restore_joined_room(self, room_id: str) -> None:
-        """Hand a joined room's schedules this bot owns and the room's thread snoozes to the runtime."""
-        await self.orchestrator.scheduled_tasks.restore_room(self, room_id)
+        """Restore the joined room's snoozes and reactive triggers."""
         await self.orchestrator.thread_snooze.restore_room(self, room_id)
         await self.orchestrator.reactive_triggers.restore_room(self, room_id)
+
+    def _queue_joined_schedule_recovery(self, room_id: str) -> None:
+        create_background_task(
+            self.orchestrator.scheduled_tasks.restore_live_join(self, room_id),
+            name=f"schedule_recovery_{self.agent_name}_{room_id}",
+            owner=self._runtime_view,
+        )
+
+    async def restore_room_schedules(self) -> None:
+        """Recover schedules everywhere this bot still belongs after fleet room reconciliation."""
+        for room_id in sorted(await self.current_joined_room_ids() or ()):
+            await self.orchestrator.scheduled_tasks.restore_room(self, room_id)
 
     async def _in_room(self, room_id: str) -> bool:
         """Return whether this bot is in the room: its client lists the room and its journal has no leave of it.
@@ -1765,6 +1777,9 @@ class AgentBot:
                 self._request_call_reconciliation(room_id)
         if joined != (admission.previous_membership == "join"):
             self.steward_duties.mark_joined_for_room_state(room_id)
+            if joined and admission.source is DepartureSource.REPORTED and self.accepting_work:
+                # Local configured, invited and listed joins have their own recovery paths.
+                self._queue_joined_schedule_recovery(room_id)
         if not joined and admission.previous_membership == "join":
             await self._reply_runtime.departed(room_id)
             if (runtime := get_background_runtime(self.runtime_paths)) is not None:
@@ -1775,13 +1790,8 @@ class AgentBot:
 
     async def ensure_rooms(self) -> None:
         """Join the rooms this entity belongs in and leave the ones it no longer does."""
-        remaining = await self._room_lifecycle.join_configured_rooms()
+        await self._room_lifecycle.join_configured_rooms()
         await self._room_lifecycle.leave_unconfigured_rooms()
-        # Manual DMs and rooms the owner administers can stay joined without a configured/replayed join.
-        if remaining:
-            still_joined = await self.current_joined_room_ids()
-            for room_id in sorted(remaining & (still_joined or frozenset())):
-                await self.orchestrator.scheduled_tasks.restore_room(self, room_id)
         if self._ingestion_session is not None:
             await subscribe_sliding_rooms(self._ingestion_session, self.config, self.rooms)
 

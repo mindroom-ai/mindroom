@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING
 
 from mindroom.entity_resolution import entity_identity_registry, owner_matrix_id, persisted_bot_user_ids
 from mindroom.logging_config import get_logger
 from mindroom.matrix.mentions import parse_mentions_in_text
 from mindroom.matrix_content_keys import SCHEDULED_TASK_EVENT_TYPE
-from mindroom.scheduling.errors import SchedulingError
+from mindroom.scheduling.errors import (
+    ScheduledTaskStateReadError,
+    ScheduledTaskStateRefusedError,
+    ScheduledTaskStorageError,
+    SchedulingError,
+)
 from mindroom.scheduling.executor import scheduled_trigger_message_type
 from mindroom.scheduling.legacy_state import legacy_task_content
 from mindroom.scheduling.slots import migrated_slot_id, schedule_address
@@ -29,6 +35,8 @@ if TYPE_CHECKING:
 __all__ = ["pending_legacy_events", "upgrade_legacy_event"]
 
 logger = get_logger(__name__)
+_PUBLICATION_VERIFY_DELAYS = (0, 0.25, 1.0)
+_PUBLICATION_READ_TIMEOUT = 5.0
 
 
 def pending_legacy_events(events: list[dict]) -> list[dict[str, object]]:
@@ -104,8 +112,19 @@ async def upgrade_legacy_event(
             event = await read_schedule_event(client, room_id, destination)
             if event is None:
                 content = _slot_content(candidate, payload, slot_id, old_id, room, authors, runtime)
-                await _write(client, room, destination, content, authors, runtime)
-                event = await read_schedule_event(client, room_id, destination)
+                try:
+                    await _write(client, room, destination, content, authors, runtime)
+                except ScheduledTaskStateRefusedError:
+                    raise
+                except ScheduledTaskStorageError as error:
+                    # A lost PUT response need not mean the write failed. Never reissue it here.
+                    logger.warning(
+                        "scheduled_task_publication_uncertain",
+                        room_id=room_id,
+                        task_id=old_id,
+                        error=str(error),
+                    )
+                event = await _verify_publication(client, room_id, destination)
             decoded = decode_slot_event(room_id, event, authors) if event is not None else None
             if decoded is None or decoded.task_id != slot_id or decoded.legacy_id != old_id:
                 logger.warning("scheduled_task_upgrade_destination_unverified", room_id=room_id, task_id=old_id)
@@ -118,6 +137,24 @@ async def upgrade_legacy_event(
         # After positive verification the slot won even if cleanup fails; no runner ever reads the source.
         logger.warning("scheduled_task_upgrade_blocked", room_id=room_id, task_id=old_id, error=str(error))
     return slot if slot is not None and slot.status == "pending" else None
+
+
+async def _verify_publication(
+    client: nio.AsyncClient,
+    room_id: str,
+    destination: tuple[str, str],
+) -> dict[str, object] | None:
+    for delay in _PUBLICATION_VERIFY_DELAYS:
+        if delay:
+            await asyncio.sleep(delay)
+        try:
+            async with asyncio.timeout(_PUBLICATION_READ_TIMEOUT):
+                event = await read_schedule_event(client, room_id, destination)
+        except (ScheduledTaskStateReadError, TimeoutError):
+            continue
+        if event is not None:
+            return event
+    return None
 
 
 def _slot_content(
