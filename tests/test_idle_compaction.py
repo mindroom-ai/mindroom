@@ -1130,6 +1130,7 @@ async def test_ineligible_snapshot_never_sends(
         assert not skipped
     if reason in {"no-frame", "no-policy", "opt-out"}:
         load.assert_not_called()
+    assert reason != "small" or case.bot.client.room_get_state_event.await_count == 0
     assert build.await_count == int(reason in {"wrong-prefix", "small-wrong-prefix"})
     assert not case.model.requests
     assert not case.xml.requests

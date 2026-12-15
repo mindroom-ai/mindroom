@@ -62,9 +62,7 @@ def _without_idle_tuning(config: Config) -> dict[str, object]:
     ) -> tuple[object, dict[str, object] | None]:
         compaction = scope.compaction
         authored = (
-            compaction.model_dump(exclude={"idle"}, exclude_unset=exclude_unset)
-            if compaction is not None
-            else None
+            compaction.model_dump(exclude={"idle"}, exclude_unset=exclude_unset) if compaction is not None else None
         )
         return scope.model_copy(update={"compaction": None, "prompt_cache_keep_warm": None}), authored or None
 

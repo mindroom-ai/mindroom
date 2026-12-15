@@ -351,6 +351,26 @@ class IdleCompactionService:
         if action.due > now:
             schedule(action.due)
             return
+        inputs = resolve_history_preparation_inputs(
+            config=config,
+            history_settings=history,
+            active_model_name=model_name,
+            active_context_window=turn_model.context_window,
+        )
+        threshold = (
+            resolve_idle_compaction_threshold(inputs.execution_plan, idle)
+            if action.kind == "compact" and idle is not None
+            else None
+        )
+        if (
+            action.kind == "compact"
+            and plan(now=now, idle=None) is None
+            and (
+                threshold is None
+                or fast_below_idle_threshold(runs, model_config=model_config, idle_threshold=threshold)
+            )
+        ):
+            return
         sync_blocked, journal_blocked = bot.idle_blocker(room, thread)
 
         def retry() -> None:
@@ -412,12 +432,6 @@ class IdleCompactionService:
                 return False
             current, current_runs, anchor_run = anchored
             assert current.session is not None
-            inputs = resolve_history_preparation_inputs(
-                config=config,
-                history_settings=history,
-                active_model_name=model_name,
-                active_context_window=turn_model.context_window,
-            )
             build_model = partial(
                 provider_registry.abuild_model_provider,
                 config,
@@ -429,7 +443,6 @@ class IdleCompactionService:
             model = None
             if action.kind == "compact" and idle is not None:
                 checked = True
-                threshold = resolve_idle_compaction_threshold(inputs.execution_plan, idle)
                 if threshold is not None and not fast_below_idle_threshold(
                     current_runs,
                     model_config=model_config,
