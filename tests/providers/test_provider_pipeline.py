@@ -674,12 +674,12 @@ async def test_input_specific_rejection_retries_without_learning() -> None:
 
 @pytest.mark.asyncio
 async def test_a_plain_retry_resends_the_request_and_marks_nothing() -> None:
-    inner = _ScriptedProvider([[_transient()], [_turn()]])
+    inner = _ScriptedProvider([*([_transient()] for _ in range(3)), [_turn()]])
     provider = WrappedProvider(inner, retrying_stream)
 
     finished = (await drain(provider, ModelRequest(messages=[_user()])))[-1]
 
-    assert [sent.force_fresh_allowance for sent in inner.requests] == [False, True]
+    assert [sent.force_fresh_allowance for sent in inner.requests] == [False, True, True, True]
     assert isinstance(finished, TurnCompleted)
     assert finished.message.meta.attempt_rewritten is False
 

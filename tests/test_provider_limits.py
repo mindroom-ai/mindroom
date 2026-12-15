@@ -425,7 +425,12 @@ def test_codex_window_snapshots_replace_slots_and_keep_plan() -> None:
     """The empty secondary from a one-window login cannot replace its real primary reading."""
     limit_store.record_codex_headers(
         "managed",
-        {"x-codex-primary-used-percent": "45", "x-codex-plan-type": " pRo "},
+        {
+            "x-codex-primary-used-percent": "45",
+            "x-codex-secondary-used-percent": "12",
+            "x-codex-secondary-window-minutes": "43200",
+            "x-codex-plan-type": " pRo ",
+        },
         now=FIXED_NOW,
     )
     later = FIXED_NOW + timedelta(minutes=1)
@@ -447,6 +452,23 @@ def test_codex_window_snapshots_replace_slots_and_keep_plan() -> None:
     assert [(w.id, w.used_percent, w.resets_at) for w in reading.windows] == [
         ("seven_day", 30, limit_store.format_utc_iso(later + timedelta(minutes=1))),
     ]
+
+
+def test_codex_partial_packet_preserves_omitted_window_and_its_timestamp() -> None:
+    """A partial packet updates its own slot, even when the display ID changes with duration."""
+    old_primary = limit_store.build_codex_window("primary", 300, 10, None)
+    secondary = limit_store.build_codex_window("secondary", 10080, 20, None)
+    limit_store.record_codex_windows("managed", [old_primary, secondary], plan="ChatGPT Pro", now=FIXED_NOW)
+    limit_store.record_codex_headers(
+        "managed",
+        {"x-codex-primary-used-percent": "45", "x-codex-primary-window-minutes": "1440"},
+        now=FIXED_NOW + timedelta(minutes=1),
+    )
+    reading = limit_store.get_passive_windows("codex", "managed")
+    assert reading is not None
+    assert reading.observed_at == FIXED_NOW
+    assert reading.plan == "ChatGPT Pro"
+    assert reading.windows == (secondary, limit_store.build_codex_window("primary", 1440, 45, None))
 
 
 def test_claude_reading_age_is_the_oldest_merged_bucket() -> None:
@@ -2839,7 +2861,38 @@ async def test_dashboard_codex_passive_first_only_for_fresh_managed_windows(
         probe.assert_awaited_once()
         reading = limit_store.get_passive_windows("codex", spec.scope_key)
         assert reading is not None
-        assert reading.windows == (passive_window,)
+        assert reading.windows == ((passive_window,) if mode == "host" else (active_window,))
+
+
+@pytest.mark.asyncio
+async def test_manual_refresh_updates_reopened_panel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A passive load never throttles Refresh, and reopening reuses the last active result."""
+    config, paths, _ = _panel_setup(tmp_path, monkeypatch)
+    [spec] = discover_accounts(config, paths)
+    reset = limit_store.format_utc_iso(FIXED_NOW + timedelta(hours=1))
+    passive = build_window("five_hour", "session", "5-hour window", 20, 300, reset)
+    active = replace(passive, used_percent=60, remaining_percent=40)
+    limit_store.record_codex_windows(spec.scope_key, [passive], now=FIXED_NOW)
+    probe = AsyncMock(return_value=provider_probes.ProbeResult(windows=(active,), succeeded=True))
+    monkeypatch.setattr(provider_limits, "probe_codex", probe)
+    seconds = [0.0]
+    monkeypatch.setattr(provider_limits, "_monotonic", lambda: seconds[0])
+
+    async def snapshot(*, refresh: bool = False) -> ProviderUsageSnapshot:
+        now = FIXED_NOW + timedelta(seconds=seconds[0])
+        return await get_provider_usage_snapshot(config=config, runtime_paths=paths, now=now, force_refresh=refresh)
+
+    assert (await snapshot()).accounts[0].windows == (passive,)
+    seconds[0] += 1
+    refreshed = await snapshot(refresh=True)
+    assert refreshed.accounts[0].windows == (active,)
+    seconds[0] += 1
+    assert await snapshot(refresh=True) is refreshed
+    seconds[0] += 60
+    reopened = await snapshot()
+    assert reopened is not refreshed
+    assert reopened.accounts[0].windows == (active,)
+    probe.assert_awaited_once()
 
 
 @pytest.mark.asyncio

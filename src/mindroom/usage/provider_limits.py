@@ -21,7 +21,13 @@ from mindroom.logging_config import get_logger
 from mindroom.model_defaults import CODEX_BASE_URL
 from mindroom.providers.key_checks import model_uses_probe_endpoint
 from mindroom.providers.openai.codex_auth import codex_login_owner, codex_login_status, shared_codex_home
-from mindroom.usage.limit_store import PassiveWindow, format_utc_iso, get_passive_windows, normalize_codex_scope_key
+from mindroom.usage.limit_store import (
+    PassiveWindow,
+    format_utc_iso,
+    get_passive_windows,
+    normalize_codex_scope_key,
+    record_codex_windows,
+)
 from mindroom.usage.provider_accounts import AccountSpec, discover_accounts
 from mindroom.usage.provider_analytics import (
     AgentUsage7d,
@@ -156,7 +162,7 @@ class ProviderUsageSnapshot:
 type _CacheKey = tuple[Path, Path, str]
 type _InFlight[K, T] = WeakKeyDictionary[asyncio.AbstractEventLoop, dict[K, asyncio.Task[T]]]
 
-_CACHE: OrderedDict[_CacheKey, tuple[ProviderUsageSnapshot, float]] = OrderedDict()
+_CACHE: OrderedDict[_CacheKey, tuple[ProviderUsageSnapshot, float, bool]] = OrderedDict()
 _LAST_GOOD: OrderedDict[tuple[tuple[Path, Path], str, str], ProbeResult] = OrderedDict()
 _IN_FLIGHT: _InFlight[tuple[_CacheKey, bool], ProviderUsageSnapshot] = WeakKeyDictionary()
 _USAGE_REPORT_CACHE: OrderedDict[_CacheKey, tuple[DailyUsageScan, float]] = OrderedDict()
@@ -196,6 +202,7 @@ def _passive_as_probe(spec: AccountSpec) -> ProbeResult | None:
         account_label=passive.plan,
         observed_at=passive.observed_at,
         succeeded=True,
+        passive=True,
     )
 
 
@@ -299,7 +306,10 @@ async def _probe_codex_account(
         if await asyncio.to_thread(_codex_login_matches, account.target, account.scope_key, manager):
             return passive
         return ProbeResult(unavailable_reason="not_signed_in")
-    return await probe_codex(account.target, now, credentials_manager=manager, expected_scope=account.scope_key)
+    result = await probe_codex(account.target, now, credentials_manager=manager, expected_scope=account.scope_key)
+    if result.succeeded and result.windows:
+        record_codex_windows(account.scope_key, result.windows, plan=result.plan, now=result.observed_at or now)
+    return result
 
 
 async def _probe_account(
@@ -380,7 +390,7 @@ def _ensure_usage_refresh(
             raise
         if epoch == _CACHE_EPOCH[0]:
             _put_bounded(_USAGE_REPORT_CACHE, usage_key, (usage_scan, _monotonic()), max_entries=_MAX_CACHE_ENTRIES)
-            for key in [k for k, (snap, _) in _CACHE.items() if k[:2] == usage_key[:2] and snap.partial]:
+            for key in [k for k, (snap, _, _) in _CACHE.items() if k[:2] == usage_key[:2] and snap.partial]:
                 _CACHE.pop(key, None)
         return usage_scan
 
@@ -459,7 +469,8 @@ async def _compute_snapshot(
         top_agents_7d=attribution.top_agents_7d,
     )
     if record_cache:
-        _put_bounded(_CACHE, cache_key, (snapshot, _monotonic()), max_entries=_MAX_CACHE_ENTRIES)
+        served_passively = any(result.passive for result in probe_results)
+        _put_bounded(_CACHE, cache_key, (snapshot, _monotonic(), served_passively), max_entries=_MAX_CACHE_ENTRIES)
     return snapshot
 
 
@@ -488,7 +499,11 @@ async def get_provider_usage_snapshot(
     signature = f"{_config_signature(config)}:{_shared_auth_stat(runtime_paths)}"
     cache_key = (runtime_paths.config_path, runtime_paths.storage_root, signature)
     min_age = _REFRESH_COOLDOWN_SECONDS if force_refresh else _CACHE_TTL_SECONDS
-    if (cached := _CACHE.get(cache_key)) is not None and (_monotonic() - cached[1]) < min_age:
+    if (
+        (cached := _CACHE.get(cache_key)) is not None
+        and not (force_refresh and cached[2])
+        and (_monotonic() - cached[1]) < min_age
+    ):
         _CACHE.move_to_end(cache_key)
         return cached[0]
     epoch = _CACHE_EPOCH[0]

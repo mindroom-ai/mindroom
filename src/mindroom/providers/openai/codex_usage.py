@@ -18,8 +18,7 @@ import httpx
 
 from mindroom.llm.errors import CODEX_INCLUDED_USAGE_BLOCKED, ProviderError
 from mindroom.usage.limit_store import (
-    build_window,
-    codex_window_metadata,
+    build_codex_window,
     finite_float,
     format_codex_plan,
     normalize_codex_scope_key,
@@ -48,6 +47,7 @@ _ALLOWANCE_CACHE_TTL_SECONDS = 900.0
 _SAFE_REUSE_PERCENT = 90.0
 _MAX_ALLOWANCE_CACHE_ENTRIES = 64
 _RESET_DRIFT_TOLERANCE_SECONDS = 60
+_ORDINARY_ACTIVE_LIMITS = frozenset({"codex", "premium"})
 _UNVERIFIED = "Could not verify Codex included usage. This attempt was not sent."
 # Documented personal and fixed-seat Business plans, not a guess based on duration or credit metadata.
 _INCLUDED_PLANS = {"free", "go", "plus", "pro", "prolite", "promax", "team", "business", "self_serve_business_prolite"}
@@ -69,13 +69,16 @@ class _WindowSnapshot:
 
 @dataclass(frozen=True, slots=True)
 class _CachedGrant:
-    account_id: str | None
-    token_digest: str
     plan_type: str
     expires_at: float
     earliest_reset_at: int
     windows: dict[_Slot, _WindowSnapshot]
-    generation: int
+
+
+@dataclass(slots=True)
+class _ScopeEntry:
+    probe_key: _ProbeKey
+    grant: _CachedGrant | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,8 +94,7 @@ class _InFlightProbe:
 
 
 _LOCK = threading.Lock()
-_ALLOWANCE_CACHE: OrderedDict[str, _CachedGrant] = OrderedDict()
-_GENERATIONS: OrderedDict[str, _ProbeKey] = OrderedDict()
+_SCOPES: OrderedDict[str, _ScopeEntry] = OrderedDict()
 _NEXT_GENERATION = count(1)
 _IN_FLIGHT: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[_ProbeKey, _InFlightProbe]] = WeakKeyDictionary()
 
@@ -237,22 +239,16 @@ def codex_allowance_scope_key(codex_home: str | Path | None, owner: str | None) 
     return None
 
 
-def _evict(scope_key: str) -> None:
-    _ALLOWANCE_CACHE.pop(scope_key, None)
-    _GENERATIONS.pop(scope_key, None)
-
-
 def invalidate_included_usage(scope_key: str | None) -> None:
     """Discard the grant and prevent earlier probes from reinstating it."""
     if scope_key:
         with _LOCK:
-            _evict(scope_key)
+            _SCOPES.pop(scope_key, None)
 
 
 def _clear_allowance_cache() -> None:
     with _LOCK:
-        _ALLOWANCE_CACHE.clear()
-        _GENERATIONS.clear()
+        _SCOPES.clear()
 
 
 def _grant_or_probe_key(
@@ -261,36 +257,33 @@ def _grant_or_probe_key(
     token: str,
     *,
     force_fresh: bool,
-) -> _CachedGrant | _ProbeKey:
+) -> int | _ProbeKey:
     token_digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
     with _LOCK:
-        if (grant := _ALLOWANCE_CACHE.get(scope_key)) is not None:
+        if (
+            not force_fresh
+            and (entry := _SCOPES.get(scope_key)) is not None
+            and entry.probe_key[1:3] == (account_id, token_digest)
+        ):
+            _SCOPES.move_to_end(scope_key)
+            if (grant := entry.grant) is None:
+                return entry.probe_key
             if (
-                not force_fresh
-                and grant.account_id == account_id
-                and grant.token_digest == token_digest
-                and time.monotonic() < grant.expires_at
+                time.monotonic() < grant.expires_at
                 and int(time.time()) < grant.earliest_reset_at
                 and all(w.used_percent < _SAFE_REUSE_PERCENT for w in grant.windows.values())
             ):
-                _ALLOWANCE_CACHE.move_to_end(scope_key)
-                _GENERATIONS.move_to_end(scope_key)
-                return grant
-            _evict(scope_key)
-        key = _GENERATIONS.get(scope_key)
-        if key is None or key[1:3] != (account_id, token_digest):
-            key = (scope_key, account_id, token_digest, next(_NEXT_GENERATION))
-            _GENERATIONS[scope_key] = key
-        _GENERATIONS.move_to_end(scope_key)
-        # Allow room for cold probes in addition to the cached grants. Evicted probes cannot publish.
-        if len(_GENERATIONS) > 2 * _MAX_ALLOWANCE_CACHE_ENTRIES:
-            evicted, _ = _GENERATIONS.popitem(last=False)
-            _ALLOWANCE_CACHE.pop(evicted, None)
+                return entry.probe_key[3]
+        key = (scope_key, account_id, token_digest, next(_NEXT_GENERATION))
+        _SCOPES[scope_key] = _ScopeEntry(key)
+        _SCOPES.move_to_end(scope_key)
+        if len(_SCOPES) > _MAX_ALLOWANCE_CACHE_ENTRIES:
+            _SCOPES.popitem(last=False)
         return key
 
 
 def _publish_probe(payload: _UsageAttempt, key: _ProbeKey, *, allowed: bool) -> None:
-    scope, account_id, digest, generation = key
+    scope, account_id, _, _ = key
     readings = []
     windows: dict[_Slot, _WindowSnapshot] = {}
     now = int(time.time())
@@ -308,32 +301,25 @@ def _publish_probe(payload: _UsageAttempt, key: _ProbeKey, *, allowed: bool) -> 
                     reusable = False
                     continue
                 used, duration, reset = window["used_percent"], round(seconds / 60), window["reset_at"]
-                wid, kind, label = codex_window_metadata(slot, duration)
-                readings.append(build_window(wid, kind, label, used, duration, parse_reset_timestamp(reset)))
+                readings.append(build_codex_window(slot, duration, used, parse_reset_timestamp(reset)))
                 reusable &= used < _SAFE_REUSE_PERCENT and window["reset_after_seconds"] > 0 and reset > now
                 windows[slot] = _WindowSnapshot(duration, used, reset)
     with _LOCK:
-        if _GENERATIONS.get(scope) != key:
+        if (entry := _SCOPES.get(scope)) is None or entry.probe_key != key:
             return
         if readings:
             record_codex_windows(scope, readings, plan=format_codex_plan(plan_type))
         if not reusable or not windows:
-            _evict(scope)
+            _SCOPES.pop(scope)
             return
         assert isinstance(plan_type, str)  # Strict admission accepted this plan.
-        _ALLOWANCE_CACHE[scope] = _CachedGrant(
-            account_id,
-            digest,
+        entry.grant = _CachedGrant(
             plan_type.strip().lower(),
             time.monotonic() + _ALLOWANCE_CACHE_TTL_SECONDS,
             min(w.reset_at for w in windows.values()),
             windows,
-            generation,
         )
-        _ALLOWANCE_CACHE.move_to_end(scope)
-        if len(_ALLOWANCE_CACHE) > _MAX_ALLOWANCE_CACHE_ENTRIES:
-            evicted, _ = _ALLOWANCE_CACHE.popitem(last=False)
-            _GENERATIONS.pop(evicted, None)
+        _SCOPES.move_to_end(scope)
 
 
 async def _probe_allowance(token: str, account_id: str | None, key: _ProbeKey | None) -> _ProbeOutcome:
@@ -389,11 +375,9 @@ async def require_included_usage(
     """Verify allowance for this exact login, reusing only a still-safe verified grant."""
     key = None
     if scope_key:
-        if force_fresh:
-            invalidate_included_usage(scope_key)
         admission = _grant_or_probe_key(scope_key, account_id, token, force_fresh=force_fresh)
-        if isinstance(admission, _CachedGrant):
-            return admission.generation
+        if isinstance(admission, int):
+            return admission
         key = admission
     if deadline_error is not None:
         deadline_error.error = ProviderError(_UNVERIFIED, provider=provider, code=CODEX_INCLUDED_USAGE_BLOCKED)
@@ -439,11 +423,14 @@ def observe_codex_response_headers(scope_key: str | None, headers: Mapping[str, 
     if not scope_key:
         return
     lowered = {k.lower(): v for k, v in headers.items()}
+    active = str(lowered.get("x-codex-active-limit") or "").strip().lower().replace("_", "-")
     with _LOCK:
-        if (grant := _ALLOWANCE_CACHE.get(scope_key)) is None or grant.generation != generation:
+        entry = _SCOPES.get(scope_key)
+        if entry is None or entry.probe_key[3] != generation or (grant := entry.grant) is None:
             return
         if (
             str(lowered.get("x-codex-rate-limit-reached-type") or "").strip()
+            or (active and active not in _ORDINARY_ACTIVE_LIMITS)
             or ("x-codex-plan-type" in lowered and str(lowered["x-codex-plan-type"]).strip().lower() != grant.plan_type)
             or any(
                 k.startswith("x-")
@@ -452,7 +439,7 @@ def observe_codex_response_headers(scope_key: str | None, headers: Mapping[str, 
                 for k in lowered
             )
         ):
-            _evict(scope_key)
+            _SCOPES.pop(scope_key)
         elif any(k.startswith(("x-codex-primary-", "x-codex-secondary-")) for k in lowered):
             now = int(time.time())
             windows = _header_windows(lowered, now)
@@ -465,10 +452,14 @@ def observe_codex_response_headers(scope_key: str | None, headers: Mapping[str, 
                     for slot, w in windows.items()
                 )
             ):
-                _evict(scope_key)
+                _SCOPES.pop(scope_key)
             else:
-                _ALLOWANCE_CACHE[scope_key] = replace(
+                updated = {
+                    slot: replace(w, reset_at=min(w.reset_at, grant.windows[slot].reset_at))
+                    for slot, w in windows.items()
+                }
+                entry.grant = replace(
                     grant,
-                    windows=windows,
-                    earliest_reset_at=min(w.reset_at for w in windows.values()),
+                    windows=updated,
+                    earliest_reset_at=min(w.reset_at for w in updated.values()),
                 )

@@ -85,8 +85,12 @@ def _model(extra: dict[str, object], **kwargs: object) -> ModelConfig:
 
 
 def _guarded_provider(paths: RuntimePaths, **model_kwargs: object) -> ModelProvider:
+    return _usage_provider(paths, _EXTRA, **model_kwargs)
+
+
+def _usage_provider(paths: RuntimePaths, extra: dict[str, object], **model_kwargs: object) -> ModelProvider:
     identity = build_requester_execution_identity(agent_name="agent", runtime_paths=paths, requester_id=_ALICE)
-    config = Config(models={"default": _model(_EXTRA, **model_kwargs)})
+    config = Config(models={"default": _model(extra, **model_kwargs)})
     return registry.build_model_provider(config, paths, execution_identity=identity)
 
 
@@ -575,6 +579,21 @@ async def test_clean_codex_stream_reuses_allowance_and_updates_display(tmp_path:
 
 
 @pytest.mark.asyncio
+async def test_turning_guard_back_on_rechecks_after_an_unguarded_send(tmp_path: Path, traffic: _Traffic) -> None:
+    paths = _encrypted_paths(tmp_path)
+    _login(paths, "work")
+    traffic.usage.extend(httpx.Response(200, json=_SAFE_PAYLOAD) for _ in range(2))
+    await complete(_guarded_provider(paths), _REQUEST)
+    reply = encoded_response(_responses_reply(*_text_events("Answered"), _completed()))
+    reply.headers.update(_HEADERS | {"x-codex-primary-used-percent": "95"})
+    traffic.replies.append(reply)
+    await complete(_usage_provider(paths, _EXTRA | {"require_included_usage": False}), _REQUEST)
+    assert len(traffic.checks) == 1
+    await complete(_guarded_provider(paths), _REQUEST)
+    assert (len(traffic.checks), len(traffic.sends)) == (2, 3)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["truncated", "retry"])
 async def test_unclean_attempt_drops_a_warm_grant(tmp_path: Path, traffic: _Traffic, failure: str) -> None:
     paths = _encrypted_paths(tmp_path)
@@ -619,28 +638,45 @@ async def test_grants_are_bound_to_token_account_and_scope(traffic: _Traffic) ->
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["ttl", "earlier-passive-reset"])
-async def test_passive_updates_never_extend_ttl_and_can_advance_reset(
+async def test_allowance_lru_evicts_the_oldest_scope(traffic: _Traffic, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(codex_usage, "_MAX_ALLOWANCE_CACHE_ENTRIES", 2)
+    traffic.usage.extend(httpx.Response(200, json=_SAFE_PAYLOAD) for _ in range(4))
+    first = await _verify()
+    second = await _verify(scope="other")
+    assert await _verify() == first
+    await _verify(scope="third")
+    assert await _verify() == first
+    assert await _verify(scope="other") > second
+    assert len(traffic.checks) == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["ttl", "earlier-reset", "later-reset"])
+async def test_passive_updates_can_only_shorten_grant_lifetime(
     traffic: _Traffic,
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
 ) -> None:
-    wall, mono = [_WINDOW["reset_at"] - 600], [100.0]
+    reset = _WINDOW["reset_at"]
+    wall, mono = [reset - 600], [100.0]
     monkeypatch.setattr(codex_usage, "time", SimpleNamespace(time=lambda: wall[0], monotonic=lambda: mono[0]))
     traffic.usage.extend(httpx.Response(200, json=_SAFE_PAYLOAD) for _ in range(2))
     generation = await _verify()
     mono[0] += 899
     wall[0] += 60
+    drift = 30 if mode == "later-reset" else -30
     codex_usage.observe_codex_response_headers(
         "work",
-        _HEADERS | {"x-codex-primary-reset-at": "", "x-codex-primary-reset-after-seconds": "480"},
+        _HEADERS | {"x-codex-primary-reset-at": "", "x-codex-primary-reset-after-seconds": str(540 + drift)},
         generation=generation,
     )
+    if mode != "ttl":
+        wall[0] = reset + min(0, drift) - 1
     assert await _verify() == generation
     if mode == "ttl":
         mono[0] += 1
     else:
-        wall[0] += 480
+        wall[0] += 1
     assert await _verify() > generation
     assert len(traffic.checks) == 2
 
@@ -672,6 +708,8 @@ async def test_allowed_but_unsafe_to_cache_is_probed_each_time(
     "headers",
     [
         {"x-codex-rate-limit-reached-type": "primary"},
+        {"x-codex-active-limit": "codex_other"},
+        {"x-codex-active-limit": "Unknown"},
         {"X-Codex-Plan-Type": "plus"},
         {"x-codex-spark-primary-used-percent": "1"},
         {"x-other-secondary-used-percent": "1"},
@@ -698,6 +736,17 @@ async def test_contradictory_passive_headers_force_next_probe(traffic: _Traffic,
     codex_usage.observe_codex_response_headers("work", _HEADERS | headers, generation=generation)
     await _verify()
     assert len(traffic.checks) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("active", ["premium", " CoDeX "])
+async def test_ordinary_active_limit_keeps_grant(traffic: _Traffic, active: str) -> None:
+    traffic.usage.append(httpx.Response(200, json=_SAFE_PAYLOAD))
+    generation = await _verify()
+    headers = _HEADERS | {"x-codex-active-limit": active}
+    codex_usage.observe_codex_response_headers("work", headers, generation=generation)
+    assert await _verify() == generation
+    assert len(traffic.checks) == 1
 
 
 @pytest.mark.asyncio

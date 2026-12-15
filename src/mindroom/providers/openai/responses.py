@@ -522,6 +522,8 @@ class ResponsesAdapter:
     ) -> tuple[str | None, int | None]:
         """Admit the exact selected login before the attempt is counted as dispatched."""
         if not self.settings.require_included_usage:
+            if self.wire.route == "codex" and auth is not None and auth.manager is not None:
+                invalidate_included_usage(codex_allowance_scope_key(auth.home, auth.owner))
             return None, None
         if auth is None or auth.manager is None:
             raise login_required_error()

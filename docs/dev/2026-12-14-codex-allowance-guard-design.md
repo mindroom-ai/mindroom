@@ -14,11 +14,13 @@ Unknown or usage-based plans, contradictory signals, and a missing allowance win
 Checking the usage endpoint on every send adds traffic even when a login is far from exhaustion.
 Reuse verified grants for at most 15 minutes, only with matching credentials, unreset windows below 90%, and no additional limits.
 Codex response headers arrive after dispatch: they can refine or invalidate an existing grant, but never create one or renew its lifetime.
-Missing window headers alone do not invalidate a grant; inconsistent windows, changed plans, additional limits and exhaustion signals do.
+Missing window headers alone do not invalidate a grant; inconsistent windows, changed plans, additional or unrecognized active limits, and exhaustion signals do.
+Reset drift is tolerated for matching windows, but headers can only move a verified reset earlier.
 An expired grant, a reset, an unsuccessful attempt or a retry brings back strict pre-send verification, including for follow-ups and compaction.
 Concurrent checks in the same event loop share one in-flight read for the same login and grant generation, without sharing deadlines or errors between callers.
 Verified usage responses also populate display readings, but neither display data nor local token counts authorize a send.
-The Usage/Limits panel prefers fresh, unreset readings for the current managed login, while manual refresh after cooldown and host CLI logins still use active probes.
+The Usage/Limits panel prefers fresh, unreset readings for the current managed login, while manual refresh and host CLI logins still use active probes.
+A managed active probe replaces the displayed reading; only an active snapshot starts the manual-refresh cooldown.
 Do not redeem resets, rotate logins, buy credits or change sign-in flows.
 
 Use mock HTTP tests to count actual sends and assert account binding, fail-closed decisions, bounded reuse, fresh permission on retries, and no extra I/O for unprotected routes.

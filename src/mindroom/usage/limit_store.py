@@ -6,7 +6,7 @@ import math
 import threading
 from collections import OrderedDict
 from contextlib import suppress
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -18,9 +18,9 @@ __all__ = [
     "PassiveLimitReading",
     "PassiveWindow",
     "WindowKind",
+    "build_codex_window",
     "build_window",
     "claude_window_metadata",
-    "codex_window_metadata",
     "finite_float",
     "format_codex_plan",
     "format_utc_iso",
@@ -57,10 +57,12 @@ class PassiveWindow:
     window_duration_mins: int | None = None
     resets_at: str | None = None
     detail: str | None = None
+    _codex_slot: str | None = field(default=None, compare=False, repr=False)
 
     def to_dict(self) -> dict[str, object]:
         """Serialize to the wire contract window shape."""
-        return {f.name: val for f in fields(self) if (val := getattr(self, f.name)) is not None}
+        public = (f.name for f in fields(self) if not f.name.startswith("_"))
+        return {name: val for name in public if (val := getattr(self, name)) is not None}
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,8 +139,7 @@ def format_codex_plan(raw_plan: object) -> str | None:
     )
 
 
-def codex_window_metadata(slot: str, duration_mins: int | None) -> tuple[str, WindowKind, str]:
-    """Return ``(id, kind, label)`` for a Codex primary/secondary rate-limit window."""
+def _codex_window_metadata(slot: str, duration_mins: int | None) -> tuple[str, WindowKind, str]:
     if duration_mins == 300 or (duration_mins is None and slot == "primary"):
         return ("five_hour", "session", "5-hour window")
     if duration_mins == 10080 or (duration_mins is None and slot == "secondary"):
@@ -150,6 +151,12 @@ def codex_window_metadata(slot: str, duration_mins: int | None) -> tuple[str, Wi
     kind: WindowKind = "weekly" if duration_mins <= 14400 else "monthly"
     label = f"{duration_mins // 1440}-day window" if duration_mins % 1440 == 0 else f"{duration_mins // 60}-hour window"
     return (slot, kind, label)
+
+
+def build_codex_window(slot: str, duration: int | None, used: float, resets_at: str | None) -> PassiveWindow:
+    """Normalize a Codex window while retaining its provider slot for merging partial headers."""
+    wid, kind, label = _codex_window_metadata(slot, duration)
+    return replace(build_window(wid, kind, label, used, duration, resets_at), _codex_slot=slot)
 
 
 def claude_window_metadata(bucket: str) -> tuple[str, WindowKind, str, int | None]:
@@ -190,18 +197,21 @@ def _store(key: tuple[str, str], readings: dict[str, tuple[PassiveWindow, dateti
         _STORE.popitem(last=False)
 
 
-def _replace(
-    provider: str,
+def _record_codex(
     scope_key: str,
     windows: Sequence[PassiveWindow],
     *,
     observed_at: datetime,
     plan: str | None = None,
+    partial: bool = False,
 ) -> None:
-    key = (provider, scope_key)
+    key = ("codex", scope_key)
     with _LOCK:
-        _, previous_plan = _STORE.get(key, ({}, None))
-        _store(key, {w.id: (w, observed_at) for w in windows}, plan if plan is not None else previous_plan)
+        previous, previous_plan = _STORE.get(key, ({}, None))
+        slots = {w._codex_slot for w in windows}
+        readings = {wid: row for wid, row in previous.items() if row[0]._codex_slot not in slots} if partial else {}
+        readings.update({w.id: (w, observed_at) for w in windows})
+        _store(key, readings, plan if plan is not None else previous_plan)
 
 
 def _merge(provider: str, scope_key: str, window: PassiveWindow, *, observed_at: datetime) -> None:
@@ -221,7 +231,7 @@ def record_codex_windows(
 ) -> None:
     """Replace the displayed Codex snapshot without granting permission to send."""
     if scope_key:
-        _replace("codex", scope_key, windows, observed_at=_utc(now), plan=plan)
+        _record_codex(scope_key, windows, observed_at=_utc(now), plan=plan)
 
 
 def record_codex_headers(scope_key: str, headers: Mapping[str, object], *, now: datetime | None = None) -> None:
@@ -231,24 +241,29 @@ def record_codex_headers(scope_key: str, headers: Mapping[str, object], *, now: 
     lowered = {k.lower(): v for k, v in headers.items() if isinstance(k, str)}
     observed_at = _utc(now)
     parsed: list[PassiveWindow] = []
+    present = 0
+    absent = False
     for slot in ("primary", "secondary"):
         prefix = f"x-codex-{slot}-"
-        if (used := finite_float(lowered.get(prefix + "used-percent"))) is None:
+        if not any(k.startswith(prefix) for k in lowered):
             continue
+        present += 1
         duration = None
         if (key := prefix + "window-minutes") in lowered:
             if (mins := finite_float(lowered[key])) is None or mins <= 0:
+                absent = True
                 continue
             duration = round(mins)
-        wid, kind, label = codex_window_metadata(slot, duration)
+        if (used := finite_float(lowered.get(prefix + "used-percent"))) is None:
+            continue
         resets_at = parse_reset_timestamp(lowered.get(prefix + "reset-at"))
         if resets_at is None and (after := finite_float(lowered.get(prefix + "reset-after-seconds"))) and after > 0:
             with suppress(OverflowError):
                 resets_at = format_utc_iso(observed_at + timedelta(seconds=after))
-        parsed.append(build_window(wid, kind, label, used, duration, resets_at))
-    if any(k.startswith(("x-codex-primary-", "x-codex-secondary-")) for k in lowered):
+        parsed.append(build_codex_window(slot, duration, used, resets_at))
+    if present:
         plan = format_codex_plan(lowered.get("x-codex-plan-type"))
-        _replace("codex", scope_key, parsed, observed_at=observed_at, plan=plan)
+        _record_codex(scope_key, parsed, observed_at=observed_at, plan=plan, partial=present == 1 and not absent)
 
 
 def record_claude_rate_limit(

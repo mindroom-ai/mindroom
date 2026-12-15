@@ -25,9 +25,9 @@ from mindroom.providers.openai.codex_usage import fetch_codex_usage, fetch_usage
 from mindroom.usage.limit_store import (
     PassiveWindow,
     WindowKind,
+    build_codex_window,
     build_window,
     claude_window_metadata,
-    codex_window_metadata,
     finite_float,
     format_codex_plan,
     format_utc_iso,
@@ -92,6 +92,7 @@ class ProbeResult:
     unavailable_reason: UnavailableReason | None = None
     observed_at: datetime | None = None
     succeeded: bool = False
+    passive: bool = False
 
 
 def _as_mapping(value: object) -> Mapping[str, Any] | None:
@@ -111,8 +112,7 @@ def _parse_codex_payload(data: Mapping[str, Any], now: datetime) -> ProbeResult:
         resets_at = parse_reset_timestamp(entry.get("reset_at") or entry.get("resets_at"))
         if resets_at is None and (after := finite_float(entry.get("reset_after_seconds"))) and after > 0:
             resets_at = format_utc_iso(now + timedelta(seconds=after))
-        wid, kind, label = codex_window_metadata(slot, duration)
-        windows.append(build_window(wid, kind, label, used, duration, resets_at))
+        windows.append(build_codex_window(slot, duration, used, resets_at))
     ok = bool(windows or plan)
     return ProbeResult(
         windows=sort_windows(windows),
