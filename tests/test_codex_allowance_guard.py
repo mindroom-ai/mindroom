@@ -112,7 +112,8 @@ async def traffic(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Traffic]:
         ({**_EXTRA, "require_included_usage": 1}, {}, "boolean"),
         ({**_EXTRA, "require_included_usage": None}, {}, "boolean"),
         ({"require_included_usage": True, "auth_scope": "user"}, {}, "named"),
-        ({"require_included_usage": True}, {"provider": "openai"}, "named"),
+        ({"require_included_usage": True}, {"provider": "openai"}, "only supported for Codex"),
+        ({"require_included_usage": False}, {"provider": "openai"}, "only supported for Codex"),
         ({**_EXTRA, "client_params": {"base_url": "https://proxy.example.org"}}, {}, "official"),
         ({**_EXTRA, "codex_home": "/unused"}, {}, "codex_home"),
         (_EXTRA, {"fallbacks": ["paid"]}, "fallback"),
@@ -121,6 +122,12 @@ async def traffic(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Traffic]:
 def test_guard_rejects_ineligible_models(extra: dict[str, object], kwargs: dict[str, object], message: str) -> None:
     with pytest.raises(ValueError, match=message):
         _model(extra, **kwargs)
+
+
+@pytest.mark.parametrize("extra", [{"auth_scope": "user"}, {"codex_home": "/unused"}], ids=["unnamed-user", "shared"])
+def test_disabled_guard_allows_unnamed_codex_models(extra: dict[str, object]) -> None:
+    model = _model({**extra, "require_included_usage": False}, fallbacks=["api"])
+    assert not model.requires_included_usage
 
 
 def test_guard_config_has_no_unguarded_fallbacks() -> None:
@@ -185,7 +192,7 @@ def test_guard_config_has_no_unguarded_fallbacks() -> None:
                 {"rate_limit": {**_ALLOWED, "secondary_window": {**_WINDOW, key: value}}},
                 id=f"invalid-{key}",
             )
-            for key, value in (("reset_after_seconds", True), ("reset_at", "2000000000"))
+            for key, value in (("reset_after_seconds", True), ("reset_at", "2000000000"), ("used_percent", -1))
         ),
         {"spend_control": {"reached": True}},
         {"rate_limit_reached_type": {"type": "rate_limit_reached"}},
@@ -265,9 +272,16 @@ async def test_blocked_check_does_not_retry_without_inline_media(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("additional_reset", "expected_reset"),
+    [(2_000_000_000, "2033-05-18T03:33:20Z"), (2_000_000_060, None), (0, None)],
+    ids=["same-reset", "conflicting-reset", "unknown-reset"],
+)
 async def test_selected_connection_checks_every_send_and_recovers(
     tmp_path: Path,
     traffic: _Traffic,
+    additional_reset: int,
+    expected_reset: str | None,
 ) -> None:
     paths = _encrypted_paths(tmp_path)
     identity = build_requester_execution_identity(agent_name="agent", runtime_paths=paths, requester_id=_ALICE)
@@ -281,13 +295,16 @@ async def test_selected_connection_checks_every_send_and_recovers(
     assert traffic.checks == traffic.sends == []
 
     work = _login(paths, "work")
-    extra_limit = {**_EXTRA_LIMIT, "rate_limit": _DENIED}
+    extra_limit = {
+        **_EXTRA_LIMIT,
+        "rate_limit": {**_DENIED, "secondary_window": {**_WINDOW, "used_percent": 0, "reset_at": additional_reset}},
+    }
     denied = _PAYLOAD | {"credits": {"has_credits": True, "unlimited": True, "balance": "25.00"}}
     traffic.usage.extend(
         httpx.Response(200, json=payload)
         for payload in (
             denied | {"plan_type": "promax"},
-            denied | {"additional_rate_limits": [extra_limit]},
+            denied | {"rate_limit": _DENIED, "additional_rate_limits": [extra_limit]},
             denied | {"rate_limit": _DENIED, "rate_limit_reached_type": {"type": "rate_limit_reached"}},
             _PAYLOAD | {"additional_rate_limits": [_EXTRA_LIMIT]},
         )
@@ -305,10 +322,14 @@ async def test_selected_connection_checks_every_send_and_recovers(
     on_send = AsyncMock()
     result = Message(role="tool", tool_call_id="call_1", content="sunny")
     followup = replace(_REQUEST, messages=(*_REQUEST.messages, first.message, result), on_send=on_send)
-    with pytest.raises(ProviderError, match=r"included usage is exhausted.*2033-05-18T03:33:20Z"):
+    with pytest.raises(ProviderError, match="included usage is exhausted") as error:
         await complete(guarded, followup)
+    if expected_reset is None:
+        assert "Reported reset" not in str(error.value)
+    else:
+        assert expected_reset in str(error.value)
     pinned = compaction_fork_request(_REQUEST, warm_only=True)
-    with pytest.raises(ProviderError, match="included usage is exhausted"):
+    with pytest.raises(ProviderError, match=r"included usage is exhausted.*2033-05-18T03:33:20Z"):
         await complete(guarded, pinned)
     assert len(traffic.sends) == 1
     on_send.assert_not_awaited()

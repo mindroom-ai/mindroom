@@ -1333,9 +1333,15 @@ class ModelConfig(BaseModel):
         extra = self.extra_kwargs or {}
         if "require_included_usage" not in extra:
             return self
-        if not isinstance(extra["require_included_usage"], bool):
+        guard = extra["require_included_usage"]
+        if not isinstance(guard, bool):
             msg = "extra_kwargs.require_included_usage must be a boolean"
             raise ValueError(msg)  # noqa: TRY004 - Pydantic reports ValueError as a validation error.
+        if provider_route(self.provider) != "codex":
+            msg = "extra_kwargs.require_included_usage is only supported for Codex models"
+            raise ValueError(msg)
+        if not guard:
+            return self
         if (
             self.codex_connection is None
             or not uses_official_codex_endpoint(extra)
@@ -1343,7 +1349,7 @@ class ModelConfig(BaseModel):
         ):
             msg = "extra_kwargs.require_included_usage requires a named Codex connection on the official endpoint without codex_home"
             raise ValueError(msg)
-        if self.requires_included_usage and self.fallbacks:
+        if self.fallbacks:
             msg = "A Codex model that requires included usage cannot configure fallbacks"
             raise ValueError(msg)
         return self

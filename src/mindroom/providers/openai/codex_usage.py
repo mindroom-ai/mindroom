@@ -79,6 +79,7 @@ def _limit_decision(limit: object) -> tuple[bool, str | None] | None:
                 type(window.get(field)) is not int
                 for field in ("used_percent", "limit_window_seconds", "reset_after_seconds", "reset_at")
             )
+            or window["used_percent"] < 0
             or window["limit_window_seconds"] <= 0
         ):
             return None
@@ -114,7 +115,8 @@ def _included_usage_block(payload: object, account_id: str | None) -> str | None
         if not decision[0]:
             denied.append(decision[1])
     if denied:
-        note = f" Reported reset: {denied[0]}." if len(denied) == 1 and denied[0] else ""
+        reset = denied[0]
+        note = f" Reported reset: {reset}." if reset is not None and all(value == reset for value in denied) else ""
         return f"Codex included usage is exhausted. This attempt was not sent.{note}"
     spend = payload.get("spend_control")
     if (
