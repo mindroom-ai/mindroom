@@ -98,6 +98,13 @@ class ProviderError(Exception):
         self.retry_budget: object | None = None
 
 
+class CodexIncludedUsageExhausted(ProviderError):  # noqa: N818
+    """A fresh pre-send guard check verified exhaustion of the selected Codex subscription."""
+
+    def __init__(self, message: str, *, provider: str) -> None:
+        super().__init__(message, provider=provider, code=CODEX_INCLUDED_USAGE_BLOCKED)
+
+
 class AuthenticationFailed(ProviderError):  # noqa: N818
     """The provider rejected the request's credentials, or the route has none; a retry cannot succeed."""
 
@@ -268,6 +275,7 @@ __all__ = [
     "TOKENS_PER_MINUTE",
     "TRANSPORT_TIMEOUT",
     "AuthenticationFailed",
+    "CodexIncludedUsageExhausted",
     "ContextWindowExceeded",
     "InlineFileRejection",
     "InvalidRequest",

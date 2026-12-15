@@ -53,6 +53,7 @@ from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
     ModelRequest,
     ModelSelected,
+    PaidOverflowHistory,
     ProviderCallSink,
     ReasoningDelta,
     ReasoningReset,
@@ -449,6 +450,7 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
     stop_reason: LoopStopReason | None = None
     earlier_prose = False
     retry_notice: Message | None = None
+    send_history = PaidOverflowHistory()
     continuation: ContinueText | None = None
     refused_routes: set[str] = set()
     completed = False
@@ -462,7 +464,8 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                 if isinstance(decision, EndRun):
                     stop_reason = decision.reason
                     break
-                request = state.request()
+                # Only the reply step may overflow, not the requests hooks build from state.
+                request = replace(state.request(), paid_overflow_history=send_history)
                 requires_input = continuation is not None and continuation.requires_optional_input
                 if hooks.optional_input is not None and (extra := await hooks.optional_input(state)) is not None:
                     request = replace(
@@ -531,6 +534,8 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                 request = request.without_optional_tail()
             if not await _accept_response(state, progress, tracker, hooks, request, message, steer):
                 break
+            # Corrective reissues share send history; an accepted response ends the step.
+            send_history = PaidOverflowHistory()
             calls_at_last_answer = record.model_calls
             if not message.tool_calls:
                 if turn.stop_reason in ("output_limit", "incomplete", "content_filter", "refusal"):

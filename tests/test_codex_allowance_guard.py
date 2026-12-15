@@ -23,7 +23,12 @@ from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.summarizer import summarize_chunk
 from mindroom.history.summary_call import generate_compaction_summary
 from mindroom.history.summary_fork import compaction_fork_request
-from mindroom.llm.errors import CODEX_INCLUDED_USAGE_BLOCKED, AuthenticationFailed, ProviderError
+from mindroom.llm.errors import (
+    CODEX_INCLUDED_USAGE_BLOCKED,
+    AuthenticationFailed,
+    CodexIncludedUsageExhausted,
+    ProviderError,
+)
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import AttemptDeadlineError, complete
@@ -72,6 +77,8 @@ class _Traffic:
     replies: list[httpx.Response] = field(default_factory=list)
     checks: list[httpx.Request] = field(default_factory=list)
     sends: list[httpx2.Request] = field(default_factory=list)
+    paid: bool = False
+    order: list[str] = field(default_factory=list)
 
 
 @pytest.fixture(autouse=True)
@@ -116,6 +123,7 @@ async def traffic(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Traffic]:
         assert request.method == "GET"
         assert str(request.url) == "https://chatgpt.com/backend-api/wham/usage"
         calls.checks.append(request)
+        calls.order.append("usage")
         answer = calls.usage.pop(0)
         if isinstance(answer, httpx.HTTPError):
             raise answer
@@ -129,7 +137,18 @@ async def traffic(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Traffic]:
             super().__init__(timeout=timeout, follow_redirects=follow_redirects, transport=httpx.MockTransport(check))
 
     def send(request: httpx2.Request) -> httpx.Response:
-        assert str(request.url) == "https://chatgpt.com/backend-api/codex/responses"
+        allowed = {"https://chatgpt.com/backend-api/codex/responses"}
+        if calls.paid:
+            allowed.update(
+                {
+                    "https://api.openai.com/v1/responses",
+                    "https://api.openai.com/v1/chat/completions",
+                    "https://openrouter.ai/api/v1/responses",
+                    "https://openrouter.ai/api/v1/chat/completions",
+                },
+            )
+        assert str(request.url) in allowed
+        calls.order.append(request.url.host)
         calls.sends.append(request)
         return calls.replies.pop(0) if calls.replies else answer
 
@@ -231,7 +250,18 @@ def test_guard_config_has_no_unguarded_fallbacks() -> None:
                 {"rate_limit": {**_ALLOWED, "secondary_window": {**_WINDOW, key: value}}},
                 id=f"invalid-{key}",
             )
-            for key, value in (("reset_after_seconds", True), ("reset_at", "2000000000"), ("used_percent", -1))
+            for key, value in (
+                ("reset_after_seconds", True),
+                ("reset_at", "2000000000"),
+                ("used_percent", -1),
+            )
+        ),
+        *(
+            pytest.param(
+                {"rate_limit": {**_DENIED, "secondary_window": {**_WINDOW, key: -1}}},
+                id=f"denied-with-negative-{key}",
+            )
+            for key in ("reset_after_seconds", "reset_at")
         ),
         {"spend_control": {"reached": True}},
         {"rate_limit_reached_type": {"type": "rate_limit_reached"}},
@@ -272,10 +302,45 @@ async def test_unverified_check_never_enters_dispatch(
     on_send = AsyncMock()
     with pytest.raises(ProviderError, match="Could not verify Codex included usage") as error:
         await complete(provider, replace(_REQUEST, on_send=on_send))
+    assert type(error.value) is ProviderError
     assert not error.value.retryable
     on_send.assert_not_awaited()
     assert len(traffic.checks) == 1
     assert traffic.sends == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "individual_limit",
+    [
+        None,
+        {
+            "limit": "100",
+            "used": "0",
+            "remaining": "100",
+            "used_percent": 0,
+            "remaining_percent": 100,
+            "reset_after_seconds": 60,
+            "reset_at": 2000000000,
+        },
+    ],
+)
+async def test_spend_control_details_do_not_block_available_allowance(
+    tmp_path: Path,
+    traffic: _Traffic,
+    individual_limit: dict[str, object] | None,
+) -> None:
+    paths = _encrypted_paths(tmp_path)
+    _login(paths, "work")
+    payload = _PAYLOAD | {
+        "plan_type": "business",
+        "spend_control": {"reached": False, "individual_limit": individual_limit},
+    }
+    traffic.usage.append(httpx.Response(200, json=payload))
+
+    await complete(_guarded_provider(paths), _REQUEST)
+
+    assert traffic.order == ["usage", "chatgpt.com"]
 
 
 @pytest.mark.asyncio
@@ -479,14 +544,14 @@ async def test_selected_connection_checks_every_send_and_recovers(
     on_send = AsyncMock()
     result = Message(role="tool", tool_call_id="call_1", content="sunny")
     followup = replace(_REQUEST, messages=(*_REQUEST.messages, first.message, result), on_send=on_send)
-    with pytest.raises(ProviderError, match="included usage is exhausted") as error:
+    with pytest.raises(CodexIncludedUsageExhausted, match="included usage is exhausted") as error:
         await complete(guarded, followup)
     if expected_reset is None:
         assert "Reported reset" not in str(error.value)
     else:
         assert expected_reset in str(error.value)
     pinned = compaction_fork_request(_REQUEST, warm_only=True)
-    with pytest.raises(ProviderError, match=r"included usage is exhausted.*2033-05-18T03:33:20Z"):
+    with pytest.raises(CodexIncludedUsageExhausted, match=r"included usage is exhausted.*2033-05-18T03:33:20Z"):
         await complete(guarded, pinned)
     assert len(traffic.sends) == 1
     on_send.assert_not_awaited()
@@ -723,6 +788,8 @@ async def test_allowed_but_unsafe_to_cache_is_probed_each_time(
         {"x-codex-primary-window-minutes": "300"},
         {"x-codex-primary-window-minutes": None},
         {"x-codex-primary-reset-at": "1"},
+        {"x-codex-primary-reset-at": "-1", "x-codex-primary-reset-after-seconds": "60"},
+        {"x-codex-primary-reset-after-seconds": "-1"},
         {"x-codex-primary-reset-at": str(_WINDOW["reset_at"] + 61)},
         {"x-codex-primary-used-percent": None, "x-codex-primary-window-minutes": "0"},
     ],
@@ -736,6 +803,36 @@ async def test_contradictory_passive_headers_force_next_probe(traffic: _Traffic,
     codex_usage.observe_codex_response_headers("work", _HEADERS | headers, generation=generation)
     await _verify()
     assert len(traffic.checks) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("used", ["95", "100"])
+@pytest.mark.parametrize("decision", ["primary-denied", "additional-denied", "unverified"])
+async def test_high_passive_usage_needs_fresh_primary_exhaustion(
+    tmp_path: Path,
+    traffic: _Traffic,
+    used: str,
+    decision: str,
+) -> None:
+    paths = _encrypted_paths(tmp_path)
+    _login(paths, "work")
+    provider = _guarded_provider(paths)
+    reply = encoded_response(_responses_reply(*_text_events("Answered"), _completed()))
+    reply.headers.update(_HEADERS | {"x-codex-primary-used-percent": used})
+    traffic.replies.append(reply)
+    payload = {
+        "primary-denied": {"rate_limit": _DENIED},
+        "additional-denied": {"additional_rate_limits": [_EXTRA_LIMIT | {"rate_limit": _DENIED}]},
+        "unverified": {"rate_limit": _DENIED, "spend_control": {"reached": True}},
+    }[decision]
+    traffic.usage.extend(httpx.Response(200, json=_SAFE_PAYLOAD | data) for data in ({}, payload))
+
+    await complete(provider, _REQUEST)
+    with pytest.raises(ProviderError) as error:
+        await complete(provider, _REQUEST)
+    assert error.value.code == CODEX_INCLUDED_USAGE_BLOCKED
+    assert isinstance(error.value, CodexIncludedUsageExhausted) == (decision == "primary-denied")
+    assert (len(traffic.checks), len(traffic.sends)) == (2, 1)
 
 
 @pytest.mark.asyncio
@@ -779,7 +876,7 @@ async def test_probe_publishes_allow_and_deny_but_never_uses_display_as_permissi
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["denied", "cancel-one", "cancel-all"])
+@pytest.mark.parametrize("mode", ["primary-denied", "additional-denied", "cancel-one", "cancel-all"])
 async def test_shared_probe_waiter_deadlines_and_cancellation(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
     started, release, cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
@@ -790,7 +887,10 @@ async def test_shared_probe_waiter_deadlines_and_cancellation(monkeypatch: pytes
         except asyncio.CancelledError:
             cancelled.set()
             raise
-        return _PAYLOAD | {"rate_limit": _DENIED} if mode == "denied" else _SAFE_PAYLOAD
+        return {
+            "primary-denied": _PAYLOAD | {"rate_limit": _DENIED},
+            "additional-denied": _SAFE_PAYLOAD | {"additional_rate_limits": [_EXTRA_LIMIT | {"rate_limit": _DENIED}]},
+        }.get(mode, _SAFE_PAYLOAD)
 
     probe = AsyncMock(side_effect=read)
     monkeypatch.setattr(codex_usage, "_read_usage", probe)
@@ -802,13 +902,17 @@ async def test_shared_probe_waiter_deadlines_and_cancellation(monkeypatch: pytes
     assert first.error is not None
     assert second.error is not None
     assert first.error is not second.error
-    if mode == "denied":
+    if mode.endswith("-denied"):
         release.set()
         with pytest.raises(ProviderError, match="exhausted") as one_error:
             await one
         with pytest.raises(ProviderError, match="exhausted") as two_error:
             await two
         assert one_error.value is not two_error.value
+        assert all(
+            isinstance(error, CodexIncludedUsageExhausted) == (mode == "primary-denied")
+            for error in (one_error.value, two_error.value)
+        )
         assert (one_error.value.provider, two_error.value.provider) == ("First", "Second")
         assert first.error is second.error is None
     else:
