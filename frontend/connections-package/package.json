@@ -1,0 +1,31 @@
+{
+  "name": "@mindroom/connections-ui",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mindroom-ai/mindroom.git",
+    "directory": "frontend"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/types/library.d.ts",
+      "import": "./dist/connections.js"
+    },
+    "./style.css": "./dist/connections.css"
+  },
+  "sideEffects": [
+    "**/*.css"
+  ],
+  "files": [
+    "dist",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "peerDependencies": {
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  }
+}

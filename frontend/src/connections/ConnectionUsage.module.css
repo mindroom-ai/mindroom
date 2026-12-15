@@ -1,0 +1,46 @@
+.usage,
+.allowance {
+  display: grid;
+}
+
+.usage {
+  gap: 0.5rem;
+  border-block-start: 1px solid
+    var(
+      --mindroom-connections-border,
+      color-mix(in srgb, currentColor 16%, transparent)
+    );
+  padding-block-start: 0.75rem;
+  font-size: 0.875rem;
+  line-height: 1.4;
+}
+
+.usage > p,
+.allowance > p {
+  margin: 0;
+}
+
+.detail {
+  color: var(
+    --mindroom-connections-muted,
+    color-mix(in srgb, currentColor 75%, transparent)
+  );
+}
+
+.note {
+  font-size: 0.75rem;
+}
+
+.allowance {
+  gap: 0.25rem;
+  border-radius: 0.375rem;
+  padding: 0.5rem 0.75rem;
+  background: var(
+    --mindroom-connections-surface,
+    color-mix(in srgb, currentColor 6%, transparent)
+  );
+}
+
+.heading {
+  font-weight: 500;
+}

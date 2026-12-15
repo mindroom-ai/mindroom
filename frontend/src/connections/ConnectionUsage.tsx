@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import type { ModelAccountUsage } from "./types";
+import type { ModelAccountUsage } from "./types.js";
+import styles from "./ConnectionUsage.module.css";
 
 const allowanceTime = new Intl.DateTimeFormat(undefined, {
   dateStyle: "medium",
@@ -37,8 +38,8 @@ export function ConnectionUsage({
     return () => window.clearTimeout(timer);
   }, [connected, nextReset, now, observed]);
   return (
-    <div className="space-y-2 border-t pt-3 text-sm">
-      <p className="text-muted-foreground">
+    <div className={styles.usage}>
+      <p className={styles.detail}>
         MindRoom usage · last 7 days:{" "}
         {tokens === null ? (
           incomplete ? (
@@ -47,31 +48,31 @@ export function ConnectionUsage({
             "No attributed token reports"
           )
         ) : (
-          <strong className="font-medium text-foreground">
+          <strong className={styles.heading}>
             {tokens.toLocaleString()} tokens
           </strong>
         )}
       </p>
-      <p className="text-xs text-muted-foreground">
+      <p className={`${styles.detail} ${styles.note}`}>
         From configured agents and other visible sessions.
       </p>
       {incomplete && (
-        <p className="text-xs text-muted-foreground">
+        <p className={`${styles.detail} ${styles.note}`}>
           Some usage reports could not be read.
         </p>
       )}
       {connected && observed && windows.length > 0 && (
-        <div className="space-y-1 rounded-md bg-muted/50 px-3 py-2">
-          <p className="font-medium">
+        <div className={styles.allowance}>
+          <p className={styles.heading}>
             ChatGPT allowance · last reported{" "}
             <time dateTime={observed}>
               {allowanceTime.format(new Date(observed))}
             </time>
           </p>
           {windows.map((window) => (
-            <p key={window.id} className="text-muted-foreground">
+            <p key={window.id} className={styles.detail}>
               {window.label}:{" "}
-              <strong className="font-semibold text-foreground">
+              <strong>
                 {usedPercent.format(window.used_percent / 100)} used
               </strong>{" "}
               · Resets{" "}
