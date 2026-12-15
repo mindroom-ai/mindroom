@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -31,7 +30,6 @@ from mindroom.requester_identity import is_human_requester_id
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable
-    from contextlib import AbstractContextManager
 
     import nio
 
@@ -167,7 +165,6 @@ class RoomSetup:
     publication_allowed: Callable[[], bool] = field(default=lambda: True)
     excluded_unmanaged_room_ids: Callable[[], Awaitable[set[str] | None]] | None = None
     on_root_space_ready: Callable[[], None] = field(default=lambda: None)
-    defer_legacy_upgrades: Callable[[], AbstractContextManager[None]] = nullcontext
 
     async def setup(self, bots: list[AgentBot]) -> None:
         """Setup rooms and ensure all bots have correct memberships.
@@ -185,14 +182,6 @@ class RoomSetup:
         config = self.config_provider()
         self.resolve_aliases(bots, config)
 
-        with self.defer_legacy_upgrades():
-            await self._ensure_memberships(bots, config, room_ids)
-        await self.refresh_agent_reply_memberships()
-        await self.publish_room_state()
-
-        logger.info("All agents have joined their configured rooms")
-
-    async def _ensure_memberships(self, bots: list[AgentBot], config: Config, room_ids: dict[str, str]) -> None:
         # Join the owner before policy and invitations, including existing private rooms.
         for bot in bots:
             if bot.agent_name == ROUTER_AGENT_NAME:
@@ -215,6 +204,11 @@ class RoomSetup:
             )
 
         await asyncio.gather(*(bot.ensure_rooms() for bot in bots if bot.agent_name != ROUTER_AGENT_NAME))
+
+        await self.refresh_agent_reply_memberships()
+        await self.publish_room_state()
+
+        logger.info("All agents have joined their configured rooms")
 
     async def publish_room_state(self) -> None:
         """Reconcile the room state of every room a bot holds, through its steward, after reply admission reopens.

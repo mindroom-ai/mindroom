@@ -33,7 +33,7 @@ from mindroom.scheduling import runtime as scheduling_runtime
 from mindroom.scheduling.slots import migrated_slot_id
 from tests.identity_helpers import entity_ids
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
-from tests.scheduling_helpers import scheduling_bot
+from tests.scheduling_helpers import restore_schedules, scheduling_bot
 from tests.support.turn_mocks import make_visible_message
 from tests.support.turn_preparation import build_unseen_context_messages_for_test
 from tests.test_hook_execution import _emit_message_as, _stewarded_registry
@@ -115,10 +115,12 @@ async def _the_routers_schedule_fires_through_an_agent(config: Config) -> None:
     schedules = _runtime(runtime_paths, config, {"general": general, "helper": helper})
     # The workflow and the send path run for real; the fake homeserver clients record what reaches Matrix.
     for bot in (general, helper):
+        bot.retains_joined_room.return_value = True
         bot.client.room_send = AsyncMock(return_value=nio.RoomSendResponse("$fired", ROOM_ID))
     # The first bot to restore the room starts the heir's runner.
-    assert [await schedules.restore_room(bot, ROOM_ID) for bot in (general, helper)] == [1, 0]
-    await asyncio.wait_for(schedules._runners[slot_id][1], timeout=2)
+    assert [await restore_schedules(schedules, bot, ROOM_ID) for bot in (general, helper)] == [1, 0]
+    if running := schedules._runners.get(slot_id):
+        await asyncio.wait_for(running[1], timeout=2)
     general.client.room_send.assert_not_awaited()
     helper.client.room_send.assert_awaited_once()
     sent = helper.client.room_send.await_args.kwargs

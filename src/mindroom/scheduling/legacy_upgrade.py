@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager
-from contextvars import ContextVar
 from typing import TYPE_CHECKING
 
 from mindroom.entity_resolution import entity_identity_registry, owner_matrix_id, persisted_bot_user_ids
 from mindroom.logging_config import get_logger
 from mindroom.matrix.mentions import parse_mentions_in_text
-from mindroom.matrix_content_keys import SCHEDULED_SLOT_EVENT_TYPE, SCHEDULED_TASK_EVENT_TYPE
+from mindroom.matrix_content_keys import SCHEDULED_TASK_EVENT_TYPE
 from mindroom.scheduling.errors import (
     ScheduledTaskStateReadError,
     ScheduledTaskStateRefusedError,
@@ -20,6 +18,7 @@ from mindroom.scheduling.errors import (
 from mindroom.scheduling.executor import scheduled_trigger_message_type
 from mindroom.scheduling.slots import migrated_slot_id, schedule_address
 from mindroom.scheduling.tasks import (
+    SCHEDULE_STATE_PROBE_TIMEOUT_SECONDS,
     decode_legacy_pending,
     decode_slot_event,
     put_schedule_state,
@@ -29,19 +28,16 @@ from mindroom.scheduling.tasks import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
-
     import nio
 
     from mindroom.bot import AgentBot
     from mindroom.scheduling.runtime import ScheduledTaskRuntime
     from mindroom.scheduling.tasks import ScheduledTaskRecord
 
-__all__ = ["defer_upgrades", "pending_legacy_events", "recover_room"]
+__all__ = ["pending_legacy_events", "recover_room"]
 
 logger = get_logger(__name__)
 _PUBLICATION_VERIFY_DELAYS = (0, 0.25, 1.0)
-_PUBLICATION_READ_TIMEOUT = 5.0
 
 
 def pending_legacy_events(
@@ -63,55 +59,13 @@ def pending_legacy_events(
     ]
 
 
-_nominate: ContextVar[Callable[[ScheduledTaskRuntime, AgentBot, nio.MatrixRoom], bool] | None] = ContextVar(
-    "legacy_schedule_nomination",
-    default=None,
-)
-
-
-@contextmanager
-def defer_upgrades(runtime: ScheduledTaskRuntime) -> Iterator[None]:
-    """Hand off only rooms known to have pending legacy state, once per setup pass."""
-    pending: dict[str, tuple[bool, AgentBot]] | None = {}
-    completed = False
-
-    def nominate(candidate_runtime: ScheduledTaskRuntime, bot: AgentBot, room: nio.MatrixRoom) -> bool:
-        if candidate_runtime is not runtime or bot.client is None:
-            return False
-        if pending is None:
-            return not completed  # An inherited join from failed setup cannot establish legacy authority.
-        user_id = bot.client.user_id
-        can_write = _joined(room, user_id) and room.power_levels.can_user_send_state(user_id, SCHEDULED_SLOT_EVENT_TYPE)
-        existing = pending.get(room.room_id)
-        if existing is None or (can_write and not existing[0]):
-            pending[room.room_id] = can_write, bot
-        return True
-
-    token = _nominate.set(nominate)
-    try:
-        yield
-        completed = True
-    finally:
-        rooms, pending = pending, None  # A child task can outlive its inherited scope.
-        _nominate.reset(token)
-    for room_id, (_, bot) in (rooms or {}).items():
-        bot.create_owned_task(_restore_after_setup(runtime, bot, room_id), name=f"legacy_schedule_upgrade:{room_id}")
-
-
-async def _restore_after_setup(runtime: ScheduledTaskRuntime, bot: AgentBot, room_id: str) -> None:
-    # A nomination proves presence of pending state, not authority. Reuse the normal fresh read and checks.
-    await runtime.restore_room(bot, room_id)
-
-
 async def recover_room(
     runtime: ScheduledTaskRuntime,
     bot: AgentBot,
     room: nio.MatrixRoom,
     sources: list[dict[str, object]],
 ) -> int:
-    """Defer only the legacy part of a setup restore; other joins can convert immediately."""
-    if (nominate := _nominate.get()) is not None and nominate(runtime, bot, room):
-        return 0
+    """Convert positive legacy candidates using the join callback's room snapshot."""
     client = bot.client
     if client is None:
         return 0
@@ -138,30 +92,33 @@ def _same_event(expected: dict[str, object], current: dict[str, object] | None) 
 # LEGACY_COMPAT: Router-owned schedules.
 # Legacy format: The stored or implicit owner is the router rather than the bot that created the task.
 # Last legacy release: v2026.11.490 assigned the router; v2026.11.491 elected a responder at restore time.
-# Handling: Freeze the already-used heir rule into the slot owner once, without relying on bot startup order.
+# Handling: Elect an eligible joined responder with positive room retention, not a bot merely awaiting departure.
 # Coverage: tests/test_scheduled_task_runtime.py::test_restore_reowns_router_task_and_fires_through_new_owner.
-def _slot_owner(task: ScheduledTaskRecord, room: nio.MatrixRoom, runtime: ScheduledTaskRuntime) -> str:
+async def _slot_owner(task: ScheduledTaskRecord, room: nio.MatrixRoom, runtime: ScheduledTaskRuntime) -> str:
     paths, config = runtime.runtime_paths, runtime.config_provider()
     router = owner_matrix_id(paths)
     if task.owner_id is not None and task.owner_id != router:
         return task.owner_id
-    agents = sorted(
-        m.full_id for m in entity_identity_registry(config, paths).current_ids.values() if m.full_id != router
-    )
+    names = {matrix_id.full_id: name for name, matrix_id in entity_identity_registry(config, paths).current_ids.items()}
     mentioned = parse_mentions_in_text(task.workflow.message, config, paths)[1]
     trigger = "m.room.encrypted" if room.encrypted else scheduled_trigger_message_type(task.workflow.silent)
-    owner = next(
-        (
-            user_id
-            for user_id in [*(user for user in mentioned if user in agents), *agents]
-            if _joined(room, user_id) and room.power_levels.can_user_send_message(user_id, trigger)
-        ),
-        None,
-    )
-    if owner is None:
-        msg = "The router's schedule has no eligible heir"
-        raise SchedulingError(msg)
-    return owner
+    for user_id in dict.fromkeys([*mentioned, *sorted(names)]):
+        if (
+            user_id == router
+            or not _joined(room, user_id)
+            or not room.power_levels.can_user_send_message(user_id, trigger)
+        ):
+            continue
+        bot = runtime.bots().get(names.get(user_id, ""))
+        if (
+            bot is not None
+            and bot.client is not None
+            and bot.client.user_id == user_id
+            and await bot.retains_joined_room(room.room_id)
+        ):
+            return user_id
+    msg = "The router's schedule has no eligible retained heir"
+    raise SchedulingError(msg)
 
 
 async def _upgrade_legacy_event(
@@ -188,7 +145,7 @@ async def _upgrade_legacy_event(
                 return None
             event = await read_schedule_event(client, room_id, destination)
             if event is None:
-                owner = _slot_owner(task, room, runtime)
+                owner = await _slot_owner(task, room, runtime)
                 revision = task.revision
                 content = {
                     **payload,
@@ -233,7 +190,7 @@ async def _verify_publication(
         if delay:
             await asyncio.sleep(delay)
         try:
-            async with asyncio.timeout(_PUBLICATION_READ_TIMEOUT):
+            async with asyncio.timeout(SCHEDULE_STATE_PROBE_TIMEOUT_SECONDS):
                 event = await read_schedule_event(client, room_id, destination)
         except (ScheduledTaskStateReadError, TimeoutError):
             continue

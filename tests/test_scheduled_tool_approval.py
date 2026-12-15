@@ -55,6 +55,7 @@ from mindroom.response_sources import ResponseSources
 from mindroom.scheduling.errors import SchedulingError
 from mindroom.scheduling.executor import ScheduledWorkflowOutcome
 from mindroom.scheduling.scheduled_tool_calls import bind_live_tools, prepare_scheduled_call
+from mindroom.scheduling.slots import migrated_slot_id
 from mindroom.scheduling.tasks import (
     ScheduledTaskRecord,
     ScheduledWorkflow,
@@ -86,6 +87,7 @@ from tests.runtime_fixture_helpers import make_matrix_client_mock, runtime_paths
 from tests.scheduling_helpers import (
     joined_member_state,
     persist_schedule_writer,
+    restore_schedules,
     run_once_task,
     schedule_runtime_paths,
     scheduled_task_runtime,
@@ -645,14 +647,15 @@ async def test_upgraded_call_uses_the_original_approval_and_one_time_transaction
                 new=AsyncMock(return_value=SimpleNamespace(event_id="$trigger")),
             ) as send,
         ):
-            assert await runtime.restore_room(bot, _ROOM) == 1
-            [(runner, task)] = runtime._runners.values()
-            await asyncio.wait_for(task, timeout=2)
+            assert await restore_schedules(runtime, bot, _ROOM) == 1
+            slot_id = migrated_slot_id(_ROOM, _TASK)
+            if running := runtime._runners.get(slot_id):
+                await asyncio.wait_for(running[1], timeout=2)
             send.assert_awaited_once()
             assert isinstance(await _claim(manager), ScheduledCallClaim)
             digest = hashlib.sha256(workflow_json.encode()).hexdigest()[:16]
             assert send.await_args.kwargs["transaction_id"] == f"schedule_{_ROOM}_{_TASK}_{digest}"
-        assert room.task(runner.task_id)["content"]["status"] == "completed"
+        assert room.task(slot_id)["content"]["status"] == "completed"
     finally:
         await runtime.stop()
         await manager.shutdown()

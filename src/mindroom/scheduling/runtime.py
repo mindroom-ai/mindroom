@@ -30,7 +30,7 @@ from mindroom.room_steward import room_steward
 from mindroom.runtime_shutdown import SYNC_SHUTDOWN_PREPARATION_TIMEOUT_SECONDS
 from mindroom.scheduling import executor as scheduling_executor
 from mindroom.scheduling.errors import ScheduledTaskStateReadError, ScheduledTaskStorageError, SchedulingError
-from mindroom.scheduling.legacy_upgrade import defer_upgrades, pending_legacy_events, recover_room
+from mindroom.scheduling.legacy_upgrade import pending_legacy_events, recover_room
 from mindroom.scheduling.ownership import room_from_state
 from mindroom.scheduling.recurring_schedule import (
     RecurringCheckpointUnavailableError,
@@ -50,7 +50,7 @@ from mindroom.scheduling.tasks import (
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator, Mapping
-    from contextlib import AbstractAsyncContextManager, AbstractContextManager
+    from contextlib import AbstractAsyncContextManager
 
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
@@ -128,12 +128,8 @@ class ScheduledTaskRuntime:
         if running is not None:
             running[1].cancel()
 
-    def defer_legacy_upgrades(self) -> AbstractContextManager[None]:
-        """Hold only legacy conversion until this setup has finished joining and leaving rooms."""
-        return defer_upgrades(self)
-
     async def restore_room(self, bot: AgentBot, room_id: str) -> int:
-        """Upgrade pending legacy tasks and restore this bot's room schedules; return how many runners started."""
+        """Restore native runners now and let an owned operation finish any legacy conversion."""
         client = bot.client
         if client is None or bot in self._fenced:
             return 0
@@ -164,7 +160,19 @@ class ScheduledTaskRuntime:
         restored = 0
         for task in tasks:
             restored += await self.restore_owned_task(bot, client, room, task)
-        return restored + (await recover_room(self, bot, room, sources) if sources else 0)
+        if sources:
+            bot.create_owned_task(self._recover_legacy(bot, room, sources), name=f"legacy_schedule_upgrade:{room_id}")
+        return restored
+
+    async def _recover_legacy(self, bot: AgentBot, room: nio.MatrixRoom, sources: list[dict[str, object]]) -> int:
+        if bot in self._fenced or self._stopping:
+            return 0
+        try:
+            with self._tracked(bot):
+                return await recover_room(self, bot, room, sources)
+        except Exception:
+            logger.exception("scheduled_task_upgrade_failed", agent=bot.agent_name, room_id=room.room_id)
+            return 0
 
     async def restore_owned_task(
         self,

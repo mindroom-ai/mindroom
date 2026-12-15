@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
+from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -11,8 +13,10 @@ from unittest.mock import AsyncMock, patch
 import nio
 import pytest
 import pytest_asyncio
+from structlog.testing import capture_logs
 
 from mindroom.background_tasks import wait_for_background_tasks
+from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.event_journal.models import (
@@ -24,11 +28,13 @@ from mindroom.event_journal.models import (
 from mindroom.matrix.client_room_admin import RoomJoinOutcome
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix_content_keys import SCHEDULED_TASK_EVENT_TYPE
+from mindroom.scheduling.slots import migrated_slot_id
 from tests.bot_helpers import make_test_agent_bot
 from tests.runtime_fixture_helpers import bind_runtime_paths, make_matrix_client_mock, runtime_paths_for
 from tests.scheduling_helpers import persist_schedule_writer, scheduled_task_state_event, serve_task_state_events
 from tests.support.config_reload import orchestrator_runtime_paths
 from tests.support.turn_deps import install_runtime_journal_support
+from tests.test_room_invites import _cache_current_invite
 from tests.test_scheduled_task_runtime import TASK_ID, _SharedRoom, _workflow
 
 if TYPE_CHECKING:
@@ -66,6 +72,7 @@ async def bot_factory() -> AsyncIterator[_BotFactory]:
         bot.client = make_matrix_client_mock(user_id=user.user_id)
         bot.client.rooms = {room_id: nio.MatrixRoom(room_id, user.user_id) for room_id in joined_room_ids}
         install_runtime_journal_support(bot)
+        persist_schedule_writer(runtime_paths_for(config), user.user_id, entity_name=agent_name)
         restore_room = AsyncMock(return_value=2)
         bot.orchestrator.scheduled_tasks.restore_room = restore_room
         bots.append(bot)
@@ -195,59 +202,116 @@ async def test_only_current_reported_join_after_first_sync_queues_recovery(
 
 
 @pytest.mark.asyncio
-async def test_setup_refreshes_legacy_authority_after_a_responder_leaves(
+@pytest.mark.parametrize("abort_setup", [False, True])
+async def test_sync_invite_does_not_give_a_router_schedule_to_an_outgoing_agent(
     tmp_path: Path,
     bot_factory: _BotFactory,
+    abort_setup: bool,
 ) -> None:
-    """An initially eligible responder who leaves during setup must not receive a router-owned legacy job."""
+    """Autoaccept runs outside room setup, while the mentioned agent still appears joined."""
     room_id = "!managed:localhost"
-    config = _bind_runtime(Config(), tmp_path)
-    bot, restore = bot_factory(ROUTER_AGENT_NAME, config, (room_id,))
-    assert bot.client is not None
-    router_id = bot.client.user_id
-    responder_id = "@mindroom_general:localhost"
-    paths = runtime_paths_for(config)
-    persist_schedule_writer(paths, router_id)
-    room = _SharedRoom({router_id: 100, responder_id: 50}, room_id=room_id)
-    room._put(
-        SCHEDULED_TASK_EVENT_TYPE,
-        "old",
-        {
-            "workflow": _workflow(due=False).model_copy(update={"room_id": room_id}).model_dump_json(),
-        },
-        router_id,
+    config = _bind_runtime(
+        Config(
+            agents={
+                "general": AgentConfig(display_name="General"),
+                "helper": AgentConfig(display_name="Helper", rooms=[] if abort_setup else [room_id]),
+            },
+        ),
+        tmp_path,
     )
-    bot.client = room.client(router_id)
-    setup = bot.orchestrator._rooms
-    runtime = bot.orchestrator.scheduled_tasks
+    router, _ = bot_factory(ROUTER_AGENT_NAME, config, ())
+    outgoing, _ = bot_factory("general", config, (room_id,))
+    helper, restore = bot_factory("helper", config, ())
+    bots = {bot.agent_name: bot for bot in (router, outgoing, helper)}
+    router_id, outgoing_id, helper_id = (bot.agent_user.user_id for bot in (router, outgoing, helper))
+    room = _SharedRoom({router_id: 100, outgoing_id: 60, helper_id: 60}, room_id=room_id)
+    room._put("m.room.member", helper_id, {"membership": "invite"}, router_id)
+    workflow = _workflow(due=False).model_copy(update={"room_id": room_id, "message": "@general water the plants"})
+    source = SCHEDULED_TASK_EVENT_TYPE, "old"
+    room._put(*source, {"workflow": workflow.model_dump_json()}, router_id)
+    helper.client = client = room.client(helper_id)
+    client.rooms = {}
+    invitation = _cache_current_invite(helper, room_id, router_id)
+    event = nio.InviteEvent.parse_event(
+        {"type": "m.room.member", "sender": router_id, "state_key": helper_id, "content": {"membership": "invite"}},
+    )
+    assert isinstance(event, nio.InviteEvent)
+    setup = helper.orchestrator._rooms
+    runtime = helper.orchestrator.scheduled_tasks
+    runtime.bots = lambda: bots
     restore.side_effect = partial(type(runtime).restore_room, runtime)
+    invited, finish = asyncio.Event(), asyncio.Event()
 
-    async def join_router() -> set[str]:
-        await bot._restore_joined_room(room_id)
-        return set()
+    async def hold_setup(*_args: object) -> None:
+        invited.set()
+        await finish.wait()
+        if abort_setup:
+            msg = "room setup failed"
+            raise RuntimeError(msg)
+        room._put("m.room.member", outgoing_id, {"membership": "leave"}, outgoing_id)
 
-    async def leave_responder() -> None:
-        bot.client.room_put_state.assert_not_awaited()
-        room._put("m.room.member", responder_id, {"membership": "leave"}, responder_id)
+    async def join(_: str, __: str, **_kwargs: object) -> bool:
+        room._put("m.room.member", helper_id, {"membership": "join"}, helper_id)
+        return True
 
     with (
         patch.object(setup, "ensure_rooms_exist", new=AsyncMock(return_value={})),
         patch.object(setup, "ensure_server_emoji_room", new=AsyncMock()),
-        patch.object(setup, "_ensure_room_invitations", new=AsyncMock()),
-        patch.object(setup, "resolve_aliases"),
+        patch.object(setup, "_ensure_room_invitations", side_effect=hold_setup),
         patch.object(setup, "refresh_agent_reply_memberships", new=AsyncMock()),
         patch.object(setup, "publish_room_state", new=AsyncMock()),
-        patch.object(bot._room_lifecycle, "join_configured_rooms", new=AsyncMock(side_effect=join_router)),
-        patch("mindroom.scheduling.legacy_upgrade._upgrade_legacy_event", new=AsyncMock()) as upgrade,
+        patch.object(helper._room_lifecycle, "deps", replace(helper._room_lifecycle.deps, change_membership=join)),
+        patch.object(helper._room_lifecycle, "_send_managed_room_notice", new=AsyncMock()),
+        patch.object(helper, "ensure_rooms", new=AsyncMock()),
     ):
-        upgrade.side_effect = lambda _client, fresh, *_args: _assert_departed(fresh, responder_id)
-        await setup.setup([bot, SimpleNamespace(agent_name="general", ensure_rooms=leave_responder)])
-        await wait_for_background_tasks(timeout=2, owner=bot._runtime_view)
-    upgrade.assert_awaited_once()
+        setup_task = asyncio.create_task(setup.setup([helper]))
+        try:
+            async with asyncio.timeout(4):
+                await invited.wait()
+                await helper._room_lifecycle.on_invite(invitation, event)
+                assert await wait_for_background_tasks(timeout=2, owner=helper._runtime_view)
+            [slot] = runtime._runners
+            assert room.task(slot)["content"]["owner"] == helper_id
+        finally:
+            finish.set()
+            try:
+                with pytest.raises(RuntimeError, match="room setup failed") if abort_setup else nullcontext():
+                    await setup_task
+            finally:
+                await runtime.stop()
 
 
-def _assert_departed(room: nio.MatrixRoom, user_id: str) -> None:
-    assert user_id not in room.users
+@pytest.mark.asyncio
+async def test_router_schedule_retries_when_a_dm_responder_joins(tmp_path: Path, bot_factory: _BotFactory) -> None:
+    """The room's direct marker, not stale configured rooms or an unknown read, proves DM retention."""
+    room_id = "!direct:localhost"
+    config = _bind_runtime(Config(agents={"general": AgentConfig(display_name="General")}), tmp_path)
+    router, restore_router = bot_factory(ROUTER_AGENT_NAME, config, (room_id,))
+    helper, restore_helper = bot_factory("general", config, ())
+    router_id, helper_id = router.agent_user.user_id, helper.agent_user.user_id
+    room = _SharedRoom({router_id: 100, helper_id: 60}, room_id=room_id)
+    router.client, helper.client = room.client(router_id), room.client(helper_id)
+    room._put("m.room.member", helper_id, {"membership": "invite"}, router_id)
+    source = SCHEDULED_TASK_EVENT_TYPE, "old"
+    payload = {"workflow": _workflow(due=False).model_copy(update={"room_id": room_id}).model_dump_json()}
+    room._put(*source, payload, router_id)
+    runtime = router.orchestrator.scheduled_tasks
+    runtime.bots = lambda: {ROUTER_AGENT_NAME: router, "general": helper}
+    restore_router.side_effect = restore_helper.side_effect = partial(type(runtime).restore_room, runtime)
+    try:
+        with capture_logs() as logs:
+            await router._restore_joined_room(room_id)
+            assert await wait_for_background_tasks(timeout=2, owner=router._runtime_view)
+        assert any(log["event"] == "scheduled_task_upgrade_blocked" for log in logs)
+        assert room.events[source]["content"] == payload
+
+        room._put("m.room.member", helper_id, {"membership": "join", "is_direct": True}, helper_id)
+        await helper._restore_joined_room(room_id)
+        assert await wait_for_background_tasks(timeout=2, owner=helper._runtime_view)
+        assert room.task(migrated_slot_id(room_id, "old"))["content"]["owner"] == helper_id
+        assert room.events[source]["content"] == {}
+    finally:
+        await runtime.stop()
 
 
 @pytest.mark.asyncio
@@ -361,9 +425,9 @@ async def test_room_setup_restores_native_schedule_before_unrelated_work(
                 setup_task = group.create_task(setup.setup([bot, *others]))
                 await entered.wait()
                 try:
-                    assert TASK_ID in runtime._runners
                     if blocked_by == "another_rooms_legacy_state":
                         await setup_task  # Publication is also independent of the upgrade read.
+                    assert TASK_ID in runtime._runners
                 finally:
                     unblock.set()
                     await wait_for_background_tasks(timeout=2, owner=bot._runtime_view)

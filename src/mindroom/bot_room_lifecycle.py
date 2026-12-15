@@ -22,6 +22,7 @@ from mindroom.contacts.federation import (
 from mindroom.contacts.flow import withdraw_removed_contact_invites
 from mindroom.contacts.parties import agent_party
 from mindroom.contacts.store import contact_room_ids, is_contact_room, remove_kept_contacts
+from mindroom.entity_resolution import configured_routable_entity_names_for_room
 from mindroom.managed_room_notice import managed_room_join_notice
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, edit_message_outcome
 from mindroom.matrix.client_room_admin import get_joined_rooms, names_canonical_parent
@@ -39,7 +40,7 @@ from mindroom.matrix.invited_rooms_store import (
 )
 from mindroom.matrix.mentions import format_message_with_mentions
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
-from mindroom.matrix.rooms import leave_non_dm_rooms
+from mindroom.matrix.rooms import is_dm_room, leave_non_dm_rooms
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.message_target import MessageTarget
@@ -271,7 +272,7 @@ class BotRoomLifecycle:
         """Return the durable path for outstanding invites for this entity."""
         return pending_room_invites_path(self.deps.runtime_paths, self.deps.agent_name)
 
-    def invited_room_ids(self) -> frozenset[str]:
+    def invited_room_ids(self, *, confirmed_only: bool = False) -> frozenset[str]:
         """Return the rooms this entity keeps across restarts because it accepted their invites or followed their listing.
 
         Contact rooms are retained only by the contact lifecycle, never by an invite or room listing.
@@ -287,7 +288,7 @@ class BotRoomLifecycle:
             )
         except (OSError, ValueError):
             self._logger().warning("invited_contact_room_filter_failed", exc_info=True)
-            return invited
+            return frozenset() if confirmed_only else invited
 
     async def _invited_room_ids_after_joined_invites(self) -> frozenset[str]:
         """Return invited rooms once every pending invite this client already joined is persisted.
@@ -609,6 +610,28 @@ class BotRoomLifecycle:
         if removed:
             self._logger().info("contacts_removed_as_agent_leaves", contact_ids=removed)
 
+    async def _retained_room_ids(self, invited: frozenset[str]) -> set[str]:
+        rooms = self.deps.get_retained_room_ids() | invited
+        config, name = self._config(), self.deps.agent_name
+        if agent_party(config, name) is not None:
+            rooms.update(await asyncio.to_thread(contact_room_ids, config, self.deps.runtime_paths, name))
+        return rooms
+
+    async def retains_joined_room(self, room_id: str) -> bool:
+        """Prove a joined responder is kept, not merely that cleanup cannot prove it should leave."""
+        if self.deps.agent_name in configured_routable_entity_names_for_room(
+            self._config(),
+            room_id,
+            self.deps.runtime_paths,
+        ):
+            return True
+        # A followed room can have an intent on disk before its canonical parent has been validated.
+        async with self._lock_for_room(self._invite_join_locks, room_id):
+            invited = await asyncio.to_thread(self.invited_room_ids, confirmed_only=True)
+            if room_id in await self._retained_room_ids(invited):
+                return True
+        return await is_dm_room(self._client(), room_id) is True
+
     async def _rooms_to_leave(self) -> list[str]:
         """Return joined rooms this bot should now leave before DM filtering.
 
@@ -626,13 +649,7 @@ class BotRoomLifecycle:
         current_rooms = set(joined_rooms)
         configured_rooms = set(self.deps.get_configured_rooms())
         configured_rooms.update(await self.deps.get_cleanup_exclusions())
-        configured_rooms.update(await self._invited_room_ids_after_joined_invites())
-        # An active contact keeps its room while the agent has contacts, whatever the agent's invite policy says.
-        config = self._config()
-        if agent_party(config, self.deps.agent_name) is not None:
-            configured_rooms.update(
-                await asyncio.to_thread(contact_room_ids, config, self.deps.runtime_paths, self.deps.agent_name),
-            )
+        configured_rooms.update(await self._retained_room_ids(await self._invited_room_ids_after_joined_invites()))
 
         leaving, parent_ids = current_rooms - configured_rooms, current_rooms & configured_rooms
         # A room kept this way can list others in turn, so the rooms it lists are checked against it next.

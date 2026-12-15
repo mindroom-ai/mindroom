@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -22,7 +23,7 @@ from mindroom.scheduling.slots import schedule_address
 from tests.matrix_state_helpers import save_matrix_state
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping
+    from collections.abc import Awaitable, Callable, Coroutine, Mapping
     from pathlib import Path
 
     from mindroom.config.main import Config
@@ -221,9 +222,24 @@ def scheduling_bot(
     bot.client = client
     bot.running = True
     bot.first_sync_complete = True
+    bot.retains_joined_room.return_value = False
     bot.conversation_reader = conversation_reader if conversation_reader is not None else AsyncMock()
     bot.hook_context.matrix_admin.return_value = matrix_admin
     return bot
+
+
+async def restore_schedules(runtime: ScheduledTaskRuntime, bot: AgentBot, room_id: str) -> int:
+    """For state assertions, also join the conversion spawned by a successful restore."""
+    tasks = []
+
+    def start(coro: Coroutine[object, object, int], *, name: str) -> asyncio.Task[int]:
+        task = asyncio.create_task(coro, name=name)
+        tasks.append(task)
+        return task
+
+    with patch.object(bot, "create_owned_task", side_effect=start):
+        native = await runtime.restore_room(bot, room_id)
+    return native + sum(await asyncio.gather(*tasks))
 
 
 def scheduled_task_runtime(

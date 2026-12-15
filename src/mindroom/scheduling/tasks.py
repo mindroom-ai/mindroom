@@ -80,6 +80,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "SCHEDULE_CANCELLED_REASON",
+    "SCHEDULE_STATE_PROBE_TIMEOUT_SECONDS",
     "CronSchedule",
     "ScheduledTaskRecord",
     "ScheduledWorkflow",
@@ -733,6 +734,10 @@ async def _homeserver_returns_full_state_events(client: nio.AsyncClient, room_id
     return full.content.get("content") == bare.content
 
 
+# Bound optional exact-state probes without changing the Matrix transport timeout for normal mutations.
+SCHEDULE_STATE_PROBE_TIMEOUT_SECONDS = 5.0
+
+
 async def read_schedule_event(
     client: nio.AsyncClient,
     room_id: str,
@@ -847,7 +852,7 @@ async def _claim_schedule_slot(context: ToolRuntimeContext) -> AsyncIterator[str
                 # Handling: Reuse a settled migrated slot only after a fresh read proves the source is empty or absent.
                 # Coverage: tests/test_scheduled_task_runtime.py::test_creation_reuses_a_settled_migrated_slot_only_after_source_cleanup.
                 if (old_id := current[0].legacy_id) is not None:
-                    async with asyncio.timeout(5):
+                    async with asyncio.timeout(SCHEDULE_STATE_PROBE_TIMEOUT_SECONDS):
                         source = await read_schedule_event(client, room_id, (SCHEDULED_TASK_EVENT_TYPE, old_id))
                     if source is not None and source["content"] != {}:
                         continue

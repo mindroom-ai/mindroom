@@ -1021,7 +1021,7 @@ class AgentBot:
         """Return whether this generation still takes new work, which its removal, replacement, or shutdown ends."""
         return self._runtime_view.accepting_work
 
-    def create_owned_task(self, coro: Coroutine[object, object, None], *, name: str) -> asyncio.Task[None]:
+    def create_owned_task[T](self, coro: Coroutine[object, object, T], *, name: str) -> asyncio.Task[T]:
         """Run work done as this bot outside its responses, in a task its stop waits for and then cancels.
 
         The task logs nothing of its own; whoever awaits it hears how it ended.
@@ -1279,6 +1279,10 @@ class AgentBot:
         """Run room setup that should happen after configured joins and across restarts."""
         self._request_call_reconciliation(room_id)
         await self.steward_duties.room_joined(room_id)
+
+    async def retains_joined_room(self, room_id: str) -> bool:
+        """Ask room lifecycle whether a joined room is positively known to stay."""
+        return await self._room_lifecycle.retains_joined_room(room_id)
 
     async def _restore_joined_room(self, room_id: str) -> None:
         """Restore schedules and other state-driven work after a validated join."""

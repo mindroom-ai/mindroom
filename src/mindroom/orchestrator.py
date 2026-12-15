@@ -629,7 +629,6 @@ class _MultiAgentOrchestrator:
             publication_allowed=lambda: not self.response_admission_gate.closed,
             excluded_unmanaged_room_ids=self._reminders.dm_room_ids,
             on_root_space_ready=self._personal_room_root_space_ready,
-            defer_legacy_upgrades=self.scheduled_tasks.defer_legacy_upgrades,
         )
         self.config_reload = ConfigReloadLifecycle(
             runtime_paths=self.runtime_paths,

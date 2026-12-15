@@ -4918,6 +4918,7 @@ visibility = ["mindroom.bot"]
 [[modules]]
 path = "mindroom.bot_room_lifecycle"
 depends_on = [
+    "mindroom.entity_resolution",
     "mindroom.commands.handler",
     "mindroom.constants",
     "mindroom.contacts.federation",
