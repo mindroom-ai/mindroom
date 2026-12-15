@@ -129,26 +129,23 @@ class InboxResponses:
     def has_live_inbox_response(self, source_event_id: str) -> bool:
         """Return whether a managed response task still owns one journal source."""
         return any(
-            not task.done() and source_event_id in ownership.source_event_ids
+            (not task.done() or ownership.drain_intent is None) and source_event_id in ownership.source_event_ids
             for task, ownership in self._inbox_response_tasks.items()
         )
 
     @property
     def pending_inbox_response_count(self) -> int:
         """Return an event-loop-local snapshot of the unsettled responses this inbox owns."""
-        return sum(
-            not task.done() or ownership.drain_intent is not None
-            for task, ownership in self._inbox_response_tasks.items()
-        )
+        return len(self._inbox_response_tasks)
 
     @property
     def pending_response_phase_counts(self) -> dict[str, int]:
         """Aggregate one phase per response and its retained proof."""
         counts: dict[str, int] = {}
         for task, ownership in self._inbox_response_tasks.items():
-            if task.done() and ownership.drain_intent is None:
-                continue
-            phase = ResponseShutdownPhase.RECOVERY_PROOF.value if task.done() else ownership.shutdown_phase_trace.phase
+            phase = ownership.shutdown_phase_trace.phase
+            if task.done() and ownership.drain_intent is not None:
+                phase = ResponseShutdownPhase.RECOVERY_PROOF.value
             counts[phase] = counts.get(phase, 0) + 1
         return dict(sorted(counts.items()))
 
@@ -199,6 +196,7 @@ class InboxResponses:
             if ownership.drain_intent == ORDERLY_SHUTDOWN:
                 continue
             if task.done() and ownership.drain_intent is None:
+                # Normal completion still has a cleanup callback, not a shutdown proof.
                 continue
             ownership.drain_intent = ORDERLY_SHUTDOWN
             if task.done():
@@ -351,11 +349,7 @@ class InboxResponses:
         remains live after that cleanup window fails the shutdown boundary;
         callers must not release resources it can still use.
         """
-        ownerships = {
-            task: ownership
-            for task, ownership in self._inbox_response_tasks.items()
-            if not task.done() or ownership.drain_intent is not None
-        }
+        ownerships = self._inbox_response_tasks.copy()
         if not ownerships:
             return True
         loop = asyncio.get_running_loop()
@@ -377,6 +371,9 @@ class InboxResponses:
                 timeout_seconds=max(0.0, deadline - loop.time()),
                 shutdown_intent=shutdown_intent,
             )
+        if not pending:
+            # Both gather and a timed wait can observe done tasks before their cleanup callbacks run.
+            await asyncio.sleep(0)
         proof_targets = {
             task: ownership for task, ownership in ownerships.items() if ownership.drain_intent is not None
         }
@@ -394,10 +391,8 @@ class InboxResponses:
 
     async def wait_for_source_owned_inbox_responses(self) -> None:
         """Wait for detached responses that still own durable journal sources."""
-        tasks = [
-            task
-            for task, ownership in self._inbox_response_tasks.items()
-            if not task.done() and ownership.source_event_ids
-        ]
+        tasks = [task for task, ownership in self._inbox_response_tasks.items() if ownership.source_event_ids]
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+            # A terminal task can still have its claim release and source retry queued.
+            await asyncio.sleep(0)
