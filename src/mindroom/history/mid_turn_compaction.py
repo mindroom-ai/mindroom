@@ -757,13 +757,22 @@ def _render_unread_results(batch: Sequence[Message]) -> list[str]:
             continue
         if not isinstance(result.content, str) or result.compressed_content is not None:
             return []
-        call_id = escape(call["id"], quote=True)
-        error = str(result.tool_call_error).lower()
-        lines.append(f'<result name="{escape(name, quote=True)}" call_id="{call_id}" error="{error}">')
+        call_id = call["id"]
+        if any(not value.isprintable() or escape(value, quote=True) != value for value in (name, call_id)):
+            return []
         # Only arguments already supplied by the model, not any inputs resolved by tool execution.
-        if isinstance(arguments := function.get("arguments"), str):
-            lines.append(f"<arguments>{escape(arguments, quote=False)}</arguments>")
-        lines.extend((f"<text>{escape(result.content, quote=False)}</text>", "</result>"))
+        arguments = function.get("arguments")
+        bodies = (result.content, arguments) if isinstance(arguments, str) else (result.content,)
+        # Leave bodies literal, or omit the whole packet if they could imitate its framing.
+        if any("<untrusted_tool_" in body or "</untrusted_tool_" in body for body in map(str.lower, bodies)):
+            return []
+        error = str(result.tool_call_error).lower()
+        lines.append(f'<untrusted_tool_result name="{name}" call_id="{call_id}" error="{error}">')
+        if isinstance(arguments, str):
+            lines.extend(("<untrusted_tool_arguments>", arguments, "</untrusted_tool_arguments>"))
+        lines.extend(
+            ("<untrusted_tool_output>", result.content, "</untrusted_tool_output>", "</untrusted_tool_result>"),
+        )
     return lines
 
 
