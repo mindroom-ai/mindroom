@@ -15,6 +15,7 @@ from mindroom.config.runtime import load_config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.model_defaults import OLLAMA_HOST_DEFAULT
 from scripts.smoke_helpers import (
+    COMPOSE_DOWN_ARGS,
     error,
     getenv_int,
     log,
@@ -74,8 +75,7 @@ def cleanup(stack_dir: Path, project_name: str, env_file: Path, compose_file: Pa
             str(env_file),
             "-f",
             str(compose_file),
-            "down",
-            "-v",
+            *COMPOSE_DOWN_ARGS,
         ],
         check=False,
         capture_output=True,

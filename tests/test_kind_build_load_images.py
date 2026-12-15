@@ -5,6 +5,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -74,19 +75,34 @@ def await_started(*names):
 def phase(name, *, after=(), alongside=()):
     assert all((state / f"{other}.done").exists() for other in after), (name, after)
     print(f"start {name}", flush=True)
-    if mode == "smoke-cancel" and name == "instance":
-        model_plugin()
-    mark_on_term(name)
+    detached = state / f"{name}.detached"
+    owns_docker_resources = name in {"compose", "sandbox", "platform"}
+    if owns_docker_resources:
+        detached.touch()
+    if mode == "smoke-cancel" and name == "shell-reach":
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        mark_on_term(name)
     (state / f"{name}.started").touch()
-    await_started(*alongside)
-    if mode == "smoke-cancel" and name in {"instance", "compose", "shell-reach"}:
-        if name == "instance":
-            os.kill(script_pid, signal.SIGTERM)
-        wait_for_cleanup()
-    print(f"end {name}", file=sys.stderr)
-    if mode == f"smoke-fail-{name}":
-        sys.exit(23)
-    (state / f"{name}.done").touch()
+    try:
+        await_started(*alongside)
+        if mode == "smoke-cancel" and name in {"instance", "compose", "shell-reach"}:
+            if name == "instance":
+                os.kill(script_pid, signal.SIGTERM)
+            signal.alarm(10)
+            signal.pause()
+        if (mode, name) in {
+            ("smoke-fail-load", "sandbox"), ("smoke-fail-load", "platform"),
+            ("smoke-fail-install", "compose"), ("smoke-fail-compose", "instance"),
+        }:
+            await_started("release")
+        print(f"end {name}", file=sys.stderr)
+        if mode == f"smoke-fail-{name}":
+            sys.exit(23)
+        (state / f"{name}.done").touch()
+    finally:
+        if owns_docker_resources:
+            detached.unlink()
+            (state / f"{name}.cleaned").touch()
 
 
 image_names = ("platform-frontend", "platform-backend", "mindroom", "mindroom-minimal", "mindroom-tuwunel")
@@ -101,7 +117,8 @@ elif tool == "kubectl":
         phase("kind-ready", alongside=("save",))
 elif tool == "helm":
     if args[0] == "upgrade":
-        phase("install", after=("load",), alongside=("shell-reach",))
+        peers = ("shell-reach", "compose") if mode == "smoke-fail-install" else ("shell-reach",)
+        phase("install", after=("load",), alongside=peers)
 elif tool == "uv":
     if args[:2] == ["build", "--wheel"]:
         phase("wheel", after=image_names, alongside=("load",))
@@ -111,9 +128,11 @@ elif tool == "uv":
             assert args[-1] == "stack-checkout"
             assert int(os.environ["STACK_SYNAPSE_PORT"]) != 18008
             assert int(os.environ["STACK_MINDROOM_PORT"]) != 18765
-            phase("compose", after=("save", "wheel", "sandbox", "platform"), alongside=("instance",))
+            peers = () if mode == "smoke-fail-install" else ("instance",)
+            phase("compose", after=("save", "wheel", "sandbox", "platform"), alongside=peers)
         elif module == "smoke_tailnet_ssh_worker":
-            phase("shell-reach", after=("load",), alongside=("instance", "compose"))
+            peers = ("compose",) if mode == "smoke-fail-install" else ("instance", "compose")
+            phase("shell-reach", after=("load",), alongside=peers)
         elif module == "smoke_instance":
             phase("instance", after=("install", "platform"), alongside=("compose", "shell-reach"))
         else:
@@ -178,16 +197,20 @@ def _fake_tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> P
     return scratch
 
 
+def _script_command(*args: str) -> list[str]:
+    return [
+        "bash",
+        "-c",
+        'export SMOKE_TEST_SCRIPT_PID=$$; exec bash "$@"',
+        "bash",
+        "cluster/k8s/kind/build_load_images.sh",
+        *args,
+    ]
+
+
 def _run_script(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [
-            "bash",
-            "-c",
-            'export SMOKE_TEST_SCRIPT_PID=$$; exec bash "$@"',
-            "bash",
-            "cluster/k8s/kind/build_load_images.sh",
-            *args,
-        ],
+        _script_command(*args),
         cwd=_ROOT,
         capture_output=True,
         text=True,
@@ -293,7 +316,7 @@ def test_build_load_images(
 
 @pytest.mark.parametrize(
     ("mode", "status"),
-    [("smoke", 0), ("smoke-fail-load", 23), ("smoke-fail-compose", 23), ("smoke-cancel", 143)],
+    [("smoke", 0), ("smoke-cancel", 143)],
 )
 def test_smoke_stacks_overlap(mode: str, status: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Parallel stages meet their barriers without crossing image, port, or cluster prerequisites."""
@@ -304,14 +327,59 @@ def test_smoke_stacks_overlap(mode: str, status: int, tmp_path: Path, monkeypatc
 
     for name in ("kind-create", "kind-ready", "save", "load"):
         assert f"start {name}\nend {name}\n" in result.stdout
-    if mode == "smoke-fail-load":
-        assert not (tmp_path / "shell-reach.started").exists()
-        assert not (tmp_path / "install.started").exists()
-        return
     for name in ("wheel", "probe-mindroom", "probe-mindroom-minimal", "sandbox", "platform", "install"):
         assert f"start {name}\nend {name}\n" in result.stdout
     if mode == "smoke-cancel":
-        assert {p.stem for p in tmp_path.glob("*.stopped")} == {"instance", "compose", "shell-reach"}
+        assert (tmp_path / "compose.cleaned").exists()
+        assert not list(tmp_path.glob("*.detached"))
+        assert {p.stem for p in tmp_path.glob("*.stopped")} == {"shell-reach"}
     else:
         for name in ("shell-reach", "instance", "compose"):
             assert f"start {name}\nend {name}\n" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("stage", "job", "blocked", "not_started"),
+    [
+        ("load", "image-import", ("sandbox", "platform"), ("install", "shell-reach")),
+        ("install", "platform-chart", ("compose",), ("instance",)),
+        ("compose", "stack-compose", ("instance",), ()),
+    ],
+)
+def test_reports_failure_before_draining_running_checks(
+    stage: str,
+    job: str,
+    blocked: tuple[str, ...],
+    not_started: tuple[str, ...],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Report the failed prerequisite promptly without killing checks that own Docker resources."""
+    scratch = _fake_tools(tmp_path, monkeypatch, f"smoke-fail-{stage}")
+    output, errors = tmp_path / "stdout", tmp_path / "stderr"
+    with (
+        output.open("w") as stdout,
+        errors.open("w") as stderr,
+        subprocess.Popen(_script_command("--smoke", "stack-checkout"), cwd=_ROOT, stdout=stdout, stderr=stderr) as proc,
+    ):
+        try:
+            deadline = time.monotonic() + 4
+            while f"[{job}] Failed (exit 23)" not in errors.read_text(encoding="utf-8"):
+                assert proc.poll() is None, output.read_text(encoding="utf-8")
+                assert time.monotonic() < deadline, output.read_text(encoding="utf-8")
+                time.sleep(0.01)
+            assert all((tmp_path / f"{name}.started").exists() for name in blocked)
+            assert not any((tmp_path / f"{name}.done").exists() for name in blocked)
+        finally:
+            (tmp_path / "release.started").touch()
+            try:
+                status = proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                raise
+    assert status == 23
+    assert all((tmp_path / f"{name}.done").exists() for name in blocked)
+    assert not any((tmp_path / f"{name}.started").exists() for name in not_started)
+    assert not list(tmp_path.glob("*.detached"))
+    assert not list(scratch.iterdir())
+    assert output.read_text(encoding="utf-8").count(f"start {stage}\nend {stage}\n") == 1

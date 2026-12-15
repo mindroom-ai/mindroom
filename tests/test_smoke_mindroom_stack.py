@@ -119,6 +119,7 @@ def test_smoke_mindroom_stack_uses_env_port_overrides(  # noqa: PLR0915
 
     up_command = next(command for command in commands if "up" in command)
     assert up_command[up_command.index("-f") + 1] == str(compose_file)
+    assert commands[-1][-4:] == ["down", "-v", "--timeout", "2"]
 
     wait_match_urls = [url for url, _, _ in wait_match_calls]
     assert "http://127.0.0.1:18008/_matrix/client/versions" in wait_match_urls
