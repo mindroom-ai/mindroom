@@ -212,14 +212,13 @@ def _bare_replay_digest(saved: WorkflowNode, args: dict[str, object], function: 
 
 def _workflow_toolkit(context: ToolExecutionContext, run: WorkflowRun, function: str) -> str | None:
     kept = cast("list[str] | None", (run.persona or {}).get("tools"))
-    key = exact_function_key(
-        function,
-        script_function_candidates(
-            context,
-            function,
-            keep_toolkit=None if kept is None else lambda toolkit: persona_allows(tuple(kept), toolkit, function),
-        ),
-    )
+
+    def keep_toolkit(toolkit: str) -> bool:
+        return (toolkit != "delegate" or function == RUN_SUBAGENT) and (
+            kept is None or persona_allows(tuple(kept), toolkit, function)
+        )
+
+    key = exact_function_key(function, script_function_candidates(context, function, keep_toolkit=keep_toolkit))
     return key.toolkit if key is not None else None
 
 

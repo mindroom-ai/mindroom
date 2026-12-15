@@ -77,6 +77,7 @@ from tests.fakes.scripted_model import answer, calls, tool_call
 from tests.scripted_agent_helpers import raising, registered_toolkit
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_tool_hooks import _plugin
+from tests.test_workflow_shell_sandbox import _k8s_shell_harness, _wait_retired
 from tests.workflow_helpers import NodeFailed, WorkflowStack, set_run, tool_args, workflow_stack
 
 if TYPE_CHECKING:
@@ -597,6 +598,32 @@ async def test_fresh_workflow_requires_qualification_when_an_opaque_toolkit_can_
     assert (built, effects, stack.counting_tool.lines) == (
         (["scribe"], ["draft"], ["a"]) if visibility == "competing" else ([], [], ["draft", "a"])
     )
+
+
+@pytest.mark.asyncio
+async def test_bare_workflow_excludes_delegate_session_tools(tmp_path: Path) -> None:
+    """A delegate-only session operation neither identifies delegate nor blocks a real workflow tool."""
+
+    class Guide(Toolkit):
+        def __init__(self) -> None:
+            super().__init__(name="guide", tools=[self.steer_subagent])
+
+        def steer_subagent(self) -> str:
+            return "guided"
+
+    with workflow_stack(tmp_path, other_agents=("helper",), delegate_to=("helper",)) as stack:
+        await stack.start()
+        try:
+            request = tool_args(None, "steer_subagent")
+            with pytest.raises(NodeFailed, match=r"^Tool is unavailable$"):
+                await stack.result("@0", "tool", request)
+            [refused] = stack.status(stack.run_id)[1]
+            assert (refused.kind, refused.request, refused.label) == ("tool", request, "steer_subagent")
+            with registered_toolkit("guide", Guide, function_names=("steer_subagent",)):
+                _change_workflow_tools(stack, "guide")
+                assert await stack.result("@1", "tool", request) == "guided"
+        finally:
+            await stack.engine.close()
 
 
 @pytest.mark.asyncio
@@ -1652,6 +1679,26 @@ def test_shell_exit_completes_requires_an_exit_code_for_structured_calls() -> No
         ref = "plugin_hook" if status == "declined" else None
         out = ToolOutcome(content="e", is_error=True, counts_as_tool_failure=counts, refused_by=ref)
         assert _shell_exit_completes(call, CallResult(status, out), meta, structured=structured) is expected  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_workflow_shell_spellings_share_one_named_worker(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both spellings share one worker per run, not across runs of the same owner."""
+    first = stack.store.get_run(stack.run_id)
+    with _k8s_shell_harness(stack, monkeypatch) as (backend, requests, _workspace):
+        for index, toolkit in enumerate(("shell", None)):
+            request = tool_args(toolkit, "run_shell_command", args="true", worker="box")
+            assert await stack.result(f"@{index}", "tool", request) == {"exit_code": 0, "output": "ran:true@box"}
+        second = await stack.start()
+        await stack.result("@0", "tool", tool_args("shell", "run_shell_command", args="true", worker="box"))
+        first_key, same_key, second_key = [entry["handle"].worker_key for entry in requests]
+        assert first_key == same_key != second_key
+        for run, worker_key in ((first, first_key), (second, second_key)):
+            await stack.engine.end_run(run, WorkflowRunState.COMPLETED, None)
+            await _wait_retired(backend, {worker_key})
 
 
 @pytest.mark.asyncio
