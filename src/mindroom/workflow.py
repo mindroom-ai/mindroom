@@ -1071,7 +1071,7 @@ def tool(
 ) -> object:
     """Call an owner's tool by `tool("fn", ...)`, `tool("kit.fn", ...)`, or `tool("kit", "fn", ...)`.
 
-    Inline Python also accepts a bare toolkit name when it has only one function.
+    Inline Python accepts a single-function toolkit name only when it does not also name a different function.
     Keyword `cached` controls durable replay and is ignored inline and in background scripts.
     Use the optional third positional mapping for a tool argument named `cached` in any mode.
     Other keys cannot be repeated in both the mapping and tool keywords.
@@ -1115,9 +1115,9 @@ def _tool_call(
     label: str | None = None,
     name: str | None = None,
 ) -> object:
-    request: dict[str, object] = {"function": function, "arguments": arguments}
-    if toolkit is not None:
-        request["toolkit"] = toolkit
+    # Keep the tool identity ahead of arguments in bounded request previews.
+    request: dict[str, object] = {} if toolkit is None else {"toolkit": toolkit}
+    request.update(function=function, arguments=arguments)
     return _call("tool", request, cached=cached, label=label, name=name)
 
 

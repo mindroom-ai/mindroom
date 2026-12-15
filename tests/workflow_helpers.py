@@ -299,7 +299,7 @@ _CALL_RETURNED: ContextVar[asyncio.Event | None] = ContextVar("workflow_call_ret
 def tool_args(toolkit: str | None, function: str, **arguments: object) -> dict[str, object]:
     """Return the arguments of a `tool` node, as the SDK's `tool()` sends them."""
     request = {"function": function, "arguments": arguments}
-    return request if toolkit is None else request | {"toolkit": toolkit}
+    return request if toolkit is None else {"toolkit": toolkit} | request
 
 
 class NodeFailed(Exception):  # noqa: N818 - named as the plan's tests name it.

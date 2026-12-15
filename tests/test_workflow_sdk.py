@@ -240,6 +240,8 @@ def test_dotted_tool_calls_match_split_calls(
             sdk.tool(invalid, "read", path="a.txt")
     if not background:
         calls = [node["args"] for node in gateway.nodes]
+        for call in calls:
+            assert tuple(call) == ("toolkit", "function", "arguments")
     assert calls[:2] == [{"toolkit": "files", "function": "read", "arguments": {"path": "a.txt"}}] * 2
     assert calls[2:] == [{"toolkit": "acme.tools", "function": "read", "arguments": {"path": "a.txt"}}]
 

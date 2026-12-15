@@ -4271,6 +4271,7 @@ expose = [
     "Outcome",
     "RUN_ENDED",
     "TIMED_PREFIX",
+    "TOOL_UNAVAILABLE",
     "call_outcome",
     "calling_node",
     "changed",
