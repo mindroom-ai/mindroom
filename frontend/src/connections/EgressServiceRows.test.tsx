@@ -600,19 +600,23 @@ describe("connected accounts", () => {
     ).toBeEnabled();
   });
 
-  it("tells the user when the browser blocks the popup", async () => {
-    vi.mocked(window.open).mockReturnValue(null);
-    renderRows([withAccount()]);
-    fireEvent.click(
-      screen.getByRole("button", {
-        name: "Connect GitHub for Agent Keys for GitHub",
-      }),
-    );
-    expect(await screen.findByRole("alert")).toHaveTextContent(
-      "The popup was blocked",
-    );
-    expect(fetch).not.toHaveBeenCalled();
-  });
+  it.each([true, false])(
+    "tells the user when the browser blocks the popup (reuse enabled: %s)",
+    async (reuseEnabled) => {
+      vi.mocked(window.open).mockReturnValue(null);
+      renderRows([withAccount({ reuse_enabled: reuseEnabled })]);
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: "Connect GitHub for Agent Keys for GitHub",
+        }),
+      );
+      if (!reuseEnabled) await pressInDialog("Continue");
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "The popup was blocked",
+      );
+      expect(fetch).not.toHaveBeenCalled();
+    },
+  );
 
   it("offers Connect only when the server says the account is connectable", async () => {
     renderRows([withAccount({ can_connect: false })]);
@@ -1043,11 +1047,16 @@ describe("connected accounts", () => {
       expect(connect).toHaveTextContent(/^Connect$/);
 
       fireEvent.click(connect);
-      expect(await screen.findByRole("dialog")).toHaveTextContent(
+      const dialog = await screen.findByRole("dialog");
+      expect(dialog).toHaveTextContent(
         "will act as the GitHub account you connect with its full access",
       );
       expect(window.open).not.toHaveBeenCalled();
-      await pressInDialog("Continue");
+      fireEvent.click(within(dialog).getByRole("button", { name: "Continue" }));
+      expect(window.open).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(window.open).mock.invocationCallOrder[0]!).toBeLessThan(
+        vi.mocked(fetch).mock.invocationCallOrder[0]!,
+      );
 
       await waitFor(() =>
         expect(popup.location.href).toBe(authorization.auth_url),

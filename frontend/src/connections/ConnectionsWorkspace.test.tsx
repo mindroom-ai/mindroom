@@ -440,8 +440,18 @@ it("completes grouped consent in the workspace and refreshes only what the serve
   expect(screen.getByRole("button", { name: "Connect files" })).toBeVisible();
 });
 
-it("retries browser sign-in without writing Agent Keys reuse again", async () => {
+it.each([
+  {
+    behavior: "retries browser sign-in without writing Agent Keys reuse again",
+    reuseFails: false,
+  },
+  {
+    behavior: "requires fresh consent after the Agent Keys allowance fails",
+    reuseFails: true,
+  },
+])("$behavior", async ({ reuseFails }) => {
   let reuseWrites = 0;
+  let reuseAllowed = false;
   let starts = 0;
   const props = workspaceProps((path) => {
     if (path === `${api}/egress`)
@@ -449,7 +459,10 @@ it("retries browser sign-in without writing Agent Keys reuse again", async () =>
         agents: [
           keyAgent([
             credentialService({
-              oauth: oauthStatus({ reuse_enabled: false, reuse_access: null }),
+              oauth: oauthStatus({
+                reuse_enabled: reuseAllowed,
+                reuse_access: reuseAllowed ? "read_write" : null,
+              }),
             }),
           ]),
         ],
@@ -458,10 +471,14 @@ it("retries browser sign-in without writing Agent Keys reuse again", async () =>
       return json({ presets, validation, oauth_providers: [] });
     if (path.endsWith("/oauth-reuse")) {
       reuseWrites++;
+      if (reuseFails && reuseWrites === 1)
+        return json({ detail: "Could not allow Agent Keys." }, 409);
+      reuseAllowed = true;
       return new Response(null, { status: 204 });
     }
     if (path.endsWith("/connect")) {
-      if (++starts === 1)
+      starts++;
+      if (!reuseFails && starts === 1)
         return json({ detail: "The browser session expired." }, 409);
       return json({
         provider: "github",
@@ -481,18 +498,34 @@ it("retries browser sign-in without writing Agent Keys reuse again", async () =>
       identity={{ ...identity, egress_enabled: true }}
     />,
   );
-  fireEvent.click(
-    await screen.findByRole("button", {
-      name: "Connect GitHub for Agent Keys for GitHub",
-    }),
-  );
-  fireEvent.click(
-    within(await screen.findByRole("dialog")).getByRole("button", {
-      name: "Continue",
-    }),
-  );
-  fireEvent.click(await screen.findByRole("button", { name: "Try again" }));
+  const openConsent = async () =>
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: "Connect GitHub for Agent Keys for GitHub",
+      }),
+    );
+  const confirmReuse = async () =>
+    fireEvent.click(
+      within(await screen.findByRole("dialog")).getByRole("button", {
+        name: "Continue",
+      }),
+    );
+
+  await openConsent();
+  await confirmReuse();
+  if (reuseFails) {
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Could not allow Agent Keys.",
+    );
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(starts).toBe(0);
+    await openConsent();
+    expect(reuseWrites).toBe(1);
+    await confirmReuse();
+  } else {
+    fireEvent.click(await screen.findByRole("button", { name: "Try again" }));
+  }
   await screen.findByRole("link", { name: "Continue in browser" });
-  expect(starts).toBe(2);
-  expect(reuseWrites).toBe(1);
+  expect(starts).toBe(reuseFails ? 1 : 2);
+  expect(reuseWrites).toBe(reuseFails ? 2 : 1);
 });
