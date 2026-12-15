@@ -8,12 +8,14 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ModelAccounts } from "./ModelAccounts";
+import { ModelAccountsPanel, useModelAccounts } from "./ModelAccountsPanel";
 import { ConnectionsHostContext } from "./connectionsHost";
 import { requestConnection, setSignedInUser } from "./request";
 import type {
   ModelAccount,
   ModelAccountChallenge,
   ModelAccountsResponse,
+  ModelAccountUsage,
   SharedModelAccount,
 } from "./types";
 
@@ -56,6 +58,7 @@ const show = (shared = false) =>
 
 let account: ModelAccount | null;
 let read: () => Response | Promise<Response>;
+let usage: ModelAccountUsage[];
 const writeText = vi.fn<(text: string) => Promise<void>>();
 
 beforeEach(() => {
@@ -66,10 +69,12 @@ beforeEach(() => {
   );
   writeText.mockReset().mockResolvedValue(undefined);
   account = disconnected;
+  usage = [];
   read = () => json({ accounts: account ? [account] : [] });
   vi.mocked(fetch).mockImplementation(async (url, options) => {
     if (options?.method === "GET" && url === path) return read();
-    if (url === `${path}/codex/usage`) return new Response("[]");
+    if (url === `${path}/codex/usage`)
+      return new Response(JSON.stringify(usage));
     expect(options).toMatchObject({ method: "POST", body: "{}" });
     switch (url) {
       case `${path}/codex/connect`: {
@@ -109,31 +114,97 @@ it("renders nothing when there are no user-scoped model accounts", async () => {
   expect(container).toBeEmptyDOMElement();
 });
 
+// Chat keeps the list owner mounted while the section and its rows unmount.
+function EmbeddedSection({ active }: { active: boolean }) {
+  const state = useModelAccounts();
+  return active && <ModelAccountsPanel state={state} />;
+}
+
+const embeddedModels = (active = true) => (
+  <ConnectionsHostContext.Provider
+    value={{
+      request: requestConnection,
+      connect: vi.fn(),
+      embedded: {
+        navigate: vi.fn(),
+        loadAvatar: async () => null,
+        keysEnabled: false,
+      },
+    }}
+  >
+    <h1>Model accounts</h1>
+    <EmbeddedSection active={active} />
+  </ConnectionsHostContext.Provider>
+);
+
 it("leaves the section heading to the embedded host and keeps usage on demand", async () => {
-  await act(async () =>
-    render(
-      <ConnectionsHostContext.Provider
-        value={{
-          request: requestConnection,
-          connect: vi.fn(),
-          embedded: {
-            navigate: vi.fn(),
-            loadAvatar: async () => null,
-            keysEnabled: false,
-          },
-        }}
-      >
-        <h1>Model accounts</h1>
-        <ModelAccounts />
-      </ConnectionsHostContext.Provider>,
-    ),
-  );
+  await act(async () => render(embeddedModels()));
   expect(screen.getByRole("heading", { name: "Model accounts" })).toBeVisible();
   expect(
     screen.getByRole("group", { name: disconnected.display_name }),
   ).toBeVisible();
   expect(button("Show usage")).toBeEnabled();
   expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it("restores a device code on re-entry after leaving during the connect response", async () => {
+  const { rerender } = await act(async () => render(embeddedModels()));
+  const server = vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementationOnce(async (...args) => {
+    await server(...args); // The server starts sign-in, but the reply hasn't arrived.
+    return new Promise(() => {});
+  });
+  await click("Connect Codex");
+  const [, request] = vi.mocked(fetch).mock.lastCall!;
+  await act(async () => rerender(embeddedModels(false)));
+  expect(request?.signal?.aborted).toBe(true);
+  await act(async () => rerender(embeddedModels()));
+  expect(screen.getByText(code)).toBeVisible();
+});
+
+it("clears a failed list read when reopening the embedded section succeeds", async () => {
+  const { rerender } = await act(async () => render(embeddedModels()));
+  await act(async () => rerender(embeddedModels(false)));
+  const originalRead = read;
+  read = () => new Response(null, { status: 503 });
+  await act(async () => rerender(embeddedModels()));
+  expect(button("Retry status")).toBeEnabled();
+  read = originalRead;
+  await act(async () => rerender(embeddedModels(false)));
+  await act(async () => rerender(embeddedModels()));
+  expect(screen.getByText("Not connected")).toBeVisible();
+});
+
+it("drops old allowance after refreshing a slot that remains connected", async () => {
+  account = connected;
+  await act(async () => render(embeddedModels()));
+  const reading: ModelAccountUsage = {
+    connection: null,
+    reported_tokens_7d: null,
+    incomplete: false,
+    limits_observed_at: new Date().toISOString(),
+    windows: [
+      {
+        id: "primary",
+        label: "5-hour window",
+        used_percent: 25,
+        resets_at: new Date(Date.now() + 60_000).toISOString(),
+      },
+    ],
+  };
+  usage = [reading];
+  await click("Show usage");
+  expect(screen.getByRole("progressbar")).toBeVisible();
+  // A different login can look identical in the status snapshot.
+  usage = [{ ...reading, limits_observed_at: null, windows: [] }];
+  await click("Refresh status");
+  expect(screen.getByText("Connected · pro")).toBeVisible();
+  expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
+  expect(button("Show usage")).toBeEnabled();
+  expect(fetch).toHaveBeenCalledTimes(3);
+  await click("Show usage");
+  expect(screen.getByText("No attributed token reports")).toBeVisible();
+  expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
 });
 
 it("scrolls to the Model accounts deep link once the section has loaded", async () => {

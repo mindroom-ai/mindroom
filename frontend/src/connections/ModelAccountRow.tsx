@@ -190,7 +190,11 @@ export function ModelAccountRow({
         const next = accounts.find((row) => row.connection === connection);
         // A whole-list response can be stale for a sibling with a concurrent action. Only update this row.
         updateAccount(connection, () => next ?? null);
-        if (pending && next?.challenge?.status !== "pending" && !shared)
+        // A manual refresh can see a different login with identical status.
+        if (
+          !shared &&
+          (refresh || (pending && next?.challenge?.status !== "pending"))
+        )
           onInvalidateUsage();
       } catch (cause) {
         if (!signal.aborted)

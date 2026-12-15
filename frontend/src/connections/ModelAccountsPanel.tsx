@@ -16,17 +16,25 @@ export function useModelAccounts(
   transport?: typeof requestConnection,
   path = personalModelsPath,
 ) {
-  const { request } = useConnectionsHost();
+  const { request, embedded } = useConnectionsHost();
+  const isEmbedded = Boolean(embedded);
   const send = transport ?? request;
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [retry, setRetry] = useState(0);
   const [loading, setLoading] = useState(true);
-  const reload = () => {
+  const reload = useCallback(() => {
     setError(null);
     setLoading(true);
     setRetry((value) => value + 1);
-  };
+  }, []);
+  const visited = useRef(false);
+  const enter = useCallback(() => {
+    if (!isEmbedded) return;
+    // The workspace keeps this list even when the rows abort on section exit.
+    if (visited.current) reload();
+    visited.current = true;
+  }, [isEmbedded, reload]);
 
   const updateAccount = useCallback<UpdateAccount>((connection, update) => {
     setAccounts((current) =>
@@ -58,7 +66,7 @@ export function useModelAccounts(
     return () => controller.abort();
   }, [path, retry, send]);
 
-  return { accounts, updateAccount, error, loading, reload, send, path };
+  return { accounts, updateAccount, error, loading, reload, send, path, enter };
 }
 
 export function ModelAccountsPanel({
@@ -70,12 +78,14 @@ export function ModelAccountsPanel({
 }) {
   const { embedded } = useConnectionsHost();
   const { accounts, updateAccount, error, loading, reload, send, path } = state;
+  const { enter } = state;
+  useEffect(() => enter(), [enter]);
   const sectionId = shared ? "shared-model-connections" : "model-accounts";
   const [usage, setUsage] = useState<
     ModelAccountUsage[] | "loading" | "error" | null
   >(null);
   const usageRequest = useRef<AbortController | null>(null);
-  const visible = accounts.length > 0;
+  const visible = !loading && accounts.length > 0;
   const named = accounts.some((account) => account.connection);
   const canShowUsage =
     !shared && accounts.some((account) => account.models.length > 0);
