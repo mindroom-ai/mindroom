@@ -84,7 +84,7 @@ from mindroom.llm.request_context import bind_request_headers
 from mindroom.llm.request_identity import is_v2_stamp, request_prefixes, v2_digest, wire_context_key
 from mindroom.llm.runs import RunRecord
 from mindroom.llm.usage import MessageMetrics, TokenCounts
-from mindroom.model_defaults import AZURE_OPENAI_API_VERSION_DEFAULT
+from mindroom.model_defaults import AZURE_OPENAI_API_VERSION_DEFAULT, CODEX_BASE_URL
 from mindroom.native_compaction import AFTER_CHECKPOINT_KEY, checkpoint_items, native_compaction_route
 from mindroom.prompts import INLINE_MEDIA_FALLBACK_PROMPT
 from mindroom.providers.openai import build as openai_build
@@ -92,7 +92,7 @@ from mindroom.providers.openai import responses_wire
 from mindroom.providers.openai.build import ProviderRuntime, accepted_extra_kwargs, build_provider
 from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.providers.openai.chat_wire import _CHAT_CHUNK_FIELDS, ChatStream, ChatWire, is_empty_keepalive_chunk
-from mindroom.providers.openai.codex_auth import CODEX_BASE_URL, borrow_codex_key
+from mindroom.providers.openai.codex_auth import borrow_codex_key
 from mindroom.providers.openai.errors import provider_error
 from mindroom.providers.openai.response_replay import RESPONSE_OUTPUT_KEY
 from mindroom.providers.openai.responses import ResponsesAdapter

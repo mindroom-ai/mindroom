@@ -25,6 +25,9 @@ CONNECTION_ERROR = "connection_error"
 SAFEGUARD_REFUSAL = "refusal"
 # An enterprise data loss prevention block must not be sent to another route.
 DLP_BLOCKED = "dlp_blocked"
+# A Codex send was not permitted under the named connection's included-usage policy.
+CODEX_INCLUDED_USAGE_BLOCKED = "codex_included_usage_blocked"
+NOT_REROUTABLE_CODES = frozenset({DLP_BLOCKED, CODEX_INCLUDED_USAGE_BLOCKED})
 # The marker of a request whose route has no credential at all, so the reply can say how to add one.
 MISSING_API_KEY = "missing_api_key"
 # This requester must connect their own account in Connections.
@@ -224,7 +227,7 @@ def fails_over(error: BaseException) -> bool:
         TLS_CERTIFICATE_ERROR,
     }:
         return True
-    if error.code == DLP_BLOCKED or isinstance(error, InvalidRequest | ContextWindowExceeded):
+    if error.code in NOT_REROUTABLE_CODES or isinstance(error, InvalidRequest | ContextWindowExceeded):
         return False
     if isinstance(error, RateLimited | ProviderUnavailable | AuthenticationFailed | ToolFreeRequestUnsupported):
         return True
@@ -238,11 +241,13 @@ def fails_over(error: BaseException) -> bool:
 
 
 __all__ = [
+    "CODEX_INCLUDED_USAGE_BLOCKED",
     "CONNECTION_ERROR",
     "DLP_BLOCKED",
     "ENCRYPTED_REPLAY_REJECTED",
     "MALFORMED_TOOL_CALL",
     "MISSING_API_KEY",
+    "NOT_REROUTABLE_CODES",
     "PROVIDER_LOGIN_REQUIRED",
     "QUOTA_EXHAUSTED",
     "SAFEGUARD_REFUSAL",

@@ -31,7 +31,7 @@ from mindroom.history.summary_fork import prepare_fork_request
 from mindroom.history.summary_input import build_summary_input, minimum_summary_input_tokens, whole_run_input_tokens
 from mindroom.history.types import COMPACTION_SUMMARY_MIN_INPUT_TOKENS
 from mindroom.llm.errors import (
-    DLP_BLOCKED,
+    NOT_REROUTABLE_CODES,
     AuthenticationFailed,
     ContextWindowExceeded,
     ModelSafeguardRefusal,
@@ -460,7 +460,7 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
 
 
 def _terminal_summary_error(error: Exception) -> bool:
-    return isinstance(error, AIPolicyError) or (isinstance(error, ProviderError) and error.code == DLP_BLOCKED)
+    return isinstance(error, AIPolicyError) or (isinstance(error, ProviderError) and error.code in NOT_REROUTABLE_CODES)
 
 
 type _XmlBudget = Literal["each_chunk", "last_chunk", "none"]

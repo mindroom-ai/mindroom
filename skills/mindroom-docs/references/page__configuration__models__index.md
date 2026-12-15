@@ -433,6 +433,18 @@ When a named connection has a priced model, including a price inherited from an 
 Unpriced connections do not trigger budget substitution or require any changes to your existing budget fallback.
 Connection names select sign-ins, not data boundaries: configure only destinations authorized to receive that conversation.
 
+### Stop Codex before continuing on paid credits
+
+Set `extra_kwargs.require_included_usage: true` on every model alias for the named Codex connection you want to protect (a boolean, `false` by default).
+This requires a named user sign-in on the official endpoint and no model fallbacks; priced protected models cannot use budget substitution either.
+Leave `extra_kwargs.codex_home` unset on protected models: the guard uses the named sign-in from Connections, not a local Codex CLI login.
+Config reloads apply this setting to new replies; an in-flight reply keeps its original allowance setting.
+As with other provider option edits, changing this setting, even by adding an explicit `false`, can cause an AI tag allowlist to block the reply’s next request.
+MindRoom checks the selected login once before every send and stops if OpenAI reports no included usage or MindRoom cannot verify it, even when paid credits are available.
+The check supports personal plans and fixed-seat Business plans that report an included Codex allowance; unknown and usage-based plans are not treated as permission.
+If OpenAI reports additional limits, all must permit the request because MindRoom cannot reliably tell which applies to the chosen model.
+The check does not change billing or reserve usage: a single large request or simultaneous requests can cross the limit before usage is reported.
+
 ## Kimi Models with Kimi Code Login
 
 Use `provider: kimi` to call Kimi models through an authenticated local Kimi Code CLI session (Kimi Code subscription) instead of the billed Moonshot API.
@@ -623,11 +635,14 @@ A larger `num_ctx` needs more memory on the Ollama server.
 
 Use `provider: synthetic` to run normal MindRoom conversations without an API key or model server, for example for load testing.
 The model streams a repeatable random amount of Lorem Ipsum at a fixed rate, and when the agent has the `shell` tool it occasionally calls `run_shell_command` with `echo hi` before continuing.
+Use this standalone configuration for a separate test instance.
+To add the test agent to an existing configuration, keep `models.default` unchanged so it still powers thread summaries and room topics.
+Give the synthetic model a separate alias, such as `synthetic`, and set `agents.load_test.model` to that alias.
 The `extra_kwargs` values below are the defaults:
 
 ```yaml
 models:
-  synthetic:
+  default:
     provider: synthetic
     id: lorem-ipsum
     extra_kwargs:
@@ -642,13 +657,13 @@ agents:
   load_test:
     display_name: Load Test
     role: Generate synthetic traffic.
-    model: synthetic
+    model: default
     tools: [shell]
     rooms: [lobby]
 ```
 
 Tag `@load_test` in Lobby to receive a streamed synthetic reply.
-Set `tool_call_probability` to `1` to call the shell tool on every turn or `0` to disable tool calls.
+To exercise the shell tool, run the test agent in a [worker](https://docs.mindroom.chat/deployment/sandbox-proxy/) and set `tool_call_probability` to `1` for a tool call every turn or `0` for none.
 Set `chars_per_second` to `0` to stream without pacing delays for maximum throughput.
 Changing `seed` changes the response length, split point, and tool-call choice, which stay the same for a given conversation history.
 
@@ -738,7 +753,7 @@ A null, empty, or whitespace-only `base_url`, `project_id`, `region`, `location`
 | `groq` | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_headers`, `extra_query`, `frequency_penalty`, `logit_bias`, `logprobs`, `max_tokens`, `presence_penalty`, `request_params`, `seed`, `stop`, `temperature`, `timeout`, `top_logprobs`, `top_p`, `user` |
 | `cerebras` | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_body`, `extra_headers`, `extra_query`, `max_completion_tokens`, `parallel_tool_calls`, `repetition_penalty`, `request_params`, `strict_output`, `temperature`, `timeout`, `top_k`, `top_p` |
 | `openai` or `openrouter` with Responses | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_body`, `extra_headers`, `extra_query`, `include`, `max_output_tokens`, `max_tool_calls`, `metadata`, `organization`, `parallel_tool_calls`, `prompt_cache_options`, `prompt_cache_retention`, `reasoning`, `reasoning_effort`, `reasoning_summary`, `request_params`, `service_tier`, `store`, `strict_output`, `temperature`, `timeout`, `top_p`, `truncation`, `user`, `verbosity` |
-| `codex` | The Responses keys without `max_output_tokens` and `temperature`, which the Codex endpoint rejects, plus `auth_scope`, `codex_home`, `connection`, `default_instructions`, `prompt_cache_key`, and `session_id` |
+| `codex` | The Responses keys without `max_output_tokens` and `temperature`, which the Codex endpoint rejects, plus `auth_scope`, `codex_home`, `connection`, `default_instructions`, `prompt_cache_key`, `require_included_usage`, and `session_id` |
 | `anthropic` | `api_key`, `auth_token`, `base_url`, `betas`, `cache_system_prompt`, `client_params`, `context_management`, `default_headers`, `extended_cache_time`, `max_tokens`, `output_config`, `request_params`, `stop_sequences`, `temperature`, `thinking`, `timeout`, `top_k`, `top_p` |
 | `claude_code` | `api_key`, `cli_path`, `effort` |
 | `github_copilot` | `api_key`, `cli_path`, `reasoning_effort` |

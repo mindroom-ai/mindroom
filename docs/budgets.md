@@ -4,8 +4,9 @@ icon: lucide/wallet
 
 # Budgets
 
-Budgets cap how much each Matrix user can spend on AI replies per calendar month.
-A user at their cap keeps chatting, but replies that would use a priced model use a cheaper fallback model until the next month starts.
+Budgets set a monthly spending threshold for each Matrix user.
+At that threshold, replies that would use a priced model switch to the configured fallback instead of stopping.
+Choose a cheaper fallback to reduce spend, because MindRoom does not compare prices before switching.
 
 ## Setup
 

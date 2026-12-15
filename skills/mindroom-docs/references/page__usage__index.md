@@ -25,6 +25,12 @@ Cache tokens may already be included in input counts, depending on the provider.
 The tab waits automatically while a report is prepared.
 **Refresh** requests the latest report; completed reports can be up to one minute old.
 
+### Provider limits
+
+The **Provider limits** panel in **Usage** shows limits reported for configured provider accounts separately from the organization-wide usage report.
+Choose **Refresh limits** to update this panel without refreshing the report.
+Its seven-day token totals and cost estimates can be incomplete and are not a bill from the provider.
+
 ## Token Usage
 
 This section describes what every usage view counts.

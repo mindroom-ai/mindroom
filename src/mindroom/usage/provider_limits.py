@@ -18,8 +18,9 @@ from weakref import WeakKeyDictionary
 from mindroom.ai_policy import is_model_allowed
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.logging_config import get_logger
+from mindroom.model_defaults import CODEX_BASE_URL
 from mindroom.providers.key_checks import model_uses_probe_endpoint
-from mindroom.providers.openai.codex_auth import CODEX_BASE_URL, shared_codex_home
+from mindroom.providers.openai.codex_auth import shared_codex_home
 from mindroom.usage.limit_store import PassiveWindow, format_utc_iso, get_passive_windows
 from mindroom.usage.provider_accounts import AccountSpec, discover_accounts
 from mindroom.usage.provider_analytics import (
