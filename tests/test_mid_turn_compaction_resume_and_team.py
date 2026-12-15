@@ -41,7 +41,7 @@ from mindroom.llm.messages import Message, is_compaction_status_message
 from mindroom.llm.provider import TurnCompleted
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import MessageMetrics, TokenCounts
-from mindroom.loop_hooks import HookTurn, agent_loop_hooks
+from mindroom.loop_hooks import HookTurn, agent_loop_hooks, leader_loop_hooks
 from mindroom.media_inputs import MediaInputs
 from mindroom.providers import registry
 from mindroom.providers.anthropic.wire import format_claude_messages
@@ -1338,10 +1338,9 @@ async def test_saved_team_approval_preserves_the_delegation_notice_once(
         approval_rules=[ApprovalRuleConfig(match="touch", action="require_approval")],
         context_window=4_000,
     )
-    leader_hooks = team_envelope.leader_loop_hooks
 
     def with_job_notice(built: BuiltTeam, turn: HookTurn) -> LoopHooks:
-        hooks = leader_hooks(built, turn)
+        hooks = leader_loop_hooks(built, turn)
 
         async def append_notice(_messages: list[Message], results: Sequence[Message]) -> None:
             # Inject the acknowledged update at the same boundary as the job notice hook.
