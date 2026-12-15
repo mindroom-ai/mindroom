@@ -396,8 +396,11 @@ async def maybe_rebuild_tag_vocabulary(
             if cooling_down:
                 return None
 
-            if snapshot is not None:
-                # Rebuild only from a single snapshot containing both tags and their governing policy.
+            # A full-state fallback already includes both tags and their governing policy.
+            if (
+                event_types == AUTHORIZATION_STATE_TYPES
+                and getattr(response, "is_strict_filtered_state", False) is True
+            ):
                 public_state = await _read_public_room_state(
                     client,
                     room_id,

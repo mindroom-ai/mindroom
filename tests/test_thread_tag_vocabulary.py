@@ -14,6 +14,7 @@ import pytest
 
 from mindroom import thread_tag_vocabulary
 from mindroom.config.main import Config
+from mindroom.matrix.client_session import _RoomStateResponse
 from mindroom.matrix_filtered_state import AUTHORIZATION_STATE_TYPES
 from mindroom.thread_tag_vocabulary import (
     _MAX_TRACKED_ROOM_SCOPES,
@@ -607,7 +608,7 @@ async def test_public_vocabulary_counts_tags_only_under_the_current_policy(
             "event_id": event_id,
             "sender": "@owner:localhost",
             "type": "m.room.message",
-            "origin_server_ts": 20 if event_id == "$old" else 35,
+            "origin_server_ts": 20 if event_id == "$old" else 55,
             "content": {"msgtype": "m.text", "body": "root"},
         },
     )
@@ -629,14 +630,17 @@ async def test_public_vocabulary_counts_tags_only_under_the_current_policy(
     assert client.room_get_state.await_count == 2
     client.room_get_event.assert_not_awaited()
 
-    # A different eligible policy requires a same-day rebuild, not use of the old snapshot.
+    # Rebuild under a different eligible policy using the full state already read.
+    client.room_get_state.reset_mock()
     policy["event_id"] = "$other-policy"
     policy["origin_server_ts"] = 45
+    state.append({**_tag_state_event("$new", "after-change"), "origin_server_ts": 50})
     rebuilt = await maybe_rebuild_tag_vocabulary(client, _ROOM_A, config, paths, now=now, return_verified=True)
     assert rebuilt is not None
     assert rebuilt.policy_event_id == "$other-policy"
-    assert rebuilt.tags == ()
+    assert rebuilt.tags == (_TagUsage("after-change", 1),)
     assert rebuilt == _load_tag_vocabulary_snapshot(paths, _ROOM_A)
+    client.room_get_state.assert_awaited_once_with(_ROOM_A)
 
 
 @pytest.mark.asyncio
@@ -672,7 +676,9 @@ async def test_vocabulary_scopes_warm_reads_and_verifies_the_rebuild_snapshot(
                 "origin_server_ts": 50,
                 "content": {"history_visibility": rebuild_visibility},
             }
-        return nio.RoomGetStateResponse(events=events, room_id=room_id)
+        filtered = _RoomStateResponse(events=events, room_id=room_id)
+        filtered.is_strict_filtered_state = True
+        return filtered
 
     monkeypatch.setattr(type(client), "room_get_filtered_state", read_filtered, raising=False)
     client.room_get_event.return_value = nio.RoomGetEventResponse.from_dict(
