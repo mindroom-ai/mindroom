@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 import sys
 import tempfile
+import threading
 from contextlib import suppress
 from copy import deepcopy
 from dataclasses import replace
 from datetime import date
+from itertools import accumulate
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -21,6 +24,7 @@ import pytest
 import yaml
 from structlog.testing import capture_logs
 
+import mindroom.orchestration.plugin_watch as plugin_watch_module
 import mindroom.orchestrator as orchestrator_module
 import mindroom.tool_system.plugin_imports as plugin_module
 from mindroom.ai_policy import AIPolicyError, is_mem0_extraction_allowed
@@ -52,19 +56,25 @@ from mindroom.orchestration.config_updates import (
 )
 from mindroom.orchestration.entity_fleet import EntityStartResults
 from mindroom.orchestration.plugin_watch import (
+    WATCH_DEFERRED_RELOAD_BACKOFF_SECONDS,
+    PluginReloadDeferredError,
     _collect_plugin_root_changes,
     _drop_unconfigured_plugin_root_snapshots,
     watch_plugins_task,
 )
 from mindroom.orchestration.runtime import log_startup_phase_finished, log_startup_phase_started
+from mindroom.orchestration.script_runtime import ScriptReloadBlockedError
 from mindroom.orchestrator import _MultiAgentOrchestrator, _watch_skills_task
 from mindroom.personal_agents import _append_personal_agent_roster_entry
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.response_sources import Owned, ResponseSources, SourceFate
 from mindroom.runtime_shutdown import CONFIG_RELOAD_SHUTDOWN, ENTITY_REMOVED_SHUTDOWN, SYNC_RESTART_SHUTDOWN
+from mindroom.script_runs.models import ScriptRunRecord, ScriptRunState
+from mindroom.script_runs.reasons import PLUGIN_TOOLS_CHANGED
 from mindroom.startup_errors import PermanentStartupError
 from mindroom.tool_system.plugins import PluginGeneration, PluginReloadResult, config_plugins, dispose_plugins
+from mindroom.workflow_runs.models import WorkflowRunState
 from tests.bot_helpers import make_test_agent_bot
 from tests.runtime_fakes import ready_runtime
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
@@ -82,6 +92,7 @@ from tests.support.turn_mocks import install_send_response_mock
 from tests.test_personal_agents_config import BASE as PERSONAL_AGENTS_BASE
 from tests.test_personal_agents_config import _entry as personal_agent_entry
 from tests.test_plugins import _write_import_task_plugin
+from tests.workflow_helpers import set_run, workflow_stack
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable
@@ -375,7 +386,7 @@ async def test_plugin_watcher_debounces_changes_and_ignores_unconfigured_roots(
     reload_calls: list[tuple[str, tuple[Path, ...]]] = []
     reload_seen = asyncio.Event()
 
-    async def record_reload(*, source: str, changed_paths: tuple[Path, ...] = (), **_: int) -> PluginReloadResult:
+    async def record_reload(*, source: str, changed_paths: tuple[Path, ...] = (), **_: object) -> PluginReloadResult:
         reload_calls.append((source, changed_paths))
         reload_seen.set()
         return PluginReloadResult((), 0)
@@ -403,40 +414,6 @@ async def test_plugin_watcher_debounces_changes_and_ignores_unconfigured_roots(
     assert (plugin_root / "hooks.py") in changed_paths
     assert (plugin_root / "helper.py") in changed_paths
     assert all(path.is_relative_to(plugin_root) for path in changed_paths)
-
-
-@pytest.mark.asyncio
-async def test_plugin_watcher_idles_until_cancelled_once_shutdown_begins(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """A watcher that returned at shutdown would be restarted with a warning, so it idles until cancelled."""
-    monkeypatch.setattr("mindroom.file_watcher.WATCH_SCAN_INTERVAL_SECONDS", 0.01)
-    monkeypatch.setattr("mindroom.file_watcher.WATCH_TREE_DEBOUNCE_SECONDS", 0.01)
-    plugin_root = tmp_path / "plugins" / "demo"
-    plugin_root.mkdir(parents=True)
-    (plugin_root / "mindroom.plugin.json").write_text(
-        '{"name": "demo", "hooks_module": "hooks.py", "skills": []}',
-        encoding="utf-8",
-    )
-    (plugin_root / "hooks.py").write_text("VALUE = 1\n", encoding="utf-8")
-    config = _runtime_bound_config(Config(plugins=["./plugins/demo"]), tmp_path)
-    orchestrator = _MultiAgentOrchestrator(runtime_paths_for(config), config=config)
-    orchestrator.running = True
-    orchestrator.reload_plugins_now = AsyncMock()
-    watcher_task = asyncio.create_task(watch_plugins_task(orchestrator))
-    try:
-        await asyncio.sleep(0.05)
-        orchestrator.running = False
-        (plugin_root / "hooks.py").write_text("VALUE = 2\n", encoding="utf-8")
-        await asyncio.sleep(0.1)
-        assert not watcher_task.done()
-    finally:
-        watcher_task.cancel()
-        with suppress(asyncio.CancelledError):
-            await watcher_task
-
-    orchestrator.reload_plugins_now.assert_not_awaited()
 
 
 def test_plugin_watcher_drops_unconfigured_root_snapshots(tmp_path: Path) -> None:
@@ -479,7 +456,7 @@ async def test_plugin_watcher_tracks_configured_absolute_root_outside_config_dir
     reload_calls: list[tuple[str, tuple[Path, ...]]] = []
     reload_seen = asyncio.Event()
 
-    async def record_reload(*, source: str, changed_paths: tuple[Path, ...] = (), **_: int) -> PluginReloadResult:
+    async def record_reload(*, source: str, changed_paths: tuple[Path, ...] = (), **_: object) -> PluginReloadResult:
         reload_calls.append((source, changed_paths))
         reload_seen.set()
         return PluginReloadResult((), 0)
@@ -526,7 +503,7 @@ async def test_plugin_watcher_catches_first_save_after_startup(
     reload_calls: list[tuple[str, tuple[Path, ...]]] = []
     reload_seen = asyncio.Event()
 
-    async def record_reload(*, source: str, changed_paths: tuple[Path, ...] = (), **_: int) -> PluginReloadResult:
+    async def record_reload(*, source: str, changed_paths: tuple[Path, ...] = (), **_: object) -> PluginReloadResult:
         reload_calls.append((source, changed_paths))
         reload_seen.set()
         return PluginReloadResult((), 0)
@@ -579,7 +556,7 @@ async def test_plugin_watcher_catches_first_save_after_config_switch(
     reload_calls: list[tuple[str, tuple[Path, ...]]] = []
     reload_seen = asyncio.Event()
 
-    async def record_reload(*, source: str, changed_paths: tuple[Path, ...] = (), **_: int) -> PluginReloadResult:
+    async def record_reload(*, source: str, changed_paths: tuple[Path, ...] = (), **_: object) -> PluginReloadResult:
         reload_calls.append((source, changed_paths))
         reload_seen.set()
         return PluginReloadResult((), 0)
@@ -637,7 +614,7 @@ async def test_plugin_watcher_does_not_reload_on_config_switch_without_plugin_ed
 
     reload_calls: list[tuple[str, tuple[Path, ...]]] = []
 
-    async def record_reload(*, source: str, changed_paths: tuple[Path, ...] = (), **_: int) -> PluginReloadResult:
+    async def record_reload(*, source: str, changed_paths: tuple[Path, ...] = (), **_: object) -> PluginReloadResult:
         reload_calls.append((source, changed_paths))
         return PluginReloadResult((), 0)
 
@@ -681,7 +658,7 @@ async def test_plugin_watcher_ignores_cache_artifacts_created_during_reload(
     reload_calls: list[tuple[str, tuple[Path, ...]]] = []
     reload_seen = asyncio.Event()
 
-    async def record_reload(*, source: str, changed_paths: tuple[Path, ...] = (), **_: int) -> PluginReloadResult:
+    async def record_reload(*, source: str, changed_paths: tuple[Path, ...] = (), **_: object) -> PluginReloadResult:
         reload_calls.append((source, changed_paths))
         if len(reload_calls) == 1:
             pycache_dir = plugin_root / "__pycache__"
@@ -775,7 +752,8 @@ async def test_manual_plugin_reload_interrupts_scripts_before_plugin_publication
     orchestrator.running = True
     order: list[str] = []
 
-    async def interrupt_for_plugin_reload(_runtime: object) -> None:
+    async def interrupt_for_plugin_reload(_runtime: object, *, only_if_idle: bool = False) -> None:
+        assert not only_if_idle
         order.append("scripts")
 
     async def finish_reload(_runtime: object) -> None:
@@ -803,16 +781,398 @@ async def test_manual_plugin_reload_interrupts_scripts_before_plugin_publication
     assert order == ["scripts", "plugins", "complete"]
 
 
-def _plugin_watcher_race_runtime(tmp_path: Path) -> tuple[_MultiAgentOrchestrator, Config, Path, Path]:
+def _plugin_watcher_race_runtime(
+    tmp_path: Path,
+    *,
+    runtime_paths: RuntimePaths | None = None,
+) -> tuple[_MultiAgentOrchestrator, Config, Path, Path]:
     plugin_root = tmp_path / "plugin"
     plugin_root.mkdir()
     (plugin_root / "mindroom.plugin.json").write_text('{"name":"demo","skills":[]}', encoding="utf-8")
     hooks_path = plugin_root / "hooks.py"
     hooks_path.write_text("VALUE = 1\n", encoding="utf-8")
-    config = _runtime_bound_config(Config(plugins=[str(plugin_root)]), tmp_path)
+    config = bind_runtime_paths(Config(plugins=[str(plugin_root)]), runtime_paths or test_runtime_paths(tmp_path))
     orchestrator = _MultiAgentOrchestrator(runtime_paths_for(config), config=config)
     orchestrator.running = True
     return orchestrator, config, plugin_root, hooks_path
+
+
+async def _watch_plugin_ticks(
+    monkeypatch: pytest.MonkeyPatch,
+    orchestrator: _MultiAgentOrchestrator,
+    *,
+    ticks: int,
+    on_tick: Callable[[int], object],
+) -> None:
+    """Drive real scans against a virtual polling clock without changing other asyncio users."""
+    now = 0
+
+    async def tick(_delay: float) -> None:
+        nonlocal now
+        now += 1
+        if now > ticks:
+            raise asyncio.CancelledError
+        result = on_tick(now)
+        if inspect.isawaitable(result):
+            await result
+
+    monkeypatch.setattr(
+        plugin_watch_module,
+        "asyncio",
+        SimpleNamespace(
+            sleep=tick,
+            get_running_loop=lambda: SimpleNamespace(time=lambda: now),
+            to_thread=asyncio.to_thread,
+        ),
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await watch_plugins_task(orchestrator, shutdown_requested=orchestrator.shutdown_requested)
+
+
+@pytest.mark.asyncio
+async def test_plugin_watcher_leaves_recovered_workflow_running_until_it_finishes(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """One edit may revoke an attempt, but its retries must not exhaust the recovering workflow's idle resumes."""
+    with workflow_stack(tmp_path, extra_tools=("workflow",)) as stack:
+        orchestrator, _, plugin_root, _ = _plugin_watcher_race_runtime(
+            tmp_path,
+            runtime_paths=stack.context.runtime_paths,
+        )
+        runtime = orchestrator.script_runtime
+        cleanup = AsyncMock(side_effect=TimeoutError)
+        monkeypatch.setattr(type(runtime), "_interrupt_durably_revoked_runs", cleanup)
+        run = await stack.start("def main(args):\n    return 'done'\n")
+        set_run(stack.store, run.run_id, idle_resumes=4)
+        first_attempt = stack.attempt.run_id
+        retry_ticks = [int(tick) for tick in accumulate(WATCH_DEFERRED_RELOAD_BACKOFF_SECONDS, initial=2)]
+
+        async def advance_workflow(tick: int) -> None:
+            if tick == 1:
+                write_hook_plugin(plugin_root, "demo", [_audit])
+            if tick == 3:
+                assert not runtime._reload_launch_fence_started
+                assert stack.attempt.cancel_requested_at is not None
+                assert stack.attempt.cancellation_reason == PLUGIN_TOOLS_CHANGED
+                await stack.scripts.end(first_attempt, ScriptRunState.INTERRUPTED, reason=PLUGIN_TOOLS_CHANGED)
+                # Run recover_runs on the durable workflow and attempt rows.
+                assert await stack.maintain() == [run.run_id]
+                assert stack.attempt.run_id != first_attempt
+            if tick - 1 in retry_ticks[1:-1]:
+                assert _live_hook_plugins(orchestrator) == []
+                assert stack.attempt.cancel_requested_at is None
+                assert stack.attempt.state is ScriptRunState.RUNNING
+                assert stack.store.get_run(run.run_id).idle_resumes == 5
+                assert runtime.manager._startup_reconciliation_owners == 0
+            if tick == retry_ticks[-1]:
+                await stack.finish_attempt(result="done")
+
+        try:
+            await _watch_plugin_ticks(monkeypatch, orchestrator, ticks=retry_ticks[-1], on_tick=advance_workflow)
+            assert stack.store.get_run(run.run_id).state is WorkflowRunState.COMPLETED
+            assert [
+                attempt.run_id
+                for attempt in runtime.store.list_runs()
+                if attempt.cancellation_reason == PLUGIN_TOOLS_CHANGED
+            ] == [
+                first_attempt,
+            ]
+            assert _live_hook_plugins(orchestrator) == ["demo"]
+        finally:
+            await stack.engine.close()
+
+
+@pytest.mark.asyncio
+async def test_passive_plugin_reload_finishes_revoked_cleanup_and_publishes(tmp_path: Path) -> None:
+    """Old revocations can finish without ordering any new interruptions."""
+    with workflow_stack(tmp_path, extra_tools=("workflow",)) as stack:
+        orchestrator, _, plugin_root, _ = _plugin_watcher_race_runtime(
+            tmp_path,
+            runtime_paths=stack.context.runtime_paths,
+        )
+        runtime = orchestrator.script_runtime
+        await stack.start("def main(args):\n    return 'done'\n")
+        old = stack.attempt.run_id
+        runtime.store.request_cancel(old, reason=PLUGIN_TOOLS_CHANGED)
+        write_hook_plugin(plugin_root, "demo", [_audit])
+
+        async def finalize(*, run_id: str, broker_revoked: bool) -> ScriptRunRecord:
+            assert broker_revoked
+            assert not runtime._reload_launch_fence_started
+            return await stack.scripts.end(run_id, ScriptRunState.INTERRUPTED, reason=PLUGIN_TOOLS_CHANGED)
+
+        try:
+            with (
+                patch.object(type(runtime.manager), "revoke", side_effect=stack.scripts.revoke),
+                patch.object(type(runtime.manager), "reconcile_revoked_process", new=AsyncMock()),
+                patch.object(type(runtime.manager), "reconcile_durable", side_effect=finalize) as reconcile,
+                patch.object(type(runtime), "_interrupt_runs") as interrupt,
+            ):
+                await orchestrator.reload_plugins_now(source="watcher", expected_revision=0, only_if_idle=True)
+            reconcile.assert_awaited_once_with(run_id=old, broker_revoked=True)
+            interrupt.assert_not_called()
+            assert runtime.store.get_run(old).state is ScriptRunState.INTERRUPTED
+            assert _live_hook_plugins(orchestrator) == ["demo"]
+            assert not runtime._reload_launch_fence_started
+        finally:
+            await stack.engine.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stall_before_pass", [True, False], ids=["fenced-baseline", "progress-check"])
+async def test_plugin_watcher_defers_when_a_fenced_run_snapshot_stalls(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    stall_before_pass: bool,
+) -> None:
+    """A hung store read must not strand either admission gate or prevent watcher backoff."""
+    orchestrator, _, _, hooks = _plugin_watcher_race_runtime(tmp_path)
+    runtime = orchestrator.script_runtime
+    runtime.pass_timeout_seconds = 0.5
+    runtime.bind_api("http://primary.test")
+    runtime.broker.open_call_admission()
+    run = MagicMock(spec=ScriptRunRecord, cancel_requested_at=None)
+    release_read = threading.Event()
+    fenced_reads = 0
+    stall_at = 1 if stall_before_pass else 3  # baseline, pass's final check, then progress check
+
+    def list_runs(*, include_finished: bool) -> list[ScriptRunRecord]:
+        nonlocal fenced_reads
+        assert not include_finished
+        if runtime._reload_launch_fence_started:
+            fenced_reads += 1
+            if fenced_reads >= stall_at:
+                release_read.wait()
+        return [run]
+
+    monkeypatch.setattr(runtime.store, "list_runs", list_runs)
+    monkeypatch.setattr(type(runtime), "_interrupt_runs", AsyncMock())
+    try:
+        with capture_logs() as logs:
+            async with asyncio.timeout(5.0):
+                await _watch_plugin_ticks(
+                    monkeypatch,
+                    orchestrator,
+                    ticks=2,
+                    on_tick=lambda tick: hooks.write_text("VALUE = 2\n", encoding="utf-8") if tick == 1 else None,
+                )
+
+        assert fenced_reads == stall_at
+        assert runtime.manager._startup_reconciliation_owners == 0
+        assert runtime.broker._call_admission_open.is_set()
+        assert not orchestrator._config_update_lock.locked()
+        blocked_message = (
+            "Background script reload did not durably revoke every active run before the reload deadline."
+            if stall_before_pass
+            else "Plugin reload did not interrupt every active background script."
+        )
+        assert [(log["retry_in_seconds"], log["error"]) for log in logs if "retry_in_seconds" in log] == [
+            (WATCH_DEFERRED_RELOAD_BACKOFF_SECONDS[0], blocked_message),
+        ]
+    finally:
+        release_read.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edit_during_backoff", [False, True])
+async def test_plugin_watcher_caps_backoff_and_retries_passively_until_idle(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    edit_during_backoff: bool,
+) -> None:
+    """Keep trying once a minute without warning spam, and let a fresh edit reset backoff."""
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_TREE_DEBOUNCE_SECONDS", 2.0)
+    orchestrator, _, root, hooks = _plugin_watcher_race_runtime(tmp_path)
+    helper = root / "helper.py"
+    now = 0
+    attempt_ticks: list[int] = []
+    backoff = (10.0, 30.0, 60.0, 60.0, 60.0)
+    retry_ticks = [int(tick) for tick in accumulate(backoff, initial=6 if edit_during_backoff else 3)]
+
+    def edit(tick: int) -> None:
+        nonlocal now
+        now = tick
+        if tick == 1:
+            hooks.write_text("VALUE = 2\n", encoding="utf-8")
+        if edit_during_backoff and tick == 4:
+            helper.touch()
+
+    interrupt = orchestrator.script_runtime.interrupt_for_plugin_reload
+
+    async def defer_until_idle(*, only_if_idle: bool = False) -> None:
+        attempt_ticks.append(now)
+        if now < retry_ticks[-1]:
+            msg = "Script is still running"
+            raise ScriptReloadBlockedError(msg)
+        await interrupt(only_if_idle=only_if_idle)
+
+    reload = AsyncMock(wraps=orchestrator.reload_plugins_now)
+    orchestrator.reload_plugins_now = reload
+    monkeypatch.setattr(
+        type(orchestrator.script_runtime),
+        "interrupt_for_plugin_reload",
+        AsyncMock(side_effect=defer_until_idle),
+    )
+    paths = tuple(sorted((hooks, helper))) if edit_during_backoff else (hooks,)
+    with capture_logs() as logs:
+        await _watch_plugin_ticks(monkeypatch, orchestrator, ticks=retry_ticks[-1] + 61, on_tick=edit)
+
+    assert attempt_ticks == [*([3] if edit_during_backoff else []), *retry_ticks]
+    assert [(call.kwargs["changed_paths"], call.kwargs["only_if_idle"]) for call in reload.await_args_list] == [
+        *([((hooks,), False)] if edit_during_backoff else []),
+        (paths, False),
+        *((paths, True) for _ in backoff),
+    ]
+    assert [(log["log_level"], log["retry_in_seconds"]) for log in logs if "retry_in_seconds" in log] == [
+        *([("warning", 10.0)] if edit_during_backoff else []),
+        ("warning", 10.0),
+        ("warning", 30.0),
+        ("warning", 60.0),
+        ("debug", 60.0),
+        ("debug", 60.0),
+    ]
+    assert orchestrator.plugin_watch.revision == 1
+
+
+@pytest.mark.asyncio
+async def test_plugin_watcher_preserves_deferred_retries_after_scan_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A failed poll during backoff must not advance the next attempt or reset backoff."""
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_TREE_DEBOUNCE_SECONDS", 2.0)
+    orchestrator, _, _, hooks = _plugin_watcher_race_runtime(tmp_path)
+    expected = [int(tick) for tick in accumulate(WATCH_DEFERRED_RELOAD_BACKOFF_SECONDS, initial=3)]
+    fail_at = {tick + 1 for tick in expected[:-1]}
+    now = 0
+    attempts: list[int] = []
+
+    def on_tick(tick: int) -> None:
+        nonlocal now
+        now = tick
+        if tick == 1:
+            hooks.write_text("VALUE = 2\n", encoding="utf-8")
+
+    async def collect(roots: tuple[Path, ...], snapshots: dict[Path, dict[Path, int]]) -> set[Path]:
+        if now in fail_at:
+            msg = "Transient scan error"
+            raise OSError(msg)
+        return await _collect_plugin_root_changes(roots, snapshots)
+
+    async def defer(**_: object) -> None:
+        attempts.append(now)
+        msg = "Script is still stopping"
+        raise PluginReloadDeferredError(msg)
+
+    monkeypatch.setattr(plugin_watch_module, "_collect_plugin_root_changes", collect)
+    orchestrator.reload_plugins_now = AsyncMock(side_effect=defer)
+    with capture_logs() as logs:
+        await _watch_plugin_ticks(monkeypatch, orchestrator, ticks=expected[-1] + 59, on_tick=on_tick)
+
+    assert attempts == expected
+    scan_error_event = "Exception during plugin watcher callback - continuing to watch"
+    assert sum(log["event"] == scan_error_event for log in logs) == len(fail_at)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("publish_during_attempt", [False, True])
+async def test_plugin_watcher_discards_deferred_reload_on_revision_change(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    publish_during_attempt: bool,
+) -> None:
+    """Another publication consumes the edit, whether it races the attempt or its backoff."""
+    orchestrator, config, _, hooks = _plugin_watcher_race_runtime(tmp_path)
+
+    def publish() -> None:
+        orchestrator.plugin_watch.replace_snapshots(*orchestrator.plugin_watch.capture(config))
+
+    def edit(tick: int) -> None:
+        if tick == 1:
+            hooks.write_text("VALUE = 2\n", encoding="utf-8")
+        if tick == 3 and not publish_during_attempt:
+            publish()
+
+    async def defer(**_: object) -> None:
+        if publish_during_attempt:
+            publish()
+        msg = "Script is still stopping"
+        raise PluginReloadDeferredError(msg)
+
+    reload = AsyncMock(side_effect=defer)
+    orchestrator.reload_plugins_now = reload
+    with capture_logs() as logs:
+        await _watch_plugin_ticks(monkeypatch, orchestrator, ticks=20, on_tick=edit)
+
+    reload.assert_awaited_once_with(source="watcher", changed_paths=(hooks,), expected_revision=0, only_if_idle=False)
+    assert len([log for log in logs if "retry_in_seconds" in log]) == int(not publish_during_attempt)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stage", "error"),
+    [
+        ("capture", OSError("snapshot failed")),
+        ("capture", asyncio.CancelledError()),
+        ("prepare", SyntaxError("invalid syntax")),
+        ("prepare", ImportError("invalid import")),
+        ("prepare", ScriptReloadBlockedError("not from the script interruption boundary")),
+    ],
+)
+async def test_plugin_reload_failures_after_interruption_release_the_fence_without_deferring(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    stage: str,
+    error: BaseException,
+) -> None:
+    """Snapshot and source failures are untranslated and cannot leak the fence or schedule a retry."""
+    orchestrator, _, root, _ = _plugin_watcher_race_runtime(tmp_path)
+    runtime = orchestrator.script_runtime
+
+    def fail(*_: object) -> None:
+        assert runtime._reload_launch_fence_started
+        raise error
+
+    target = (
+        patch.object(type(orchestrator.plugin_watch), "capture", side_effect=fail)
+        if stage == "capture"
+        else patch("mindroom.orchestrator.prepare_plugins", side_effect=fail)
+    )
+    with target as failing_call:
+        with pytest.raises(type(error)) as raised:
+            await orchestrator.reload_plugins_now(source="command")
+        assert raised.value is error
+        assert not runtime._reload_launch_fence_started
+
+        if not isinstance(error, asyncio.CancelledError):
+            failing_call.reset_mock()
+            await _watch_plugin_ticks(
+                monkeypatch,
+                orchestrator,
+                ticks=20,
+                on_tick=lambda tick: (root / "new.py").touch() if tick == 1 else None,
+            )
+            failing_call.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_plugin_reload_translates_only_the_script_interruption_block(tmp_path: Path) -> None:
+    """A blocked script drain is retryable and doesn't get as far as taking a plugin snapshot."""
+    orchestrator, _, _, _ = _plugin_watcher_race_runtime(tmp_path)
+    blocked = ScriptReloadBlockedError("Script is still stopping")
+    with (
+        patch.object(type(orchestrator.script_runtime), "interrupt_for_plugin_reload", side_effect=blocked),
+        patch.object(type(orchestrator.plugin_watch), "capture") as capture,
+        pytest.raises(PluginReloadDeferredError, match=str(blocked)) as raised,
+    ):
+        await orchestrator.reload_plugins_now(source="command")
+
+    assert raised.value.__cause__ is blocked
+    capture.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -903,6 +1263,172 @@ async def test_watcher_reload_drops_stale_revision_after_waiting_for_config_lock
     assert await task is None
 
 
+@pytest.mark.asyncio
+async def test_plugin_watcher_idles_until_cancelled_once_shutdown_begins(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A watcher that returned at shutdown would be restarted with a warning, so it idles until cancelled."""
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_SCAN_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_TREE_DEBOUNCE_SECONDS", 0.01)
+    plugin_root = tmp_path / "plugins" / "demo"
+    plugin_root.mkdir(parents=True)
+    (plugin_root / "mindroom.plugin.json").write_text(
+        '{"name": "demo", "hooks_module": "hooks.py", "skills": []}',
+        encoding="utf-8",
+    )
+    (plugin_root / "hooks.py").write_text("VALUE = 1\n", encoding="utf-8")
+    config = _runtime_bound_config(Config(plugins=["./plugins/demo"]), tmp_path)
+    orchestrator = _MultiAgentOrchestrator(runtime_paths_for(config), config=config)
+    orchestrator.running = True
+    orchestrator.reload_plugins_now = AsyncMock()
+    watcher_task = asyncio.create_task(watch_plugins_task(orchestrator))
+    try:
+        await asyncio.sleep(0.05)
+        orchestrator.running = False
+        (plugin_root / "hooks.py").write_text("VALUE = 2\n", encoding="utf-8")
+        await asyncio.sleep(0.1)
+        assert not watcher_task.done()
+    finally:
+        watcher_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await watcher_task
+
+    orchestrator.reload_plugins_now.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shutdown_during_scan", [False, True])
+async def test_plugin_watcher_idles_after_shutdown_request_during_api_drain(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    shutdown_during_scan: bool,
+) -> None:
+    """Shutdown clears a deferred edit before the runtime stops, without ending the supervised watcher."""
+    orchestrator, _, _, hooks = _plugin_watcher_race_runtime(tmp_path)
+    shutdown_requested = orchestrator.shutdown_requested = asyncio.Event()
+    reload = AsyncMock(wraps=orchestrator.reload_plugins_now)
+    orchestrator.reload_plugins_now = reload
+    retry_at = int(2 + WATCH_DEFERRED_RELOAD_BACKOFF_SECONDS[0])
+    now = 0
+    scans: list[int] = []
+
+    def on_tick(tick: int) -> None:
+        nonlocal now
+        now = tick
+        if tick == 1:
+            hooks.write_text("VALUE = 2\n", encoding="utf-8")
+        if tick == retry_at and not shutdown_during_scan:
+            shutdown_requested.set()
+
+    async def collect(roots: tuple[Path, ...], snapshots: dict[Path, dict[Path, int]]) -> set[Path]:
+        scans.append(now)
+        changes = await _collect_plugin_root_changes(roots, snapshots)
+        if now == retry_at:
+            assert shutdown_during_scan
+            shutdown_requested.set()
+        return changes
+
+    monkeypatch.setattr(plugin_watch_module, "_collect_plugin_root_changes", collect)
+    with (
+        patch.object(
+            type(orchestrator.script_runtime),
+            "interrupt_for_plugin_reload",
+            side_effect=ScriptReloadBlockedError,
+        ) as interrupt,
+        patch.object(orchestrator, "_prepare_serving_plugins") as prepare,
+        patch("mindroom.orchestrator.publish_plugins") as publish,
+    ):
+        await _watch_plugin_ticks(monkeypatch, orchestrator, ticks=retry_at + 61, on_tick=on_tick)
+
+    assert orchestrator.running
+    assert shutdown_requested.is_set()
+    assert scans == list(range(1, retry_at + int(shutdown_during_scan)))
+    reload.assert_awaited_once()
+    interrupt.assert_awaited_once_with(only_if_idle=False)
+    prepare.assert_not_called()
+    publish.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_watcher_reload_queued_at_shutdown_does_not_interrupt_scripts(tmp_path: Path) -> None:
+    """The config lock can outlast admission: neither queued nor new reloads may start after the signal."""
+    orchestrator, _, _, _ = _plugin_watcher_race_runtime(tmp_path)
+    shutdown_requested = orchestrator.shutdown_requested = asyncio.Event()
+    with (
+        patch.object(type(orchestrator.script_runtime), "interrupt_for_plugin_reload") as interrupt,
+        patch("mindroom.orchestrator.publish_plugins") as publish,
+    ):
+        async with orchestrator._config_update_lock:
+            queued = asyncio.create_task(
+                orchestrator.reload_plugins_now(source="watcher", expected_revision=0, only_if_idle=True),
+            )
+            await asyncio.sleep(0)
+            assert not queued.done()
+            shutdown_requested.set()
+            # These requests must not wait for the lock at all.
+            async with asyncio.timeout(1):
+                assert await orchestrator.reload_plugins_now(source="watcher", expected_revision=0) is None
+                with pytest.raises(RuntimeError, match="Plugin reload unavailable during shutdown"):
+                    await orchestrator.reload_plugins_now(source="command")
+        assert await queued is None
+
+    assert orchestrator.running
+    interrupt.assert_not_called()
+    publish.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_staging", [False, True], ids=["interruption", "staging"])
+@pytest.mark.parametrize("watcher", [False, True], ids=["command", "watcher"])
+async def test_shutdown_during_plugin_reload_releases_fence_without_publishing(
+    tmp_path: Path,
+    *,
+    during_staging: bool,
+    watcher: bool,
+) -> None:
+    """An admitted reload must release its fence and discard any candidate rather than publish on shutdown."""
+    orchestrator, _, _, _ = _plugin_watcher_race_runtime(tmp_path)
+    shutdown_requested = orchestrator.shutdown_requested = asyncio.Event()
+    runtime = orchestrator.script_runtime
+    interrupt = runtime.interrupt_for_plugin_reload
+    prepare = orchestrator._prepare_serving_plugins
+
+    async def fence(*, only_if_idle: bool = False) -> None:
+        await interrupt(only_if_idle=only_if_idle)
+        if not during_staging:
+            shutdown_requested.set()
+
+    async def stage(
+        config: Config,
+        watch: orchestrator_module._PluginWatchCapture,
+    ) -> orchestrator_module._StagedPlugins:
+        assert runtime._reload_launch_fence_started
+        staged = await prepare(config, watch)
+        shutdown_requested.set()
+        return staged
+
+    with (
+        patch.object(type(runtime), "interrupt_for_plugin_reload", side_effect=fence),
+        patch.object(orchestrator, "_prepare_serving_plugins", side_effect=stage) as staging,
+        patch("mindroom.orchestrator.dispose_plugins", wraps=dispose_plugins) as dispose,
+        patch("mindroom.orchestrator.publish_plugins") as publish,
+    ):
+        if watcher:
+            assert (
+                await orchestrator.reload_plugins_now(source="watcher", expected_revision=0, only_if_idle=True) is None
+            )
+        else:
+            with pytest.raises(RuntimeError, match="Plugin reload unavailable during shutdown"):
+                await orchestrator.reload_plugins_now(source="command")
+
+    assert staging.await_count == dispose.call_count == int(during_staging)
+    publish.assert_not_called()
+    assert orchestrator.plugin_watch.revision == 0
+    assert not runtime._reload_launch_fence_started
+
+
 def test_plugin_tree_snapshot_ignores_git_metadata(tmp_path: Path) -> None:
     """Plugin tree snapshots should ignore Git metadata files inside watched repos."""
     plugin_root = tmp_path / "plugins" / "demo"
@@ -974,7 +1500,7 @@ async def test_plugin_watcher_does_not_retry_failed_reload_without_new_change(
     second_reload_seen = asyncio.Event()
     error_message = "broken plugin"
 
-    async def record_reload(*, source: str, changed_paths: tuple[Path, ...] = (), **_: int) -> PluginReloadResult:
+    async def record_reload(*, source: str, changed_paths: tuple[Path, ...] = (), **_: object) -> PluginReloadResult:
         reload_calls.append((source, changed_paths))
         if len(reload_calls) == 1:
             first_reload_seen.set()
@@ -1544,6 +2070,33 @@ async def test_initialize_binds_nothing_when_entity_account_preparation_fails(tm
 
     assert orchestrator._open_journal is None
     assert orchestrator.agent_bots == {}
+
+
+@pytest.mark.asyncio
+async def test_initialize_can_finish_after_shutdown_is_requested(tmp_path: Path) -> None:
+    """The shutdown signal closes reload admission without failing already-running initialization."""
+    write_hook_plugin(tmp_path / "plugin", "demo", [_audit])
+    config = _runtime_bound_config(Config(plugins=["./plugin"], server_emoji={"enabled": False}), tmp_path)
+    shutdown_requested = asyncio.Event()
+    orchestrator = _MultiAgentOrchestrator(
+        runtime_paths_for(config),
+        config=config,
+        shutdown_requested=shutdown_requested,
+    )
+
+    async def prepare_accounts(*_args: object, **_kwargs: object) -> dict[str, AgentMatrixUser]:
+        shutdown_requested.set()
+        return {}
+
+    try:
+        with patch("mindroom.orchestrator.prepare_managed_accounts", side_effect=prepare_accounts):
+            await orchestrator.initialize(sync_mcp=False)
+
+        assert shutdown_requested.is_set()
+        assert not orchestrator._stopping
+        assert _live_hook_plugins(orchestrator) == ["demo"]
+    finally:
+        await orchestrator.stop()
 
 
 @pytest.mark.asyncio

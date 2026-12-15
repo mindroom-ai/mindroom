@@ -82,7 +82,7 @@ if TYPE_CHECKING:
 
     type _OwnedRun = ScriptRunRecord | WorkflowRun
 
-__all__ = ["ScriptRuntimeLifecycle", "build_script_runtime", "optional_script_gateway_url"]
+__all__ = ["ScriptReloadBlockedError", "ScriptRuntimeLifecycle", "build_script_runtime", "optional_script_gateway_url"]
 
 logger = get_logger(__name__)
 
@@ -90,6 +90,11 @@ _SCRIPT_RETENTION_SECONDS_ENV = "MINDROOM_SCRIPT_RETENTION_SECONDS"
 _DEFAULT_SCRIPT_RETENTION_SECONDS = 30 * 24 * 60 * 60
 _DEFAULT_SHUTDOWN_TIMEOUT_SECONDS = 5.0
 _SCRIPT_CHECK_EXECUTION_GRACE_SECONDS = 60.0
+_PLUGIN_RELOAD_MAX_INTERRUPT_PASSES = 3
+_RELOAD_DEADLINE_MESSAGE = (
+    "Background script reload did not durably revoke every active run before the reload deadline."
+)
+_PLUGIN_RELOAD_UNFINISHED_MESSAGE = "Plugin reload did not interrupt every active background script."
 
 
 class _ScriptRuntimeUnavailableError(RuntimeError):
@@ -98,6 +103,14 @@ class _ScriptRuntimeUnavailableError(RuntimeError):
 
 class _ScriptRuntimeLifecycleError(RuntimeError):
     """A configuration update cannot safely cross the script runtime boundary."""
+
+
+class ScriptReloadBlockedError(_ScriptRuntimeLifecycleError):
+    """Unfinished script interruption prevents a safe reload."""
+
+
+def _unfinished_run_counts(runs: Sequence[ScriptRunRecord]) -> tuple[int, int]:
+    return len(runs), sum(1 for run in runs if run.cancel_requested_at is None)
 
 
 class _BackgroundApprovalManager(Protocol):
@@ -593,8 +606,8 @@ class ScriptRuntimeLifecycle:
             plugins_changed=bool(plan.plugin_changes),
         )
 
-    async def interrupt_for_plugin_reload(self) -> None:
-        """Interrupt every active run before a live plugin reload replaces the code they call."""
+    async def interrupt_for_plugin_reload(self, *, only_if_idle: bool = False) -> None:
+        """Fence launches before plugin replacement, optionally without interrupting active runs."""
         current_config = self.config_provider()
         if current_config is not None:
             await self._apply_update(
@@ -602,6 +615,7 @@ class ScriptRuntimeLifecycle:
                 removed_entities=frozenset(),
                 authorization_changed=False,
                 plugins_changed=True,
+                only_if_idle=only_if_idle,
             )
 
     async def _apply_update(
@@ -611,9 +625,13 @@ class ScriptRuntimeLifecycle:
         removed_entities: frozenset[str],
         authorization_changed: bool,
         plugins_changed: bool,
+        only_if_idle: bool = False,
     ) -> None:
         current_config = self.config_provider()
         if current_config is None:
+            return
+        if plugins_changed and only_if_idle:
+            await self._fence_idle_plugin_reload()
             return
         # The worker manager's identity is its backend settings, which a config reload never changes, and script
         # workers use per-run keys no other call ensures, so a reload leaves their processes running.
@@ -665,17 +683,10 @@ class ScriptRuntimeLifecycle:
         script_check_agent_removals = {
             agent_name for agent_name in continuing_agents if not agent_supports_script_check(new_config, agent_name)
         }
-        launch_fence_started = False
 
-        async def apply_update_boundary() -> None:
-            nonlocal launch_fence_started
-            async with self._worker_refresh_lock:
-                if not self._reload_launch_fence_started:
-                    await self.manager.begin_startup_reconciliation()
-                    self._reload_launch_fence_started = True
-                    launch_fence_started = True
-                self.broker.close_call_admission()
+        async def apply_update_pass(runs: Sequence[ScriptRunRecord]) -> None:
             await self._apply_update_pass(
+                runs,
                 removed_agents=removed_agents,
                 isolation_changes=isolation_changes,
                 script_tool_removals=script_tool_removals,
@@ -686,21 +697,117 @@ class ScriptRuntimeLifecycle:
                 plugins_changed=plugins_changed,
             )
 
+        if plugins_changed:
+            await self._drain_already_revoked_runs()
+        await self._apply_fenced_update(apply_update_pass, plugins_changed=plugins_changed)
+
+    async def _fence_idle_plugin_reload(self) -> None:
+        """Retain a launch fence only if no script needs to be interrupted."""
         try:
-            await asyncio.wait_for(
-                apply_update_boundary(),
-                timeout=self.pass_timeout_seconds,
-            )
-        except BaseException as exc:
+            unfinished = await self._snapshot_unfinished_runs()
+        except TimeoutError:
+            raise ScriptReloadBlockedError(_RELOAD_DEADLINE_MESSAGE) from None
+        if any(run.cancel_requested_at is None for run in unfinished):
+            raise ScriptReloadBlockedError(_PLUGIN_RELOAD_UNFINISHED_MESSAGE)
+        if unfinished:
+            await self._drain_already_revoked_runs()
+
+        async def verify_idle(runs: Sequence[ScriptRunRecord]) -> None:
+            if runs:
+                raise ScriptReloadBlockedError(_PLUGIN_RELOAD_UNFINISHED_MESSAGE)
+
+        # One read under the fence, not an interruption pass eligible for retries.
+        await self._apply_fenced_update(verify_idle, plugins_changed=False)
+
+    async def _apply_fenced_update(
+        self,
+        apply_update_pass: Callable[[Sequence[ScriptRunRecord]], Awaitable[None]],
+        *,
+        plugins_changed: bool,
+    ) -> None:
+        """Drain under one launch fence and retain it on success until the caller publishes."""
+        launch_fence_started = False
+        admission_closed = False
+        previous_counts: tuple[int, int] | None = None
+
+        async def apply_update_boundary() -> None:
+            nonlocal launch_fence_started, admission_closed, previous_counts
+            if not admission_closed:
+                async with self._worker_refresh_lock:
+                    if not self._reload_launch_fence_started:
+                        await self.manager.begin_startup_reconciliation()
+                        self._reload_launch_fence_started = True
+                        launch_fence_started = True
+                    self.broker.close_call_admission()
+                    admission_closed = True
+            runs = await asyncio.to_thread(self.store.list_runs, include_finished=False)
+            previous_counts = _unfinished_run_counts(runs) if plugins_changed else None
+            await apply_update_pass(runs)
+
+        max_passes = _PLUGIN_RELOAD_MAX_INTERRUPT_PASSES if plugins_changed else 1
+        try:
+            for pass_index in range(1, max_passes + 1):
+                previous_counts = None
+                try:
+                    await asyncio.wait_for(apply_update_boundary(), timeout=self.pass_timeout_seconds)
+                except (TimeoutError, ScriptReloadBlockedError) as exc:
+                    timed_out = isinstance(exc, TimeoutError)
+                    if (
+                        pass_index < max_passes
+                        and previous_counts is not None
+                        and await self._plugin_reload_made_progress(previous_counts, timed_out=timed_out)
+                    ):
+                        continue
+                    if timed_out:
+                        raise ScriptReloadBlockedError(_RELOAD_DEADLINE_MESSAGE) from None
+                    raise
+                return
+        except BaseException:
             if launch_fence_started:
                 await self.finish_reload()
-            if isinstance(exc, TimeoutError):
-                msg = "Background script reload did not durably revoke every active run before the reload deadline."
-                raise _ScriptRuntimeLifecycleError(msg) from None
             raise
+
+    async def _plugin_reload_made_progress(self, previous_counts: tuple[int, int], *, timed_out: bool) -> bool:
+        try:
+            unfinished = await self._snapshot_unfinished_runs()
+        except TimeoutError:
+            # No progress could be verified; keep the original blocked outcome.
+            return False
+        # A timed-out pass may have only persisted revocation; a completed pass must have drained runs.
+        if timed_out:
+            return _unfinished_run_counts(unfinished) < previous_counts
+        return len(unfinished) < previous_counts[0]
+
+    async def _snapshot_unfinished_runs(self) -> list[ScriptRunRecord]:
+        return await asyncio.wait_for(
+            asyncio.to_thread(self.store.list_runs, include_finished=False),
+            timeout=self.pass_timeout_seconds,
+        )
+
+    async def _drain_already_revoked_runs(self) -> None:
+        """Retry old cleanup before fencing or revoking healthy runs that may have recovered since the last attempt."""
+        try:
+            unfinished = await self._snapshot_unfinished_runs()
+            already_revoked = [run for run in unfinished if run.cancel_requested_at is not None]
+            if not already_revoked:
+                return
+            await asyncio.wait_for(
+                self._interrupt_durably_revoked_runs(
+                    already_revoked,
+                    reason_for=lambda run: run.cancellation_reason or PLUGIN_TOOLS_CHANGED,
+                ),
+                timeout=self.pass_timeout_seconds,
+            )
+            unfinished = await self._snapshot_unfinished_runs()
+        except TimeoutError:
+            raise ScriptReloadBlockedError(_RELOAD_DEADLINE_MESSAGE) from None
+        already_revoked_ids = {run.run_id for run in already_revoked}
+        if any(run.run_id in already_revoked_ids for run in unfinished):
+            raise ScriptReloadBlockedError(_PLUGIN_RELOAD_UNFINISHED_MESSAGE)
 
     async def _apply_update_pass(
         self,
+        runs: Sequence[ScriptRunRecord],
         *,
         removed_agents: set[str],
         isolation_changes: set[str],
@@ -711,7 +818,6 @@ class ScriptRuntimeLifecycle:
         authorization_config: Config | None,
         plugins_changed: bool,
     ) -> None:
-        runs = await asyncio.to_thread(self.store.list_runs, include_finished=False)
         unauthorized_ids = {
             run.run_id
             for run in runs
@@ -754,8 +860,7 @@ class ScriptRuntimeLifecycle:
 
         unfinished = await asyncio.to_thread(self.store.list_runs, include_finished=False)
         if plugins_changed and unfinished:
-            msg = "Plugin reload did not interrupt every active background script."
-            raise _ScriptRuntimeLifecycleError(msg)
+            raise ScriptReloadBlockedError(_PLUGIN_RELOAD_UNFINISHED_MESSAGE)
         # A worker run the reload could not stop keeps what its worker can reach and the reload takes away, such as
         # knowledge mounts, so the reload fails instead of publishing over it. A revoked owner or script tool is
         # enforced through the broker, which already refuses the run's calls.
