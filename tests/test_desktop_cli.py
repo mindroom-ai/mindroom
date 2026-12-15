@@ -412,7 +412,9 @@ def test_desktop_setup_rotates_pairing_id_and_access_preserves_it(
     setup = runner.invoke(desktop_app, _SETUP_ARGS)
     assert setup.exit_code == 0, setup.output
     assert "run `mindroom desktop run` to start this connection" in setup.output
-    assert "set up a separate connection under Computer access" in " ".join(setup.output.split())
+    output = " ".join(setup.output.split())
+    assert "MindRoom Chat for Mac on Apple silicon" in output
+    assert "choose Give Mac Access or send `/desktop` in the agent's room" in output
     first = load_native_config(path).controllers[0]
     assert first.pairing_id is not None
 
@@ -707,7 +709,8 @@ def test_desktop_run_refuses_a_saved_browser_without_apps_folders_or_shell(
 
     assert result.exit_code == (0 if shell_enabled else 1), result.output
     assert bridge.await_count == int(shell_enabled)
-    assert ("Choose and save apps, folders, or shell access" in result.output) is not shell_enabled
+    assert ("MindRoom Chat for Mac on Apple silicon" in result.output) is not shell_enabled
+    assert ("mindroom desktop access --shell" in result.output) is not shell_enabled
 
 
 def test_desktop_run_restores_saved_cloudflare_access_mode(

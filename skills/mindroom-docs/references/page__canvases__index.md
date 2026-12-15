@@ -194,12 +194,14 @@ Other people in the room who use MindRoom Chat on the agent's homeserver see the
 ### Find a canvas again
 
 A canvas the user comes back to, such as a landing page an agent keeps current or a checklist used every day, does not have to be found in its thread again.
-Where canvases are on, Chat's sidebar gets a **Canvases** button once the user has a canvas; it lists the canvases agents made for the user: pinned ones first, then the most recently updated, with the thread each was shown in (by its summary, as the sidebar names it), the room, the agent, and when each was updated and created.
+The **Canvases** sidebar button is off by default; where canvases are enabled, turn on **Show Canvases in the sidebar** under **Settings → Sidebar → MindRoom**.
+The setting follows the user across devices, and the button appears once Chat has a canvas to list, either one received on this device or a pinned one.
+When the button is hidden and Chat has a canvas to list, choose **Canvases** from the **Home** (⋮) menu instead.
+The list shows pinned canvases first, then the most recently updated, with each canvas's thread, room, agent, and update and creation times.
 Choosing a title opens the canvas at its latest version, filling the conversation's column; choosing the thread or the room opens that conversation.
 
 Pins are kept in the user's Matrix account data (`io.mindroom.pinned_canvases`, room and event IDs only), so they show on every device.
 The rest of the list holds the canvases this browser has received, so a new device starts with recent canvases and older ones appear once their thread is opened.
-Users who don't want the button turn off **Show Canvases in the sidebar** under Settings → General → Interface; the choice follows them to every device.
 For a page the user returns to, update the same canvas with `canvas_event_id` rather than showing a new one, so its row and pin keep pointing at it.
 
 ## Answering a canvas

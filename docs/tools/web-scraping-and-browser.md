@@ -26,7 +26,8 @@ Use it to pick a tool, configure it, and understand why a URL was refused.
 | [`browserbase`](#browserbase) | Hosted remote browser sessions for navigation, screenshots, and page reads | `BROWSERBASE_API_KEY` and `BROWSERBASE_PROJECT_ID` |
 | [`browser`](#browser) | Multi-step automation of MindRoom's browser or the user's own signed-in browser | None |
 
-Each credential can be stored as the tool's `api_key` (or `apify_api_token`, `username`, and `password`) through the dashboard or credential store, or supplied as the environment variable shown.
+Use the environment variables shown, or save credentials in the dashboard or credential store for tools that expose credential fields such as `api_key`.
+Spider has no dashboard credential field and requires `SPIDER_API_KEY` in the process environment.
 Keep password fields out of inline YAML.
 `crawl4ai`, `agentql`, `browserbase`, and `browser` need a working Playwright browser runtime.
 For a visible, persistent browser that the user can watch or control in MindRoom Chat, see [Worker Computer](worker-computer.md) and [Agent Chat UI Actions](chat-ui.md).
