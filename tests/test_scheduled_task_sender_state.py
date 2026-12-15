@@ -205,7 +205,15 @@ async def test_retained_rejoin_outside_sliding_discovery_recovers_after_restart(
             await runtime.stop()
 
 
-def _retained_room_frame(user_id: str, room_id: str, event_id: str, pos: str, *, membership: str = "join") -> bytes:
+def _retained_room_frame(
+    user_id: str,
+    room_id: str,
+    event_id: str,
+    pos: str,
+    *,
+    membership: str = "join",
+    duplicate_own_join: bool = False,
+) -> bytes:
     own_member = joined_member() | {
         "state_key": user_id,
         "sender": user_id,
@@ -215,6 +223,8 @@ def _retained_room_frame(user_id: str, room_id: str, event_id: str, pos: str, *,
     room: dict[str, object] = {"initial": True, "required_state": [own_member]}
     if membership != "join":
         room["membership"] = membership
+    if duplicate_own_join:
+        room.update(timeline=[own_member], num_live=0, prev_batch="before-own-join")
     return json.dumps({"pos": pos, "rooms": {room_id: room}}).encode()
 
 
@@ -264,7 +274,7 @@ async def _seed_retained_checkpoint(bot: AgentBot, store: Path, room_id: str, *,
         await _seed_sliding_frame(
             bot,
             previous,
-            _retained_room_frame(user, room_id, "$old_join", "old"),
+            _retained_room_frame(user, room_id, "$old_join", "old", duplicate_own_join=not recover),
             pending=pending,
         )
         assert await previous.wait_for_room_ready(room_id)
@@ -288,6 +298,7 @@ def _hold_retained_frame(
     attempted: asyncio.Event,
     *,
     discovery: bool,
+    duplicate_own_join: bool,
 ) -> AsyncMock:
     """Serve an unrelated frame before the room; echo the real trigger in the next live frame."""
     client = session.client
@@ -325,7 +336,13 @@ def _hold_retained_frame(
             request = json.loads(body or "{}")
             selection = request["lists"]["mindroom"] if discovery else request["room_subscriptions"][room_id]
             assert ["m.room.member", "$ME"] in selection["required_state"]
-            return _retained_room_frame(client.user_id, room_id, new_join, "retained")
+            return _retained_room_frame(
+                client.user_id,
+                room_id,
+                new_join,
+                "retained",
+                duplicate_own_join=duplicate_own_join,
+            )
         return _retained_room_frame(client.user_id, "!unrelated:localhost", "$unrelated", "other")
 
     session._transport.request = AsyncMock(side_effect=request)
@@ -340,7 +357,7 @@ def _hold_retained_frame(
         ("setup-first", "$new_join"),
         ("setup-first", "$old_join"),
         ("observation-first", "$old_join"),
-        ("configured", "$new_join"),
+        ("configured", "$old_join"),
         ("surviving-runner", "$old_join"),
     ],
 )
@@ -403,7 +420,15 @@ async def test_cached_retained_room_waits_for_a_current_sliding_frame(  # noqa: 
     async with owned_schedule_source(bot, store) as session, asyncio.timeout(6):
         assert room_id in session.client.rooms
         assert await session.wait_for_room_ready(room_id)  # Reopened cache, not a current receive checkpoint.
-        send = _hold_retained_frame(session, room_id, own_join, release, attempted, discovery=discovery)
+        send = _hold_retained_frame(
+            session,
+            room_id,
+            own_join,
+            release,
+            attempted,
+            discovery=discovery,
+            duplicate_own_join=not survives,
+        )
         arm = AsyncMock(return_value="armed")
         monkeypatch.setattr(scheduling_runtime, "_arm_scheduled_call", arm)
         if survives:

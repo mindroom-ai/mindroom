@@ -96,23 +96,31 @@ async def test_router_restores_tasks_without_rejoining_existing_room(tmp_path: P
     config = bind_schedule_runtime(Config(models={"default": {"provider": "openai", "id": "test-model"}}), tmp_path)
     bot, restore_room = _bot_with_scheduled_task_runtime(ROUTER_AGENT_NAME, config, ("lobby",))
 
+    joined_rooms = AsyncMock(return_value=["lobby", "!unlisted:localhost"])
     with (
-        patch("mindroom.bot_room_lifecycle.get_joined_rooms", new_callable=AsyncMock, return_value=["lobby"]),
+        patch("mindroom.bot_room_lifecycle.get_joined_rooms", joined_rooms),
         patch("mindroom.matrix.client_room_admin.join_room", new_callable=AsyncMock) as mock_join,
         patch(
             "mindroom.bot_room_lifecycle.BotRoomLifecycle.send_welcome_message_if_empty",
             new_callable=AsyncMock,
         ) as mock_welcome,
     ):
-        await bot._room_lifecycle.join_configured_rooms()
+        joined_at_setup, handled = await bot._room_lifecycle.join_configured_rooms()
+        leftovers = await bot._room_lifecycle.leave_unconfigured_rooms(joined_at_setup=joined_at_setup, handled=handled)
 
+    assert leftovers == {"!unlisted:localhost"}
+    joined_rooms.assert_awaited_once()
     mock_join.assert_not_awaited()
     restore_room.assert_awaited_once_with(bot, "lobby")
     mock_welcome.assert_awaited_once_with("lobby")
 
 
 @pytest.mark.asyncio
-async def test_startup_recovers_native_reminder_only_in_confirmed_leftover(native_bot: AgentBot) -> None:
+@pytest.mark.parametrize("first_inventory", ["complete", "unavailable", "newly_listed"])
+async def test_startup_recovers_native_reminder_only_in_confirmed_leftover(
+    native_bot: AgentBot,
+    first_inventory: str,
+) -> None:
     """Cleanup may leave a stale joined journal row, or skip a leave without proving retention."""
     bot = native_bot
     client = bot.client
@@ -120,7 +128,12 @@ async def test_startup_recovers_native_reminder_only_in_confirmed_leftover(nativ
     kept, outgoing, unknown, excluded = (f"!{name}:localhost" for name in ("dm", "outgoing", "unknown", "excluded"))
     joined = (outgoing, unknown, excluded, kept)
     client.rooms = {room_id: nio.MatrixRoom(room_id, client.user_id) for room_id in joined}
-    client.joined_rooms = AsyncMock(return_value=nio.JoinedRoomsResponse(list(joined)))
+    first = {
+        "complete": nio.JoinedRoomsResponse(list(joined)),
+        "unavailable": nio.JoinedRoomsError("Inventory unavailable", "M_UNKNOWN"),
+        "newly_listed": nio.JoinedRoomsResponse(list(joined[:-1])),
+    }
+    client.joined_rooms = AsyncMock(side_effect=[first[first_inventory], nio.JoinedRoomsResponse(list(joined))])
     leaves = AsyncMock(return_value=True)
     release = asyncio.Event()
     kept_reads = 0

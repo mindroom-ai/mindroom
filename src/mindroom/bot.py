@@ -1812,8 +1812,8 @@ class AgentBot:
 
     async def ensure_rooms(self) -> None:
         """Join the rooms this entity belongs in and leave the ones it no longer does."""
-        remaining = await self._room_lifecycle.join_configured_rooms()
-        kept = await self._room_lifecycle.leave_unconfigured_rooms(remaining)
+        joined_at_setup, handled = await self._room_lifecycle.join_configured_rooms()
+        kept = await self._room_lifecycle.leave_unconfigured_rooms(joined_at_setup=joined_at_setup, handled=handled)
         self._kept_rooms = kept.copy()  # Observation must not consume a pending join's recovery eligibility.
         self.orchestrator.scheduled_tasks.queue_room_recovery(self, kept)
         if self._ingestion_session is not None:
