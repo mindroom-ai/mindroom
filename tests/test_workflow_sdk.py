@@ -235,6 +235,9 @@ def test_dotted_tool_calls_match_split_calls(
     for malformed in ("", "files.", ".read"):
         with pytest.raises(TypeError, match="outside inline Python"):
             sdk.tool(malformed)
+    for invalid in (None, 42):
+        with pytest.raises(TypeError, match="toolkit must be a string"):
+            sdk.tool(invalid, "read", path="a.txt")
     if not background:
         calls = [node["args"] for node in gateway.nodes]
     assert calls[:2] == [{"toolkit": "files", "function": "read", "arguments": {"path": "a.txt"}}] * 2

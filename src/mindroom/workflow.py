@@ -1084,13 +1084,16 @@ def tool(
         arguments = {**tool_arguments, **arguments}
     if mode == "inline":
         return _inline_backend().tool(toolkit, function, arguments)
+    if not isinstance(toolkit, str):
+        msg = "tool() toolkit must be a string"
+        raise TypeError(msg)
     owner: str | None = toolkit
     if function is None:
         kit, dot, fn = toolkit.rpartition(".")
         if not fn or (dot and not kit):
             msg = "tool() requires a nonempty function name or valid qualification outside inline Python"
             raise TypeError(msg)
-        owner, function = (kit if dot else None), fn
+        owner, function = kit or None, fn
     if mode == "durable":
         return _tool_call(owner, function, arguments, cached=cached)
     try:
