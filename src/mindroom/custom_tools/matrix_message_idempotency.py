@@ -6,7 +6,7 @@ import asyncio
 import hashlib
 import json
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -25,7 +25,7 @@ from mindroom.requester_identity import resolve_human_requester_alias
 from mindroom.turn_restrictions import TurnRestrictions, parse_turn_restrictions, turn_restrictions_from_trusted_content
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Iterator
     from pathlib import Path
 
     from mindroom.matrix.provenance import TurnOutput
@@ -178,6 +178,22 @@ class MatrixMessageSendClaim:
     def intent(self) -> _Intent | None:
         """Return the first prepared send, if one exists."""
         return self.state.sends.get(self.key)
+
+    @contextmanager
+    def pause_deadline(self) -> Iterator[None]:
+        """Exclude separately bounded work without renewing the ordinary send budget."""
+        timeout = self._root_timeout
+        if timeout is not None and (deadline := timeout.when()) is not None:
+            loop = asyncio.get_running_loop()
+            remaining = deadline - loop.time()
+            if remaining > 0:
+                timeout.reschedule(None)
+                try:
+                    yield
+                finally:
+                    timeout.reschedule(loop.time() + remaining)
+                return
+        yield
 
     async def prepare(
         self,

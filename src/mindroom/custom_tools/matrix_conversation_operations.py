@@ -227,17 +227,16 @@ class MatrixMessageOperations:
                 acting_requester = context.requester_id
         if attachment_ids:
             extra_content[ATTACHMENT_IDS_KEY] = attachment_ids
-        origin_content, remote_origin = (
-            await prepare_origin(
-                context,
-                room_id,
-                thread_id,
-                starts_thread=starts_thread,
-            )
-            if attach_origin
-            else ({}, None)
-        )
-        extra_content.update(origin_content)
+        remote_origin = None
+        if attach_origin:
+            with send_claim.pause_deadline() if send_claim is not None else nullcontext():
+                origin_content, remote_origin = await prepare_origin(
+                    context,
+                    room_id,
+                    thread_id,
+                    starts_thread=starts_thread,
+                )
+            extra_content.update(origin_content)
         content = room_message_formatter(context.client, room_id, context.config, context.runtime_paths)(
             f"{recipient_user_id} {text}".strip() if recipient_user_id else text,
             thread_event_id=thread_id,
