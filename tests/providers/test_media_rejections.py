@@ -1044,6 +1044,35 @@ def _openrouter_file_error(
     return _rejected(error)
 
 
+@pytest.mark.asyncio
+async def test_openrouter_webp_file_rejection_preserves_unrelated_webp_image(tmp_path: Path) -> None:
+    """A wrapped MIME rejection of a file says nothing about the route's image support."""
+    spec = replace(
+        FAMILIES["openai_chat"],
+        config={"provider": "openrouter", "id": "openai/gpt-6-astra", "api_key": "test-key"},
+    )
+    webp = _webp_photo()
+    blob = b"not WebP bytes"
+    bad_file = File(id="att_bad_file", content=blob, filename="bad.webp", mime_type="image/webp")
+    encoded = base64.b64encode(blob)
+    wire = Wire(
+        lambda request: _openrouter_file_error(mime="image/webp") if encoded in request.content else spec.reply(),
+    )
+    provider = pipeline_provider(spec.adapter(tmp_path, wire))
+    message = Message(role="user", content=_PROMPT, images=[webp], files=[bad_file])
+
+    first = await complete(provider, ModelRequest(messages=[message]))
+    first_sends = len(wire.requests)
+    next_turn = await complete(provider, ModelRequest(messages=[replace(message, files=None)]))
+
+    assert (first.content, next_turn.content, first_sends, len(wire.requests)) == ("ok", "ok", 2, 3)
+    assert sends(wire.body(0), blob)
+    assert not sends(wire.body(1), blob)
+    webp_url = f"data:image/webp;base64,{base64.b64encode(webp.content or b'').decode()}"
+    for index in range(3):
+        assert user_parts(wire.body(index))[1]["image_url"]["url"] == webp_url
+
+
 def _openrouter_file_tool_reply(api: str | None, step: int) -> httpx.Response:
     call = {"name": "inspect_files", "arguments": "{}"}
     if api is None:
