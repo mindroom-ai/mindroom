@@ -44,7 +44,6 @@ from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.storage import persist_native_after_checkpoint, read_scope_state
 from mindroom.history.summarizer import SummaryModel, summarize_chunk
 from mindroom.history.summary_call import CompactionSummaryIncompleteError, SummaryBudgetExceededError
-from mindroom.history.summary_fork import remember_fork_frame, warm_frame_key
 from mindroom.history.summary_message import compaction_summary_message
 from mindroom.history.types import (
     CompactionLifecycleFailure,
@@ -54,6 +53,7 @@ from mindroom.history.types import (
     ScopeSummary,
     with_force_compaction,
 )
+from mindroom.history.warm_frames import remember_fork_frame, warm_frame_key
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE
