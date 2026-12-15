@@ -171,10 +171,15 @@ def _chain(*models: _Model, context_window: int | None = None) -> list[ChainMode
     return [ChainModel(model.name, context_window, partial(lambda found: found, model), model.name) for model in models]
 
 
-def _with_fallbacks(primary: _Model, *fallbacks: _Model) -> WrappedProvider:
+def _with_fallbacks(primary: _Model, *fallbacks: _Model, context_window: int | None = None) -> WrappedProvider:
     return WrappedProvider(
         primary,
-        partial(fallback_stream, model_name=primary.name, chain=_chain(*fallbacks), cooldown_key=primary.name),
+        partial(
+            fallback_stream,
+            model_name=primary.name,
+            chain=_chain(*fallbacks, context_window=context_window),
+            cooldown_key=primary.name,
+        ),
     )
 
 
@@ -652,15 +657,7 @@ async def test_lazy_strict_fallback_omits_only_disposable_optional_tail(
         return 10
 
     monkeypatch.setattr(fallback, "request_tokens", size)
-    provider = WrappedProvider(
-        primary,
-        partial(
-            fallback_stream,
-            model_name=primary.name,
-            chain=_chain(fallback, context_window=1000),
-            cooldown_key=primary.name,
-        ),
-    )
+    provider = _with_fallbacks(primary, fallback, context_window=1000)
     base = _request()
     tail = Message(role="user", content="Optional data", ephemeral=ephemeral)
     request = replace(base, messages=(*base.messages, tail), optional_tail_id=tail.id, requires_optional_tail=required)

@@ -41,11 +41,12 @@ from mindroom.delegation.lifecycle import (
 from mindroom.history.compaction_status import carry_live_compaction_request, settle_compaction_at_loop_end
 from mindroom.history.context_gauge import ChildMeterLimits
 from mindroom.history.message_content import has_in_turn_fallback, prune_in_turn_tool_images
-from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook, unread_tool_result_hooks
+from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.native_compaction_hook import native_compaction_after_turn_hook
 from mindroom.history.run_checkpoint import checkpoint_hooks
 from mindroom.history.tool_pruning import PRUNED_TOOL_OUTPUT_VERSION
 from mindroom.history.types import HistoryScope
+from mindroom.history.unread_tool_results import unread_tool_result_hooks
 from mindroom.hooks.context import ToolBatchCall, ToolBeforeBatchContext
 from mindroom.hooks.execution import emit_tool_before_batch
 from mindroom.hooks.types import EVENT_TOOL_BEFORE_BATCH
@@ -164,21 +165,6 @@ def agent_loop_hooks(
     """
     jobs = build.tool_jobs
     agent_name = build.spec.id
-    optional_input = None
-    after_turn: tuple[AfterTurnHook, ...] = ()
-    continue_after_text = (child_steering_continue_hook(),)
-    if mail_hooks := peer_mail_hooks(
-        build,
-        config=turn.config,
-        runtime_paths=turn.runtime_paths,
-        model_name=turn.model_name,
-        history_inputs=turn.history_inputs,
-        execution_identity=turn.execution_identity,
-        storage=turn.storage,
-    ):
-        optional_input, acknowledge, continue_for_mail = mail_hooks
-        after_turn = (acknowledge,)
-        continue_after_text = (*continue_after_text, continue_for_mail)
     hooks = _loop_hooks(
         turn,
         model=build.spec.model,
@@ -197,9 +183,16 @@ def agent_loop_hooks(
         queued_notices=queued_notices,
         steering=steering,
         before_compaction=(child_steering_before_request_hook(),),
-        continue_after_text=continue_after_text,
-        peer_input=optional_input,
-        after_turn=after_turn,
+        continue_after_text=(child_steering_continue_hook(),),
+        mail_hooks=peer_mail_hooks(
+            build,
+            config=turn.config,
+            runtime_paths=turn.runtime_paths,
+            model_name=turn.model_name,
+            history_inputs=turn.history_inputs,
+            execution_identity=turn.execution_identity,
+            storage=turn.storage,
+        ),
     )
     # First, so a delegated child's usage shows before a compaction the request may wait for.
     hooks = replace(
@@ -313,8 +306,7 @@ def _loop_hooks(  # noqa: C901 - composes independent optional hooks
     batch_hook_agent_name: str | None = None,
     before_compaction: tuple[BeforeRequestHook, ...] = (),
     continue_after_text: tuple[ContinueAfterTextHook, ...] = (),
-    peer_input: OptionalInputHook | None = None,
-    after_turn: tuple[AfterTurnHook, ...] = (),
+    mail_hooks: tuple[OptionalInputHook, AfterTurnHook, ContinueAfterTextHook] | None = None,
 ) -> LoopHooks:
     """Return the hooks of one run or resume, in the order the loop applies them before each request.
 
@@ -358,12 +350,13 @@ def _loop_hooks(  # noqa: C901 - composes independent optional hooks
     control = turn.loop_control
     if control is not None:
         before_request.append(control.before_compaction)
-    optional_input = peer_input
-    offer_results = None
     # The peer hook owns the slot even when its inbox is empty; an omitted handoff must not stop a mail continuation.
-    if optional_input is None:
-        offer_results, optional_input, consume_results = unread_tool_result_hooks()
-        after_turn = (consume_results, *after_turn)
+    if mail_hooks is None:
+        offer_results, optional_input, settle_optional_input = unread_tool_result_hooks()
+    else:
+        offer_results = None
+        optional_input, settle_optional_input, continue_for_mail = mail_hooks
+        continue_after_text = (*continue_after_text, continue_for_mail)
     before_request.append(
         mid_turn_compaction_hook(
             config=turn.config,
@@ -414,7 +407,7 @@ def _loop_hooks(  # noqa: C901 - composes independent optional hooks
         turn_control=control,
         optional_input=optional_input,
         after_turn=(
-            *after_turn,
+            settle_optional_input,
             native_compaction_after_turn_hook(
                 config=turn.config,
                 scope=scope,

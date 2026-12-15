@@ -11,7 +11,6 @@ import asyncio
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import cached_property
-from html import escape
 from time import monotonic
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -55,16 +54,14 @@ from mindroom.history.tool_pruning import (
     select_mid_turn_tier1_prune_ids,
 )
 from mindroom.history.types import owner_scope
+from mindroom.history.unread_tool_results import sized_unread_results
 from mindroom.history.warm_frames import remember_fork_frame, warm_frame_key
 from mindroom.hooks.types import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE
 from mindroom.llm.messages import (
-    Message,
     is_consumable_runtime_event,
     is_media_follow_up,
-    is_own_model_message,
     is_queued_notice_message,
     is_standing_turn_context,
-    media_items,
 )
 from mindroom.llm.runs import PROVIDER_CALLS_INCOMPLETE, RunRecord, RunStatus, TeamRunRecord
 from mindroom.logging_config import get_logger
@@ -83,13 +80,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
     from typing import Any
 
-    from mindroom.agent_loop.model_loop import (
-        AfterTurnHook,
-        BeforeRequestHook,
-        LoopState,
-        OptionalInputHook,
-        RequestDecision,
-    )
+    from mindroom.agent_loop.model_loop import BeforeRequestHook, LoopState, RequestDecision
     from mindroom.config.main import Config
     from mindroom.config.models import ModelPricing
     from mindroom.constants import RuntimePaths
@@ -108,6 +99,7 @@ if TYPE_CHECKING:
         ResolvedHistorySettings,
         ResolvedReplayPlan,
     )
+    from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider, ModelRequest
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.run_storage import RunStorage
@@ -655,29 +647,6 @@ async def _finish_fold(
         compaction.stopped_config = None
 
 
-def unread_tool_result_hooks() -> tuple[Callable[[Message], None], OptionalInputHook, AfterTurnHook]:
-    """Offer a committed fold's unread results once and keep them out of replay."""
-    pending: Message | None = None
-
-    def offer(message: Message) -> None:
-        nonlocal pending
-        pending = message
-
-    async def optional_input(_state: LoopState) -> Message | None:
-        nonlocal pending
-        tail, pending = pending, None
-        return tail
-
-    async def consume(state: LoopState, request: ModelRequest, _answer: Message) -> None:
-        # The loop inserts the accepted optional message just before the answer.
-        if request.optional_tail_id is not None:
-            tail = request.messages[-1]
-            if tail.ephemeral and len(state.messages) > 1 and state.messages[-2] is tail:
-                del state.messages[-2]
-
-    return offer, optional_input, consume
-
-
 async def _offer_unread_results(
     compaction: _MidTurnCompaction,
     state: LoopState,
@@ -685,30 +654,31 @@ async def _offer_unread_results(
     layout: _Layout,
     original: ModelRequest,
 ) -> None:
-    """Try one additional full request, after the baseline fold and all its effects have committed."""
+    """Try one extra request size estimate after the baseline fold and all its effects have committed."""
     model = compaction.model
     capabilities = model.capabilities
     if (
         (offer := compaction.offer_unread_results) is None
         or capabilities.strict_tool_continuation
+        # A prefix binding can apply on the next request or resume even when it does not apply now.
         or capabilities.strict_thinking_prefix is not None
         or original.fallback_model is not None
         or state.staged_message_ids
         or layout.after_summary
     ):
         return
-    plan = policy.inputs.execution_plan
-    limits = [limit for limit in (plan.limit_tokens, plan.fit_limit_tokens) if limit is not None]
-    if not limits:
+    # The policy caps replay at the provider's fit window before applying the same reserve to both.
+    limit = policy.inputs.execution_plan.limit_tokens
+    if limit is None:
         return
     try:
         tail = await asyncio.to_thread(
-            _sized_unread_results,
+            sized_unread_results,
             model,
             state.request(),
             original.messages,
             layout.folded,
-            min(limits),
+            limit,
         )
     except Exception:
         # A failed rendering/estimate is no reason to change the already-committed fold or its continuation.
@@ -716,85 +686,6 @@ async def _offer_unread_results(
     else:
         if tail is not None:
             offer(tail)
-
-
-def _latest_folded_batch(original: Sequence[Message], folded: Sequence[Message]) -> Sequence[Message]:
-    """Only an uninterrupted, fully folded tail is eligible; never fall back to an older exchange."""
-    end = len(original)
-    start = end
-    while start and original[start - 1].role == "tool":
-        start -= 1
-    if not 0 < start < end or has_in_turn_fallback(original):
-        return ()
-    batch = original[start - 1 :]
-    assistant = batch[0]
-    if not is_own_model_message(assistant) or assistant.meta.attempt_rewritten or any(media_items(assistant)):
-        return ()
-    if len(batch) > len(folded) or any(a is not b for a, b in zip(batch, folded[-len(batch) :], strict=True)):
-        return ()
-    return batch
-
-
-def _render_unread_results(batch: Sequence[Message]) -> list[str]:
-    assistant, *results = batch
-    calls = assistant.tool_calls or ()
-    ids = [result.tool_call_id for result in results]
-    if None in ids or "" in ids or len(ids) != len(set(ids)) or [call.get("id") for call in calls] != ids:
-        return []
-    lines: list[str] = []
-    for call, result in zip(calls, results, strict=True):
-        function = call.get("function") or {}
-        name = function.get("name")
-        if (
-            not isinstance(name, str)
-            or not name
-            or name != result.tool_name
-            or result.from_history
-            or any(media_items(result))
-        ):
-            return []
-        if name == "compact_context":
-            continue
-        if not isinstance(result.content, str) or result.compressed_content is not None:
-            return []
-        call_id = call["id"]
-        if any(not value.isprintable() or escape(value, quote=True) != value for value in (name, call_id)):
-            return []
-        # Only arguments already supplied by the model, not any inputs resolved by tool execution.
-        arguments = function.get("arguments")
-        bodies = (result.content, arguments) if isinstance(arguments, str) else (result.content,)
-        # Leave bodies literal, or omit the whole packet if they could imitate its framing.
-        if any("<untrusted_tool_" in body or "</untrusted_tool_" in body for body in map(str.lower, bodies)):
-            return []
-        error = str(result.tool_call_error).lower()
-        lines.append(f'<untrusted_tool_result name="{name}" call_id="{call_id}" error="{error}">')
-        if isinstance(arguments, str):
-            lines.extend(("<untrusted_tool_arguments>", arguments, "</untrusted_tool_arguments>"))
-        lines.extend(
-            ("<untrusted_tool_output>", result.content, "</untrusted_tool_output>", "</untrusted_tool_result>"),
-        )
-    return lines
-
-
-def _sized_unread_results(
-    model: ModelProvider,
-    request: ModelRequest,
-    original: Sequence[Message],
-    folded: Sequence[Message],
-    limit: int,
-) -> Message | None:
-    if request.native_compaction is not None or request.compact_on_demand:
-        return None
-    if not (batch := _latest_folded_batch(original, folded)) or not (lines := _render_unread_results(batch)):
-        return None
-    tail = Message(
-        role="user",
-        content="\n".join(("<untrusted_tool_results>", *lines, "</untrusted_tool_results>")),
-        ephemeral=True,
-        is_turn_context=True,
-    )
-    candidate = replace(request, messages=(*request.messages, tail), optional_tail_id=tail.id)
-    return tail if model.request_tokens(candidate) <= limit else None
 
 
 async def _prune_before_fold(
@@ -1433,4 +1324,4 @@ def _apply_rewrite(
     carry_request_usage(record, layout.folded)
 
 
-__all__ = ["mid_turn_compaction_hook", "unread_tool_result_hooks", "without_run_usage"]
+__all__ = ["mid_turn_compaction_hook", "without_run_usage"]

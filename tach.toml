@@ -1848,6 +1848,7 @@ depends_on = [
     "mindroom.history.context_gauge",
     "mindroom.history.message_content",
     "mindroom.history.mid_turn_compaction",
+    "mindroom.history.unread_tool_results",
     "mindroom.history.native_compaction_hook",
     "mindroom.history.run_checkpoint",
     "mindroom.history.types",
@@ -14423,6 +14424,7 @@ visibility = [
     "mindroom.history.mid_turn_compaction",
     "mindroom.history.request_messages",
     "mindroom.history.summary_input",
+    "mindroom.history.unread_tool_results",
     "mindroom.loop_hooks",
     "mindroom.participation_hook",
 ]
@@ -17747,6 +17749,7 @@ depends_on = [
     "mindroom.history.warm_frames",
     "mindroom.history.summary_message",
     "mindroom.history.types",
+    "mindroom.history.unread_tool_results",
     "mindroom.llm",
     "mindroom.usage.storage",
     "mindroom.token_counting.counts",
@@ -17761,6 +17764,11 @@ visibility = [
     "mindroom.loop_hooks",
     "mindroom.teams",
 ]
+
+[[modules]]
+path = "mindroom.history.unread_tool_results"
+depends_on = ["mindroom.history.message_content", "mindroom.llm"]
+visibility = ["mindroom.history.mid_turn_compaction", "mindroom.loop_hooks"]
 
 [[modules]]
 path = "mindroom.history.run_checkpoint"

@@ -33,7 +33,7 @@ from mindroom.history import compaction, mid_turn_compaction
 from mindroom.history.compaction import compact_running_turn
 from mindroom.history.compaction_status import carry_live_compaction_request, settle_compaction_at_loop_end
 from mindroom.history.interrupted_replay import stored_turn_input
-from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook, unread_tool_result_hooks
+from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.replay import (
     HistorySummaryBudgetError,
     configured_replay_plan,
@@ -64,6 +64,7 @@ from mindroom.history.types import (
     MidTurnCompactionRequest,
     with_force_compaction,
 )
+from mindroom.history.unread_tool_results import unread_tool_result_hooks
 from mindroom.hooks.context import CompactionHookContext, TranscriptLine
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.enrichment import continuation_notice_message, render_enrichment_block
@@ -340,10 +341,7 @@ async def _run(
             user_id=user_id,
             metadata=metadata,
             model_name="default",
-            tool_output_reader=bind_tool_output_reader(
-                RunStorage(store, session, TEST_AGENT_SCOPE),
-                include_folded=True,
-            ),
+            tool_output_reader=bind_tool_output_reader(run_storage, include_folded=True),
         ),
         hooks=LoopHooks(
             before_request=(
@@ -2387,8 +2385,7 @@ async def test_a_mid_turn_compaction_notice_sizes_the_request_before_and_after_i
     await _run(_scoped_agent(model, config, paths, storage, lifecycle=lifecycle), "Do the task")
 
     outcome = next(event for event in lifecycle.events if isinstance(event, CompactionOutcome))
-    # The first request after the fold carries its summary.
-    rewritten = next(request for request in model.requests if any(map(is_compaction_summary, request.messages)))
+    rewritten = _first_compacted(model)
     assert outcome.after_tokens == model.request_tokens(rewritten.request.without_optional_tail())
     assert outcome.after_tokens < outcome.before_tokens
 
@@ -2416,7 +2413,7 @@ async def test_a_scoped_fold_sizes_the_request_it_rewrote_once(tmp_path: Path) -
 
     await _run(_scoped_agent(model, config, paths, storage), "Do the task")
 
-    rewritten = next(request for request in model.requests if any(map(is_compaction_summary, request.messages)))
+    rewritten = _first_compacted(model)
     assert rewritten.request.optional_tail_id is not None
     assert model.sized.count(tuple(message.id for message in rewritten.messages)) == 1
     assert model.sized.count(tuple(message.id for message in rewritten.request.without_optional_tail().messages)) == 1
@@ -3842,7 +3839,6 @@ async def test_fold_hands_off_the_latest_unread_text_batch_once(
     assert not folded.requires_optional_tail
     assert any(tool.result == "checked" for tool in output.tools or ())
     if mode == "rejected":
-        assert followups[0].optional_tail_id is None
         assert followups[0].messages == folded.without_optional_tail().messages
         assert output.model_calls == 4
     tail = folded.messages[-1]
@@ -3880,7 +3876,10 @@ def _assert_plain_unread_results(tail: Message) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("skip", ["oversize", "signed", "strict", "fallback", "ambiguous", "media", "collision"])
+@pytest.mark.parametrize(
+    "skip",
+    ["oversize", "signed", "inactive-prefix", "strict", "fallback", "ambiguous", "media", "collision"],
+)
 async def test_an_unavailable_handoff_does_not_change_the_fold_or_prevent_the_next_one(
     tmp_path: Path,
     summary_calls: SummaryCalls,
@@ -3908,7 +3907,7 @@ async def test_an_unavailable_handoff_does_not_change_the_fold_or_prevent_the_ne
     model = ScriptedModel(
         [initial, calls(tool_call("_ping", "ping"), content="Working. " * 2000), answer("Done.")],
         capabilities=Capabilities(
-            strict_thinking_prefix=(lambda _: True) if skip == "signed" else None,
+            strict_thinking_prefix=(lambda _: skip == "signed") if skip in ("signed", "inactive-prefix") else None,
             strict_tool_continuation=skip == "strict",
         ),
     )
@@ -4074,6 +4073,9 @@ async def test_compact_context_in_team_member_compacts_leader_in_team_scope(
     assert len(leader_requests) == 2
     assert any(message.meta.runtime_event == "wake" for message in leader_requests[0].messages)
     assert not any(is_consumable_runtime_event(message) for message in leader_requests[1].messages)
+    tail = leader_requests[1].messages[-1]
+    assert tail.id == leader_requests[1].optional_tail_id
+    assert "<untrusted_tool_output>\nWriter finished.\n</untrusted_tool_output>" in tail.get_content_string()
     standing, summary = leader_requests[1].without_optional_tail().messages[-2:]
     assert is_scope_summary(summary)
     assert standing.is_turn_context
