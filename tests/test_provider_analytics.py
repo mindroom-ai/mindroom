@@ -12,8 +12,10 @@ from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing, ModelPricingTier
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import ProviderCall, RunMetrics, TokenCounts
+from mindroom.providers.openai.codex_auth import user_codex_usage_scope
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
+from mindroom.usage.provider_accounts import discover_accounts
 from mindroom.usage.provider_analytics import attribute_7d_usage
 from mindroom.usage.provider_limits import _usage_sources_signature
 from mindroom.usage.stats import UsageDailyBreakdownRow, UsageModelBreakdownRow, collect_admin_daily_usage_with_entities
@@ -144,3 +146,69 @@ def test_analytics_leave_cost_unknown_for_retained_total_only_usage(tmp_path: Pa
     (model,) = result.top_models_7d
     assert (model.model, model.tokens_7d) == ("long", 120_000)
     assert model.cost_usd_7d is None
+
+
+def test_removed_personal_codex_still_prevents_shared_account_attribution(tmp_path: Path) -> None:
+    """Removing an alias cannot charge its retained personal usage to the shared account."""
+    now = datetime(2026, 12, 14, tzinfo=UTC)
+    pricing = ModelPricing(input=1, output=1)
+    shared = {
+        "default": ModelConfig(provider="codex", id="mixed", pricing=pricing),
+        "shared_only": ModelConfig(provider="codex", id="shared-only", pricing=pricing),
+    }
+    agent = {"agent": AgentConfig(display_name="Agent")}
+    work = ModelConfig(
+        provider="codex",
+        id="mixed",
+        extra_kwargs={"auth_scope": "user", "connection": "work"},
+    )
+    before = Config(agents=agent, models={**shared, "work": work})
+    paths = test_runtime_paths(tmp_path)
+    storage = create_session_storage("agent", before, paths, None)
+    scope = user_codex_usage_scope("@human:example.test", "work")
+    runs = []
+    for alias, upstream, amount, mark in (
+        ("work", "mixed", 60_000, scope),
+        ("default", "mixed", 40_000, None),
+        ("shared_only", "shared-only", 20_000, None),
+    ):
+        at = now - timedelta(days=1) if mark else now
+        tokens = TokenCounts(input_tokens=amount, total_tokens=amount)
+        call = ProviderCall(
+            provider_attempt_id=alias,
+            model_id=upstream,
+            provider="OpenAI Codex",
+            outcome="completed",
+            started_at=at.timestamp(),
+            duration_ms=1,
+            tokens=tokens,
+            codex_usage_scope=mark,
+        )
+        runs.append(
+            RunRecord(
+                run_id=alias,
+                status=RunStatus.completed,
+                model_provider="OpenAI Codex",
+                model=upstream,
+                created_at=int(at.timestamp()),
+                metrics=RunMetrics(tokens=tokens),
+                provider_calls=[call],
+            ),
+        )
+    persist_runs(storage, ConversationSession(kind="agent", session_id="retained", owner_id="agent"), *runs)
+
+    after = Config(agents=agent, models=shared)
+    for config in (before, after):
+        report = collect_admin_daily_usage_with_entities(config=config, runtime_paths=paths)
+        days, _ = report
+        assert [day.totals.total_tokens for day in days] == [60_000, 60_000]
+        for day in days:
+            assert set(day.to_dict()) == {"date", "totals", "run_count", "model_breakdown"}
+            assert scope not in repr(day.to_dict())
+        result = attribute_7d_usage(discover_accounts(config, paths), report, config, now)
+        assert result.tokens_by_account == {"codex:default": 20_000}
+        assert result.cost_by_account == {"codex:default": pytest.approx(0.02)}
+        assert result.unattributed_tokens_7d == 100_000
+        assert result.unattributed_cost_usd_7d == pytest.approx(0.10)
+        assert sum(model.tokens_7d for model in result.top_models_7d) == 120_000
+        assert sum(model.cost_usd_7d or 0 for model in result.top_models_7d) == pytest.approx(0.12)

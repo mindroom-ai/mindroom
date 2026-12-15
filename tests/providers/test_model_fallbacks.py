@@ -1683,3 +1683,37 @@ async def test_build_model_provider_enforces_exact_level_on_budget_fallback(
     events = await drain(low_provider, _request())
     assert _text(events) == "answered:paid@low"
     assert calls == ["paid@low"]
+
+
+def test_named_codex_fallbacks_keep_the_requested_connection_across_api_hops() -> None:
+    named = {"provider": "codex", "id": "one-upstream", "extra_kwargs": {"auth_scope": "user", "connection": "work"}}
+    config = Config(
+        models={
+            "work": ModelConfig(**named, fallbacks=["api", "work_alias"]),
+            "work_alias": ModelConfig(**named),
+            "personal": ModelConfig(**(named | {"extra_kwargs": {"auth_scope": "user", "connection": "personal"}})),
+            "default": ModelConfig(provider="codex", id="one-upstream", extra_kwargs={"auth_scope": "user"}),
+            "shared": ModelConfig(provider="codex", id="one-upstream"),
+            "api": ModelConfig(provider="openai", id="approved", fallbacks=["personal", "default", "shared"]),
+        },
+    )
+    assert config.fallback_references("work") == ["api", "work_alias"]
+    assert config.fallback_references("api") == ["default", "shared"]
+
+
+@pytest.mark.parametrize("fallback", ["work", "shared", "api_with_shared_chain"])
+def test_budget_substitution_cannot_change_codex_connections(fallback: str) -> None:
+    models = {
+        "work": ModelConfig(
+            provider="codex",
+            id="same",
+            pricing=ModelPricing(input=1, output=1),
+            extra_kwargs={"auth_scope": "user", "connection": "work"},
+        ),
+        "shared": ModelConfig(provider="codex", id="same"),
+        "api_with_shared_chain": ModelConfig(provider="openai", id="approved", fallbacks=["shared"]),
+        "api": ModelConfig(provider="openai", id="approved"),
+    }
+    with pytest.raises(ValidationError, match="cannot switch Codex connections"):
+        Config(models=models, budgets=BudgetsConfig(fallback_model=fallback))
+    assert Config(models=models, budgets=BudgetsConfig(fallback_model="api")).budgets is not None

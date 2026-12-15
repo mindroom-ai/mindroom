@@ -583,10 +583,17 @@ async def test_compaction_fallback_uses_the_active_codex_login(
             paths: RuntimePaths,
             *,
             execution_identity: ToolExecutionIdentity | None,
+            codex_requester_id: str | None,
         ) -> ModelProvider:
             if model.id == "summary-model":
                 return primary
-            return build_adapter(model, config, paths, execution_identity=execution_identity)
+            return build_adapter(
+                model,
+                config,
+                paths,
+                execution_identity=execution_identity,
+                codex_requester_id=codex_requester_id,
+            )
 
         def build_openai(model: ModelConfig, runtime: ProviderRuntime) -> ModelProvider:
             return build_provider(model, replace(runtime, http_client=client))

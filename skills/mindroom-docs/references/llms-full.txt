@@ -2401,7 +2401,8 @@ Setting both `api_key` and `extra_kwargs.api_key` is a validation error, and a b
 A model key written as `${NAME}`, such as `api_key: ${OPENROUTER_TEAM_API_KEY}`, is read from that environment variable (or `NAME_FILE`), so two models of one provider can use different accounts while the keys stay out of `config.yaml`; the whole value must be the reference.
 When the variable is unset and that key is the one the model uses, `mindroom config validate` and `mindroom doctor` name it and replies fail with an error naming it; a key saved in the dashboard that overrides it prevents both.
 A model that authenticates another way (`auth_token` for `anthropic`, `azure_ad_token` or `azure_ad_token_provider` for `azure`, or Vertex AI for `google` and `gemini`) never receives the shared key.
-`codex`, `kimi`, `claude_code`, `bedrock_claude`, `vertexai_claude`, and `synthetic` models authenticate without an API key and ignore a configured one.
+Unnamed `codex` models and `kimi`, `claude_code`, `bedrock_claude`, `vertexai_claude`, and `synthetic` models authenticate without an API key and ignore a configured one.
+[Named Codex connections](#separate-work-and-personal-codex-sign-ins) reject a configured API key.
 
 Shared API keys are read from these variables:
 
@@ -2583,6 +2584,42 @@ Codex clients also offer Ultra for Sol, Astra, and Terra, but Ultra's Codex-mana
 The provider supports text and image input with text output; transcription, text-to-speech, and realtime speech are not supported.
 The adapter depends on the Codex CLI login format and backend, so a Codex CLI update can require a MindRoom update; use `provider: openai` for the public API contract and API billing.
 
+### Separate work and personal Codex sign-ins
+
+With `auth_scope: user`, set `extra_kwargs.connection` to a stable name of 1–32 lowercase letters, digits, or hyphens, starting with a letter or digit; `default` and `shared` are reserved.
+Omitting it uses your existing unnamed sign-in; named connections use only OpenAI's official Codex endpoint, without a custom home, host, or API key.
+Models with the same connection name share a sign-in for each person, even when their upstream IDs differ.
+
+```yaml
+models:
+  default:
+    provider: codex
+    id: gpt-6.2-sol
+    display_name: Sol (Work)
+    extra_kwargs: {auth_scope: user, connection: work}
+    fallbacks: [approved_api]
+  personal_sol:
+    provider: codex
+    id: gpt-6.2-sol
+    display_name: Sol (Personal)
+    extra_kwargs: {auth_scope: user, connection: personal}
+  approved_api:
+    provider: openai
+    id: gpt-6.2-sol
+```
+
+Connect both accounts in [Connections](https://docs.mindroom.chat/connections-portal/#model-accounts), then select the work or personal model through your usual agent, room, or thread model setting.
+The work model can use `approved_api` only when configured as shown and allowed by [AI policy](https://docs.mindroom.chat/ai-policy/) and [budgets](https://docs.mindroom.chat/budgets/); that sends the conversation to the API and can incur charges.
+The personal model has no fallback in this example.
+Automatic fallback can use aliases on the selected named Codex connection, but cannot switch Codex connections or enter a named connection from an API model, even through another fallback model.
+A dedicated [compaction model](https://docs.mindroom.chat/configuration/history/#agent-compaction-settings) also will not reuse the active turn's Codex connection if it belongs to a different slot.
+[Idle compaction](https://docs.mindroom.chat/configuration/history/#idle-compaction) skips a scope with an explicit summary model on a different Codex connection, even if the active provider could run a warm summary.
+For a named Codex summary model, list any approved API fallback in its fallback chain rather than relying on the active turn's model.
+`budgets.fallback_model` cannot target a named connection.
+When a named connection has a priced model, including a price inherited from an alias with the same provider and upstream model ID, keep the budget fallback and its chain off Codex.
+Unpriced connections do not trigger budget substitution or require any changes to your existing budget fallback.
+Connection names select sign-ins, not data boundaries: configure only destinations authorized to receive that conversation.
+
 ## Kimi Models with Kimi Code Login
 
 Use `provider: kimi` to call Kimi models through an authenticated local Kimi Code CLI session (Kimi Code subscription) instead of the billed Moonshot API.
@@ -2623,6 +2660,8 @@ Managed settings an administrator installed for Claude Code on the machine, such
 Use it for a personal deployment that runs as the subscriber: every reply the agent gives, to anyone who may talk to it, counts toward that one subscription's limits.
 No reply is billed to an API key, but that does not mean no extra charge: Claude Code follows your Claude account's extra-usage setting.
 With extra usage turned on, replies continue past the plan's included usage and Anthropic charges the account for them; turn it off in your Claude account's usage settings if you want a hard limit.
+
+To allow billed Anthropic API use instead when the subscription is unavailable, list an explicitly approved `provider: anthropic` model in `fallbacks`; the Claude Code sign-in never uses that API key itself.
 
 Set it up as the user that runs MindRoom:
 
@@ -2886,7 +2925,7 @@ A null, empty, or whitespace-only `base_url`, `project_id`, `region`, `location`
 | `groq` | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_headers`, `extra_query`, `frequency_penalty`, `logit_bias`, `logprobs`, `max_tokens`, `presence_penalty`, `request_params`, `seed`, `stop`, `temperature`, `timeout`, `top_logprobs`, `top_p`, `user` |
 | `cerebras` | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_body`, `extra_headers`, `extra_query`, `max_completion_tokens`, `parallel_tool_calls`, `repetition_penalty`, `request_params`, `strict_output`, `temperature`, `timeout`, `top_k`, `top_p` |
 | `openai` or `openrouter` with Responses | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_body`, `extra_headers`, `extra_query`, `include`, `max_output_tokens`, `max_tool_calls`, `metadata`, `organization`, `parallel_tool_calls`, `prompt_cache_options`, `prompt_cache_retention`, `reasoning`, `reasoning_effort`, `reasoning_summary`, `request_params`, `service_tier`, `store`, `strict_output`, `temperature`, `timeout`, `top_p`, `truncation`, `user`, `verbosity` |
-| `codex` | The Responses keys without `max_output_tokens` and `temperature`, which the Codex endpoint rejects, plus `auth_scope`, `codex_home`, `default_instructions`, `prompt_cache_key`, and `session_id` |
+| `codex` | The Responses keys without `max_output_tokens` and `temperature`, which the Codex endpoint rejects, plus `auth_scope`, `codex_home`, `connection`, `default_instructions`, `prompt_cache_key`, and `session_id` |
 | `anthropic` | `api_key`, `auth_token`, `base_url`, `betas`, `cache_system_prompt`, `client_params`, `context_management`, `default_headers`, `extended_cache_time`, `max_tokens`, `output_config`, `request_params`, `stop_sequences`, `temperature`, `thinking`, `timeout`, `top_k`, `top_p` |
 | `claude_code` | `api_key`, `cli_path`, `effort` |
 | `github_copilot` | `api_key`, `cli_path`, `reasoning_effort` |
@@ -2961,6 +3000,7 @@ agents:
 An agent's own `cheap_model` takes precedence over `defaults.cheap_model`.
 Inherited cold-cache switching skips agents without a compatible cheap model; enabling it on an agent explicitly requires one.
 The cheap model must differ from the agent's model, and `context_window` must be set on both models or neither; when set, the cheap model's window must be at least as large.
+Unlike a temporary fallback to an explicitly configured API model, a cold-cache switch persists a new thread default and cannot enter or leave a named Codex connection or switch between named connections.
 
 | `cold_cache` field | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -4009,7 +4049,7 @@ Set `defaults.compaction: null` or `enabled: false` to turn compaction off every
 
 A dedicated `model` must name an entry under `models:` that defines `context_window`; otherwise config validation fails with `Compaction model references unknown models: ...` or `Explicit compaction model references require a model with context_window: ...`.
 After a failed or refused summary, compaction tries the summary model's `models.<name>.fallbacks` in order, skipping routes without a usable `context_window` or routes excluded by AI policy or budgets.
-With a dedicated summary model, the active model is tried last if it has enough context and was not already in the chain.
+With a dedicated summary model, the active model is tried last if it has enough context, was not already in the chain, and would not enter or leave a [named Codex connection](https://docs.mindroom.chat/configuration/models/#separate-work-and-personal-codex-sign-ins).
 Each fallback sizes the XML history for its own window. A successful fallback handles the remaining chunks.
 A warm-cache fork stays on its original route; if it fails, any fallback uses a fresh XML summary request rather than the warm prompt.
 
@@ -4093,6 +4133,7 @@ By default (`idle_seconds: null`), MindRoom schedules idle compaction just befor
 If the conversation stays quiet, that is about 3 minutes 24 seconds for a standard Anthropic cache or 50 minutes for an extended cache.
 Routes with elastic or implicit cache lifetimes, such as Gemini, OpenAI, and Codex, are skipped unless you set `idle_seconds` explicitly, even with `prompt_cache_retention: "24h"` on OpenAI or Codex.
 Idle compaction skips cold or uncached conversations, resolved threads, scopes with authored replay limits, and requests that cannot fit the active model's input window.
+Idle compaction intentionally skips a scope with an explicit summary model on a different [Codex connection](https://docs.mindroom.chat/configuration/models/#separate-work-and-personal-codex-sign-ins).
 It has no cold-summary fallback.
 On eligible direct Anthropic and OpenAI or OpenRouter Responses routes, it attaches a native checkpoint after the last answer instead of replacing stored runs with a text summary.
 Idle compaction sends no standalone Matrix notice; a completed summary or checkpoint appears in the next visible reply's compaction seam.
@@ -20039,6 +20080,18 @@ In **Connections → Model accounts**, select **Connect Codex**, copy the one-ti
 If OpenAI asks you to enable device-code authorization in your ChatGPT security settings, enable it and try again.
 Leave Connections open until it shows **Connected**; future replies use your Codex login when they select a listed model.
 **Reconnect** keeps your existing sign-in until a new one succeeds, and **Disconnect** removes it from MindRoom.
+If your operator configured [named Codex connections](https://docs.mindroom.chat/configuration/models/#separate-work-and-personal-codex-sign-ins), sign in to each row with the intended ChatGPT account, then choose one of that row's listed models when you want to use it.
+**Cancel**, **Reconnect**, and **Disconnect** affect only that row; if a model is removed, you can still disconnect its saved sign-in.
+Select **Show usage** to load usage for all configured rows. It does not load automatically on a visit or sign-in.
+Each configured row then shows reported tokens for that connection over the last seven days, from currently configured agents and other visible sessions.
+Removing an agent can lower this total even if its sessions are still on disk.
+If any usage snapshots could not be read, the row warns that the displayed total may be incomplete.
+Unreadable snapshots do not necessarily mean tokens are missing from that total.
+This is not an estimate of your subscription allowance; older untracked requests and API fallbacks are not included.
+The row also shows the last reported allowance usage for the current sign-in, but only for windows whose Codex-reported reset time is still in the future.
+The last reported time refers to the allowance reading as a whole, not the reset of any individual window.
+Connections never contacts Codex to refresh those limits. After completing or canceling sign-in or disconnecting, select **Show usage** again.
+
 If your login is missing or no longer works, eligible replies use the configured fallback and MindRoom posts a one-time notice; without a fallback, sign in and retry the reply.
 Background system tasks without a requester identity, such as routing and thread summaries, use the configured fallback model instead of a personal Codex sign-in.
 Enabling or rotating `MINDROOM_CREDENTIALS_ENCRYPTION_KEY` requires users with previously saved personal Codex logins to reconnect.
@@ -20177,10 +20230,45 @@ See the [Privacy Policy](https://docs.mindroom.chat/privacy/#google-api-services
 # Google Services OAuth
 
 This page covers the Google OAuth providers behind the Google Drive, Docs, Calendar, Sheets, Tasks, Gmail, and Google Cloud tools: which scopes each requests and why, how to set up your own Google Cloud OAuth client, and how to restrict which Google accounts may connect.
-Paired local installations need no Google Cloud setup and use MindRoom's provisioned client; see [Google Services OAuth For Local Installs](https://docs.mindroom.chat/deployment/google-services-user-oauth/).
-Use a custom client when MindRoom is opened on any address other than a local loopback address such as `localhost` or `127.0.0.1`, when the installation is not paired, or when you need organization-specific Google policies or your own consent-screen branding.
-The provisioned client works only on a loopback address; other addresses get `The provisioned OAuth client is available only when MindRoom is opened on localhost. Set MINDROOM_PUBLIC_URL and configure a custom OAuth client for remote access.`
+Hosted MindRoom SaaS instances can use the [platform relay](#hosted-saas-platform-relay).
+Paired local installations can use MindRoom's provisioned desktop client without Google Cloud setup; see [Google Services OAuth For Local Installs](https://docs.mindroom.chat/deployment/google-services-user-oauth/).
+The desktop client only works on a loopback address such as `localhost` or `127.0.0.1`.
+Use a custom client for other deployments, additional providers, organization-specific policies, or your own consent-screen branding.
 How connections are made, stored per credential scope, disconnected, and reset is covered in the [OAuth Integration Framework](https://docs.mindroom.chat/oauth-framework/).
+
+## Hosted SaaS Platform Relay
+
+Hosted users connect on their own instance's public MindRoom URL.
+The platform's shared Google Web app uses exactly one Google callback, `https://api.<platform-domain>/oauth/google/callback`.
+The relay redirects the browser back to the requesting instance with a tenant-bound authorization code, then exchanges or refreshes grants on that instance's behalf.
+The Web app's Google client secret stays in `platform-backend`; tenants cache only non-secret client metadata and derive a per-instance relay credential in memory.
+The relay does not store codes or tokens or read Google Workspace data.
+The tenant stores access tokens and sealed refresh handles in its credential store.
+A saved custom OAuth client takes precedence; grants from custom and relayed clients are not interchangeable, so reconnect after changing the client or token endpoint.
+
+For platform operators:
+
+1. In the Google Cloud project, enable the selected Workspace APIs and create a **Web application** OAuth client with the single callback above (no wildcard or per-tenant Google redirect URIs).
+2. Set `googleOAuth.clientId` in the platform Helm chart.
+   Put `google_oauth_client_secret` in the backend's Secret named by `platformSecrets.name` (default: `platform-secrets`).
+   If Helm creates the Secret, its value comes from `googleOAuth.clientSecret`.
+3. The hosted instance chart sets `MINDROOM_PLATFORM_GOOGLE_OAUTH_URL` and reuses the instance's existing platform SSO key.
+   Keep the platform's root secret stable: rotating it invalidates outstanding codes and sealed refresh handles.
+4. Limit `googleOAuth.allowedProviders` to providers approved for the shared app.
+   The defaults are Calendar, Docs, Sheets, and Tasks.
+   These are the free-to-verify path (sensitive scopes may still need review, but this path omits restricted Gmail and Drive scopes).
+   Google Cloud is also excluded by default.
+5. Submit the branding and required scope justifications with an end-to-end demo.
+   The hosted homepage's [privacy link](https://app.mindroom.chat/privacy) includes the Google Limited Use disclosure.
+   Verify test-user consent and **Connect all** before enabling access for general users.
+
+Changing the Helm-managed Web client secret rolls the backend automatically on `helm upgrade`.
+For an externally managed Secret, update it and then run `kubectl -n mindroom-production rollout restart deployment/platform-backend`, substituting your environment's namespace.
+Wait for the backend rollout to finish before disabling the old secret in Google.
+
+Use a separate **Desktop app** OAuth client in the same Google Cloud project for paired local installs; never give the local provisioning service the SaaS Web client's secret.
+Set `MINDROOM_GOOGLE_OAUTH_ALLOWED_PROVIDERS` in that service to a comma-separated list (or `googleOAuthAllowedProviders` in its NixOS module) to restrict the desktop client to the same providers.
+When unset, the desktop client offers all Google providers.
 
 ## Providers
 
@@ -20427,6 +20515,7 @@ Knowledge indexes, including private agents' indexes and their publication and r
 The Slack app's credentials (`slack_app`: bot token, signing secret, and app-level token) and each person's Slack user token (`slack_oauth`) stay in the primary runtime: `slack` always runs there, and `slack_app` can never be granted to a worker through `worker_grantable_credentials`.
 
 Personal Codex sign-ins stay in `primary_runtime_scoped_credentials/`, outside worker mounts and the local shell sandbox, and use the runtime's credential encryption policy.
+The Connections portal reads personal Codex sign-ins and their per-connection usage only for the signed-in human; naming a connection neither limits who may select its model nor makes the destinations data boundaries.
 The dashboard-managed shared Codex login stays in `primary_runtime_scoped_credentials/model_accounts/codex/shared/` under the same policy and is used only at the official Codex endpoint.
 The direct HTTP dashboard app authorizes shared device sign-in at `/api/model-accounts` through `verify_user` and requires mapped Matrix users to be in `administrators`.
 With `MINDROOM_CONNECTIONS_AGENT`, trusted-upstream operators must also map to a Matrix administrator; without it, email-only trusted-upstream dashboard operators are allowed.
@@ -21291,6 +21380,9 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](https://docs.mindroom.chat/hooks/) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
+Plugin API 1.71 adds optional `ProviderCall.codex_usage_scope`, an opaque key for retained personal Codex usage attribution.
+It does not contain requester IDs, connection names, or credentials.
+Plugins that create provider attempts can leave it unset.
 Plugin API 1.70 adds [`runtime_room_reader`](#reading-a-room) for trusted background room reads.
 Plugin API 1.69 adds verified plaintext power reads for [routes](#reading-a-room) and [tools](#tool-runtime-context), and the [requester identity helpers](#people-agents-and-administrators).
 Plugin API 1.68 adds [`OAuthDiscoveryConfig.client_registration`](#oauth-providers), an opt-in registration preference of `"auto"`, `"dcr"`, or `"cimd"`.
@@ -32895,6 +32987,11 @@ The MindRoom software running in your selected installation accesses Google user
 Granting that access does not give the MindRoom project maintainers general access to your Google Account or automatically send them your OAuth tokens or Google data from a local or self-hosted installation.
 When a paired local installation uses MindRoom's desktop OAuth client, the provisioning service sends the app client configuration to that installation and Google returns the authorization response directly to its loopback callback.
 The local MindRoom process performs the token exchange with Google and stores the resulting tokens; the provisioning service does not receive the Google authorization code, tokens, or Google API data.
+Hosted MindRoom SaaS instances using the shared Web OAuth app send the browser's Google authorization response through the platform relay.
+The relay exchanges codes and refreshes tokens on behalf of the hosted installation without storing codes or tokens or reading Google Workspace content.
+The Google Web app client secret stays in the platform backend; it is never sent to the hosted installation.
+The installation stores its access tokens and sealed, tenant-bound refresh handles in its credential store.
+
 Control of the OAuth app registration lets the project maintainers manage or disable the client, but it does not by itself reveal a user's OAuth tokens or Google data to them.
 
 Depending on the integrations you connect, this data can include your Google identity information, Gmail messages and metadata, Drive file metadata and contents, Docs document contents, Calendar data, Sheets spreadsheet values, Tasks task lists and tasks, and Google Cloud data such as BigQuery table schemas and query results.

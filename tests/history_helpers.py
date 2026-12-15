@@ -106,6 +106,18 @@ if TYPE_CHECKING:
 _DEFAULT_TEST_COMPACTION = CompactionConfig()
 
 
+def codex_history_model(slot: str | None, *fallbacks: str) -> ModelConfig:
+    """Build same-upstream Codex aliases with enough context for test summaries."""
+    extra = {"auth_scope": "user"} if slot is None else {"auth_scope": "user", "connection": slot}
+    return ModelConfig(
+        provider="codex",
+        id="same-upstream",
+        context_window=48_000,
+        extra_kwargs=extra,
+        fallbacks=list(fallbacks),
+    )
+
+
 def stored_turn(turn: TurnMessages, *, requester: str) -> RunRecord:
     """Return the run that stores ``turn`` and the answer "Answered.", each message as a load reads it back."""
     messages = [*turn.in_request_order(), Message(role="assistant", content="Answered.")]

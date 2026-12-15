@@ -66,7 +66,7 @@ _UNAVAILABLE_COOLDOWN_SECONDS = 120.0
 
 @dataclass(frozen=True, slots=True)
 class ChainModel:
-    """One fallback model: its configured reference, context window, provider builder, and cooldown key."""
+    """A model eligible on the selected route, built lazily with a per-account cooldown key."""
 
     name: str
     context_window: int | None
@@ -271,6 +271,7 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
     model_name: str,
     chain: Sequence[ChainModel],
     cooldown_key: str,
+    connection: str | None = None,
     allow_fallback: Callable[[str], bool] | None = None,
 ) -> AsyncIterator[StreamEvent]:
     """Stream ``request`` on ``inner`` (``model_name``), then on eligible ``chain`` members while models fail over.
@@ -316,6 +317,7 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
             model_name=member.name,
             capabilities=provider.capabilities,
             login_required_provider=login_required_provider if is_fallback else None,
+            login_required_connection=connection if is_fallback and login_required_provider is not None else None,
         )
         selection: tuple[StreamEvent, ...] = (ReasoningReset(), selected) if saw_reasoning else (selected,)
         committed_output = committed_tool = False
@@ -381,8 +383,12 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
                 request.refused_routes.add(member.cooldown_key)
             excluded_by_size |= rejects_required_input
             failure = (member.name, error)
-            if isinstance(error, AuthenticationFailed) and error.code == PROVIDER_LOGIN_REQUIRED:
-                login_required_provider = login_required_provider or error.provider
+            if (
+                login_required_provider is None
+                and isinstance(error, AuthenticationFailed)
+                and error.code == PROVIDER_LOGIN_REQUIRED
+            ):
+                login_required_provider = error.provider
         else:
             _clear_cooldown(member.cooldown_key, seen[member.cooldown_key])
             if not pinned and request.refused_routes is not None:

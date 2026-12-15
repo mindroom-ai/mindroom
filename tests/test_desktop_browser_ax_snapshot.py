@@ -49,6 +49,7 @@ from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.custom_tools.browser import BrowserTools
 from mindroom.desktop.browser_contract import PlaywrightBrowserError
 from mindroom.desktop.local_browser_actions import ACTION_HANDLERS
+from tests.cpu_budget_helpers import cpu_budget
 from tests.support.playwright_browser import (  # noqa: F401
     SharedChromium,
     playwright_driver_only,
@@ -786,7 +787,7 @@ def test_dom_snapshot_handles_negative_string_index_and_ancestor_opacity_zero() 
 def test_dom_snapshot_indexes_3000_list_items_in_linear_time_with_lazy_selectors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Indexing a flat <ul> with 3,000 <li> items runs in O(N) well under 0.5s and builds CSS selectors lazily."""
+    """Index 3,000 <li> items within 0.5s of thread CPU time and build CSS selectors lazily."""
     item_count = 3000
     strings = ["frame-1", "#document", "HTML", "BODY", "UL", "LI", "1", "visible", "block"]
     payload = {
@@ -820,11 +821,8 @@ def test_dom_snapshot_indexes_3000_list_items_in_linear_time_with_lazy_selectors
 
     monkeypatch.setattr(bds, "_build_dom_selector", _counting_build)
 
-    start = time.perf_counter()
-    by_frame, _ = index_dom_snapshot_documents(payload)
-    elapsed = time.perf_counter() - start
-
-    assert elapsed < 0.5, f"Indexing 3,000 <li> items took {elapsed:.3f}s (expected < 0.5s)"
+    with cpu_budget(0.5):
+        by_frame, _ = index_dom_snapshot_documents(payload)
     assert selector_calls == 0
 
     nodes = by_frame["frame-1"]

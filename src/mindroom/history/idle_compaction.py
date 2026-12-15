@@ -87,7 +87,9 @@ def resolve_idle_compaction_threshold(
     plan: ResolvedHistoryExecutionPlan,
     idle_config: IdleCompactionConfig,
 ) -> int | None:
-    """Resolve the idle threshold without exceeding the foreground trigger or usable replay budget."""
+    """Resolve the idle threshold when the conversation's warm connection can summarize its history."""
+    if not plan.can_summarize_on_active_connection:
+        return None
     window, trigger, limit = plan.replay_window_tokens, plan.trigger_tokens, plan.limit_tokens
     if window is None or trigger is None or limit is None:
         return None

@@ -14,9 +14,9 @@ from mindroom.model_defaults import CODEX_GPT_ALIAS, CODEX_GPT_ENDPOINT
 from mindroom.providers.names import ENDPOINT_VARIABLES, ROUTE_PROVIDERS, provider_route
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterator, Mapping
 
-    from mindroom.config.models import ModelConfig
+    from mindroom.config.models import ModelConfig, ModelPricing
     from mindroom.constants import RuntimePaths
 
 # The prefixes of model ids as the Kimi Code and Codex CLI configs and LLM plugins write them, which the endpoints
@@ -59,4 +59,14 @@ def resolve_base_url(
     return get_secret_from_env(variable, runtime_paths=runtime_paths) if variable else None
 
 
-__all__ = ["model_identity", "resolve_base_url"]
+def configured_model_prices(
+    models: Mapping[str, ModelConfig],
+) -> Iterator[tuple[ModelIdentity, str, ModelPricing]]:
+    """Yield configured prices by upstream identity, in stable alias order, without doing billing work."""
+    for alias in sorted(models):
+        model = models[alias]
+        if model.pricing is not None:
+            yield model_identity(model), model.provider, model.pricing
+
+
+__all__ = ["configured_model_prices", "model_identity", "resolve_base_url"]

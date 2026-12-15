@@ -1285,7 +1285,7 @@ async def test_sustained_stream_capacity_runner_uses_one_deadline_and_emits_phas
 async def test_sustained_stream_capacity_rejects_shutdown_durable_recovery_marker_delta(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A clean stop verdict cannot hide a new incomplete-drain recovery marker."""
+    """A new shutdown recovery marker rejects capacity without discarding settled measurements."""
     stack = ManagedTuwunelStack(profile="sustained-stream-capacity")
     stack.agent_id = "@mindroom_general:example"
     stack.load_sender_id = "@mindroom_load_sender:example"
@@ -1349,8 +1349,36 @@ async def test_sustained_stream_capacity_rejects_shutdown_durable_recovery_marke
     monkeypatch.setattr(stack, "restart_shutdown_failure_count", lambda: marker_count)
     monkeypatch.setattr(stack, "log_count", lambda *_markers: 0)
     try:
-        with pytest.raises(AssertionError, match="durable_drain_failure_markers=1"):
+        with pytest.raises(AssertionError, match="durable_drain_failure_markers=1") as exc:
             await runner._run_sustained_stream_capacity()
+
+        reasons, separator, payload = str(exc.value).partition("\nsettled capacity evidence: ")
+        assert reasons == "sustained-stream-capacity acceptance failures:\ndurable_drain_failure_markers=1"
+        assert separator, "missing settled capacity evidence"
+        evidence = json.loads(payload)
+        assert evidence == {
+            **evidence,
+            "profile": "sustained-stream-capacity",
+            "status": "FAIL",
+            "min_active_stream_seconds": 47.0,
+            "max_active_stream_seconds": 47.0,
+            "full_overlap_seconds": 46.0,
+            "peak_active_streams": 2,
+            "health_checks": 2,
+            "health_samples_while_root_release": 1,
+            "pending_journal_rows": 0,
+            "unacknowledged_outbox_rows": 0,
+            "durable_drain_failure_markers": 1,
+        }
+        for phase in (
+            "root_release",
+            "terminal_settlement",
+            "durable_drain",
+            "reaction_fence",
+            "final_audit",
+            "shutdown",
+        ):
+            assert evidence[f"phase_{phase}_seconds"] >= 0
     finally:
         stack.close()
 

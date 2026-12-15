@@ -22,7 +22,7 @@ from urllib.parse import parse_qs, urlparse
 import httpx2
 import pytest
 from authlib.integrations import httpx_client as authlib_httpx_client
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.routing import APIRoute, iter_route_contexts
 from fastapi.testclient import TestClient
 from httpx import AsyncClient, ConnectError, MockTransport, Request, Response
@@ -32,6 +32,7 @@ from mindroom import constants
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.api import auth, main
 from mindroom.api import oauth as oauth_api
+from mindroom.api.credentials import router as credentials_router
 from mindroom.api.credentials_oauth_flows import _PendingOAuthState
 from mindroom.api.credentials_oauth_flows import (
     issue_pending_oauth_state as credentials_oauth_flows_issue_pending_oauth_state,
@@ -56,7 +57,11 @@ from mindroom.oauth import reset_execution as oauth_reset_execution
 from mindroom.oauth import service as oauth_service
 from mindroom.oauth.credential_binding import oauth_credential_binding, oauth_credential_binding_payload
 from mindroom.oauth.credential_lifecycle import OAuthCredentialConflictError, oauth_credentials_satisfy_identity_policy
-from mindroom.oauth.google import GOOGLE_GMAIL_SETTINGS_SCOPE, google_oauth_provider
+from mindroom.oauth.google import (
+    _GOOGLE_PROVISIONED_CLIENT_FETCHED_AT_KEY,
+    GOOGLE_GMAIL_SETTINGS_SCOPE,
+    google_oauth_provider,
+)
 from mindroom.oauth.providers import (
     OAuthAccessVerificationContext,
     OAuthAccessVerificationResult,
@@ -7549,3 +7554,284 @@ def test_dashboard_oauth_routes_refuse_an_unauthenticated_request(tmp_path: Path
         response = client.request(method, path, headers={"Origin": str(client.base_url).rstrip("/")})
 
     assert response.status_code == 401
+
+
+_RELAY_URL = "https://api.mindroom.chat/oauth/google"
+_RELAY_ORIGIN = "https://12.mindroom.chat"
+
+
+def _relay_paths(tmp_path: Path, *, omit: tuple[str, ...] = (), **overrides: str) -> constants.RuntimePaths:
+    process_env = {
+        constants.OWNER_MATRIX_USER_ID_ENV: "@alice:example.org",
+        "CUSTOMER_ID": "12",
+        "MINDROOM_PLATFORM_GOOGLE_OAUTH_URL": _RELAY_URL,
+        "MINDROOM_PLATFORM_SSO_SECRET": "test-sso-secret",
+        "MINDROOM_PUBLIC_URL": _RELAY_ORIGIN,
+        **overrides,
+    }
+    return _runtime_paths(tmp_path, {key: value for key, value in process_env.items() if key not in omit})
+
+
+def _mock_relay_transport(monkeypatch: pytest.MonkeyPatch, handler: Callable[[Request], Response]) -> None:
+    transport = MockTransport(handler)
+    monkeypatch.setattr(
+        "mindroom.oauth.google_platform_relay.httpx.AsyncClient",
+        lambda **kw: AsyncClient(transport=transport, **kw),
+    )
+
+
+def _drive_relay_metadata(request: Request) -> Response:
+    assert str(request.url) == f"{_RELAY_URL}/client"
+    return Response(200, json={"client_id": "relay-client", "allowed_providers": ["google_drive"]})
+
+
+def test_relay_status_refreshes_with_stale_metadata_and_preserves_grant_during_stop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Status uses the cached client, and a temporary refresh denial never drops the saved grant."""
+    paths = _relay_paths(tmp_path)
+    provider = google_oauth_provider("google_drive")
+    manager = get_runtime_credentials_manager(paths)
+    token_url = f"{_RELAY_URL}/token"
+    refresh_token = "mr1r.saved-grant"
+    stopped = True
+
+    def refresh(request: httpx2.Request) -> httpx2.Response:
+        assert (request.method, str(request.url)) == ("POST", token_url)
+        assert parse_qs(request.content.decode())["refresh_token"] == [refresh_token]
+        if stopped:
+            return httpx2.Response(503, json={"error": "temporarily_unavailable"})
+        return httpx2.Response(200, json={"access_token": "refreshed-access", "expires_in": 3600})
+
+    def unexpected_metadata(_request: Request) -> Response:
+        msg = "Status must not fetch relay metadata"
+        raise AssertionError(msg)
+
+    real_client = authlib_httpx_client.AsyncOAuth2Client
+    monkeypatch.setattr(
+        authlib_httpx_client,
+        "AsyncOAuth2Client",
+        lambda **kwargs: real_client(transport=httpx2.MockTransport(refresh), **kwargs),
+    )
+    monkeypatch.setattr("mindroom.oauth.google_platform_relay._metadata_retry_after", {})
+    _mock_relay_transport(monkeypatch, _drive_relay_metadata)
+    with TestClient(_make_test_app(paths, _config_payload()), base_url=_RELAY_ORIGIN) as client:
+        login_with_api_key(client)
+        connect = client.get("/api/oauth/google_drive/authorize?agent_name=general", follow_redirects=False)
+        assert connect.status_code == 307, connect.text
+        cached = manager.load_credentials("google_oauth_client")
+        assert cached is not None
+        cached[_GOOGLE_PROVISIONED_CLIENT_FETCHED_AT_KEY] = 1.0
+        manager.save_credentials("google_oauth_client", cached)
+        _mock_relay_transport(monkeypatch, unexpected_metadata)
+        _publish_stored_oauth_credentials(
+            provider,
+            paths,
+            {
+                "client_id": "relay-client",
+                "token": "expired-access",
+                "refresh_token": refresh_token,
+                "token_uri": token_url,
+                "scopes": list(provider.scopes),
+                "expires_at": 1.0,
+                "_oauth_claims": {"sub": "google-account"},
+                "_oauth_claims_verified": True,
+            },
+        )
+        before = _stored_oauth_credentials(provider, paths)
+        assert before is not None
+        status_path = "/api/oauth/google_drive/status?agent_name=general"
+        denied = client.get(status_path)
+        assert denied.status_code == 200, denied.text
+        assert denied.json()["issue"] == "temporarily_unavailable"
+        assert denied.json()["has_saved_grant"] is True
+        assert _stored_oauth_credentials(provider, paths) == before
+
+        stopped = False
+        resumed = client.get(status_path)
+        assert resumed.status_code == 200, resumed.text
+        assert resumed.json()["connected"] is True
+
+    assert manager.load_credentials("google_oauth_client") == cached
+    after = _stored_oauth_credentials(provider, paths)
+    assert after is not None
+    assert after["token"] == "refreshed-access"
+    assert after["refresh_token"] == refresh_token
+
+
+@pytest.mark.parametrize(
+    ("public_url", "hostname", "expected"),
+    [
+        (_RELAY_ORIGIN, "12.mindroom.chat", 307),
+        (_RELAY_ORIGIN, "34.mindroom.chat", 503),
+        (None, "12.mindroom.chat", 503),
+    ],
+)
+def test_relay_connect_admits_only_the_configured_public_host(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    public_url: str | None,
+    hostname: str,
+    expected: int,
+) -> None:
+    """A platform relay is not a blanket exemption for provisioned clients on remote hosts."""
+    paths = (
+        _relay_paths(tmp_path, MINDROOM_PUBLIC_URL=public_url)
+        if public_url is not None
+        else _relay_paths(tmp_path, omit=("MINDROOM_PUBLIC_URL",))
+    )
+    api_app = _make_test_app(paths, _config_payload())
+    _mock_relay_transport(monkeypatch, _drive_relay_metadata)
+    with TestClient(api_app, base_url=f"https://{hostname}") as client:
+        login_with_api_key(client)
+        response = client.get("/api/oauth/google_drive/authorize?agent_name=general", follow_redirects=False)
+    assert response.status_code == expected, response.text
+    if expected == 503:
+        assert "Open MindRoom at its configured MINDROOM_PUBLIC_URL" in _error_detail(response)
+    if expected == 307:
+        assert parse_qs(urlparse(response.headers["location"]).query)["redirect_uri"] == [f"{_RELAY_URL}/callback"]
+
+
+@pytest.mark.parametrize(
+    ("omit", "origin"),
+    [((), "https://34.mindroom.chat"), (("MINDROOM_PUBLIC_URL",), _RELAY_ORIGIN)],
+    ids=["wrong-host", "no-public-url"],
+)
+def test_relay_status_does_not_offer_a_cached_client_on_the_wrong_host(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    omit: tuple[str, ...],
+    origin: str,
+) -> None:
+    """A client cached by Connect is only offered on a remote host that can receive the callback."""
+    _mock_relay_transport(monkeypatch, _drive_relay_metadata)
+    paths = _relay_paths(tmp_path)
+    with TestClient(_make_test_app(paths, _config_payload()), base_url=_RELAY_ORIGIN) as client:
+        login_with_api_key(client)
+        connect = client.get("/api/oauth/google_drive/authorize?agent_name=general", follow_redirects=False)
+        assert connect.status_code == 307, connect.text
+        assert client.get("/api/oauth/google_drive/status").json()["has_client_config"] is True
+
+    paths = _relay_paths(tmp_path, omit=omit)
+    with TestClient(_make_test_app(paths, _config_payload()), base_url=origin) as client:
+        login_with_api_key(client)
+        status = client.get("/api/oauth/google_drive/status")
+        assert status.status_code == 200, status.text
+        assert status.json()["has_client_config"] is False
+        assert status.json()["can_provision_client"] is False
+
+
+@pytest.mark.parametrize("problem", ["disabled", "network", "missing_sso_secret", "missing_customer_id"])
+def test_relay_status_offers_client_setup_when_bootstrap_is_unavailable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    problem: str,
+) -> None:
+    """Only Connect tries fetching relay metadata; status can offer it without an up-front network call."""
+    omitted_keys = {"missing_customer_id": "CUSTOMER_ID", "missing_sso_secret": "MINDROOM_PLATFORM_SSO_SECRET"}
+    runtime_paths = _relay_paths(tmp_path, omit=(omitted_keys[problem],) if problem in omitted_keys else ())
+    payload = _config_payload()
+    payload["agents"]["general"]["tools"] = ["google_calendar"]
+    api_app = _make_test_app(runtime_paths, payload)
+    requests: list[Request] = []
+
+    def metadata_unavailable(request: Request) -> Response:
+        requests.append(request)
+        assert str(request.url) == f"{_RELAY_URL}/client"
+        if problem == "network":
+            msg = "relay unavailable"
+            raise ConnectError(msg, request=request)
+        return Response(503)
+
+    monkeypatch.setattr("mindroom.oauth.google_platform_relay._metadata_retry_after", {})
+    _mock_relay_transport(monkeypatch, metadata_unavailable)
+    with TestClient(api_app, base_url=_RELAY_ORIGIN) as client:
+        login_with_api_key(client)
+        response = client.get("/api/oauth/google_calendar/status")
+        assert response.status_code == 200, response.text
+        assert response.json()["has_client_config"] is False
+        assert response.json()["can_provision_client"] is (not problem.startswith("missing_"))
+        assert response.json()["client_config_service"] == "google_calendar_oauth_client"
+        assert not requests
+        connect = client.get("/api/oauth/google_calendar/authorize?agent_name=general", follow_redirects=False)
+
+    assert connect.status_code == 503, connect.text
+    assert get_runtime_credentials_manager(runtime_paths).load_credentials("google_oauth_client") is None
+    assert len(requests) == (0 if problem.startswith("missing_") else 1)
+
+
+@pytest.mark.parametrize(
+    ("provider_id", "tool", "relay_allowed"),
+    [
+        ("google_sheets", "google_sheets", True),
+        ("google_gmail", "gmail", False),
+        ("google_drive", "google_drive", False),
+        ("google_cloud", "google_bigquery", False),
+    ],
+)
+def test_custom_google_client_setup_does_not_replace_the_shared_relay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider_id: str,
+    tool: str,
+    *,
+    relay_allowed: bool,
+) -> None:
+    """A custom client must not disconnect another provider using the relay, even if both are allowlisted."""
+    paths = _relay_paths(tmp_path)
+    payload = _config_payload()
+    payload["agents"]["general"]["tools"] = [tool, "google_calendar"]
+    api_app = _make_test_app(paths, payload)
+    api_app.include_router(credentials_router, dependencies=[Depends(auth.verify_user)])
+    calendar_provider = google_oauth_provider("google_calendar")
+    allowed_providers = [calendar_provider.id, provider_id] if relay_allowed else [calendar_provider.id]
+
+    def metadata(request: Request) -> Response:
+        assert str(request.url) == f"{_RELAY_URL}/client"
+        return Response(200, json={"client_id": "relay-client", "allowed_providers": allowed_providers})
+
+    _mock_relay_transport(monkeypatch, metadata)
+    with TestClient(api_app, base_url=_RELAY_ORIGIN) as client:
+        login_with_api_key(client)
+        authorize_calendar = "/api/oauth/google_calendar/authorize?agent_name=general"
+        calendar = client.get(authorize_calendar, follow_redirects=False)
+        assert calendar.status_code == 307, calendar.text
+        _publish_stored_oauth_credentials(
+            calendar_provider,
+            paths,
+            {
+                "client_id": "relay-client",
+                "token": "saved-calendar-access",
+                "token_uri": f"{_RELAY_URL}/token",
+                "scopes": list(calendar_provider.scopes),
+            },
+        )
+        calendar_status_path = "/api/oauth/google_calendar/status?agent_name=general"
+        assert client.get(calendar_status_path).json()["connected"] is True
+        status_path = f"/api/oauth/{provider_id}/status"
+        status = client.get(status_path)
+        assert status.status_code == 200, status.text
+        assert status.json()["has_client_config"] is relay_allowed
+        assert status.json()["can_provision_client"] is False
+        service = status.json()["client_config_service"]
+        saved = client.post(
+            f"/api/credentials/{service}",
+            json={"credentials": {"client_id": "custom-client", "client_secret": "custom-secret"}},
+        )
+        assert saved.status_code == 200, saved.text
+        assert client.get(calendar_status_path).json()["connected"] is True
+        assert service == f"{provider_id}_oauth_client"
+        assert status.json()["client_config_redirect_uri_supported"] is True
+        assert client.get(status_path).json()["has_custom_client_config"] is True
+        custom = client.get(f"/api/oauth/{provider_id}/authorize?agent_name=general", follow_redirects=False)
+        assert custom.status_code == 307, custom.text
+        custom_params = parse_qs(urlparse(custom.headers["location"]).query)
+        assert custom_params["client_id"] == ["custom-client"]
+        assert custom_params["redirect_uri"] == [f"{_RELAY_ORIGIN}/api/oauth/{provider_id}/callback"]
+        calendar = client.get(authorize_calendar, follow_redirects=False)
+
+    assert calendar.status_code == 307, calendar.text
+    params = parse_qs(urlparse(calendar.headers["location"]).query)
+    assert params["client_id"] == ["relay-client"]
+    assert params["redirect_uri"] == [f"{_RELAY_URL}/callback"]

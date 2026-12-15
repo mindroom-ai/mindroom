@@ -623,7 +623,9 @@ def _populate_codex_settings(
         and runtime.execution_identity.requester_id
         and runtime.codex_requester_id is not None
     ):
-        extra_kwargs["codex_home"] = str(user_codex_home(paths.storage_root, runtime.codex_requester_id))
+        extra_kwargs["codex_home"] = str(
+            user_codex_home(paths.storage_root, runtime.codex_requester_id, extra_kwargs.get("connection")),
+        )
     configured_home = extra_kwargs.get("codex_home")
     if configured_home is not None and not isinstance(configured_home, str):
         msg = "codex_home must be a path string"

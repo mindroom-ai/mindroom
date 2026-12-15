@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import cached_property
@@ -89,6 +90,7 @@ __all__ = [
     "ToolConfigEntry",
     "ToolDeferMode",
     "ToolTracePreviewConfig",
+    "allows_connection_fallback",
     "effective_model_reference",
     "fallback_references",
     "lazy_loading_prohibited_reason",
@@ -97,6 +99,7 @@ __all__ = [
     "resolve_prompt_cache_keep_warm",
     "split_model_reference",
     "unsupported_level_message",
+    "valid_codex_connection",
     "validate_unique_tool_entries",
 ]
 
@@ -1349,6 +1352,33 @@ class ModelConfig(BaseModel):
             raise ValueError(msg)
         return self
 
+    @model_validator(mode="after")
+    def _validate_codex_connection(self) -> Self:
+        extra = self.extra_kwargs or {}
+        if "connection" not in extra:
+            return self
+        if not valid_codex_connection(extra["connection"]):
+            msg = (
+                "extra_kwargs.connection must be a lowercase slug (1 to 32 characters; default and shared are reserved)"
+            )
+            raise ValueError(msg)
+        if provider_route(self.provider) != "codex" or extra.get("auth_scope") != "user":
+            msg = 'extra_kwargs.connection requires Codex auth_scope "user"'
+            raise ValueError(msg)
+        if (
+            self.host is not None
+            or self.configured_api_key() is not None
+            or (extra.get("client_params") or {}).get("api_key") is not None
+        ):
+            msg = "A named Codex connection cannot be combined with a host or API key"
+            raise ValueError(msg)
+        return self
+
+    @property
+    def codex_connection(self) -> str | None:
+        """The named personal slot, or None for the unnamed credential route."""
+        return (self.extra_kwargs or {}).get("connection")
+
     def configured_destination(self) -> tuple[object, ...]:
         """Return the settings that identify this provider destination, excluding metadata and fallbacks."""
         return self.provider, self.id, self.api, self.host, self.api_key, self.extra_kwargs
@@ -1382,13 +1412,33 @@ def effective_model_reference(models: Mapping[str, ModelConfig], reference: str)
     return name, level
 
 
+def valid_codex_connection(value: object) -> bool:
+    """Recognize a filesystem-safe named slot, excluding the implicit and shared slots."""
+    return (
+        isinstance(value, str)
+        and value not in {"default", "shared"}
+        and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", value) is not None
+    )
+
+
+def allows_connection_fallback(primary: ModelConfig, candidate: ModelConfig) -> bool:
+    """Only a model explicitly using a named login can fall back to another alias for that login."""
+    if provider_route(candidate.provider) != "codex":
+        return True
+    return primary.codex_connection == candidate.codex_connection
+
+
 def _fallback_order(models: Mapping[str, ModelConfig], name: str) -> list[str]:
     """Return the models ``name`` falls back to, in order: each fallback followed by its own chain, once each."""
     order: list[str] = []
 
     def visit(current: str) -> None:
         for fallback in models[current].fallbacks:
-            if fallback != name and fallback not in order:
+            if (
+                fallback != name
+                and fallback not in order
+                and allows_connection_fallback(models[name], models[fallback])
+            ):
                 order.append(fallback)
                 visit(fallback)
 

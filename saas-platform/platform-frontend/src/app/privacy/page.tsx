@@ -5,7 +5,7 @@ export default function PrivacyPage() {
     <main className="max-w-3xl px-6 py-12 mx-auto space-y-6">
       <PlausibleAnalytics />
       <header className="space-y-2">
-        <p className="text-sm text-muted-foreground">Last reviewed: October 11, 2026</p>
+        <p className="text-sm text-muted-foreground">Last reviewed: November 28, 2026</p>
         <h1 className="text-3xl font-semibold">MindRoom Privacy Notice</h1>
         <p className="text-base text-muted-foreground">
           This hosted control-plane notice supplements the canonical MindRoom privacy policy.
@@ -23,6 +23,26 @@ export default function PrivacyPage() {
         <p>
           This data supports service operation, billing, security, fraud prevention, compliance, and the
           preferences you select.
+        </p>
+      </section>
+      <section className="space-y-3">
+        <h2 className="text-xl font-semibold">Google API Services</h2>
+        <p>
+          When you connect a Google integration, MindRoom uses your Google identity and the data you authorize,
+          such as calendar events, documents, spreadsheets, or tasks, only to provide the features you request.
+          Relevant results may be sent to your configured AI model provider to complete your request. MindRoom
+          does not use Google user data to train AI models, sell it, or share it for advertising.
+        </p>
+        <p>
+          For hosted connections using MindRoom&apos;s shared Google app, the platform processes the authorization
+          code and exchanges or refreshes tokens on behalf of your installation. The platform relay does not
+          store tokens or read your Google Workspace content. You can disconnect in MindRoom or revoke access
+          in your Google Account.
+        </p>
+        <p>
+          The MindRoom software&apos;s use and transfer of information received from Google APIs adheres to the{' '}
+          <a className="text-primary" href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>,
+          including the Limited Use requirements.
         </p>
       </section>
       <section className="space-y-3">
