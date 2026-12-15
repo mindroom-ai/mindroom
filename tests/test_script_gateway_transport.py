@@ -150,29 +150,50 @@ def test_plain_script_tool_translates_gateway_failures(
     assert [(method, path) for method, path, *_ in seen] == [("POST", "/api/script-gateway/calls")]
 
 
-@pytest.mark.parametrize("poll_owner", ["notebook", "other"], ids=["accepted", "conflicting-owner"])
-def test_background_exact_function_validates_receipt_and_pins_canonical_owner(
+@pytest.mark.parametrize(
+    ("stage", "mismatch"),
+    [
+        pytest.param(None, {}, id="accepted"),
+        pytest.param("POST", {"toolkit_name": "notebook"}, id="owner-on-post"),
+        pytest.param("GET", {"toolkit_name": "notebook"}, id="owner-on-get"),
+        pytest.param("GET", {"toolkit_name": None}, id="null-owner"),
+        pytest.param("GET", {"function_name": "other"}, id="wrong-function"),
+        pytest.param("GET", {"arguments_digest": "other"}, id="wrong-digest"),
+        pytest.param("GET", {"run_id": "other"}, id="wrong-run"),
+        pytest.param("GET", {"call_id": "other"}, id="wrong-call"),
+    ],
+)
+def test_background_exact_function_validates_the_original_request_on_post_and_get(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    poll_owner: str,
+    stage: str | None,
+    mismatch: dict[str, object],
 ) -> None:
-    """A bare selector resolves once; a poll for a different canonical owner is a conflict."""
+    """Only the literal omitted-toolkit identity can match a bare request or any of its polls."""
 
     def respond(handler: BaseHTTPRequestHandler) -> None:
-        if handler.command == "POST":
-            _send_receipt(handler, seen[0][-1], "pending", toolkit_name="notebook")
-        else:
-            _send_receipt(handler, seen[0][-1], "completed", toolkit_name=poll_owner, result=8)
+        if stage is None and len(seen) == 1:
+            _send(handler, 503, b"{}")
+            return
+        details: dict[str, object] = {"toolkit_name": "", "result": 8}
+        if stage == handler.command:
+            details.update(mismatch)
+        state = "pending" if handler.command == "POST" else "completed"
+        _send_receipt(handler, seen[0][-1], state, **details)
 
     with _serve(respond) as (url, seen):
         _configure(monkeypatch, tmp_path, gateway_url=url)
         monkeypatch.setenv(ENTRY_ENV, "script")
-        if poll_owner == "notebook":
+        if stage is None:
             assert tool("tally", function="score", toolkit="memo") == 8
         else:
-            with pytest.raises(ToolError, match="different tool request"):
+            with pytest.raises(ToolError, match=r"different tool request|invalid receipt"):
                 tool("tally", function="score", toolkit="memo")
-    assert [method for method, *_ in seen] == ["POST", "GET"]
+    if stage is None:
+        assert [method for method, *_ in seen] == ["POST", "POST", "GET"]
+        assert seen[0][-1] == seen[1][-1]
+    else:
+        assert [method for method, *_ in seen] == (["POST"] if stage == "POST" else ["POST", "GET"])
     request = json.loads(seen[0][-1])
     assert "toolkit_name" not in request
     assert (request["function_name"], request["arguments"]) == ("tally", {"function": "score", "toolkit": "memo"})
@@ -186,7 +207,7 @@ def test_background_tool_ignores_cached_keyword_but_accepts_it_in_payload_mappin
 
     def respond(handler: BaseHTTPRequestHandler) -> None:
         body = seen[-1][-1]
-        owner = json.loads(body).get("toolkit_name", "shell")
+        owner = json.loads(body).get("toolkit_name", "")
         _send_receipt(handler, body, "completed", toolkit_name=owner, result={"exit_code": 0, "output": "ok"})
 
     with _serve(respond) as (url, seen):

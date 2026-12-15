@@ -109,7 +109,7 @@ script_write(
 
 ## Calling Agent Tools From A Script
 
-Import `tool` and `ToolError` from `mindroom.workflow` and pass the toolkit and function names followed by JSON-compatible keyword arguments.
+Import `tool` and `ToolError` from `mindroom.workflow` and pass the toolkit and function names, or just the exact function name when it matches one launch grant, followed by JSON-compatible keyword arguments.
 
 ```python
 from mindroom.workflow import ToolError, tool

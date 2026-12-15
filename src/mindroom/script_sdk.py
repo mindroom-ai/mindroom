@@ -71,7 +71,6 @@ class MindRoomToolCallError(RuntimeError):
 @dataclass(frozen=True, slots=True)
 class _Receipt:
     call_id: str
-    toolkit_name: str
     state: str
     result: object | None
     error: object | None
@@ -126,7 +125,7 @@ class MindRoomTools:
                 path,
                 payload if method == "POST" else None,
                 call_id=call_id,
-                toolkit_name=toolkit_name,
+                toolkit_name="" if toolkit_name is None else toolkit_name,
                 function_name=function_name,
                 arguments_digest=arguments_digest,
             )
@@ -134,7 +133,6 @@ class MindRoomTools:
                 return receipt.result
             if receipt.state != "pending":
                 raise MindRoomToolCallError.from_receipt(receipt)
-            toolkit_name = receipt.toolkit_name  # Pin the authenticated POST binding before any receipt lookup.
             method, path = "GET", receipt_path
             time.sleep(self._poll_interval_seconds)
 
@@ -145,7 +143,7 @@ class MindRoomTools:
         body: object = None,
         *,
         call_id: str,
-        toolkit_name: str | None,
+        toolkit_name: str,
         function_name: str,
         arguments_digest: str,
     ) -> _Receipt:
@@ -234,7 +232,7 @@ def _parse_receipt(
     *,
     expected_run_id: str,
     expected_call_id: str,
-    expected_toolkit_name: str | None,
+    expected_toolkit_name: str,
     expected_function_name: str,
     expected_arguments_digest: str,
 ) -> _Receipt:
@@ -250,8 +248,6 @@ def _parse_receipt(
     if (
         run_id != expected_run_id
         or call_id != expected_call_id
-        or not isinstance(toolkit_name, str)
-        or not 1 <= len(toolkit_name) <= 128
         or not isinstance(state, str)
         or state
         not in {
@@ -263,7 +259,7 @@ def _parse_receipt(
     ):
         raise _invalid_receipt(expected_call_id)
     if (
-        (expected_toolkit_name is not None and toolkit_name != expected_toolkit_name)
+        toolkit_name != expected_toolkit_name
         or function_name != expected_function_name
         or arguments_digest != expected_arguments_digest
     ):
@@ -275,7 +271,6 @@ def _parse_receipt(
         )
     return _Receipt(
         call_id=expected_call_id,
-        toolkit_name=toolkit_name,
         state=state,
         result=payload.get("result"),
         error=payload.get("error"),
