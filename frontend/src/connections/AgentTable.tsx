@@ -266,7 +266,7 @@ export function AgentTable({
           <Input
             type="search"
             aria-label="Search agents, tools, or services"
-            placeholder="Search agents, tools, services"
+            placeholder="Agents, tools, services"
             className="h-11 ps-9"
             value={search}
             onChange={(event) => setSearch(event.target.value)}
