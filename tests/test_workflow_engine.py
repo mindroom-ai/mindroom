@@ -537,6 +537,43 @@ async def test_exact_name_and_qualified_replay_share_the_saved_effect(stack: Wor
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("toolkit", ["delegate", None], ids=["qualified", "bare"])
+async def test_converted_delegate_replays_across_tool_spellings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    toolkit: str | None,
+) -> None:
+    """The saved agent request still replays by its tool digest after delegation is removed."""
+    with workflow_stack(
+        tmp_path,
+        extra_tools=("workflow",),
+        other_agents=("helper",),
+        delegate_to=("helper",),
+    ) as stack:
+        await stack.open_jobs()
+        stack.script_agents(monkeypatch)
+        await stack.start()
+        try:
+            model = stack.child_script(answer("helped"), agent="helper")
+            args = {"task": "Help with this.", "agent_name": "helper"}
+            assert await stack.result("@0", "tool", tool_args(toolkit, "run_subagent", **args)) == "helped"
+            [node] = stack.status(stack.run_id)[1]
+            assert node.handle is not None
+            digest = node_digest("tool", tool_args("delegate", "run_subagent", **args))
+            assert (node.kind, node.handle.kind, node.digest) == ("agent", "job", digest)
+            await stack.finish_attempt(error="resume for the test")
+
+            stack.context.config.agents["watcher"].delegate_to.clear()
+            _change_workflow_tools(stack, "shell")
+            await stack.resume(stack.run_id)
+            replay = tool_args(None if toolkit else "delegate", "run_subagent", **args)
+            cached = await stack.submit("@0", "tool", replay)
+            assert (cached.cached, cached.result, len(model.requests)) == (True, "helped", 1)
+        finally:
+            await stack.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("replay", ["edited", "uncached", "rerun"])
 async def test_bare_tool_binds_live_only_for_a_new_generation(stack: WorkflowStack, replay: str) -> None:
     """An old receipt supplies its owner for replay, not for a fresh ambiguous side effect."""
