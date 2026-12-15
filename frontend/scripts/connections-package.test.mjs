@@ -37,6 +37,24 @@ await test("packed CSS includes the workspace rules without styling the host", a
       );
     }
   });
+  for (const [target, property] of [
+    ["*", "padding"],
+    ["*", "border-color"],
+    ["button", "border-radius"],
+    ["select", "border-radius"],
+  ]) {
+    let found = false;
+    css.walkDecls(property, (decl) => {
+      const rule = decl.parent;
+      if (!rule.selectors?.includes(`.mr-connections-root ${target}`)) return;
+      found = true;
+      assert.ok(
+        rule.parent.name === "layer" && !decl.important,
+        `workspace reset overrides host styles: ${target} { ${property} }`,
+      );
+    });
+    assert.ok(found, `missing workspace reset: ${target} { ${property} }`);
+  }
   css.walkAtRules(/^(keyframes|property)$/, (rule) => {
     assert.match(
       rule.params,

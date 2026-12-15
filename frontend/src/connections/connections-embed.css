@@ -1,6 +1,7 @@
 /* Compiled and scoped by vite.connections-library.config.ts, not the standalone build. */
 @import "tailwindcss/theme.css";
-@import "tailwindcss/preflight.css";
+/* Keep scoped resets below hosts' unlayered styles, including slot controls. */
+@import "tailwindcss/preflight.css" layer(mr-connections-reset);
 @source "./*.{ts,tsx}";
 @source not "./*.test.{ts,tsx}";
 @source not "./{main,Connections,ConnectionsHeader,ConnectionsSignIn,StandaloneConnectionsHost}.tsx";
@@ -89,10 +90,12 @@
   color-scheme: dark;
 }
 
-*,
-::before,
-::after {
-  border-color: var(--embed-border);
+@layer mr-connections-reset {
+  *,
+  ::before,
+  ::after {
+    border-color: var(--embed-border);
+  }
 }
 
 .glass-panel,

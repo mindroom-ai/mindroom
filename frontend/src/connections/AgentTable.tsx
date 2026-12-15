@@ -290,7 +290,7 @@ export function AgentTable({
             <Input
               type="search"
               aria-label="Search agents, tools, or services"
-              placeholder="Search agents, tools, services…"
+              placeholder="Agents, tools, services"
               className="h-11 ps-9"
               value={search}
               onChange={(event) => setSearch(event.target.value)}
@@ -351,8 +351,8 @@ export function AgentTable({
                     key={header.id}
                     scope="col"
                     role="columnheader"
-                    // Keep the Agent column aligned with the Tool column of an open agent.
-                    className={`px-3 py-3 font-medium @xl:px-5 ${header.column.id === "agent" ? "w-[44%]" : embedded ? "text-end" : ""}`}
+                    // Keep the column width aligned with Tool below, and the heading with agent names.
+                    className={`px-3 py-3 font-medium @xl:px-5 ${header.column.id === "agent" ? "w-[44%] ps-20 text-start @xl:ps-22" : embedded ? "text-end" : ""}`}
                   >
                     {flexRender(
                       header.column.columnDef.header,
