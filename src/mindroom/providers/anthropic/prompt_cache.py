@@ -41,6 +41,7 @@ from mindroom.providers.tool_policy import disable_tool_selection
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from typing import Literal
 
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ToolChoice
@@ -99,9 +100,9 @@ def _with_prompt_cache_ladder(
     cache_control: dict[str, str],
     *,
     max_markers: int,
+    marker_budget: int,
 ) -> dict[str, Any]:
-    """Add the message rungs, then the tools marker, within the API's marker budget."""
-    marker_budget = max_markers - _count_cache_markers(body)
+    """Add the message rungs, then the tools marker, within the API's remaining marker budget."""
     if marker_budget <= 0:
         return body
     prepared = dict(body)
@@ -110,31 +111,10 @@ def _with_prompt_cache_ladder(
         cache_control,
         min(MESSAGE_RUNG_COUNT, marker_budget),
     )
-    if _count_cache_markers(prepared) < max_markers:
-        marked_tools, tools_marked = mark_last_tool(prepared.get("tools"), cache_control)
-        if tools_marked:
-            prepared["tools"] = marked_tools
-    return prepared
-
-
-def _with_system_prompt(
-    body: dict[str, Any],
-    system: Sequence[str],
-    cache_control: dict[str, str] | None,
-    *,
-    max_markers: int,
-) -> dict[str, Any]:
-    """Send each of the conversation's system texts as its own block, the first marked if the cache budget allows.
-
-    The first system text is the stable prefix (``agent_loop.prompt``), so the turn's context that follows can change
-    without invalidating it. Without system text, a ``system`` the raw request overrides set goes as authored.
-    """
-    if not system:
-        return body
-    blocks: list[dict[str, Any]] = [{"text": text, "type": "text"} for text in system]
-    prepared = {**body, "system": blocks}
-    if cache_control is not None and _count_cache_markers(prepared) < max_markers:
-        blocks[0]["cache_control"] = dict(cache_control)
+    tools = body.get("tools") if "tools" not in (body.get("extra_body") or {}) else None
+    marked_tools, tools_marked = mark_last_tool(tools, cache_control)
+    if tools_marked and (marker_budget > MESSAGE_RUNG_COUNT or _count_cache_markers(prepared) < max_markers):
+        prepared["tools"] = marked_tools
     return prepared
 
 
@@ -176,6 +156,7 @@ def prepare_request_body(
     cache_system_prompt: bool,
     endpoint: str | None = None,
     automatic_breakpoint: bool = False,
+    prompt_cache_ttl: Literal["1h", "5m"] | None = None,
 ) -> dict[str, Any]:
     """Return the request body as it goes on the wire.
 
@@ -201,9 +182,23 @@ def prepare_request_body(
         disabled_choice={"type": "none"},
         tool_fields=("tools", "mcp_servers"),
     )
-    cache_control = prompt_cache_control(extended_cache_time=extended_cache_time) if cache_system_prompt else None
+    system_blocks = [{"text": text, "type": "text"} for text in system]
+    if system_blocks:
+        prepared = {**prepared, "system": system_blocks}
+    if not cache_system_prompt:
+        return prepared
+
     max_markers = MAX_CACHE_MARKERS - int(automatic_breakpoint)
-    prepared = _with_system_prompt(prepared, system, cache_control, max_markers=max_markers)
-    if cache_control is not None:
-        prepared = _with_prompt_cache_ladder(prepared, cache_control, max_markers=max_markers)
-    return prepared
+    marker_count = _count_cache_markers(prepared)
+    marker_budget = max_markers - marker_count
+    if marker_budget <= 0:
+        return prepared
+    # A requested 5m marker must not precede a surviving authored 1h marker.
+    if prompt_cache_ttl is not None and not automatic_breakpoint and not marker_count:
+        extended_cache_time = prompt_cache_ttl == "1h"
+    cache_control = prompt_cache_control(extended_cache_time=extended_cache_time)
+    if system_blocks and "system" not in (prepared.get("extra_body") or {}):
+        first, *rest = system_blocks  # Mark the stable prompt separately from the turn context.
+        prepared = {**prepared, "system": [{**first, "cache_control": dict(cache_control)}, *rest]}
+        marker_budget -= 1
+    return _with_prompt_cache_ladder(prepared, cache_control, max_markers=max_markers, marker_budget=marker_budget)

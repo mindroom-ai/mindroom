@@ -3411,8 +3411,8 @@ async def test_tool_data_named_cache_control_does_not_override_the_write_ttl(tmp
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("authored_in", ["extra_body", "message", "tool-result"])
-async def test_an_authored_block_breakpoint_keeps_the_generated_tool_marker_at_one_hour(
+@pytest.mark.parametrize("authored_in", ["extra_body", "replaced-system", "message", "tool-result"])
+async def test_only_a_surviving_authored_breakpoint_keeps_the_generated_tool_marker_at_one_hour(
     tmp_path: Path,
     authored_in: str,
 ) -> None:
@@ -3421,6 +3421,8 @@ async def test_an_authored_block_breakpoint_keeps_the_generated_tool_marker_at_o
     blocks = [{"type": "text", "text": "Authored content.", "cache_control": long}]
     wire = Wire(sse_reply([{"type": "text", "text": "Hello."}]))
     extra = {"request_params": {"extra_body": {"system": blocks}}} if authored_in == "extra_body" else {}
+    if authored_in == "replaced-system":
+        extra = {"request_params": {"system": blocks}}
     provider = route_provider("anthropic", tmp_path, wire, extra_kwargs=extra)
     messages = _user() if extra else [Message(role="user", content=blocks)]
     if authored_in == "tool-result":
@@ -3437,6 +3439,10 @@ async def test_an_authored_block_breakpoint_keeps_the_generated_tool_marker_at_o
         assert body["messages"][-1]["content"][0]["content"] == blocks
         assert body["system"][0]["cache_control"] == long
         assert len(_markers(body)) <= 4
+    elif authored_in == "replaced-system":
+        short = {"type": "ephemeral"}
+        assert body["system"] == [{"type": "text", "text": "Be brief.", "cache_control": short}]
+        assert body["tools"][0]["cache_control"] == short
     else:
         assert (body["system"] if extra else body["messages"][0]["content"]) == blocks
         assert body["tools"][0]["cache_control"] == long
