@@ -16,6 +16,7 @@ from mindroom.agent_loop.model_loop import ContinueText, LoopHooks, LoopState
 from mindroom.agent_loop.output_limit import OutputLimitPolicy
 from mindroom.budgets.run_budget import RunCostBudget, run_cost_budget_scope
 from mindroom.config.main import Config
+from mindroom.config.models import ModelConfig
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.history.summary_fork import compaction_fork_request
 from mindroom.llm.errors import CODEX_INCLUDED_USAGE_BLOCKED, QUOTA_EXHAUSTED, ProviderError
@@ -96,6 +97,14 @@ def _provider(paths: RuntimePaths) -> ModelProvider:
         ("direct", {"host": "https://example.org"}),
         ("direct", {"fallbacks": ["broker"]}),
         ("direct", {"extra_kwargs": {"paid_overflow": _PAID}}),
+        *(
+            pytest.param(
+                "direct",
+                ModelConfig.model_validate(_models()["direct"]).model_copy(update={"extra_kwargs": {key: value}}),
+                id=f"prebuilt-target-invalid-{key}",
+            )
+            for key, value in (("base_url", 123), ("client_params", ["invalid"]))
+        ),
         ("direct", {"extra_kwargs": {"client_params": {"base_url": "https://api.openai.com.example.org/v1"}}}),
         *(
             pytest.param(name, {"extra_kwargs": extra | override}, id=f"{name}-model-override-{layer}")
@@ -110,11 +119,11 @@ def _provider(paths: RuntimePaths) -> ModelProvider:
         ("broker", {"extra_kwargs": {"request_params": {"route": "fallback"}}}),
     ],
 )
-def test_invalid_overflow_config(name: str, patch: dict[str, object]) -> None:
+def test_invalid_overflow_config(name: str, patch: dict[str, object] | ModelConfig) -> None:
     models = _models()
-    models[name].update(patch)
+    target = patch if isinstance(patch, ModelConfig) else models[name] | patch
     with pytest.raises(ValueError, match="paid_overflow"):
-        Config.model_validate({"models": models})
+        Config.model_validate({"models": models | {name: target}})
 
 
 @pytest.mark.asyncio

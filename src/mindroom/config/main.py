@@ -370,8 +370,12 @@ def _validate_paid_overflow_target(
     field: str,
 ) -> None:
     extra = target.extra_kwargs or {}
-    for authored in (extra.get("base_url"), (extra.get("client_params") or {}).get("base_url")):
-        if authored is not None and authored.rstrip("/") != endpoint:
+    client_params = extra.get("client_params")
+    if client_params is not None and not isinstance(client_params, dict):
+        msg = f"{field} requires extra_kwargs.client_params to be a mapping"
+        raise ValueError(msg)
+    for authored in (extra.get("base_url"), (client_params or {}).get("base_url")):
+        if authored is not None and (not isinstance(authored, str) or authored.rstrip("/") != endpoint):
             msg = f"{field} requires the official {route} endpoint"
             raise ValueError(msg)
     if (

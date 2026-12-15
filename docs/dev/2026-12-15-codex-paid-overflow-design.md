@@ -16,11 +16,13 @@ Direct OpenAI may advance only on a matching HTTP 402/429 quota or rate-limit re
 A timeout or an uncertain gateway/server failure, including HTTP 500/502/504, cannot authorize OpenRouter.
 Record this at the SDK send boundary, not in SSE decoders: once a stream opens, even a statusless error as the first frame does not prove no work or usage.
 One request-owned send history keeps an opened stream or an uncertain send disqualifying across same-route retries, reconnects and corrective reissues, without changing the ordinary retry rules.
-Pinned requests and deferred transient handling cannot overflow; compaction, composer and warm-cache calls cannot opt in through the chat model's configuration.
+Pinned requests and deferred transient handling cannot overflow; conversation history compaction, composer and warm-cache calls cannot opt in through the chat model's configuration.
+Ancillary calls that use the full selected provider, such as skill compaction, can inherit that model's opt-in.
 A fresh model step, including a tool follow-up, starts with the selected subscription again.
 
 Recheck policy and budget eligibility before each paid dispatch, including same-route retries, without the ordinary budget fallback exemption.
-The actual paid route's usage identity must be priced by every applicable USD cap: monthly caps use the live price table, and run caps use the retained table that prices the run's usage.
+The actual paid route's provider and model ID must be present in every applicable USD cap's effective price table: monthly caps use the live table, and run caps use the retained table that prices the run's usage.
+Pricing is keyed by provider and model ID, not by the selected alias.
 Any bound run or session ledger must still have headroom at dispatch, including after a retry wait.
 Under either cap, the final body must keep streaming enabled after SDK extra-body overrides, and Chat Completions must also request a usage chunk.
 OpenRouter is an additional trust boundary: an `openai/` model name does not restrict which upstream provider receives the request.
