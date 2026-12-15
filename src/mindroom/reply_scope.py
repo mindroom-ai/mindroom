@@ -95,7 +95,6 @@ __all__ = [
     "owed_note_write",
     "pause_decision",
     "pause_write",
-    "provisional_reply",
     "release_decision",
     "replaced_for_config_change",
     "suppress_decision",
@@ -130,6 +129,7 @@ class SpanHandle:
 
     silent_schedule: dict[str, str] | None = None
     goal_effect: Callable[[TurnEnding], rl.SettleGoal | None] | None = None
+    replayed_approval: bool = False
 
     def __post_init__(self) -> None:
         """Know from the start whether the claimed reply already shows an event."""
@@ -195,6 +195,25 @@ class SpanHandle:
         if transition.applied and (transition.row is not None or self.span.ended):
             # A durable write recorded the last progress edit's confirmation.
             self.unconfirmed_progress = None
+
+    def provisional_reply(self, reply: rl.Reply | None = None) -> bool:
+        """Whether only a placeholder or tool progress stands behind this automation's answer."""
+        reply = self.reply if reply is None else reply
+        if (
+            self.replayed_approval
+            or reply.approval_id is not None
+            or self.span.kind not in {rl.SpanKind.TURN, rl.SpanKind.REPLAY}
+        ):
+            return False
+        canonical = decode_presentation(reply.presentation)
+        shown = decode_presentation(reply.possibly_shown) if reply.possibly_shown is not None else canonical
+        if canonical.trailing_note is not None or shown.trailing_note is not None:
+            return False
+        return all(
+            segment.note is rl.NoteKind.RESTART
+            or not strip_matching_visible_tool_markers(segment.text, segment.tool_trace).strip()
+            for segment in shown.segments
+        )
 
     def stopped_work(self) -> tuple[Segment, ...]:
         """Return the retained answers a replay continues below, not its restart notes."""
@@ -685,7 +704,10 @@ class ReplyRuntime:
         spans = await self.store.replies.spans(claimed.reply_id) if claimed.kind is rl.SpanKind.REPLAY else ()
         stopped = [span.bot_generation for span in spans if span.span_id != claimed.span_id]
         config_change = bool(stopped) and replaced_for_config_change(stopped[-1])
-        return _handle_for(self, transition.reply, claimed, empty, config_change=config_change)
+        handle = _handle_for(self, transition.reply, claimed, empty, config_change=config_change)
+        # A paused span proves this parent showed an approval, even after its live hold was released.
+        handle.replayed_approval = any(span.outcome is rl.SpanOutcome.PAUSED for span in spans)
+        return handle
 
     async def _new_request(
         self,
@@ -950,21 +972,6 @@ def terminal_source_decision(*, source_deleted: bool) -> Decide:
     return lambda reply, span: rl.sources_settled_without_reply(reply, span, now_ns=time.time_ns())
 
 
-def provisional_reply(reply: rl.Reply, span: rl.Span) -> bool:
-    """Whether only a placeholder or tool progress stands behind this automation's answer."""
-    if reply.approval_id is not None or span.kind not in {rl.SpanKind.TURN, rl.SpanKind.REPLAY}:
-        return False
-    canonical = decode_presentation(reply.presentation)
-    shown = decode_presentation(reply.possibly_shown) if reply.possibly_shown is not None else canonical
-    if canonical.trailing_note is not None or shown.trailing_note is not None:
-        return False
-    return all(
-        segment.note is rl.NoteKind.RESTART
-        or not strip_matching_visible_tool_markers(segment.text, segment.tool_trace).strip()
-        for segment in shown.segments
-    )
-
-
 def suppress_decision(
     handle: SpanHandle,
     *,
@@ -979,7 +986,7 @@ def suppress_decision(
         reason=reason,
         confirms=confirms,
         now_ns=time.time_ns(),
-        retire_progress=retire_progress and provisional_reply(reply, span),
+        retire_progress=retire_progress and handle.provisional_reply(reply),
     )
 
 

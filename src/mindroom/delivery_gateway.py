@@ -116,7 +116,6 @@ from mindroom.reply_scope import (
     initial_write,
     interrupted_end,
     owed_note_write,
-    provisional_reply,
     release_decision,
     replaced_for_config_change,
     suppress_decision,
@@ -272,7 +271,7 @@ def _stream_answer(
         # A bare candidate is the raw team no-report decision, not a heading or a stream edit.
         return candidate, bool(prose) and not content_keys.is_standalone_no_reply(candidate)
     if not prose:
-        return candidate or text, has_base and not candidate and not provisional_reply(handle.reply, handle.span)
+        return candidate or text, has_base and not candidate and not handle.provisional_reply()
     return text, not content_keys.is_no_reply_prefix(prose)
 
 
@@ -2079,7 +2078,7 @@ class DeliveryGateway:
             or request.identity.contact_turn
             or not (suppression is Suppression.SILENT_NO_REPORT or (silent and suppression is Suppression.HOOK))
             or reply is None
-            or (reply.event_id is not None and (silent or not provisional_reply(reply, handle.span)))
+            or (reply.event_id is not None and (silent or not handle.provisional_reply(reply)))
             or reply.unapplied_stop
         ):
             return None
@@ -2388,7 +2387,7 @@ class DeliveryGateway:
         if (
             suppression_reason is Suppression.SILENT_NO_REPORT
             and handle.reply.event_id is not None
-            and (request.identity.response_envelope.origin.silent or not provisional_reply(handle.reply, handle.span))
+            and (request.identity.response_envelope.origin.silent or not handle.provisional_reply())
         ):
             # Finish existing silent replies, approvals, and shown answers in place without the no-report token.
             shown = content_keys.without_no_report_lines(draft.response_text)
@@ -2498,7 +2497,7 @@ class DeliveryGateway:
         automation = identity.response_envelope.origin.silent or (
             identity.silent_schedule is not None and not identity.contact_turn
         )
-        if automation and reply is not None and provisional_reply(reply, handle.span):
+        if automation and reply is not None and handle.provisional_reply(reply):
             # Report the hook failure even if the wake has so far shown only progress (or nothing).
             note = note_segment(NoteKind.ERROR, _BEFORE_RESPONSE_HOOK_FAILURE_TEXT)
             return await self._end_reply_span_with_note(

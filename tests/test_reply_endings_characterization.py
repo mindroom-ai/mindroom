@@ -2733,6 +2733,26 @@ async def test_a_silent_schedule_that_reports_nothing_after_an_approval_ends_its
     assert all(_QUIET_DELIVERY in system_text(request.messages) for request in after_pause)
 
 
+async def _replay_interrupted_approval(turn: _Turn, request: ResponseRequest, running: asyncio.Event) -> str:
+    """Interrupt the approved run, replay its turn, and return the approval's original event ID."""
+    _require_echo_approval(turn)
+    try:
+        with patch("mindroom.approval.response.evaluate_tool_approval", AsyncMock(return_value=(False, 60.0))):
+            response = asyncio.create_task(turn.runner.generate_response(request))
+            await asyncio.wait_for(running.wait(), timeout=10)
+            request_task_cancel(response, process_shutdown=True)
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(response, timeout=10)
+            # Recovery hands the stopped approved run back to its turn, which replays.
+            stopped = await turn.bot.journal_principal().approvals.approval_continuation_for_source(_SOURCE)
+            assert stopped is not None
+            await dispatch_approval(turn.runner.approvals, stopped, target=_target())
+            assert await turn.runner.generate_response(request) == Owned()
+            return stopped.response_event_id
+    finally:
+        await shutdown_approval_runtime()
+
+
 @pytest.mark.usefixtures("echo_tool")
 @pytest.mark.parametrize("streaming", [True, False], ids=["requester-online", "requester-away"])
 @pytest.mark.parametrize(
@@ -2787,21 +2807,7 @@ async def test_a_silent_schedule_replayed_after_a_restart_stopped_its_approved_r
         },
     )
     request = _silent_schedule(_plain_request(_target()))
-    _require_echo_approval(turn)
-    try:
-        with patch("mindroom.approval.response.evaluate_tool_approval", AsyncMock(return_value=(False, 60.0))):
-            response = asyncio.create_task(turn.runner.generate_response(request))
-            await asyncio.wait_for(running.wait(), timeout=10)
-            request_task_cancel(response, process_shutdown=True)
-            with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(response, timeout=10)
-            # Recovery hands the stopped approved run back to its turn, which replays.
-            stopped = await turn.bot.journal_principal().approvals.approval_continuation_for_source(_SOURCE)
-            assert stopped is not None
-            await dispatch_approval(turn.runner.approvals, stopped, target=_target())
-            assert await turn.runner.generate_response(request) == Owned()
-    finally:
-        await shutdown_approval_runtime()
+    await _replay_interrupted_approval(turn, request, running)
 
     reply = await turn.reply()
     assert reply.state is rl.ReplyState.COMPLETED
@@ -2819,6 +2825,40 @@ async def test_a_silent_schedule_replayed_after_a_restart_stopped_its_approved_r
     shown_calls = [event["tool_name"] for event in _trace_events(turn.homeserver.writes[-1])]
     assert shown_calls == re.findall(r"🔧 `(\w+)`", turn.homeserver.bodies[-1])
     assert turn.bot.client.room_typing.await_args_list == []
+    assert not await turn.pending()
+
+
+@pytest.mark.usefixtures("echo_tool")
+@pytest.mark.parametrize("show_tool_calls", [True, False], ids=["calls-shown", "calls-hidden"])
+async def test_visible_automation_no_reply_after_restarting_an_approved_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    show_tool_calls: bool,
+) -> None:
+    """A replay with no finding finishes its approval message even when nothing else was shown."""
+    running = asyncio.Event()
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        show_tool_calls=show_tool_calls,
+        tools=[_ECHO_TOOL],
+        scripts={"default": [calls(tool_call("echo", "call-1", text="hi")), [_blocks(running)], answer("NO_REPLY")]},
+    )
+    request = _auditable_schedule(_plain_request(_target()), visible=True)
+    parent = await _replay_interrupted_approval(turn, request, running)
+
+    reply = await turn.reply()
+    spans = await turn.bot.journal_principal().replies.spans(reply.reply_id)
+    assert [span.kind for span in spans] == [rl.SpanKind.TURN, rl.SpanKind.APPROVAL_RESUME, rl.SpanKind.REPLAY]
+    assert len(turn.models["default"].requests) == 3
+    assert (reply.state, reply.event_id) == (rl.ReplyState.COMPLETED, parent)
+    assert turn.homeserver.statuses[-1] == "completed"
+    assert turn.homeserver.writes[-1]["m.relates_to"] == {"rel_type": "m.replace", "event_id": parent}
+    assert parent not in {call.args[1] for call in turn.bot.client.room_redact.await_args_list}
+    assert all("NO_REPLY" not in body for body in turn.homeserver.bodies)
+    assert not turn.homeserver.audit_attempts
+    assert await turn.bot.journal_principal().approvals.approval_continuation_for_source(_SOURCE) is None
     assert not await turn.pending()
 
 
