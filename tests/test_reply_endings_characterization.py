@@ -1867,6 +1867,37 @@ async def test_visible_automation_runs_before_response_for_a_tool_only_answer(
     assert not await turn.pending()
 
 
+async def test_visible_automation_runs_before_response_for_an_empty_answer_with_hidden_tools(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Before-response hooks can supply a finding after a successful but textless tool run."""
+    check = calls(tool_call("calculate", "check", action="multiply", a=6, b=7))
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        show_tool_calls=False,
+        tools=["calculator"],
+        scripts={"default": [check, answer("")]},
+    )
+    turn.hooks.rewrite = "A finding added by the hook."
+
+    assert await turn.runner.generate_response(_auditable_schedule(_plain_request(_target()), visible=True)) == Owned()
+
+    assert turn.hooks.names == ["before", "after"]
+    assert turn.hooks.payload("before")["text"] == ""
+    assert len(turn.models["default"].requests) == 2  # The tool ran and the model did not retry the empty answer.
+    parent = next(iter(turn.homeserver.events.values()))
+    reply = await turn.reply()
+    assert (reply.state, reply.event_id) == (rl.ReplyState.COMPLETED, parent)
+    shown = turn.homeserver.writes[-1]
+    assert shown["m.relates_to"] == {"rel_type": "m.replace", "event_id": parent}
+    assert (_body(shown), turn.homeserver.statuses[-1]) == (turn.hooks.rewrite, "completed")
+    assert TOOL_TRACE_CONTENT_KEY not in visible_content_from_content(shown)
+    assert not await turn.pending()
+
+
 async def test_visible_automation_runs_before_response_for_a_withheld_prefix(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

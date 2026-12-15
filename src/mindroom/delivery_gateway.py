@@ -2208,7 +2208,14 @@ class DeliveryGateway:
         )
         if stream is not None and streamed_answer:
             answer = await self._prepare_streamed_answer(request, handle, stream, text=text)
-        elif stream is None or text or stream.canonical_final_body_candidate is not None or request.empty_reply_text:
+        elif (
+            stream is None
+            or text
+            or stream.canonical_final_body_candidate is not None
+            or request.empty_reply_text
+            # A successful automation's before-response hook may supply an otherwise empty answer.
+            or (stream.failed_reply is None and request.run_succeeded and request.identity.silent_schedule is not None)
+        ):
             prepared = await self._prepare_whole_answer(request, handle, text=text)
             if isinstance(prepared, FinalDeliveryOutcome):
                 return prepared
