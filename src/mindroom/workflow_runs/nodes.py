@@ -1087,21 +1087,29 @@ async def _dispatch_tool(
     """
     shell_plan: _ShellExecutionPlan | None = None
     run_resources: ExecutionResources | None = None
-    planned_shell = tool_call[0] == _SHELL_COMMAND and _has_shell_worker_options(tool_call[1])
-    bare = "toolkit" not in node.request
-    if planned_shell and not bare:
+    call_id = _broker_call_id(node)
+    if tool_call[0] == _SHELL_COMMAND and _has_shell_worker_options(tool_call[1]):
+        bare = "toolkit" not in node.request
         access = engine.authorize(run, tool_call[0])
         if access is None:
             raise ScriptRuntimeUnavailableError(OWNER_NOT_READY)
-        refusal_message: str | None = access if isinstance(access, str) else None
-        if refusal_message is None:
+        if bare and not isinstance(access, str):
+            # Metadata pinned the owner at admission; only the broker can prove that grant is live here.
+            access = (
+                await asyncio.to_thread(engine.broker.workflow_shell_context, attempt.run_id, call_id)
+                or TOOL_UNAVAILABLE
+            )
+        if isinstance(access, str):
+            refusal_message = TOOL_UNAVAILABLE if bare else access
+        else:
+            refusal_message = None
             try:
                 shell_plan = await asyncio.to_thread(
                     _prepare_shell_worker,
                     engine,
                     run,
                     node,
-                    cast("ToolExecutionContext", access),
+                    access,
                     tool_call[1],
                     commit=True,
                 )
@@ -1112,7 +1120,6 @@ async def _dispatch_tool(
             return await engine.refuse_dispatch(node, run.epoch, error, dirty_after=same_as is not None)
         if shell_plan is not None and shell_plan.prelocked is not None:
             run_resources = engine.worker_resources(node.run_id)
-    call_id = _broker_call_id(node)
     # Saved before the dispatch, so a crash after the tool ran reads the broker's receipt for this call.
     handle = DispatchHandle("broker", f"{attempt.run_id}:{call_id}", dispatched=False, same_as=same_as)
     links = {**node.links, "sandbox": "true"} if shell_plan is not None and shell_plan.sandbox else node.links
@@ -1131,7 +1138,6 @@ async def _dispatch_tool(
         tool_call,
         shell_plan=shell_plan,
         run_resources=run_resources,
-        bare_shell_run=run if bare and planned_shell else None,
     )
     # The call has its task before anything else may fail: a saved call nobody runs would never end.
     engine.spawn(run.run_id, _run_tool_node(engine, node, run.epoch, call))
@@ -1171,20 +1177,6 @@ async def _shell_scope(plan: _ShellExecutionPlan, run_resources: ExecutionResour
                 yield
 
 
-@asynccontextmanager
-async def _bare_shell_scope(
-    engine: WorkflowEngine,
-    run: WorkflowRun,
-    node: WorkflowNode,
-    context: ToolExecutionContext,
-    arguments: dict[str, object],
-) -> AsyncIterator[dict[str, object]]:
-    plan = await asyncio.to_thread(_prepare_shell_worker, engine, run, node, context, arguments, commit=True)
-    resources = engine.worker_resources(node.run_id) if plan.prelocked is not None else None
-    async with _shell_scope(plan, resources):
-        yield plan.arguments
-
-
 async def _broker_outcome(
     engine: WorkflowEngine,
     attempt: ScriptRunRecord,
@@ -1195,7 +1187,6 @@ async def _broker_outcome(
     gate_only: bool = False,
     shell_plan: _ShellExecutionPlan | None = None,
     run_resources: ExecutionResources | None = None,
-    bare_shell_run: WorkflowRun | None = None,
 ) -> _BrokerOutcome:
     """Run one broker call for *node* within the rate limit and return its node outcome."""
     bare = node.kind == "tool" and "toolkit" not in node.request
@@ -1208,7 +1199,6 @@ async def _broker_outcome(
         waits=partial(node_waits, engine, node, epoch, gate_only=gate_only),
         gate_only=gate_only,
         bare=bare,
-        execution_scope=partial(_bare_shell_scope, engine, bare_shell_run, node) if bare_shell_run else None,
     )
     async with _shell_scope(shell_plan, run_resources) if shell_plan else nullcontext():
         while True:

@@ -44,6 +44,8 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator
     from pathlib import Path
 
+    from mindroom.script_runs.broker import ScriptToolBroker, ScriptToolCallRequest
+    from mindroom.script_runs.models import ScriptCallRecord
     from mindroom.workflow_runs.store import WorkflowRunStore, WorkflowRunWorker
 
 
@@ -498,9 +500,11 @@ async def test_unnamed_sandbox_call_scoped_parallel_isolation_and_immediate_reti
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("toolkit", ["shell", None], ids=["qualified", "bare"])
 async def test_broker_resource_ref_fences_in_flight_call_on_run_end(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
+    toolkit: str | None,
 ) -> None:
     """Ending a run while a shielded broker call is in-flight defers pod retirement until that call settles."""
     entered, release = threading.Event(), threading.Event()
@@ -512,17 +516,84 @@ async def test_broker_resource_ref_fences_in_flight_call_on_run_end(
         return "finished"
 
     with _k8s_shell_harness(stack, monkeypatch, proxy_handler=_blocking_proxy) as (backend, _requests, _workspace):
-        await stack.submit("@0", "tool", _shell_call("slow", worker="box", sandbox=True))
-        await asyncio.to_thread(entered.wait, SETTLE_TIMEOUT_SECONDS)
-        assert entered.is_set()
-        worker_key = backend.specs[0].worker_key
+        try:
+            request = tool_args(toolkit, "run_shell_command", args="slow", worker="box", sandbox=True)
+            await stack.submit("@0", "tool", request)
+            assert await asyncio.to_thread(entered.wait, SETTLE_TIMEOUT_SECONDS)
+            worker_key = backend.specs[0].worker_key
 
-        await stack.engine.end_run(stack.store.get_run(stack.run_id), WorkflowRunState.CANCELLED, "stop")
-        await asyncio.sleep(0.05)
-        assert worker_key not in backend.retired
-
-        release.set()
+            ended = await stack.engine.end_run(stack.store.get_run(stack.run_id), WorkflowRunState.CANCELLED, "stop")
+            assert ended.state is WorkflowRunState.CANCELLED
+            # Fleet ownership is cleared synchronously at the last release, before asynchronous pod retirement.
+            assert f"workflow:{stack.run_id}" in named_module._fleets
+            assert worker_key not in backend.retired
+        finally:
+            release.set()
         await _wait_retired(backend, {worker_key})
+
+
+@pytest.mark.asyncio
+async def test_bare_shell_reserves_named_worker_before_broker_claim(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A later qualified call omitting options inherits the first call's lock even while that call waits at the broker."""
+    pending, release = asyncio.Event(), asyncio.Event()
+    broker_cls = type(stack.broker)
+    execute = broker_cls._execute_trusted_call
+
+    async def _pause_first_claim(broker: ScriptToolBroker, request: ScriptToolCallRequest) -> ScriptCallRecord:
+        if request.arguments["args"] == "first":
+            pending.set()
+            await release.wait()
+        return await execute(broker, request)
+
+    monkeypatch.setattr(broker_cls, "_execute_trusted_call", _pause_first_claim)
+    with _k8s_shell_harness(stack, monkeypatch) as (backend, requests, _workspace):
+        try:
+            options = {"worker": "box", "mount_dir": "repo", "resource_profile": "small"}
+            first = await stack.submit("@0", "tool", tool_args(None, "run_shell_command", args="first", **options))
+            await asyncio.wait_for(pending.wait(), SETTLE_TIMEOUT_SECONDS)
+            assert backend.specs == requests == []
+            lock = _persisted_lock(stack.store, stack.run_id, "box")
+            assert lock is not None
+            assert (lock.resource_profile, lock.sandbox_json) == (
+                "small",
+                '{"mount_dir":"repo","mount_read_only":false}',
+            )
+
+            assert await stack.result("@1", "tool", _shell_call("second", worker="box")) == {
+                "output": "ran:second@box",
+                "exit_code": 0,
+            }
+            [spec] = backend.specs
+            assert (spec.resource_profile, spec.sandbox) == ("small", WorkerSandboxConfig(mount_dir="repo"))
+        finally:
+            release.set()
+        assert (await stack.settled(first)).result == {"output": "ran:first@box", "exit_code": 0}
+        assert [request["handle"].worker_key for request in requests] == [spec.worker_key, spec.worker_key]
+
+
+@pytest.mark.asyncio
+async def test_bare_shell_refuses_mismatched_worker_authority_before_dispatch(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An exposed shell function alone does not give the attempt authority to lock or dispatch a worker."""
+    resolve = stack.resolver.resolve_worker_authority
+    monkeypatch.setattr(
+        stack.resolver,
+        "resolve_worker_authority",
+        lambda run, *, context: replace(resolve(run, context=context), worker_id="different-worker"),
+    )
+    with _k8s_shell_harness(stack, monkeypatch) as (backend, requests, _workspace):
+        with pytest.raises(NodeFailed, match=r"^Tool is unavailable$"):
+            await stack.result("@0", "tool", tool_args(None, "run_shell_command", args="blocked", worker="box"))
+        node = stack.store.get_node(stack.run_id, "@0")
+        assert node is not None
+        assert node.handle is None
+        assert _persisted_lock(stack.store, stack.run_id, "box") is None
+        assert backend.specs == requests == []
 
 
 @pytest.mark.asyncio
