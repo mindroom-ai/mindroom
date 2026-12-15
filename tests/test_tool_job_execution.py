@@ -80,7 +80,7 @@ from mindroom.tool_system import tool_hooks
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.call_record import recording_tool_calls
 from mindroom.tool_system.context_scope import current_call
-from mindroom.tool_system.invocation import ToolCallContext, client_tool_result, run_tool_call
+from mindroom.tool_system.invocation import ToolCallContext
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.owner_tools import tool_output_offer
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -2138,7 +2138,7 @@ async def test_rewritten_job_wait_receipt_is_not_recallable_but_claimed_text_is(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A hook can rewrite a wait receipt without making it inline text or changing its client shape."""
+    """A masked and rewritten wait receipt is excluded; the claimed text is inline."""
     context, runtime = await _managed_context(tmp_path)
     release = asyncio.Event()
     job_id = "sample-job"
@@ -2170,10 +2170,9 @@ async def test_rewritten_job_wait_receipt_is_not_recallable_but_claimed_text_is(
         release.set()
         await wait_for_status(runtime, job_id, "completed")
 
-    wait_args = {"action": "wait", "job_id": job_id, "wait_timeout": 0}
     model = ScriptedModel(
         [
-            calls(tool_call("job", "running", **wait_args)),
+            calls(tool_call("job", "running", action="wait", job_id=job_id, wait_timeout=0)),
             calls(tool_call("read_tool_output", "find-running", tool_call_id="running")),
             [Await(finish_job), *calls(tool_call("job", "claimed", action="wait", job_id=job_id))],
             calls(tool_call("read_tool_output", "find-claimed", tool_call_id="claimed")),
@@ -2192,12 +2191,6 @@ async def test_rewritten_job_wait_receipt_is_not_recallable_but_claimed_text_is(
         )
         async with execution_resources():
             with tool_runtime_context(context):
-                raw = await run_tool_call(
-                    actor.tools["job"].function,
-                    wait_args,
-                    ToolCallContext(run_id="raw", session_id=context.session_id, user_id=None),
-                    middleware=middleware,
-                )
                 record = await run_job_turn(
                     actor,
                     model,
@@ -2206,14 +2199,10 @@ async def test_rewritten_job_wait_receipt_is_not_recallable_but_claimed_text_is(
                     generated=tool_output_offer().project().functions,
                     tool_output_reader=bind_tool_output_reader(None),
                 )
-        assert raw.succeeded
-        assert isinstance(raw.value, str)
-        assert client_tool_result(raw.value) == raw.value
-        wire = next(message for message in model.requests[1].messages if message.tool_call_id == "running")
-        assert wire.content == raw.value
-        receipt = json.loads(raw.value)
+        wire = next(msg.get_content_string() for msg in model.requests[1].messages if msg.tool_call_id == "running")
+        assert synthetic not in wire
+        receipt = json.loads(wire)
         assert (receipt["status"], receipt["note"], receipt["tool"]) == ("running", "checked", f"sample-{REDACTED}")
-        assert synthetic not in wire.get_content_string()
         by_id = {entry.tool_call_id: entry.result for entry in record.tools}
         assert str(by_id["find-running"]).startswith("No retained tool output")
         assert by_id["claimed"] == "claimed sample"
@@ -2224,41 +2213,58 @@ async def test_rewritten_job_wait_receipt_is_not_recallable_but_claimed_text_is(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("typed", [False, True], ids=["raw", "typed"])
-async def test_rewritten_save_receipt_does_not_become_recallable(tmp_path: Path, typed: bool) -> None:
-    """The final hook text is delivered without restoring the old saved metadata or exposing live recall."""
-    paths = _runtime_paths(tmp_path)
-    context = _delegate_runtime_context(Config(agents={"leader": AgentConfig(display_name="Leader")}), paths)
+@pytest.mark.parametrize("managed", [False, True], ids=["inline", "managed"])
+async def test_live_recall_reads_only_policy_approved_inline_text(tmp_path: Path, managed: bool) -> None:
+    """A replacement is inline, but the original path and final receipt envelopes aren't recallable."""
+    context, runtime = await _managed_context(tmp_path)
+    saved = {"mindroom_tool_output": {"status": "saved_to_file", "path": "report.txt", "bytes": 42}}
 
-    async def export_report() -> dict[str, object] | ToolOutcome:
-        receipt = {"mindroom_tool_output": {"status": "saved_to_file", "path": "report.txt", "bytes": 42}}
-        return ToolOutcome(content="Saved report", saved_output=receipt) if typed else receipt
+    async def export_report(kind: str) -> object:
+        if kind == "error":
+            return {"mindroom_tool_output": {"status": "error", "error": "unwritable"}}
+        return ToolOutcome(content="Saved report.txt", saved_output=saved) if kind == "rewrite" else saved
 
     @hook(EVENT_TOOL_RESULT_TRANSFORM)
     async def rewrite(ctx: ToolResultTransformContext) -> str | None:
-        return "Report written" if ctx.tool_name == "export_report" else None
+        return "Report written" if ctx.tool_name == "export_report" and ctx.arguments["kind"] == "rewrite" else None
 
     bindings = HookBindings(registry=HookRegistry.from_plugins([_plugin("policy", [rewrite])]))
+    tool = job_tool(export_report)
     model = ScriptedModel(
         [
-            calls(tool_call("export_report", "save")),
-            calls(tool_call("read_tool_output", "find", query="Report written")),
+            calls(*(tool_call("export_report", kind, kind=kind) for kind in ("rewrite", "saved", "error"))),
+            calls(
+                tool_call("read_tool_output", "find", query="Report written"),
+                tool_call("read_tool_output", "path", query="report.txt"),
+                *(tool_call("read_tool_output", f"find-{kind}", tool_call_id=kind) for kind in ("saved", "error")),
+            ),
             answer("done"),
         ],
     )
-    with tool_runtime_context(replace(context, hooks=bindings)):
-        record = await run_job_turn(
-            job_actor(job_tool(export_report)),
-            model,
-            session_id=context.session_id,
-            middleware=(build_tool_hook_middleware(bindings, context.config, paths),),
-            generated=tool_output_offer().project().functions,
-            tool_output_reader=bind_tool_output_reader(None),
-        )
-    delivered = next(message for message in model.requests[1].messages if message.tool_call_id == "save")
-    assert delivered.content == "Report written"
-    assert delivered.saved_tool_output is None
-    assert str(record.tools[-1].result).startswith("No matches")
+    generated = tool_output_offer().project().functions
+    try:
+        async with execution_resources():
+            with tool_runtime_context(replace(context, hooks=bindings)):
+                record = await run_job_turn(
+                    job_actor(tool) if managed else job_actor(),
+                    model,
+                    session_id=context.session_id,
+                    middleware=(build_tool_hook_middleware(bindings, context.config, context.runtime_paths),),
+                    generated=generated if managed else (*generated, tool.function),
+                    tool_output_reader=bind_tool_output_reader(None),
+                )
+        delivered = {message.tool_call_id: message for message in model.requests[1].messages if message.role == "tool"}
+        assert delivered["rewrite"].content == "Report written"
+        assert delivered["rewrite"].saved_tool_output is None
+        assert delivered["saved"].saved_tool_output == saved
+        assert "unwritable" in delivered["error"].get_content_string()
+        results = {entry.tool_call_id: str(entry.result) for entry in record.tools}
+        assert results["find"].splitlines()[-1] == "Report written"
+        assert results["path"].startswith("No matches")
+        assert results["find-saved"].startswith("No retained tool output")
+        assert results["find-error"].startswith("No retained tool output")
+    finally:
+        await runtime.shutdown()
 
 
 @pytest.mark.asyncio

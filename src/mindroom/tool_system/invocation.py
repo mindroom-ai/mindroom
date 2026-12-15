@@ -134,7 +134,6 @@ class CallResult:
     status: CallStatus
     value: object = None
     error: Exception | None = None
-    is_receipt: bool = False
 
     @property
     def succeeded(self) -> bool:
@@ -338,9 +337,10 @@ async def run_tool_call(
         has_job_admission = any(isinstance(step, JobAdmission) for step in middleware)
         read_service(function, call.arguments, allow=has_job_admission)
         with bind_current_tool_call(call), tool_runtime_model_context(context.model_name):
-            return await _run_chain(call, middleware)
+            value = await _run_chain(call, middleware)
     except Exception as error:
         return CallResult("failed", error=error)
+    return _call_result(value)
 
 
 def client_tool_result(result: object, *, structured: bool = False) -> object:
@@ -384,43 +384,37 @@ def model_tool_outcome(function: ToolFunction, result: CallResult) -> ToolOutcom
     """Project the executed call for a model or tool trace, separately from its structured return value."""
     if result.error is not None:
         return ToolOutcome(content=result.failure_text, stop_after_call=function.stop_after_call, is_error=True)
+    if isinstance(result.value, ToolOutcome):
+        return replace(result.value, stop_after_call=function.stop_after_call or result.value.stop_after_call)
     value = result.value
-    if isinstance(value, ToolOutcome):
-        outcome = replace(value, stop_after_call=function.stop_after_call or value.stop_after_call)
-    else:
-        outcome = tool_outcome(
-            value if isinstance(value, ToolValue) else ToolValue(content=str(value)),
-            stop_after_call=function.stop_after_call,
-            is_error=False,
-            saved_output=saved_output_envelope(value),
-        )
-    if result.is_receipt and not outcome.is_error:
-        outcome = replace(outcome, content=ToolReceiptText(outcome.content))
-    return outcome
+    if not isinstance(value, ToolValue):
+        text = str(value)
+        if isinstance(value, ToolReceiptText) or is_output_error_receipt(value):
+            text = ToolReceiptText(text)
+        value = ToolValue(content=text)
+    return tool_outcome(
+        value,
+        stop_after_call=function.stop_after_call,
+        is_error=False,
+        saved_output=saved_output_envelope(result.value),
+    )
 
 
-async def _run_chain(call: ToolCall, middleware: Sequence[ToolMiddleware]) -> CallResult:
-    receipt = False
+async def _run_chain(call: ToolCall, middleware: Sequence[ToolMiddleware]) -> object:
+    handed_off = False
 
     async def leaf(arguments: dict[str, Any]) -> object:
-        nonlocal receipt
+        nonlocal handed_off
         value = await _run_entrypoint(call.function, arguments)
-        # A checked rewrite can remove the envelope but cannot make a receipt an inline result.
-        receipt |= (
-            isinstance(value, ToolReceiptText)
-            or (isinstance(value, ToolOutcome) and value.saved_output is not None)
-            or saved_output_envelope(value) is not None
-            or is_output_error_receipt(value)
-        )
+        handed_off |= isinstance(value, ToolReceiptText)
         return value
 
     call_next: ToolNext = leaf
     for step in reversed((*middleware, *call.function.middleware)):
         call_next = _link(step, call, call_next)
     value = await call_next(call.arguments)
-    result = _call_result(value)
-    # Job admission can hand off a job without reaching this leaf.
-    return replace(result, is_receipt=True) if receipt or isinstance(value, ToolReceiptText) else result
+    # Masking and hooks change the shown text, not whether the job handed off.
+    return ToolReceiptText(value) if handed_off and isinstance(value, str) else value
 
 
 def _link(step: ToolMiddleware, call: ToolCall, call_next: ToolNext) -> ToolNext:
