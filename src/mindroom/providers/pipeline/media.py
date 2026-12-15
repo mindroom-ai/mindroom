@@ -171,7 +171,7 @@ def _prepared_messages(
 def _known_rejected_files(inner: ModelProvider, request: ModelRequest) -> frozenset[str]:
     # Bound headers can change the route at every send; the configured key cannot identify it.
     if request.rejected_inline_files and not has_bound_request_headers() and any(msg.files for msg in request.messages):
-        return request.rejected_inline_files.get(inner.cache_route_key, frozenset())
+        return request.rejected_inline_files.get((inner.cache_route_key, request.fallback_model), frozenset())
     return frozenset()
 
 
@@ -395,7 +395,9 @@ def _remember_successful_omissions(
         and (files := request.rejected_inline_files) is not None
         and not has_bound_request_headers()
     ):
-        files[answered_route] = files.get(answered_route, frozenset()) | failure.rejected_media
+        # Distinct aliases can have the same cache fingerprint but different credentials.
+        key = (answered_route, request.fallback_model)
+        files[key] = files.get(key, frozenset()) | failure.rejected_media
     if (
         state.transcoded_webp
         and not state.stripped_image

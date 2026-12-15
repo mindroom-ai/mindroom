@@ -75,10 +75,8 @@ _OPENROUTER_PROVIDER_ERROR = "Provider returned error"
 _MAX_UPSTREAM_DETAIL_CHARS = 500
 _OPENROUTER_FILE_VALIDATOR = re.compile(
     rf"{_OPENROUTER_PROVIDER_ERROR}: Invalid file data: '[^'\r\n]+\.file_data'\. "
-    r"Expected a base64-encoded data URL with a valid file MIME type ",
-)
-_OPENROUTER_REJECTED_MIME = re.compile(
-    r"\(e\.g\. 'data:[^'\r\n]+'\), but got unsupported MIME type '([\w.+-]+/[\w.+-]+)'\."
+    r"Expected a base64-encoded data URL with a valid file MIME type \(e\.g\. 'data:[^'\r\n]+'\), "
+    r"but got unsupported MIME type '(?P<mime>[\w.+-]+/[\w.+-]+)'\."
     r"(?: Please see \S+ for supported file types\.)?",
 )
 
@@ -238,7 +236,7 @@ def attribute_openrouter_file_rejection(
     inline_file_ids: Mapping[int, str] | None,
     *,
     identity: ModelIdentity,
-    dispatched: str | None,
+    learning_route: str | None,
 ) -> bool:
     """Handle OpenRouter's wrapped file validator without interpreting either of its rewritten paths."""
     if (
@@ -246,26 +244,28 @@ def attribute_openrouter_file_rejection(
         or identity.endpoint != OPENROUTER_BASE_URL_DEFAULT
         or not isinstance(failure, InvalidRequest)
         or failure.status_code != 400
-        or not inline_file_ids
-        or dispatched is None
-        or body.get("model") != identity.id
-        or re.fullmatch(r"openai/[\w.-]+", identity.id) is None
-        or is_unpinned_openrouter_route(identity.id, body)
-        or (validator := _OPENROUTER_FILE_VALIDATOR.match(text := str(failure))) is None
+        or (validator := _OPENROUTER_FILE_VALIDATOR.fullmatch(str(failure))) is None
     ):
         return False
-    if (rejected := _OPENROUTER_REJECTED_MIME.fullmatch(text, validator.end())) is not None and rejected[
-        1
-    ].casefold() == "application/zip":
-        ids = {
-            inline_file_ids.get(id(fields))
-            for fields in _sent_file_parts(body)
-            if _data_url_type(fields.get("file_data")) == "application/zip"
-        }
-        # A part not rendered from a typed attachment is not removable by its attachment ID.
-        if ids and None not in ids:
-            failure.rejected_media = frozenset(mid for mid in ids if mid is not None)
-            failure.rejected_inline_route = dispatched
+    if not inline_file_ids:
+        return True  # Even without typed parts, do not fall through to OpenRouter's rewritten indices.
+    mime = validator["mime"].casefold()
+    ids = {
+        inline_file_ids.get(id(fields))
+        for fields in _sent_file_parts(body)
+        if _data_url_type(fields.get("file_data")) == mime
+    }
+    # A part not rendered from a typed attachment is not removable by its attachment ID.
+    if ids and None not in ids:
+        failure.rejected_media = frozenset(mid for mid in ids if mid is not None)
+        if (
+            mime == "application/zip"
+            and learning_route is not None
+            and body.get("model") == identity.id
+            and re.fullmatch(r"openai/[\w.-]+", identity.id) is not None
+            and not is_unpinned_openrouter_route(identity.id, body)
+        ):
+            failure.rejected_inline_route = learning_route
     return True
 
 

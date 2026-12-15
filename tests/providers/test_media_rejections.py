@@ -15,6 +15,7 @@ import base64
 import io
 import json
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import anthropic
@@ -47,7 +48,9 @@ from mindroom.providers.openai.errors import rejected_media as openai_rejected_m
 from mindroom.providers.openai.responses_wire import conversation_digest
 from mindroom.providers.pipeline import retry as retry_stage
 from mindroom.providers.pipeline import webp as webp_stage
+from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.media import _FALLBACK_MARKER
+from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.tool_system.tool_function import ToolValue
 from tests.agent_loop.helpers import run_loop, toolkit
 from tests.agent_loop.helpers import spec as agent_spec
@@ -1018,11 +1021,11 @@ _ZIP_DATA_URL = "data:application/zip;base64," + base64.b64encode(_ZIP_BYTES).de
 _PDF_DATA_URL = "data:application/pdf;base64," + base64.b64encode(b"%PDF-1.4 report").decode()
 
 
-def _openrouter_zip_error(*, param: str | None = None) -> httpx.Response:
+def _openrouter_file_error(*, param: str | None = None, mime: str = "application/zip") -> httpx.Response:
     detail = (
         "Invalid file data: 'input[42].content[3].file_data'. Expected a base64-encoded data URL with a valid "
         "file MIME type (e.g. 'data:text/plain;base64,SGVsbG8='), but got unsupported MIME type "
-        "'application/zip'. Please see https://docs.test/files for supported file types."
+        f"'{mime}'. Please see https://docs.test/files for supported file types."
     )
     error: dict[str, Any] = {"message": "Provider returned error", "metadata": {"raw": json.dumps({"message": detail})}}
     if param is not None:
@@ -1096,7 +1099,7 @@ async def test_openrouter_retries_without_the_zip_and_does_not_replay_it_in_the_
                     for j, part in enumerate(item.get("content", ()))
                     if isinstance(part, dict) and part.get("file_data") == _PDF_DATA_URL
                 )
-            return _openrouter_zip_error(param=param)
+            return _openrouter_file_error(param=param)
         accepted += 1
         return _openrouter_zip_tool_reply(api, accepted) if accepted <= 2 else spec.reply()
 
@@ -1125,9 +1128,12 @@ async def test_openrouter_retries_without_the_zip_and_does_not_replay_it_in_the_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["confirmed", "failed-narrowing", "mime-not-sent", "unpinned"])
+@pytest.mark.parametrize(
+    "case",
+    ["confirmed", "failed-narrowing", "mime-not-sent", "unpinned", "other-mime", "no-loop-state"],
+)
 async def test_openrouter_remembers_only_a_confirmed_inline_file_retry(tmp_path: Path, case: str) -> None:
-    """Only a successful targeted retry changes the first-attempt estimate and context identity."""
+    """Only a pinned ZIP retry teaches the loop; other exact MIME rejections still preserve the PDF."""
     spec = FAMILIES["openai_responses"]
     config: dict[str, Any] = {
         "provider": "openrouter",
@@ -1137,11 +1143,15 @@ async def test_openrouter_remembers_only_a_confirmed_inline_file_retry(tmp_path:
     }
     if case == "unpinned":
         config["extra_kwargs"] = {"extra_body": {"models": ["openai/gpt-6-astra", "openai/gpt-6-luna"]}}
-    blob = replace(_ZIP, mime_type="text/plain") if case == "mime-not-sent" else _ZIP
+    blob = replace(_ZIP, mime_type="text/plain") if case in {"mime-not-sent", "other-mime"} else _ZIP
     failed = case == "failed-narrowing"
     confirmed = case == "confirmed"
     wire = Wire(
-        _openrouter_zip_error(),
+        # This is the PDF's real index, not the rejected file's index.
+        _openrouter_file_error(
+            param="input[0].content[2].file_data",
+            mime="text/plain" if case == "other-mime" else "application/zip",
+        ),
         *([_rejected(_RESPONSES_SVG_FILE)] if failed else []),
         spec.reply(),
         spec.reply(),
@@ -1150,14 +1160,15 @@ async def test_openrouter_remembers_only_a_confirmed_inline_file_retry(tmp_path:
     provider = pipeline_provider(adapter)
     request = ModelRequest(
         messages=[Message(role="user", content=_PROMPT, files=[blob, _REPORT])],
-        rejected_inline_files={},
+        rejected_inline_files=None if case == "no-loop-state" else {},
     )
     size, key = provider.request_tokens(request), provider.context_key(request)
 
     assert (await complete(provider, request)).content == "ok"
     assert len(wire.requests) == (3 if failed else 2)
-    assert sends(wire.body(1), b"%PDF-1.4 report") is (confirmed or failed)
-    assert sends(wire.body(), b"%PDF-1.4 report") is confirmed
+    assert not sends(wire.body(1), _ZIP_BYTES)
+    assert sends(wire.body(1), b"%PDF-1.4 report") is (case != "mime-not-sent")
+    assert sends(wire.body(), b"%PDF-1.4 report") is (not failed and case != "mime-not-sent")
     projected = Message(role="user", content=_named("report.pdf (att_zip)"), files=[_REPORT])
     assert provider.request_tokens(request) == (
         adapter.request_tokens(ModelRequest(messages=[projected])) if confirmed else size
@@ -1166,6 +1177,41 @@ async def test_openrouter_remembers_only_a_confirmed_inline_file_retry(tmp_path:
     ordinary = await complete(provider, request)
     assert sends(wire.body(), _ZIP_BYTES) is not confirmed
     assert ordinary.message.meta.cache_routing is None
+
+
+@pytest.mark.asyncio
+async def test_openrouter_zip_rejection_does_not_cross_same_model_fallback_alias(tmp_path: Path) -> None:
+    """A fallback account still receives a ZIP that the primary account's retry left out."""
+    config = {"provider": "openrouter", "id": "openai/gpt-6-astra", "api_key": "test-key-a"}
+    spec = replace(FAMILIES["openai_chat"], config=config)
+    quota = httpx.Response(402, json={"error": {"message": "Insufficient credits"}})
+    first = Wire(_openrouter_file_error(), _openrouter_zip_tool_reply(None, 1), quota)
+    second = Wire(spec.reply())
+    primary = pipeline_provider(spec.adapter(tmp_path, first))
+    backup = pipeline_provider(replace(spec, config={**config, "api_key": "test-key-b"}).adapter(tmp_path, second))
+    assert primary.cache_route_key == backup.cache_route_key
+    aliased = WrappedProvider(
+        primary,
+        partial(
+            fallback_stream,
+            model_name="primary",
+            chain=[ChainModel("backup", None, lambda: backup, "zip-backup")],
+            cooldown_key="zip-primary",
+        ),
+    )
+
+    def inspect_files() -> str:
+        """Continue with the same attachments."""
+        return "tool ran"
+
+    messages = [Message(role="user", content=_PROMPT, files=[_ZIP, _REPORT])]
+    _, record = await run_loop(agent_spec(aliased, toolkit(inspect_files)), messages)
+
+    assert (record.content, messages[-1].meta.fallback_model) == ("ok", "backup")
+    assert [(_ZIP_DATA_URL.encode() in sent.content) for sent in first.requests] == [True, False, False]
+    (alternate,) = second.requests
+    assert _ZIP_DATA_URL.encode() in alternate.content
+    assert _PDF_DATA_URL.encode() in alternate.content
 
 
 @pytest.mark.asyncio

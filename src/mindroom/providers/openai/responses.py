@@ -448,8 +448,8 @@ class ResponsesAdapter:
         auth: CodexClientAuth | None = None,
     ) -> tuple[dict[str, Any], ResponsesReplay]:
         replay = request_replay(self.wire, request, cache_route_key=route, encrypted_owner=encrypted_owner)
-        if request.rejected_inline_files is not None and (
-            self.wire.route == "codex" or self.wire.reset_scope is not None
+        if (self.wire.reset_scope is not None and route is not None) or (
+            self.wire.route == "codex" and request.rejected_inline_files is not None
         ):
             replay = replace(replay, inline_file_ids={})
         return self._request_kwargs(request, replay, auth=auth), replay
@@ -460,14 +460,14 @@ class ResponsesAdapter:
         error: Exception,
         kwargs: Mapping[str, Any],
         replay: ResponsesReplay,
-        dispatched: str,
+        learning_route: str | None,
     ) -> None:
         if self.wire.reset_scope is not None and attribute_openrouter_file_rejection(
             failure,
             sdk_request_body(kwargs, SDK_OPTION_KEYS),
             replay.inline_file_ids,
             identity=self.identity,
-            dispatched=dispatched,
+            learning_route=learning_route,
         ):
             return
         if (
@@ -484,7 +484,7 @@ class ResponsesAdapter:
             )
         ):
             failure.rejected_media = ids
-            failure.rejected_inline_route = dispatched
+            failure.rejected_inline_route = learning_route
         else:
             failure.rejected_media = rejected_media(
                 error,
@@ -662,7 +662,13 @@ class ResponsesAdapter:
                 )
             self._marked(failure, dashboard=managed and not personal)
             if replay is not None:
-                self._attribute_rejected_media(failure, error, kwargs, replay, dispatched)
+                self._attribute_rejected_media(
+                    failure,
+                    error,
+                    kwargs,
+                    replay,
+                    dispatched if request.rejected_inline_files is not None else None,
+                )
             raise failure from (None if managed else error)
         except ProviderError as failure:
             # ResponsesStream has already normalized the failure and identified any rejected media.

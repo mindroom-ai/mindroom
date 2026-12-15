@@ -318,7 +318,7 @@ class ChatAdapter:
             sdk_request_body(kwargs, SDK_OPTION_KEYS),
             inline_file_ids,
             identity=self.identity,
-            dispatched=dispatched,
+            learning_route=dispatched if request.rejected_inline_files is not None else None,
         ):
             # A download code can still name a kind, even though the upstream path was rewritten.
             failure.rejected_media = rejected_download_media(failure, request.messages, openrouter_error=error)
@@ -326,9 +326,7 @@ class ChatAdapter:
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         """Send one Chat Completions request and yield its deltas, usage, and finished turn."""
         timer = TurnTimer(text_decode_only=self.wire.route == "openrouter")
-        inline_file_ids: dict[int, str] | None = (
-            {} if self.wire.route == "openrouter" and request.rejected_inline_files is not None else None
-        )
+        inline_file_ids: dict[int, str] | None = {} if self.wire.route == "openrouter" else None
         # Reading and encoding attachments can be slow, so the body is built off the event loop.
         kwargs, injected = apply_request_headers(
             await asyncio.to_thread(self._request_kwargs, request, for_dispatch=True, inline_file_ids=inline_file_ids),
@@ -342,7 +340,8 @@ class ChatAdapter:
         reject_native_tools(request.tool_choice, native, provider=self.identity.provider)
         timer.decode_unreliable = native is not None
         dynamic = dynamic_routing_headers(kwargs, injected, tracked=self.settings.routing_headers()) if injected else {}
-        static = self.cache_route_key if dynamic or inline_file_ids or request.stamp_inline_retry_route else None
+        track_route = bool(inline_file_ids) and request.rejected_inline_files is not None
+        static = self.cache_route_key if dynamic or track_route or request.stamp_inline_retry_route else None
         dispatched = self._cache_route_key(dynamic) if dynamic else static
         cache_routing = (
             cache_route_stamp(static, dispatched, warm_only=request.overrides.warm_cache_only)
