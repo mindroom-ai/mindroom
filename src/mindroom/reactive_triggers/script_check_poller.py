@@ -102,8 +102,8 @@ class ScriptCheckPoller:
         """Stop admitting ticks, including from scans already in flight."""
         self._stopped = True
 
-    async def stop(self) -> None:
-        """Cancel active poller tasks and drain tracked runner cleanup tasks."""
+    async def stop(self, *, drain_cleanup: bool = True) -> None:
+        """Cancel active poller tasks, optionally giving runner cleanup its own drain window."""
         self.close_admission()
         while tasks := list(self._active_tasks):
             for task in tasks:
@@ -111,7 +111,7 @@ class ScriptCheckPoller:
             await asyncio.gather(*tasks, return_exceptions=True)
         stop_fn = getattr(self._tick_runner, "stop", None)
         if callable(stop_fn):
-            result = stop_fn()
+            result = stop_fn(drain_cleanup=drain_cleanup)
             if inspect.isawaitable(result):
                 await result
 

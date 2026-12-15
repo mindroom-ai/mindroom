@@ -218,6 +218,7 @@ class WorkflowEngine:
         # with. No other attempt is served: one an earlier primary left is a leftover process.
         self.launched: dict[str, int] = {}
         self.closed = False
+        self.shutting_down = False
         self._runs: dict[str, _RunState] = {}
         # Tasks that admit calls: they outlive their requests, and a run's end waits for them, not stops them.
         self._admissions: set[asyncio.Task[Any]] = set()
@@ -1565,7 +1566,8 @@ class WorkflowEngine:
                 self._inline_runs[origin] = reserving.result().run_id
             self._attending -= Counter({origin: 1})
             stopping = (
-                self.closed
+                self.shutting_down
+                or self.closed
                 or context.orchestrator is None
                 or not context.orchestrator.running
                 or current_task_is_process_shutdown()
@@ -1616,8 +1618,17 @@ class WorkflowEngine:
         budget_stop = for_budget and cancelled and (state, error) == (stopped, reason)
         return await self.end_run(run, state, error, budget_stop=budget_stop)
 
+    def begin_shutdown(self) -> None:
+        """Wake receipt readers before the gateway stops; leave live runs for recovery."""
+        if self.shutting_down:
+            return
+        self.shutting_down = True
+        for event in list(self._node_events.values()):
+            event.set()
+
     async def close(self) -> None:
         """Stop the engine's own tasks and start no more; what was starting or unsettled stays for the next start."""
+        self.begin_shutdown()
         self.closed = True
         tasks = [*self._admissions, *(task for st in self._runs.values() for task in st.tasks)]
         self._admissions.clear()

@@ -90,17 +90,6 @@ def _is_clean_exit(final: ScriptRunRecord | None) -> bool:
     )
 
 
-async def _wait_for_launch_task(launch_task: asyncio.Task[ScriptRunRecord]) -> None:
-    try:
-        await asyncio.shield(launch_task)
-    except asyncio.CancelledError:
-        current = asyncio.current_task()
-        if (current is not None and current.cancelling() > 0) or not launch_task.cancelled():
-            raise
-    except Exception:
-        logger.debug("script_check launch failed during cleanup", exc_info=True)
-
-
 def _consume_detached_launch_exception(task: asyncio.Task[ScriptRunRecord]) -> None:
     if not task.cancelled() and (exc := task.exception()) is not None:
         run_id = task.get_name().removeprefix("script_check_launch_")
@@ -114,13 +103,9 @@ async def _retire_and_prune(
     reason: str | None,
     launch_task: asyncio.Task[ScriptRunRecord] | None = None,
 ) -> None:
-    launch_consumed = False
-
     async def _run() -> None:
-        nonlocal launch_consumed
         if launch_task is not None:
-            await _wait_for_launch_task(launch_task)
-            launch_consumed = True
+            await asyncio.wait({launch_task})
         try:
             if reason is not None:
                 with contextlib.suppress(ScriptRunNotFoundError):
@@ -143,13 +128,6 @@ async def _retire_and_prune(
         if launch_task is not None:
             launch_task.cancel()
         raise
-    finally:
-        # A cancelled cleanup wait can leave the shielded launch running.
-        if launch_task is not None and not launch_consumed:
-            if launch_task.done():
-                _consume_detached_launch_exception(launch_task)
-            else:
-                launch_task.add_done_callback(_consume_detached_launch_exception)
 
 
 def _failed_tick(
@@ -266,6 +244,9 @@ class _ScriptCheckRunner:
         reason: str,
         launch_task: asyncio.Task[ScriptRunRecord] | None = None,
     ) -> None:
+        # The launch can outlive the tick, even if its retirement task never starts.
+        if launch_task is not None:
+            launch_task.add_done_callback(_consume_detached_launch_exception)
         with contextlib.suppress(ScriptRunNotFoundError, ScriptRunStoreError):
             await asyncio.to_thread(manager.request_revocation, run_id, reason=reason)
         with contextlib.suppress(Exception):
@@ -274,15 +255,15 @@ class _ScriptCheckRunner:
             launch_task.cancel()
         self._schedule_cleanup(manager, run_id, reason=reason, launch_task=launch_task)
 
-    async def stop(self) -> None:
-        """Drain tracked launch and worker-retirement cleanup tasks with a bounded shutdown timeout."""
-        if not (tasks := list(self._cleanup_tasks)):
+    async def stop(self, *, drain_cleanup: bool = True) -> None:
+        """Drain cleanup, or cancel it so process shutdown can reconcile the script runs itself."""
+        if not (tasks := set(self._cleanup_tasks)):
             return
-        _, pending = await asyncio.wait(tasks, timeout=_STOP_DRAIN_TIMEOUT_SECONDS)
-        for task in pending:
+        if drain_cleanup:
+            _, tasks = await asyncio.wait(tasks, timeout=_STOP_DRAIN_TIMEOUT_SECONDS)
+        for task in tasks:
             task.cancel()
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     @staticmethod
     def _parse_identity(

@@ -16,7 +16,7 @@ from mindroom.database_runtime import pending_database_restart
 from mindroom.event_journal.opening import describe_event_journal, pending_event_journal_restart
 from mindroom.logging_config import get_logger
 from mindroom.orchestration.config_updates import build_config_update_plan, plugin_change_paths
-from mindroom.orchestration.runtime import cancel_logged_task, create_logged_task
+from mindroom.orchestration.runtime import cancel_logged_task, create_logged_task, request_logged_task_cancel
 from mindroom.startup_pinned_settings import has_pending_restart
 
 if TYPE_CHECKING:
@@ -89,18 +89,25 @@ class _ReplacementDrainState:
         return self.wait_started_at is not None and self.wait_seconds(now) >= force_after_seconds
 
 
-def load_published_config(runtime_paths: RuntimePaths, *, api_enabled: bool) -> ConfigLoad:
+def load_published_config(
+    runtime_paths: RuntimePaths,
+    *,
+    api_enabled: bool,
+    shutdown_pending: Callable[[], bool] | None = None,
+) -> ConfigLoad:
     """Load the config once, publishing it to the embedded dashboard API when one runs.
 
     With the API embedded, this load is the dashboard's only one, so the runtime
     and the dashboard always see the same validated config.
     """
+    if shutdown_pending is not None and shutdown_pending():
+        return ConfigLoad(config=None, source_fingerprint=None, source_files=None, uses_includes=None, superseded=True)
     if not api_enabled:
         return load_config_attempt(runtime_paths)
     from mindroom.api import main as api_main  # noqa: PLC0415
     from mindroom.api.config_lifecycle import load_config_into_app  # noqa: PLC0415
 
-    return load_config_into_app(runtime_paths, api_main.app)
+    return load_config_into_app(runtime_paths, api_main.app, shutdown_pending=shutdown_pending)
 
 
 async def load_startup_config(runtime_paths: RuntimePaths, *, api_enabled: bool) -> Config:
@@ -148,6 +155,7 @@ class ConfigReloadLifecycle:
     # Shared with manual plugin reloads and MCP catalog-change handling so no
     # two publication flows can interleave their read-plan-apply sequences.
     config_update_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    shutdown_pending: Callable[[], bool] = lambda: False
     _response_admission_apply_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
     _reload_task: asyncio.Task | None = field(default=None, init=False)
     _requested_at: float | None = field(default=None, init=False)
@@ -192,6 +200,8 @@ class ConfigReloadLifecycle:
 
     def request_reload(self) -> None:
         """Queue a debounced config reload; startup applies a request made before the runtime runs once it publishes."""
+        if self.shutting_down:
+            return
         self._requested_at = asyncio.get_running_loop().time()
         if self._reload_task is not None and not self._reload_task.done():
             logger.info("Configuration reload already queued; extending debounce window")
@@ -221,9 +231,14 @@ class ConfigReloadLifecycle:
         elif source_files:
             self.watched_source_files |= source_files
 
+    @property
+    def shutting_down(self) -> bool:
+        """Return whether the signal or the runtime has closed reload admission."""
+        return self._cancelled or self.shutdown_pending()
+
     def _starting(self) -> bool:
         """Return whether the runtime has not run yet, as opposed to having stopped."""
-        return not self._cancelled and not self.is_running() and self._fully_applied_config is None
+        return not self.shutting_down and not self.is_running() and self._fully_applied_config is None
 
     def startup_published(self, config: Config) -> None:
         """Acknowledge startup's config and reopen admission, under the apply lock; reload if its files changed since."""
@@ -238,17 +253,22 @@ class ConfigReloadLifecycle:
         ):
             self.request_reload()
 
-    async def cancel(self) -> None:
-        """Cancel any queued config reload task; process shutdown calls this, so later requests do nothing."""
+    def begin_shutdown(self) -> None:
+        """Close admission and cancel a queued reload without waiting for its cleanup."""
+        if self._cancelled:
+            return
         self._cancelled = True
-        task = self._reload_task
-        self._reload_task = None
         self._requested_at = None
-        await cancel_logged_task(task)
+        request_logged_task_cancel(self._reload_task)
+
+    async def cancel(self) -> None:
+        """Join the reload cancelled at shutdown, without cancelling its cleanup again."""
+        self.begin_shutdown()
+        await cancel_logged_task(self._reload_task)
+        self._reload_task = None
         self.status = ConfigReloadStatus()
 
-    async def _update_config(self) -> bool | None:
-        """Reload config, returning whether agents changed or ``None`` when superseded."""
+    async def _load_reload_snapshot(self) -> ConfigLoad | None:
         # Config validation executes plugin modules and walks the filesystem;
         # keep it off the event loop (#1260). The load runs before the admission
         # lock, so the embedded dashboard sees an edit as soon as it loads, even
@@ -256,11 +276,17 @@ class ConfigReloadLifecycle:
         # the previous config would otherwise overwrite the edit. The runtime
         # adopts nothing until planning under the admission lock succeeds.
         async with self.config_update_lock:
+            if self.shutting_down:
+                return None
             published = await asyncio.to_thread(self.load_config)
-        if published.superseded:
-            # A dashboard save or runtime swap committed during the load and
-            # already changed the files, so the watcher queues the reload
-            # that applies it; this stale read is never adopted.
+        # A dashboard save or runtime swap committed during the load may have
+        # superseded this read. Let the watcher queue the reload of the newer edit.
+        return None if self.shutting_down or published.superseded else published
+
+    async def _update_config(self) -> bool | None:
+        """Reload config, returning whether agents changed or ``None`` when superseded."""
+        published = await self._load_reload_snapshot()
+        if published is None:
             return None
         self.record_load_sources(published.source_files, loaded=published.config is not None)
         if published.error is not None:
@@ -268,6 +294,8 @@ class ConfigReloadLifecycle:
         new_config = published.loaded_config()
         self.status = ConfigReloadStatus(status="pending", fingerprint=new_config.source_fingerprint)
         async with self._response_admission_apply_lock:
+            if self.shutting_down:
+                return None
             runtime_config = self.current_config()
             if self._fully_applied_config is None:
                 self._fully_applied_config = runtime_config
@@ -310,7 +338,6 @@ class ConfigReloadLifecycle:
                     repair_config=repair_config,
                     requested_plan=requested_plan,
                 )
-                self._record_applied(new_config)
 
             applied = await self._apply_after_response_drain(
                 apply_update_steps,
@@ -318,9 +345,10 @@ class ConfigReloadLifecycle:
                 request_is_current=self._reload_publication_is_current,
                 wait_for_idle=requested_plan is None or requested_plan.requires_response_drain,
             )
-            if applied:
-                await self.after_reload()
-            return updated if applied else None
+            if not applied or self.shutting_down:
+                return None
+            await self.after_reload()
+            return updated
 
     async def _apply_config_update_steps(
         self,
@@ -333,11 +361,15 @@ class ConfigReloadLifecycle:
         """Restore the last-good state when needed, then apply the requested config."""
         updated = False
         async with self.config_update_lock:
+            if self.shutting_down:
+                return False
             try:
                 if repair_config is not None:
                     self._incomplete_config = repair_config
                     updated = await self._apply_config_transition(repair_config, fully_applied_config)
                     self._incomplete_config = None
+                if self.shutting_down:
+                    return updated
                 if fully_applied_config.effective_reload_state() != requested_config.effective_reload_state():
                     self._incomplete_config = requested_config
                     requested_updated = await self._apply_config_transition(
@@ -353,6 +385,8 @@ class ConfigReloadLifecycle:
                 # published or the reload failed, and still under the lock, so a plugin reload waiting for it never
                 # shares a fence this reload then ends.
                 await self.finish_reload()
+        if not self.shutting_down:
+            self._record_applied(requested_config)
         return updated
 
     async def _apply_config_transition(
@@ -378,6 +412,8 @@ class ConfigReloadLifecycle:
 
     def _reload_publication_is_current(self) -> bool:
         """Allow direct updates, but skip queued snapshots superseded before publication."""
+        if self.shutting_down:
+            return False
         if asyncio.current_task() is not self._reload_task:
             return True
         return self.is_running() and self._requested_at is None
@@ -550,6 +586,8 @@ class ConfigReloadLifecycle:
 
     async def _apply_queued_config_reload(self) -> None:
         """Apply one queued config reload attempt and log the result."""
+        if self.shutting_down:
+            return
         self._requested_at = None
         self.status = ConfigReloadStatus(status="pending")
         logger.info("Configuration file changed, checking for updates...")
@@ -573,7 +611,7 @@ class ConfigReloadLifecycle:
         loop = asyncio.get_running_loop()
 
         try:
-            while self._requested_at is not None:
+            while not self.shutting_down and self._requested_at is not None:
                 requested_at = self._requested_at
                 await self._wait_for_reload_debounce(requested_at, loop)
                 if self._requested_at != requested_at:
@@ -587,9 +625,8 @@ class ConfigReloadLifecycle:
                 # Startup applies the kept request once it publishes, but the
                 # dashboard loads the edit now, so a dashboard save made while
                 # MindRoom starts cannot write over it.
-                async with self.config_update_lock:
-                    published = await asyncio.to_thread(self.load_config)
-                if not published.superseded:
+                published = await self._load_reload_snapshot()
+                if published is not None:
                     self.record_load_sources(
                         published.source_files,
                         loaded=published.config is not None,

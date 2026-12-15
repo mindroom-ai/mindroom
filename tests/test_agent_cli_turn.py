@@ -2881,6 +2881,61 @@ async def test_tool_submission_waits_for_terminal_receipt_without_resubmitting(t
 
 
 @pytest.mark.asyncio
+async def test_shutdown_wakes_receipt_polls_without_interrupting_cancel_confirmation(tmp_path: Path) -> None:
+    """Return a retryable response for a live poll without revoking the grant or skipping first-cancel settlement."""
+    started, cancelling, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def query() -> None:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelling.set()
+            await release.wait()
+
+    owner = await _native_owner(tmp_path, [query], _allow)
+    registry = TurnToolRegistry()
+    registry.register(owner)
+    grant = owner.issue(now_ns=time.time_ns(), expires_at_ns=time.time_ns() + 10**12)
+    app = FastAPI()
+    app.include_router(router)
+    bind_agent_cli_registry(app, registry, gateway=True)
+    call_id = str(uuid4())
+    request = {"operation": "tools.call", "toolkit": "calls", "function": "query", "call_id": call_id}
+    path = f"/api/agent-cli/calls/{call_id}"
+    try:
+        async with (
+            owner._window("batch") as window,
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://test",
+                headers={"Authorization": f"Bearer {grant.raw_token}", AGENT_CLI_WINDOW_HEADER: window},
+            ) as client,
+            asyncio.timeout(4),
+        ):
+            (await client.post("/api/agent-cli/operations", json=request)).raise_for_status()
+            await started.wait()
+            async with asyncio.TaskGroup() as requests:
+                poll = requests.create_task(client.get(path, params={"wait": 25}))
+                await asyncio.sleep(0)  # The in-process request runs up to its receipt wait.
+                assert owner._long_poll_waiters == 1
+                registry.begin_shutdown()
+                assert (await poll).status_code == 503
+                assert (await client.get(path)).json()["status"] == "running"
+
+                cancel = requests.create_task(client.post(f"{path}/cancel"))
+                try:
+                    await cancelling.wait()
+                    assert not cancel.done()
+                finally:
+                    release.set()
+                assert (await cancel).json()["status"] == "cancelled"
+            assert (await client.get(path, params={"wait": 25})).json()["status"] == "cancelled"
+    finally:
+        await owner.close()
+
+
+@pytest.mark.asyncio
 async def test_raw_result_ack_releases_cap_without_forgetting_call_id(tmp_path: Path) -> None:
     executions = 0
 

@@ -472,6 +472,7 @@ expose = [
     "CliCallConflictError",
     "CliCatalogReloadedError",
     "CliOperationError",
+    "CliShuttingDownError",
     "MAX_CLI_GRANT_LIFETIME_NS",
     "RELOAD_STOPPED",
     "TurnToolBridge",
@@ -3525,6 +3526,7 @@ visibility = [
     "mindroom.api.script_gateway",
     "mindroom.api.tailnet_ssh_gateway",
     "mindroom._headless_gateway",
+    "mindroom.orchestrator",
 ]
 
 [[modules]]
@@ -6399,6 +6401,7 @@ depends_on = [
     "mindroom.orchestration.idle_compaction_runtime",
     "mindroom.api.app_state",
     "mindroom.agent_cli.session",
+    "mindroom.api.listener",
     "mindroom.api.startup_probes",
     "mindroom.approval.manager",
     "mindroom.approval.recovery",

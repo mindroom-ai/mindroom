@@ -3950,7 +3950,7 @@ async def test_shutdown_during_active_drain_cancels_reload(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Calling stop() during an active drain must cancel the reload without applying it."""
+    """Stop config admission and a queued publication during the API drain, before core stop."""
     monkeypatch.setattr("mindroom.orchestration.config_lifecycle._CONFIG_RELOAD_DEBOUNCE_SECONDS", 0.01)
     monkeypatch.setattr("mindroom.orchestration.config_lifecycle._REPLACEMENT_DRAIN_IDLE_POLL_SECONDS", 0.01)
 
@@ -3980,12 +3980,17 @@ async def test_shutdown_during_active_drain_cancels_reload(
     load_config_mock.assert_called_once()
     orchestrator.config_reload.apply_update_plan.assert_not_awaited()
 
-    # Shutdown
-    await orchestrator.stop()
-
-    # The reload task should have been cancelled
-    assert task.done()
-    orchestrator.config_reload.apply_update_plan.assert_not_awaited()
+    try:
+        orchestrator.begin_shutdown()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=3)
+        orchestrator.config_reload.request_reload()
+        assert orchestrator.config_reload._reload_task is None
+        assert orchestrator.config_reload._requested_at is None
+        load_config_mock.assert_called_once()
+        orchestrator.config_reload.apply_update_plan.assert_not_awaited()
+    finally:
+        await orchestrator.stop()
 
 
 def _owner_reload_config(rooms: list[str], *, display_name: str = "General") -> Config:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from types import MappingProxyType
@@ -26,6 +27,7 @@ __all__ = ["JobStatePublisher"]
 logger = get_logger(__name__)
 # Agents meet new rooms without limit, so once the set is full, rooms outside it warn on every refused write.
 _MAX_REFUSED_ROOMS = 4096
+_MAX_CONCURRENT_WRITES = 4
 # Tuwunel counts the replaced state's content toward the 65,535-byte event limit, so two contents share it with the rest
 # of the event. Allowing 10,240 bytes for that rest (the envelope reserve Tuwunel's admin responder uses for its own
 # messages), each write lists jobs in under half of what remains; a typical job takes about 300 bytes.
@@ -153,21 +155,21 @@ class JobStatePublisher:
         ``awaited`` names the jobs a call still waits for; ``waiting_on`` names the reasons jobs wait for people.
         """
         groups, ended = self._group_jobs(jobs, ended_rooms)
-        for (agent, room_id), group in groups.items():
-            published = self._published.get((agent, room_id))
+
+        async def publish_room(agent: str, room_id: str, group: list[BackgroundJob]) -> None:
+            pair = (agent, room_id)
+            published = self._published.get(pair)
             listed = [] if published is None else cast("list[dict[str, object]]", published["jobs"])
             listed_before = {str(job["job_id"]) for job in listed}
             content = _jobs_state_content(group, awaited=awaited, listed_before=listed_before, waiting_on=waiting_on)
             # An earlier process's state can list only jobs it left, which are retained as ended, so a room with none
             # holds no listing to clear.
-            if published is None and (agent, room_id) not in ended:
-                published = _EMPTY
-            if published == content:
-                continue
+            if published == content or (published is None and content == _EMPTY and pair not in ended):
+                return
             bot = bots(agent)
             # A room the bot left can no longer show its jobs, and refuses its writes.
             if bot is None or bot.client is None or room_id not in bot.client.rooms:
-                continue
+                return
             try:
                 response = await bot.client.room_put_state(
                     room_id=room_id,
@@ -177,18 +179,28 @@ class JobStatePublisher:
                 )
             except Exception:
                 logger.warning("Publishing background jobs state failed; retrying", room_id=room_id, exc_info=True)
-                continue
+                return
             if isinstance(response, nio.RoomPutStateResponse):
-                self._record_published((agent, room_id), content)
-                self._refused.discard((agent, room_id))
+                self._record_published(pair, content)
+                self._refused.discard(pair)
             elif isinstance(response, nio.RoomPutStateError) and (
                 state_failure(response) is StateFailure.REFUSED
                 or (response.status_code == "M_TOO_LARGE" and response.http_status in (None, 413))
             ):
                 self._warn_refused(agent, room_id, response.status_code or f"HTTP {response.http_status}")
-                self._record_published((agent, room_id), content)
+                self._record_published(pair, content)
             else:
                 logger.warning("Background jobs state was refused; retrying", room_id=room_id, response=str(response))
+
+        pending = iter(groups.items())
+
+        async def publish_rooms() -> None:
+            for (agent, room_id), group in pending:
+                await publish_room(agent, room_id, group)
+
+        async with asyncio.TaskGroup() as tasks:
+            for _ in range(min(len(groups), _MAX_CONCURRENT_WRITES)):
+                tasks.create_task(publish_rooms())
 
     def _record_published(self, pair: tuple[str, str], content: dict[str, object]) -> None:
         self._published[pair] = content

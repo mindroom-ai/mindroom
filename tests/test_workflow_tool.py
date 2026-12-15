@@ -739,7 +739,8 @@ async def test_an_inline_call_cancelled_because_mindroom_stops_does_not_cancel_i
     """A stopping MindRoom cancels its calls, which is no cancel of their runs: the restart judges those."""
     call = await _inline(stack)
     [run] = stack.store.list_runs()
-    stack.context.orchestrator.running = False
+    assert stack.context.orchestrator.running
+    stack.engine.begin_shutdown()
 
     call.cancel()
     with pytest.raises(asyncio.CancelledError):

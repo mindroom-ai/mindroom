@@ -3552,7 +3552,7 @@ async def test_shutdown_uses_one_deadline_and_retains_late_lease_release(
         reconciliation_started.set()
         await asyncio.Event().wait()
 
-    monkeypatch.setattr(ScriptRuntimeLifecycle, "_interrupt_and_prune_for_shutdown", blocking_shutdown_pass)
+    monkeypatch.setattr(ScriptRuntimeLifecycle, "_interrupt_for_shutdown", blocking_shutdown_pass)
     shutdown = asyncio.create_task(runtime.shutdown(timeout_seconds=0.05))
     try:
         await asyncio.wait_for(reconciliation_started.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
@@ -3568,7 +3568,10 @@ async def test_shutdown_uses_one_deadline_and_retains_late_lease_release(
 
 
 @pytest.mark.asyncio
-async def test_shutdown_closes_launch_admission_before_snapshotting_runs(tmp_path: Path) -> None:
+async def test_shutdown_closes_launch_admission_before_snapshotting_runs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The shutdown snapshot cannot race any launch that crossed the manager admission boundary."""
     runtime_paths = _runtime_paths(tmp_path)
     store = ScriptRunStore(runtime_paths)
@@ -3593,7 +3596,11 @@ async def test_shutdown_closes_launch_admission_before_snapshotting_runs(tmp_pat
         ),
     )
 
+    prune = AsyncMock()
+    monkeypatch.setattr(ScriptRuntimeLifecycle, "_prune_pass", prune)
     await runtime.shutdown(timeout_seconds=0.1)
+
+    prune.assert_not_awaited()
 
     assert admission_closed is True
 
@@ -4270,7 +4277,7 @@ async def test_maintenance_retries_after_an_unexpected_cycle_failure(
     await runtime.start()
     _stored_run(store, runtime_paths)
     await asyncio.wait_for(recovered.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
-    monkeypatch.setattr(ScriptRuntimeLifecycle, "_interrupt_and_prune_for_shutdown", AsyncMock())
+    monkeypatch.setattr(ScriptRuntimeLifecycle, "_interrupt_for_shutdown", AsyncMock())
     await runtime.shutdown()
 
     assert calls >= 3

@@ -257,6 +257,7 @@ def _mock_runtime_orchestrator() -> MagicMock:
     """Create a lifecycle test double with the runtime readiness contract."""
     orchestrator = MagicMock()
     orchestrator._bind_event_journal = AsyncMock()
+    orchestrator.begin_shutdown.side_effect = lambda: _MultiAgentOrchestrator.begin_shutdown(orchestrator)
     orchestrator._runtime_ready_event = asyncio.Event()
     orchestrator.wait_until_runtime_ready = orchestrator._runtime_ready_event.wait
     orchestrator.publish_desktop_shares = AsyncMock(side_effect=orchestrator.wait_until_runtime_ready)
@@ -1359,6 +1360,7 @@ class TestAgentBot(AgentBotTestBase):
             port=0,
             log_level="info",
             ws="websockets-sansio",
+            timeout_graceful_shutdown=5,
         )
         # The run that awaits the server logs the error once it ends.
         assert _logged_errors(logs) == []
@@ -1519,9 +1521,10 @@ class TestAgentBot(AgentBotTestBase):
                 # The listener's socket listens before the API serves, so the request waits for it rather than fail.
                 async with httpx.AsyncClient() as client:
                     answers.append(await client.get(f"http://127.0.0.1:{port}/", headers={"host": "x.demo.localhost"}))
+                shutdown_requested.set()
+                await _await_until(lambda: created[0][0].fileno() == -1)
 
         shutdown_requested = asyncio.Event()
-        shutdown_requested.set()
         await config_lifecycle_module.load_startup_config(runtime_paths, api_enabled=True)
         with patch("mindroom.orchestrator._SignalAwareUvicornServer", ReturningServer):
             await _run_api_server("127.0.0.1", 8765, "INFO", _serving_runtime(runtime_paths), shutdown_requested)
@@ -1592,9 +1595,10 @@ class TestAgentBot(AgentBotTestBase):
                     for headers in ({}, {"Authorization": "Bearer tok"}):
                         answer = await client.get("/links", headers=headers)
                         answers.append((answer.status_code, answer.json()))
+                shutdown_requested.set()
+                await _await_until(lambda: created[0][0].fileno() == -1)
 
         shutdown_requested = asyncio.Event()
-        shutdown_requested.set()
         await config_lifecycle_module.load_startup_config(runtime_paths, api_enabled=True)
         with patch("mindroom.orchestrator._SignalAwareUvicornServer", ReturningServer):
             await _run_api_server("127.0.0.1", 8765, "INFO", _serving_runtime(runtime_paths), shutdown_requested)
@@ -1667,6 +1671,7 @@ class TestAgentBot(AgentBotTestBase):
             log_level="INFO",
             agent_cli_registry=runtime.agent_cli_registry,
             workflow_engine=runtime._workflow_runtime.engine,
+            stop_event=shutdown_requested,
         )
 
     @pytest.mark.asyncio
@@ -2142,7 +2147,11 @@ class TestAgentBot(AgentBotTestBase):
             )
             try:
                 await asyncio.wait_for(api_shutdown_started.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
-                await _await_until(lambda: mock_orchestrator.reactive_triggers.begin_shutdown.called)
+                await _await_until(lambda: mock_orchestrator.begin_shutdown.called)
+                mock_orchestrator.reactive_triggers.begin_shutdown.assert_called_once()
+                mock_orchestrator.config_reload.begin_shutdown.assert_called_once()
+                mock_orchestrator.workflow_engine.begin_shutdown.assert_called_once()
+                mock_orchestrator.agent_cli_registry.begin_shutdown.assert_called_once()
                 mock_orchestrator.stop.assert_not_awaited()
                 assert not main_task.done()
                 assert not api_cancelled.is_set()
@@ -2310,6 +2319,26 @@ class TestAgentBot(AgentBotTestBase):
         assert api_task.cancelled()
 
     @pytest.mark.asyncio
+    async def test_worker_teardown_does_not_block_the_event_loop(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The loop can process callbacks while the worker manager is still shutting down."""
+        loop = asyncio.get_running_loop()
+        loop_ran = threading.Event()
+
+        def shutdown_workers() -> None:
+            loop.call_soon_threadsafe(loop_ran.set)
+            assert loop_ran.wait(timeout=3), "worker shutdown blocked the event loop"
+
+        monkeypatch.setattr(orchestrator_module, "shutdown_primary_worker_manager", shutdown_workers)
+        await _finish_runtime_shutdown(
+            shutdown_wait_task=None,
+            api_task=None,
+            orchestrator_task=None,
+            auxiliary_tasks=[],
+            orchestrator=None,
+            stall_detector=None,
+        )
+
+    @pytest.mark.asyncio
     async def test_runtime_shutdown_runs_every_process_closer_when_one_fails(
         self,
         monkeypatch: pytest.MonkeyPatch,
@@ -2454,7 +2483,7 @@ class TestAgentBot(AgentBotTestBase):
         applied = Config()
         mock_orchestrator = _mock_runtime_orchestrator()
         mock_orchestrator.stop = AsyncMock()
-        mock_orchestrator.config_reload = SimpleNamespace(fully_applied_config=None, record_load_sources=MagicMock())
+        mock_orchestrator.config_reload.fully_applied_config = None
         seen: dict[str, object] = {}
 
         async def _start() -> None:

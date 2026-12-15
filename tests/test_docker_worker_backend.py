@@ -4839,21 +4839,37 @@ def test_docker_backend_shutdown_removes_running_containers_and_keeps_idle_metad
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Backend shutdown should remove managed containers before the manager is discarded."""
+    """Shutdown joins concurrent container removals before removing the network, retaining idle metadata."""
     backend, fake_client, _sync_calls = _backend(monkeypatch, tmp_path)
-
-    handle = backend.ensure_worker(_spec(backend, _TEST_UNSCOPED_WORKER_KEY), now=10.0)
-    container = fake_client.containers.by_name[handle.worker_id]
+    keys = (_TEST_UNSCOPED_WORKER_KEY, "v1:default:unscoped:other")
+    handles = [backend.ensure_worker(_spec(backend, key), now=10.0) for key in keys]
+    containers = [fake_client.containers.by_name[handle.worker_id] for handle in handles]
     network = fake_client.networks.get(backend._worker_network_name())
+    removing = threading.Barrier(len(containers))
 
+    def coordinate(container: _FakeContainer) -> None:
+        remove = container.remove
+
+        def remove_together(*, force: bool) -> None:
+            removing.wait(timeout=3)
+            assert not network.removed
+            remove(force=force)
+
+        monkeypatch.setattr(container, "remove", remove_together)
+
+    for container in containers:
+        coordinate(container)
     backend.shutdown()
     backend.shutdown()  # Missing containers and networks are harmless.
 
-    assert container.removed == 1
+    assert [container.removed for container in containers] == [1, 1]
     assert network.removed
-    idle_handle = backend.list_workers(now=20.0)[0]
-    assert idle_handle.status == "idle"
-    assert idle_handle.failure_reason is None
+    assert {
+        handle.worker_key: (handle.status, handle.failure_reason) for handle in backend.list_workers(now=20.0)
+    } == dict.fromkeys(
+        keys,
+        ("idle", None),
+    )
 
 
 def test_docker_backend_shutdown_keeps_network_when_container_removal_fails(

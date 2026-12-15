@@ -389,12 +389,19 @@ def _reconcile_knowledge_mode(
         reconcile_knowledge_mode_transition_states(previous, current, runtime_paths)
 
 
-def load_config_into_app(runtime_paths: constants.RuntimePaths, api_app: FastAPI) -> ConfigLoad:
-    """Load config from disk into one API app's committed config cache unless a newer commit wins."""
+def load_config_into_app(
+    runtime_paths: constants.RuntimePaths,
+    api_app: FastAPI,
+    *,
+    shutdown_pending: Callable[[], bool] | None = None,
+) -> ConfigLoad:
+    """Load config from disk unless shutdown began or a newer commit won."""
     state = require_api_state(api_app)
     snapshot = state.snapshot
     attempt = load_config_attempt(runtime_paths)
     with state.config_lock:
+        if shutdown_pending is not None and shutdown_pending():
+            return replace(attempt, superseded=True)
         current = state.snapshot
         if current.revision != snapshot.revision or current.runtime_paths != runtime_paths:
             logger.info(

@@ -11,6 +11,7 @@ import math
 import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Protocol, cast
@@ -637,22 +638,13 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
         with self._ready_workers_lock:
             self._ready_workers.clear()
         failures: list[str] = []
-        for paths in self._metadata_paths():
-            metadata = self._load_metadata(paths)
-            if metadata is None:
-                continue
-            with self._worker_locks.for_key(metadata.worker_key):
-                self._invalidate_ready_worker(metadata.worker_key)
-                metadata = self._load_metadata(paths)
-                if metadata is None:
-                    continue
+        with ThreadPoolExecutor(max_workers=4, thread_name_prefix="docker-worker-shutdown") as pool:
+            removals = [pool.submit(self._shutdown_worker, paths) for paths in self._metadata_paths()]
+            for removal in removals:
                 try:
-                    self._remove_container(self._read_owned_container(metadata.worker_key))
-                except WorkerBackendError as exc:
+                    removal.result()
+                except Exception as exc:
                     failures.append(str(exc))
-                    continue
-                metadata.lifecycle = mark_worker_idle(metadata.lifecycle)
-                self._save_metadata(paths, metadata)
         if not failures:
             name = self._worker_network_name()
             try:
@@ -668,6 +660,19 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
             failure_text = "; ".join(failures)
             msg = f"Failed to shut down Docker workers: {failure_text}"
             raise WorkerBackendError(msg)
+
+    def _shutdown_worker(self, paths: _DockerWorkerPaths) -> None:
+        metadata = self._load_metadata(paths)
+        if metadata is None:
+            return
+        with self._worker_locks.for_key(metadata.worker_key):
+            self._invalidate_ready_worker(metadata.worker_key)
+            metadata = self._load_metadata(paths)
+            if metadata is None:
+                return
+            self._remove_container(self._read_owned_container(metadata.worker_key))
+            metadata.lifecycle = mark_worker_idle(metadata.lifecycle)
+            self._save_metadata(paths, metadata)
 
     def ensure_worker(
         self,

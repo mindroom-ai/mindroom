@@ -1466,11 +1466,14 @@ async def test_script_check_prepare_timeout_defers_poll(tmp_path: Path, monkeypa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("drain_cleanup", [True, False], ids=["standalone", "process-shutdown"])
 async def test_script_check_detached_launch_exception_is_retrieved(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    drain_cleanup: bool,
 ) -> None:
-    """A launch that raises after cleanup times out does not report an unhandled task exception."""
+    """Consume launch errors even if process shutdown cancels cleanup before it starts."""
     release, finished = asyncio.Event(), asyncio.Event()
 
     async def stalled_launch(*_args: object, **_kwargs: object) -> ScriptRunRecord:
@@ -1497,7 +1500,7 @@ async def test_script_check_detached_launch_exception_is_retrieved(
             try:
                 outcome = await h.runner._launch_tick(h.manager, h.ctx, rule, run_id, timeout_seconds=1)
                 assert (outcome.status, outcome.error_code) == ("error", "launch_timeout")
-                await h.runner.stop()
+                await h.service.stop_script_checks(drain_cleanup=drain_cleanup)
                 assert not finished.is_set()
             finally:
                 with capture_logs() as logs:

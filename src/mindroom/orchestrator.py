@@ -635,7 +635,13 @@ class _MultiAgentOrchestrator:
             is_running=lambda: self.running,
             current_config=lambda: self.config,
             agent_bots=lambda: self.agent_bots,
-            load_config=partial(load_published_config, self.runtime_paths, api_enabled=self.api_enabled),
+            load_config=partial(
+                load_published_config,
+                self.runtime_paths,
+                api_enabled=self.api_enabled,
+                shutdown_pending=lambda: self.config_reload.shutting_down,
+            ),
+            shutdown_pending=self._shutdown_pending,
             apply_update_plan=self._apply_config_update_plan,
             response_admission_gate=self.response_admission_gate,
             before_runtime_replacement=self._thread_export_runner.prepare_runtime_replacement,
@@ -1177,6 +1183,9 @@ class _MultiAgentOrchestrator:
 
     def _publish_config(self, plan: ConfigUpdatePlan, staged: _StagedPlugins | None) -> None:
         """Make the new config, its plugins, and its hook registry live in one step, with what running bots derive."""
+        if self.config_reload.shutting_down:
+            msg = "Cannot publish configuration during shutdown."
+            raise RuntimeError(msg)
         new_config = plan.new_config
         if staged is None:
             self.config = new_config
@@ -1999,6 +2008,13 @@ class _MultiAgentOrchestrator:
                 release_plugins(self._plugin_generation)
                 self._plugin_generation = None
 
+    def begin_shutdown(self) -> None:
+        """Fence reloads and wake API waiters before waiting for listeners to drain."""
+        self.reactive_triggers.begin_shutdown()
+        self.config_reload.begin_shutdown()
+        self.workflow_engine.begin_shutdown()
+        self.agent_cli_registry.begin_shutdown()
+
     async def stop(self) -> None:  # noqa: C901, PLR0912, PLR0915 - one ordered shutdown sequence
         """Stop all agent bots."""
         self.running = False
@@ -2009,7 +2025,7 @@ class _MultiAgentOrchestrator:
         # First, so integration events that arrive from now on are refused instead of reaching stopping bots.
         integration_runtimes = self._unbind_integrations()
         bind_tool_approval_decisions(None)
-        self.reactive_triggers.begin_shutdown()
+        self.begin_shutdown()
         self.fleet.begin_process_shutdown()
         self._skill_reviews.begin_shutdown()
         self.agent_cli_registry.close()
@@ -2027,7 +2043,10 @@ class _MultiAgentOrchestrator:
         await run_shutdown_step("scheduled_tasks", self.scheduled_tasks.stop())
         await run_shutdown_step("call_transcripts", self._call_transcripts_runtime.stop())
         await run_shutdown_step("workflow_runtime", self._workflow_runtime.shutdown())
-        await run_shutdown_step("reactive_triggers_script_checks", self.reactive_triggers.stop_script_checks())
+        await run_shutdown_step(
+            "reactive_triggers_script_checks",
+            self.reactive_triggers.stop_script_checks(drain_cleanup=False),
+        )
         try:
             await run_shutdown_step("script_runtime", self._script_runtime.shutdown())
         except Exception:
@@ -2149,6 +2168,7 @@ async def _run_api_server(  # noqa: PLR0915
     """Serve the bundled dashboard/API, lending it the runtime's shared state for exactly as long as it serves."""
     from mindroom.api import main as api_main  # noqa: PLC0415
     from mindroom.api.config_lifecycle import read_app_committed_runtime_config  # noqa: PLC0415
+    from mindroom.api.listener import LISTENER_SHUTDOWN_GRACE_SECONDS  # noqa: PLC0415
     from mindroom.api.plugin_origins import serve_plugin_origins  # noqa: PLC0415
     from mindroom.api.script_gateway import serve_script_gateway_listener  # noqa: PLC0415
     from mindroom.api.tailnet_ssh_gateway import serve_tailnet_ssh_gateway_listener  # noqa: PLC0415
@@ -2167,6 +2187,7 @@ async def _run_api_server(  # noqa: PLR0915
         port=port,
         log_level=log_level.lower(),
         ws="websockets-sansio",
+        timeout_graceful_shutdown=LISTENER_SHUTDOWN_GRACE_SECONDS,
     )
 
     target = MatrixHttpTarget(api_main.client_api_app, ensure_app_state(api_main.app).boot_epoch)
@@ -2216,6 +2237,7 @@ async def _run_api_server(  # noqa: PLR0915
                     log_level=log_level,
                     agent_cli_registry=orchestrator.agent_cli_registry,
                     workflow_engine=embedded_runtime.workflow_engine,
+                    stop_event=shutdown_requested,
                 ),
                 serve_plugin_origins(
                     runtime_paths,
@@ -2223,6 +2245,7 @@ async def _run_api_server(  # noqa: PLR0915
                     api_port=port,
                     api_app=api_main.app,
                     log_level=log_level,
+                    stop_event=shutdown_requested,
                 ),
                 serve_tailnet_ssh_gateway_listener(
                     runtime_paths,
@@ -2230,6 +2253,7 @@ async def _run_api_server(  # noqa: PLR0915
                     api_port=port,
                     api_app=api_main.app,
                     log_level=log_level,
+                    stop_event=shutdown_requested,
                 ),
             ):
                 try:
@@ -2429,7 +2453,7 @@ async def _finish_runtime_shutdown(
 ) -> None:
     """Finish one runtime cleanup sequence without duplicating partial teardown."""
     if orchestrator is not None:
-        orchestrator.reactive_triggers.begin_shutdown()
+        orchestrator.begin_shutdown()
     await _cancel_task_if_pending(shutdown_wait_task)
     if api_task is not None:
         # Every exit has set shutdown_requested, which stops the server, so a failed run's API gets a signal's window.
@@ -2451,7 +2475,7 @@ async def _finish_runtime_shutdown(
             stall_detector.stop()
         reset_matrix_sync_health()
         reset_runtime_state()
-        shutdown_primary_worker_manager()
+        await run_blocking_until_complete(shutdown_primary_worker_manager)
         await run_process_shutdown_closers()
         await aclose_model_http_client()
 
@@ -2613,10 +2637,10 @@ async def _run_runtime(  # noqa: C901, PLR0915
             poisoned_session_agent = agent_name
             shutdown_requested.set()
 
-    async def wait_for_shutdown_request(reactive_triggers: ReactiveTriggerService) -> bool:
+    async def wait_for_shutdown_request(orchestrator: _MultiAgentOrchestrator) -> bool:
         requested = await shutdown_requested.wait()
         # Close admission before the runtime monitor can wait for the embedded API to drain.
-        reactive_triggers.begin_shutdown()
+        orchestrator.begin_shutdown()
         return requested
 
     try:
@@ -2718,7 +2742,7 @@ async def _run_runtime(  # noqa: C901, PLR0915
 
         orchestrator_task = asyncio.create_task(orchestrator.start(), name="orchestrator")
         shutdown_wait_task = asyncio.create_task(
-            wait_for_shutdown_request(orchestrator.reactive_triggers),
+            wait_for_shutdown_request(orchestrator),
             name="application_shutdown_wait",
         )
         await _wait_for_runtime_completion(
