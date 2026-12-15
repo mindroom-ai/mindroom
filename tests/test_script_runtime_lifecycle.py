@@ -2201,6 +2201,47 @@ async def test_plugin_reload_drains_already_revoked_runs_before_fencing(tmp_path
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stall_at", [1, 2], ids=["pre-drain-baseline", "pre-drain-confirmation"])
+async def test_plugin_reload_blocks_without_fencing_when_a_pre_drain_snapshot_stalls(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stall_at: int,
+) -> None:
+    """Both unfenced reads must time out even if the store's thread cannot be cancelled."""
+    runtime_paths = _runtime_paths(tmp_path)
+    store = ScriptRunStore(runtime_paths)
+    run = _stored_run(store, runtime_paths)
+    revoked = store.request_cancel(run.run_id, reason=OWNER_CANCELLATION)
+    manager = _manager_stub()
+    runtime = _lifecycle(
+        runtime_paths,
+        manager=manager,
+        store=store,
+        pass_timeout_seconds=_LOADED_HOST_PASS_TIMEOUT_SECONDS,
+    )
+    release_read = threading.Event()
+    reads = 0
+
+    def list_runs(*, include_finished: bool) -> list[ScriptRunRecord]:
+        nonlocal reads
+        assert not include_finished
+        reads += 1
+        if reads == stall_at:
+            release_read.wait()
+        return [revoked]
+
+    monkeypatch.setattr(store, "list_runs", list_runs)
+    monkeypatch.setattr(ScriptRuntimeLifecycle, "_interrupt_durably_revoked_runs", AsyncMock())
+    try:
+        with pytest.raises(ScriptReloadBlockedError, match="before the reload deadline"):
+            async with asyncio.timeout(5.0):
+                await runtime.interrupt_for_plugin_reload()
+        manager.begin_startup_reconciliation.assert_not_awaited()
+    finally:
+        release_read.set()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("scenario", "run_count", "expected_passes", "error_type"),
     [

@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 from contextlib import suppress
 from copy import deepcopy
 from dataclasses import replace
@@ -68,6 +69,7 @@ from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.response_sources import Owned, ResponseSources, SourceFate
 from mindroom.runtime_shutdown import CONFIG_RELOAD_SHUTDOWN, ENTITY_REMOVED_SHUTDOWN, SYNC_RESTART_SHUTDOWN
+from mindroom.script_runs.models import ScriptRunRecord
 from mindroom.startup_errors import PermanentStartupError
 from mindroom.tool_system.plugins import PluginGeneration, PluginReloadResult, config_plugins, dispose_plugins
 from tests.bot_helpers import make_test_agent_bot
@@ -872,6 +874,62 @@ async def test_plugin_watcher_publishes_after_interruption_timeout_without_anoth
 
     assert _live_hook_plugins(orchestrator) == ["demo"]
     assert interrupt.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stall_before_pass", [True, False], ids=["fenced-baseline", "progress-check"])
+async def test_plugin_watcher_defers_when_a_fenced_run_snapshot_stalls(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    stall_before_pass: bool,
+) -> None:
+    """A hung store read must not strand either admission gate or prevent watcher backoff."""
+    orchestrator, _, _, hooks = _plugin_watcher_race_runtime(tmp_path)
+    runtime = orchestrator.script_runtime
+    runtime.pass_timeout_seconds = 0.5
+    runtime.bind_api("http://primary.test")
+    runtime.broker.open_call_admission()
+    run = MagicMock(spec=ScriptRunRecord, cancel_requested_at=None)
+    release_read = threading.Event()
+    fenced_reads = 0
+    stall_at = 1 if stall_before_pass else 3  # baseline, pass's final check, then progress check
+
+    def list_runs(*, include_finished: bool) -> list[ScriptRunRecord]:
+        nonlocal fenced_reads
+        assert not include_finished
+        if runtime._reload_launch_fence_started:
+            fenced_reads += 1
+            if fenced_reads >= stall_at:
+                release_read.wait()
+        return [run]
+
+    monkeypatch.setattr(runtime.store, "list_runs", list_runs)
+    monkeypatch.setattr(type(runtime), "_interrupt_runs", AsyncMock())
+    try:
+        with capture_logs() as logs:
+            async with asyncio.timeout(5.0):
+                await _watch_plugin_ticks(
+                    monkeypatch,
+                    orchestrator,
+                    ticks=2,
+                    on_tick=lambda tick: hooks.write_text("VALUE = 2\n", encoding="utf-8") if tick == 1 else None,
+                )
+
+        assert fenced_reads == stall_at
+        assert runtime.manager._startup_reconciliation_owners == 0
+        assert runtime.broker._call_admission_open.is_set()
+        assert not orchestrator._config_update_lock.locked()
+        blocked_message = (
+            "Background script reload did not durably revoke every active run before the reload deadline."
+            if stall_before_pass
+            else "Plugin reload did not interrupt every active background script."
+        )
+        assert [(log["retry_in_seconds"], log["error"]) for log in logs if "retry_in_seconds" in log] == [
+            (WATCH_DEFERRED_RELOAD_BACKOFF_SECONDS[0], blocked_message),
+        ]
+    finally:
+        release_read.set()
 
 
 @pytest.mark.asyncio

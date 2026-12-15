@@ -705,7 +705,7 @@ class ScriptRuntimeLifecycle:
         """Drain under one launch fence and retain it on success until the caller publishes."""
         launch_fence_started = False
         admission_closed = False
-        previous_counts = (0, 0)
+        previous_counts: tuple[int, int] | None = None
 
         async def apply_update_boundary() -> None:
             nonlocal launch_fence_started, admission_closed, previous_counts
@@ -718,27 +718,22 @@ class ScriptRuntimeLifecycle:
                     self.broker.close_call_admission()
                     admission_closed = True
             runs = await asyncio.to_thread(self.store.list_runs, include_finished=False)
-            previous_counts = _unfinished_run_counts(runs) if plugins_changed else (0, 0)
+            previous_counts = _unfinished_run_counts(runs) if plugins_changed else None
             await apply_update_pass(runs)
 
         max_passes = _PLUGIN_RELOAD_MAX_INTERRUPT_PASSES if plugins_changed else 1
         try:
             for pass_index in range(1, max_passes + 1):
-                previous_counts = (0, 0)
+                previous_counts = None
                 try:
                     await asyncio.wait_for(apply_update_boundary(), timeout=self.pass_timeout_seconds)
                 except (TimeoutError, ScriptReloadBlockedError) as exc:
-                    unfinished = (
-                        await asyncio.to_thread(self.store.list_runs, include_finished=False) if plugins_changed else []
-                    )
-                    # A timed-out pass may have only persisted revocation; a completed pass must have drained runs.
                     timed_out = isinstance(exc, TimeoutError)
-                    made_progress = (
-                        _unfinished_run_counts(unfinished) < previous_counts
-                        if timed_out
-                        else len(unfinished) < previous_counts[0]
-                    )
-                    if pass_index < max_passes and made_progress:
+                    if (
+                        pass_index < max_passes
+                        and previous_counts is not None
+                        and await self._plugin_reload_made_progress(previous_counts, timed_out=timed_out)
+                    ):
                         continue
                     if timed_out:
                         raise ScriptReloadBlockedError(_RELOAD_DEADLINE_MESSAGE) from None
@@ -749,13 +744,30 @@ class ScriptRuntimeLifecycle:
                 await self.finish_reload()
             raise
 
+    async def _plugin_reload_made_progress(self, previous_counts: tuple[int, int], *, timed_out: bool) -> bool:
+        try:
+            unfinished = await self._snapshot_unfinished_runs()
+        except TimeoutError:
+            # No progress could be verified; keep the original blocked outcome.
+            return False
+        # A timed-out pass may have only persisted revocation; a completed pass must have drained runs.
+        if timed_out:
+            return _unfinished_run_counts(unfinished) < previous_counts
+        return len(unfinished) < previous_counts[0]
+
+    async def _snapshot_unfinished_runs(self) -> list[ScriptRunRecord]:
+        return await asyncio.wait_for(
+            asyncio.to_thread(self.store.list_runs, include_finished=False),
+            timeout=self.pass_timeout_seconds,
+        )
+
     async def _drain_already_revoked_runs(self) -> None:
         """Retry old cleanup before fencing or revoking healthy runs that may have recovered since the last attempt."""
-        unfinished = await asyncio.to_thread(self.store.list_runs, include_finished=False)
-        already_revoked = [run for run in unfinished if run.cancel_requested_at is not None]
-        if not already_revoked:
-            return
         try:
+            unfinished = await self._snapshot_unfinished_runs()
+            already_revoked = [run for run in unfinished if run.cancel_requested_at is not None]
+            if not already_revoked:
+                return
             await asyncio.wait_for(
                 self._interrupt_durably_revoked_runs(
                     already_revoked,
@@ -763,10 +775,10 @@ class ScriptRuntimeLifecycle:
                 ),
                 timeout=self.pass_timeout_seconds,
             )
+            unfinished = await self._snapshot_unfinished_runs()
         except TimeoutError:
             raise ScriptReloadBlockedError(_RELOAD_DEADLINE_MESSAGE) from None
         already_revoked_ids = {run.run_id for run in already_revoked}
-        unfinished = await asyncio.to_thread(self.store.list_runs, include_finished=False)
         if any(run.run_id in already_revoked_ids for run in unfinished):
             raise ScriptReloadBlockedError(_PLUGIN_RELOAD_UNFINISHED_MESSAGE)
 
