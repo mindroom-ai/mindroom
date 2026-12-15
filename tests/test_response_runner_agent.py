@@ -2766,15 +2766,20 @@ class TestAgentBot(AgentBotTestBase):
         assert "thread_summary_!test:localhost_$thread" in scheduled_names
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["ordinary-queued", "ordinary", "visible-automation"])
     async def test_generate_response_keeps_first_turn_follow_up_effects_in_new_thread(
         self,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
+        mode: str,
     ) -> None:
         """First-turn threaded replies should keep compaction notices and summaries in the resolved thread."""
+        visible_automation = mode == "visible-automation"
 
         # A requested compaction keeps its own notice; an automatic one is recorded on the reply instead.
         async def fake_ai_response(ctx: ResponseTurnContext, *_args: object, **_kwargs: object) -> str:
+            if mode != "ordinary-queued":
+                assert await recorded_reply_event(bot, root_event_id) == "$response"
             await ctx.compaction_lifecycle.start(
                 CompactionLifecycleStart(
                     mode="manual",
@@ -2820,9 +2825,15 @@ class TestAgentBot(AgentBotTestBase):
         scope = HistoryScope(kind="agent", scope_id=bot.agent_name)
         storage = bot._conversation_state_writer.create_storage(None, scope=scope)
         session = ConversationSession(session_id=resolved_target.session_id, kind="agent", owner_id=bot.agent_name)
-        session.metadata = with_force_compaction(session.metadata)
+        if mode != "ordinary":
+            session.metadata = with_force_compaction(session.metadata)
         seed_session(storage, session)
-        response_envelope = replace(_hook_envelope(source_event_id=root_event_id), target=resolved_target)
+        response_envelope = replace(
+            _hook_envelope(source_event_id=root_event_id),
+            target=resolved_target,
+            origin=message_origin(source_kind=SCHEDULED_SOURCE_KIND if visible_automation else MESSAGE_SOURCE_KIND),
+        )
+        schedule = {"task_id": "poll", "trigger_event_id": root_event_id} if visible_automation else None
 
         with (
             patch("mindroom.reply_turn.request.typing_indicator", _noop_typing_indicator),
@@ -2865,6 +2876,7 @@ class TestAgentBot(AgentBotTestBase):
                     thread_history=[],
                     user_id="@alice:localhost",
                     response_envelope=response_envelope,
+                    silent_schedule=schedule,
                 ),
             )
 
@@ -2887,7 +2899,7 @@ class TestAgentBot(AgentBotTestBase):
         mock_send_compaction_lifecycle_start.assert_awaited_once()
         compaction_notice_kwargs = mock_send_compaction_lifecycle_start.await_args.kwargs
         assert compaction_notice_kwargs["target"].resolved_thread_id == root_event_id
-        assert compaction_notice_kwargs["reply_to_event_id"] == root_event_id
+        assert compaction_notice_kwargs["reply_to_event_id"] == ("$response" if mode == "ordinary" else root_event_id)
         assert "thread_summary_!test:localhost_$root_event" in scheduled_names
 
     @pytest.mark.asyncio

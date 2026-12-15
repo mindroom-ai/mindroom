@@ -79,7 +79,7 @@ from mindroom.participation import ParticipationGate
 from mindroom.participation_judgment import create_participation_decider, live_participation_settings
 from mindroom.post_response_effects import ResponseOutcome
 from mindroom.providers import registry as provider_registry
-from mindroom.reply_presentation import AGENT_PLACEHOLDER, TEAM_PLACEHOLDER, Presentation, Segment
+from mindroom.reply_presentation import AGENT_PLACEHOLDER, TEAM_PLACEHOLDER, Presentation
 from mindroom.reply_scope import (
     ClaimRefused,
     ReplyWriteRefusedError,
@@ -226,7 +226,7 @@ def _paused_with_committed_presentation(
     *,
     show_tool_calls: bool,
 ) -> PausedAttempt:
-    """Attach only the response state acknowledged before the stream suspended."""
+    """Attach the canonical state of the last acknowledged update and the body that was shown."""
     if error.presentation is None:
         return error.paused
     if show_tool_calls:
@@ -244,10 +244,10 @@ def _paused_with_committed_presentation(
     )
 
 
-def _stopped_work() -> Segment | None:
-    """Return what the stopped attempt at the current span's reply showed, which this attempt continues below."""
+def _has_stopped_work() -> bool:
+    """Whether this attempt continues below visible stopped work."""
     handle = current_span()
-    return None if handle is None else handle.stopped_work()
+    return handle is not None and bool(handle.stopped_work())
 
 
 def _thread_resolved_in_turn(tool_context: ToolRuntimeContext) -> bool:
@@ -1187,10 +1187,13 @@ class ResponseRunner:
         compactions: ReplyCompactions,
     ) -> ReplyCompactionLifecycle:
         """Record idle compactions on replies, and report foreground compaction only on turns that publish progress."""
-        if request.collect_reply or request.participation is not None:
+        if request.quiet or request.participation is not None:
             return ReplyCompactionLifecycle(compactions, None)
         event_id, shows_placeholder = existing_event(request)
-        reply_to_event_id = event_id if shows_placeholder else request.reply_to_event_id
+        # A visible automation can redact its placeholder when it has no report.
+        reply_to_event_id = (
+            event_id if shows_placeholder and request.silent_schedule is None else request.reply_to_event_id
+        )
         return ReplyCompactionLifecycle(
             compactions,
             MatrixCompactionLifecycle(
@@ -1208,8 +1211,7 @@ class ResponseRunner:
     ) -> bool:
         """Return whether this scope should compact before creating a reply placeholder.
 
-        Every turn pays for this before its placeholder is sent, so it reads
-        one session row, without its runs, on a thread.
+        Keep the pre-placeholder check cheap: read one session row without its runs, on a thread.
         """
         try:
             return await asyncio.to_thread(
@@ -1571,7 +1573,7 @@ class ResponseRunner:
         self.deps.logger.info(
             "interrupted_attempt_resumed",
             response_event_id=existing_event_id(request),
-            attempt_shown=stopped_work is not None,
+            attempt_shown=bool(stopped_work),
             recorded_tool_calls=len(recorded),
         )
         return replace(request, model_prompt=model_prompt)
@@ -1632,17 +1634,22 @@ class ResponseRunner:
         execution_identity: ToolExecutionIdentity,
         placeholder_message: str | None,
     ) -> str | None:
-        """Send a claimed reply's placeholder as its create, unless it shows something or compacts first; return it."""
+        """Create the eager placeholder; visible automations keep it so they can be stopped during compaction."""
         target = request.response_envelope.target
         if (
             placeholder_message is None
             or existing_event_id(request) is not None
-            or await self._has_queued_forced_compaction(target.session_id, history_scope, execution_identity)
+            or (
+                request.silent_schedule is None
+                and await self._has_queued_forced_compaction(target.session_id, history_scope, execution_identity)
+            )
         ):
             return None
         handle = current_span()
         assert handle is not None, "a placeholder is its reply's create"
         extra_content: dict[str, Any] = {STREAM_STATUS_KEY: STREAM_STATUS_PENDING}
+        if request.silent_schedule is not None:
+            extra_content["msgtype"] = "m.notice"
         if handle.reply_model is not None:
             extra_content.update(streaming_ai_run_content(handle.reply_model))
         try:
@@ -1990,8 +1997,8 @@ class ResponseRunner:
     ) -> _LockedTurn | SourceFate:
         """Admit and prepare one turn: what its generation and settlement read, or what became of its sources.
 
-        Once its placeholder is in the room, a preparation failure is the reply's dispatch failure, which its records
-        show and settle; before that, the failure releases the reply for a retry.
+        With a placeholder or a direct visible automation, a terminal preparation failure is a dispatch failure the
+        reply records show and settle; otherwise a failure can release the reply for a retry.
         """
         target = request.response_envelope.target
         execution_identity = self.deps.tool_runtime.build_execution_identity(target=target, user_id=request.user_id)
@@ -2100,7 +2107,7 @@ class ResponseRunner:
             execution_identity=execution_identity,
             placeholder_message=(
                 None
-                if request.collect_reply or request.participation is not None
+                if request.quiet or request.participation is not None
                 else AGENT_PLACEHOLDER
                 if team is None
                 else TEAM_PLACEHOLDER
@@ -2156,7 +2163,6 @@ class ResponseRunner:
                     error,
                     retry_selection_history=request.selection_thread_id is not None,
                     show_on_reply=new_placeholder_event_id is not None
-                    # A visible automation holds speculative output, not preparation failures.
                     or (request.silent_schedule is not None and not request.quiet and request.participation is None)
                     or (
                         handle is not None
@@ -2388,10 +2394,9 @@ class ResponseRunner:
     async def _generate_and_settle(self, turn: _LockedTurn) -> None:
         """Generate a prepared turn's reply, streamed or delivered whole, and settle its lifecycle once."""
         request = turn.request
-        # Collected turns cannot show speculative text. Other resumed replies stream below their stopped attempts.
-        if turn.collect_only or request.collect_reply:
+        if turn.collect_only or request.quiet:
             use_streaming = False
-        elif _stopped_work() is not None:
+        elif request.silent_schedule is None and _has_stopped_work():
             use_streaming = True
         else:
             streaming_decision = await self._run_cancellable_preparation(
@@ -2400,13 +2405,24 @@ class ResponseRunner:
                 coroutine=should_use_streaming(
                     self.locked.client(),
                     request.room_id,
-                    requester_user_id=request.user_id,
+                    requester_user_id=request.progress_requester_id,
                     enable_streaming=self.deps.runtime.config.defaults.enable_streaming,
                 ),
             )
             if isinstance(streaming_decision, Owned):
                 return
             use_streaming = streaming_decision
+        if (
+            use_streaming
+            and request.silent_schedule is not None
+            and (handle := current_span()) is not None
+            and handle.reply.placeholder_only
+            and handle.reply.event_id is None
+        ):
+            # The outbox owns the frozen create. Collect unless recovery bound it during preparation.
+            if (reply := await handle.runtime.store.replies.load(handle.reply_id)) is not None:
+                handle.note_reply(reply)
+            use_streaming = handle.reply.event_id is not None
         if request.pipeline_timing is not None:
             request.pipeline_timing.note(
                 response_kind="agent" if turn.response_kind == "ai" else "team",
@@ -2515,7 +2531,7 @@ class ResponseRunner:
         ) as runtime:
             yield replace(turn, runtime=runtime)
 
-    async def _deliver_turn(
+    async def _deliver_turn(  # noqa: C901
         self,
         turn: _LockedTurn,
         *,
@@ -2545,6 +2561,12 @@ class ResponseRunner:
                 recorder.telemetry.model_name = model_name
             handle.set_reply_model(model_payload(self.deps.runtime.config, model_name))
 
+        def response_event_for_snapshot() -> str | None:
+            # An interrupted attempt may be stored before we know that its provisional reply will be retired.
+            if request.silent_schedule is not None and handle.can_retire_progress() and not current_span_stopped():
+                return None
+            return current_reply_event_id()
+
         completed: list[CompletedAttempt] = []
         sinks = TurnSinks(
             on_completed=completed.append,
@@ -2552,7 +2574,7 @@ class ResponseRunner:
             run_metadata_collector=run_metadata_content,
             on_model_resolved=note_resolved_model,
             active_model=lambda: handle.reply_model,
-            response_event_id=current_reply_event_id,
+            response_event_id=response_event_for_snapshot,
             stopped_by_user=current_span_stopped,
             live_ai_run=handle.ai_run_progress,
             prior_provider_calls=await prior_provider_calls(
@@ -2935,7 +2957,7 @@ class ResponseRunner:
             or thread_id is None
             # A regenerated or resumed answer follows one the agent model just gave.
             or request.edit_regeneration
-            or _stopped_work() is not None
+            or _has_stopped_work()
             # The judge cannot see media, and the cheap model may not read it.
             or request.has_media
         ):

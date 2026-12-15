@@ -963,10 +963,11 @@ def write_acknowledged(
             stray = _touch(_with_redactions(reply, event_id), now_ns)
             return Transition(outcome=Outcome.APPLIED, reply=stray, unmodeled="second_create_acknowledged")
         if reply.event_id is None:
-            updated = replace(updated, event_id=event_id)
-            if reply.state is ReplyState.GONE and membership_current:
-                # Created after the reply was given up: the late event is removed,
-                # unless the room was left, which drops everything owed to it.
+            redact_late_create = reply.state is ReplyState.GONE and membership_current
+            if not redact_late_create or not write.placeholder_only:
+                updated = replace(updated, event_id=event_id)
+            if redact_late_create:
+                # A late event must be removed, without binding a retired placeholder as an answer.
                 updated = _with_redactions(updated, event_id)
     if updated.confirmed_seq is None or write.sequence > updated.confirmed_seq:
         updated = replace(updated, confirmed_seq=write.sequence)
@@ -1199,6 +1200,7 @@ def suppress(
     span: Span,
     *,
     reason: _SuppressReason,
+    retire_progress: bool = False,
     confirms: ProgressConfirmation | None = None,
     now_ns: int,
 ) -> Transition:
@@ -1208,18 +1210,25 @@ def suppress(
     if stale is not None:
         return stale
     outcome = SpanOutcome.SUPPRESSED if reason == "suppressed" else SpanOutcome.FAILED
-    # A span that runs for its approval, a resume or one approved in place, leaves the reply to that approval.
-    for_approval = span.kind is SpanKind.APPROVAL_RESUME or reply.approval_id is not None
-    if reply.unapplied_stop and not for_approval:
+    if span.kind is SpanKind.APPROVAL_RESUME or reply.approval_id is not None:
+        # The approval owns the reply and its sources, whether resumed or approved in place.
+        return _end_span_only(reply, span, outcome, now_ns)
+    if reply.unapplied_stop:
+        if retire_progress:
+            return stopped(reply, span, None, now_ns=now_ns)
         outcome = SpanOutcome.CANCELLED
     updated = _clear_current(reply, span.span_id)
     effects = _settle_sources(reply, span)
     ended = (_end(span, outcome),)
-    if for_approval:
-        # Its failure settlement writes the reply's end, the FINAL that lets the approval finish.
-        return Transition(outcome=Outcome.APPLIED, reply=_touch(updated, now_ns), spans=ended)
-    if reply.event_id is None or reply.placeholder_only:
-        return Transition(outcome=Outcome.APPLIED, reply=_gone(updated, now_ns), spans=ended, effects=effects)
+    if retire_progress or reply.event_id is None or reply.placeholder_only:
+        gone = _gone(updated, now_ns)
+        # The automation's provisional parent was not a report. Queue both redactions but don't link its event.
+        return Transition(
+            outcome=Outcome.APPLIED,
+            reply=replace(gone, event_id=None) if retire_progress else gone,
+            spans=ended,
+            effects=effects,
+        )
     if (kept := _kept_answer(reply, span)) is not None:
         return _restored(reply, span, kept, now_ns, *effects)
     # What the reply showed stays, ended by a note: nothing else would replace the in-progress status it shows.
@@ -1321,7 +1330,11 @@ def resumed_in_place(reply: Reply, span: Span, *, approval_id: str, now_ns: int)
         return _unchanged(Outcome.STALE, reply)
     # The span still runs for its approval, which a Stop must fence and whose
     # finish settles the sources and ends the reply, as for a resume.
-    return Transition(outcome=Outcome.APPLIED, reply=_set_state(reply, ReplyState.ACTIVE, now_ns))
+    return Transition(
+        outcome=Outcome.APPLIED,
+        reply=_set_state(reply, ReplyState.ACTIVE, now_ns),
+        spans=(replace(span, approval_id=approval_id),) if span.approval_id is None else (),
+    )
 
 
 def approval_settled(

@@ -31,7 +31,7 @@ from mindroom.agent_loop.run import (
 from mindroom.agent_loop.tools import PreparedTools, sorted_specs, tool_result_content
 from mindroom.history.request_messages import build_resume_request
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
-from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolStarted
+from mindroom.llm.events import RunFinished
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, RunRecord, RunStatus, TeamRunRecord
 from mindroom.logging_config import get_logger
@@ -46,7 +46,7 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.spec import AgentSpec, RunContext
     from mindroom.history.tool_output_lookup import ToolOutputReader
     from mindroom.llm.events import RunEvent
-    from mindroom.llm.provider import ModelRequest, ReasoningDelta, ReasoningReset, TextDelta, ToolSpec
+    from mindroom.llm.provider import ModelRequest, ToolSpec
     from mindroom.llm.runs import AnyRunRecord, ProviderCalls, RunRequirement
     from mindroom.llm.usage import Decoded
     from mindroom.teams.delegate_tools import MemberRunner
@@ -62,7 +62,7 @@ class MemberEvent:
     member_id: str
     member_name: str
     run_id: str
-    event: TextDelta | ReasoningDelta | ReasoningReset | ToolStarted | ToolProgress | ToolCompleted
+    event: RunEvent
 
 
 type TeamRunEvent = RunEvent | MemberEvent
@@ -343,7 +343,7 @@ class _MemberRuns:
                 run_id=ctx.run_id,
                 exc_info=True,
             )
-            return await fail_unbuilt_run(
+            failed = await fail_unbuilt_run(
                 ctx,
                 run_input,
                 agent_id=member.id,
@@ -351,6 +351,8 @@ class _MemberRuns:
                 error=error,
                 persist=self._persist,
             )
+            self.emit(MemberEvent(member.id, member.name, ctx.run_id, RunFinished(failed)))
+            return failed
         stream = run_agent(
             build.spec,
             run_input,
@@ -414,8 +416,7 @@ class _MemberRuns:
         try:
             async with closing_async_stream(stream):
                 async for event in stream:
-                    if not isinstance(event, RunFinished):
-                        self.emit(MemberEvent(member.id, member.name, run_id, event))
+                    self.emit(MemberEvent(member.id, member.name, run_id, event))
         except Exception as error:
             logger.warning(
                 "team_member_run_failed",
