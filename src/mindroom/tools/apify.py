@@ -3,19 +3,19 @@
 from __future__ import annotations
 
 import json
-import string
 from typing import TYPE_CHECKING, Any
 
 from mindroom.logging_config import get_logger
 from mindroom.tool_system.authoring import Toolkit, passthrough_tool
 from mindroom.tool_system.declarations import ConfigField, SetupType, ToolCategory, ToolFileAccess, ToolStatus
+from mindroom.tool_system.filters import apify_actor_ids, apify_actor_name
 from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tool_system.tool_function import ToolOutcome
 
 if TYPE_CHECKING:
     from apify_client import ApifyClient
 
-__all__ = ["apify_actor_names", "apify_tools"]
+__all__ = ["apify_tools"]
 
 logger = get_logger(__name__)
 
@@ -224,23 +224,6 @@ def _response_to_dict(response: Any) -> dict[str, Any]:  # noqa: ANN401
     raise TypeError(msg)
 
 
-def _actor_id_to_tool_name(actor_id: str) -> str:
-    """Turn an Apify Actor ID into a valid tool function name."""
-    valid_chars = string.ascii_letters + string.digits + "_-"
-    return "apify_actor_" + "".join(char if char in valid_chars else "_" for char in actor_id)
-
-
-def _actor_ids(actors: object) -> list[str]:
-    if isinstance(actors, str):
-        return [part.strip() for part in actors.split(",") if part.strip()]
-    return [actor for actor in actors if isinstance(actor, str)] if isinstance(actors, list) else []
-
-
-def apify_actor_names(actors: object) -> tuple[str, ...]:
-    """Bound the names the configured actors can publish, without loading the SDK."""
-    return tuple(_actor_id_to_tool_name(actor) for actor in _actor_ids(actors))
-
-
 def _get_actor_latest_build(apify_client: ApifyClient, actor_id: str) -> dict[str, Any]:
     """Fetch the default build metadata for an Apify Actor through the authenticated client."""
     actor_client = apify_client.actor(actor_id)
@@ -287,7 +270,7 @@ class _ApifyTools(Toolkit):
         self.client = _create_apify_client(self.apify_api_token)
         super().__init__(name="ApifyTools", tools=[])
 
-        for actor_id in _actor_ids(actors):
+        for actor_id in apify_actor_ids(actors):
             self.register_actor(actor_id)
 
     def register_actor(self, actor_id: str) -> None:
@@ -299,7 +282,7 @@ class _ApifyTools(Toolkit):
         """
         try:
             build = _get_actor_latest_build(self.client, actor_id)
-            tool_name = _actor_id_to_tool_name(actor_id)
+            tool_name = apify_actor_name(actor_id)
 
             actor_definition = build.get("actorDefinition") or {}
             actor_description = actor_definition.get("description") or ""

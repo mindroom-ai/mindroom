@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from functools import cached_property
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, overload
 
 from mindroom.ai_policy import agent_ai_policy_scope, check_tool_allowed
 from mindroom.config.models import EffectiveToolConfig
@@ -12,7 +12,7 @@ from mindroom.config.resolution import agent_policy, agent_tool_facts, expanded_
 from mindroom.constants import MAX_DELEGATION_DEPTH
 from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
 from mindroom.tool_system.declarations import is_ai_service_tool
-from mindroom.tool_system.filters import tool_name_allowed
+from mindroom.tool_system.filters import apify_actor_ids, apify_actor_name, composio_action_name, tool_name_allowed
 from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.settings import (
@@ -24,6 +24,7 @@ from mindroom.tool_system.settings import (
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
+    from typing import Literal
 
     from mindroom.config.main import Config
     from mindroom.config.resolution import AgentToolFacts
@@ -38,6 +39,8 @@ __all__ = ["AgentTools", "offered_without_room", "resolve_agent_tools", "room_tu
 
 # The functions of a toolkit that needs a room which work without one, all a turn without a room offers of it.
 _ROOMLESS_FUNCTIONS = {"attachments": frozenset({"view_file"})}
+
+type _NameBound = tuple[frozenset[str] | None, frozenset[str]]
 
 
 def turn_keeps_room_tools(execution_identity: ToolExecutionIdentity | None) -> bool:
@@ -258,6 +261,28 @@ class AgentTools:
             return False
         return settings.values.get("local_sandbox", "off") == "off"
 
+    @overload
+    def functions_for(
+        self,
+        entry: EffectiveToolConfig,
+        paths: RuntimePaths,
+        target: ResolvedWorkerTarget | None,
+        *,
+        validate_filters: bool = False,
+        name_bound: Literal[False] = False,
+    ) -> tuple[frozenset[str] | None, bool]: ...
+
+    @overload
+    def functions_for(
+        self,
+        entry: EffectiveToolConfig,
+        paths: RuntimePaths,
+        target: ResolvedWorkerTarget | None,
+        *,
+        name_bound: Literal[True],
+        requested_name: str | None = None,
+    ) -> _NameBound: ...
+
     def functions_for(
         self,
         entry: EffectiveToolConfig,
@@ -267,10 +292,10 @@ class AgentTools:
         validate_filters: bool = False,
         name_bound: bool = False,
         requested_name: str | None = None,
-    ) -> tuple[frozenset[str] | None, bool]:
+    ) -> tuple[frozenset[str] | None, bool] | _NameBound:
         """Preview configured functions and writes, or bound possible names for a lazy selector.
 
-        Unlike a preview, a bound only excludes names the toolkit cannot publish; None retains uncertainty.
+        A bound contains finite possible names, or None and enforced exclusions for an opaque toolkit.
         """
         metadata = self.tools.entries[entry.name]
         available = None
@@ -283,7 +308,7 @@ class AgentTools:
         if declared is None and metadata.mcp_server_id is None and entry.name not in {"apify", "composio"}:
             declared = metadata.function_names or None
         if name_bound and requested_name is not None and declared is not None and requested_name not in declared:
-            return frozenset(), metadata.executes_code
+            return frozenset(), frozenset()
         try:
             settings = resolve_tool_settings(
                 entry.name,
@@ -300,9 +325,9 @@ class AgentTools:
         except (OSError, ValueError, TypeError):
             if not name_bound:
                 raise
-            return None if declared is None else frozenset(declared), metadata.executes_code
+            return None if declared is None else frozenset(declared), frozenset()
         if name_bound:
-            return _configured_name_bound(metadata, settings, target, declared), metadata.executes_code
+            return _configured_name_bound(metadata, settings, target, declared)
         runs_in_worker = entry.name == "shell" and (
             paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"])
             or self.runs_in_worker(entry.name, tool_placement(paths, self.tools))
@@ -358,28 +383,25 @@ def _configured_name_bound(
     settings: dict[str, object],
     target: ResolvedWorkerTarget | None,
     names: tuple[str, ...] | None,
-) -> frozenset[str] | None:
-    # Keep provider and runtime imports out of the slim config path.
+) -> _NameBound:
+    # Keep runtime imports out of the slim config path.
     if metadata.mcp_server_id is not None:
         from mindroom.mcp.registry import published_mcp_function_names  # noqa: PLC0415
 
-        return published_mcp_function_names(metadata, settings, target)
+        return published_mcp_function_names(metadata, settings, target), frozenset()
     if metadata.name == "apify":
-        from mindroom.tools.apify import apify_actor_names  # noqa: PLC0415
-
-        names = apify_actor_names(settings.get("actors"))
+        names = tuple(apify_actor_name(actor) for actor in apify_actor_ids(settings.get("actors")))
     elif metadata.name == "composio":
-        from mindroom.tools.composio import composio_action_names  # noqa: PLC0415
-
-        names = composio_action_names(settings.get("actions"))
+        actions = settings.get("actions")
+        actions = actions if isinstance(actions, list) else ()
+        names = tuple(composio_action_name(action) for action in actions if isinstance(action, str))
     # Only enforced filters can remove possible names, not predictions of constructor switches.
     include, exclude = pop_implicit_toolkit_filters(metadata, settings)
     candidates = include if names is None else names
-    return (
-        None
-        if candidates is None
-        else frozenset(name for name in candidates if tool_name_allowed(name, include=include, exclude=exclude))
-    )
+    if candidates is None:
+        return None, frozenset(exclude or ())
+    allowed = (name for name in candidates if tool_name_allowed(name, include=include, exclude=exclude))
+    return frozenset(allowed), frozenset()
 
 
 def offered_without_room(tool_name: str, function_name: str) -> bool:

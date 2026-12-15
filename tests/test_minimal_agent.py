@@ -878,10 +878,14 @@ async def test_deferred_catalog_uses_normal_builder_without_opening_unrelated_to
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
-@pytest.mark.parametrize("excluded", [False, True], ids=["opaque", "allowlisted"])
+@pytest.mark.parametrize(
+    "filter_key",
+    [None, "include_tools", "exclude_tools"],
+    ids=["opaque", "allowlisted", "excluded"],
+)
 async def test_minimal_bare_call_needs_a_unique_owner_without_opening_opaque_plugins(
     tmp_path: Path,
-    excluded: bool,
+    filter_key: str | None,
 ) -> None:
     built: list[str] = []
     effects: list[tuple[str, int]] = []
@@ -908,7 +912,10 @@ async def test_minimal_bare_call_needs_a_unique_owner_without_opening_opaque_plu
         registered_toolkit("almanac", Almanac, function_names=("estimate_tide", "local_time")),
         registered_toolkit("observatory", Observatory),
     ):
-        observatory = {"defer": True, "include_tools": ["local_time"]} if excluded else {"defer": True}
+        excluded = filter_key is not None
+        observatory: dict[str, object] = {"defer": True}
+        if filter_key is not None:
+            observatory[filter_key] = ["local_time" if filter_key == "include_tools" else "estimate_tide"]
         runtime.config.agents["helper"].tools = ["shell", {"almanac": {"defer": True}}, {"observatory": observatory}]
         build = agents.create_agent(
             "helper",
@@ -959,6 +966,8 @@ async def test_minimal_bare_call_needs_a_unique_owner_without_opening_opaque_plu
                     assert built == effects == []
                     if excluded:
                         assert await call("estimate_tide") == "almanac"
+                        with pytest.raises(CliOperationError, match=r"^No toolkit 'local_time'$"):
+                            await call("local_time")
                         assert built == ["almanac"]
                     else:
                         with pytest.raises(CliOperationError, match=r"^No toolkit 'estimate_tide'$"):

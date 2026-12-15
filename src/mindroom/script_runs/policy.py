@@ -133,10 +133,11 @@ def script_function_candidates(
 
     agent_tools, entries = _resolve_script_tools(context, context.current_config, run_kind="workflow")
     room_tools = turn_keeps_room_tools(context.execution_identity)
+    paths = context.runtime_paths
     target = resolve_agent_execution(
         agent_tools.agent_name,
         agent_tools.config,
-        context.runtime_paths,
+        paths,
         execution_identity=context.execution_identity,
     ).worker_target
     for entry in entries:
@@ -144,9 +145,10 @@ def script_function_candidates(
             not room_tools and not offered_without_room(entry.name, name)
         ):
             continue
-        names, _ = agent_tools.functions_for(entry, context.runtime_paths, target, name_bound=True, requested_name=name)
+        names, excluded = agent_tools.functions_for(entry, paths, target, name_bound=True, requested_name=name)
         if names is None:
-            yield None
+            if name not in excluded:
+                yield None
         elif name in names:
             yield ToolKey(entry.name, name)
 

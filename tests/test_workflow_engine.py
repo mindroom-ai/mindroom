@@ -514,12 +514,12 @@ async def test_bare_tool_binds_live_only_for_a_new_generation(stack: WorkflowSta
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("narrowed", [False, True], ids=["competing", "outside-persona"])
+@pytest.mark.parametrize("visibility", ["competing", "outside-persona", "excluded"])
 async def test_fresh_workflow_requires_qualification_when_an_opaque_toolkit_can_compete(
     stack: WorkflowStack,
-    narrowed: bool,
+    visibility: str,
 ) -> None:
-    """An opaque plugin can compete without being constructed, unless the workflow's ceiling excludes it."""
+    """An opaque plugin competes without being built unless a filter rules it out."""
     built: list[str] = []
     effects: list[str] = []
 
@@ -534,7 +534,8 @@ async def test_fresh_workflow_requires_qualification_when_an_opaque_toolkit_can_
 
     with registered_toolkit("scribe", Scribe):
         config = stack.context.config.model_copy(deep=True)
-        config.agents["watcher"] = AgentConfig(display_name="Watcher", tools=["counter", "shell", "scribe"])
+        scribe = {"scribe": {"exclude_tools": ["append"]}} if visibility == "excluded" else "scribe"
+        config.agents["watcher"] = AgentConfig(display_name="Watcher", tools=["counter", "shell", scribe])
         stack.context = stack.resolver.context = replace(
             stack.context,
             config=config,
@@ -544,9 +545,10 @@ async def test_fresh_workflow_requires_qualification_when_an_opaque_toolkit_can_
         with pytest.raises(NodeFailed, match=r"^Tool is unavailable$"):
             await stack.result("@0", "tool", {"function": "appendd", "arguments": {"line": "draft"}})
         assert built == effects == stack.counting_tool.lines == []
-        if narrowed:
+        if visibility == "outside-persona":
             await stack.finish_attempt()
             await stack.start(persona={"tools": ["counter.append"]})
+        if visibility != "competing":
             assert await stack.result("@1", "tool", bare) == "appended"
         else:
             with pytest.raises(NodeFailed, match=r"^Tool is unavailable$"):
@@ -555,7 +557,7 @@ async def test_fresh_workflow_requires_qualification_when_an_opaque_toolkit_can_
             assert await stack.result("@2", "tool", tool_args("scribe", "append", line="draft")) == "copied"
         assert await stack.result("@3", "tool", _APPEND) == "appended"
     assert (built, effects, stack.counting_tool.lines) == (
-        ([], [], ["draft", "a"]) if narrowed else (["scribe"], ["draft"], ["a"])
+        (["scribe"], ["draft"], ["a"]) if visibility == "competing" else ([], [], ["draft", "a"])
     )
 
 

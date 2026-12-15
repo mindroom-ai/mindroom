@@ -13,6 +13,7 @@ from mindroom.tool_system.declarations import (
     ToolStatus,
     bool_config_field,
 )
+from mindroom.tool_system.filters import COMPOSIO_NAME_LIMIT, composio_action_name
 from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tools.native_helpers import json_dumps, require_non_empty
 from mindroom.vendor_telemetry import disable_vendor_telemetry
@@ -21,20 +22,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-__all__ = ["composio_action_names", "composio_tools"]
-
-_MAX_ACTION_NAME_LENGTH = 64
-
-
-def _published_action_name(action_name: str) -> str:
-    return action_name.lower()[:_MAX_ACTION_NAME_LENGTH]
-
-
-def composio_action_names(actions: object) -> tuple[str, ...]:
-    """Bound the names a configured Composio action list can publish, without loading the SDK."""
-    if not isinstance(actions, list):
-        return ()
-    return tuple(_published_action_name(action) for action in actions if isinstance(action, str))
+__all__ = ["composio_tools"]
 
 
 def _wrap_composio_action(
@@ -222,12 +210,12 @@ def composio_tools() -> type[Toolkit]:
             for schema in schemas:
                 dumped = schema.model_dump(exclude_none=True)
                 action_name = str(dumped["name"])
-                published_name = _published_action_name(action_name)
+                published_name = composio_action_name(action_name)
                 previous = seen_names.get(published_name)
                 if previous is not None and previous != action_name:
                     msg = (
                         f"Composio actions {previous!r} and {action_name!r} collide after "
-                        f"truncating to the {_MAX_ACTION_NAME_LENGTH}-character tool name {published_name!r}."
+                        f"truncating to the {COMPOSIO_NAME_LIMIT}-character tool name {published_name!r}."
                     )
                     raise ValueError(msg)
                 seen_names[published_name] = action_name

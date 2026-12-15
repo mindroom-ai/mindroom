@@ -1766,16 +1766,17 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
 
         name = deferred_entry.name
         metadata = agent_tools.tools.get(name)
-        functions, _ = agent_tools.functions_for(
+        functions, excluded = agent_tools.functions_for(
             deferred_entry,
             runtime_paths,
             agent_runtime.execution.worker_target,
             name_bound=True,
         )
 
-        def eligible(function: str, toolkit: str = name) -> bool:
+        def eligible(function: str, toolkit: str = name, exclusions: frozenset[str] = excluded) -> bool:
             return (
                 function not in reserved
+                and function not in exclusions
                 and (room_tools or offered_without_room(toolkit, function))
                 and (narrowed_tools is None or persona_allows(narrowed_tools, toolkit, function))
             )

@@ -10345,6 +10345,8 @@ visibility = [
     "mindroom.tool_jobs.authorization",
     "mindroom.tool_system.agent_tools",
     "mindroom.tool_system.settings",
+    "mindroom.tools.apify",
+    "mindroom.tools.composio",
 ]
 
 [[modules]]
@@ -11181,8 +11183,6 @@ depends_on = [
     "mindroom.tool_system.toolkits",
     "mindroom.mcp.registry",
     "mindroom.tool_system.filters",
-    "mindroom.tools.apify",
-    "mindroom.tools.composio",
 ]
 
 [[modules]]
@@ -18657,6 +18657,7 @@ path = "mindroom.tools.apify"
 depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
+    "mindroom.tool_system.filters",
     "mindroom.tool_system.registration",
     "mindroom.tool_system.tool_function",
     "mindroom.logging_config",
@@ -18850,6 +18851,7 @@ path = "mindroom.tools.composio"
 depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
+    "mindroom.tool_system.filters",
     "mindroom.tool_system.registration",
     "mindroom.tools.native_helpers",
     "mindroom.vendor_telemetry",
