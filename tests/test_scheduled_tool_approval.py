@@ -55,12 +55,13 @@ from mindroom.response_sources import ResponseSources
 from mindroom.scheduling.errors import SchedulingError
 from mindroom.scheduling.executor import ScheduledWorkflowOutcome
 from mindroom.scheduling.scheduled_tool_calls import bind_live_tools, prepare_scheduled_call
-from mindroom.scheduling.slots import migrated_slot_id
+from mindroom.scheduling.slots import migrated_slot_id, schedule_address
 from mindroom.scheduling.tasks import (
     ScheduledTaskRecord,
     ScheduledWorkflow,
     _parse_scheduled_task_record,
     cancel_scheduled_task,
+    get_scheduled_tasks_for_room,
     save_edited_scheduled_task,
     scheduled_call_workflow_digest,
 )
@@ -2050,7 +2051,8 @@ async def test_tasks_fire_without_an_armed_approval(
 
 
 @pytest.mark.asyncio
-async def test_cancelling_a_task_settles_its_scheduled_call_card(tmp_path: Path) -> None:
+@pytest.mark.parametrize("legacy", [False, True], ids=["slot", "unresolved-legacy"])
+async def test_cancelling_a_task_settles_its_scheduled_call_card(tmp_path: Path, legacy: bool) -> None:
     """Cancelling withdraws the approval before the cancellation is published, so a crash between them fails closed."""
     client = AsyncMock()
     workflow = ScheduledWorkflow(
@@ -2069,13 +2071,34 @@ async def test_cancelling_a_task_settles_its_scheduled_call_card(tmp_path: Path)
         order.append("state") or nio.RoomPutStateResponse.from_dict({"event_id": "$state"}, room_id="!test:server")
     )
 
-    serve_stored_task(client, "!test:server", "s1_approval00000000_approval00000000", existing)
-    with scheduled_call_approvals(withdraw_scheduled_call_approval=cancel):
-        result = await _cancel(client, tmp_path)
+    room_id = "!test:server"
+    native_id = "s1_approval00000000_approval00000000"
+    handle = "old-call" if legacy else native_id
+    slot_id = migrated_slot_id(room_id, handle) if legacy else native_id
+    event = scheduled_task_state_event(slot_id, existing)
+    if legacy:
+        event = {
+            "type": SCHEDULED_TASK_EVENT_TYPE,
+            "state_key": handle,
+            "sender": event["sender"],
+            "room_id": room_id,
+            "content": {**existing, "legacy_id": "unrelated-approval"},
+        }  # A snapshot need not carry the exact read's event ID to advertise pending work.
+    serve_room_schedule_state(client, room_id, [event])
+    paths = schedule_runtime_paths(tmp_path)
+    [pending] = await get_scheduled_tasks_for_room(client, room_id, paths)
 
-    assert result.startswith("✅ Cancelled task `s1_approval00000000_approval00000000`")
-    cancel.assert_awaited_once_with("s1_approval00000000_approval00000000", reason="Schedule cancelled.")
+    with scheduled_call_approvals(withdraw_scheduled_call_approval=cancel):
+        result = await cancel_scheduled_task(client, room_id, handle, paths)
+
+    assert result.startswith(f"✅ Cancelled task `{handle}`")
+    cancel.assert_awaited_once_with(handle, reason="Schedule cancelled.")
     assert order == ["withdraw", "state"]
+    client.room_put_state.assert_awaited_once()
+    write = client.room_put_state.await_args.kwargs
+    assert (write["event_type"], write["state_key"]) == schedule_address(slot_id)
+    assert (write["content"]["status"], write["content"].get("legacy_id")) == ("cancelled", handle if legacy else None)
+    assert pending.execution_id == handle
 
 
 @pytest.mark.asyncio

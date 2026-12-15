@@ -30,4 +30,7 @@ def legacy_task_content(event: dict[str, object]) -> dict[str, object]:
     content = event["content"]
     assert isinstance(content, dict)
     owner = content.get("owner")
-    return {"status": "pending", **content, "owner": owner if isinstance(owner, str) and owner else event["sender"]}
+    owner = owner if isinstance(owner, str) and owner else event["sender"]
+    normalized = {"status": "pending", **content, "owner": owner}
+    normalized.pop("legacy_id", None)  # Only a verified migrated slot may override its execution identity.
+    return normalized

@@ -9,7 +9,7 @@ from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, call, patch
 
 import nio
 import pytest
@@ -18,7 +18,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
-from mindroom.matrix_content_keys import SCHEDULED_SLOT_EVENT_TYPE
+from mindroom.matrix_content_keys import SCHEDULED_SLOT_EVENT_TYPE, SCHEDULED_TASK_EVENT_TYPE
 from mindroom.message_target import MessageTarget
 from mindroom.scheduling import runtime as scheduling_runtime
 from mindroom.scheduling import tasks as scheduling
@@ -1153,102 +1153,54 @@ async def test_cancel_scheduled_task_keeps_transient_state_read_retryable(tmp_pa
 
 @pytest.mark.asyncio
 async def test_cancel_all_scheduled_tasks(tmp_path: Path) -> None:
-    """Test cancel_all_scheduled_tasks functionality."""
-    # Create mock client
-    client = AsyncMock()
-
-    # Create workflows for testing
-    workflow1 = ScheduledWorkflow(
-        schedule_type="once",
-        created_by="@user:server",
-        execute_at=datetime.now(UTC) + timedelta(minutes=5),
-        message="Test message 1",
-        description="Test task 1",
-        thread_id="$thread123",
-        room_id="!test:server",
-    )
-
-    workflow2 = ScheduledWorkflow(
-        schedule_type="once",
-        created_by="@user:server",
-        execute_at=datetime.now(UTC) + timedelta(minutes=10),
-        message="Test message 2",
-        description="Test task 2",
-        thread_id="$thread456",
-        room_id="!test:server",
-    )
-
-    serve_room_schedule_state(
-        client,
-        "!test:server",
-        [
-            scheduled_task_state_event(
-                task_id,
-                {
-                    "task_id": task_id,
-                    "workflow": workflow.model_dump_json(),
-                    "status": status,
-                    "created_at": datetime.now(UTC).isoformat(),
-                },
-            )
-            for task_id, workflow, status in [
-                ("s1_task100000000000_943be81e20336c53", workflow1, "pending"),
-                ("s1_task200000000000_8f0bb9074424c864", workflow2, "pending"),
-                ("s1_task300000000000_8e959441330190e3", workflow1, "cancelled"),  # Already cancelled
-            ]
-        ],
-    )
-    client.room_put_state = AsyncMock(
-        return_value=nio.RoomPutStateResponse.from_dict({"event_id": "$event123"}, room_id="!test:server"),
-    )
-
-    result = await cancel_all_scheduled_tasks(
-        client=client,
-        room_id="!test:server",
-        runtime_paths=schedule_runtime_paths(tmp_path),
-    )
-
-    # Should cancel 2 pending tasks (task3 is already cancelled)
-    assert "✅ Cancelled 2 scheduled task(s)" in result
-
-    # Verify room_put_state was called twice (once for each pending task)
-    assert client.room_put_state.call_count == 2
-
-    # Verify the calls were made with correct parameters
-    calls = client.room_put_state.call_args_list
-    expected_workflows = {
-        "s1_task100000000000_943be81e20336c53": workflow1.model_dump_json(),
-        "s1_task200000000000_8f0bb9074424c864": workflow2.model_dump_json(),
+    """Cancel only the pending slots, not a settlement or a lookalike under a different event type."""
+    room_id = "!test:server"
+    client = make_matrix_client_mock(user_id=SCHEDULE_WRITER_ID)
+    client.room_put_state.return_value = nio.RoomPutStateResponse("$cancelled", room_id)
+    workflow = _pending_once_workflow().model_copy(update={"thread_id": "$thread123"})
+    second = workflow.model_copy(update={"thread_id": "$thread456"})
+    pending = {
+        "s1_task100000000000_943be81e20336c53": workflow.model_dump_json(),
+        "s1_task200000000000_8f0bb9074424c864": second.model_dump_json(),
     }
-    for call in calls:
-        task_id = call.kwargs["content"]["task_id"]
-        assert call.kwargs["state_key"] == schedule_address(task_id)[1]
-        assert call.kwargs["room_id"] == "!test:server"
-        assert call.kwargs["event_type"] == SCHEDULED_SLOT_EVENT_TYPE
-        assert task_id in ["s1_task100000000000_943be81e20336c53", "s1_task200000000000_8f0bb9074424c864"]
-        assert call.kwargs["content"]["status"] == "cancelled"
-        assert call.kwargs["content"]["workflow"] == expected_workflows[task_id]
-        assert "created_at" in call.kwargs["content"]
+    created_at = datetime.now(UTC).isoformat()
+    events = [
+        scheduled_task_state_event(task_id, {"workflow": raw, "status": "pending", "created_at": created_at})
+        for task_id, raw in pending.items()
+    ]
+    settled = scheduled_task_state_event(
+        "s1_task300000000000_8e959441330190e3",
+        {"workflow": next(iter(pending.values())), "status": "cancelled", "created_at": created_at},
+    )
+    lookalike = {**events[0], "type": "com.mindroom.other"}
+    serve_room_schedule_state(client, room_id, [*events, settled, lookalike])
+
+    assert await cancel_all_scheduled_tasks(client, room_id, schedule_runtime_paths(tmp_path)) == (
+        "✅ Cancelled 2 scheduled task(s)"
+    )
+    addresses = [schedule_address(task_id) for task_id in pending]
+    assert client.room_get_state_event.await_args_list == [
+        call(room_id=room_id, event_type=kind, state_key=key) for kind, key in addresses
+    ]
+    writes = [entry.kwargs for entry in client.room_put_state.await_args_list]
+    assert [(write["event_type"], write["state_key"]) for write in writes] == addresses
+    for write, task_id in zip(writes, pending):
+        assert write["room_id"] == room_id
+        assert write["content"] == {
+            **slot_content(task_id, {"status": "cancelled", "workflow": pending[task_id], "created_at": created_at}),
+            "updated_at": write["content"]["updated_at"],
+        }
 
 
 @pytest.mark.asyncio
 async def test_slot_without_status_is_ignored_by_listing_and_cancel_all(tmp_path: Path) -> None:
     """A slot does not inherit the historical default for missing status."""
     client = AsyncMock()
-    workflow = _pending_once_workflow()
-    serve_room_schedule_state(
-        client,
-        "!test:server",
-        [
-            scheduled_task_state_event(
-                "s1_statusless000000_a88e6957a29abca3",
-                {"task_id": "s1_statusless000000_a88e6957a29abca3", "workflow": workflow.model_dump_json()},
-            ),
-        ],
+    event = scheduled_task_state_event(
+        "s1_statusless000000_a88e6957a29abca3",
+        {"workflow": _pending_once_workflow().model_dump_json()},
     )
-    client.room_put_state = AsyncMock(
-        return_value=nio.RoomPutStateResponse.from_dict({"event_id": "$event123"}, room_id="!test:server"),
-    )
+    serve_room_schedule_state(client, "!test:server", [event])
     runtime_paths = schedule_runtime_paths(tmp_path)
 
     listed = await get_scheduled_tasks_for_room(client, "!test:server", runtime_paths)
@@ -1273,25 +1225,8 @@ async def test_cancel_all_scheduled_tasks_rereads_each_task_before_cancelling(
     """A task that stopped being a pending MindRoom task after the room snapshot is left alone."""
     client = make_matrix_client_mock(user_id=SCHEDULE_WRITER_ID)
     task_id = "s1_task100000000000_943be81e20336c53"
-    workflow = ScheduledWorkflow(
-        created_by="@user:server",
-        schedule_type="once",
-        execute_at=datetime.now(UTC) + timedelta(minutes=5),
-        message="cancel all",
-        description="cancel all",
-        room_id="!test:server",
-        thread_id="$thread",
-    )
-    content = {
-        "task_id": task_id,
-        "workflow": workflow.model_dump_json(),
-        "status": "pending",
-    }
-    serve_full_room_state(
-        client,
-        "!test:server",
-        [scheduled_task_state_event(task_id, content)],
-    )
+    content = {"workflow": _pending_once_workflow().model_dump_json(), "status": "pending"}
+    serve_full_room_state(client, "!test:server", [scheduled_task_state_event(task_id, content)])
     client.room_get_state_event = AsyncMock(
         return_value=nio.RoomGetStateEventResponse(
             slot_content(task_id, {**content, "status": status}),
@@ -1317,47 +1252,16 @@ async def test_cancel_all_scheduled_tasks_rereads_each_task_before_cancelling(
     client.room_put_state.assert_not_awaited()
 
 
-@pytest.mark.asyncio
-async def test_cancel_all_scheduled_tasks_cancels_only_scheduled_task_state(tmp_path: Path) -> None:
-    """Other room state a MindRoom account wrote is never read or cancelled as a task, even when it looks pending."""
-    client = make_matrix_client_mock(user_id=SCHEDULE_WRITER_ID)
-    client.room_put_state = AsyncMock(
-        return_value=nio.RoomPutStateResponse(event_id="$cancelled", room_id="!test:server"),
-    )
-    workflow = ScheduledWorkflow(
-        created_by="@user:server",
-        schedule_type="once",
-        execute_at=datetime.now(UTC) + timedelta(minutes=5),
-        message="cancel all",
-        description="cancel all",
-        room_id="!test:server",
-        thread_id="$thread",
-    )
-    task = scheduled_task_state_event(
-        "s1_task100000000000_943be81e20336c53",
-        {
-            "task_id": "s1_task100000000000_943be81e20336c53",
-            "workflow": workflow.model_dump_json(),
-            "status": "pending",
-        },
-    )
-    other = {
-        **scheduled_task_state_event("s1_other10000000000_0ef821e6aa54508c", {"status": "pending"}),
-        "type": "com.mindroom.other",
-    }
-    serve_room_schedule_state(client, "!test:server", [task, other])
+def test_schedule_projection_rejects_workflows_bound_to_another_room(tmp_path: Path) -> None:
+    """A genuine room envelope cannot make another room's workflow visible, even in history."""
+    room_id = "!test:server"
+    raw = _pending_once_workflow().model_copy(update={"room_id": "!elsewhere:server"}).model_dump_json()
+    slot = scheduled_task_state_event("s1_task100000000000_943be81e20336c53", {"workflow": raw, "status": "pending"})
+    legacy = {**slot, "type": SCHEDULED_TASK_EVENT_TYPE, "state_key": "old-pending"}
+    settled = {**legacy, "state_key": "old-settled", "content": {"workflow": raw, "status": "completed"}}
+    state = nio.RoomGetStateResponse([slot, legacy, settled], room_id)
 
-    result = await cancel_all_scheduled_tasks(
-        client=client,
-        room_id="!test:server",
-        runtime_paths=schedule_runtime_paths(tmp_path),
-    )
-
-    assert result == "✅ Cancelled 1 scheduled task(s)"
-    assert (
-        client.room_put_state.await_args.kwargs["state_key"]
-        == schedule_address("s1_task100000000000_943be81e20336c53")[1]
-    )
+    assert not task_records(room_id, state, schedule_runtime_paths(tmp_path), True, include_unresolved_legacy=True)
 
 
 @pytest.mark.asyncio

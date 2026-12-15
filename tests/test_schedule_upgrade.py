@@ -73,6 +73,7 @@ if TYPE_CHECKING:
     from mindroom.scheduling.tasks import ScheduledTaskRecord
 
     type _LegacyHeir = tuple[AgentBot, AgentBot, SharedRoom, dict[str, str]]
+    type _OwnerAndSteward = tuple[SharedRoom, AgentBot, AgentBot, scheduling_runtime.ScheduledTaskRuntime]
     type _SoleOwner = tuple[SharedRoom, AgentBot, AsyncMock, scheduling_runtime.ScheduledTaskRuntime]
 
 
@@ -86,6 +87,22 @@ async def sole_owner(tmp_path: Path) -> AsyncIterator[_SoleOwner]:
     runtime = fleet_runtime(paths, config, {"general": bot})
     try:
         yield room, bot, client, runtime
+    finally:
+        await runtime.stop()
+
+
+@pytest_asyncio.fixture
+async def owner_and_steward(tmp_path: Path, request: pytest.FixtureRequest) -> AsyncIterator[_OwnerAndSteward]:
+    """A pending legacy source owned by one bot in a room stewarded by another."""
+    config, paths, ids = config_and_ids(tmp_path, "general", "helper")
+    room = SharedRoom({ids["general"]: getattr(request, "param", 50), ids["helper"]: 100})
+    owner = scheduling_bot(room.client(ids["general"]), agent_name="general")
+    steward = scheduling_bot(room.client(ids["helper"]), agent_name="helper")
+    payload = {"workflow": make_workflow(due=False).model_dump_json()}
+    room._put(SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID, payload, ids["general"])
+    runtime = fleet_runtime(paths, config, {"general": owner, "helper": steward})
+    try:
+        yield room, owner, steward, runtime
     finally:
         await runtime.stop()
 
@@ -123,19 +140,11 @@ async def test_restore_moves_pending_legacy_task_once(sole_owner: _SoleOwner) ->
 
 
 @pytest.mark.asyncio
-async def test_concurrent_legacy_recovery_with_stale_snapshots_publishes_and_starts_once(tmp_path: Path) -> None:
+async def test_concurrent_legacy_recovery_with_stale_snapshots_publishes_and_starts_once(
+    owner_and_steward: _OwnerAndSteward,
+) -> None:
     """Two bots may nominate the same source before either sees the slot; only one writes and starts it."""
-    config, paths, ids = config_and_ids(tmp_path, "general", "helper")
-    room = SharedRoom({ids["general"]: 50, ids["helper"]: 100})
-    owner = scheduling_bot(room.client(ids["general"]), agent_name="general")
-    steward = scheduling_bot(room.client(ids["helper"]), agent_name="helper")
-    runtime = fleet_runtime(paths, config, {"general": owner, "helper": steward})
-    room._put(
-        SCHEDULED_TASK_EVENT_TYPE,
-        LEGACY_TASK_ID,
-        {"workflow": make_workflow(due=False).model_dump_json()},
-        ids["general"],
-    )
+    room, owner, steward, runtime = owner_and_steward
     snapshot = nio.RoomGetStateResponse(list(room.events.values()), ROOM_ID)
     for bot in (owner, steward):
         bot.client.room_get_state.side_effect = None
@@ -151,46 +160,38 @@ async def test_concurrent_legacy_recovery_with_stale_snapshots_publishes_and_sta
             contending.set()
         return await acquire()
 
-    try:
-        with patch.object(lock, "acquire", new=observe_acquire):
-            async with asyncio.timeout(2), asyncio.TaskGroup() as group:
-                first = group.create_task(restore_schedules(runtime, owner, ROOM_ID))
-                await writing.wait()
-                second = group.create_task(restore_schedules(runtime, steward, ROOM_ID))
-                await contending.wait()
-                release.set()
+    with patch.object(lock, "acquire", new=observe_acquire):
+        async with asyncio.timeout(2), asyncio.TaskGroup() as group:
+            first = group.create_task(restore_schedules(runtime, owner, ROOM_ID))
+            await writing.wait()
+            second = group.create_task(restore_schedules(runtime, steward, ROOM_ID))
+            await contending.wait()
+            release.set()
 
-        assert [first.result(), second.result()] == [1, 0]
-        assert list(runtime._runners) == [slot]
-        assert steward.client.room_put_state.await_count == 2
-        assert room.events[SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID]["content"] == {}
-    finally:
-        await runtime.stop()
+    assert [first.result(), second.result()] == [1, 0]
+    assert list(runtime._runners) == [slot]
+    assert steward.client.room_put_state.await_count == 2
+    assert room.events[SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID]["content"] == {}
 
 
 @pytest.mark.asyncio
-async def test_owners_join_snapshot_can_recover_a_slot_committed_during_the_join(tmp_path: Path) -> None:
+async def test_owners_join_snapshot_can_recover_a_slot_committed_during_the_join(
+    owner_and_steward: _OwnerAndSteward,
+) -> None:
     """A validated owner with an older snapshot must not miss a slot the steward couldn't admit for them."""
-    config, paths, ids = config_and_ids(tmp_path, "general", "helper")
-    room = SharedRoom({ids["general"]: 50, ids["helper"]: 100})
-    owner = scheduling_bot(room.client(ids["general"]), agent_name="general")
-    steward = scheduling_bot(room.client(ids["helper"]), agent_name="helper")
-    runtime = fleet_runtime(paths, config, {"general": owner, "helper": steward})
+    room, owner, steward, runtime = owner_and_steward
     source = SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID
-    room._put(*source, {"workflow": make_workflow(due=False).model_dump_json()}, ids["general"])
-    room._put("m.room.member", ids["general"], {"membership": "invite"}, ids["helper"])
+    owner_id, steward_id = owner.agent_user.user_id, steward.agent_user.user_id
+    room._put("m.room.member", owner_id, {"membership": "invite"}, steward_id)
     steward_snapshot = nio.RoomGetStateResponse(list(room.events.values()), ROOM_ID)
     steward.client.room_get_state = AsyncMock(return_value=steward_snapshot)
-    room._put("m.room.member", ids["general"], {"membership": "join"}, ids["general"])
+    room._put("m.room.member", owner_id, {"membership": "join"}, owner_id)
     owner_snapshot = nio.RoomGetStateResponse(list(room.events.values()), ROOM_ID)
     owner.client.room_get_state = AsyncMock(return_value=owner_snapshot)
-    try:
-        assert await restore_schedules(runtime, steward, ROOM_ID) == 0
-        assert room.events[source]["content"] == {}
-        assert await restore_schedules(runtime, owner, ROOM_ID) == 1
-        assert list(runtime._runners) == [migrated_slot_id(ROOM_ID, LEGACY_TASK_ID)]
-    finally:
-        await runtime.stop()
+    assert await restore_schedules(runtime, steward, ROOM_ID) == 0
+    assert room.events[source]["content"] == {}
+    assert await restore_schedules(runtime, owner, ROOM_ID) == 1
+    assert list(runtime._runners) == [migrated_slot_id(ROOM_ID, LEGACY_TASK_ID)]
 
 
 @pytest.mark.asyncio
@@ -793,26 +794,19 @@ async def test_unverified_handoff_never_becomes_pending_work(sole_owner: _SoleOw
 
 
 @pytest.mark.asyncio
-async def test_early_owner_restore_can_finish_through_a_stewards_later_join(tmp_path: Path) -> None:
+@pytest.mark.parametrize("owner_and_steward", [0], indirect=True)
+async def test_early_owner_restore_can_finish_through_a_stewards_later_join(
+    owner_and_steward: _OwnerAndSteward,
+) -> None:
     """An early, powerless owner need not wait on setup that starts or caches the steward's client later."""
-    config, paths, ids = config_and_ids(tmp_path, "general", "helper")
-    room = SharedRoom({ids["general"]: 0, ids["helper"]: 100})
-    owner = scheduling_bot(room.client(ids["general"]), agent_name="general")
-    steward = scheduling_bot(room.client(ids["helper"]), agent_name="helper")
+    room, owner, steward, runtime = owner_and_steward
     owner.retains_joined_room.return_value = True
     owner.first_sync_complete = False
     steward.running = steward.first_sync_complete = False
     steward.client.rooms = {}
-    runtime = fleet_runtime(paths, config, {"general": owner, "helper": steward})
-    room._put(
-        SCHEDULED_TASK_EVENT_TYPE,
-        LEGACY_TASK_ID,
-        {"workflow": make_workflow(due=False).model_dump_json()},
-        ids["general"],
-    )
 
     assert await restore_schedules(runtime, owner, ROOM_ID) == 0
-    [pending] = await get_scheduled_tasks_for_room(owner.client, ROOM_ID, paths)
+    [pending] = await get_scheduled_tasks_for_room(owner.client, ROOM_ID, runtime.runtime_paths)
     assert (pending.task_id, pending.status) == (LEGACY_TASK_ID, "pending")
     assert not runtime._runners
     owner.client.room_put_state.assert_not_awaited()
@@ -820,8 +814,7 @@ async def test_early_owner_restore_can_finish_through_a_stewards_later_join(tmp_
     assert await restore_schedules(runtime, steward, ROOM_ID) == 1
     [slot_id] = runtime._runners
     assert runtime._runners[slot_id][0].owner == "general"
-    assert room.task(slot_id)["sender"] == ids["helper"]
-    await runtime.stop()
+    assert room.task(slot_id)["sender"] == steward.agent_user.user_id
 
 
 @pytest.mark.asyncio

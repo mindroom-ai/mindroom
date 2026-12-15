@@ -95,7 +95,7 @@ __all__ = [
     "get_scheduled_tasks_for_room",
     "list_scheduled_tasks",
     "migrated_slot_content",
-    "pending_legacy_key",
+    "pending_legacy_events",
     "pending_schedule_thread_ids_from_state",
     "persist_scheduled_task_state",
     "put_schedule_state",
@@ -541,7 +541,7 @@ def _parse_scheduled_task_record(
     except (TypeError, ValueError):
         logger.exception("Failed to parse scheduled task workflow", room_id=room_id, task_id=task_id)
         return None
-    if not (workflow.created_by or "").strip():
+    if workflow.room_id != room_id or not (workflow.created_by or "").strip():
         return None
 
     created_at = _parse_datetime(content.get("created_at"))
@@ -608,7 +608,7 @@ def decode_slot_event(
     ):
         return None
     record = _parse_scheduled_task_record(room_id, task_id, content)
-    if record is None or record.workflow.room_id != room_id or not (record.owner_id or "").strip():
+    if record is None or not (record.owner_id or "").strip():
         return None
     if record.status == "pending":
         return record if (record.revision or "").strip() else None
@@ -627,13 +627,7 @@ def task_records(
     """Read slots and opt-in legacy views; bulk cancellation can also collect unresolved invalid IDs."""
     runtime_account_ids = persisted_bot_user_ids(runtime_paths)
     sources = (
-        {
-            key: event
-            for event in state_response.events
-            if (key := pending_legacy_key(room_id, event, runtime_account_ids)) is not None
-        }
-        if include_unresolved_legacy
-        else {}
+        pending_legacy_events(room_id, state_response.events, runtime_account_ids) if include_unresolved_legacy else {}
     )
     tasks: list[ScheduledTaskRecord] = []
     unmanaged: Counter[str] = Counter()
@@ -691,8 +685,7 @@ def _settled_legacy_record(
     status = content.get("status") if content else None
     if key is None or not isinstance(status, str) or status not in SETTLED_SCHEDULE_STATUSES:
         return None
-    record = _parse_scheduled_task_record(room_id, key, legacy_task_content(event))
-    return record if record is not None and record.workflow.room_id == room_id else None
+    return _parse_scheduled_task_record(room_id, key, legacy_task_content(event))
 
 
 async def _room_state_for_tasks(
@@ -815,7 +808,16 @@ async def read_schedule_event(
     return event
 
 
-def pending_legacy_key(room_id: str, event: object, authors: frozenset[str]) -> str | None:
+def pending_legacy_events(
+    room_id: str,
+    events: list[dict],
+    authors: frozenset[str],
+) -> dict[str, dict[str, object]]:
+    """Index trusted pending snapshots by their old address, without loading any workflow."""
+    return {key: event for event in events if (key := _pending_legacy_key(room_id, event, authors)) is not None}
+
+
+def _pending_legacy_key(room_id: str, event: object, authors: frozenset[str]) -> str | None:
     """Nominate trusted pending state without copying or looking inside the workflow."""
     if not isinstance(event, dict) or (key := legacy_task_key(event)) is None:
         return None
@@ -832,7 +834,7 @@ def decode_legacy_pending(
 ) -> ScheduledTaskRecord | None:
     """Decode a nominated source; unusable payloads stay available for repair, not execution."""
     task = _parse_scheduled_task_record(room_id, key, legacy_task_content(source))
-    if task is None or task.workflow.room_id != room_id or not (task.owner_id or "").strip():
+    if task is None or not (task.owner_id or "").strip():
         return None
     workflow = task.workflow
     scheduled = workflow.execute_at if workflow.schedule_type == "once" else workflow.cron_schedule
@@ -883,7 +885,7 @@ async def _read_scheduled_task_state(
     if not include_unresolved or slot_id == task_id:
         return None
     source = await read_schedule_event(client, room_id, (SCHEDULED_TASK_EVENT_TYPE, task_id))
-    if source is None or pending_legacy_key(room_id, source, authors) is None:
+    if source is None or _pending_legacy_key(room_id, source, authors) is None:
         return None
     task = decode_legacy_pending(room_id, task_id, source)
     if task is None:
@@ -1720,14 +1722,12 @@ async def _cancel_pending_task(
         if record.task_id == slot_id:
             content = event["content"]
             assert isinstance(content, dict)
-            execution_id = record.execution_id
         else:
             content = migrated_slot_content(record, event, slot_id)
-            execution_id = record.task_id
         try:
             # Withdraw first: an interruption must not leave a working approval for a cancelled task.
             if record.workflow.pre_approved_call:
-                await withdraw_scheduled_call(execution_id, reason=SCHEDULE_CANCELLED_REASON)
+                await withdraw_scheduled_call(record.execution_id, reason=SCHEDULE_CANCELLED_REASON)
             await put_schedule_state(
                 client,
                 room_id,

@@ -31,7 +31,7 @@ from mindroom.room_steward import room_steward
 from mindroom.runtime_shutdown import SYNC_SHUTDOWN_PREPARATION_TIMEOUT_SECONDS
 from mindroom.scheduling import executor as scheduling_executor
 from mindroom.scheduling.errors import ScheduledTaskStateReadError, ScheduledTaskStorageError, SchedulingError
-from mindroom.scheduling.legacy_upgrade import pending_legacy_events, recover_room, retained_owner
+from mindroom.scheduling.legacy_upgrade import recover_room, retained_owner
 from mindroom.scheduling.ownership import room_from_state
 from mindroom.scheduling.recurring_schedule import (
     RecurringCheckpointUnavailableError,
@@ -41,6 +41,7 @@ from mindroom.scheduling.recurring_schedule import (
 from mindroom.scheduling.tasks import (
     SCHEDULE_CANCELLED_REASON,
     get_scheduled_task,
+    pending_legacy_events,
     persist_scheduled_task_state,
     scheduled_call_workflow_digest,
     scheduled_cron_timezone,
@@ -185,7 +186,7 @@ class ScheduledTaskRuntime:
             )
         return restored
 
-    async def _recover_legacy(self, bot: AgentBot, room: nio.MatrixRoom, sources: list[dict[str, object]]) -> int:
+    async def _recover_legacy(self, bot: AgentBot, room: nio.MatrixRoom, sources: dict[str, dict[str, object]]) -> int:
         if bot in self._fenced or self._stopping:
             return 0
         with self._tracked(bot):

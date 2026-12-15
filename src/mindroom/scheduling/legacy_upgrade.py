@@ -23,7 +23,6 @@ from mindroom.scheduling.tasks import (
     decode_legacy_pending,
     decode_slot_event,
     migrated_slot_content,
-    pending_legacy_key,
     put_schedule_state,
     read_schedule_event,
     schedule_state_address_lock,
@@ -37,26 +36,17 @@ if TYPE_CHECKING:
     from mindroom.scheduling.runtime import ScheduledTaskRuntime
     from mindroom.scheduling.tasks import ScheduledTaskRecord
 
-__all__ = ["pending_legacy_events", "recover_room", "retained_owner"]
+__all__ = ["recover_room", "retained_owner"]
 
 logger = get_logger(__name__)
 _PUBLICATION_VERIFY_DELAYS = (0, 0.25, 1.0)
-
-
-def pending_legacy_events(
-    room_id: str,
-    events: list[dict],
-    authors: frozenset[str],
-) -> list[dict[str, object]]:
-    """Nominate pending legacy state without copying or parsing settled payloads."""
-    return [event for event in events if pending_legacy_key(room_id, event, authors) is not None]
 
 
 async def recover_room(
     runtime: ScheduledTaskRuntime,
     bot: AgentBot,
     room: nio.MatrixRoom,
-    sources: list[dict[str, object]],
+    sources: dict[str, dict[str, object]],
 ) -> int:
     """Convert positive legacy candidates using the join callback's room snapshot."""
     client = bot.client
@@ -65,11 +55,10 @@ async def recover_room(
     authors = persisted_bot_user_ids(runtime.runtime_paths)
     room_id = room.room_id
 
-    async def recover(source: dict[str, object]) -> bool:
+    async def recover(old_id: str, source: dict[str, object]) -> bool:
         restored = False
-        old_id = source.get("state_key")
         try:
-            result = await _publish_legacy_slot(client, room, source, authors, runtime)
+            result = await _publish_legacy_slot(client, room, old_id, source, authors, runtime)
             if result is None:
                 return False
             slot, source_current = result
@@ -78,7 +67,6 @@ async def recover_room(
             if not source_current:
                 return restored
             # Verification commits the move. Retirement must not hold the slot's runner or mutation lock.
-            assert isinstance(old_id, str)  # The slot was verified for this exact source.
             address = SCHEDULED_TASK_EVENT_TYPE, old_id
             async with schedule_state_address_lock(client, room_id, address):
                 with single_attempt_transport():
@@ -93,7 +81,7 @@ async def recover_room(
 
     # At shutdown, wait for every cancelled source to unwind, even after a sibling has exited.
     async with asyncio.TaskGroup() as group:
-        recoveries = [group.create_task(recover(source)) for source in sources]
+        recoveries = [group.create_task(recover(old_id, source)) for old_id, source in sources.items()]
     return sum(recovery.result() for recovery in recoveries)
 
 
@@ -164,14 +152,14 @@ async def _slot_owner(task: ScheduledTaskRecord, room: nio.MatrixRoom, runtime: 
 async def _publish_legacy_slot(
     client: nio.AsyncClient,
     room: nio.MatrixRoom,
+    old_id: str,
     candidate: dict[str, object],
     authors: frozenset[str],
     runtime: ScheduledTaskRuntime,
 ) -> tuple[ScheduledTaskRecord, bool] | None:
     """Read or publish the canonical slot and report whether this is still the exact legacy source."""
     room_id = room.room_id
-    old_id = pending_legacy_key(room_id, candidate, authors)
-    if old_id is None or (task := decode_legacy_pending(room_id, old_id, candidate)) is None:
+    if (task := decode_legacy_pending(room_id, old_id, candidate)) is None:
         return None
     slot_id = migrated_slot_id(room_id, old_id)
     source, destination = (SCHEDULED_TASK_EVENT_TYPE, old_id), schedule_address(slot_id)
@@ -180,10 +168,9 @@ async def _publish_legacy_slot(
         current = await read_schedule_event(client, room_id, source)
         source_current = _same_trusted_source(room_id, candidate, current, authors)
         if event is None:
-            if not source_current:
+            if current is None or not source_current:
                 return None
             owner = await _slot_owner(task, room, runtime)
-            assert current is not None  # Exact and trusted, as proved by source_current.
             content = migrated_slot_content(task, current, slot_id, owner=owner)
             try:
                 with single_attempt_transport(retry_rate_limits=True):
