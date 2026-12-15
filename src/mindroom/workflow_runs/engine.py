@@ -910,9 +910,9 @@ class WorkflowEngine:
         only the engine's stop ends a launch, which leaves the run starting for the next primary. The run also stays
         as it is, for whoever launches it to try again, while `admit` cannot answer or the script runtime refuses
         a replay. A `ScriptRuntimeNotReadyError` also leaves the run in `STARTING` when a job, a `turn:` direct-reply
-        waiter, a nested caller, or recovery can retry it.
+        waiter, a nested caller, or recovery can retry it, including after shutdown begins.
         """
-        if self.closed:
+        if self.closed or self.shutting_down:
             return await run_blocking_until_complete(self.store.get_run, run_id)
         launcher = asyncio.current_task()
 
@@ -946,7 +946,7 @@ class WorkflowEngine:
             # A reserved run gets one attempt from one launch; a run that was launched or has ended gets none, a
             # stopping engine starts none, and neither does a launcher whose run moved on to another owner.
             moved = owner not in (None, run.owner) or epoch not in (None, run.epoch)
-            waits = run.state is WorkflowRunState.STARTING and not self.closed and not moved
+            waits = run.state is WorkflowRunState.STARTING and not (self.closed or self.shutting_down or moved)
             admitted = self.admit(run, caller, limits) if waits else None
             if admitted is None:
                 return run
@@ -981,7 +981,8 @@ class WorkflowEngine:
                     if replay or (
                         isinstance(exc, ScriptRuntimeNotReadyError)
                         and (
-                            run.job_id is not None
+                            self.shutting_down
+                            or run.job_id is not None
                             or (run.owner or "").startswith("turn:")
                             or nested_owner_parent(run.owner, run.parent_run_id) is not None
                             or retry_not_ready()

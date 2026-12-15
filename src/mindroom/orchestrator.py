@@ -2015,7 +2015,6 @@ class _MultiAgentOrchestrator:
         self.config_reload.begin_shutdown()
         self.workflow_engine.begin_shutdown()
         self.agent_cli_registry.begin_shutdown()
-        begin_primary_worker_manager_shutdown()
 
     async def stop(self) -> None:  # noqa: C901, PLR0912, PLR0915 - one ordered shutdown sequence
         """Stop all agent bots."""
@@ -2090,6 +2089,8 @@ class _MultiAgentOrchestrator:
         await run_shutdown_step("bot_start_tasks", self.fleet.cancel_retries())
         await run_shutdown_step("mcp_manager", self._stop_mcp_manager())
 
+        # Workflow and script owners have stopped; wake any remaining worker starts before draining bots.
+        begin_primary_worker_manager_shutdown()
         fleet_shutdown = await self.fleet.stop_all()
         await run_shutdown_step("automation_continuations", self.automations.drain_continuations())
         # No bot owns the grant refresh, and after the last bot stopped no sync frame asks for another.

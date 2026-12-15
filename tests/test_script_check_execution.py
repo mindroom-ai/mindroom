@@ -10,6 +10,7 @@ import json
 import runpy
 import sqlite3
 import sys
+import threading
 import time
 import traceback
 from contextlib import asynccontextmanager, closing
@@ -70,7 +71,7 @@ from mindroom.reactive_triggers.script_check_health import (
     SCRIPT_CHECK_TOOL_SIGNATURE_ERROR,
     is_deterministic_script_check_failure,
 )
-from mindroom.reactive_triggers.script_check_poller import ScriptCheckPoller
+from mindroom.reactive_triggers.script_check_poller import ScriptCheckPoller, ScriptCheckTickOutcome
 from mindroom.reactive_triggers.service import ReactiveTriggerService
 from mindroom.reactive_triggers.store import ReactiveTriggerStore
 from mindroom.reactive_triggers.triage import TriageOutcome
@@ -95,7 +96,7 @@ from mindroom.tool_system.invocation import run_tool_call
 from mindroom.tool_system.tool_function import ToolFunction, ToolGate
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from mindroom.turn_restrictions import SCRIPT_CHECK_WRITE_CAPABILITY, TurnRestrictions
-from mindroom.workers.backend import WorkerStartTimeoutError
+from mindroom.workers.backend import WorkerBackendShuttingDownError, WorkerStartTimeoutError
 from mindroom.workers.models import WorkerHandle
 from tests.access_schema_support import joined_member_state_response
 from tests.authorization_helpers import make_test_tool_runtime_context
@@ -106,6 +107,7 @@ from tests.runtime_fixture_helpers import (
     make_relation_lookup,
 )
 from tests.scripted_agent_helpers import registered_toolkit
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.turn_inputs import bound_worker_launch_config
 
 if TYPE_CHECKING:
@@ -1604,6 +1606,75 @@ async def test_process_shutdown_interrupts_script_check_launch_post(tmp_path: Pa
             release.set()
             await asyncio.gather(tick, return_exceptions=True)
             await asyncio.wait_for(manager.begin_shutdown(), timeout=5.0)
+
+
+@pytest.mark.asyncio
+async def test_worker_shutdown_defers_an_active_script_check_without_rescheduling(tmp_path: Path) -> None:
+    """A tick refused during process drain leaves its checkpoint ready for the next primary."""
+    ctx = _script_ctx(tmp_path, tools=["triggers", "script"], worker_backend="docker")
+    store = ScriptRunStore(ctx.runtime_paths)
+    broker = ScriptToolBroker(store=store, runtime_resolver=_SimpleResolver(ctx))
+    entered, release = threading.Event(), threading.Event()
+
+    def refuse_worker(_spec: object) -> WorkerHandle:
+        entered.set()
+        assert release.wait(SETTLE_TIMEOUT_SECONDS)
+        msg = "Worker backend is shutting down."
+        raise WorkerBackendShuttingDownError(msg)
+
+    backend = SimpleNamespace(ensure_worker=refuse_worker, retire_worker=lambda _key: None, cleanup_locator="docker")
+    manager = ScriptRunManager(
+        store,
+        broker,
+        ScriptWorkerClient(),
+        cast("WorkerBackend", backend),
+        "http://primary.test",
+    )
+    bot = cast("AgentBot", _FakeBot(ctx, send_log=[]))
+    runner = sc_mod._ScriptCheckRunner(
+        ctx.runtime_paths,
+        lambda: {"coder": bot},
+        AgentReplyMembershipIndex(),
+        lambda: manager,
+        broker,
+    )
+    trig_store = ReactiveTriggerStore(ctx.runtime_paths)
+    rule = _create_live_rule(SimpleNamespace(ctx=ctx, trig_store=trig_store), "sc_worker_shutdown", _SRC)
+    checkpoint = trig_store.get_script_check_checkpoint(rule.trigger_id)
+    assert checkpoint is not None
+    checkpoint = checkpoint.model_copy(update={"consecutive_errors": 2, "active_error_streak_id": "existing-streak"})
+    trig_store.upsert_script_check_checkpoint(rule.trigger_id, checkpoint)
+    outcomes: list[ScriptCheckTickOutcome] = []
+
+    async def record_outcome(
+        rule: ReactiveTriggerRecord,
+        checkpoint: ScriptCheckCheckpoint,
+        config: Config,
+        now: float,
+    ) -> ScriptCheckTickOutcome:
+        outcome = await runner(rule, checkpoint, config, now)
+        outcomes.append(outcome)
+        return outcome
+
+    poller = ScriptCheckPoller(
+        store=trig_store,
+        config_provider=lambda: ctx.config,
+        runtime_paths=ctx.runtime_paths,
+        tick_runner=record_outcome,
+    )
+    with bound_worker_launch_config(ctx.config):
+        [tick] = await poller.admit_due(now=1000.0)
+        try:
+            assert await asyncio.to_thread(entered.wait, SETTLE_TIMEOUT_SECONDS)
+            poller.close_admission()
+        finally:
+            release.set()
+            await asyncio.wait_for(tick, SETTLE_TIMEOUT_SECONDS)
+            await runner.stop()
+
+    [outcome] = outcomes
+    assert (outcome.status, outcome.error_code) == ("deferred", "runtime_unavailable")
+    assert trig_store.get_script_check_checkpoint(rule.trigger_id) == checkpoint
 
 
 @pytest.mark.asyncio

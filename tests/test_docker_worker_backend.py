@@ -65,7 +65,7 @@ from mindroom.tool_system.worker_routing import (
 )
 from mindroom.workers import progress as progress_module
 from mindroom.workers import runtime as workers_runtime_module
-from mindroom.workers.backend import WorkerBackendError, WorkerStartTimeoutError
+from mindroom.workers.backend import WorkerBackendError, WorkerBackendShuttingDownError, WorkerStartTimeoutError
 from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
 from mindroom.workers.backends import docker as docker_backend_module
 from mindroom.workers.backends import docker_projection as docker_projection_module
@@ -4253,6 +4253,32 @@ def test_docker_worker_stale_image_failed_pull_keeps_compatibility_error(
     assert fake_client.images.pulls == [backend.config.image]
 
 
+@pytest.mark.parametrize("image_id", ["sha256:image-v2", None], ids=["pull-succeeds", "pull-fails"])
+def test_shutdown_during_stale_image_pull_leaves_the_container_for_teardown(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    image_id: str | None,
+) -> None:
+    """A pull finishing during shutdown must not stop or replace the stale container."""
+    backend, fake_client, _ = _backend(monkeypatch, tmp_path)
+    _use_real_wait_for_ready(monkeypatch, backend)
+    _install_stale_health(monkeypatch)
+    fake_client.images.pull_image_id = image_id
+    pull = fake_client.images.pull
+
+    def pull_during_shutdown(name: str) -> _FakeImage:
+        backend.begin_shutdown()
+        return pull(name)
+
+    monkeypatch.setattr(fake_client.images, "pull", pull_during_shutdown)
+    with pytest.raises(WorkerBackendShuttingDownError, match="shutting down"):
+        backend.ensure_worker(_spec(backend, _TEST_UNSCOPED_WORKER_KEY), now=0.0)
+
+    assert fake_client.images.pulls == [backend.config.image]
+    [original] = fake_client.containers.created_containers
+    assert (original.stopped, original.removed) == (0, 0)
+
+
 def test_docker_worker_stale_replacement_is_not_retried(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -7171,6 +7197,23 @@ def test_docker_backend_reuses_cached_ready_worker_without_daemon_or_projection_
         json.loads(_control_metadata_path(tmp_path, _SSH_WORKER_KEY).read_text(encoding="utf-8"))["last_used_at"]
         == 20.0
     )
+
+
+def test_shutdown_allows_cached_docker_workers_but_refuses_cold_starts(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """In-flight work can still borrow its ready worker once the shutdown drain starts."""
+    backend, fake_client, _ = _backend(monkeypatch, tmp_path)
+    spec = _spec(backend, _TEST_UNSCOPED_WORKER_KEY)
+    ready = backend.ensure_worker(spec, now=10.0)
+
+    backend.begin_shutdown()
+
+    assert backend.ensure_worker(spec, now=11.0) == replace(ready, last_used_at=11.0)
+    with pytest.raises(WorkerBackendShuttingDownError, match="shutting down"):
+        backend.ensure_worker(replace(spec, worker_key="v1:default:unscoped:other"), now=11.0)
+    assert len(fake_client.containers.created_containers) == 1
 
 
 def test_docker_backend_ready_cache_respects_ttl_and_idle_timeout(

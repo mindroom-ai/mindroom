@@ -56,7 +56,7 @@ from mindroom.shell.supervisor import ShellSupervisorStartupError
 from mindroom.tool_system.runtime_context import ToolRuntimeContext
 from mindroom.tool_system.sandbox_proxy import runner_config_snapshot
 from mindroom.tool_system.worker_routing import agent_workspace_root_path, worker_root_path
-from mindroom.workers.backend import WorkerBackendError
+from mindroom.workers.backend import WorkerBackendError, WorkerBackendShuttingDownError
 from mindroom.workers.backends.local import _LocalWorkerBackend
 from mindroom.workers.backends.static_runner import StaticSandboxRunnerBackend
 from mindroom.workers.models import (
@@ -1495,6 +1495,25 @@ async def test_worker_backend_failure_fails_the_start_request_with_the_manager_e
         await manager.run(_context(tmp_path), source="print('ok')\n")
 
     assert manager.store.list_runs()[0].state is ScriptRunState.FAILED
+
+
+@pytest.mark.asyncio
+async def test_worker_backend_shutdown_interrupts_a_script_launch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Worker shutdown is temporary runtime unavailability, not a failed script."""
+    manager, backend, client = _manager(tmp_path)
+    refusal = WorkerBackendShuttingDownError("Worker backend is shutting down.")
+    monkeypatch.setattr(backend, "ensure_worker", Mock(side_effect=refusal))
+
+    with pytest.raises(ScriptRuntimeNotReadyError, match="shutting down") as error:
+        await manager.run(_context(tmp_path), source="print('ok')\n")
+
+    assert error.value.__cause__ is refusal
+    [stored] = manager.store.list_runs()
+    assert (stored.state, stored.cancellation_reason) == (ScriptRunState.INTERRUPTED, RUNTIME_SHUTDOWN)
+    assert client.launched_run_ids == []
 
 
 @pytest.mark.asyncio

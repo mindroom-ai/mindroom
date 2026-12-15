@@ -224,6 +224,7 @@ if TYPE_CHECKING:
 
     from mindroom.event_journal.store import EventJournalStore
     from mindroom.matrix.http_receiver import MatrixHttpTarget
+    from mindroom.orchestration.entity_fleet import _FleetShutdown
     from mindroom.orchestration.script_runtime import ScriptRuntimeLifecycle
     from mindroom.tool_jobs.runtime import ToolJobRuntime
 
@@ -6245,6 +6246,39 @@ async def test_dashboard_departure_uses_live_membership_owner(tmp_path: Path) ->
     with pytest.raises(RuntimeError, match="No running Matrix owner"):
         await orchestrator.leave_matrix_room("general", "!room:localhost")
     assert gate.in_flight_response_count == 0
+
+
+@pytest.mark.asyncio
+async def test_worker_shutdown_waits_for_the_script_and_workflow_runtimes(tmp_path: Path) -> None:
+    """Worker starts stay available during API drain, then wake before the bots are stopped."""
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=Config())
+    steps: list[str] = []
+    stop_fleet = orchestrator.fleet.stop_all
+
+    async def stop_fleet_after_workers() -> _FleetShutdown:
+        steps.append("fleet")
+        return await stop_fleet()
+
+    with (
+        patch.object(
+            orchestrator_module,
+            "begin_primary_worker_manager_shutdown",
+            side_effect=lambda: steps.append("workers"),
+        ),
+        patch.object(type(orchestrator._workflow_runtime), "shutdown", side_effect=lambda: steps.append("workflow")),
+        patch.object(
+            orchestrator.reactive_triggers,
+            "stop_script_checks",
+            side_effect=lambda *, drain_cleanup=True: None if drain_cleanup else steps.append("checks"),
+        ),
+        patch.object(type(orchestrator._script_runtime), "shutdown", side_effect=lambda: steps.append("scripts")),
+        patch.object(orchestrator.fleet, "stop_all", side_effect=stop_fleet_after_workers),
+    ):
+        orchestrator.begin_shutdown()
+        assert steps == []
+        await orchestrator.stop()
+
+    assert steps == ["workflow", "checks", "scripts", "workers", "fleet"]
 
 
 @pytest.mark.asyncio

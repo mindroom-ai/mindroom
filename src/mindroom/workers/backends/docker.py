@@ -44,6 +44,7 @@ from mindroom.tool_system.worker_routing import (
 from mindroom.workers.backend import (
     WorkerBackendDefaults,
     WorkerBackendError,
+    WorkerBackendShuttingDownError,
     WorkerStartTimeoutError,
     filter_and_sort_worker_handles,
     mirrored_credential_services,
@@ -233,10 +234,6 @@ def _open_health_http_client(*, timeout: float) -> httpx.Client:
     if client_factory is _REAL_HTTPX_CLIENT:
         return client_factory(timeout=timeout, verify=_default_ssl_context())
     return client_factory(timeout=timeout)
-
-
-class _DockerBackendShuttingDownError(WorkerBackendError):
-    """Worker startup stopped because the backend is shutting down."""
 
 
 class _WorkerImageIncompatibleError(WorkerBackendError):
@@ -692,17 +689,16 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
         progress_sink: ProgressSink | None = None,
     ) -> WorkerHandle:
         """Resolve or start the worker container for one worker key, from the launch applied once its lock is held."""
-        self._check_not_shutting_down()
         _require_unsandboxed_docker_spec(spec)
         timestamp = time.time() if now is None else now
         # A caller waiting behind another's start of this worker is sent that start's progress.
         with self._progress.subscribed(spec.worker_key, progress_sink), self._worker_locks.for_key(spec.worker_key):
-            self._check_not_shutting_down()
             launch = self._current_launch()
             paths = self._worker_paths(spec.worker_key)
             cached_handle = self._reuse_cached_ready_worker(spec, launch, now=timestamp, paths=paths)
             if cached_handle is not None:
                 return cached_handle
+            self._check_not_shutting_down()
             self._invalidate_ready_worker(spec.worker_key)
             # Docker creates missing bind sources as root, so shared workspaces exist before any plan.
             workspace_mounts = self._plan_workspace_mounts(spec, launch, create_shared=True)
@@ -753,16 +749,17 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
                     )
                     # A worker is replaced once; a replacement that still mismatches fails the request.
                     self._wait_for_ready(container, on_poll_tick=reporter.on_poll_tick)
-            except _DockerBackendShuttingDownError as exc:
-                self._invalidate_ready_worker(spec.worker_key)
-                if reporter is not None:
-                    reporter.finish(exc)
-                raise  # Let shutdown force-remove the container without a graceful stop here.
             except Exception as exc:
                 self._invalidate_ready_worker(spec.worker_key)
-                failure_reason = str(exc)
                 if reporter is not None:
                     reporter.finish(exc)
+                # Let shutdown force-remove the container instead of gracefully stopping it here.
+                if isinstance(exc, WorkerBackendShuttingDownError):
+                    raise
+                if self._shutdown_event.is_set():
+                    msg = "Docker worker backend is shutting down."
+                    raise WorkerBackendShuttingDownError(msg) from exc
+                failure_reason = str(exc)
                 self._record_failure_locked(paths, metadata, failure_reason, now=timestamp)
                 if isinstance(exc, WorkerBackendError):
                     raise
@@ -1335,6 +1332,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
             except WorkerBackendError as exc:
                 msg = f"{mismatch.error} {exc}"
                 raise WorkerBackendError(msg) from exc
+        self._check_not_shutting_down()
         container = self._require_owned_container(spec.worker_key)
         self._stop_container(container)
         self._remove_container(container)
@@ -1350,7 +1348,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
     def _check_not_shutting_down(self) -> None:
         if self._shutdown_event.is_set():
             msg = "Docker worker backend is shutting down."
-            raise _DockerBackendShuttingDownError(msg)
+            raise WorkerBackendShuttingDownError(msg)
 
     def _wait_for_ready(
         self,

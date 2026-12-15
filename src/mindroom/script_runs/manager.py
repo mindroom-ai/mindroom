@@ -81,7 +81,7 @@ from mindroom.tool_system.worker_routing import (
     durable_conversation_scope,
     serialize_tool_execution_identity,
 )
-from mindroom.workers.backend import RetiringWorkerBackend, WorkerBackendError
+from mindroom.workers.backend import RetiringWorkerBackend, WorkerBackendError, WorkerBackendShuttingDownError
 from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
 from mindroom.workers.backends.static_runner import StaticSandboxRunnerBackend
 from mindroom.workers.models import ScriptResourceProfileName, ScriptResourceProfiles, WorkerHandle, WorkerSpec
@@ -501,6 +501,8 @@ class ScriptRunManager:
                 max_concurrent_runs=effective_limits.max_concurrent_runs,
                 worker_spec=worker_spec,
             )
+        except WorkerBackendShuttingDownError as exc:
+            raise ScriptRuntimeNotReadyError(str(exc)) from exc
         except _REQUEST_FAILURES as exc:
             raise ScriptRunManagerError(str(exc)) from exc
         finally:
@@ -613,6 +615,9 @@ class ScriptRunManager:
             return
         error = _bounded_error(failure)
         if durable.cancel_requested_at is not None:
+            failure_state = _terminal_state_for(durable)
+        elif isinstance(failure, WorkerBackendShuttingDownError):
+            durable = await asyncio.to_thread(self.store.request_cancel, run.run_id, reason=RUNTIME_SHUTDOWN)
             failure_state = _terminal_state_for(durable)
         else:
             failure_state = (

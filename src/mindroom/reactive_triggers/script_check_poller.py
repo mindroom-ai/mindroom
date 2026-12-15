@@ -293,6 +293,9 @@ class ScriptCheckPoller:
         now: float,
     ) -> bool:
         if outcome.status in {"deferred", "unauthorized"}:
+            if outcome.status == "deferred" and self._stopped:
+                # Leave the existing schedule for the next primary instead of delaying its first poll.
+                return False
             delay = (
                 _DEFERRED_RETRY_SECONDS
                 if outcome.status == "deferred"
