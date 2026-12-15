@@ -59,7 +59,7 @@ from mindroom.streaming import strip_matching_visible_tool_markers
 from mindroom.tool_jobs.control import ReplyToolCalls, pending_human_messages_context
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Iterator, Sequence
     from contextlib import AbstractAsyncContextManager
 
     from structlog.stdlib import BoundLogger
@@ -77,6 +77,7 @@ if TYPE_CHECKING:
     from mindroom.run_telemetry import RunTelemetry, TurnTelemetry
     from mindroom.timing import DispatchPipelineTiming
     from mindroom.tool_system.events import ToolTraceEntry
+    from mindroom.turn_store import TurnClaim
 
 __all__ = [
     "QueuedHumanNoticeReservation",
@@ -592,8 +593,7 @@ class ResponseLifecycleCoordinator:
     _stop_following_approvals: Callable[[], None] | None = None
     # The sources of the replies a restart cut short. Their replay resumes an answer that began before any turn of
     # this instance, so it never tells the turn it waits behind, such as a job follow-up, that a newer message arrived.
-    continued_sources: frozenset[str] = frozenset()
-    interrupted_targets: dict[str, ResponseLifecycleKey] = field(default_factory=dict)
+    continued_replies: dict[str, ResponseLifecycleKey | None] = field(default_factory=dict)
     on_response_finished: Callable[[MessageTarget, str | None], None] | None = field(default=None, repr=False)
 
     def follow_approval_holds(self, signals: ApprovalSignals, principal_id: str, freed: Callable[[str], None]) -> None:
@@ -636,46 +636,43 @@ class ResponseLifecycleCoordinator:
         lifecycle_key = ResponseLifecycleKey(room_id=room_id, thread_id=thread_id)
         return tuple(approval_id for approval_id, key in self._approval_holds.items() if key == lifecycle_key)
 
-    def hold_interrupted_replay(self, key: ResponseLifecycleKey, source: str) -> Callable[[], None] | None:
-        """Reserve a place only when ingress still targets the source's interrupted conversation."""
-        if self.interrupted_targets.get(source) == key and key not in self._approval_holds.values():
-            return self._conversation_for_key(key).hold_replay_preparation()
-        return None
+    def hold_interrupted_replay(self, claim: TurnClaim, room_id: str, thread_id: str | None) -> None:
+        """Hold only when the live claim still targets an interrupted reply it physically owns."""
+        key = ResponseLifecycleKey(room_id, thread_id)
+        if (
+            self.continues_interrupted_reply(key, claim.source_event_ids)
+            and key not in self._approval_holds.values()
+            and not claim.prepares_replay(room_id, thread_id)
+        ):
+            claim.replay_preparations.append((key, self._conversation_for_key(key).hold_replay_preparation()))
 
-    def continues_interrupted_reply(self, key: ResponseLifecycleKey, sources: tuple[str, ...]) -> bool:
+    def continues_interrupted_reply(self, key: ResponseLifecycleKey, sources: Iterable[str]) -> bool:
         """Return whether a physical source still replays its takeover target, rather than a new or edited turn."""
-        return any(self.interrupted_targets.get(source) == key for source in sources)
+        return any(self.continued_replies.get(source) == key for source in sources)
 
-    def is_preparing_replay(self, key: ResponseLifecycleKey) -> bool:
+    def is_preparing_replay(self, room_id: str, thread_id: str | None) -> bool:
         """Return whether a live claim is preparing a replay here, without implying a reply has begun."""
-        conversation = self._conversations.get(key)
+        conversation = self._conversations.get(ResponseLifecycleKey(room_id, thread_id))
         return conversation is not None and conversation.preparing_replays > 0
 
     def is_conversation_busy(self, room_id: str, thread_id: str | None) -> bool:
         """Return whether a turn, approval, queued message or locked op owns the conversation."""
         conversation = self._conversations.get(ResponseLifecycleKey(room_id, thread_id))
-        return bool(self.approval_holds(room_id, thread_id)) or (
-            conversation is not None
-            and (
-                conversation.has_response_work()
-                or conversation.has_pending_human_messages()
-                or conversation.lock.locked()
-                or conversation.pins > 0
-            )
+        return conversation is not None and (
+            conversation.has_response_work()
+            or conversation.has_pending_human_messages()
+            or conversation.lock.locked()
+            or conversation.pins > 0
         )
 
     def note_edited_source(self, source_event_id: str) -> None:
         """Count a continued reply's source as news again once its sender edits it."""
-        self.continued_sources -= {source_event_id}
-        self.interrupted_targets.pop(source_event_id, None)
-
-    def _has_active_response_for_thread_key(self, lifecycle_key: ResponseLifecycleKey) -> bool:
-        conversation = self._conversations.get(lifecycle_key)
-        return conversation is not None and conversation.has_active_response_turn()
+        self.continued_replies.pop(source_event_id, None)
 
     def has_active_response_for_target(self, target: MessageTarget) -> bool:
         """Return whether one canonical conversation target already has an active turn."""
-        return self._has_active_response_for_thread_key(target.lifecycle_key)
+        conversation = self._conversations.get(target.lifecycle_key)
+        return conversation is not None and conversation.has_active_response_turn()
 
     def has_waiting_messages_from(self, target: MessageTarget, requester_id: str) -> bool:
         """Return whether one requester's messages wait for one canonical conversation's next turn."""
@@ -795,7 +792,7 @@ class ResponseLifecycleCoordinator:
         """Return whether a waiting message may tell the active turn that a newer message arrived."""
         return (
             self._should_signal_queued_message(response_envelope)
-            and response_envelope.source_event_id not in self.continued_sources
+            and response_envelope.source_event_id not in self.continued_replies
         )
 
     def _assert_target_matches_envelope(self, target: MessageTarget, response_envelope: MessageEnvelope) -> None:

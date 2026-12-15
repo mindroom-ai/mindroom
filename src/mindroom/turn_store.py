@@ -91,9 +91,9 @@ class TurnClaim:
     _registry: _ClaimRegistry = field(repr=False)
     replay_preparations: list[tuple[ResponseLifecycleKey, Callable[[], None]]] = field(default_factory=list, repr=False)
 
-    def prepares_replay(self, key: ResponseLifecycleKey) -> bool:
+    def prepares_replay(self, room_id: str, thread_id: str | None) -> bool:
         """Return whether waiting on this conversation's preparation would put the claim behind itself."""
-        return any(target == key for target, _ in self.replay_preparations)
+        return any((target.room_id, target.thread_id) == (room_id, thread_id) for target, _ in self.replay_preparations)
 
     def finish_replay_preparation(self) -> None:
         """Give up any hold, at lifecycle handoff or release of the claim."""

@@ -24,6 +24,7 @@ from mindroom.runtime_shutdown import SYNC_RESTART_SHUTDOWN
 from mindroom.session_ids import create_session_id
 from mindroom.tool_jobs.control import current_pending_human_messages
 from mindroom.voice import handler as voice_handler
+from tests.access_schema_support import with_responder_access
 from tests.bot_helpers import _matrix_room, _room_audio_event, unique_room_send_responses
 from tests.response_runner_helpers import _noop_typing
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
@@ -45,6 +46,7 @@ if TYPE_CHECKING:
 
 _ROOM = "!room:localhost"
 _USER = "@user:localhost"
+_SECOND_USER = "@second:localhost"
 _BOT = "@mindroom_test_agent:localhost"
 _ROOT = "$root"
 _NEXT = "$next"
@@ -62,12 +64,17 @@ async def _bot(
     debounce_ms: int = 0,
 ) -> AsyncIterator[AgentBot]:
     bot = _make_bot(path, debounce_ms=debounce_ms)
+    with_responder_access(bot.config, bot.agent_name, users=(_USER, _SECOND_USER))
     bot.config.agents[bot.agent_name].thread_mode = mode
-    bot.client.rooms = {_ROOM: _matrix_room(_ROOM, _BOT, user_ids=(_USER, _BOT))}
+    bot.client.rooms = {_ROOM: _matrix_room(_ROOM, _BOT, user_ids=(_USER, _SECOND_USER, _BOT))}
     unique_room_send_responses(bot.client, prefix=prefix)
-    bot.client.download = AsyncMock(
-        return_value=nio.DownloadResponse(b"\xff\xd8\xff" + b"\0" * 32, "image/jpeg", "photo.jpg"),
-    )
+
+    async def download(*, mxc: str) -> nio.DownloadResponse:
+        if mxc == "mxc://localhost/test-audio":
+            return nio.DownloadResponse(b"OggS" + b"\0" * 32, "audio/ogg", "voice.ogg")
+        return nio.DownloadResponse(b"\xff\xd8\xff" + b"\0" * 32, "image/jpeg", "photo.jpg")
+
+    bot.client.download = AsyncMock(side_effect=download)
     streaming = bot.config.defaults.streaming
     streaming.update_interval = streaming.min_update_interval = streaming.max_idle = 0.0
     journal = bot.orchestrator._open_journal
@@ -80,11 +87,6 @@ async def _bot(
             await bot.stop(shutdown_intent=SYNC_RESTART_SHUTDOWN)
         finally:
             await journal.close()
-
-
-def _start_replay(bot: AgentBot) -> None:
-    bot._journal_dispatcher.start()
-    bot._journal_dispatcher.release_turn_replay()
 
 
 async def _admit(bot: AgentBot, *events: nio.Event, actionable: bool = True) -> None:
@@ -108,7 +110,7 @@ async def _settled(bot: AgentBot, *source_ids: str) -> None:
 async def _interrupt(
     path: Path,
     event: nio.Event,
-    *,
+    *companions: nio.Event,
     visible: bool = True,
     quoted_parent: str | None = None,
 ) -> rl.Reply:
@@ -122,7 +124,9 @@ async def _interrupt(
         should_use_streaming=AsyncMock(return_value=visible),
         typing_indicator=_noop_typing,
     ):
-        async with _bot(path, "$before-") as bot:
+        async with _bot(path, "$before-", debounce_ms=500 if companions else 0) as bot:
+            if isinstance(event, nio.RoomMessageAudio):
+                bot.config.voice.enabled = True
             context_id = quoted_parent or (_ROOT if event.event_id != _ROOT else None)
             if context_id is not None:
                 await _admit(
@@ -131,12 +135,12 @@ async def _interrupt(
                     actionable=False,
                 )
             await seed_hydrated_conversation(bot, room_id=_ROOM, thread_id=_ROOT)
-            _start_replay(bot)
-            await _admit(bot, event)
+            bot.release_pending_turn_journal_replay()
+            await _admit(bot, *companions, event)
             store = bot.journal_principal()
             async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
                 while True:
-                    reply = await store.replies.for_sources((event.event_id,))
+                    reply = await store.replies.for_sources((*[item.event_id for item in companions], event.event_id))
                     if (
                         reply is not None
                         and reply.current_span_id is not None
@@ -149,18 +153,26 @@ async def _interrupt(
 
 
 @asynccontextmanager
-async def _pause_preparation(bot: AgentBot, monkeypatch: pytest.MonkeyPatch, source_id: str) -> AsyncIterator[None]:
+async def _pause_preparation(
+    bot: AgentBot,
+    monkeypatch: pytest.MonkeyPatch,
+    source_id: str,
+    *,
+    after_target: bool = False,
+) -> AsyncIterator[None]:
     preparing, resume = asyncio.Event(), asyncio.Event()
     prepare = bot._turn_dispatcher._prepare_dispatch
 
     async def delay(turn: PreparedTurn) -> PreparedDispatch | None:
         if turn.event.event_id == source_id:
+            prepared = await prepare(turn) if after_target else None
             preparing.set()
             await resume.wait()
+            return prepared if after_target else await prepare(turn)
         return await prepare(turn)
 
     monkeypatch.setattr(bot._turn_dispatcher, "_prepare_dispatch", delay)
-    _start_replay(bot)
+    bot.release_pending_turn_journal_replay()
     try:
         await asyncio.wait_for(preparing.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
         yield
@@ -168,10 +180,11 @@ async def _pause_preparation(bot: AgentBot, monkeypatch: pytest.MonkeyPatch, sou
         resume.set()
 
 
-def _follow_up(mode: str) -> nio.RoomMessageText:
+def _follow_up(mode: str, *, sender: str = _USER) -> nio.RoomMessageText:
     event = _text_event(
         event_id=_NEXT,
         body="Where is the loading dock?",
+        sender=sender,
         server_timestamp=_AT + 60_000,
         thread_id=_ROOT,
     )
@@ -179,15 +192,24 @@ def _follow_up(mode: str) -> nio.RoomMessageText:
     return event
 
 
-def _voice_follow_up(bot: AgentBot, monkeypatch: pytest.MonkeyPatch) -> nio.RoomMessageAudio:
-    bot.config.voice.enabled = True
-    bot.client.download = AsyncMock(return_value=nio.DownloadResponse(b"OggS" + b"\0" * 32, "audio/ogg", "voice.ogg"))
-    monkeypatch.setattr(voice_handler, "_handle_voice_message", AsyncMock(return_value=f"{VOICE_PREFIX}Loading dock?"))
-    event = _room_audio_event(sender=_USER, event_id=_NEXT, room_id=_ROOM, server_timestamp=_AT + 60_000)
-    content = event.source["content"]
-    content["m.relates_to"] = {"rel_type": "m.thread", "event_id": _ROOT}
-    content[MID_TURN_MODE_KEY] = "queue"
+def _voice_event(event_id: str, *, thread_id: str | None) -> nio.RoomMessageAudio:
+    event = _room_audio_event(sender=_USER, event_id=event_id, room_id=_ROOM, server_timestamp=_AT + 2)
+    if thread_id is not None:
+        event.source["content"]["m.relates_to"] = {"rel_type": "m.thread", "event_id": thread_id}
     return event
+
+
+def _observe_thread_wait(bot: AgentBot, monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
+    waiting = asyncio.Event()
+    lifecycle = bot._response_runner.lifecycle_coordinator
+
+    async def wait_for_idle(room_id: str, thread_id: str | None) -> None:
+        if thread_id == _ROOT:
+            waiting.set()
+        await lifecycle.wait_for_thread_idle(room_id, thread_id)
+
+    monkeypatch.setattr(bot._coalescing_gate, "_wait_for_thread_response_idle", wait_for_idle)
+    return waiting
 
 
 async def _assert_idle(bot: AgentBot, thread_id: str | None, *source_ids: str) -> None:
@@ -235,16 +257,17 @@ async def test_interrupted_reply_completes_in_place_before_queued_prompt(
     with patch_response_runner_module(stream_agent_response=stream, typing_indicator=_noop_typing):
         async with _bot(tmp_path, "$after-") as bot:
             store = bot.journal_principal()
-            follow_up = _voice_follow_up(bot, monkeypatch) if voice else _follow_up("queue")
-            waiting = asyncio.Event()
-            lifecycle = bot._response_runner.lifecycle_coordinator
-
-            async def wait_for_idle(room_id: str, thread_id: str | None) -> None:
-                if thread_id == _ROOT:
-                    waiting.set()
-                await lifecycle.wait_for_thread_idle(room_id, thread_id)
-
-            monkeypatch.setattr(bot._coalescing_gate, "_wait_for_thread_response_idle", wait_for_idle)
+            follow_up: nio.Event = _follow_up("queue")
+            if voice:
+                bot.config.voice.enabled = True
+                monkeypatch.setattr(
+                    voice_handler,
+                    "_handle_voice_message",
+                    AsyncMock(return_value=f"{VOICE_PREFIX}Loading dock?"),
+                )
+                follow_up = _voice_event(_NEXT, thread_id=_ROOT)
+                follow_up.source["content"][MID_TURN_MODE_KEY] = "queue"
+            waiting = _observe_thread_wait(bot, monkeypatch)
             async with _pause_preparation(bot, monkeypatch, older):
                 await _admit(
                     bot,
@@ -361,7 +384,7 @@ async def test_only_same_conversation_queue_waits_for_collecting_replayed_media(
                 else _text_event(event_id=_NEXT, body="Count the boxes in the photo", server_timestamp=_AT + 2)
             )
             await _admit(bot, follow_up)
-            _start_replay(bot)
+            bot.release_pending_turn_journal_replay()
             await _settled(bot, upload.event_id, _NEXT)
             record = await bot._turn_store.get_turn_record(_NEXT)
             assert record is not None
@@ -380,3 +403,57 @@ async def test_only_same_conversation_queue_waits_for_collecting_replayed_media(
                 assert record.source_event_ids == (upload.event_id, _NEXT)
                 assert targets == [(None, create_session_id(_ROOM, None))]
             await _assert_idle(bot, _ROOT if mode == "thread" else None, upload.event_id, _NEXT)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["native", "root", "native-mixed"])
+async def test_interrupted_voice_replays_its_prepared_turn_before_another_requester(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scope: str,
+) -> None:
+    """The checkpoint and its original physical sources run before fresh Queue text."""
+    source_id = _ROOT if scope == "root" else "$voice"
+    voice = _voice_event(source_id, thread_id=None if scope == "root" else _ROOT)
+    companions = (
+        [_image_event(event_id="$image", thread_id=_ROOT, server_timestamp=_AT + 1)] if scope == "native-mixed" else []
+    )
+    transcript = f"{VOICE_PREFIX}@test_agent Count the crates"
+    stt = AsyncMock(return_value=transcript)
+    monkeypatch.setattr(voice_handler, "_handle_voice_message", stt)
+    shown = await _interrupt(tmp_path, voice, *companions)
+    assert shown.thread_id == _ROOT
+    sources = (*[event.event_id for event in companions], source_id)
+    stt.reset_mock()
+    order: list[str | None] = []
+    prompts: list[str] = []
+
+    async def stream(ctx: ResponseTurnContext, *_args: object, **_kwargs: object) -> AsyncIterator[str]:
+        if ctx.reply_to_event_id == source_id:
+            prompts.append(str(ctx.model_prompt))
+        order.append(ctx.reply_to_event_id)
+        yield "An answer."
+
+    with patch_response_runner_module(stream_agent_response=stream, typing_indicator=_noop_typing):
+        async with _bot(tmp_path, "$after-", debounce_ms=500 if companions else 0) as bot:
+            bot.config.voice.enabled = True
+            waiting = _observe_thread_wait(bot, monkeypatch)
+            async with _pause_preparation(bot, monkeypatch, source_id, after_target=scope == "root"):
+                follow_up = _follow_up("queue", sender=_USER if scope == "root" else _SECOND_USER)
+                follow_up.source["content"]["m.mentions"] = {"user_ids": [_BOT]}
+                await _admit(bot, follow_up)
+                await _wait_for(lambda: waiting.is_set() or _NEXT in order)
+                assert not order
+            await _settled(bot, *sources, _NEXT)
+            stt.assert_not_awaited()
+            assert order == [source_id, _NEXT]
+            assert len(prompts) == 1
+            assert "Count the crates" in prompts[0]
+            record = await bot._turn_store.get_turn_record(source_id)
+            assert record is not None
+            assert record.source_event_ids == sources
+            recovered = await bot.journal_principal().replies.load(shown.reply_id)
+            assert recovered is not None
+            assert recovered.state is rl.ReplyState.COMPLETED
+            assert recovered.event_id == shown.event_id
+            await _assert_idle(bot, _ROOT, *sources, _NEXT)

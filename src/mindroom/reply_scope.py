@@ -72,9 +72,10 @@ if TYPE_CHECKING:
     from mindroom.constants import ToolTracePreviewLimits
     from mindroom.event_journal.approval_continuations import ApprovalContinuation
     from mindroom.event_journal.matrix_delivery import ReplyRowEnqueuer
-    from mindroom.event_journal.replies import ContinuedReplies, PostCommitEffect
+    from mindroom.event_journal.replies import PostCommitEffect
     from mindroom.event_journal.store import PrincipalStore
     from mindroom.final_delivery import TurnEnding
+    from mindroom.message_target import ResponseLifecycleKey
     from mindroom.turn_restrictions import TurnRestrictions
 
 __all__ = [
@@ -253,13 +254,7 @@ def current_slot() -> SpanSlot | None:
 logger = get_logger(__name__)
 
 # A span that ended this way left its turn to a later span, which its tool calls may already have served.
-_INTERRUPTED_OUTCOMES = frozenset(
-    {rl.SpanOutcome.LOST, rl.SpanOutcome.RELEASED, rl.SpanOutcome.PAUSED, rl.SpanOutcome.SUPERSEDED},
-)
-
-
-# The interrupted outcomes a restart causes: the process died, or it shut down and released the reply.
-_RESTART_OUTCOMES = frozenset({rl.SpanOutcome.LOST, rl.SpanOutcome.RELEASED})
+_INTERRUPTED_OUTCOMES = rl.RESTART_INTERRUPTED_OUTCOMES | {rl.SpanOutcome.PAUSED, rl.SpanOutcome.SUPERSEDED}
 
 
 def _entry_json(entry: ToolTraceEntry) -> str:
@@ -449,7 +444,7 @@ class ReplyRuntime:
 
         An attempt that paused for an approval, or that a newer one superseded, ended on its own.
         """
-        return sum(span.outcome in _RESTART_OUTCOMES for span in await self._interrupted(handle))
+        return sum(span.outcome in rl.RESTART_INTERRUPTED_OUTCOMES for span in await self._interrupted(handle))
 
     async def finish_approval(self, approval_id: str) -> bool:
         """Finish a paused run once its FINAL is terminal, settling its turn; return whether it finished."""
@@ -570,7 +565,7 @@ class ReplyRuntime:
         """Record that a config reload replaces this instance, for the one taking over its replies."""
         _REPLACED_FOR_CONFIG_CHANGE.add(self.generation)
 
-    async def start(self) -> ContinuedReplies:
+    async def start(self) -> dict[str, ResponseLifecycleKey | None]:
         """Make this bot instance the owner of its principal's replies, then end what older instances left running.
 
         Runs before journal replay: replay claims continue the replies whose

@@ -258,26 +258,22 @@ class TurnIngress:
         """Queue one prepared text or media event; the gate decides busy-conversation routing."""
         target = envelope.target
         conversations = self.deps.response_runner.lifecycle_coordinator
-        if ticket.claim is not None and event.event_id in conversations.interrupted_targets:
-            ordering_key = target.lifecycle_key
-            if coalescing_thread_id is None and (room_event := room_level_context_event(event)) is not event:
-                # Dispatch targets a room-lane singleton without its quote. Keep ingress policy on the original target.
-                ordering_key = self.deps.resolver.build_message_target(
-                    room_id=room.room_id,
-                    thread_id=None,
-                    reply_to_event_id=target.reply_to_event_id,
-                    event_source=room_event.source,
-                ).lifecycle_key
-            # A room-lane upload/submission may still move with its caption. Do not pin its provisional root.
-            own_root = (
-                ordering_key.thread_id == event.event_id
-                and event.raw_event is None
-                and ticket.slot.submission_id is None
+        if (
+            ticket.claim is not None
+            and coalescing_thread_id is None
+            and event.raw_event is None
+            and ticket.slot.submission_id is None
+            and conversations.continued_replies.get(event.event_id) is not None
+        ):
+            # Dispatch targets a room-lane text singleton without its quote. Media roots can still move with a caption.
+            root = self.deps.resolver.build_message_target(
+                room_id=room.room_id,
+                thread_id=None,
+                reply_to_event_id=target.reply_to_event_id,
+                event_source=room_level_context_event(event).source,
             )
-            if (ordering_key.thread_id == coalescing_thread_id or own_root) and (
-                finish := conversations.hold_interrupted_replay(ordering_key, event.event_id)
-            ) is not None:
-                ticket.claim.replay_preparations.append((ordering_key, finish))
+            if root.resolved_thread_id == event.event_id:
+                conversations.hold_interrupted_replay(ticket.claim, room.room_id, event.event_id)
         # A message for someone else, or one the room's reply mode leaves to nobody, must not cut this agent's running
         # response short or show that it waits for this agent.
         may_be_for_me = not self.deps.turn_policy.not_for_this_agent(room, event.source, target, envelope)
@@ -479,6 +475,11 @@ class TurnIngress:
 
     def _renew_queued_notice(self, room: nio.MatrixRoom, key: CoalescingKey, pending_event: PendingEvent) -> None:
         """Ask again whether an edited queued message waits for this agent's running response, as ingress asked."""
+        conversations = self.deps.response_runner.lifecycle_coordinator
+        # The edit is news, but it must not wait on its own previous incarnation.
+        if pending_event.claim is not None:
+            pending_event.claim.finish_replay_preparation()
+        conversations.note_edited_source(pending_event.event.event_id)
         if pending_event.selection is not None:
             # An answer to an interactive question never waits as a follow-up, and its dispatch releases no notice.
             return
@@ -500,9 +501,6 @@ class TurnIngress:
                     notice.hide_for_other_agent()
             return
         mentions_nobody = event.for_another_participant is None
-        # A replay its sender edits again carries something new.
-        conversations = self.deps.response_runner.lifecycle_coordinator
-        conversations.note_edited_source(event.event_id)
         if pending_event.notice is None:
             pending_event.notice = conversations.reserve_waiting_human_message(
                 target=target,

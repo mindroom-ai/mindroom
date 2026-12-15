@@ -16,7 +16,6 @@ from mindroom.constants import MID_TURN_MODE_KEY, SUBMISSION_CONTENT_KEY
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
 from mindroom.dispatch_source import VOICE_SOURCE_KIND, source_kind_bypasses_coalescing
 from mindroom.logging_config import get_logger
-from mindroom.message_target import ResponseLifecycleKey
 from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.runtime_shutdown import (
@@ -246,7 +245,8 @@ class CoalescingGate:
         wait_for_thread_response_idle: Callable[[str, str | None], Awaitable[None]] | None = None,
         room_scope_is_single_conversation: Callable[[str], bool] | None = None,
         active_thread_ids_for_room: Callable[[str], Collection[str | None]] | None = None,
-        is_preparing_replay: Callable[[ResponseLifecycleKey], bool] | None = None,
+        is_preparing_replay: Callable[[str, str | None], bool] | None = None,
+        hold_interrupted_replay: Callable[[TurnClaim, str, str | None], None] | None = None,
         timestamp_formatter: TimestampFormatter | None = None,
         on_dispatch_failure: Callable[[str, tuple[str, ...]], None] | None = None,
         on_undelivered_source: Callable[[str, str], None] | None = None,
@@ -266,6 +266,7 @@ class CoalescingGate:
         self._room_scope_is_single_conversation = room_scope_is_single_conversation
         self._active_thread_ids_for_room = active_thread_ids_for_room
         self._is_preparing_replay = is_preparing_replay
+        self._hold_interrupted_replay = hold_interrupted_replay
         self._timestamp_formatter = timestamp_formatter
         self._on_dispatch_failure = on_dispatch_failure
         self._on_undelivered_source = on_undelivered_source
@@ -395,6 +396,9 @@ class CoalescingGate:
         if submission_id is None and ready_result is not None:
             marker = submission_marker(ready_result.pending_event)
             submission_id = marker.submission_id if marker is not None else None
+        owner = ready_result.pending_event.claim if ready_result is not None else claim
+        if owner is not None and self._hold_interrupted_replay is not None and self._key_is_single_conversation(key):
+            self._hold_interrupted_replay(owner, key.room_id, key.thread_id)
         self._lanes.submit(
             slot,
             key=key,
@@ -951,21 +955,13 @@ class CoalescingGate:
         marker = submission_marker(pending_event)
         if marker is not None and self._has_queued_submission(key, event.sender, marker.submission_id):
             return key
-        target = ResponseLifecycleKey(key.room_id, key.thread_id)
-        if pending_event.claim is not None and pending_event.claim.prepares_replay(target):
+        if pending_event.claim is not None and pending_event.claim.prepares_replay(key.room_id, key.thread_id):
             return key
         active_response = self._conversation_is_busy(key)
-        # A top-level lane in a threaded room collects unrelated roots, not one conversation.
         preparing = (
             self._is_preparing_replay is not None
-            and (
-                key.thread_id is not None
-                or (
-                    self._room_scope_is_single_conversation is not None
-                    and self._room_scope_is_single_conversation(key.room_id)
-                )
-            )
-            and self._is_preparing_replay(target)
+            and self._key_is_single_conversation(key)
+            and self._is_preparing_replay(key.room_id, key.thread_id)
         )
         follow_up_key = active_follow_up_coalescing_key(key.room_id, key.thread_id)
         # An idle notification wakes the follow-up drain, but it may not have claimed its queue yet.
@@ -1216,9 +1212,7 @@ class CoalescingGate:
         """
         if (split := self._split_reply(queued, start)) is not None:
             return split.length
-        if key.thread_id is not None or (
-            self._room_scope_is_single_conversation is not None and self._room_scope_is_single_conversation(key.room_id)
-        ):
+        if self._key_is_single_conversation(key):
             return None
         end, last_batchable = self._room_send_burst(queued, start) if send_burst_at is None else send_burst_at(start)
         return end - start if last_batchable >= start else 1
@@ -1405,15 +1399,14 @@ class CoalescingGate:
             await self._dispatch_claim(key, gate, claimed_admissions)
         return True
 
-    def _allows_parallel_root_preparation(self, key: CoalescingKey) -> bool:
-        return (
-            key.thread_id is None
-            and not is_active_follow_up_coalescing_key(key)
-            and not (
-                self._room_scope_is_single_conversation is not None
-                and self._room_scope_is_single_conversation(key.room_id)
-            )
+    def _key_is_single_conversation(self, key: CoalescingKey) -> bool:
+        # A top-level lane in a threaded room can collect unrelated roots.
+        return key.thread_id is not None or (
+            self._room_scope_is_single_conversation is not None and self._room_scope_is_single_conversation(key.room_id)
         )
+
+    def _allows_parallel_root_preparation(self, key: CoalescingKey) -> bool:
+        return not is_active_follow_up_coalescing_key(key) and not self._key_is_single_conversation(key)
 
     def _finish_root_dispatch(self, task: asyncio.Task[None]) -> None:
         key, gate = self._root_dispatches.pop(task)

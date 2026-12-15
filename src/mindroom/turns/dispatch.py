@@ -553,7 +553,7 @@ class TurnDispatcher:
             claim = await self.deps.turn_store.merge_claims(turn.claims, turn.handled_turn)
             if claim is None:
                 return False
-            await self._dispatch_claimed_text_turn(turn, claim, detach_notices=detach_notices)
+            await self._dispatch_claimed_text_turn(replace(turn, claims=(claim,)), claim, detach_notices=detach_notices)
             return True
         finally:
             if not detached:
@@ -1341,6 +1341,11 @@ class TurnDispatcher:
             or event.event_id,
             event_source=context_event.source,
         )
+        if thread_id is None and target.resolved_thread_id is not None and len(handled_turn.source_event_ids) == 1:
+            # A room-lane upload or submission can move during collection; only now is its root fixed.
+            conversations = self.deps.response_runner.lifecycle_coordinator
+            for claim in turn.claims:
+                conversations.hold_interrupted_replay(claim, room.room_id, target.resolved_thread_id)
         emit_elapsed_timing(
             "dispatch_handoff.prepare_dispatch.build_message_target",
             target_start,
