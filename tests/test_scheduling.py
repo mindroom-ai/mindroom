@@ -101,7 +101,9 @@ def test_silent_confirmation_describes_actual_visible_placement(new_thread: bool
     )
 
     response = scheduling._scheduled_task_response_text(
-        workflow, task_id="s1_task123400000000_1f711f38dbc63dfb", config=Config()
+        workflow,
+        task_id="s1_task123400000000_1f711f38dbc63dfb",
+        config=Config(),
     )
 
     assert "**Mode:** Silent (hidden trigger; no-report final omitted)" in response
@@ -609,7 +611,9 @@ async def test_list_scheduled_tasks_tasks_in_other_threads(tmp_path: Path) -> No
     # Tasks only in other threads
     content = {"workflow": workflow.model_dump_json(), "status": "pending"}
     serve_full_room_state(
-        client, "!test:server", [scheduled_task_state_event("s1_task100000000000_943be81e20336c53", content)]
+        client,
+        "!test:server",
+        [scheduled_task_state_event("s1_task100000000000_943be81e20336c53", content)],
     )
 
     result = await list_scheduled_tasks(
@@ -647,14 +651,17 @@ async def test_list_scheduled_tasks_invalid_task_data(tmp_path: Path) -> None:
         "!test:server",
         [
             scheduled_task_state_event(
-                "s1_task100000000000_943be81e20336c53", {"status": "pending"}
+                "s1_task100000000000_943be81e20336c53",
+                {"status": "pending"},
             ),  # Missing workflow
             scheduled_task_state_event(
-                "s1_task200000000000_8f0bb9074424c864", {"workflow": "invalid-json", "status": "pending"}
+                "s1_task200000000000_8f0bb9074424c864",
+                {"workflow": "invalid-json", "status": "pending"},
             ),
             # A workflow object, not its JSON text
             scheduled_task_state_event(
-                "s1_task400000000000_5a5f490886bb10e0", {"workflow": {"schedule_type": "once"}, "status": "pending"}
+                "s1_task400000000000_5a5f490886bb10e0",
+                {"workflow": {"schedule_type": "once"}, "status": "pending"},
             ),
             scheduled_task_state_event(
                 "s1_task300000000000_8e959441330190e3",
@@ -1098,7 +1105,9 @@ async def test_scheduled_task_cancellation_persists_through_the_room_steward(
         "status": "pending",
     }
     serve_room_schedule_state(
-        client, "!test:server", [scheduled_task_state_event("s1_task100000000000_943be81e20336c53", content)]
+        client,
+        "!test:server",
+        [scheduled_task_state_event("s1_task100000000000_943be81e20336c53", content)],
     )
 
     with patch.object(state_writers, "cancel_runner") as cancel_runner:
@@ -1230,7 +1239,7 @@ async def test_slot_without_status_is_ignored_by_listing_and_cancel_all(tmp_path
             scheduled_task_state_event(
                 "s1_statusless000000_a88e6957a29abca3",
                 {"task_id": "s1_statusless000000_a88e6957a29abca3", "workflow": workflow.model_dump_json()},
-            )
+            ),
         ],
     )
     client.room_put_state = AsyncMock(
@@ -1273,7 +1282,9 @@ async def test_cancel_all_scheduled_tasks_rereads_each_task_before_cancelling(
         "status": "pending",
     }
     serve_full_room_state(
-        client, "!test:server", [scheduled_task_state_event("s1_task100000000000_943be81e20336c53", content)]
+        client,
+        "!test:server",
+        [scheduled_task_state_event("s1_task100000000000_943be81e20336c53", content)],
     )
     client.room_get_state_event = AsyncMock(
         return_value=nio.RoomGetStateEventResponse(
@@ -1446,7 +1457,10 @@ async def test_get_scheduled_task_raises_on_transient_matrix_error(tmp_path: Pat
 
     with pytest.raises(ScheduledTaskStateReadError, match="M_LIMIT_EXCEEDED Slow down"):
         await get_scheduled_task(
-            client, "!test:server", "s1_task123000000000_e2a1849abd734128", schedule_runtime_paths(tmp_path)
+            client,
+            "!test:server",
+            "s1_task123000000000_e2a1849abd734128",
+            schedule_runtime_paths(tmp_path),
         )
 
 
@@ -1843,7 +1857,10 @@ async def test_a_status_write_describes_a_task_without_a_timezone_in_the_current
     writers = scheduled_task_runtime(_runtime_paths(), scheduling_bot(client), config=Config(timezone="Asia/Tokyo"))
 
     await scheduling_runtime._save_task_status(
-        client, _record("s1_taskcron00000000_1ea24eb6a3e1ca3c", workflow), "failed", writers=writers
+        client,
+        _record("s1_taskcron00000000_1ea24eb6a3e1ca3c", workflow),
+        "failed",
+        writers=writers,
     )
 
     content = client.room_put_state.await_args.kwargs["content"]
@@ -2546,8 +2563,9 @@ async def test_a_stored_task_without_a_timezone_keeps_the_global_timezone(tmp_pa
     }
     room_state: dict[str, dict[str, Any]] = {
         "s1_task123400000000_1f711f38dbc63dfb": scheduled_task_state_event(
-            "s1_task123400000000_1f711f38dbc63dfb", content
-        )
+            "s1_task123400000000_1f711f38dbc63dfb",
+            content,
+        ),
     }
     client.room_get_state = AsyncMock(side_effect=lambda room_id: _room_state_response(room_id, room_state))
     _serve_task_reads(client, room_state)
@@ -2968,7 +2986,10 @@ async def test_edit_scheduled_task_enforces_cron_timezone_type_and_history_invar
             cron="0 9 * * *",
         )
         upgraded = await get_scheduled_task(
-            client, "!test:server", "s1_legacy1000000000_b54c8da7ba366af8", runtime_paths
+            client,
+            "!test:server",
+            "s1_legacy1000000000_b54c8da7ba366af8",
+            runtime_paths,
         )
         assert upgraded is not None
         assert upgraded.workflow.timezone == "America/Los_Angeles"
@@ -3011,7 +3032,10 @@ async def test_edit_scheduled_task_enforces_cron_timezone_type_and_history_invar
             cron="0 10 * * *",
         )
         after_tool_edit = await get_scheduled_task(
-            client, "!test:server", "s1_api_tz1000000000_631815d76e450c12", runtime_paths
+            client,
+            "!test:server",
+            "s1_api_tz1000000000_631815d76e450c12",
+            runtime_paths,
         )
         assert after_tool_edit is not None
         assert after_tool_edit.workflow.cron_timezone == "Europe/Berlin"

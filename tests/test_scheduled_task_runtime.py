@@ -711,7 +711,10 @@ async def test_concurrent_legacy_recovery_with_stale_snapshots_publishes_and_sta
     steward = scheduling_bot(room.client(ids["helper"]), agent_name="helper")
     runtime = _runtime(paths, config, {"general": owner, "helper": steward})
     room._put(
-        SCHEDULED_TASK_EVENT_TYPE, _LEGACY_ID, {"workflow": _workflow(due=False).model_dump_json()}, ids["general"]
+        SCHEDULED_TASK_EVENT_TYPE,
+        _LEGACY_ID,
+        {"workflow": _workflow(due=False).model_dump_json()},
+        ids["general"],
     )
     snapshot = nio.RoomGetStateResponse(list(room.events.values()), ROOM_ID)
     for bot in (owner, steward):
@@ -817,7 +820,8 @@ async def test_cancelled_migration_cannot_reanimate_from_a_pending_source_after_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "damage", ["changed", "redacted", "foreign source", "other room", "foreign slot", "unknown slot"]
+    "damage",
+    ["changed", "redacted", "foreign source", "other room", "foreign slot", "unknown slot"],
 )
 async def test_unverified_handoff_never_becomes_pending_work(tmp_path: Path, damage: str) -> None:
     """Neither a stale snapshot nor a foreign, missing-proof or redacted event authorizes publication."""
@@ -865,7 +869,10 @@ async def test_early_owner_restore_can_finish_through_a_stewards_later_join(tmp_
     steward.client.rooms = {}
     runtime = _runtime(paths, config, {"general": owner, "helper": steward})
     room._put(
-        SCHEDULED_TASK_EVENT_TYPE, _LEGACY_ID, {"workflow": _workflow(due=False).model_dump_json()}, ids["general"]
+        SCHEDULED_TASK_EVENT_TYPE,
+        _LEGACY_ID,
+        {"workflow": _workflow(due=False).model_dump_json()},
+        ids["general"],
     )
 
     assert await runtime.restore_room(owner, ROOM_ID) == 0
@@ -888,7 +895,7 @@ async def test_upgrade_resumes_the_prepared_legacy_checkpoint(tmp_path: Path) ->
     bot = scheduling_bot(client, agent_name="general")
     runtime = _runtime(paths, config, {"general": bot})
     workflow = _workflow().model_copy(
-        update={"schedule_type": "cron", "execute_at": None, "cron_schedule": CronSchedule()}
+        update={"schedule_type": "cron", "execute_at": None, "cron_schedule": CronSchedule()},
     )
     room._put(SCHEDULED_TASK_EVENT_TYPE, _LEGACY_ID, {"workflow": workflow.model_dump_json()}, ids["general"])
     occurrence = await plan_recurring_occurrence(
@@ -910,7 +917,8 @@ async def test_upgrade_resumes_the_prepared_legacy_checkpoint(tmp_path: Path) ->
         return SimpleNamespace(event_id="$delivered")
 
     with patch(
-        "mindroom.scheduling.executor.client_delivery.send_frozen_outcome", new=AsyncMock(side_effect=send)
+        "mindroom.scheduling.executor.client_delivery.send_frozen_outcome",
+        new=AsyncMock(side_effect=send),
     ) as sent:
         assert await runtime.restore_room(bot, ROOM_ID) == 1
         await asyncio.wait_for(delivered.wait(), timeout=2)
@@ -1220,7 +1228,7 @@ async def test_restores_that_straddle_a_power_change_start_one_runner_for_a_rout
     assert await runtime.restore_room(helper, ROOM_ID) == 0
 
     assert [(task_id, runner.owner) for task_id, (runner, _task) in runtime._runners.items()] == [
-        (migrated_slot_id(ROOM_ID, _LEGACY_ID), "helper")
+        (migrated_slot_id(ROOM_ID, _LEGACY_ID), "helper"),
     ]
     await runtime.stop()
 

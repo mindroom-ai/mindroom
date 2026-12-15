@@ -1780,7 +1780,8 @@ def test_workflow_digest_survives_matrix_state_round_trip() -> None:
 
     assert record is not None
     assert scheduled_call_workflow_digest(
-        "s1_approval00000000_approval00000000", record.workflow
+        "s1_approval00000000_approval00000000",
+        record.workflow,
     ) == scheduled_call_workflow_digest(
         "s1_approval00000000_approval00000000",
         workflow,
@@ -1799,7 +1800,8 @@ def test_workflow_digest_survives_matrix_state_round_trip() -> None:
     # Fields that do not define the call, including ones a later release may add, leave the binding intact.
     assert (
         scheduled_call_workflow_digest(
-            "s1_approval00000000_approval00000000", workflow.model_copy(update={"description": "Renamed"})
+            "s1_approval00000000_approval00000000",
+            workflow.model_copy(update={"description": "Renamed"}),
         )
         == original
     )
@@ -3123,7 +3125,9 @@ async def test_editing_a_pre_approved_task_through_tool_is_refused_before_parsin
         pytest.raises(SchedulingError, match="cannot be edited; cancel it and schedule the call again"),
     ):
         await SchedulerTools().scheduler(
-            action="edit", task_id="s1_approval00000000_approval00000000", message="move it to 10am"
+            action="edit",
+            task_id="s1_approval00000000_approval00000000",
+            message="move it to 10am",
         )
 
     context.client.room_put_state.assert_not_awaited()

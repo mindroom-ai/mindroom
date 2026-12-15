@@ -120,7 +120,6 @@ async def upgrade_legacy_event(
     return slot if slot is not None and slot.status == "pending" else None
 
 
-
 def _slot_content(
     candidate: dict[str, object],
     payload: dict[str, object],
