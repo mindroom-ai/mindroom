@@ -159,12 +159,7 @@ from .orchestration.entity_fleet import EntityFleet, EntityFleetHooks, EntitySta
 from .orchestration.external_trigger_runtime import ExternalTriggerRuntimeCoordinator
 from .orchestration.idle_compaction_runtime import IdleCompactionService
 from .orchestration.plugin_http_runtime import bind_room_members, unbind_room_members
-from .orchestration.plugin_watch import (
-    WATCH_DEFERRED_RELOAD_BACKOFF_SECONDS,
-    PluginReloadDeferredError,
-    PluginWatchState,
-    watch_plugins_task,
-)
+from .orchestration.plugin_watch import PluginReloadDeferredError, PluginWatchState, watch_plugins_task
 from .orchestration.rooms import RoomSetup
 from .orchestration.runtime import (
     is_permanent_startup_error,
@@ -2500,11 +2495,7 @@ def _start_auxiliary_tasks(
             lambda: _watch_config_task(orchestrator.runtime_paths.config_path, orchestrator),
             "config_watcher_supervisor",
         ),
-        (
-            "plugins watcher",
-            lambda: watch_plugins_task(orchestrator, backoff_seconds=WATCH_DEFERRED_RELOAD_BACKOFF_SECONDS),
-            "plugins_watcher_supervisor",
-        ),
+        ("plugins watcher", lambda: watch_plugins_task(orchestrator), "plugins_watcher_supervisor"),
         ("skills watcher", lambda: _watch_skills_task(orchestrator), "skills_watcher_supervisor"),
     ]
     tasks = [

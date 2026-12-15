@@ -88,7 +88,6 @@ class _PendingPluginReload:
     """Debounced file edits and their bounded retry budget for one watch revision."""
 
     watch_state_revision: int
-    backoff_seconds: tuple[float, ...]
     paths: set[Path] = field(default_factory=set)
     last_change_at: float | None = None
     retry_count: int = 0
@@ -129,9 +128,9 @@ class _PendingPluginReload:
         except PluginReloadDeferredError as exc:
             if self.sync_revision(orchestrator.plugin_watch.revision):
                 return
-            if self.retry_count < len(self.backoff_seconds):
+            if self.retry_count < len(WATCH_DEFERRED_RELOAD_BACKOFF_SECONDS):
                 self.paths.update(changed_paths)
-                delay = self.backoff_seconds[self.retry_count]
+                delay = WATCH_DEFERRED_RELOAD_BACKOFF_SECONDS[self.retry_count]
                 self.retry_after = loop.time() + delay
                 self.retry_count += 1
                 logger.warning("Plugin reload deferred; retrying", retry_in_seconds=delay, error=str(exc))
@@ -142,11 +141,7 @@ class _PendingPluginReload:
             self._clear()
 
 
-async def watch_plugins_task(
-    orchestrator: _PluginWatcherRuntime,
-    *,
-    backoff_seconds: tuple[float, ...] | None = None,
-) -> None:
+async def watch_plugins_task(orchestrator: _PluginWatcherRuntime) -> None:
     """Watch configured plugin roots and hot-reload them after debounced edits."""
     watch_state = orchestrator.plugin_watch
     loop = asyncio.get_running_loop()
@@ -155,10 +150,7 @@ async def watch_plugins_task(
         await asyncio.sleep(0.1)
 
     watch_state.sync_roots(orchestrator.config)
-    pending = _PendingPluginReload(
-        watch_state.revision,
-        WATCH_DEFERRED_RELOAD_BACKOFF_SECONDS if backoff_seconds is None else backoff_seconds,
-    )
+    pending = _PendingPluginReload(watch_state.revision)
 
     # Runs until cancelled: a supervised loop that returned would be restarted.
     while True:

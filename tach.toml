@@ -20989,6 +20989,11 @@ depends_on = [
 path = "mindroom.orchestration.plugin_watch"
 depends_on = ["mindroom.tool_system.plugins", "mindroom.file_watcher", "mindroom.logging_config"]
 
+# Retry timing is shared with the watcher tests.
+[[interfaces]]
+from = ["mindroom.orchestration.plugin_watch"]
+expose = ["PluginReloadDeferredError", "PluginWatchState", "WATCH_DEFERRED_RELOAD_BACKOFF_SECONDS", "watch_plugins_task"]
+
 [[modules]]
 path = "mindroom.orchestration.services"
 depends_on = []
