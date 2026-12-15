@@ -97,10 +97,19 @@ async def prepare_origin(
             source = Endpoint(context.room_id, root)
             if not await _origin_visible(access, source, root, room_id, thread_id):
                 return {}, None
+            anchor = root
             trigger = context.visible_turn_source_event_id
-            anchor = (
-                trigger if is_event_id(trigger) and await _visible_source(access, source, trigger, room_id) else root
-            )
+            if (
+                is_event_id(trigger)
+                and trigger != root
+                and (selection := await access.endpoint(source.room_id, trigger)) is not None
+            ):
+                # An edit drives the turn, but its verified original is the visible jump target.
+                endpoint, event_id = selection
+                if endpoint == source and (
+                    room_id == source.room_id or await access.anchor(source, event_id, output_room_id=room_id)
+                ):
+                    anchor = event_id
             if room_id == source.room_id:
                 return {ORIGIN_KEY: {"v": 1, "thread_id": root, "event_id": anchor}}, None
             remote = _RemoteOrigin(source.room_id, root, anchor, new_link_id())

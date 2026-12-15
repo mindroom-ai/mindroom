@@ -62,6 +62,60 @@ async def test_unavailable_point_read_is_not_link_evidence(
     assert await LinkAccess(ctx).event(ctx.room_id, "$planning") is None
 
 
+@pytest.mark.parametrize("scenario", ["same-room", "cross-room", "different-sender"])
+async def test_regenerated_edit_send_anchors_to_its_original_reply(server: ThreadLinksMatrix, scenario: str) -> None:
+    """The regenerated turn names the replacement; the link must jump to the same-sender original."""
+    work, notes = server.rooms
+    destination_room = notes if scenario == "cross-room" else work
+    await server.message(work, "$planning")
+    await server.message(destination_room, "$branch")
+    for event_id, rel_type, target in (
+        ("$suggestion", "m.thread", "$planning"),
+        ("$revision", "m.replace", "$suggestion"),
+    ):
+        content: dict[str, object] = {
+            "body": "Reply",
+            "msgtype": "m.text",
+            "m.relates_to": {"rel_type": rel_type, "event_id": target},
+        }
+        if rel_type == "m.replace":
+            content["body"] = "* Updated reply"
+            content["m.new_content"] = {"body": "Updated reply", "msgtype": "m.text"}
+        await server.ingest(
+            {
+                "room_id": work,
+                "event_id": event_id,
+                "type": "m.room.message",
+                "sender": (
+                    "@other:example.org"
+                    if event_id == "$suggestion" and scenario == "different-sender"
+                    else server.context.requester_id
+                ),
+                "content": content,
+            },
+        )
+
+    # Edit regeneration keeps the saved thread target and uses the replacement as its turn source.
+    with tool_runtime_context(replace(server.context, membership_turn_id="$revision")):
+        result = json.loads(
+            await MatrixMessageTools().matrix_message(
+                action="send",
+                message="Follow-up",
+                room_id=destination_room,
+                thread_id="$branch",
+            ),
+        )
+    assert result["status"] == "ok", result
+    if scenario == "cross-room":
+        [(_, _, sent), (marker_room, kind, marker)] = server.attempts
+        assert (marker_room, kind, marker["event_id"]) == (work, LINK_EVENT_TYPE, "$suggestion")
+        assert sent[ORIGIN_KEY] == {"v": 1, "id": marker["id"]}
+    else:
+        [(_, _, sent)] = server.attempts
+        anchor = "$planning" if scenario == "different-sender" else "$suggestion"
+        assert sent[ORIGIN_KEY] == {"v": 1, "thread_id": "$planning", "event_id": anchor}
+
+
 @pytest.mark.parametrize(
     "denied",
     [
