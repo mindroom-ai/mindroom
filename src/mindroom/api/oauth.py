@@ -1612,9 +1612,12 @@ async def complete_connections_oauth(
             "This connection changed. Start the connection again.",
             headers=CONNECTIONS_HEADERS,
         ) from exc
-    except (HTTPException, OAuthUserFacingError) as exc:
-        status = exc.status_code if isinstance(exc, HTTPException) else 400
-        raise HTTPException(status, "Could not complete account connection", headers=CONNECTIONS_HEADERS) from exc
+    except OAuthUserFacingError as exc:
+        detail = exc.public_detail if isinstance(exc, OAuthClientSetupUnavailableError) else str(exc)
+        raise HTTPException(422, detail, headers=CONNECTIONS_HEADERS) from exc
+    except HTTPException as exc:
+        detail = "Could not complete account connection"
+        raise HTTPException(exc.status_code, detail, headers=CONNECTIONS_HEADERS) from exc
     if isinstance(outcome, _GroupCallbackOutcome):
         return ConnectionsOAuthResult(
             connected=list(outcome.result.connected),

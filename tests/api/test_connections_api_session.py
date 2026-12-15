@@ -12,11 +12,13 @@ from contextlib import nullcontext
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
 import pytest
 import uvicorn
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from mindroom.api import main
@@ -24,7 +26,9 @@ from mindroom.api.app_state import app_state
 from mindroom.api.client_api import create_client_api_app
 from mindroom.egress_broker.oauth_source import separate_account_provider
 from mindroom.oauth import registry as oauth_registry
-from mindroom.oauth.providers import OAuthConsentGroup
+from mindroom.oauth.credential_lifecycle import OAuthCredentialConflictError
+from mindroom.oauth.credential_store import OAuthCredentialUnreadableError
+from mindroom.oauth.providers import OAuthClientSetupUnavailableError, OAuthConsentGroup, OAuthProviderError
 from tests.api.conftest import trusted_upstream_env, trusted_upstream_headers
 from tests.api.test_connections_signin import (
     _DASHBOARD_ROUTE,
@@ -354,6 +358,58 @@ def test_chat_oauth_return_does_not_override_current_policy_or_provider_result(
             assert client.get(f"{_DRIVE}/status", headers=headers).json()["connected"] is True
             return
     assert _stored_oauth_credentials(signin["provider"], signin["paths"], agent_name="personal") is None
+
+
+@pytest.mark.parametrize(
+    ("failure", "status", "detail"),
+    [
+        (
+            None,
+            422,
+            "The Test Drive account did not grant the required permissions. Reconnect and grant them to continue.",
+        ),
+        (
+            OAuthClientSetupUnavailableError("invented dashboard-only detail"),
+            422,
+            "Automatic OAuth client setup is unavailable. "
+            "An administrator can configure a custom OAuth client in the MindRoom dashboard.",
+        ),
+        (OAuthProviderError("invented provider detail"), 400, "Could not complete account connection"),
+        (OAuthCredentialUnreadableError("invented credential detail"), 400, "Could not complete account connection"),
+        (HTTPException(422, "invented HTTP detail"), 422, "Could not complete account connection"),
+        (
+            OAuthCredentialConflictError("invented conflict detail"),
+            409,
+            "This connection changed. Start the connection again.",
+        ),
+    ],
+    ids=["missing-scope", "setup", "provider", "credentials", "http", "conflict"],
+)
+def test_chat_oauth_completion_exposes_only_safe_detail(
+    signin: dict[str, Any],
+    binding_homeserver: ComputerPeer,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: Exception | None,
+    status: int,
+    detail: str,
+) -> None:
+    """A real insufficient grant explains what to do; private failures do not echo their messages."""
+    provider = _fake_provider("google_drive", credential_service="google_drive_oauth", granted_scopes=("scope.other",))
+    if failure is not None:
+        provider = replace(provider, token_exchanger=AsyncMock(side_effect=failure))
+    monkeypatch.setattr(oauth_registry, "_builtin_oauth_providers", lambda: (provider,))
+    _serve(signin)
+    client = signin["client"]
+    headers = _bearer(client, binding_homeserver)
+    started = client.post(f"{_DRIVE}/connect", headers=headers, json={})
+    assert started.status_code == 200, started.text
+    start = started.json()
+    path, query = _callback_for(start)
+    body = _completion(client.get(path, params=query), start)
+    response = client.post(_COMPLETE, headers=headers, json=body)
+    assert response.status_code == status, response.text
+    assert response.json() == {"detail": detail}
+    assert _stored_oauth_credentials(provider, signin["paths"], agent_name="personal") is None
 
 
 @pytest.mark.parametrize("egress", [False, True], ids=["group", "egress"])
