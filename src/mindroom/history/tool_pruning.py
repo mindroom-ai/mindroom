@@ -44,10 +44,11 @@ _TOOL_OUTPUT_PRUNE_MIN_BYTES = 2_048
 _SAVED_OUTPUT_KEY = "mindroom_tool_output"
 _PROTECTED_TOOL_NAMES = frozenset({"tool_search", "read_tool_output"})
 _PLACEHOLDER = "[Earlier tool output omitted from replay ("
-_SHELL_RESULT_HEADER = r"(?:\[worker: [^\n]*\]\n)?(?:(?:Exit code -?[0-9]+|Stopped after [0-9.e+-]+s\.)\n)?"
+_WORKER_HEADER = r"\[worker: [^\n]*\]\n"
+_SHELL_RESULT_HEADER = rf"(?:{_WORKER_HEADER})?(?:(?:Exit code -?[0-9]+|Stopped after [0-9.e+-]+s\.)\n)?"
 _SHELL_RECEIPT_WRAPPER = re.compile(
-    r"(?:\[worker: [^\n]*\]\n)?"
-    r"(?:Exit code (?P<code>-?[0-9]{1,10})|Stopped after [0-9.e+-]+s\.(?: No output file was saved\.)?)\nOutput:\n",
+    r"(?:Exit code (?P<code>-?[1-9][0-9]{0,9})|"
+    r"Stopped after [0-9]+(?:\.[0-9]+)?(?:e[+-][0-9]+)?s\.(?: No output file was saved\.)?)\nOutput:\n",
 )
 # LEGACY_COMPAT: Plain-text shell spill receipts (introduced in v2026.11.716).
 # Legacy format: a generated spill name in the leading shell receipt line, after optional worker/status headers.
@@ -189,6 +190,7 @@ def tool_output_recovery_receipt(text: str) -> dict[str, object] | None:
     """Describe a saved or rejected capture without mistaking a rejection receipt for the original payload."""
     if spill := _LEGACY_SPILL.match(text):
         return {"status": "saved_to_file", "receipt": f"{spill['header']}{spill['saved_clause']}"}
+    text = re.sub(rf"\A{_WORKER_HEADER}", "", text, count=1)
     shell = _SHELL_RECEIPT_WRAPPER.match(text)
     body = text[shell.end() :] if shell is not None else text
     # The job hook appends plain text to receipts that don't accept a structured note, e.g. a nested CLI outcome.

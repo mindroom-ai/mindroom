@@ -192,7 +192,7 @@ async def test_a_later_loop_of_the_run_sizes_and_falls_back_by_its_own_request_s
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("original_tokens", [4_225, 8_225], ids=["fits-hard-limit", "over-hard-limit"])
+@pytest.mark.parametrize("original_tokens", [7_500, 7_501], ids=["fits-hard-limit", "over-hard-limit"])
 async def test_failed_rewrite_before_prose_continuation_only_sends_a_request_that_fits(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -243,7 +243,7 @@ async def test_failed_rewrite_before_prose_continuation_only_sends_a_request_tha
         persist=None,
     )
     if original_tokens > 7_500:
-        with pytest.raises(SummaryBudgetExceededError, match="8,225 estimated tokens; 7,500 available"):
+        with pytest.raises(SummaryBudgetExceededError, match="7,501 estimated tokens; 7,500 available"):
             await collect(events)
         assert len(model.requests) == 1
     else:

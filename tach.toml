@@ -373,7 +373,6 @@ from = ["mindroom.agent_cli.lifetime"]
 expose = [
     "CliTurnLifetime",
     "cli_control_calls",
-    "cli_can_call_through_bash",
     "current_cli_lifetime",
     "response_cli_lifetime",
 ]
@@ -484,6 +483,7 @@ expose = [
 [[modules]]
 path = "mindroom.agent_cli.turn"
 depends_on = [
+    "mindroom.approval.tool_owners",
     "mindroom.tool_system.runtime_context",
     "mindroom.agent_cli.approval",
     "mindroom.agent_cli.delegation",
@@ -1860,6 +1860,7 @@ depends_on = [
     "mindroom.tool_jobs.consumption",
     "mindroom.tool_jobs.execution",
     "mindroom.tool_jobs.notices",
+    "mindroom.tool_system.tool_access",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.tool_hooks",
     "mindroom.usage.storage",
@@ -1900,6 +1901,7 @@ depends_on = [
     "mindroom.authorization",
 ]
 visibility = [
+    "mindroom.agent_cli.turn",
     "mindroom.workflow_runs.peer_delivery",
     "mindroom.custom_tools.code_mode",
     "mindroom.agent_cli.cli_approval_recovery",

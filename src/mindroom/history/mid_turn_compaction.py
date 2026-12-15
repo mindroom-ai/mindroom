@@ -398,9 +398,9 @@ def without_run_usage(metadata: dict[str, Any] | None) -> dict[str, Any] | None:
 
 @dataclass(frozen=True)
 class _Fold:
-    """A fold's size for the replay stop decision and optional deferred commit callback."""
+    """A validated fold's request size and optional deferred commit callback."""
 
-    replay_size_tokens: int
+    rewritten_tokens: int
     commit: Callable[[], Awaitable[None]] | None = None
 
 
@@ -429,25 +429,20 @@ def _mid_turn_trigger(policy: _Policy, request: ModelRequest) -> int | None:
     return limit
 
 
-async def _size_request_if_compaction_due(
+async def _size_request_before_fold(
     compaction: _MidTurnCompaction,
     policy: _Policy,
     state: LoopState,
     live_request: ModelRequest,
     *,
-    requested: bool,
-) -> RequestSize | None:
-    """Return the sized request when compaction should proceed, pruning first or emitting the gauge when not."""
+    trigger: int | None,
+) -> RequestSize:
+    """Size the live request, applying replay pruning first if it can avert an automatic fold."""
     # Sizing can tokenize the whole request, so it stays off the event loop that serves every room.
     request_size = await asyncio.to_thread(policy.sizer.size, live_request)
-    if requested:
-        return request_size
-    trigger = _mid_turn_trigger(policy, live_request)
-    if trigger is None:
-        return None
     scope_fold = compaction.scope_fold
-    if request_size.tokens > trigger and scope_fold is not None:
-        request_size = (
+    if trigger is not None and request_size.tokens > trigger and scope_fold is not None:
+        return (
             await _prune_before_fold(
                 policy,
                 state,
@@ -460,22 +455,7 @@ async def _size_request_if_compaction_due(
             )
             or request_size
         )
-    if request_size.tokens > trigger:
-        return request_size
-    request = state.request()
-    plan = policy.inputs.execution_plan
-    warning = plan.trigger_tokens
-    if (native := request.native_compaction) is not None and native.threshold is not None:
-        warning = native.threshold
-    compaction.maybe_emit_gauge(
-        state,
-        request,
-        request_size,
-        warn_trigger=min(trigger, warning) if warning is not None else trigger,
-        fold_trigger=trigger,
-        limit=plan.limit_tokens,
-    )
-    return None
+    return request_size
 
 
 async def _maybe_emit_meter_without_full_size(
@@ -503,16 +483,17 @@ async def _maybe_emit_meter_without_full_size(
         compaction.maybe_emit_gauge(state, request, size, limit=limit)
 
 
-def _require_text_dispatch_fit(
-    model: ModelProvider,
-    request: ModelRequest,
-    size: RequestSize | None,
-    limit: int | None,
-) -> None:
-    if size is None or limit is None or size.tokens <= limit:
+async def _require_dispatch_fit(compaction: _MidTurnCompaction, state: LoopState, limit: int | None) -> None:
+    if limit is None:
         return
+    request = state.request()
     # An ordinary reply can benefit from automatic provider compaction, not a separate on-demand request.
-    if request.native_compaction is not None and not model.capabilities.native_compaction_client_triggered:
+    capabilities = compaction.model.capabilities
+    server_compacts = capabilities.native_compaction and not capabilities.native_compaction_client_triggered
+    if request.native_compaction is not None and server_compacts:
+        return
+    size = await asyncio.to_thread(compaction._sizer.size, request)
+    if size.tokens <= limit:
         return
     msg = (
         "Mid-turn compaction did not produce a request that fits the model's context window "
@@ -521,22 +502,12 @@ def _require_text_dispatch_fit(
     raise SummaryBudgetExceededError(msg)
 
 
-async def _check_handoff_budget(
-    compaction: _MidTurnCompaction,
-    request: ModelRequest,
-    limit: int | None,
-    *,
-    unread_only: bool,
-) -> None:
-    if limit is not None and has_tool_results_handoff(request.messages, unread_only=unread_only):
-        size = await asyncio.to_thread(compaction._sizer.size, request)
-        _require_text_dispatch_fit(compaction.model, request, size, limit)
-
-
-async def _prepare_request(  # noqa: C901, PLR0912, PLR0915 - fold lifecycle and the no-commit dispatch guard
+async def _prepare_request(  # noqa: C901, PLR0912, PLR0915 - fold lifecycle and final dispatch decision
     compaction: _MidTurnCompaction,
     state: LoopState,
 ) -> None:
+    inputs, policy = compaction.resolve_live()
+    plan = inputs.execution_plan
     strict = compaction.model.capabilities.strict_tool_continuation
     requests = state.run.compaction_requests
     request = requests.get(compaction.scope) if requests is not None else None
@@ -549,8 +520,6 @@ async def _prepare_request(  # noqa: C901, PLR0912, PLR0915 - fold lifecycle and
         strict=strict,
     )
 
-    inputs, policy = compaction.resolve_live()
-    plan = inputs.execution_plan
     messages = state.messages
     live_request = state.request()
     scope_fold = compaction.scope_fold
@@ -562,9 +531,59 @@ async def _prepare_request(  # noqa: C901, PLR0912, PLR0915 - fold lifecycle and
     def take_request() -> MidTurnCompactionRequest | None:
         return requests.pop(compaction.scope, None) if requests is not None else None
 
-    def report(*, failure: str | None = None) -> None:
-        if (taken := take_request()) is None:
-            return
+    failure = None
+    meter_without_size = True
+    meter = None
+    automatic = plan.automatic_compaction and plan.limit_tokens is not None
+    if policy is not None and (requested or (automatic and compaction.stopped_config is not policy.config)):
+        meter_without_size = requested
+        fold = None
+        try:
+            trigger = None if requested else _mid_turn_trigger(policy, live_request)
+            request_size = await _size_request_before_fold(compaction, policy, state, live_request, trigger=trigger)
+            if trigger is not None and request_size.tokens <= trigger:
+                meter = request_size, trigger
+            else:
+                layout = _layout(messages, compaction.prompt_id, scoped=scope_fold is not None)
+                if layout.folded or any(not is_compaction_summary(message) for message in layout.history):
+                    fold = await _summarize(
+                        compaction,
+                        policy,
+                        layout,
+                        state,
+                        scope_fold,
+                        request_size.tokens,
+                        # Size the lead with staged input, but do not let a summary fork read it yet.
+                        _watch_fork_send(
+                            replace(live_request, messages=tuple(state.history_messages))
+                            if state.staged_message_ids
+                            else live_request,
+                            request,
+                        ),
+                        unread=_unread_results(compaction, state, layout, request),
+                        on_committed=take_request,
+                        hook_mode="manual" if requested else "auto",
+                        focus=request.focus if request is not None else None,
+                    )
+        except ConversationChangedError:
+            # Stale basis or rejected append is transient; a later request can retry.
+            failure = "the conversation changed during compaction"
+        except Exception as error:
+            if not requested:
+                raise
+            logger.exception("Could not prepare the requested mid-turn compaction", run_id=state.record.run_id)
+            failure = compaction_failure_reason(error)
+        else:
+            if isinstance(fold, _Fold):
+                await _finish_fold(compaction, state, policy, fold, folded_messages=layout.folded, requested=requested)
+                return
+            failure = fold
+            if failure is not None and not requested:
+                compaction.stopped_config = policy.config
+    elif requested:
+        failure = "compaction is unavailable under the current configuration"
+
+    if (taken := take_request()) is not None:
         notice = (
             f"Error: Mid-turn compaction failed ({failure}); context was NOT compacted."
             if failure is not None
@@ -579,82 +598,24 @@ async def _prepare_request(  # noqa: C901, PLR0912, PLR0915 - fold lifecycle and
             is_error=failure is not None,
             results_unsent=not taken.results_sent,
         )
-
-    if policy is None or (
-        not requested
-        and (compaction.stopped_config is policy.config or not plan.automatic_compaction or plan.limit_tokens is None)
-    ):
-        report(failure="compaction is unavailable under the current configuration")
-        await _maybe_emit_meter_without_full_size(compaction, state, limit=plan.limit_tokens)
-        # The replay stop does not waive the hard limit. Even consumed handoffs stay live until another fold.
-        await _check_handoff_budget(compaction, state.request(), plan.fit_limit_tokens, unread_only=False)
-        return
-    # A retry can add input before any new exchange is eligible to fold. Keep the packet intact or stop.
-    await _check_handoff_budget(compaction, live_request, plan.fit_limit_tokens, unread_only=True)
-    request_size = None
-    try:
-        request_size = await _size_request_if_compaction_due(
-            compaction,
-            policy,
+    if meter is not None:
+        size, trigger = meter
+        current = state.request()
+        native = current.native_compaction
+        warning = native.threshold if native is not None and native.threshold is not None else plan.trigger_tokens
+        compaction.maybe_emit_gauge(
             state,
-            live_request,
-            requested=requested,
+            current,
+            size,
+            warn_trigger=min(trigger, warning) if warning is not None else trigger,
+            fold_trigger=trigger,
+            limit=plan.limit_tokens,
         )
-        if request_size is None:
-            return
-        layout = _layout(messages, compaction.prompt_id, scoped=scope_fold is not None)
-        if not layout.folded and all(is_compaction_summary(message) for message in layout.history):
-            # Nothing but an earlier summary would fold, so compacting again cannot shrink the request.
-            fold: _Fold | str | None = None
-        else:
-            hook_mode: CompactionMode = "manual" if requested else "auto"
-            fold = await _summarize(
-                compaction,
-                policy,
-                layout,
-                messages,
-                state.record,
-                scope_fold,
-                request_size.tokens,
-                # Size the lead request with staged input, but do not let a summary fork read it yet.
-                _watch_fork_send(
-                    replace(live_request, messages=tuple(state.history_messages))
-                    if state.staged_message_ids
-                    else live_request,
-                    request,
-                ),
-                # The rewritten request replays no checkpoint, which the summary replaced.
-                lambda rewritten: compaction.model.request_tokens(
-                    replace(state.request(rewritten), native_compaction=None),
-                ),
-                unread=_unread_results(compaction, state, layout, request),
-                on_committed=take_request,
-                hook_mode=hook_mode,
-                focus=request.focus if request is not None else None,
-            )
-    except ConversationChangedError:
-        # Stale basis or rejected append is transient: another writer changed the scope, so a later request can retry.
-        failure = "the conversation changed during compaction"
-    except Exception as error:
-        if not requested:
-            raise
-        logger.exception("Could not prepare the requested mid-turn compaction", run_id=state.record.run_id)
-        failure = compaction_failure_reason(error)
-    else:
-        if isinstance(fold, _Fold):
-            await _finish_fold(compaction, state, policy, fold, folded_messages=layout.folded, requested=requested)
-            return
-        failure = fold
-        # A failed manual compact_context request must not stop automatic compaction.
-        if failure is not None and not requested:
-            compaction.stopped_config = policy.config
-    # Scoped lifecycle reporting and summary fallbacks can hide budget errors. Decide from the measured
-    # original and the lack of a committed fold, not from which summary attempt failed last.
-    if failure is not None:
-        _require_text_dispatch_fit(compaction.model, live_request, request_size, plan.fit_limit_tokens)
-    report(failure=failure)
-    if requested:
+    elif meter_without_size:
         await _maybe_emit_meter_without_full_size(compaction, state, limit=plan.limit_tokens)
+    # A report or meter can change the request. Even consumed packets stay live until a later fold.
+    if requested or failure is not None or has_tool_results_handoff(messages):
+        await _require_dispatch_fit(compaction, state, plan.fit_limit_tokens)
 
 
 def _unread_results(
@@ -680,12 +641,14 @@ def _unread_results(
             if message.id not in queued or message.content != MID_TURN_COMPACTION_QUEUED_TEXT
         ),
         layout.unread_media,
-        state.run.tool_output_reader is not None
-        and not state.no_tools
-        and state.request_template.tool_choice != "none"
-        and state.has_tool_budget
-        and compaction.unread_tool_output_lookup_allowed is not None
-        and compaction.unread_tool_output_lookup_allowed(state),
+        lambda: (
+            state.run.tool_output_reader is not None
+            and not state.no_tools
+            and state.request_template.tool_choice != "none"
+            and state.has_tool_budget
+            and compaction.unread_tool_output_lookup_allowed is not None
+            and compaction.unread_tool_output_lookup_allowed(state)
+        ),
         frozenset(queued),
     )
 
@@ -710,7 +673,7 @@ async def _finish_fold(
         client_triggered=compaction.model.capabilities.native_compaction_client_triggered,
     )
     limit = policy.inputs.execution_plan.limit_tokens
-    if limit is not None and fold.replay_size_tokens > limit:
+    if limit is not None and fold.rewritten_tokens > limit:
         # What stays (system prompt, tools, summary, prompt) exceeds the replay window on its own; compacting again
         # would only summarize each new tool result before the model ever saw it.
         logger.warning(
@@ -824,16 +787,14 @@ def _mid_turn_fork(policy: _Policy, live_request: ModelRequest, *, prompt_kept: 
     )
 
 
-async def _summarize(
+async def _summarize(  # noqa: C901 - budget, validation, and the two commit owners
     compaction: _MidTurnCompaction,
     policy: _Policy,
     layout: _Layout,
-    messages: list[Message],
-    record: AnyRunRecord,
+    state: LoopState,
     scope_fold: tuple[ConversationStore, ConversationSession] | None,
     request_tokens: int,
     live_request: ModelRequest,
-    size_request: Callable[[list[Message]], int],
     *,
     unread: UnreadToolResults,
     on_committed: Callable[[], object],
@@ -842,7 +803,6 @@ async def _summarize(
 ) -> _Fold | str:
     """Fold the history and every exchange of the turn into a summary and rewrite the request.
 
-    ``request_tokens`` sized the request before the fold and ``size_request`` estimates a request of given messages.
     Returns a prepared fold or a redacted failure reason when the request is unchanged.
     """
     # Replay limits trim history; the running turn's own tool results must all reach the summary.
@@ -850,6 +810,39 @@ async def _summarize(
     inputs = replace(policy.inputs, history_settings=settings)
     plan = inputs.execution_plan
     limit = plan.limit_tokens
+    messages, record = state.messages, state.record
+
+    def size_request(rewritten: list[Message]) -> int:
+        # The rewrite replays no checkpoint, which the summary replaced.
+        return compaction.model.request_tokens(replace(state.request(rewritten), native_compaction=None))
+
+    def prepare_rewrite(summary: Message) -> tuple[list[Message], int]:
+        hard = plan.fit_limit_tokens
+        target = limit
+        if target is None or (hard is not None and hard < target):
+            target = hard
+        elif (
+            scope_fold is None
+            and target != hard
+            and (
+                not (unread.results or unread.media)
+                or size_request(
+                    [*messages[: layout.leading], *layout.before_summary, summary, *layout.after_summary],
+                )
+                > target
+            )
+        ):
+            # Only the retained rewrite can justify exceeding replay, not the new packet alone.
+            target = hard
+        rewritten, tokens = _size_rewrite(messages, layout, summary, unread, size_request, target)
+        if target is not None and tokens > target:
+            summary_tokens = count(policy.sizer.model.token_counter, str(summary.content))
+            raise HistorySummaryBudgetError(
+                summary_tokens=summary_tokens,
+                available_tokens=max(0, target - (tokens - summary_tokens)),
+            )
+        return rewritten, tokens
+
     try:
         # What the fold keeps is this reply's static prompt, so the summary gets the history budget left beside it.
         kept_tokens = await asyncio.to_thread(size_request, [*messages[: layout.leading], *layout.kept])
@@ -862,11 +855,6 @@ async def _summarize(
             # Measure the smallest candidate with the actual provider, in its final position but without the summary.
             _, kept_tokens = await asyncio.to_thread(_size_rewrite, messages, layout, None, unread, size_request, 0)
         max_summary_tokens = None if budget_limit is None else max(0, budget_limit - kept_tokens)
-
-        def prepare_rewrite(summary_message: Message) -> tuple[list[Message], int]:
-            # The replay window is the trigger, not a hard constraint on an in-progress run-local turn.
-            target = budget_limit if scope_fold is not None else plan.fit_limit_tokens
-            return _select_rewrite(policy, messages, layout, summary_message, unread, size_request, target)
 
         if scope_fold is None:
             # Without a stored session to append a summary row to, replayed history is summarized with the turn's
@@ -905,20 +893,6 @@ async def _summarize(
             )
             assert prepared is not None
             rewritten, rewritten_tokens = prepared
-            replay_size_tokens = rewritten_tokens
-            if limit is not None and rewritten_tokens > limit and (unread.results or unread.media):
-                # Only a retained stem and summary that cannot fit the replay target should prevent the next fold.
-                # The next accepted response consumes the handoff's protection, so the next fold can drop it and its media.
-                summary_message = compaction_summary_message(summary, run_local=True)
-                _, replay_size_tokens = await asyncio.to_thread(
-                    _size_rewrite,
-                    messages,
-                    layout,
-                    summary_message,
-                    None,
-                    size_request,
-                    None,
-                )
             compacted_run_count = 1 if (layout.folded and not layout.history) else None
 
             async def commit_run_local() -> None:
@@ -961,7 +935,7 @@ async def _summarize(
                     workspace_root=workspace_root,
                 )
 
-            return _Fold(replay_size_tokens, commit=commit_run_local)
+            return _Fold(rewritten_tokens, commit=commit_run_local)
         store, session = scope_fold
         return await _compact_scope(
             compaction,
@@ -1174,40 +1148,17 @@ def _folded_calls(fold: Fold) -> set[str]:
     )
 
 
-def _select_rewrite(
-    policy: _Policy,
-    messages: Sequence[Message],
-    layout: _Layout,
-    summary: Message,
-    unread: UnreadToolResults,
-    size_request: Callable[[list[Message]], int],
-    target: int | None,
-) -> tuple[list[Message], int]:
-    """Validate a complete provider request before any fold commits."""
-    fit_limit = policy.inputs.execution_plan.fit_limit_tokens
-    if fit_limit is not None:
-        target = fit_limit if target is None else min(target, fit_limit)
-    rewritten, tokens = _size_rewrite(messages, layout, summary, unread, size_request, target)
-    if target is None or tokens <= target:
-        return rewritten, tokens
-    summary_tokens = count(policy.sizer.model.token_counter, str(summary.content))
-    raise HistorySummaryBudgetError(
-        summary_tokens=summary_tokens,
-        available_tokens=max(0, target - (tokens - summary_tokens)),
-    )
-
-
 def _size_rewrite(
     messages: Sequence[Message],
     layout: _Layout,
     summary: Message | None,
-    unread: UnreadToolResults | None,
+    unread: UnreadToolResults,
     size_request: Callable[[list[Message]], int],
     target: int | None,
 ) -> tuple[list[Message], int]:
     """Size a complete rewrite or its retained components when estimating the fold budget."""
     prefix = [*messages[: layout.leading], *layout.before_summary, *([summary] if summary is not None else [])]
-    if unread is None:
+    if not (unread.results or unread.media):
         rewritten = [*prefix, *layout.after_summary]
         return rewritten, size_request(rewritten)
     first = unread.results[0][1] if unread.results else next(iter(unread.media), None)

@@ -17,20 +17,15 @@ __all__ = ["UnreadToolResults", "has_tool_results_handoff"]
 _HANDOFF_KEY = "untrusted_tool_results"
 
 
-def has_tool_results_handoff(messages: Sequence[Message], *, unread_only: bool) -> bool:
-    """Find a live handoff, optionally stopping at the answer that consumed its protection."""
-    for message in reversed(messages):
-        if message.from_history:
-            continue
-        if unread_only and message.role == "assistant":
-            break
-        if (
-            message.ephemeral
-            and message.meta.runtime_event == "notice"
-            and f'key="{_HANDOFF_KEY}"' in message.get_content_string()
-        ):
-            return True
-    return False
+def has_tool_results_handoff(messages: Sequence[Message]) -> bool:
+    """Whether an unread-results packet is still part of the request."""
+    return any(
+        message.ephemeral
+        and not message.from_history
+        and message.meta.runtime_event == "notice"
+        and f'key="{_HANDOFF_KEY}"' in message.get_content_string()
+        for message in messages
+    )
 
 
 @dataclass(frozen=True)
@@ -39,7 +34,7 @@ class UnreadToolResults:
 
     results: Sequence[tuple[int, Message]]
     media: Sequence[Message]
-    lookup: bool
+    lookup: Callable[[], bool]
     keep_verbatim: frozenset[str]
 
     def _render(self, records: Sequence[dict[str, object]], *, media: bool) -> list[Message]:
@@ -70,6 +65,7 @@ class UnreadToolResults:
         ]
 
     def _records(self, *, compact: bool) -> Iterator[dict[str, object]]:
+        lookup = compact and self.lookup()
         for ordinal, message in self.results:
             record = {
                 "ordinal": ordinal,
@@ -78,32 +74,40 @@ class UnreadToolResults:
                 "message_id": message.id,
                 "is_error": bool(message.tool_call_error),
             }
-            original: dict[str, object] = {**record, "content": message.content}
             if compact and message.id not in self.keep_verbatim:
                 receipt = tool_output_recovery_receipt(message.content) if isinstance(message.content, str) else None
                 if receipt is None:
                     receipt = {"status": "unavailable"}
-                    if self.lookup and is_inline_prunable_tool_output(message, folded=True):
+                    if lookup and is_inline_prunable_tool_output(message, folded=True):
                         receipt = {"status": "available", "reader": "read_tool_output"}
                 yield {**record, **receipt}
                 continue
-            yield original
+            yield {**record, "content": message.content}
 
-    def fit(
+    def fit(  # noqa: C901 - ordered fidelity trials, with one final argument restoration
         self,
         size: Callable[[list[Message]], tuple[list[Message], int]],
         target: int | None,
     ) -> tuple[list[Message], int]:
         """Size the highest-fidelity fit, or return the smallest measured candidate to report a budget failure."""
         records = list(self._records(compact=False))
-        with_args = [
-            {**record, "tool_args": message.tool_args} if message.tool_args else record
-            for (_, message), record in zip(self.results, records, strict=True)
-        ]
-        best = size(self._render(with_args, media=True))
+        has_args = any(message.tool_args for _, message in self.results)
+
+        def with_args(*, media: bool) -> tuple[list[Message], int]:
+            return size(
+                self._render(
+                    [
+                        {**record, "tool_args": message.tool_args} if message.tool_args else record
+                        for (_, message), record in zip(self.results, records, strict=True)
+                    ],
+                    media=media,
+                ),
+            )
+
+        best = with_args(media=True) if has_args else size(self._render(records, media=True))
         if target is None or best[1] <= target:
             return best
-        if with_args != records:
+        if has_args:
             best = size(self._render(records, media=True))
             if best[1] <= target:
                 return best
@@ -123,8 +127,12 @@ class UnreadToolResults:
             records[index] = compact[index]
             trial = size(self._render(records, media=False))
             if trial[1] <= target:
-                with_media = size(self._render(records, media=True)) if self.media else trial
-                return with_media if with_media[1] <= target else trial
+                keep_media = False
+                if self.media and (with_media := size(self._render(records, media=True)))[1] <= target:
+                    trial, keep_media = with_media, True
+                if has_args and (restored := with_args(media=keep_media))[1] <= target:
+                    return restored
+                return trial
             if trial[1] < best[1]:
                 best = trial
             else:

@@ -42,7 +42,12 @@ from mindroom.llm.request_identity import request_prefixes
 from mindroom.llm.runs import RunStatus
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.session_storage.agent_storage import create_session_storage
-from mindroom.shell.output import ShellOutputBuffer, format_auto_background_message, format_shell_completion
+from mindroom.shell.output import (
+    ShellOutputBuffer,
+    format_auto_background_message,
+    format_shell_completion,
+    format_shell_timeout,
+)
 from mindroom.tool_system.output_files import (
     ToolOutputFilePolicy,
     ToolOutputFileRequest,
@@ -175,7 +180,22 @@ def test_saved_receipt_keeps_the_path_and_original_file_size_not_the_preview(
 
 
 @pytest.mark.asyncio
-async def test_cli_outcome_keeps_the_path_from_the_live_response_receipt(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("worker", "status", "notes"),
+    [
+        ("[worker: sampler]\n", "success", {}),
+        ("[worker: sampler, started]\n", "success", {}),
+        ("", "failure", {"shell_exit_code": 1}),
+        ("[worker: sampler, started]\n", "timeout", {"shell_timed_out": True}),
+    ],
+    ids=["worker-only", "worker-started", "exit-code", "worker-timeout"],
+)
+async def test_cli_outcome_keeps_the_path_from_the_live_response_receipt(
+    tmp_path: Path,
+    worker: str,
+    status: str,
+    notes: dict[str, object],
+) -> None:
     """The live CLI projects the outcome before wrapping it in the response receipt sent on the wire."""
     content = "Long CLI output\n" * 2000
     root = tmp_path / "workspace"
@@ -187,24 +207,29 @@ async def test_cli_outcome_keeps_the_path_from_the_live_response_receipt(tmp_pat
         text = canonical_json(receipt)
         _assert_replay_keeps_artifact(root, text, outcome, content)
 
-        failed = _result("shell", format_shell_completion(text, None, return_code=1))
-        assert len(failed.get_content_string().encode()) > 2048
-        assert not select_pre_reply_tier1_prune_ids([_run("old", failed), _run("new")], already_pruned={})
-        assert apply_pruned_tool_outputs([failed], {failed.id: _VERSION}) == [failed]
-        recovered = _overflow_handoff_record(failed)
-        assert (recovered["status"], recovered["path"], recovered["bytes"], recovered["shell_exit_code"]) == (
-            "saved_to_file",
-            outcome["path"],
-            outcome["bytes"],
-            1,
+        stderr, notice = "Sample warning", "Sample job finished."
+        output = (
+            format_shell_timeout(text, stderr, timeout=1.5, no_output_file=True)
+            if status == "timeout"
+            else format_shell_completion(text, stderr, return_code=int(status == "failure"))
         )
+        wrapped = _result("shell", f"{worker}{output}\n\n{notice}")
+        assert len(wrapped.get_content_string().encode()) > 2048
+        assert not select_pre_reply_tier1_prune_ids([_run("old", wrapped), _run("new")], already_pruned={})
+        assert apply_pruned_tool_outputs([wrapped], {wrapped.id: _VERSION}) == [wrapped]
+        recovered = _overflow_handoff_record(wrapped)
+        assert recovered["status"] == "saved_to_file"
+        assert recovered["path"] == outcome["path"]
+        assert recovered["bytes"] == outcome["bytes"]
+        assert recovered["appended_notice"] == notice
+        assert {key: recovered[key] for key in ("shell_exit_code", "shell_timed_out") if key in recovered} == notes
     finally:
         await owner.close()
 
 
 def _overflow_handoff_record(result: Message) -> dict[str, object]:
     """Run the projection with room for recovery data but not the original tool payload."""
-    unread = UnreadToolResults(((1, result),), (), lookup=True, keep_verbatim=frozenset())
+    unread = UnreadToolResults(((1, result),), (), lookup=lambda: True, keep_verbatim=frozenset())
 
     def size(messages: list[Message]) -> tuple[list[Message], int]:
         return messages, sum(len(message.get_content_string()) for message in messages)
@@ -225,9 +250,12 @@ async def test_live_cli_serialized_capture_rejection_is_not_recallable_in_handof
     try:
         assert receipt["status"] == "completed"
         assert isinstance(receipt["outcome"], str)
-        result = _result("shell", canonical_json(receipt))
+        stdout = format_shell_completion(canonical_json(receipt), "Sample warning", return_code=0)
+        result = _result("shell", f"[worker: sampler]\n{stdout}\n\nSample job finished.")
         recovered = _overflow_handoff_record(result)
         assert recovered["status"] == "original_not_captured"
+        assert recovered["appended_notice"] == "Sample job finished."
+        assert "shell_timed_out" not in recovered
         assert "reader" not in recovered
     finally:
         await owner.close()

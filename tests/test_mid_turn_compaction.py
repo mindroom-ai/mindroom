@@ -528,6 +528,8 @@ async def test_mixed_fold_preserves_small_results_and_supplies_only_callable_rec
     assert [entry["tool_call_id"] for entry in (first, large, last)] == ["first", "large", "last"]
     assert first["content"] == text
     assert last["content"] == "last label"
+    assert first["tool_args"] == {"label": text}
+    assert last["tool_args"] == {"label": "last label"}
     assert large["message_id"] == calls_seen[2].id
     assert "content" not in large
     assert large["status"] == ("available" if access == "lookup" else "unavailable")
@@ -586,7 +588,7 @@ def test_handoff_fits_at_the_provider_boundary_and_keeps_media_batch_atomic() ->
         content="The tool call above generated the attached media.",
         images=[Image(id="sample", content=b"png")],
     )
-    unread = UnreadToolResults(((1, a), (2, b)), (image,), lookup=True, keep_verbatim=frozenset())
+    unread = UnreadToolResults(((1, a), (2, b)), (image,), lookup=lambda: True, keep_verbatim=frozenset())
     model = ScriptedModel([])
 
     def size(messages: list[Message]) -> tuple[list[Message], int]:
@@ -615,9 +617,9 @@ def test_handoff_fits_at_the_provider_boundary_and_keeps_media_batch_atomic() ->
 
 def test_handoff_restores_atomic_media_when_text_compaction_frees_room() -> None:
     report = Message(role="tool", tool_name="scan", id="scan-result", tool_call_id="scan", content="sample " * 2_000)
-    caption = Message(role="tool", tool_name="plot", content="Two sample plots.")
+    caption = Message(role="tool", tool_name="plot", content="Two sample plots.", tool_args={"count": 2})
     media = tuple(Message(role="user", images=[Image(id=f"plot-{i}", content=b"png")]) for i in range(2))
-    unread = UnreadToolResults(((1, report), (2, caption)), media, lookup=True, keep_verbatim=frozenset())
+    unread = UnreadToolResults(((1, report), (2, caption)), media, lookup=lambda: True, keep_verbatim=frozenset())
 
     def size(messages: list[Message]) -> tuple[list[Message], int]:
         return messages, sum(len(m.get_content_string()) + 500 * bool(m.images) for m in messages)
@@ -629,9 +631,10 @@ def test_handoff_restores_atomic_media_when_text_compaction_frees_room() -> None
     assert "media" not in data
     assert data["results"][0]["status"] == "available"
     assert data["results"][1]["content"] == caption.content
+    assert data["results"][1]["tool_args"] == caption.tool_args
     omitted, _ = unread.fit(size, tokens - 1)
-    assert len(omitted) == 1
-    assert unread_tool_results_data(omitted) == {**data, "media": "omitted_not_recallable"}
+    assert [m.images for m in omitted[1:]] == [m.images for m in media]
+    assert "tool_args" not in unread_tool_results_data(omitted)["results"][1]
 
 
 @pytest.mark.asyncio
@@ -671,7 +674,7 @@ async def test_oversized_batches_survive_empty_retry_then_drop_on_next_committed
 
 
 @pytest.mark.asyncio
-async def test_run_local_handoffs_over_replay_target_do_not_disable_the_next_fold(
+async def test_run_local_handoffs_fit_the_replay_target_when_the_retained_stem_fits(
     tmp_path: Path,
     summary_calls: SummaryCalls,
 ) -> None:
@@ -688,35 +691,47 @@ async def test_run_local_handoffs_over_replay_target_do_not_disable_the_next_fol
             answer("Done"),
         ],
     )
-    record = await _run(_Agent(model, config, paths, tools=[report]), "Compare the sample reports.")
+    originals: list[int] = []
+    agent = _Agent(
+        model,
+        config,
+        paths,
+        tools=[report],
+        before_request=(_before_each_request(lambda state: originals.append(model.request_tokens(state.request()))),),
+    )
+    record = await _run(agent, "Compare the sample reports.")
 
     assert record.content == "Done"
     _, first, second = model.requests
-    assert 4_000 < model.request_tokens(first) <= 7_500
-    assert 4_000 < model.request_tokens(second) <= 7_500
+    assert 3_500 < originals[1] <= 7_500
+    assert 3_500 < originals[2] <= 7_500
     for request, call_id, label in ((first, "first", "red "), (second, "second", "new ")):
         [result] = unread_tool_results_data(request.messages)["results"]
         assert result["tool_call_id"] == call_id
-        assert result["content"] == report(label)
+        assert model.request_tokens(request) <= 3_500
+        assert result["status"] == "unavailable"
+        assert result["tool_args"] == {"label": label}
     assert len(summary_calls.inputs) == 2
 
 
 @pytest.mark.asyncio
-async def test_run_local_oversized_stem_stops_before_dispatching_an_over_limit_consumed_handoff(
+@pytest.mark.parametrize("over_hard", [False, True], ids=["fits-hard-limit", "over-hard-limit"])
+async def test_run_local_oversized_stem_checks_the_hard_limit_of_a_consumed_handoff(
     tmp_path: Path,
     summary_calls: SummaryCalls,
+    over_hard: bool,
 ) -> None:
     config, paths = _config(tmp_path, context_window=8_000, replay_window_tokens=4_000)
 
     def report(label: str) -> str:
         """Return a report that fits alongside the large stem on its own."""
-        return label * 2_500
+        return label * (2_500 if label == "red " or over_hard else 100)
 
     model = ScriptedModel(
         [
             calls(tool_call("report", "first", label="red ")),
             calls(tool_call("report", "second", label="new ")),
-            answer("Unexpected dispatch"),
+            answer("Done"),
         ],
     )
     pending: list[ModelRequest] = []
@@ -728,31 +743,39 @@ async def test_run_local_oversized_stem_stops_before_dispatching_an_over_limit_c
         before_request=(_before_each_request(lambda state: pending.append(state.request())),),
     )
 
-    with pytest.raises(SummaryBudgetExceededError, match="7,500 available"):
-        await _run(agent, "p" * 16_000)
+    if over_hard:
+        with pytest.raises(SummaryBudgetExceededError, match="7,500 available"):
+            await _run(agent, "p" * 16_000)
+        assert len(model.requests) == 2
+    else:
+        assert (await _run(agent, "p" * 16_000)).content == "Done"
+        assert len(model.requests) == 3
 
-    _, folded = model.requests
+    folded = model.requests[1]
     assert unread_tool_results_data(folded.messages)["results"][0]["tool_call_id"] == "first"
     retained = replace(folded, messages=tuple(message for message in folded.messages if not message.ephemeral))
     assert 4_000 < model.request_tokens(retained) < model.request_tokens(folded) <= 7_500
     last = pending[-1]
     without_handoff = replace(last, messages=tuple(message for message in last.messages if not message.ephemeral))
-    assert model.request_tokens(without_handoff) <= 7_500 < model.request_tokens(last)
+    assert model.request_tokens(without_handoff) < model.request_tokens(last)
+    assert (model.request_tokens(last) > 7_500) is over_hard
     assert len(summary_calls.inputs) == 1
 
 
 @pytest.mark.asyncio
-async def test_empty_output_retry_stops_if_its_notice_pushes_a_protected_handoff_over_budget(
+@pytest.mark.parametrize("retry_tokens", [3_500, 3_501])
+async def test_empty_output_retry_checks_the_final_size_of_a_protected_handoff(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     summary_calls: SummaryCalls,
+    retry_tokens: int,
 ) -> None:
     config, paths = _config(tmp_path)
     model = ScriptedModel(
         [
             calls(tool_call("probe", "sample")),
             [TurnCompleted(message=Message(role="assistant"), stop_reason="output_limit")],
-            answer("Unexpected retry"),
+            answer("Done"),
         ],
     )
     size_request = model.request_tokens
@@ -764,14 +787,22 @@ async def test_empty_output_retry_stops_if_its_notice_pushes_a_protected_handoff
             retry = any(
                 "Your previous response hit the output token limit" in m.get_content_string() for m in request.messages
             )
-            return 3_526 if retry else 3_485
+            return retry_tokens if retry else 3_485
         return size_request(request, start=start)
 
     monkeypatch.setattr(model, "request_tokens", size)
-    with pytest.raises(SummaryBudgetExceededError, match="3,526 estimated tokens; 3,500 available"):
-        await _run(_Agent(model, config, paths, retry_empty=True), "Review the sample report.")
+    agent = _Agent(model, config, paths, retry_empty=True)
+    if retry_tokens == 3_500:
+        assert (await _run(agent, "Review the sample report.")).content == "Done"
+        assert unread_tool_results_data(model.requests[2].messages) == unread_tool_results_data(
+            model.requests[1].messages,
+        )
+    else:
+        with pytest.raises(SummaryBudgetExceededError, match="3,501 estimated tokens; 3,500 available"):
+            await _run(agent, "Review the sample report.")
+        assert len(model.requests) == 2
 
-    _, folded = model.requests
+    folded = model.requests[1]
     assert unread_tool_results_data(folded.messages)["results"][0]["tool_call_id"] == "sample"
     assert len(summary_calls.inputs) == 1
 
@@ -3072,19 +3103,27 @@ async def test_a_storage_failure_while_folding_costs_no_reply(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("conflict", ["stale-basis", "rejected-append"])
-async def test_transient_conversation_changed_does_not_permanently_disable_mid_turn_compaction(
+@pytest.mark.parametrize("over_hard", [False, True], ids=["fits-hard-limit", "over-hard-limit"])
+async def test_transient_conversation_change_checks_fit_without_disabling_a_later_fold(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     summary_calls: SummaryCalls,
     conflict: str,
+    over_hard: bool,
 ) -> None:
     """A transient stale basis or rejected CAS append skips that attempt without disabling later mid-turn retries."""
     config, paths = _config(tmp_path, context_window=12_000, replay_window_tokens=4_000)
     storage = seeded_storage(config, paths)
     model = ToolLoopModel(tool_rounds=5)
+    original_size = model.request_tokens
     real_read_fold_basis = read_fold_basis
     real_append_fold = storage_append_fold
     conflicts = 0
+
+    def size(request: ModelRequest, *, start: int = 0) -> int:
+        if over_hard and any(not message.from_history and message.role == "tool" for message in request.messages):
+            return 11_501
+        return original_size(request, start=start)
 
     def fail_first_basis(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
         nonlocal conflicts
@@ -3105,7 +3144,16 @@ async def test_transient_conversation_changed_does_not_permanently_disable_mid_t
     else:
         monkeypatch.setattr(compaction, "append_fold", reject_first_append)
 
-    output = await _run(_scoped_agent(model, config, paths, storage), "Do the task")
+    monkeypatch.setattr(model, "request_tokens", size)
+    agent = _scoped_agent(model, config, paths, storage)
+    if over_hard:
+        with pytest.raises(SummaryBudgetExceededError, match="11,501 estimated tokens; 11,500 available"):
+            await _run(agent, "Do the task")
+        assert conflicts == 1
+        assert len(model.requests) == 1
+        assert not summary_rows_of(storage, TEST_AGENT_SCOPE.key)
+        return
+    output = await _run(agent, "Do the task")
 
     assert conflicts == 1
     assert output.status is RunStatus.completed
@@ -3326,46 +3374,89 @@ async def test_indirect_compaction_failure_reaches_the_continuing_model(
 
 
 @pytest.mark.asyncio
-async def test_manual_compaction_noop_reports_a_skip_not_an_error(tmp_path: Path, summary_calls: SummaryCalls) -> None:
-    config, paths = _config(tmp_path, enabled=False)
+@pytest.mark.parametrize("after_tokens", [3_500, 3_501])
+@pytest.mark.parametrize("available", [True, False], ids=["no-op", "unavailable"])
+async def test_manual_compaction_checks_appended_status_even_when_no_fold_is_possible(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    summary_calls: SummaryCalls,
+    available: bool,
+    after_tokens: int,
+) -> None:
+    config, paths = _config(tmp_path, enabled=False, summary_context_window=100_000 if available else 500)
     model = ScriptedModel([answer("Done")])
+    measured: list[Message] = []
+
+    def size(request: ModelRequest, *, start: int = 0) -> int:
+        del start
+        if is_compaction_status_message(request.messages[-1]):
+            measured.append(request.messages[-1])
+            return after_tokens
+        return 3_495
 
     def ask_before_first_request(state: LoopState) -> None:
         assert state.run.compaction_requests is not None
         state.run.compaction_requests[TEST_AGENT_SCOPE] = MidTurnCompactionRequest()
 
-    await _run(_Agent(model, config, paths, before_request=(_before_each_request(ask_before_first_request),)), "Hello")
+    monkeypatch.setattr(model, "request_tokens", size)
+    agent = _Agent(model, config, paths, before_request=(_before_each_request(ask_before_first_request),))
+    if after_tokens == 3_500:
+        assert (await _run(agent, "Hello")).content == "Done"
+        assert model.requests[0].messages[-1] is measured[-1]
+    else:
+        with pytest.raises(SummaryBudgetExceededError, match="3,501 estimated tokens; 3,500 available"):
+            await _run(agent, "Hello")
+        assert not model.requests
 
     assert not summary_calls.inputs
-    notice = model.requests[0].messages[-1]
-    assert is_compaction_status_message(notice)
-    assert (
+    [notice] = measured
+    expected = (
         "Mid-turn compaction skipped: nothing new to compact beyond the existing summary."
-        in notice.get_content_string()
+        if available
+        else "compaction is unavailable under the current configuration"
     )
+    assert expected in notice.get_content_string()
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("after_tokens", [3_500, 3_501, 3_525])
 async def test_manual_run_local_compaction_reports_a_rewrite_that_does_not_fit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    after_tokens: int,
 ) -> None:
     config, paths = _config(tmp_path, enabled=False)
     model = ScriptedModel([calls(tool_call("compact_context", "fold")), answer("Done")])
+    size_request = model.request_tokens
+    measured: list[int] = []
+
+    def size(request: ModelRequest, *, start: int = 0) -> int:
+        if (result := next((m for m in request.messages if m.tool_call_id == "fold"), None)) is not None:
+            tokens = 3_495 if result.get_content_string() == MID_TURN_COMPACTION_QUEUED_TEXT else after_tokens
+            measured.append(tokens)
+            return tokens
+        return size_request(request, start=start)
+
+    monkeypatch.setattr(model, "request_tokens", size)
     summary = summary_model("x" * 20_000)
     install_model_providers(monkeypatch, {"summary": summary})
     hook_context, _ = _observed_compaction_hooks(config, paths)
 
     agent = _Agent(model, config, paths, extra_toolkits=(_compact_context_toolkit(config, paths),))
     with tool_runtime_context(hook_context):
-        record = await _run(agent, "Hello")
+        if after_tokens == 3_500:
+            assert (await _run(agent, "Hello")).status is RunStatus.completed
+        else:
+            with pytest.raises(SummaryBudgetExceededError, match=f"{after_tokens:,} estimated tokens; 3,500 available"):
+                await _run(agent, "Hello")
 
-    assert record.status is RunStatus.completed
+    assert measured == [3_495, after_tokens]
+    assert len(model.requests) == (2 if after_tokens == 3_500 else 1)
     assert len(summary.requests) == 1
-    result = model.requests[1].messages[-1]
-    assert result.tool_call_id == "fold"
+    [record] = agent.records
+    [result] = [message for message in record.messages if message.tool_call_id == "fold"]
     assert "Saved conversation summary exceeds the available history budget" in result.get_content_string()
-    assert not any(is_compaction_summary(message) for message in model.requests[1].messages)
+    assert not any(is_compaction_summary(message) for message in record.messages)
 
 
 @pytest.mark.asyncio
@@ -3506,6 +3597,7 @@ async def test_failed_text_fallback_keeps_native_compaction(tmp_path: Path, summ
     config, paths = _config(tmp_path)
     summary_calls.fail = True
     model = ToolLoopModel(tool_rounds=5)
+    model.capabilities = replace(model.capabilities, native_compaction=True)
 
     await _run(_Agent(model, config, paths, native_compaction=_native(2000)), "Do the task")
 
@@ -3514,14 +3606,20 @@ async def test_failed_text_fallback_keeps_native_compaction(tmp_path: Path, summ
 
 
 @pytest.mark.asyncio
-async def test_failed_text_fallback_cannot_rely_on_client_triggered_native_compaction(
+@pytest.mark.parametrize("client_triggered", [True, False], ids=["on-demand-only", "unsupported-route"])
+async def test_failed_text_fallback_requires_real_automatic_native_compaction(
     tmp_path: Path,
     summary_calls: SummaryCalls,
+    client_triggered: bool,
 ) -> None:
     config, paths = _config(tmp_path)
     summary_calls.fail = True
     model = ToolLoopModel(tool_rounds=5)
-    model.capabilities = replace(model.capabilities, native_compaction=True, native_compaction_client_triggered=True)
+    model.capabilities = replace(
+        model.capabilities,
+        native_compaction=client_triggered,
+        native_compaction_client_triggered=client_triggered,
+    )
     agent = _Agent(model, config, paths, native_compaction=_native(3_500))
 
     with pytest.raises(SummaryBudgetExceededError, match="3,500 available"):
@@ -4499,21 +4597,23 @@ async def test_run_local_summary_output_limit_stops_compaction_but_not_a_reply_t
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scoped", [False, True], ids=["run-local", "scoped"])
-async def test_failed_summary_fallback_cannot_hide_a_rewrite_budget_rejection(
+@pytest.mark.parametrize("over_hard", [False, True], ids=["fits-hard-limit", "over-hard-limit"])
+async def test_after_a_failed_summary_fallback_only_a_fitting_original_is_dispatched(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     scoped: bool,
+    over_hard: bool,
 ) -> None:
     config, paths = _config(tmp_path, context_window=10_000, replay_window_tokens=4_000)
     primary = summary_model()
     install_model_providers(monkeypatch, {"summary": primary})
-    model = ScriptedModel([calls(tool_call("survey", "sample")), answer("Unexpected dispatch")])
+    model = ScriptedModel([calls(tool_call("survey", "sample")), answer("Done")])
     size_request = model.request_tokens
     attempts: list[str] = []
 
     def survey() -> str:
-        """Return a report larger than the working model's hard limit."""
-        return "report " * 8_000
+        """Return a report that needs compaction to fit the replay limit."""
+        return "report " * (8_000 if over_hard else 2_000)
 
     def reject_rewritten_request(request: ModelRequest, *, start: int = 0) -> int:
         if any(is_compaction_summary(m) for m in request.messages) and len(request.messages) > 1:
@@ -4543,12 +4643,17 @@ async def test_failed_summary_fallback_cannot_hide_a_rewrite_budget_rejection(
         lifecycle=lifecycle,
     )
 
-    with tool_runtime_context(hook_context), pytest.raises(SummaryBudgetExceededError):
-        await _run(agent, "Review the sample report.")
+    with tool_runtime_context(hook_context):
+        if over_hard:
+            with pytest.raises(SummaryBudgetExceededError):
+                await _run(agent, "Review the sample report.")
+            assert len(model.requests) == 1
+        else:
+            assert (await _run(agent, "Review the sample report.")).content == "Done"
+            assert model.requests[1].messages[-1].content == survey()
 
     assert attempts[0] == "sizing rejected"
     assert attempts[-1] == "fallback failed"
-    assert len(model.requests) == 1  # The over-hard-limit original was never dispatched.
     assert observed == []
     if store is not None:
         assert folds_of(store, TEST_AGENT_SCOPE.key) == []
