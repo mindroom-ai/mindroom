@@ -506,22 +506,22 @@ def _script_gateway(
     return submitted
 
 
-@pytest.mark.parametrize("toolkit", ["calculator", None], ids=["dotted", "bare"])
+@pytest.mark.parametrize("toolkit", ["math_notebook", None], ids=["dotted", "bare"])
 def test_background_cli_calls_with_script_capability(toolkit, capsys, monkeypatch, tmp_path) -> None:
     _in_background_script(monkeypatch, tmp_path)
     outcome = '{"operation": "addition", "result": 3}'
     submitted = _script_gateway(monkeypatch, "completed", result=outcome)
-    arguments = {"action": "add", "a": 1, "b": 2}
-    selector = f"{toolkit}.calculate" if toolkit else "calculate"
+    arguments = {"function_name": "add", "a": 1, "b": 2}
+    selector = f"{toolkit}.evaluate_function" if toolkit else "evaluate_function"
 
     assert main(["tools", "call", selector, json.dumps(arguments)]) == 0
     assert json.loads(capsys.readouterr().out) == {
         "toolkit": toolkit,
-        "function": "calculate",
+        "function": "evaluate_function",
         "status": "completed",
         "outcome": outcome,
     }
-    expected = {"run_id": "run-1", "call_id": "call-1", "function_name": "calculate", "arguments": arguments}
+    expected = {"run_id": "run-1", "call_id": "call-1", "function_name": "evaluate_function", "arguments": arguments}
     if toolkit is not None:
         expected["toolkit_name"] = toolkit
     assert submitted == [expected]
