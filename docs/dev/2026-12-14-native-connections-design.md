@@ -36,20 +36,25 @@ The standalone portal and protected report handoff keep their browser sessions.
 1. Single-provider, consent-group and Agent Keys starts resolve the target with their existing permission checks.
    In addition to `provider`, `auth_url`, `completion_origin` and `flow_id`, a bearer start returns a random `completion_secret` to the initiating dialog.
    Only its digest is retained in the opaque state.
-   Neither the secret nor the bearer travels to the provider or the browser.
+   Neither the secret nor the bearer travels to the provider or the callback tab.
    Standalone starts do not return a secret.
 2. The provider's existing callback recognizes the separate bearer OAuth state kind and consumes it without requiring a browser login.
    On success it shows a copyable, one-use receipt for up to three minutes, not the provider code.
    The code remains in server-side opaque state; no grant is exchanged or stored at this step.
    The hosted Google relay still enforces its own five-minute sealed-code expiry.
    Provider cancellation or error yields a browser notice with no receipt.
-   There is no opener message, native URL scheme or polling for Chat completion.
+   For a bearer start whose client and deployment origins match, the callback can send `{flow_id, receipt}` on a channel named by that random flow ID, but only when its actual browser origin also matches.
+   Chat listens only after **Continue in browser**, in the same origin and browser storage partition, and stops listening on submission, cancellation or a scope change.
+   A receipt is not confirmation, and the fallback stays copyable when the browser cannot deliver it or the workspace is no longer listening.
+   There is no opener message, receipt in a URL or local storage, native URL scheme or polling for Chat completion.
 3. The original Chat dialog posts `{provider, flow_id, completion_secret, receipt}` to `POST /api/connections/oauth/complete`.
    Only a valid Connections bearer for the same Matrix user, client origin and deployment may redeem it, and both flow ID and secret must match.
    A matching receipt is consumed once.
    Completion rechecks the current agent/provider or Agent Keys service permissions and uses the existing token exchange, credential target binding and generation checks.
    It returns `{connected, skipped, missing_capabilities}`; `skipped` entries carry a provider ID and safe reason, including when a group connects only some members.
    Malformed requests do not echo submitted values.
+   Hiding the dialog leaves the current flow and any pasted draft available to resume, while cancel or departure from the initiating account, server or action discards the local proof.
+   A failed confirmation may leave the connection status uncertain, so Chat never resubmits a receipt automatically.
 
 Standalone callback and popup behavior, dashboard and conversation links, MCP browser consent and report sign-in keep their existing authority.
 

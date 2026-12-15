@@ -303,7 +303,10 @@ export function EgressServiceItem({
           if (signal.aborted) return;
           onChanged(); // The allowance persists even if sign-in is cancelled.
         }
-        return authorizeConnect(provider, start, signal, accountConnected);
+        return authorizeConnect(provider, start, signal, accountConnected, {
+          agentName: agent.displayName,
+          serviceName: service.display_name,
+        });
       }
       // Standalone opens the popup synchronously before it invokes this once.
       let waiting = true;

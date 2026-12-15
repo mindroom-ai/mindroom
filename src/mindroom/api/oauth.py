@@ -859,7 +859,8 @@ def _oauth_browser_page(
             "Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline'; "
             "style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
         }
-        script = """
+        script = (
+            """
       document.getElementById("copy-code").addEventListener("click", async (event) => {
         const button = event.currentTarget;
         const code = document.getElementById("oauth-receipt");
@@ -873,6 +874,8 @@ def _oauth_browser_page(
         }
       });
       window.history.replaceState(null, "", window.location.pathname);"""
+            + script
+        )
     return HTMLResponse(
         f"""<!doctype html>
 <html lang="en">
@@ -1629,8 +1632,32 @@ async def complete_connections_oauth(
     return ConnectionsOAuthResult(connected=[provider.id], missing_capabilities=list(outcome.missing_capabilities))
 
 
+def _connections_receipt_script(pending: Mapping[str, object]) -> str:
+    """Offer only a receipt on the opaque flow's channel, never to another origin or an opener."""
+    origin, flow_id = pending.get("client_origin"), pending.get("flow_id")
+    if (
+        not isinstance(origin, str)
+        or origin != pending.get("deployment_origin")
+        or not isinstance(flow_id, str)
+        or re.fullmatch(r"[A-Za-z0-9_-]{16,64}", flow_id) is None
+    ):
+        return ""
+    # Check the browser's actual origin too: the configured public URL alone is not proof of the callback origin.
+    return f"""
+      if (window.location.origin === {_script_json(origin)} && typeof BroadcastChannel === "function") {{
+        try {{
+          const flowId = {_script_json(flow_id)};
+          const channel = new BroadcastChannel("mindroom-connections-oauth:" + flowId);
+          channel.postMessage({{flow_id: flowId, receipt: document.getElementById("oauth-receipt").value}});
+          channel.close();
+        }} catch {{
+          // The copyable code is always available if there is no matching browser context.
+        }}
+      }}"""
+
+
 def _connections_oauth_browser_return(request: Request, provider_id: str) -> HTMLResponse | None:
-    """Handle Chat's callback without browser authentication, credential exchange or opener notification."""
+    """Return Chat's receipt without browser authentication, credential exchange or opener notification."""
     params = request.query_params
     state = params.get("state")
     if not state:
@@ -1650,11 +1677,17 @@ def _connections_oauth_browser_return(request: Request, provider_id: str) -> HTM
     if not code or "error" in params or any(len(params.getlist(key)) != 1 for key in ("code", "state")):
         return _oauth_provider_error_response("", notice=None)
     receipt = issue_connections_oauth_receipt(request, pending, code)
+    delivery = _connections_receipt_script(pending)
+    instructions = (
+        "Return to your sign-in in MindRoom Chat. If Chat is still waiting, paste this one-time code into its dialog."
+        if delivery
+        else "Copy this one-time code into the sign-in dialog you opened in MindRoom Chat."
+    )
     return _oauth_browser_page(
         "Return to MindRoom Chat",
-        "Paste this one-time code into the connection dialog you opened in MindRoom Chat. "
-        "Do not share it or paste it into a conversation. Nothing is connected until you submit it in the dialog.",
+        f"{instructions} Do not share it or paste it into a conversation.",
         tone="success",
+        script=delivery,
         receipt=receipt,
     )
 

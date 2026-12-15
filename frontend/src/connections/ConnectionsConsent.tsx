@@ -10,9 +10,13 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import type { OpenExternalLink } from "./connectionsHost";
+import type {
+  ConnectAccount,
+  ConnectionConsentLabel,
+  OpenExternalLink,
+} from "./connectionsHost";
+import { listenForConnectionsReceipt } from "./connectionsReceipt";
 import { safeExternalLink } from "./externalLink";
-import type { connectWithPopup } from "./oauthPopup";
 import { errorText, type requestConnection } from "./request";
 
 interface Completion {
@@ -23,13 +27,21 @@ interface Completion {
 
 type Panel =
   | { kind: "starting" | "submitting" }
-  | { kind: "ready"; href: string; submit: (receipt: string) => void }
+  | {
+      kind: "ready";
+      href: string;
+      launched: boolean;
+      automatic: boolean;
+      launch: (sameBrowser: boolean) => void;
+      submit: (receipt: string) => void;
+    }
   | { kind: "failed"; message: string; retry: () => void }
   | { kind: "result"; result: Completion };
 
 const CANCELLED = "Authorization was cancelled.";
 const START_FAILED = "Could not start the connection. Try again.";
-const COMPLETE_FAILED = "Could not finish the connection. Try again.";
+const COMPLETE_FAILED =
+  "Could not confirm the connection. Check connection status before trying again.";
 const isTextList = (values: unknown) =>
   Array.isArray(values) && values.every((value) => typeof value === "string");
 
@@ -39,32 +51,45 @@ export function useConnectionsConsent(
   onExternalLink?: OpenExternalLink,
 ) {
   const [panel, setPanel] = useState<Panel | null>(null);
+  const [label, setLabel] = useState<ConnectionConsentLabel>();
+  const [hidden, setHidden] = useState(false);
+  const [draft, setDraft] = useState("");
   const cancelActive = useRef<(() => void) | null>(null);
+  const resume = useRef<HTMLButtonElement>(null);
   const codeId = useId();
   const instructionsId = `${codeId}-instructions`;
 
   useLayoutEffect(() => {
     // Hosts key the workspace by scope; also discard drafts if its request changes in place.
     setPanel(null);
+    setDraft("");
     return () => cancelActive.current?.();
   }, [request]);
 
   const close = () => {
     cancelActive.current?.();
+    setDraft("");
     setPanel(null);
   };
 
-  const connect: typeof connectWithPopup = async (
+  const connect: ConnectAccount = async (
     provider,
     authorize,
     signal,
+    _confirmConnected,
+    displayLabel,
   ) => {
     if (signal.aborted) throw new Error(CANCELLED);
-    cancelActive.current?.();
+    if (cancelActive.current)
+      throw new Error("Resume or cancel the sign-in already in progress first.");
+    setLabel(displayLabel);
+    setHidden(false);
     return new Promise<void>((resolve, reject) => {
       const controller = new AbortController();
       let starting = false;
+      let stopListening: (() => void) | undefined;
       const detach = () => {
+        stopListening?.();
         signal.removeEventListener("abort", close);
         cancelActive.current = null;
       };
@@ -87,6 +112,7 @@ export function useConnectionsConsent(
       const start = async () => {
         if (controller.signal.aborted || starting) return;
         starting = true;
+        setDraft("");
         setPanel({ kind: "starting" });
         try {
           // The caller owns the start request. A local cancel still discards its answer.
@@ -115,6 +141,9 @@ export function useConnectionsConsent(
           const submit = async (receipt: string) => {
             if (!receipt || submitted || controller.signal.aborted) return;
             submitted = true;
+            stopListening?.();
+            stopListening = undefined;
+            setDraft("");
             setPanel({ kind: "submitting" });
             try {
               const result = await request<Completion>(
@@ -160,7 +189,26 @@ export function useConnectionsConsent(
               fail(cause, COMPLETE_FAILED);
             }
           };
-          setPanel({ kind: "ready", href, submit });
+          let launched = false;
+          const ready: Extract<Panel, { kind: "ready" }> = {
+            kind: "ready",
+            href,
+            launched: false,
+            automatic: false,
+            submit,
+            launch(sameBrowser) {
+              if (launched || submitted || controller.signal.aborted) return;
+              launched = true;
+              if (sameBrowser)
+                stopListening = listenForConnectionsReceipt(
+                  new URL(completion).origin,
+                  flow_id,
+                  submit,
+                );
+              setPanel({ ...ready, launched, automatic: Boolean(stopListening) });
+            },
+          };
+          setPanel(ready);
         } catch (cause) {
           fail(cause, START_FAILED);
         } finally {
@@ -172,23 +220,64 @@ export function useConnectionsConsent(
   };
 
   const submitting = panel?.kind === "submitting";
+  const canHide = panel?.kind === "ready" && panel.launched;
+  const target = label
+    ? `${label.serviceName} for ${label.agentName}`
+    : "your account";
   // Dismissing the dialog cannot undo a code exchange accepted by the server.
   const dialog = (
     <Dialog
-      open={panel !== null}
-      onOpenChange={(open) => !open && !submitting && close()}
+      open={panel !== null && !hidden}
+      onOpenChange={(open) => {
+        if (open || submitting) return;
+        if (canHide) setHidden(true);
+        else close();
+      }}
     >
-      <DialogContent className="max-h-[90dvh] w-[calc(100%_-_1.5rem)] overflow-y-auto">
+      {hidden && panel && (
+        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-border px-4 py-2">
+          <p role="status" className="min-w-0 wrap-anywhere text-sm">
+            {panel.kind === "result"
+              ? `Review access for ${target}.`
+              : panel.kind === "failed"
+                ? `Sign-in needs attention: ${target}.`
+                : submitting
+                  ? `Finishing sign-in: ${target}.`
+                  : `Browser sign-in in progress: ${target}. Keep this service open to finish.`}
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              ref={resume}
+              type="button"
+              variant="outline"
+              onClick={() => setHidden(false)}
+            >
+              {panel.kind === "result" ? "Review results" : "Resume sign-in"}
+            </Button>
+            {!submitting && panel.kind !== "result" && (
+              <Button type="button" variant="ghost" onClick={close}>
+                Cancel sign-in
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
+      <DialogContent
+        className="max-h-[90dvh] w-[calc(100%_-_1.5rem)] overflow-y-auto"
+        onCloseAutoFocus={(event) => {
+          if (!resume.current) return;
+          event.preventDefault();
+          resume.current.focus();
+        }}
+      >
         <DialogHeader>
           <DialogTitle>
-            {panel?.kind === "result"
-              ? "Connection results"
-              : "Connect an account"}
+            {panel?.kind === "result" ? "Connection results" : "Connect an account"}
           </DialogTitle>
-          <DialogDescription>
+          <DialogDescription className="wrap-anywhere">
             {panel?.kind === "result"
               ? "Review what was connected and what still needs access."
-              : "Sign in with your provider in the browser, then return here to finish."}
+              : `Sign in to connect ${target}. Return here after signing in with your provider.`}
           </DialogDescription>
         </DialogHeader>
         {panel?.kind === "result" ? (
@@ -232,16 +321,14 @@ export function useConnectionsConsent(
           className="grid gap-4"
           onSubmit={(event) => {
             event.preventDefault();
-            if (panel?.kind !== "ready") return;
-            const receipt = new FormData(event.currentTarget).get("receipt");
-            if (typeof receipt === "string") panel.submit(receipt.trim());
+            if (panel?.kind === "ready") panel.submit(draft.trim());
           }}
         >
           {panel?.kind === "ready" && (
             <>
               <Button
                 asChild
-                variant="outline"
+                variant={panel.launched ? "outline" : "default"}
                 size="lg"
                 className="w-full justify-self-start sm:w-auto"
               >
@@ -249,7 +336,10 @@ export function useConnectionsConsent(
                   href={panel.href}
                   target="_blank"
                   rel="noopener noreferrer"
-                  onClick={(event) => onExternalLink?.(event, panel.href)}
+                  onClick={(event) => {
+                    onExternalLink?.(event, panel.href);
+                    panel.launch(!event.defaultPrevented);
+                  }}
                 >
                   Continue in browser
                 </a>
@@ -260,12 +350,16 @@ export function useConnectionsConsent(
                   id={instructionsId}
                   className="text-sm text-muted-foreground"
                 >
-                  Copy your own return code from the browser and paste it into
-                  this dialog only. Never paste it into a conversation.
+                  {panel.automatic
+                    ? "If Chat doesn’t finish automatically, paste the return code from the browser here."
+                    : "Copy the return code from the browser and paste it here."}{" "}
+                  Never paste it into a conversation.
                 </p>
                 <Input
                   id={codeId}
                   name="receipt"
+                  value={draft}
+                  onChange={(event) => setDraft(event.currentTarget.value)}
                   aria-describedby={instructionsId}
                   className="h-11 font-mono"
                   autoCapitalize="none"
@@ -286,8 +380,22 @@ export function useConnectionsConsent(
             >
               {panel?.kind === "result" ? "Done" : "Cancel"}
             </Button>
+            {canHide && (
+              <Button
+                type="button"
+                size="lg"
+                variant="outline"
+                onClick={() => setHidden(true)}
+              >
+                Hide for now
+              </Button>
+            )}
             {panel?.kind === "ready" && (
-              <Button type="submit" size="lg">
+              <Button
+                type="submit"
+                size="lg"
+                variant={panel.launched ? "default" : "outline"}
+              >
                 Submit code
               </Button>
             )}

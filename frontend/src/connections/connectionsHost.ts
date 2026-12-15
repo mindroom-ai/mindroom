@@ -13,9 +13,19 @@ export type OpenExternalLink = (
   url: string,
 ) => void;
 
+export interface ConnectionConsentLabel {
+  agentName: string;
+  serviceName: string;
+}
+
+/** Share the standalone popup's contract, with optional display context for Chat. */
+export type ConnectAccount = (
+  ...args: [...Parameters<typeof connectWithPopup>, label?: ConnectionConsentLabel]
+) => ReturnType<typeof connectWithPopup>;
+
 interface ConnectionsHost {
   request: typeof requestConnection;
-  connect: typeof connectWithPopup;
+  connect: ConnectAccount;
   /** Only the cookie portal listens to browser popup completions. */
   subscribeConnected?: (refresh: () => void) => () => void;
   embedded?: {

@@ -235,12 +235,13 @@ def _callback_for(start: dict[str, str]) -> tuple[str, dict[str, str]]:
     }
 
 
-def _completion(browser: Response, start: dict[str, str]) -> dict[str, str]:
+def _completion(browser: Response, start: dict[str, str], *, automatic: bool = False) -> dict[str, str]:
     assert browser.status_code == 200, browser.text
     assert "no-store" in browser.headers["cache-control"]
     assert browser.headers["referrer-policy"] == "no-referrer"
-    assert "postMessage" not in browser.text
-    assert "BroadcastChannel" not in browser.text
+    assert "window.opener" not in browser.text
+    assert ("BroadcastChannel" in browser.text) is automatic
+    assert ("postMessage" in browser.text) is automatic
     assert '<label for="oauth-receipt">Return code</label>' in browser.text
     match = re.search(
         r'<textarea id="oauth-receipt" readonly rows="2"[^>]*>([A-Za-z0-9_-]{43})</textarea>',
@@ -279,9 +280,6 @@ def test_provider_http_round_trip_requires_the_original_chat_authority(
 
     assert sign_in(client, "openid-secret").status_code == 200
     assert client.post(_COMPLETE, headers={"Origin": PORTAL_ORIGIN}, json=body).status_code == 401
-    standalone = client.post(f"{_DRIVE}/connect", headers={"Origin": PORTAL_ORIGIN}, json={})
-    assert standalone.status_code == 200
-    assert "completion_secret" not in standalone.json()
 
     other_origin = _bearer(client, binding_homeserver, _NATIVE)
     binding_homeserver.openid_subject = "@bob:example.org"
@@ -314,6 +312,69 @@ def test_provider_http_round_trip_requires_the_original_chat_authority(
     assert invented_provider[0]["code"] == ["invented-provider-code"]
     assert invented_provider[0]["code_verifier"]
     assert client.get(f"{_DRIVE}/status", headers=alice).json()["connected"] is True
+
+
+def test_standalone_oauth_completes_without_a_chat_receipt(
+    signin: dict[str, Any],
+    binding_homeserver: ComputerPeer,
+    invented_provider: list[dict[str, list[str]]],
+) -> None:
+    """The standalone popup still exchanges directly and receives its existing success notice."""
+    client = signin["client"]
+    binding_homeserver.expected_audience = PORTAL_ORIGIN
+    assert sign_in(client, "openid-secret").status_code == 200
+    standalone = client.post(f"{_DRIVE}/connect", headers={"Origin": PORTAL_ORIGIN}, json={})
+    assert standalone.status_code == 200
+    assert "completion_secret" not in standalone.json()
+    standalone_path, standalone_query = _callback_for(standalone.json())
+    standalone_return = client.get(standalone_path, params=standalone_query, follow_redirects=False)
+    assert standalone_return.is_redirect
+    standalone_success = client.get(standalone_return.headers["location"])
+    assert standalone_success.status_code == 200
+    assert "mindroom-oauth" in standalone_success.text
+    assert "mindroom-connections-oauth:" not in standalone_success.text
+    assert 'id="oauth-receipt"' not in standalone_success.text
+    assert len(invented_provider) == 1
+
+
+def test_same_origin_browser_return_can_deliver_only_the_receipt(
+    signin: dict[str, Any],
+    binding_homeserver: ComputerPeer,
+    invented_provider: list[dict[str, list[str]]],
+) -> None:
+    """A same-origin browser page offers the same code for automatic and manual redemption."""
+    _serve(signin, MINDROOM_CONNECTIONS_ALLOWED_ORIGINS=f'["{PORTAL_ORIGIN}"]')
+    client = signin["client"]
+    headers = _bearer(client, binding_homeserver, PORTAL_ORIGIN)
+    start = client.post(f"{_DRIVE}/connect", headers=headers, json={}).json()
+    path, query = _callback_for(start)
+    returned = client.get(path, params=query)
+    body = _completion(returned, start, automatic=True)
+    assert PORTAL_ORIGIN in returned.text
+    assert body["flow_id"] in returned.text
+    assert "mindroom-connections-oauth:" in returned.text
+    assert all(
+        value not in returned.text
+        for value in (
+            body["completion_secret"],
+            query["code"],
+            query["state"],
+            headers["Authorization"],
+            headers[_USER],
+        )
+    )
+    assert not invented_provider
+    assert _stored_oauth_credentials(signin["provider"], signin["paths"], agent_name="personal") is None
+    assert client.post(_COMPLETE, headers=headers, json=body).status_code == 200
+    assert len(invented_provider) == 1
+
+    start = client.post(f"{_DRIVE}/connect", headers=headers, json={}).json()
+    path, query = _callback_for(start)
+    denied = client.get(path, params={**query, "error": "access_denied"})
+    assert denied.status_code == 400
+    assert 'id="oauth-receipt"' not in denied.text
+    assert "BroadcastChannel" not in denied.text
+    assert len(invented_provider) == 1
 
 
 @pytest.mark.parametrize("change", ["expired", "deployment", "new-generation", "removed-tool", "denied"])

@@ -339,6 +339,7 @@ Only `capacitor://localhost`, the app's own origin, may call these routes from a
 The bearer and the mandatory `X-MindRoom-Connections-User` header authenticate only opted-in Connections data routes, which still check eligibility and action permissions; they cannot authenticate the standalone portal, dashboard, reports, or generic client routes.
 Chat omits cookies and refuses redirects; an invalid bearer cannot fall back to a cookie or upstream login, and standalone cookie and upstream mutations keep their same-origin checks.
 Provider consent started in Chat returns a short-lived, one-use code in the browser, not credentials; only the originating flow can redeem it with a bearer for the same user and origins, and MindRoom checks permissions again before storing credentials.
+When the client, deployment and callback share an origin and browser context, the return page can deliver only that code and the flow ID over a channel specific to the flow; it confers no authority by itself.
 
 ## Client sessions for plugin routes
 

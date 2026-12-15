@@ -20,6 +20,12 @@ const auth = {
   flow_id: "example-flow",
   completion_secret: "example-private-proof",
 };
+const sameOriginAuth = {
+  ...auth,
+  completion_origin: window.location.origin,
+  flow_id: "example_flow_123",
+};
+const returned = { flow_id: sameOriginAuth.flow_id, receipt: "r".repeat(43) };
 const response = {
   connected: ["calendar"],
   skipped: [],
@@ -35,13 +41,14 @@ const submit = (receipt = "example-receipt") => {
 function setup({
   authorize = vi.fn(async (): Promise<OAuthAuthorization> => auth),
   provider = "calendar" as string | null,
+  systemBrowser = true,
 } = {}) {
   const caller = new AbortController();
   const accepted = vi.fn();
   const rejected = vi.fn();
   const complete = vi.fn().mockResolvedValue(response);
   const external = vi.fn((event: MouseEvent<HTMLAnchorElement>) => {
-    event.preventDefault();
+    if (systemBrowser) event.preventDefault();
   });
   function Host({ request }: { request: typeof requestConnection }) {
     const { connect, dialog } = useConnectionsConsent(request, external);
@@ -49,10 +56,10 @@ function setup({
       <>
         <button
           onClick={() => {
-            void connect(provider, authorize, caller.signal).then(
-              accepted,
-              rejected,
-            );
+            void connect(provider, authorize, caller.signal, undefined, {
+              agentName: "Research assistant",
+              serviceName: "Calendar",
+            }).then(accepted, rejected);
           }}
         >
           Connect service
@@ -75,39 +82,154 @@ function setup({
   };
 }
 
-afterEach(cleanup);
+class ReturnChannel extends EventTarget {
+  static opened: ReturnChannel[] = [];
+  closed = false;
+  constructor(readonly name: string) {
+    super();
+    ReturnChannel.opened.push(this);
+  }
+  close() {
+    this.closed = true;
+  }
+  receive(data: unknown, origin = window.location.origin) {
+    if (!this.closed)
+      this.dispatchEvent(new MessageEvent("message", { data, origin }));
+  }
+}
 
-it("passes a deliberate click to the host and completes only with the pasted code", async () => {
-  const user = userEvent.setup();
-  const { complete, external, accepted } = setup();
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  ReturnChannel.opened = [];
+});
+
+it.each(["different origin", "missing channel", "external browser"])(
+  "keeps manual entry with %s",
+  async (fallback) => {
+    const user = userEvent.setup();
+    const authorization = fallback === "different origin" ? auth : sameOriginAuth;
+    vi.stubGlobal(
+      "BroadcastChannel",
+      fallback === "missing channel" ? undefined : ReturnChannel,
+    );
+    const { complete, external, accepted } = setup({
+      authorize: vi.fn(async () => authorization),
+      systemBrowser: fallback === "external browser",
+    });
+    start();
+    const link = await screen.findByRole("link", { name: "Continue in browser" });
+    expect(link).toHaveAttribute("href", auth.auth_url);
+    expect(link).toHaveAttribute("rel", "noopener noreferrer");
+    expect(document.body.innerHTML).not.toContain(auth.completion_secret);
+    expect(external).not.toHaveBeenCalled();
+    expect(complete).not.toHaveBeenCalled();
+    await user.click(link);
+    expect(external).toHaveBeenCalledWith(expect.anything(), auth.auth_url);
+    expect(ReturnChannel.opened).toHaveLength(0);
+    expect(screen.getByText(/copy the return code from the browser/i)).toBeVisible();
+    expect(screen.getByText(/never paste it into a conversation/i)).toBeVisible();
+    await user.click(code());
+    await user.paste(" example-receipt ");
+    await user.keyboard("{Enter}");
+    expect(complete).toHaveBeenCalledExactlyOnceWith(
+      "/api/connections/oauth/complete",
+      expect.any(AbortSignal),
+      "POST",
+      {
+        provider: "calendar",
+        flow_id: authorization.flow_id,
+        completion_secret: auth.completion_secret,
+        receipt: "example-receipt",
+      },
+      expect.anything(),
+    );
+    expect(accepted).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  },
+);
+
+async function launchSignIn() {
+  vi.stubGlobal("BroadcastChannel", ReturnChannel);
+  const state = setup({
+    authorize: vi.fn(async () => sameOriginAuth),
+    systemBrowser: false,
+  });
   start();
   const link = await screen.findByRole("link", { name: "Continue in browser" });
-  expect(link).toHaveAttribute("href", auth.auth_url);
-  expect(link).toHaveAttribute("rel", "noopener noreferrer");
-  expect(document.body.innerHTML).not.toContain(auth.completion_secret);
-  expect(external).not.toHaveBeenCalled();
+  expect(ReturnChannel.opened).toHaveLength(0);
+  fireEvent.click(link);
+  return state;
+}
+
+it("hides on Escape and resumes the same sign-in without abandoning the code or starting another", async () => {
+  const user = userEvent.setup();
+  const { authorize, rejected, accepted } = await launchSignIn();
+  expect(screen.getByRole("dialog")).toHaveTextContent("Research assistant");
+  expect(screen.getByRole("dialog")).toHaveTextContent("Calendar");
+  fireEvent.change(code(), { target: { value: "example-receipt" } });
+  await user.keyboard("{Escape}");
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Connect service" }));
+  expect(authorize).toHaveBeenCalledTimes(1);
+  expect(rejected).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ message: expect.stringContaining("already in progress") }),
+  );
+  await user.click(screen.getByRole("button", { name: "Resume sign-in" }));
+  expect(code()).toHaveValue("example-receipt");
+  submit();
+  await waitFor(() => expect(accepted).toHaveBeenCalledTimes(1));
+});
+
+it("checks a same-flow receipt once while hidden and only finishes after the authenticated response", async () => {
+  const { accepted, complete } = await launchSignIn();
+  let finish!: (value: typeof response) => void;
+  complete.mockReturnValueOnce(
+    new Promise<typeof response>((resolve) => {
+      finish = resolve;
+    }),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Hide for now" }));
+  const [channel] = ReturnChannel.opened;
+  expect(channel.name).toBe(`mindroom-connections-oauth:${sameOriginAuth.flow_id}`);
+  act(() => {
+    channel.receive({ ...returned, flow_id: "another-flow" });
+    channel.receive(returned, auth.completion_origin);
+  });
   expect(complete).not.toHaveBeenCalled();
-  await user.click(link);
-  expect(external).toHaveBeenCalledWith(expect.anything(), auth.auth_url);
-  expect(screen.getByText(/never paste it into a conversation/i)).toBeVisible();
-  await user.click(code());
-  await user.paste(" example-receipt ");
-  await user.keyboard("{Enter}");
+  act(() => {
+    channel.receive(returned);
+    channel.receive(returned);
+  });
   expect(complete).toHaveBeenCalledExactlyOnceWith(
     "/api/connections/oauth/complete",
     expect.any(AbortSignal),
     "POST",
-    {
-      provider: "calendar",
-      flow_id: auth.flow_id,
-      completion_secret: auth.completion_secret,
-      receipt: "example-receipt",
-    },
+    { ...returned, provider: auth.provider, completion_secret: auth.completion_secret },
     expect.anything(),
   );
+  expect(accepted).not.toHaveBeenCalled();
+  await act(async () => finish(response));
   expect(accepted).toHaveBeenCalledTimes(1);
-  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Resume sign-in" })).not.toBeInTheDocument();
 });
+
+it.each(["Cancel sign-in", "request switch", "initiator leaves"])(
+  "stops listening for a receipt on %s",
+  async (change) => {
+    const { complete, caller, rejected, switchRequest } = await launchSignIn();
+    fireEvent.click(screen.getByRole("button", { name: "Hide for now" }));
+    const [channel] = ReturnChannel.opened;
+    if (change === "request switch") switchRequest(vi.fn());
+    else if (change === "initiator leaves") act(() => caller.abort());
+    else fireEvent.click(screen.getByRole("button", { name: change }));
+    expect(channel.closed).toBe(true);
+    act(() => channel.receive(returned));
+    expect(complete).not.toHaveBeenCalled();
+    await waitFor(() => expect(rejected).toHaveBeenCalledTimes(1));
+    expect(screen.queryByRole("button", { name: "Resume sign-in" })).not.toBeInTheDocument();
+  },
+);
 
 it("allows the server to pick a group lead and keeps partial details after notifying the caller", async () => {
   const { complete, accepted, caller } = setup({ provider: null });
