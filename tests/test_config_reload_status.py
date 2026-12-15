@@ -5,13 +5,16 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import shutil
+import threading
 from functools import partial
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 
 import pytest
 
+from mindroom.api import config_lifecycle as api_config_lifecycle
 from mindroom.api.config_lifecycle import load_config_into_app
+from mindroom.config.load_attempt import load_config_attempt
 from mindroom.config.reload_status import ConfigReloadStatus
 from mindroom.config.runtime import load_config
 from mindroom.config.yaml_includes import source_files_fingerprint
@@ -22,6 +25,7 @@ from tests.support.config_reload import make_config_reload_lifecycle
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.config.load_attempt import ConfigLoad
     from mindroom.constants import RuntimePaths
 
 
@@ -49,6 +53,39 @@ def test_loaded_fingerprint_covers_includes_and_survives_disk_changes(tmp_path: 
     edited = load_config(_paths(first))
     assert original.source_fingerprint != edited.source_fingerprint
     assert copied.source_fingerprint == original.source_fingerprint
+
+
+@pytest.mark.asyncio
+async def test_config_load_in_a_thread_cannot_publish_after_shutdown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling the watcher cannot stop an in-flight thread, but it must not publish its result."""
+    paths = _paths(tmp_path)
+    paths.config_path.write_text("{}\n")
+    app = make_api_app(paths)
+    assert load_config_into_app(paths, app).loaded
+    before = api_snapshot(app)
+    paths.config_path.write_text("defaults: {enable_streaming: false}\n")
+    shutdown, release = threading.Event(), threading.Event()
+    entered = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def load_then_pause(runtime_paths: RuntimePaths) -> ConfigLoad:
+        attempt = load_config_attempt(runtime_paths)
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(timeout=5)
+        return attempt
+
+    monkeypatch.setattr(api_config_lifecycle, "load_config_attempt", load_then_pause)
+    pending = asyncio.create_task(asyncio.to_thread(load_config_into_app, paths, app, shutdown_pending=shutdown.is_set))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        shutdown.set()
+    finally:
+        release.set()
+    assert (await pending).superseded
+    assert api_snapshot(app) is before
 
 
 @pytest.mark.asyncio

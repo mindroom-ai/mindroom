@@ -517,12 +517,14 @@ async def test_listener_port_defaults_to_8769(
 
     monkeypatch.setattr(tailnet_ssh_gateway, "serve_listener", serve_listener)
 
+    stop = asyncio.Event()
     async with serve_tailnet_ssh_gateway_listener(
         _paths(tmp_path, **{_TOKEN_ENV: "tok"}),
         host="10.1.2.3",
         api_port=8765,
         api_app=api_app,
         log_level="INFO",
+        stop_event=stop,
     ):
         pass
 
@@ -534,6 +536,7 @@ async def test_listener_port_defaults_to_8769(
             "log_level": "INFO",
             "ws": "none",
             "access_log": False,
+            "stop_event": stop,
         },
     ]
 

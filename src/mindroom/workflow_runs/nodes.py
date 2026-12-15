@@ -1357,8 +1357,16 @@ async def node_receipt(
                 if run.state is WorkflowRunState.WAITING:
                     await engine.restate(run_id)
                 return receipt(saved)
+            if wait > 0 and engine.shutting_down:
+                msg = "The MindRoom process is shutting down. Try again after it restarts."
+                raise ScriptRuntimeUnavailableError(msg)
             remaining = deadline - loop.time()
-            if saved.kind == "sleep" and saved.state is WorkflowNodeState.WAITING and not engine.is_stopping(run_id):
+            if (
+                saved.kind == "sleep"
+                and saved.state is WorkflowNodeState.WAITING
+                and not engine.shutting_down
+                and not engine.is_stopping(run_id)
+            ):
                 timer = sleep_remaining(saved)
                 if timer <= 0:
                     return receipt(await _wake_sleep(engine, saved, run.epoch))

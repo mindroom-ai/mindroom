@@ -22,6 +22,7 @@ import pytest_asyncio
 
 from mindroom.ai_policy import AIPolicyScope, current_ai_policy_scope
 from mindroom.approval.tool_approval import ToolApprovalDecision
+from mindroom.cancellation import request_task_cancel
 from mindroom.config.agent import AgentConfig
 from mindroom.config.models import DefaultsConfig
 from mindroom.constants import DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES
@@ -59,6 +60,7 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
 from mindroom.tool_system.worker_routing import agent_workspace_root_path, serialize_tool_execution_identity
 from mindroom.tools import apify, composio
+from mindroom.workers.backend import WorkerBackendShuttingDownError
 from mindroom.workers.runtime import idle_worker_cleanup_owner
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs import engine as engine_module
@@ -76,6 +78,8 @@ from mindroom.workflow_runs.structured import SCHEMA_TURNS
 from tests.fakes.scripted_model import answer, calls, tool_call
 from tests.scripted_agent_helpers import raising, registered_toolkit
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.turn_inputs import bound_worker_launch_config
+from tests.test_script_run_manager import _manager
 from tests.test_tool_hooks import _plugin
 from tests.test_workflow_shell_sandbox import _k8s_shell_harness, _wait_retired
 from tests.workflow_helpers import NodeFailed, WorkflowStack, set_run, tool_args, workflow_stack
@@ -87,6 +91,7 @@ if TYPE_CHECKING:
     from mindroom.config.models import ToolConfigEntry
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.runtime_context import ToolExecutionContext, ToolRuntimeContext
+    from mindroom.workers.models import WorkerHandle
     from mindroom.workflow_runs.models import WorkflowRun
 
 _APPEND = tool_args("counter", "append", line="a")
@@ -1308,6 +1313,43 @@ async def test_launch_is_idempotent_and_never_starts_an_ended_run(stack: Workflo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("process_shutdown", [False, True], ids=["user-stop", "process-shutdown"])
+async def test_inline_attend_cancellation_during_listener_drain(tmp_path: Path, *, process_shutdown: bool) -> None:
+    """Only a process-shutdown cancellation leaves the inline run for the next primary."""
+    origin = "inline:call-1"
+    with workflow_stack(tmp_path) as stack:
+        run = stack.reserve("def main(args): return args", origin_job_id=origin)
+
+        async def reserve() -> WorkflowRun:
+            return run
+
+        try:
+            async with asyncio.TaskGroup() as tasks:
+                waiter = tasks.create_task(stack.engine.attend(origin, reserve, stack.context))
+                await stack.until(lambda: stack.store.get_run(run.run_id).state is WorkflowRunState.RUNNING)
+                stack.engine.begin_shutdown()
+                assert not stack.engine.closed
+                orchestrator = stack.context.orchestrator
+                assert orchestrator is not None
+                assert orchestrator.running
+
+                request_task_cancel(
+                    waiter,
+                    cancel_source=None if process_shutdown else "user_stop",
+                    process_shutdown=process_shutdown,
+                )
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(waiter, SETTLE_TIMEOUT_SECONDS)
+
+            expected = WorkflowRunState.RUNNING if process_shutdown else WorkflowRunState.CANCELLED
+            assert stack.store.get_run(run.run_id).state is expected
+            await stack.restart()
+            assert await stack.recover() == ([run.run_id] if process_shutdown else [])
+        finally:
+            await stack.engine.close()
+
+
+@pytest.mark.asyncio
 async def test_engine_stopped_before_a_launch_runs_its_first_step_leaves_the_run_starting(tmp_path: Path) -> None:
     """A stop ends no admitted run: the launch returns, and the run waits for the next primary to start it."""
     with workflow_stack(tmp_path) as stack:
@@ -1322,6 +1364,70 @@ async def test_engine_stopped_before_a_launch_runs_its_first_step_leaves_the_run
         stored = stack.store.get_run(run.run_id)
         assert stack.scripts.launched == []
         assert (stored.state, stored.attempt, stored.error) == (WorkflowRunState.STARTING, 0, None)
+
+
+@pytest.mark.asyncio
+async def test_shutdown_refusal_leaves_a_plain_first_attempt_for_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A first attempt already allocating a worker when shutdown starts is still recoverable."""
+    entered, release = threading.Event(), threading.Event()
+
+    def refuse_worker(*_args: object) -> WorkerHandle:
+        entered.set()
+        assert release.wait(SETTLE_TIMEOUT_SECONDS)
+        msg = "Worker backend is shutting down."
+        raise WorkerBackendShuttingDownError(msg)
+
+    with workflow_stack(tmp_path, process_env={"MINDROOM_WORKER_BACKEND": "docker"}) as stack:
+        manager, backend, _ = _manager(tmp_path, mode=None, backend="docker")
+        monkeypatch.setattr(backend, "ensure_worker", refuse_worker)
+        stack.engine.scripts = manager
+        run = stack.reserve("def main(args): return args", owner="plain-owner")
+        with bound_worker_launch_config(stack.context.config):
+            launch = asyncio.create_task(stack.engine.launch(run.run_id, stack.context))
+            try:
+                assert await asyncio.to_thread(entered.wait, SETTLE_TIMEOUT_SECONDS)
+                stack.engine.begin_shutdown()
+            finally:
+                release.set()
+                await asyncio.wait_for(launch, SETTLE_TIMEOUT_SECONDS)
+
+        stored = stack.store.get_run(run.run_id)
+        assert (stored.state, stored.attempt, stored.script_run_id, stored.error) == (
+            WorkflowRunState.STARTING,
+            0,
+            None,
+            None,
+        )
+        await stack.restart()
+        try:
+            assert await stack.recover() == [run.run_id]
+            recovered = stack.store.get_run(run.run_id)
+            assert (recovered.state, recovered.attempt) == (WorkflowRunState.RUNNING, 1)
+        finally:
+            await stack.engine.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("queued", [False, True], ids=["after-signal", "already-queued"])
+async def test_begin_shutdown_leaves_unlaunched_workflows_starting(tmp_path: Path, *, queued: bool) -> None:
+    """The engine must fence new attempts before close, even if the caller already queued the launch task."""
+    with workflow_stack(tmp_path) as stack:
+        run = stack.reserve()
+        if not queued:
+            stack.engine.begin_shutdown()
+        launch = asyncio.create_task(stack.engine.launch(run.run_id, stack.context))
+        # Let launch queue its attempt, but signal before that task can take its first step.
+        await asyncio.sleep(0)
+        stack.engine.begin_shutdown()
+        try:
+            stored = await asyncio.wait_for(launch, SETTLE_TIMEOUT_SECONDS)
+            assert (stored.state, stored.attempt, stored.script_run_id) == (WorkflowRunState.STARTING, 0, None)
+            assert stack.scripts.launched == []
+        finally:
+            await stack.engine.close()
 
 
 @pytest.mark.asyncio

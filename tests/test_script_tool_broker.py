@@ -2020,11 +2020,6 @@ async def test_lifecycle_shutdown_bounds_and_preserves_cancelled_sync_cleanup(
     steps.release_close.set()
     broker, token = _broker(tmp_path, events=[])
     request = _request(call_id="shutdown-sync-cleanup")
-    await broker.accept_authenticated(request, f"Bearer {token}")
-    assert await asyncio.to_thread(steps.body_entered.wait, SETTLE_TIMEOUT_SECONDS)
-    broker.store.request_cancel(request.run_id)
-    await broker.cancel_run(request.run_id)
-    [original_cleanup] = broker._cleanups.tasks
 
     lifecycle = ScriptRuntimeLifecycle(
         runtime_paths=_runtime_paths(tmp_path),
@@ -2045,10 +2040,10 @@ async def test_lifecycle_shutdown_bounds_and_preserves_cancelled_sync_cleanup(
     # The interrupt phase before the drain spends half the budget, so a drain given the whole budget shows.
     interrupt_seconds = shutdown_budget_seconds / 2
 
-    async def interrupt_and_prune(_lifecycle: ScriptRuntimeLifecycle, _runs: object) -> None:
+    async def interrupt(_lifecycle: ScriptRuntimeLifecycle, _runs: object) -> None:
         await asyncio.sleep(interrupt_seconds)
 
-    monkeypatch.setattr(ScriptRuntimeLifecycle, "_interrupt_and_prune_for_shutdown", interrupt_and_prune)
+    monkeypatch.setattr(ScriptRuntimeLifecycle, "_interrupt_for_shutdown", interrupt)
     drain_started = asyncio.Event()
     # For each drain shutdown runs: its timeout, a lower bound on the shutdown budget left then, and its result.
     shutdown_drains: list[tuple[float, float, bool]] = []
@@ -2066,9 +2061,15 @@ async def test_lifecycle_shutdown_bounds_and_preserves_cancelled_sync_cleanup(
         return drained
 
     monkeypatch.setattr("mindroom.orchestration.script_runtime.drain_script_tool_cleanup", observing_drain)
-    shutdown_started_at = loop.time()
-    shutdown = asyncio.create_task(lifecycle.shutdown(timeout_seconds=shutdown_budget_seconds))
     try:
+        await broker.accept_authenticated(request, f"Bearer {token}")
+        assert await asyncio.to_thread(steps.body_entered.wait, SETTLE_TIMEOUT_SECONDS)
+        broker.store.request_cancel(request.run_id)
+        await broker.cancel_run(request.run_id)
+        [original_cleanup] = broker._cleanups.tasks
+
+        shutdown_started_at = loop.time()
+        shutdown = asyncio.create_task(lifecycle.shutdown(timeout_seconds=shutdown_budget_seconds))
         await asyncio.wait_for(drain_started.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
         await _cancel_a_drain(broker)
         close_started_before_body_returned = steps.close_started.is_set()

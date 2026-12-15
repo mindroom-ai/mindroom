@@ -31,6 +31,7 @@ from mindroom.llm.errors import QUOTA_EXHAUSTED, AuthenticationFailed, ProviderE
 from mindroom.llm.media import Audio, File, Image, Video, image_format
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, complete
+from mindroom.llm.request_context import bind_request_headers
 from mindroom.prompts import INLINE_MEDIA_FALLBACK_PROMPT
 from mindroom.providers.anthropic import messages as claude_messages
 from mindroom.providers.errors import part_at, path_tokens
@@ -47,12 +48,16 @@ from mindroom.providers.openai.responses_wire import conversation_digest
 from mindroom.providers.pipeline import retry as retry_stage
 from mindroom.providers.pipeline import webp as webp_stage
 from mindroom.providers.pipeline.media import _FALLBACK_MARKER
+from mindroom.tool_system.tool_function import ToolValue
+from tests.agent_loop.helpers import run_loop, toolkit
+from tests.agent_loop.helpers import spec as agent_spec
 from tests.providers.family_support import CLAUDE_DEPRECATION_FILTER, FAMILIES, prompt_text, sends, user_parts
 from tests.providers.golden_support import (
     Wire,
     hide_provider_environment,
     pipeline_provider,
     sse_response,
+    streamed_reply,
 )
 from tests.providers.openai_family_support import provider_runtime, unsigned_jwt
 
@@ -61,6 +66,7 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
     from mindroom.llm.provider import ModelProvider
+    from tests.providers.golden_support import SentRequest
 
 pytestmark = pytest.mark.filterwarnings(CLAUDE_DEPRECATION_FILTER)
 
@@ -996,6 +1002,146 @@ async def test_responses_rejecting_a_file_part_retries_without_the_files_sent_as
     assert prompt_text(retry) == _named("data.bin (att_blob)")
     assert [part["type"] for part in user_parts(retry)] == ["input_text", "input_image", "input_file"]
     assert sends(retry, b"%PDF-1.4 report")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["sole-file", "selective", "bound-headers"])
+async def test_codex_does_not_replay_rejected_inline_file_in_the_same_loop(
+    shared_codex_runtime: RuntimePaths,
+    case: str,
+) -> None:
+    """Later steps keep supported files, including the rejected file itself if the backend changes."""
+    with_sibling = case == "selective"
+    bound = case == "bound-headers"
+    blob = File(id="att_blob", content=b"binary data!", filename="data.bin", mime_type="application/octet-stream")
+    sibling = replace(_REPORT, filename="data.bin")
+    message = Message(role="user", content=_PROMPT, files=[blob, sibling] if with_sibling else [blob])
+    accepted: list[str] = []
+    routes = iter(("A", "A", "B"))
+    encoded_blob = base64.b64encode(b"binary data!").decode()
+    encoded_sibling = base64.b64encode(b"%PDF-1.4 report").decode()
+
+    def inspect_files() -> ToolValue:
+        """Produce a supported file when there was none in the initial request."""
+        return ToolValue(content="tool ran", files=() if with_sibling else (sibling,))
+
+    def respond(request: SentRequest) -> httpx.Response:
+        for at, item in enumerate(json.loads(request.content)["input"]):
+            content = item.get("content")
+            if not isinstance(content, list):
+                continue
+            for index, part in enumerate(content):
+                if part.get("file_data", "").endswith(encoded_blob) and request.headers.get("x-portkey-config") != "B":
+                    return _rejected({**_RESPONSES_BINARY_FILE, "param": f"input[{at}].content[{index}].file_data"})
+        accepted.append(request.content.decode())
+        if len(accepted) != 1:
+            return FAMILIES["openai_responses"].reply()
+        return streamed_reply(
+            {
+                "id": "resp_tool",
+                "object": "response",
+                "model": "gpt-6.2-sol",
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "function_call",
+                        "id": "fc_probe",
+                        "call_id": "call_probe",
+                        "status": "completed",
+                        "name": "inspect_files",
+                        "arguments": "{}",
+                    },
+                ],
+            },
+        )
+
+    wire = Wire(respond)
+    provider = pipeline_provider(_dashboard_codex(shared_codex_runtime, wire))
+    agent = agent_spec(provider, toolkit(inspect_files))
+    messages = [message]
+    with bind_request_headers((lambda: {"x-portkey-config": next(routes)}) if bound else None):
+        _, record = await run_loop(agent, messages)
+
+    assert record.content == "ok"
+    assert record.model_calls == 2
+    assert len(wire.requests) == 3  # rejected, successful retry, then the next step succeeds on its first try
+    assert "data.bin (att_blob)" in accepted[0]
+    assert (encoded_sibling in accepted[0]) is with_sibling
+    assert encoded_sibling in accepted[1]
+    assert "data.bin (att_report)" not in accepted[1]
+    assert message.files == ([blob, sibling] if with_sibling else [blob])
+    assert messages[1].meta.attempt_rewritten
+    assert not messages[-1].meta.attempt_rewritten
+    if bound:
+        assert [request.headers["x-portkey-config"] for request in wire.requests] == ["A", "A", "B"]
+        assert encoded_blob in accepted[1]
+    else:
+        assert wire.body(1)["input"][0] == wire.body(2)["input"][0]
+
+    await run_loop(agent, [message])
+    assert encoded_blob.encode() in wire.requests[3].content
+    assert len(wire.requests) == 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_files", [1, 2], ids=["one-pdf", "two-pdfs"])
+async def test_codex_short_file_rejection_groups_pdfs_without_stripping_png(
+    shared_codex_runtime: RuntimePaths,
+    bad_files: int,
+) -> None:
+    """Removing just the first bad PDF when there are two would force the backstop to discard an unaffected PNG."""
+    files = [
+        replace(_REPORT, id=f"att_bad_{i}", filename=f"bad-{i}.pdf", content=f"bad PDF {i}".encode())
+        for i in range(bad_files)
+    ]
+    png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+
+    def respond(request: SentRequest) -> httpx.Response:
+        for index, part in enumerate(user_parts(json.loads(request.content))):
+            if part.get("filename", "").startswith("bad-"):
+                param = f"input[0].content[{index}].file_data"
+                return _rejected({"message": f"Invalid file data: '{param}'.", "param": param})
+        return FAMILIES["openai_responses"].reply()
+
+    wire = Wire(respond)
+    provider = pipeline_provider(_dashboard_codex(shared_codex_runtime, wire))
+    request = ModelRequest(
+        messages=[
+            Message(role="user", content=_PROMPT, images=[replace(_PHOTO, content=base64.b64decode(png))], files=files),
+        ],
+        rejected_inline_files={},
+    )
+
+    assert (await complete(provider, request)).content == "ok"
+    assert png in json.dumps(user_parts(wire.body()))
+    assert len(wire.requests) == 2
+    assert not request.rejected_inline_files  # The per-request MIME grouping does not prove every file was invalid.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_param", [True, False], ids=["failed-targeted-retry", "only-prose-path"])
+async def test_codex_broad_retry_does_not_remember_files(shared_codex_runtime: RuntimePaths, has_param: bool) -> None:
+    """A broad retry does not confirm attribution, including when only unstructured prose names the file."""
+    blob = File(id="att_blob", content=b"binary data!", filename="data.bin", mime_type="application/octet-stream")
+    error = {**_RESPONSES_BINARY_FILE, "param": "input[0].content[1].file_data"}
+    reply = FAMILIES["openai_responses"].reply
+    rejected = (
+        [_rejected(error), _rejected(_RESPONSES_SVG_FILE)] if has_param else [_rejected({**error, "param": None})]
+    )
+    wire = Wire(*rejected, reply(), reply())
+    provider = pipeline_provider(_dashboard_codex(shared_codex_runtime, wire))
+    request = ModelRequest(
+        messages=[Message(role="user", content=_PROMPT, files=[blob, _REPORT])],
+        rejected_inline_files={},
+    )
+
+    assert (await complete(provider, request)).content == "ok"
+    assert len(wire.requests) == len(rejected) + 1
+    if has_param:
+        assert sends(wire.body(1), b"%PDF-1.4 report")
+    assert not sends(wire.body(), b"%PDF-1.4 report")
+    assert (await complete(provider, request)).content == "ok"
+    assert sends(wire.body(), b"binary data!")
 
 
 @pytest.mark.asyncio

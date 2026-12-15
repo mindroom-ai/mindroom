@@ -591,6 +591,22 @@ async def test_codex_openrouter_and_payg_probes_and_gateway_guard(
 
 
 @pytest.mark.asyncio
+async def test_dashboard_usage_probes_do_not_retry_transient_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A dashboard probe reports the first read failure for both HTTP usage endpoints."""
+    calls: list[str] = []
+
+    def fail(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        return httpx.Response(503)
+
+    _mock_httpx(monkeypatch, fail)
+    monkeypatch.setattr(provider_probes, "borrow_codex_key", lambda **_kw: ("codex-tok", "acct-42"))
+    assert (await provider_probes.probe_codex(None, FIXED_NOW)).unavailable_reason == "probe_failed"
+    assert (await provider_probes.probe_openrouter("test-key", FIXED_NOW)).unavailable_reason == "probe_failed"
+    assert calls == [_CODEX_USAGE_URL, provider_probes._OPENROUTER_KEY_URL]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("base_url", "should_probe"),
     [

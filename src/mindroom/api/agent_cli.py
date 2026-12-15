@@ -30,6 +30,7 @@ from mindroom.agent_cli.session import (
     CliBashWindowRequiredError,
     CliCallConflictError,
     CliOperationError,
+    CliShuttingDownError,
 )
 from mindroom.agent_cli.shell_contract import AGENT_CLI_WINDOW_HEADER
 from mindroom.api.app_state import ensure_app_state
@@ -97,6 +98,8 @@ async def submit_operation(request: Request) -> Response:
             # The grant can expire during the wait. Hide the receipt without claiming the call never ran.
             return _waited_response(request, result, failure_status=503)
         return _response(result)
+    except CliShuttingDownError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except CliAuthenticationError:
         raise HTTPException(status_code=503 if waits else 401, detail="Agent CLI authority is unavailable") from None
     except (CliCallConflictError, CliBashWindowRequiredError) as exc:
@@ -125,6 +128,8 @@ async def get_call(
             after_progress=after_progress,
             window=request.headers.get(AGENT_CLI_WINDOW_HEADER),
         )
+    except CliShuttingDownError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except (CliAuthenticationError, ValueError):
         raise HTTPException(status_code=401, detail="Agent CLI authority is unavailable") from None
     return _waited_response(request, receipt)

@@ -33,6 +33,7 @@ from mindroom.script_runs.store import (
 )
 
 if TYPE_CHECKING:
+    import asyncio
     from collections.abc import AsyncIterator
 
     from mindroom.agent_cli.session import TurnToolRegistry
@@ -353,6 +354,7 @@ async def serve_script_gateway_listener(
     log_level: str,
     agent_cli_registry: TurnToolRegistry | None,
     workflow_engine: WorkflowEngine | None,
+    stop_event: asyncio.Event | None = None,
 ) -> AsyncIterator[None]:
     """Serve only worker-facing capability routes on `MINDROOM_SCRIPT_GATEWAY_PORT` while the primary API runs.
 
@@ -379,5 +381,6 @@ async def serve_script_gateway_listener(
         log_level=log_level,
         ws="none",
         access_log=True,
+        stop_event=stop_event,
     ):
         yield
