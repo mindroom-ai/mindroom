@@ -62,6 +62,7 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.event_journal.models import RoomMembershipPosition
     from mindroom.event_journal.scheduled_approvals import ScheduledApprovalArmState
     from mindroom.hooks.registry import HookRegistryLifetime
     from mindroom.scheduling.recurring_schedule import RecurringOccurrence
@@ -158,8 +159,7 @@ class ScheduledTaskRuntime:
         self._recoveries[task] = bot
         task.add_done_callback(self._recoveries.pop)
 
-    async def _current_recovery(self, bot: AgentBot, room_id: str, epoch: int | None) -> bool:
-        position = await bot.journal_principal().ingestion_membership_position(room_id)
+    def _current_recovery(self, bot: AgentBot, position: RoomMembershipPosition | None, epoch: int | None) -> bool:
         if not bot.running or not bot.accepting_work or bot in self._fenced or self._stopping:
             return False
         # Only a room positively kept by cleanup can be recovered without a journal position.
@@ -192,8 +192,13 @@ class ScheduledTaskRuntime:
         event_types = (SCHEDULED_SLOT_EVENT_TYPE,) if native_only else SCHEDULED_TASK_EVENT_TYPES
         try:
             with self._tracked(bot):
-                if native_only and not await self._current_recovery(bot, room_id, epoch):
-                    return 0
+                principal = bot.journal_principal() if native_only else None
+                if principal is not None:
+                    position = await principal.ingestion_membership_position(room_id)
+                    if not self._current_recovery(bot, position, epoch):
+                        return 0
+                    if position is not None:
+                        epoch = position.membership_epoch
                 response = await read_filtered_room_state(
                     client,
                     room_id,
@@ -202,7 +207,11 @@ class ScheduledTaskRuntime:
                 if not isinstance(response, nio.RoomGetStateResponse):
                     logger.warning("scheduled_task_room_state_unread", room_id=room_id, error=str(response))
                     return 0
-                if native_only and not await self._current_recovery(bot, room_id, epoch):
+                if principal is not None and not self._current_recovery(
+                    bot,
+                    await principal.ingestion_membership_position(room_id),
+                    epoch,
+                ):
                     return 0
                 restored = await self._restore_tasks(bot, client, room_id, response, event_types)
         except Exception:
@@ -304,7 +313,15 @@ class ScheduledTaskRuntime:
                     async with scheduled_task_state_lock(client, task.room_id, task.task_id):
                         current = await _get_pending_task_record(client, task.room_id, task.task_id, self.runtime_paths)
                         if current == task:
-                            await _save_task_status(client, task, "failed", writers=self)
+                            running = self._runners.get(task.task_id)
+                            owns_generation = (
+                                schedule_address(task.task_id)[0] == SCHEDULED_SLOT_EVENT_TYPE
+                                and running is not None
+                                and not running[1].done()
+                                and (running[0].room_id, running[0].owner) == (task.room_id, owner)
+                            )
+                            if not owns_generation:
+                                await _save_task_status(client, task, "failed", writers=self)
                             return False
                 except Exception:
                     logger.exception("Failed to mark ancient task as failed", task_id=task.task_id)
@@ -628,6 +645,8 @@ class _TaskRunner:
         while True:
             async with self._operation() as (bot, client):
                 ready = await self._delivery_room_ready(bot, client)
+            # Slow revalidation cannot retroactively delay the first immediately ready probe.
+            ready_at = datetime.now(UTC) if expire_unsent and ready and not waited else None
             if await self._runnable_task() != task:
                 return None
             if self.runtime._ready_bot(self.owner) is not bot:
@@ -637,7 +656,7 @@ class _TaskRunner:
             if (
                 expire_unsent
                 and (waited or not ready or delay >= -_MISSED_TASK_MAX_AGE_SECONDS)
-                and (datetime.now(UTC) - when).total_seconds() > _MISSED_TASK_MAX_AGE_SECONDS
+                and ((ready_at or datetime.now(UTC)) - when).total_seconds() > _MISSED_TASK_MAX_AGE_SECONDS
             ):
                 return "expired"
             if ready:

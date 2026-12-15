@@ -17,7 +17,8 @@ from nio.durable import DurableSync
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.matrix import MatrixSyncConfig
 from mindroom.event_journal.models import RoomMembershipPosition
-from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch
+from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch, _validate_ingestion_batch
+from mindroom.scheduling import executor as scheduling_executor
 from mindroom.scheduling import runtime as scheduling_runtime
 from mindroom.scheduling.executor import ScheduledWorkflowOutcome
 from tests.scheduled_task_room_fixtures import (
@@ -33,7 +34,7 @@ from tests.scheduling_helpers import (
 
 if TYPE_CHECKING:
     from pathlib import Path
-    from typing import Literal
+    from typing import Any, Literal
 
     from mindroom.bot import AgentBot
 
@@ -78,29 +79,41 @@ def _serve_retained_rejoin(
     session._transport.request = request
 
 
+async def _leave_before_restart(bot: AgentBot, store: Path, room_id: str, *, replay_leave: bool) -> None:
+    async with owned_schedule_source(bot, store) as previous:
+        previous._transport.request = AsyncMock(return_value=b"{}")
+        assert await previous.change_membership(
+            operation_id=uuid4(),
+            room_id=room_id,
+            previous_membership="leave",
+            previous_epoch=0,
+            current_membership="leave",
+        )
+        leave = await previous.next_batch()
+        assert leave is not None
+        await bot.journal_principal().admit_ingestion_batch(
+            _validate_ingestion_batch(leave, account_id=previous.client.user_id),
+        )
+        if not replay_leave:
+            await previous.ack(leave)
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("replay_leave", [False, True], ids=["acked-leave", "replayed-leave"])
 async def test_retained_rejoin_outside_sliding_discovery_recovers_after_restart(
     native_bot: AgentBot,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    replay_leave: bool,
 ) -> None:
-    """A kept DM must still be subscribed after an unrelated frame and subscription refresh."""
+    """A kept DM must still be subscribed after replay and an unrelated frame."""
     bot = native_bot
     bot._first_sync_done = False
     bot.config.matrix_sync = MatrixSyncConfig(mode="sliding")
     principal = bot.journal_principal()
     kept, other = "!uncached-dm:localhost", "!other:localhost"
     store = tmp_path / "retained-source"
-    async with owned_schedule_source(bot, store) as previous:
-        previous._transport.request = AsyncMock(return_value=b"{}")
-        assert await previous.change_membership(
-            operation_id=uuid4(),
-            room_id=kept,
-            previous_membership="leave",
-            previous_epoch=0,
-            current_membership="leave",
-        )
-        assert await _consume_one_ingestion_batch(previous, principal, account_id=previous.client.user_id) is not None
+    await _leave_before_restart(bot, store, kept, replay_leave=replay_leave)
 
     requests: asyncio.Queue[set[str]] = asyncio.Queue()
     frames: asyncio.Queue[None] = asyncio.Queue()
@@ -122,6 +135,16 @@ async def test_retained_rejoin_outside_sliding_discovery_recovers_after_restart(
             await bot.ensure_rooms()
             assert await wait_for_background_tasks(timeout=1, owner=bot._runtime_view)
             assert not runtime._runners  # A stale leave cannot authorize restoration before sync.
+            if replay_leave:
+                replay = await _consume_one_ingestion_batch(
+                    session,
+                    principal,
+                    account_id=client.user_id,
+                    after_admission=bot._after_ingestion_admission,
+                )
+                assert replay is not None
+                assert not replay.receipt_new
+                assert not bot.first_sync_complete
             sync = asyncio.create_task(bot.sync_forever())
             try:
                 assert await requests.get() == {kept}
@@ -329,6 +352,100 @@ async def test_due_native_reminder_waits_for_sender_state_before_arming_or_sendi
     )
 
 
+@pytest.fixture
+def due_clock(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    """Freeze the scheduler's wall clock independently of its real async polls."""
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = datetime(2026, 4, 20, 9, tzinfo=UTC)
+    monkeypatch.setattr(scheduling_runtime, "datetime", clock)
+    monkeypatch.setattr(scheduling_runtime, "_TASK_STATE_POLL_INTERVAL_SECONDS", 0.001)
+    return clock
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scenario", "probes", "attempts", "status"),
+    [
+        ("ready_before_slow_read", 1, 1, "completed"),
+        ("first_probe_returns_late", 1, 0, "failed"),
+        ("still_waiting", 2, 0, "failed"),
+        ("waited_before_slow_read", 2, 0, "failed"),
+        ("already_overdue_at_entry", 1, 1, "completed"),
+        ("retry_alone", 2, 2, "completed"),
+        ("retry_through_native_scan", 2, 2, "completed"),
+    ],
+)
+async def test_native_one_shot_age_limit(  # noqa: PLR0915 - one shared temporal oracle for the readiness and retry cases
+    native_bot: AgentBot,
+    monkeypatch: pytest.MonkeyPatch,
+    due_clock: Mock,
+    scenario: str,
+    probes: int,
+    attempts: int,
+    status: str,
+) -> None:
+    """The cutoff depends on when readiness succeeds, and a retry is not a cold restore."""
+    bot = native_bot
+    client = bot.client
+    assert client is not None
+    room_id = "!age-limit:localhost"
+    client.rooms[room_id] = nio.MatrixRoom(room_id, client.user_id)
+    clock = due_clock
+    now = clock.now.return_value
+    late = now + timedelta(hours=2)
+    slot = _serve_native_slot(client, room_id, now - timedelta(hours=23))
+    read = client.room_get_state_event
+    retry = scenario.startswith("retry_")
+    waiting, release = asyncio.Event(), asyncio.Event()
+
+    async def room_ready(_room_id: str) -> bool:
+        if probe.await_count == 1 and scenario in {"still_waiting", "waited_before_slow_read"}:
+            return False
+        if retry and probe.await_count == 2:
+            waiting.set()
+            await release.wait()
+        if scenario in {"first_probe_returns_late", "still_waiting"}:
+            clock.now.return_value = late
+        return scenario != "still_waiting"
+
+    async def read_event(room_id: str, event_type: str, state_key: str = "") -> object:
+        result = await read(room_id=room_id, event_type=event_type, state_key=state_key)
+        if event_type == slot["type"] and scenario.endswith("before_slow_read") and probe.await_count == probes:
+            clock.now.return_value = late
+        return result
+
+    probe = AsyncMock(side_effect=room_ready)
+    client.room_get_state_event = AsyncMock(side_effect=read_event)
+    arm, send = AsyncMock(return_value="armed"), AsyncMock(return_value=ScheduledWorkflowOutcome(status="delivered"))
+    send.side_effect = [ScheduledWorkflowOutcome(status="retry"), send.return_value] if retry else None
+    monkeypatch.setattr(bot, "has_initial_room_state", probe)
+    monkeypatch.setattr(scheduling_runtime, "_arm_scheduled_call", arm)
+    monkeypatch.setattr(scheduling_executor, "execute_scheduled_workflow", send)
+    runtime = bot.orchestrator.scheduled_tasks
+    async with asyncio.timeout(3):
+        assert await runtime.restore_room(bot, room_id) == 1
+        runner = runtime._runners[NATIVE_SLOT_ID][1]
+        if scenario == "already_overdue_at_entry":
+            clock.now.return_value = late
+        if retry:
+            await waiting.wait()
+            assert arm.await_count == send.await_count == 1  # The first executor call actually happened.
+            clock.now.return_value = late
+            if scenario == "retry_through_native_scan":
+                runtime.queue_room_recovery(bot, {room_id})
+                assert await wait_for_background_tasks(timeout=1, owner=bot._runtime_view)
+                assert runtime._runners[NATIVE_SLOT_ID][1] is runner
+            release.set()
+        await runner
+
+    assert clock.now.return_value == late
+    assert probe.await_count == probes  # No additional readiness/replan cycle.
+    assert client.room_get_state.await_count == (2 if scenario == "retry_through_native_scan" else 1)
+    client.room_put_state.assert_awaited_once()
+    assert (slot["content"]["status"], arm.await_count, send.await_count) == (status, attempts, attempts)
+    assert [(call.args[0], call.args[6]) for call in send.await_args_list] == [(client, NATIVE_SLOT_ID)] * attempts
+
+
 async def _rejoin_known_encrypted_room(
     session: DurableSync,
     room_id: str,
@@ -441,6 +558,24 @@ async def _exercise_encrypted_rejoin(bot: AgentBot, session: DurableSync, monkey
         await runtime.stop()
 
 
+def _serve_native_slot(
+    client: nio.AsyncClient,
+    room_id: str,
+    execute_at: datetime,
+    *,
+    pre_approved_call: bool = True,
+) -> dict[str, Any]:
+    slot = native_reminder(room_id, client.user_id, execute_at=execute_at, pre_approved_call=pre_approved_call)
+    serve_room_schedule_state(client, room_id, [slot, joined_member()], sender=client.user_id)
+
+    async def write(*, content: dict[str, object], **_kwargs: object) -> nio.RoomPutStateResponse:
+        slot["content"].update(content)
+        return nio.RoomPutStateResponse("$written", room_id)
+
+    client.room_put_state = AsyncMock(side_effect=write)
+    return slot
+
+
 def _serve_due_slot(
     bot: AgentBot,
     room_id: str,
@@ -451,9 +586,7 @@ def _serve_due_slot(
 ) -> None:
     client = bot.client
     assert client is not None
-    slot = native_reminder(room_id, client.user_id, execute_at=execute_at, pre_approved_call=scenario != "edit")
-    serve_room_schedule_state(client, room_id, [slot, joined_member()], sender=client.user_id)
-    client.room_put_state = AsyncMock(return_value=nio.RoomPutStateResponse("$written", room_id))
+    slot = _serve_native_slot(client, room_id, execute_at, pre_approved_call=scenario != "edit")
     session = create_autospec(DurableSync, instance=True)
     session.client = client
     bot._ingestion_session = session

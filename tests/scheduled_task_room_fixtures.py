@@ -96,11 +96,16 @@ async def owned_schedule_source(bot: AgentBot, store_path: Path) -> AsyncIterato
     consumer = await principal.load_or_create_ingestion_consumer(new_generation=uuid4())
     client = nio.AsyncClient("https://localhost", bot.agent_user.user_id, device_id="DEVICE")
     client.restore_login(bot.agent_user.user_id, "DEVICE", "token")
+    sliding = (
+        SlidingSyncConfig(lists={"mindroom": {"ranges": [[0, 99]]}})
+        if bot.config.matrix_sync.mode == "sliding"
+        else None
+    )
     session = open_durable_sync(
         client,
         consumer_id=consumer.generation,
         store_path=store_path,
-        config=DurableSyncConfig(sliding=SlidingSyncConfig() if bot.config.matrix_sync.mode == "sliding" else None),
+        config=DurableSyncConfig(sliding=sliding),
     )
     bot.client, bot._ingestion_session = client, session
     skip_crypto_maintenance(session)

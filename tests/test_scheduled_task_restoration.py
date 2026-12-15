@@ -348,6 +348,34 @@ async def test_setup_between_sliding_capture_and_first_join_admission_recovers_r
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["no_position", "unchanged", "leave", "rejoin"])
+async def test_kept_scan_does_not_restore_across_departure(native_bot: AgentBot, change: str) -> None:
+    """A known join must stay current while the positive kept scan reads its room."""
+    bot = native_bot
+    client = bot.client
+    assert client is not None
+    room_id = "!kept:localhost"
+    principal = bot.journal_principal()
+    if change != "no_position":
+        await admit_room_membership(principal, room_id, "join")
+    snapshot = nio.RoomGetStateResponse([native_reminder(room_id, client.user_id)], room_id)
+
+    async def read(_room_id: str) -> nio.RoomGetStateResponse:
+        if change in {"leave", "rejoin"}:
+            await admit_room_membership(principal, room_id, "leave")
+            if change == "rejoin":
+                await admit_room_membership(principal, room_id, "join")
+        return snapshot
+
+    client.room_get_state = AsyncMock(side_effect=read)
+    runtime = bot.orchestrator.scheduled_tasks
+    runtime.queue_room_recovery(bot, {room_id})
+    assert await wait_for_background_tasks(timeout=2, owner=bot._runtime_view)
+    client.room_get_state.assert_awaited_once_with(room_id)
+    assert list(runtime._runners) == ([NATIVE_SLOT_ID] if change in {"no_position", "unchanged"} else [])
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("interruption", ["shutdown", "new_epoch", "leave_during_read"])
 async def test_reported_join_recovery_is_detached_and_epoch_bound(native_bot: AgentBot, interruption: str) -> None:
     """Admission need not wait on room reads; runtime shutdown cancels them before stopping the bot."""
@@ -382,6 +410,7 @@ async def test_reported_join_recovery_is_detached_and_epoch_bound(native_bot: Ag
                     membership="join",
                     membership_epoch=7,
                 ),
+                receipt_new=True,
             )
             if interruption == "new_epoch":
                 assert await wait_for_background_tasks(timeout=1, owner=bot._runtime_view)

@@ -1733,7 +1733,7 @@ class AgentBot:
     ) -> None:
         """Apply room effects after their source is durable, retrying unfinished effects."""
         if admission.membership is not None:
-            await self._apply_ingestion_membership(admission)
+            await self._apply_ingestion_membership(admission, receipt_new=facts.receipt_new)
         event = admission.event
         if event is None:
             return
@@ -1754,7 +1754,7 @@ class AgentBot:
                 control_user_id=self.matrix_id.full_id,
             )
 
-    async def _apply_ingestion_membership(self, admission: IngestionRecordAdmission) -> None:
+    async def _apply_ingestion_membership(self, admission: IngestionRecordAdmission, *, receipt_new: bool) -> None:
         """Reconcile app state only while this admitted membership is still current."""
         room_id = admission.room_id
         assert room_id is not None
@@ -1780,7 +1780,7 @@ class AgentBot:
                 and (self.first_sync_complete or room_id in self._kept_rooms_pending_sync)
             ):
                 self.orchestrator.scheduled_tasks.queue_room_recovery(self, {room_id}, epoch=position.membership_epoch)
-        if not joined:
+        if not joined and receipt_new:
             self._kept_rooms_pending_sync.discard(room_id)
         if not joined and admission.previous_membership == "join":
             await self._reply_runtime.departed(room_id)
