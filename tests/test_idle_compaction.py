@@ -44,7 +44,11 @@ from mindroom.history import compaction as history_compaction
 from mindroom.history import idle_compaction, native_checkpoint
 from mindroom.history.idle_compaction import idle_compaction_window, resolve_idle_prompt_cache_policy
 from mindroom.history.reply_compactions import ReplyCompactionLifecycle, ReplyCompactions
-from mindroom.history.session_context import create_scope_session_storage, load_scope_session
+from mindroom.history.session_context import (
+    create_scope_session_storage,
+    load_scope_session,
+    scope_session_storage_identity,
+)
 from mindroom.history.storage import (
     append_compaction_chunk,
     latest_summary_row_id,
@@ -644,10 +648,28 @@ async def test_turn_coalesces_and_worker_sleeps_to_the_warm_deadline(idle_compac
         await case.service.stop()
 
 
+def _configure_idle_budget(case: _Environment, case_kind: str) -> None:
+    pricing = ModelPricing(input=1, output=1)
+    case.config.models["default"].pricing = pricing
+    cold_route = case_kind in {"fallback", "per-user-fallback", "no-caps"}
+    if cold_route:
+        case.config.models["cold"] = ModelConfig(provider="openai", id="cold", pricing=pricing)
+        case.config.agents["agent"].model = "cold"
+    case.config.budgets = BudgetsConfig(
+        fallback_model="default" if cold_route else "summary",
+        monthly_limit_usd=None if case_kind in {"per-user-fallback", "no-caps"} else 1,
+    )
+    spender = _REQUESTER if cold_route or case_kind == "over-cap" else _FIXED_REPLY_REQUESTER
+    monitor = budget_monitor_with_spend(case.paths, {} if case_kind == "private" else {spender: 2})
+    if case_kind == "per-user-fallback":
+        monitor.caps.set(_REQUESTER, 1, updated_by="test", now=monitor.clock())
+    case.service.budget_monitor = monitor
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "case_kind",
-    ["under-cap", "over-cap", "unattributed", "fallback", "team", "private"],
+    ["under-cap", "over-cap", "unattributed", "fallback", "per-user-fallback", "no-caps", "team", "private"],
 )
 async def test_idle_worker_compacts_a_frame_from_reply_preparation(
     idle_compaction_env: _Environment,
@@ -655,7 +677,7 @@ async def test_idle_worker_compacts_a_frame_from_reply_preparation(
     monkeypatch: pytest.MonkeyPatch,
     case_kind: str,
 ) -> None:
-    """A fixed reply requeues the warm frame without changing the stored answer's budget or ledger owner."""
+    """A fixed reply requeues the stored answer's frame, but no store is probed when no budget can make it eligible."""
     case = idle_compaction_env
     if conversation_database.backend == "postgres":
         assert conversation_database.database_url is not None
@@ -676,18 +698,7 @@ async def test_idle_worker_compacts_a_frame_from_reply_preparation(
     elif case_kind == "private":
         case.config.agents["agent"].private = AgentPrivateConfig(per="user")
         identity = case.bot.build_execution_identity(target=_TARGET, user_id=_REQUESTER)
-    case.config.models["default"].pricing = ModelPricing(input=1, output=1)
-    case.config.budgets = BudgetsConfig(fallback_model="summary", monthly_limit_usd=1)
-    over_cap = _REQUESTER if case_kind in {"over-cap", "fallback"} else _FIXED_REPLY_REQUESTER
-    if case_kind == "fallback":
-        case.config.models["cold"] = ModelConfig(
-            provider="synthetic",
-            id="cold",
-            pricing=ModelPricing(input=1, output=1),
-        )
-        case.config.agents["agent"].model = "cold"
-        case.config.budgets.fallback_model = "default"
-    case.service.budget_monitor = budget_monitor_with_spend(case.paths, {} if case_kind == "private" else {over_cap: 2})
+    _configure_idle_budget(case, case_kind)
     monkeypatch.setattr("mindroom.session_storage.store.time", lambda: _T0)
     await prepare_history_for_run_for_test(
         agent_name=scope.scope_id,
@@ -712,12 +723,18 @@ async def test_idle_worker_compacts_a_frame_from_reply_preparation(
 
     reply = summary_turn("Short summary", usage=usage(input_tokens=2500, output_tokens=15, cache_read_tokens=2400))
     case.model.turns[:] = [summary_steps(reply)]
+    probe = Mock(wraps=scope_session_storage_identity)
+    load = Mock(wraps=load_scope_session)
+    monkeypatch.setattr(idle_compaction_runtime, "scope_session_storage_identity", probe)
+    monkeypatch.setattr(idle_compaction_runtime, "load_scope_session", load)
     case.service.note_turn_finished(scope.scope_id, _TARGET, _REQUESTER)
     case.service.note_turn_finished(scope.scope_id, _TARGET, _FIXED_REPLY_REQUESTER)
     case.now += 204
     await case.due()
 
-    eligible = case_kind != "over-cap"
+    if case_kind == "no-caps":
+        assert (probe.call_count, load.call_count) == (0, 0)
+    eligible = case_kind not in {"over-cap", "no-caps"}
     assert len(case.model.requests) == int(eligible)
     assert (_stored(context.storage).summary is not None) is eligible
     assert not case.xml.requests

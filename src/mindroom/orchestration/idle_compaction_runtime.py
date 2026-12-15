@@ -212,12 +212,19 @@ class IdleCompactionService:
             else requested
         )
         policy = resolve_idle_prompt_cache_policy(config, model_name)
-        # A shared scope's budgeted fallback could be warm even if its requested route cannot be.
+        # A shared scope's fallback could be warm even if its requested route cannot be.
+        # Without a monitor, only a zero default cap can trigger fallback.
         budgets = config.budgets
         if not idle_policy_eligible(policy, idle.idle_seconds) and (
             private
             or budgets is None
-            or (self.budget_monitor is None and budgets.monthly_limit_usd != 0)
+            or (
+                budgets.monthly_limit_usd != 0
+                and (
+                    self.budget_monitor is None
+                    or (budgets.monthly_limit_usd is None and not self.budget_monitor.caps.entries())
+                )
+            )
             or not is_priced_model(config, requested)
             or not idle_policy_eligible(
                 resolve_idle_prompt_cache_policy(config, budgets.fallback_model),
