@@ -11,6 +11,7 @@ from mindroom.mcp.registry import cached_mcp_function_names
 from mindroom.script_runs.models import ScriptToolGrant
 from mindroom.tool_system.agent_tools import offered_without_room, resolve_agent_tools, turn_keeps_room_tools
 from mindroom.tool_system.placement import tool_placement
+from mindroom.tool_system.runtime_context import DetachedToolRuntime
 from mindroom.tool_system.tool_access import ToolKey, exact_function_key
 from mindroom.tool_system.toolkits import adapt_toolkit, toolkit_function
 
@@ -146,7 +147,12 @@ def resolve_workflow_function_key(
         metadata = agent_tools.tools.entries[toolkit]
         names = metadata.function_names or None if toolkit not in {"apify", "composio"} else None
         if metadata.mcp_server_id is not None:
-            target = replace(context, config=agent_tools.config).worker_target()
+            target = None
+            if metadata.auth_provider is not None:
+                runtime = context
+                if not isinstance(context, DetachedToolRuntime):
+                    runtime = replace(context, config=agent_tools.config)
+                target = runtime.worker_target()
             names = cached_mcp_function_names(metadata, worker_target=target)
         if names is None or name in names:
             candidates.append(None if names is None else ToolKey(toolkit, name))

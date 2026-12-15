@@ -10,20 +10,30 @@ import pytest
 
 import mindroom.tool_system.plugins as plugins_module
 import mindroom.tools  # noqa: F401
+from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.approval.tool_approval import evaluate_tool_approval, tool_may_require_approval
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
+from mindroom.mcp.config import MCPServerConfig
+from mindroom.mcp.manager import MCPServerManager
+from mindroom.mcp.toolkit import mcp_server_manager_scope
+from mindroom.mcp.types import MCPDiscoveredTool, MCPServerCatalog
 from mindroom.message_target import MessageTarget
 from mindroom.script_runs.models import ScriptToolGrant
 from mindroom.script_runs.policy import (
     resolve_current_script_tool,
     resolve_script_launch_grants,
     resolve_script_launch_toolkit_names,
+    resolve_workflow_function_key,
 )
 from mindroom.tool_system import toolkit_builder, toolkits
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.automation_approval import build_automation_approval_config
+from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.runtime_context import DetachedRequesterContext, DetachedToolRuntime
+from mindroom.tool_system.tool_access import ToolKey
+from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
@@ -95,6 +105,58 @@ def test_launch_grants_resolve_defaults_implied_tools_and_function_filter(tmp_pa
         ScriptToolGrant("attachments", "attachment"),
     )
     assert all(grant.toolkit_name != "workflow" for grant in grants)
+
+
+@pytest.mark.asyncio
+async def test_detached_oauth_mcp_workflow_uses_requester_cached_catalog(tmp_path: Path) -> None:
+    """Resolve a published OAuth name with the detached invocation's worker target."""
+    paths = test_runtime_paths(tmp_path)
+    config = bind_runtime_paths(
+        Config(
+            agents={"general": AgentConfig(display_name="General", tools=["mcp_echo"], worker_scope="user")},
+            defaults=DefaultsConfig(tools=[]),
+            models={"default": ModelConfig(provider="openai", id="test-model")},
+            mcp_servers={
+                "echo": MCPServerConfig(
+                    transport="streamable-http",
+                    url="https://catalog.example.test/mcp",
+                    auth={"type": "oauth"},
+                ),
+            },
+        ),
+        paths,
+    )
+    requester = "@alice:localhost"
+    authority = DetachedRequesterContext(
+        requester,
+        config,
+        paths,
+        AgentReplyMembershipIndex(),
+        lambda: config,
+        None,
+        plugins=config_plugins(config, paths),
+    )
+    identity = ToolExecutionIdentity("headless", "general", requester, None, None, None, "headless:" + "1" * 32)
+    context = DetachedToolRuntime(authority, identity)
+    manager = MCPServerManager(paths)
+    await manager.sync_servers(config, discover=False)
+    state = manager._states["echo"]
+    provider_id = state.oauth_provider_id
+    assert provider_id is not None
+    key = manager._scope_session_key(state, context.worker_target(), provider_id=provider_id)
+    catalog = MCPServerCatalog(
+        server_id="echo",
+        tool_name="mcp_echo",
+        tool_prefix="echo",
+        tools=(MCPDiscoveredTool("echo", "echo_echo", "Echo text", {"type": "object"}, None),),
+        instructions=None,
+        catalog_hash="catalog",
+    )
+    with mcp_server_manager_scope(manager):
+        assert resolve_workflow_function_key(context, "echo_echo", persona_tools=None) is None
+        manager._scoped_states[key] = replace(state, catalog=catalog)
+        resolved = resolve_workflow_function_key(context, "echo_echo", persona_tools=None)
+        assert resolved == ToolKey("mcp_echo", "echo_echo")
 
 
 def echo(text: str) -> str:
