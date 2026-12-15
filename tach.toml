@@ -483,6 +483,7 @@ expose = [
 [[modules]]
 path = "mindroom.agent_cli.turn"
 depends_on = [
+    "mindroom.config.tool_aliases",
     "mindroom.tool_system.runtime_context",
     "mindroom.agent_cli.approval",
     "mindroom.agent_cli.delegation",
@@ -1173,6 +1174,7 @@ visibility = [
 [[modules]]
 path = "mindroom.agents"
 depends_on = [
+    "mindroom.mcp.registry",
     "mindroom.goal_mode",
     "mindroom.tool_system.owner_tools",
     "mindroom.ai_policy",
@@ -4544,6 +4546,7 @@ expose = [
 [[modules]]
 path = "mindroom.workflow_runs.nodes"
 depends_on = [
+    "mindroom.script_runs.policy",
     "mindroom.background_tasks",
     "mindroom.delegation.state",
     "mindroom.tool_jobs.resources",
@@ -10364,6 +10367,7 @@ expose = [
     "ToolKey",
     "UnknownToolError",
     "bm25_corpus_stats",
+    "exact_function_key",
     "bm25_query_groups",
     "bm25_term_score",
     "search_tool_metadata",
@@ -13015,7 +13019,7 @@ visibility = ["mindroom.api.openai_compat", "mindroom.knowledge_graph.clients", 
 [[interfaces]]
 from = ["mindroom.tool_system.runtime_context"]
 expose = ["DetachedToolRuntime"]
-visibility = ["mindroom._headless_workflow", "mindroom.agent_cli.minimal_agent", "mindroom.agent_cli.response_owner", "mindroom.approval.tool_owners", "mindroom.custom_tools.code_mode", "mindroom.custom_tools.workflow", "mindroom.headless", "mindroom.script_runs.broker", "mindroom.tool_system.agent_tool_calls", "mindroom.workflow_runs.agent_nodes"]
+visibility = ["mindroom._headless_workflow", "mindroom.agent_cli.minimal_agent", "mindroom.agent_cli.response_owner", "mindroom.approval.tool_owners", "mindroom.custom_tools.code_mode", "mindroom.custom_tools.workflow", "mindroom.headless", "mindroom.script_runs.broker", "mindroom.script_runs.policy", "mindroom.tool_system.agent_tool_calls", "mindroom.workflow_runs.agent_nodes"]
 
 [[interfaces]]
 from = ["mindroom.tool_system.runtime_context"]
@@ -21959,10 +21963,15 @@ depends_on = [
 [[modules]]
 path = "mindroom.script_runs.policy"
 depends_on = [
+    "mindroom.delegation.personas",
+    "mindroom.delegation.state",
+    "mindroom.mcp.registry",
+    "mindroom.tool_system.tool_access",
     "mindroom.runtime_resolution",
     "mindroom.script_runs.models",
     "mindroom.tool_system.agent_tools",
     "mindroom.tool_system.placement",
+    "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.toolkit_builder",
     "mindroom.tool_system.toolkits",
 ]

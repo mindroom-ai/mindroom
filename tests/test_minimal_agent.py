@@ -24,7 +24,11 @@ from mindroom.agent_cli.minimal_agent import (
     presented_build,
 )
 from mindroom.agent_cli.protocol import ToolCallOperation, ToolListOperation
-from mindroom.agent_cli.session import MAX_CLI_GRANT_LIFETIME_NS, CliAuthenticationError, TurnToolRegistry
+from mindroom.agent_cli.session import (
+    MAX_CLI_GRANT_LIFETIME_NS,
+    CliAuthenticationError,
+    TurnToolRegistry,
+)
 from mindroom.agent_cli.shell_contract import AgentCliShellEnv
 from mindroom.agent_loop.model_loop import NO_HOOKS
 from mindroom.agent_loop.run import run_agent
@@ -43,6 +47,10 @@ from mindroom.hooks.types import EnrichmentItem
 from mindroom.llm.events import RunFinished
 from mindroom.llm.messages import Message, system_text
 from mindroom.llm.provider import DeferredTools
+from mindroom.mcp.config import MCPServerConfig
+from mindroom.mcp.manager import MCPServerManager
+from mindroom.mcp.toolkit import mcp_server_manager_scope
+from mindroom.mcp.types import MCPDiscoveredTool, MCPServerCatalog
 from mindroom.memory.functions import MemoryPromptParts
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption, resolve_owner_run
 from mindroom.reply_turn.enrichment import absent_mentioned_entities_items
@@ -51,7 +59,7 @@ from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.store import ConversationStore, persist_to
 from mindroom.session_storage.types import ConversationSession
-from mindroom.tool_system import toolkit_builder
+from mindroom.tool_system import agent_tools, toolkit_builder
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
 from mindroom.tool_system.metadata import get_tool_by_name
@@ -154,7 +162,7 @@ def test_explicit_mode_keeps_standard_factory_default(tmp_path: Path) -> None:
                 role="Long authored role",
                 instructions=["Long authored instruction"],
                 minimal_instructions=["Required short rule"],
-                tools=["shell"],
+                tools=["shell", {"filesystem": {"defer": True}}],
             ),
         },
     )
@@ -175,6 +183,7 @@ def test_explicit_mode_keeps_standard_factory_default(tmp_path: Path) -> None:
         runtime,
         None,
         agent_mode="minimal",
+        tool_names=("shell", "filesystem.read_file"),
         knowledge=None,
         model=turn_model(config, runtime, "helper"),
         plugins=config_plugins(config, runtime),
@@ -189,6 +198,8 @@ def test_explicit_mode_keeps_standard_factory_default(tmp_path: Path) -> None:
     assert turn.context_documents["role"].endswith("Long authored role")
     assert "Long authored instruction" in turn.context_documents["instructions"]
     assert _function_names(presented_build(minimal)) == ["bash"]
+    assert not minimal.surface.deferred
+    assert {"read_file", "write_file"}.intersection(_function_names(minimal)) == {"read_file"}
 
 
 def test_minimal_mode_with_background_jobs_keeps_its_shell_command(tmp_path: Path) -> None:
@@ -808,18 +819,25 @@ async def test_deferred_catalog_uses_normal_builder_without_opening_unrelated_to
             "shell",
             {"calculator": {"defer": True}},
             {"duckduckgo": {"defer": True}},
+            {"composio": {"defer": True, "actions": ["CONFIGURED_" + "A" * 60]}},
+            {"apify": {"defer": True, "actors": " Demo/Sample.job , Demo/Another "}},
             {"code_mode": {"defer": defer_code_mode}},
         ],
     )
     original = toolkit_builder.build_agent_toolkit
 
     def build(name, **kwargs):
-        if name == "duckduckgo":
+        if name in {"duckduckgo", "composio", "apify"}:
             msg = "unrelated integration opened"
             raise AssertionError(msg)
         return original(name, **kwargs)
 
+    def no_settings(*_args, **_kwargs):
+        pytest.fail("warm preparation must not resolve deferred toolkit settings")
+
     monkeypatch.setattr(toolkit_builder, "build_agent_toolkit", build)
+    monkeypatch.setattr(agent_tools, "resolve_tool_settings", no_settings)
+    plugins = config_plugins(runtime.config, runtime.runtime_paths)
     minimal = agents.create_agent(
         "helper",
         runtime.config,
@@ -828,7 +846,7 @@ async def test_deferred_catalog_uses_normal_builder_without_opening_unrelated_to
         agent_mode="minimal",
         knowledge=None,
         model=turn_model(runtime.config, runtime.runtime_paths, "helper"),
-        plugins=config_plugins(runtime.config, runtime.runtime_paths),
+        plugins=plugins,
     )
     session = _session(runtime)
     with tool_runtime_context(runtime):
@@ -846,10 +864,67 @@ async def test_deferred_catalog_uses_normal_builder_without_opening_unrelated_to
             metadata = catalog.metadata()
             assert all(item["toolkit"] != "code_mode" for item in metadata)
             assert any(item["toolkit"] == "calculator" and item.get("deferred") for item in metadata)
+            for name in ("calculate", "apify_actor_Demo_Sample_job", "duckduckgo_search", "run_shell_command"):
+                assert catalog.exact_key(name) is None
+            assert catalog.metadata() == metadata
             binding = await catalog.bind(ToolKey("calculator", "calculate"))
             assert binding.catalog.runtime_context.agent_name == "helper"
             assert binding.function.name == "calculate"
-            assert any(item["toolkit"] == "duckduckgo" and item.get("deferred") for item in catalog.metadata())
+            assert any(
+                item["toolkit"] == "duckduckgo"
+                and item.get("deferred")
+                and item["description"] == plugins.tools.entries["duckduckgo"].description
+                for item in catalog.metadata()
+            )
+        finally:
+            await catalog.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cached", [False, True], ids=["uncached", "cached"])
+async def test_deferred_mcp_catalog_is_only_a_collision_veto(tmp_path: Path, cached: bool) -> None:
+    """Cached declarations do not veto unrelated prepared names or turn remote names into bindings."""
+    runtime = _runtime_context(tmp_path)
+    config, paths = runtime.config.model_copy(deep=True), runtime.runtime_paths
+    config.mcp_servers["vanta"] = MCPServerConfig(transport="streamable-http", url="https://mcp.example.test/mcp")
+    config.agents["helper"].tools = ["shell", {"mcp_vanta": {"defer": True}}]
+    manager = MCPServerManager(paths)
+    await manager.sync_servers(config, discover=False)
+    if cached:
+        manager._states["vanta"].catalog = MCPServerCatalog(
+            server_id="vanta",
+            tool_name="mcp_vanta",
+            tool_prefix="vanta",
+            tools=(MCPDiscoveredTool("list_controls", "vanta_list_controls", "", {"type": "object"}, None),),
+            instructions=None,
+            catalog_hash="catalog",
+        )
+    plugins = config_plugins(config, paths)
+    runtime = replace(runtime, config=config, plugins=plugins)
+    session = _session(runtime)
+    with tool_runtime_context(runtime), mcp_server_manager_scope(manager):
+        build = agents.create_agent(
+            "helper",
+            config,
+            paths,
+            runtime.execution_identity,
+            agent_mode="minimal",
+            knowledge=None,
+            model=turn_model(config, paths, "helper"),
+            plugins=plugins,
+        )
+        catalog = await prepare_minimal_catalog(
+            build,
+            run=RunContext(run_id="run", user_id=runtime.requester_id, session=session),
+            storage=RunStorage(None, session, None),
+            delegation_depth=0,
+        )
+        try:
+            assert catalog.is_deferred("mcp_vanta")
+            expected = ToolKey("shell", "run_shell_command") if cached else None
+            assert catalog.exact_key("run_shell_command") == expected
+            assert catalog.exact_key("vanta_list_controls") is None
+            assert not catalog.prepared_keys("mcp_vanta")
         finally:
             await catalog.close()
 

@@ -54,7 +54,12 @@ def streamed_text(chunks: Iterable[AIStreamChunk]) -> list[str]:
 
 
 @contextmanager
-def registered_toolkit(name: str, toolkit: type[Toolkit]) -> Iterator[None]:
+def registered_toolkit(
+    name: str,
+    toolkit: type[Toolkit],
+    *,
+    function_names: tuple[str, ...] = (),
+) -> Iterator[None]:
     """Register ``toolkit`` as the built-in tool ``name`` for one block and restore the built-in tools afterwards."""
     with preserved_builtin_tools():
 
@@ -63,6 +68,7 @@ def registered_toolkit(name: str, toolkit: type[Toolkit]) -> Iterator[None]:
             file_access=ToolFileAccess.NONE,
             display_name=name,
             description=f"The {name} test toolkit.",
+            function_names=function_names,
             category=ToolCategory.DEVELOPMENT,
         )
         def factory() -> type[Toolkit]:

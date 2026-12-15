@@ -642,7 +642,8 @@ rows = describe_tool('data')
 assert [row['name'] for row in rows] == ['read', 'total']
 assert rows[0].get('instructions', []) == {expected!r}
 assert 'instructions' not in rows[1]
-assert describe_tool('data.total').get('instructions', []) == {expected!r}
+for selector in ('data.total', 'total'):
+    assert describe_tool(selector).get('instructions', []) == {expected!r}
 len(rows)
 """,
         authority,
@@ -939,6 +940,7 @@ async def test_discovery_and_dispatch_share_the_filtered_surface(authority: Deta
             replace(function, name=name, **flags)
             for name, flags in [
                 ("gated", {"registered_toolkit": "gated", "gate": ToolGate.CONFIRM}),
+                ("native_direct", {"registered_toolkit": "hidden_lab", "direct_only": True}),
                 ("steer_subagent", {"registered_toolkit": "delegate"}),
                 ("control", {"registered_toolkit": "control", "may_stop_run": True}),
                 ("native_only", {"bind_run": _registered(authority).functions[0].bind_run}),
@@ -988,6 +990,7 @@ for qualified in {keys!r}:
     refusal(lambda: describe_tool(owner, name), 'describe offered a hidden tool')
     refusal(lambda: describe_tool(qualified), 'qualified describe offered a hidden tool')
     error = refusal(lambda: tool(qualified), 'a hidden tool ran')
+    assert refusal(lambda: tool(name), 'bare hidden tool ran') == refusal(lambda: tool('unknown'), 'unknown ran')
     if owner == 'desktop':
         assert error == "This tool is not available to Code Mode in this run; available functions in 'desktop': desktop_read."
 'filtered'
@@ -1001,9 +1004,9 @@ for qualified in {keys!r}:
         adapt_toolkit(JobTools(authority.runtime_paths)),
     )
     assert "Result: filtered" in result
-    assert f"{len(keys) + 3} attempted" in result
+    assert f"{3 * len(keys) + 3} attempted" in result
     footer = result.splitlines()[-1]
-    assert f"unavailable failed x{len(keys)}" in footer
+    assert f"unavailable failed x{3 * len(keys)}" in footer
     assert not any(key in footer for key in keys)
 
 
@@ -1233,12 +1236,36 @@ async def test_describe_tool_compact_schemas_are_display_only(authority: Detache
 
 
 @pytest.mark.asyncio
-async def test_unqualified_tool_call_explains_both_call_forms(authority: DetachedRequesterContext) -> None:
-    """A single function name without its toolkit is counted as an invalid call."""
-    result = await _script_result("tool('total')", authority, _data(), error=True)
-    assert "Use tool(toolkit, function, **kwargs) or tool('toolkit.function', **kwargs)." in result
-    assert "1 attempted" in result
-    assert "invalid failed x1" in result
+async def test_exact_function_names_work_in_calls_and_batch(authority: DetachedRequesterContext) -> None:
+    """Single and mixed batch selectors dispatch exact names with the original tool keyword arguments."""
+
+    def sample(*, toolkit: str, function: str, name: str) -> str:
+        return f"{toolkit}/{function}/{name}"
+
+    lab = adapt_toolkit(Toolkit(name="lab", tools=[sample]), key="lab")
+    data = _data()
+    mixed = replace(data, functions=(replace(data.functions[0], name="data"), data.functions[1]))
+    result = await _script_result(
+        f"""{_REFUSAL}
+assert tool('sample', toolkit='a', function='b', name='c') == 'a/b/c'
+assert tool('data', toolkit='a', function='b')['labels'] == ['a', 'b']
+assert describe_tool('sample')['name'] == 'sample'
+assert [row['name'] for row in describe_tool('data')] == ['data', 'total']
+assert describe_tool('lab.sample') == describe_tool('lab', 'sample') == describe_tool('sample')
+unknown = refusal(lambda: tool('missing'), 'missing function ran')
+assert refusal(lambda: tool('lab'), 'toolkit shorthand ran') == unknown
+calls = batch([('total', {{'scores': [2, 3]}}), ('lab.sample', {{'toolkit': 'd', 'function': 'e', 'name': 'f'}}),
+               ('lab', 'total', {{'scores': [7]}}), ('.total', {{}}), ('data', 'total', {{'scores': [4]}})])
+assert [item['ok'] for item in calls] == [True, True, False, False, True]
+assert [item['result'] for item in calls if item['ok']] == [5, 'd/e/f', 4]
+'exact'
+""",
+        authority,
+        lab,
+        mixed,
+    )
+    assert "Result: exact" in result
+    assert "lab.sample ok x2" in result.splitlines()[-1]
 
 
 @pytest.mark.asyncio
@@ -1317,6 +1344,7 @@ async def test_batch_is_concurrent_ordered_and_reports_partial_failure(authority
         """\
 rows = batch([('data','fetch',{'value': 2}), ('data','fetch',{'value': 1}), ('invalid',), ('data', 'opaque', {})])
 print(rows[3]['error'])
+print(batch([('opaque', {})])[0]['error'])
 (rows[0]['result'], rows[1]['ok'], rows[2]['ok'], rows[3]['ok'])
 """,
         authority,
@@ -1326,6 +1354,8 @@ print(rows[3]['error'])
     assert "Result: (2, False, False, False)" in result
     assert "data.fetch failed" in result
     assert "data.opaque returned data Code Mode cannot use" in result
+    assert "Tool opaque returned data Code Mode cannot use" in result
+    assert "data.opaque failed x1" in result.splitlines()[-1]
     assert "invalid failed x1" in result.splitlines()[-1]
     assert "private arguments" not in result
 
@@ -1432,7 +1462,8 @@ async def test_guest_failure_details_surface_actionable_errors_and_refusals(
         authority,
         adapt_toolkit(Toolkit(name="data", tools=[fail]), key="data"),
     )
-    assert f"Result: {expected or 'Tool data.fail failed or rejected its arguments'}" in result
+    fallback = "Tool data.fail failed or rejected its arguments; check the tool's schema and availability."
+    assert f"Result: {expected or fallback}" in result
     assert "secret" not in result
     if mcp_error:
         assert "Input schema of 'fail':" in result
@@ -2494,6 +2525,54 @@ async def test_guest_host_failures_log_only_safe_breadcrumbs(
     if stage == "reply":
         breadcrumb["helper"] = "describe_tool"
     assert [log for log in logs if log["event"] == event] == [breadcrumb]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("where", "error_type"),
+    [("bind", ValueError), ("authorize", ValueError), ("authorize", PermissionError)],
+)
+async def test_bare_tool_host_failures_hide_the_owner(
+    authority: DetachedRequesterContext,
+    monkeypatch: pytest.MonkeyPatch,
+    where: str,
+    error_type: type[Exception],
+) -> None:
+    """An inferred toolkit is not a diagnostic when the call fails to bind or authorize."""
+    fault = AsyncMock(side_effect=error_type("private host payload"))
+    if where == "bind":
+        monkeypatch.setattr(PreparedAgentToolCatalog, "bind", fault)
+    else:
+        monkeypatch.setattr(code_mode, "authorize_prepared_tool_call", fault)
+    result = await _script_result("tool('total', scores=[2, 3])", authority, _data(), error=True)
+    assert "This tool is not available to Code Mode in this run." in result
+    assert "data.total" not in result
+    assert "private host payload" not in result
+
+
+@pytest.mark.asyncio
+async def test_bare_completed_failure_without_safe_detail_does_not_claim_unavailability(
+    authority: DetachedRequesterContext,
+) -> None:
+    """Both helpers distinguish an authorized failure from a missing or denied function."""
+    effects: list[str] = []
+
+    def catalogue(*, subject: str) -> str:
+        effects.append(subject)
+        msg = "private host payload"
+        raise RuntimeError(msg)
+
+    result = await _script_result(
+        f"{_REFUSAL}\nprint(refusal(lambda: tool('catalogue', subject='map'), 'tool did not raise'))\n"
+        "batch([('catalogue', {'subject': 'chart'})])",
+        authority,
+        adapt_toolkit(Toolkit(name="observatory", tools=[catalogue]), key="observatory"),
+    )
+    assert effects == ["map", "chart"]
+    assert result.count("Tool failed or rejected its arguments; check the tool's schema.") == 2
+    assert "not available" not in result
+    assert "observatory" not in result
+    assert "private host payload" not in result
 
 
 @pytest.mark.asyncio

@@ -581,7 +581,7 @@ calculate("is_prime", 97)
 
 ## [`code_mode`]
 
-Add `code_mode` to an agent's `tools` to call its other authorized tools from one Python snippet.
+Add `code_mode` to an agent's `tools` to call its other authorized tools by exact function name or toolkit-qualified name from one Python snippet.
 No `shell` toolkit is needed.
 See [Shell-Free Code Mode](https://docs.mindroom.chat/tools/code-mode/#shell-free-code-mode-code_mode) for callable tools, examples, limits, and state across calls.
 

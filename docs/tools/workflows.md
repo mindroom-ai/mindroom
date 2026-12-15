@@ -161,7 +161,9 @@ def main(args):
   Redirect stderr in the command (`2>/tmp/err.log` or `2>/dev/null`) when you need clean stdout on success.
   Pass `workdir` to change the command's starting directory without changing the workspace.
   The default inline limit is 50 KiB per stream (stdout and stderr separately); redirect to a file and read it for more.
-- `tool("kit.fn", **arguments)` calls another tool of the agent and returns its result; `tool("kit", "fn", **arguments)` is equivalent.
+- `tool("fn", **arguments)` calls an unambiguous exact function of the agent and returns its result; qualify it as `tool("kit.fn", **arguments)` or `tool("kit", "fn", **arguments)` when needed.
+  Bare names use static tool declarations and published MCP catalogs.
+  Qualify calls to Apify, Composio, uncached MCP servers, and plugins without declared function names; these can also make an unrelated bare name ambiguous.
   Name the toolkit as it is registered: another name of it, such as `file` for `filesystem`, is refused as a tool the run does not have.
   `tool("delegate", "run_subagent", ...)` and `tool("workflow", "workflow_write", action="start", ...)` start an agent and a run; see [Runs Inside Runs](#runs-inside-runs).
 - `foreach(items, fn)`, `parallel(fn1, fn2)`, and `parallel([fn1, fn2])` run calls in parallel; see [Fan-Out](#fan-out).

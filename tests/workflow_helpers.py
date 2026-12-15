@@ -297,9 +297,10 @@ _SETTLED_STATES = frozenset({"completed", "failed", "cancelled", "indeterminate"
 _CALL_RETURNED: ContextVar[asyncio.Event | None] = ContextVar("workflow_call_returned", default=None)
 
 
-def tool_args(toolkit: str, function: str, **arguments: object) -> dict[str, object]:
+def tool_args(toolkit: str | None, function: str, **arguments: object) -> dict[str, object]:
     """Return the arguments of a `tool` node, as the SDK's `tool()` sends them."""
-    return {"toolkit": toolkit, "function": function, "arguments": arguments}
+    request = {"function": function, "arguments": arguments}
+    return request if toolkit is None else {"toolkit": toolkit} | request
 
 
 class NodeFailed(Exception):  # noqa: N818 - named as the plan's tests name it.
@@ -1282,7 +1283,11 @@ def workflow_stack(
 ) -> Iterator[WorkflowStack]:
     """Build the engine harness with its `counter` toolkit registered for the block."""
     counting_tool = CountingTool(tmp_path / "counter.txt")
-    with registered_toolkit("counter", counting_tool.toolkit()):
+    with registered_toolkit(
+        "counter",
+        counting_tool.toolkit(),
+        function_names=("append", "fail", "fail_once", "text", "count", "answer"),
+    ):
         stack = stack_type(tmp_path, counting_tool, **owner_options)
         try:
             yield stack

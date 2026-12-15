@@ -53,6 +53,7 @@ from mindroom.agent_cli.session import (
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION, bound_agent_cli_shell_env
 from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.cancellation import current_task_is_process_shutdown, request_task_cancel, task_is_process_shutdown
+from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.llm.events import ReportedCall, ToolCallOrigin, ToolCompleted, ToolStarted
 from mindroom.response_turn import PausedAttempt
 from mindroom.tool_jobs.resources import defer_execution_cleanup
@@ -62,6 +63,7 @@ from mindroom.tool_system.agent_tool_calls import (
     AgentToolCallStep,
     AgentToolCallWaiting,
     AmbiguousToolkitError,
+    UnknownToolkitError,
     execute_agent_shell_call,
     execute_agent_tool_call,
     structured_result_preview,
@@ -1113,19 +1115,52 @@ class LiveTurnTools(TurnToolBridge):
             result["returns"] = function.returns
         return result
 
-    async def _describe_toolkit(self, toolkit: str, *, require_single: bool) -> dict[str, object]:
-        self._check_dispatch()
+    async def _describe_toolkit(  # noqa: C901, PLR0912 - selector precedence stays in one place
+        self,
+        name: str,
+        *,
+        require_single: bool,
+    ) -> dict[str, object]:
+        toolkit = canonical_tool_name(name)
         keys = self.catalog.prepared_keys(toolkit)
-        if not keys:
-            try:
-                # A deferred toolkit has no exact keys to authorize until it materializes.
-                return await self._describe_function(toolkit)
-            except AmbiguousToolkitError as exc:
-                keys = exc.keys
+        unbound = not keys and self.catalog.knows_toolkit(toolkit)
+        if (
+            require_single
+            and (len(keys) == 1 or unbound)
+            and self.catalog.has_competing_function(
+                name,
+                exclude_toolkit=toolkit,
+            )
+        ):
+            raise PermissionError
+        single = None
         if len(keys) == 1:
-            return await self._describe_function(keys[0])
-        if require_single:
-            raise AmbiguousToolkitError(toolkit, keys)
+            single = await self._describe_function(keys[0])
+        elif unbound:
+            try:
+                single = await self._describe_function(toolkit)
+            except AmbiguousToolkitError as exc:
+                if require_single:
+                    raise
+                keys = exc.keys
+            except UnknownToolkitError:
+                # An explicitly named deferred namespace that yielded no functions cannot redirect.
+                raise PermissionError from None
+        if single is not None:
+            if require_single and self.catalog.has_competing_function(name, exclude_toolkit=toolkit):
+                raise PermissionError
+            return single
+        if not keys or require_single:
+            try:
+                if (key := self.catalog.exact_key(name)) is not None:
+                    return await self._describe_function(key)
+            except (CliAuthenticationError, CliOperationError, _StaleAttemptError):
+                raise
+            except Exception:  # noqa: S110
+                pass  # A failed inference is a miss, not a diagnostic about its candidate.
+            if keys:
+                raise AmbiguousToolkitError(toolkit, keys)
+            return await self._describe_function(toolkit)  # Ordinary miss, with authorized suggestions.
         functions = []
         for key in sorted(keys, key=lambda key: key.function):
             with suppress(PermissionError):
@@ -1136,15 +1171,17 @@ class LiveTurnTools(TurnToolBridge):
         return {"toolkit": toolkit, "functions": functions}
 
     async def _describe_selector(self, operation: ToolDescribeOperation) -> dict[str, object]:
+        self._check_dispatch()
         toolkit = operation.toolkit
         result = (
             await self._describe_toolkit(toolkit, require_single=operation.require_single)
             if operation.function is None
-            else await self._describe_function(ToolKey(toolkit, operation.function))
+            else await self._describe_function(ToolKey(canonical_tool_name(toolkit), operation.function))
         )
         document = schema_context_document(result)
         if len(document.encode()) > 32 * 1024:
             function = result.get("function")
+            toolkit = cast("str", result["toolkit"])
             schema_key = ToolKey(toolkit, function) if isinstance(function, str) else toolkit
             result = {"toolkit": toolkit}
             if isinstance(function, str):

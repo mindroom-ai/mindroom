@@ -159,15 +159,16 @@ Background scripts and durable workflows import the shared helpers they use expl
 | `agent()`, `spawn()`, `ask_user()`, `sleep()`, `sleep_until()`, `phase()`, `log()`, `now()`, `random()`, `send()`, `inbox()`, `state`, `run()` | No | No | Yes, see the [workflow helper reference](workflows.md#what-the-script-can-call) |
 | Error classes | `ToolError`, `PartialFailure`, `WorkflowError` | Same | Same, plus `AgentError` for agent calls |
 
-Both `tool(toolkit, function, **arguments)` and `tool("toolkit.function", **arguments)` work in all three modes.
-A bare single-function toolkit name works only in CLI Code Mode.
+Use `tool("function", **arguments)` with an unambiguous exact function name, or qualify it as `tool("toolkit.function", **arguments)` or `tool(toolkit, function, **arguments)` in any mode.
+In CLI Code Mode only, a bare toolkit name is shorthand when it has a single function and the name is unambiguous.
+See the [Agent CLI](agent-cli.md#discover-and-call-tools) and [workflow helper reference](workflows.md#what-the-script-can-call) for when a function name needs qualification.
 The `cached=` keyword controls durable replay; pass a literal tool parameter named `cached` in a third positional mapping, as in `tool(toolkit, function, {"cached": False})`.
 For inline tool errors, `ToolError.call_id` and `ToolError.status` identify the call and its execution status when known, not whether the result was delivered.
 `shell()` returns a command's final nonzero exit code without raising for that exit, but can raise `ToolError` if the shell call fails or does not report a final exit status.
 The default is `tail=2000` with up to 50 KiB of inline output per stream (stdout and stderr separately); redirect to a file if you need the full output.
 Both fan-out helpers take `max_concurrent` by keyword and return results in input order.
 If an item fails, the other items finish before the helper raises `PartialFailure`, whose `.results` and `.errors` identify the results and exceptions by position.
-`describe_tool()` accepts `TOOLKIT`, `TOOLKIT, FUNCTION`, or `TOOLKIT.FUNCTION`.
+`describe_tool()` accepts an exact function name, `TOOLKIT`, `TOOLKIT, FUNCTION`, or `TOOLKIT.FUNCTION`, and describes the toolkit when a bare name matches both.
 Scheduled `watch_script` checks use pre-bound `tool()` and `state` in `def check():` instead of this SDK, and `python_sandbox` has no MindRoom tool bridge.
 
 ## Limits, Approvals, And Security
@@ -187,20 +188,22 @@ The guest catalog excludes `shell`, code-execution tools (but not sandbox inspec
 If the agent has `filesystem`, the snippet can call its ungated functions under the agent's [`file_access` rules](../architecture/security-posture.md#file-access).
 
 Discover callable tools with `list_tools(limit=100, offset=0, toolkit=None)` or `search_tools(query="", toolkit=None, limit=100)`.
-`describe_tool(toolkit)` returns a list of descriptors even for a single-function toolkit; use `describe_tool(toolkit, function)` or `describe_tool("toolkit.function")` for a single descriptor.
+`describe_tool("toolkit")` lists its callable descriptors even for a single-function toolkit, and a toolkit name takes precedence over a matching exact function name.
+For one descriptor, use `describe_tool("function")` when no toolkit shares that name, or qualify it as `describe_tool("toolkit.function")` or `describe_tool(toolkit, function)`.
 Each descriptor shows compact `parameters` and includes `output_schema` and `returns` when declared, omitting empty or unconstrained object output schemas.
-Call one with `tool("toolkit.function", **arguments)` or `tool(toolkit, function, **arguments)`.
+Use `tool("function", **arguments)` with an unambiguous exact function name, or qualify it as `tool("toolkit.function", **arguments)` or `tool(toolkit, function, **arguments)`.
 Tools may return structured dicts or lists, or JSON strings you can parse with `json.loads(...)` when needed.
 
 ```python
 import json
 
-first = json.loads(tool("calculator", "calculate", action="multiply", a=6, b=7))
+first = json.loads(tool("calculate", action="multiply", a=6, b=7))
 second = json.loads(tool("calculator.calculate", action="add", a=first["result"], b=1))
 second["result"]  # 43
 ```
 
-Use `batch([(toolkit, function, kwargs), ...], max_concurrent=8)` to run independent tool calls concurrently, with concurrency capped at 8 and one result or error per item, in input order.
+Use `batch(calls, max_concurrent=8)` to run independent calls concurrently, mixing `(selector, kwargs)` pairs with bare or dotted selectors and `(toolkit, function, kwargs)` triples.
+It caps concurrency at 8 and returns one result or error per item in input order.
 A failed `tool()` call raises `RuntimeError` in the script.
 The tool returns bounded printed output, the final expression's value if not `None`, and a call summary.
 Intermediate results and derived tool arguments stay out of the model context, reply recovery records, and `tool_calls.jsonl` unless the script prints them, returns them, or raises an uncaught exception containing them.

@@ -107,7 +107,8 @@ class ScriptToolCallRequestModel(BaseModel):
 
     run_id: str = Field(min_length=1, max_length=128)
     call_id: str = Field(min_length=1, max_length=128)
-    toolkit_name: str = Field(min_length=1, max_length=128)
+    # Omission selects an exact exposed function; explicit empty or null toolkits stay invalid.
+    toolkit_name: str = Field(default="", min_length=1, max_length=128)
     function_name: str = Field(min_length=1, max_length=128)
     arguments: dict[str, JsonValue] = Field(default_factory=dict)
     structured_shell: bool = Field(default=False, strict=True)

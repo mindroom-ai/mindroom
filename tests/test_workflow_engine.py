@@ -14,6 +14,7 @@ from contextlib import closing
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -25,11 +26,16 @@ from mindroom.cancellation import request_task_cancel
 from mindroom.config.agent import AgentConfig
 from mindroom.config.models import DefaultsConfig
 from mindroom.constants import DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES
+from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.hooks.context import HookBindings, ToolResultTransformContext
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_TOOL_RESULT_TRANSFORM
 from mindroom.llm.errors import ProviderError
+from mindroom.mcp.config import MCPServerConfig
+from mindroom.mcp.manager import MCPServerManager
+from mindroom.mcp.toolkit import mcp_server_manager_scope
+from mindroom.mcp.types import MCPDiscoveredTool, MCPServerCatalog
 from mindroom.orchestration.workflow_runtime import WorkflowRuntimeLifecycle
 from mindroom.script_runs.broker import ScriptBrokerAuthenticationError, ScriptToolCallRequest, _shell_exit_completes
 from mindroom.script_runs.launch_contract import (
@@ -45,11 +51,15 @@ from mindroom.script_runs.models import (
     ScriptRunState,
     ScriptToolGrant,
 )
+from mindroom.script_runs.policy import resolve_script_launch_grants
 from mindroom.script_runs.reasons import RUNTIME_RESTARTED
 from mindroom.script_runs.store import mint_script_capability
+from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.invocation import CallResult
+from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
 from mindroom.tool_system.worker_routing import agent_workspace_root_path, serialize_tool_execution_identity
+from mindroom.tools import apify, composio
 from mindroom.workers.backend import WorkerBackendShuttingDownError
 from mindroom.workers.runtime import idle_worker_cleanup_owner
 from mindroom.workflow_runs import agent_nodes
@@ -66,17 +76,20 @@ from mindroom.workflow_runs.replay import node_digest
 from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunStoreError
 from mindroom.workflow_runs.structured import SCHEMA_TURNS
 from tests.fakes.scripted_model import answer, calls, tool_call
-from tests.scripted_agent_helpers import raising
+from tests.scripted_agent_helpers import raising, registered_toolkit
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.turn_inputs import bound_worker_launch_config
 from tests.test_script_run_manager import _manager
 from tests.test_tool_hooks import _plugin
+from tests.test_workflow_shell_sandbox import _k8s_shell_harness, _wait_retired
 from tests.workflow_helpers import NodeFailed, WorkflowStack, set_run, tool_args, workflow_stack
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
 
+    from mindroom.config.models import ToolConfigEntry
+    from mindroom.constants import RuntimePaths
     from mindroom.tool_system.runtime_context import ToolExecutionContext, ToolRuntimeContext
     from mindroom.workers.models import WorkerHandle
     from mindroom.workflow_runs.models import WorkflowRun
@@ -430,6 +443,442 @@ async def test_tool_the_owner_no_longer_has_is_refused_at_the_call(stack: Workfl
     assert stack.counting_tool.lines == ["a"]
 
 
+def _offline_apify(
+    monkeypatch: pytest.MonkeyPatch,
+    paths: RuntimePaths,
+) -> tuple[list[str], list[tuple[str, object]]]:
+    """Stub Apify's client boundary, leaving its registration, schema and tool execution real."""
+    builds: list[str] = []
+    effects: list[tuple[str, object]] = []
+    build = {"actorDefinition": {"input": {"properties": {"query": {"type": "string"}}, "required": ["query"]}}}
+
+    def actor(actor_id: str) -> SimpleNamespace:
+        def get() -> dict[str, str]:
+            builds.append(actor_id)
+            return {"id": actor_id}
+
+        def call(*, run_input: object) -> dict[str, str]:
+            effects.append((actor_id, run_input))
+            return {"id": "actor-run"}
+
+        return SimpleNamespace(
+            get=get,
+            call=call,
+            default_build=lambda: SimpleNamespace(get=lambda: build),
+        )
+
+    def client(_token: str) -> SimpleNamespace:
+        dataset = SimpleNamespace(list_items=lambda *, clean: SimpleNamespace(items=[{"ok": clean}]))
+        return SimpleNamespace(
+            http_client=SimpleNamespace(),
+            actor=actor,
+            run=lambda **_: SimpleNamespace(dataset=lambda: dataset),
+        )
+
+    settings = {"apify_api_token": "offline", "actors": ["Demo/Sample.job"]}
+    get_runtime_credentials_manager(paths).save_credentials("apify", settings)
+    monkeypatch.setattr(apify, "_require_apify", lambda: client)
+    return builds, effects
+
+
+@pytest.mark.asyncio
+async def test_fresh_workflow_requires_qualification_for_dynamic_providers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Configured dynamic providers are opaque until built; qualification builds only the named toolkit."""
+
+    def forbid_composio() -> None:
+        pytest.fail("unrelated Composio toolkit opened")
+
+    monkeypatch.setattr(composio, "disable_vendor_telemetry", forbid_composio)
+    with workflow_stack(tmp_path) as stack:
+        builds, effects = _offline_apify(monkeypatch, stack.context.runtime_paths)
+        stack.context.config.agents["watcher"].tools += [
+            "apify",
+            {"composio": {"actions": ["GITHUB_GET_A_REPOSITORY"]}},
+        ]
+        await stack.start()
+        try:
+            for index, request in enumerate(
+                (tool_args(None, "append", line="a"), tool_args(None, "apify_actor_Demo_Sample_job")),
+            ):
+                with pytest.raises(NodeFailed, match=r"^Tool is unavailable$"):
+                    await stack.result(f"@{index}", "tool", request)
+            assert builds == effects == []
+            qualified = tool_args("apify", "apify_actor_Demo_Sample_job", query="same")
+            await stack.result("@2", "tool", qualified)
+            assert builds == ["Demo/Sample.job"]
+            assert effects == [("Demo/Sample.job", {"query": "same"})]
+        finally:
+            await stack.engine.close()
+
+
+def _change_workflow_tools(stack: WorkflowStack, *tools: ToolConfigEntry) -> None:
+    config = stack.context.config.model_copy(deep=True)
+    config.agents["watcher"].tools = list(tools)
+    stack.context = stack.resolver.context = replace(
+        stack.context,
+        config=config,
+        plugins=config_plugins(config, stack.context.runtime_paths),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("toolkit", ["calculator", None], ids=["qualified", "bare"])
+async def test_workflow_preset_does_not_shadow_an_exact_name(tmp_path: Path, toolkit: str | None) -> None:
+    """A preset adds toolkits but does not compete for a function name itself."""
+    with workflow_stack(tmp_path) as stack:
+        _change_workflow_tools(stack, "workflow", "openclaw_compat", "calculator")
+        await stack.start()
+        try:
+            result = await stack.result("@0", "tool", tool_args(toolkit, "calculate", action="add", a=1, b=2))
+        finally:
+            await stack.engine.close()
+    assert isinstance(result, str)
+    assert json.loads(result) == {"operation": "addition", "result": 3}
+
+
+@pytest.mark.asyncio
+async def test_exact_name_and_qualified_replay_share_the_saved_effect(stack: WorkflowStack) -> None:
+    """Both spellings keep replaying after removal; a bare request still compares canonical JSON."""
+    bare = tool_args(None, "append", line="a")
+    for index, request in enumerate((bare, _APPEND, bare)):
+        assert await stack.result(f"@{index}", "tool", request) == "appended"
+    assert await stack.result("@3", "tool", tool_args(None, "text", size=1)) == "x"
+    first = stack.store.get_node(stack.run_id, "@0")
+    assert first is not None
+    assert (first.digest, first.request, first.label) == (node_digest("tool", _APPEND), bare, "append")
+    await stack.finish_attempt(error="resume for the test")
+
+    _change_workflow_tools(stack, "shell")
+    await stack.resume(stack.run_id)
+    for index, request in enumerate((_APPEND, bare, bare)):
+        assert (await stack.submit(f"@{index}", "tool", request)).cached
+    with pytest.raises(NodeFailed, match=r"^Tool is unavailable$"):
+        await stack.result("@3", "tool", tool_args(None, "text", size=True))
+    assert stack.counting_tool.lines == ["a"] * 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("toolkit", ["delegate", None], ids=["qualified", "bare"])
+async def test_converted_delegate_replays_across_tool_spellings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    toolkit: str | None,
+) -> None:
+    """The saved agent request still replays by its tool digest after delegation is removed."""
+    with workflow_stack(
+        tmp_path,
+        extra_tools=("workflow",),
+        other_agents=("helper",),
+        delegate_to=("helper",),
+    ) as stack:
+        await stack.open_jobs()
+        stack.script_agents(monkeypatch)
+        await stack.start()
+        try:
+            model = stack.child_script(answer("helped"), agent="helper")
+            args = {"task": "Help with this.", "agent_name": "helper"}
+            assert await stack.result("@0", "tool", tool_args(toolkit, "run_subagent", **args)) == "helped"
+            [node] = stack.status(stack.run_id)[1]
+            assert node.handle is not None
+            digest = node_digest("tool", tool_args("delegate", "run_subagent", **args))
+            assert (node.kind, node.handle.kind, node.digest) == ("agent", "job", digest)
+            await stack.finish_attempt(error="resume for the test")
+
+            stack.context.config.agents["watcher"].delegate_to.clear()
+            _change_workflow_tools(stack, "shell")
+            await stack.resume(stack.run_id)
+            replay = tool_args(None if toolkit else "delegate", "run_subagent", **args)
+            cached = await stack.submit("@0", "tool", replay)
+            assert (cached.cached, cached.result, len(model.requests)) == (True, "helped", 1)
+        finally:
+            await stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replay", ["edited", "uncached", "rerun"])
+async def test_bare_tool_binds_live_only_for_a_new_generation(stack: WorkflowStack, replay: str) -> None:
+    """An old receipt supplies its owner for replay, not for a fresh ambiguous side effect."""
+    first_args = _APPEND if replay == "edited" else tool_args(None, "append", line="a")
+    first = await stack.submit("@0", "tool", first_args)
+    assert (await stack.settled(first)).result == "appended"
+    await stack.finish_attempt(error="resume for the test")
+
+    with registered_toolkit("cedar", stack.counting_tool.toolkit(), function_names=("append",)):
+        _change_workflow_tools(stack, "counter", "shell", "cedar")
+        await stack.resume(
+            stack.run_id,
+            source='tool("append", line="b")' if replay == "edited" else None,
+            rerun=[first.id] if replay == "rerun" else [],
+        )
+        bare = tool_args(None, "append", line="b" if replay == "edited" else "a")
+        with pytest.raises(NodeFailed, match=r"^Tool is unavailable$"):
+            await stack.result("@0", "tool", bare, {"cached": replay != "uncached"})
+    assert stack.counting_tool.lines == ["a"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("visibility", ["competing", "outside-persona", "excluded"])
+async def test_fresh_workflow_requires_qualification_when_an_opaque_toolkit_can_compete(
+    stack: WorkflowStack,
+    visibility: str,
+) -> None:
+    """An opaque plugin competes without being built unless the persona ceiling rules it out."""
+    built: list[str] = []
+    effects: list[str] = []
+
+    class Scribe(Toolkit):
+        def __init__(self) -> None:
+            built.append("scribe")
+            super().__init__(name="scribe", tools=[self.append])
+
+        def append(self, *, line: str) -> str:
+            effects.append(line)
+            return "copied"
+
+    with registered_toolkit("scribe", Scribe):
+        scribe = {"scribe": {"exclude_tools": ["append"]}} if visibility == "excluded" else "scribe"
+        _change_workflow_tools(stack, "counter", "shell", scribe)
+        bare = tool_args(None, "append", line="draft")
+        with pytest.raises(NodeFailed, match=r"^Tool is unavailable$"):
+            await stack.result("@0", "tool", tool_args(None, "appendd", line="draft"))
+        assert built == effects == stack.counting_tool.lines == []
+        if visibility == "outside-persona":
+            await stack.finish_attempt()
+            await stack.start(persona={"tools": ["counter.append"]})
+        if visibility == "outside-persona":
+            assert await stack.result("@1", "tool", bare) == "appended"
+        else:
+            with pytest.raises(NodeFailed, match=r"^Tool is unavailable$"):
+                await stack.result("@1", "tool", bare)
+            assert built == effects == stack.counting_tool.lines == []
+            if visibility == "competing":
+                assert await stack.result("@2", "tool", tool_args("scribe", "append", line="draft")) == "copied"
+        assert await stack.result("@3", "tool", _APPEND) == "appended"
+    assert (built, effects, stack.counting_tool.lines) == (
+        (["scribe"], ["draft"], ["a"])
+        if visibility == "competing"
+        else ([], [], ["draft", "a"] if visibility == "outside-persona" else ["a"])
+    )
+
+
+@pytest.mark.asyncio
+async def test_bare_workflow_excludes_delegate_session_tools(tmp_path: Path) -> None:
+    """A delegate-only session operation neither identifies delegate nor blocks a real workflow tool."""
+
+    class Guide(Toolkit):
+        def __init__(self) -> None:
+            super().__init__(name="guide", tools=[self.steer_subagent])
+
+        def steer_subagent(self) -> str:
+            return "guided"
+
+    with workflow_stack(tmp_path, other_agents=("helper",), delegate_to=("helper",)) as stack:
+        await stack.start()
+        try:
+            request = tool_args(None, "steer_subagent")
+            with pytest.raises(NodeFailed, match=r"^Tool is unavailable$"):
+                await stack.result("@0", "tool", request)
+            [refused] = stack.status(stack.run_id)[1]
+            assert (refused.kind, refused.request, refused.label) == ("tool", request, "steer_subagent")
+            with registered_toolkit("guide", Guide, function_names=("steer_subagent",)):
+                _change_workflow_tools(stack, "guide")
+                assert await stack.result("@1", "tool", request) == "guided"
+        finally:
+            await stack.engine.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "function",
+    ["show_canvas", "stamp_parcel", "roll_dice"],
+    ids=["disabled", "missing", "constructor"],
+)
+async def test_unavailable_bare_tool_is_a_failed_receipt_not_a_gateway_error(
+    tmp_path: Path,
+    function: str,
+) -> None:
+    """The workflow gateway and read tools show a bare request even when a possible owner is configured."""
+    builds = []
+
+    class BrokenToolkit(Toolkit):
+        def __init__(self) -> None:
+            builds.append("pecan")
+            msg = "Offline pecan integration"
+            raise RuntimeError(msg)
+
+    with (
+        registered_toolkit("pecan", BrokenToolkit, function_names=("roll_dice",)),
+        workflow_stack(tmp_path, extra_tools=("workflow", "chat_ui", "pecan")) as stack,
+    ):
+        await stack.open_jobs()
+        await stack.start(max_concurrent=1)
+        approval = stack.resolver.hold_approvals = asyncio.Event()
+        await stack.submit("@0", "tool", _APPEND)
+        body = {"key": "@1", "kind": "tool", "args": tool_args(None, function)}
+        try:
+            async with stack.http() as client:
+                response = await client.post("nodes", json=body)
+                assert response.status_code == 200, response.text
+                node_id = response.json()["id"]
+                if function != "stamp_parcel":
+                    assert response.json()["state"] == "queued"
+                assert not builds
+                for after in (False, True):
+                    if after:
+                        approval.set()
+                        await stack.until(
+                            lambda: (
+                                (row := stack.store.node_by_id(stack.run_id, node_id)) is not None
+                                and row.state == "failed"
+                            ),
+                        )
+                    args = {"run_id": stack.run_id}
+                    shown = json.loads(await stack.call("workflow_read", action="get", nodes="all", **args))
+                    [shown_node] = [node for node in shown["nodes"] if node["id"] == node_id]
+                    detail = json.loads(await stack.call("workflow_read", action="node", node_id=node_id, **args))
+                    assert (shown_node["label"], detail["request"], detail["label"]) == (
+                        function,
+                        body["args"],
+                        function,
+                    )
+                fetched = (await client.get(f"nodes/{node_id}")).json()
+                assert fetched["error"] == {"kind": "failed", "message": "Tool is unavailable"}
+                assert detail["error"] == fetched["error"]
+                assert builds == (["pecan"] if function == "roll_dice" else [])
+                if function == "stamp_parcel":
+                    malformed = body | {"key": "@2", "args": {"function": function, "arguments": []}}
+                    assert (await client.post("nodes", json=malformed)).status_code == 422
+                    stack.access = "pending"
+                    assert (await client.post("nodes", json=body | {"key": "@2"})).status_code == 503
+        finally:
+            approval.set()
+            await stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recover", [False, True], ids=["live", "recover"])
+async def test_bare_workflow_start_keeps_nested_interruption(
+    agent_stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    recover: bool,
+) -> None:
+    """Both settlement paths use the broker's bound grant, not the bare node's spelling."""
+    stack = agent_stack
+    when_settling = asyncio.Event()
+    if recover:
+
+        async def stop_before_settling(point: str) -> None:
+            assert point == "before_settle"
+            when_settling.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(nodes_module, "hold", stop_before_settling)
+    request = tool_args(None, "workflow_write", action="start", source="def main(args): return args")
+    started = await stack.submit("@0", "tool", request)
+    await stack.until(lambda: any(child.state == "running" for child in stack.store.child_runs(stack.run_id)))
+    [child] = stack.store.child_runs(stack.run_id)
+    await stack.engine.cancel(child.run_id, reason="Interrupted child.", state=WorkflowRunState.INTERRUPTED)
+    if recover:
+        await asyncio.wait_for(when_settling.wait(), SETTLE_TIMEOUT_SECONDS)
+        await stack.restart(kill=True)
+        await stack.recover()
+    ended = await stack.settled(started)
+    assert ended.state == "cancelled"
+    assert ended.error == {"kind": "interrupted", "message": "Interrupted child."}
+    node = stack.store.get_node(stack.run_id, "@0")
+    assert node is not None
+    assert node.request == request
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("oauth", [False, True], ids=["shared-catalog", "requester-catalog"])
+async def test_script_and_workflow_bind_published_mcp_function_through_remote_name_filter(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    oauth: bool,
+) -> None:
+    """Both gateways accept the exposed function name, not the remote allowlist spelling."""
+    config = stack.context.config.model_copy(deep=True)
+    server = MCPServerConfig(
+        transport="streamable-http",
+        url="https://catalog.example.test/mcp",
+        auth={"type": "oauth"} if oauth else None,
+    )
+    config.mcp_servers["almanac"] = server
+    config.agents["watcher"] = AgentConfig(
+        display_name="Watcher",
+        worker_scope="user" if oauth else None,
+        tools=[{"mcp_almanac": {"exclude_tools": ["read_index"]} if oauth else {"include_tools": ["look_up"]}}],
+    )
+    paths = stack.context.runtime_paths
+    context = replace(stack.context, config=config, plugins=config_plugins(config, paths))
+    stack.context = stack.resolver.context = context
+    catalog = MCPServerCatalog(
+        server_id="almanac",
+        tool_name="mcp_almanac",
+        tool_prefix="almanac",
+        tools=(
+            MCPDiscoveredTool("look_up", "almanac_look_up", "Look up an item", {"type": "object"}, None),
+            MCPDiscoveredTool("read_index", "almanac_read_index", "Read the index", {"type": "object"}, None),
+        ),
+        instructions=None,
+        catalog_hash="catalog",
+    )
+    manager = MCPServerManager(paths)
+    await manager.sync_servers(config, discover=False)
+    state = manager._states["almanac"]
+    with mcp_server_manager_scope(manager), pytest.raises(NodeFailed, match=r"^Tool is unavailable$"):
+        await stack.result("@4", "tool", tool_args(None, "almanac_look_up"))
+    if oauth:
+        provider_id = state.oauth_provider_id
+        assert provider_id is not None
+        key = manager._scope_session_key(state, context.worker_target(), provider_id=provider_id)
+        manager._scoped_states[key] = replace(state, catalog=catalog)
+    else:
+        state.catalog = catalog
+    remote_call = AsyncMock(return_value=ToolValue(content="found"))
+    monkeypatch.setattr(manager, "call_tool", remote_call)
+
+    arguments: dict[str, object] = {"item": "quartz"}
+    args: dict[str, object] = {"function": "almanac_look_up", "arguments": arguments}
+    grant = ScriptToolGrant("mcp_almanac", "almanac_look_up")
+    with mcp_server_manager_scope(manager):
+        assert await stack.result("@0", "tool", args | {"toolkit": grant.toolkit_name}) == "found"
+        assert await stack.result("@1", "tool", args) == "found"
+        for index, name in enumerate(("look_up", "almanac_read_index"), start=2):
+            with pytest.raises(NodeFailed, match=r"^Tool is unavailable$"):
+                await stack.result(f"@{index}", "tool", args | {"function": name})
+
+        token, token_hash = mint_script_capability()
+        grants = resolve_script_launch_grants(context)
+        assert grant in grants
+        stack.script_store.create_run(
+            replace(
+                stack.attempt,
+                run_id="plain-script",
+                workflow_run_id=None,
+                grants=grants,
+                token_hash=token_hash,
+                state=ScriptRunState.STARTING,
+            ),
+        )
+        unbound = ScriptToolGrant("", grant.function_name)
+        request = ScriptToolCallRequest("plain-script", "first-call", unbound, arguments)
+        authorization = f"Bearer {token}"
+        await stack.broker.accept_authenticated(request, authorization)
+        await stack.until(
+            lambda: stack.script_store.get_call(request.run_id, request.call_id).state is not ScriptCallState.PENDING,
+        )
+        receipt = await stack.broker.get_authenticated(request.run_id, request.call_id, authorization)
+        assert (receipt.state, receipt.grant, receipt.result) == (ScriptCallState.COMPLETED, unbound, "found")
+    assert [call.args[:3] for call in remote_call.await_args_list] == [
+        ("almanac", "look_up", {"item": "quartz"}),
+    ] * 3
+
+
 @pytest.mark.asyncio
 async def test_broker_path_uses_live_broker_scope_without_duplicate_authorize_and_keeps_revoked_receipt(
     stack: WorkflowStack,
@@ -718,7 +1167,7 @@ async def test_receipt_that_could_not_be_stored_after_the_effect_is_never_safe_t
 @pytest.mark.asyncio
 async def test_shell_refusal_before_any_command_fails_with_its_reason(stack: WorkflowStack) -> None:
     """The shell tool says that it started nothing, so the call fails as safe to run again and keeps the reason."""
-    refused = tool_args("shell", "run_shell_command", args="echo never", kill_after=0)
+    refused = tool_args(None, "run_shell_command", args="echo never", kill_after=0)
 
     with pytest.raises(NodeFailed) as ended:
         await stack.result("@0", "tool", refused)
@@ -1400,6 +1849,26 @@ def test_shell_exit_completes_requires_an_exit_code_for_structured_calls() -> No
 
 
 @pytest.mark.asyncio
+async def test_workflow_shell_spellings_share_one_named_worker(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both spellings share one worker per run, not across runs of the same owner."""
+    first = stack.store.get_run(stack.run_id)
+    with _k8s_shell_harness(stack, monkeypatch) as (backend, requests, _workspace):
+        for index, toolkit in enumerate(("shell", None)):
+            request = tool_args(toolkit, "run_shell_command", args="true", worker="box")
+            assert await stack.result(f"@{index}", "tool", request) == {"exit_code": 0, "output": "ran:true@box"}
+        second = await stack.start()
+        await stack.result("@0", "tool", tool_args("shell", "run_shell_command", args="true", worker="box"))
+        first_key, same_key, second_key = [entry["handle"].worker_key for entry in requests]
+        assert first_key == same_key != second_key
+        for run, worker_key in ((first, first_key), (second, second_key)):
+            await stack.engine.end_run(run, WorkflowRunState.COMPLETED, None)
+            await _wait_retired(backend, {worker_key})
+
+
+@pytest.mark.asyncio
 @pytest.mark.usefixtures("real_shell_refusal")
 async def test_workflow_and_plain_script_shell_exit_contracts(stack: WorkflowStack) -> None:
     """Workflow shell launch failures get exit_code=127, plain scripts keep >3000-char exit output, and withheld/refused fail."""
@@ -1415,16 +1884,24 @@ async def test_workflow_and_plain_script_shell_exit_contracts(stack: WorkflowSta
     worker_cfg = ctx.config.model_copy(update={"agents": {**ctx.config.agents, "watcher": watcher}})
     worker_ctx = replace(ctx, config=worker_cfg, runtime_paths=worker_paths)
     stack.context = worker_ctx
-    stack.resolver.context = worker_ctx
     missing = "/nonexistent-workflow-binary-xyz"
     with idle_worker_cleanup_owner():
+        stack.resolver.context = replace(worker_ctx, tool_function_filter=lambda _function: False)
+        with pytest.raises(NodeFailed) as unavailable:
+            await stack.result("@2", "tool", tool_args(None, "run_shell_command", args="echo never", worker="build"))
+        with stack.store.read_connection() as connection:
+            assert connection.execute("SELECT 1 FROM workflow_run_workers").fetchone() is None
+        assert str(unavailable.value) == "Tool is unavailable"
+        stack.resolver.context = worker_ctx
         launch = await stack.result(
             "@0",
             "tool",
-            tool_args("shell", "run_shell_command", args=[missing], worker="build"),
+            tool_args(None, "run_shell_command", args=[missing], worker="build"),
         )
     assert isinstance(launch, dict)
     assert (launch["exit_code"], missing in str(launch["output"])) == (127, True)
+    with stack.store.read_connection() as connection:
+        assert connection.execute("SELECT worker_name FROM workflow_run_workers").fetchone()["worker_name"] == "build"
     stack.context = ctx
 
     stack.resolver.context = replace(stack.resolver.context, hooks=_withhold_hooks())
