@@ -13,6 +13,8 @@ from mindroom.interactive_models import (
     InteractivePrompt,
     InteractiveSelection,
     interactive_prompt_content,
+    reaction_key_appearance,
+    valid_recommended_key,
 )
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import send_room_event_result
@@ -44,6 +46,7 @@ class InteractiveMetadata:
     option_map: dict[str, str]
     option_labels: dict[str, str]
     options_list: tuple[dict[str, str], ...]
+    recommended_key: str | None = None
 
     @classmethod
     def _from_parts(
@@ -53,21 +56,16 @@ class InteractiveMetadata:
         *,
         question_text: str = "",
         option_labels: dict[str, str] | None = None,
+        recommended_key: str | None = None,
     ) -> InteractiveMetadata | None:
         """Return copied metadata when both interactive registration parts exist."""
         if not option_map or not options_list:
             return None
-        metadata = cls(
-            question_text=question_text,
-            option_map=dict(option_map),
-            option_labels=dict(option_labels or {}),
-            options_list=tuple(dict(item) for item in options_list),
-        )
         encoded = json.dumps(
             {
-                "option_labels": metadata.option_labels,
-                "options": metadata.option_map,
-                "question_text": metadata.question_text,
+                "option_labels": option_labels or {},
+                "options": option_map,
+                "question_text": question_text,
             },
             ensure_ascii=True,
             separators=(",", ":"),
@@ -80,7 +78,28 @@ class InteractiveMetadata:
                 max_size_bytes=_MAX_PROMPT_METADATA_BYTES,
             )
             return None
-        return metadata
+        if recommended_key is not None:
+            hint = f',"recommended_key":{json.dumps(recommended_key, ensure_ascii=True)}'
+            if len(encoded) + len(hint) > _MAX_PROMPT_METADATA_BYTES:
+                recommended_key = None
+        return cls(
+            question_text=question_text,
+            option_map=dict(option_map),
+            option_labels=dict(option_labels or {}),
+            options_list=tuple(dict(item) for item in options_list),
+            recommended_key=recommended_key,
+        )
+
+    def to_prompt(self, *, creator_agent: str, source_event_id: str) -> InteractivePrompt:
+        """Build the prompt revision used for Matrix delivery and registration."""
+        return InteractivePrompt(
+            creator_agent=creator_agent,
+            question_text=self.question_text,
+            options=self.option_map,
+            option_labels=self.option_labels,
+            source_event_id=source_event_id,
+            recommended_key=self.recommended_key,
+        )
 
     def options_as_list(self) -> list[dict[str, str]]:
         """Return a mutable copy for Matrix reaction-button registration."""
@@ -88,12 +107,15 @@ class InteractiveMetadata:
 
     def to_metadata(self) -> dict[str, object]:
         """Return the JSON-safe registration facts a durable delivery must retain."""
-        return {
+        stored: dict[str, object] = {
             "question_text": self.question_text,
             "option_map": dict(self.option_map),
             "option_labels": dict(self.option_labels),
             "options_list": self.options_as_list(),
         }
+        if self.recommended_key is not None:
+            stored["recommended_key"] = self.recommended_key
+        return stored
 
     @classmethod
     def from_metadata(cls, value: object) -> InteractiveMetadata | None:
@@ -122,11 +144,13 @@ class InteractiveMetadata:
             for item in options_list
         ):
             return None
+        options = cast("dict[str, str]", option_map)
         return cls(
             question_text=question_text,
-            option_map=dict(cast("dict[str, str]", option_map)),
+            option_map=dict(options),
             option_labels=dict(cast("dict[str, str]", option_labels)),
             options_list=tuple(dict(cast("dict[str, str]", item)) for item in options_list),
+            recommended_key=valid_recommended_key(stored.get("recommended_key"), options),
         )
 
 
@@ -138,13 +162,7 @@ def build_prompt_content(
 ) -> dict[str, object]:
     """Encode parsed interactive metadata into one Matrix prompt revision."""
     return interactive_prompt_content(
-        InteractivePrompt(
-            creator_agent=creator_agent,
-            question_text=metadata.question_text,
-            options=metadata.option_map,
-            option_labels=metadata.option_labels,
-            source_event_id=source_event_id,
-        ),
+        metadata.to_prompt(creator_agent=creator_agent, source_event_id=source_event_id),
     )
 
 
@@ -260,12 +278,8 @@ def build_selection_prompt(selection: InteractiveSelection) -> str:
     )
 
 
-def _coerce_interactive_option(raw_option: object) -> dict[str, str] | None:
-    """Return one normalized interactive option when the raw item is an object."""
-    if not isinstance(raw_option, dict):
-        return None
-
-    option_data = cast("dict[object, object]", raw_option)
+def _coerce_interactive_option(option_data: dict[object, object]) -> dict[str, str]:
+    """Return one normalized interactive option."""
     label = str(option_data.get("label") or "Option")
     value = str(option_data.get("value") or label.lower())
     return {
@@ -275,8 +289,8 @@ def _coerce_interactive_option(raw_option: object) -> dict[str, str] | None:
     }
 
 
-def _coerce_interactive_payload(raw_json: str) -> tuple[str, list[dict[str, str]]] | None:
-    """Return (question, capped options) when the fenced payload is a valid interactive object."""
+def _coerce_interactive_payload(raw_json: str) -> tuple[str, list[dict[str, str]], str | None] | None:
+    """Parse the question, capped options and optional recommendation."""
     try:
         interactive_data = json.loads(raw_json)
     except json.JSONDecodeError as exc:
@@ -306,16 +320,22 @@ def _coerce_interactive_payload(raw_json: str) -> tuple[str, list[dict[str, str]
         return None
 
     options: list[dict[str, str]] = []
+    hints: list[str | None] = []
     for raw_option in raw_options:
-        option = _coerce_interactive_option(raw_option)
-        if option is None:
+        if not isinstance(raw_option, dict):
             continue
-        options.append(option)
+        option_data = cast("dict[object, object]", raw_option)
+        options.append(_coerce_interactive_option(option_data))
+        if option_data.get("recommended") is True:
+            emoji = option_data.get("emoji")
+            hints.append(emoji.strip() if isinstance(emoji, str) else None)
         if len(options) == _MAX_OPTIONS:
             break
     if not options:
         return None
-    return question, _with_distinct_emojis(options)
+    # Validate before collisions are repaired; a substitute reaction must not inherit advice.
+    recommended_key = valid_recommended_key(hints[0], (opt["emoji"] for opt in options)) if len(hints) == 1 else None
+    return question, _with_distinct_emojis(options), recommended_key
 
 
 def _with_distinct_emojis(options: list[dict[str, str]]) -> list[dict[str, str]]:
@@ -325,12 +345,11 @@ def _with_distinct_emojis(options: list[dict[str, str]]) -> list[dict[str, str]]
     names another option's number. Emojis that differ only by a variation selector look the same, and bare digits
     collide with the numbered replies, so both count as taken.
     """
-
-    def look(emoji: str) -> str:
-        return emoji.replace("\ufe0f", "").replace("\ufe0e", "").strip()
+    look = reaction_key_appearance
 
     def is_number(emoji: str) -> bool:
-        return look(emoji).isascii() and look(emoji).isdigit()
+        appearance = look(emoji)
+        return appearance.isascii() and appearance.isdigit()
 
     used = {look(opt["emoji"]) for opt in options if not is_number(opt["emoji"])}
     seen: set[str] = set()
@@ -416,7 +435,7 @@ def _remove_inline_unparsed_interactive_fences(text: str, *, warn_unparsed: bool
 
 def _first_valid_interactive_payload(
     matches: list[re.Match[str]],
-) -> tuple[int, str, list[dict[str, str]]] | None:
+) -> tuple[int, str, list[dict[str, str]], str | None] | None:
     """Select the earliest matched block with usable question options."""
     for index, match in enumerate(matches):
         payload = _coerce_interactive_payload(match.group(1))
@@ -509,7 +528,7 @@ def parse_and_format_interactive(
     first_payload = _first_valid_interactive_payload(matches)
     if first_payload is None:
         return _InteractiveResponse(response_text)
-    first_index, question, options = first_payload
+    first_index, question, options, recommended_key = first_payload
 
     option_map: dict[str, str] | None = {} if extract_mapping else None
     option_labels: dict[str, str] | None = {} if extract_mapping else None
@@ -528,6 +547,7 @@ def parse_and_format_interactive(
         options if extract_mapping else None,
         question_text=question,
         option_labels=option_labels,
+        recommended_key=recommended_key,
     )
     rendered = [(match, "") for match in matches[:first_index]]
     rendered.append(
@@ -545,7 +565,7 @@ def parse_and_format_interactive(
         if extra_payload is None:
             rendered.append((extra_match, ""))
             continue
-        extra_question, extra_options = extra_payload
+        extra_question, extra_options, _ = extra_payload
         rendered.append((extra_match, _render_question_text(extra_question, extra_options, include_instruction=False)))
     if len(matches) > 1:
         logger.warning(
