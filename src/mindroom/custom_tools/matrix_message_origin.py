@@ -7,21 +7,17 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from mindroom.custom_tools.thread_link_access import LinkAccess
+from mindroom.custom_tools.thread_link_markers import send_link_marker
 from mindroom.logging_config import get_logger
-from mindroom.matrix.client_delivery import send_message_result
-from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.thread_links import (
-    LINK_EVENT_TYPE,
     Endpoint,
     LinkMarker,
     LocalOrigin,
     is_event_id,
-    link_content,
     new_link_id,
     origin_content,
     parse_origin,
 )
-from mindroom.matrix_content_keys import SUPPRESS_PUSH_KEY
 from mindroom.turn_restrictions import TurnRestrictions, turn_restrictions_from_trusted_content
 
 if TYPE_CHECKING:
@@ -38,8 +34,7 @@ _ORIGIN_TIMEOUT = 3.0
 class _RemoteOrigin:
     """In-memory pairing for one send attempt, never a copy of the source message."""
 
-    room_id: str
-    thread_id: str
+    source: Endpoint
     event_id: str
     id: str
 
@@ -95,7 +90,7 @@ async def prepare_origin(
                     anchor = event_id
             if room_id == source.room_id:
                 return origin_content(LocalOrigin(root, anchor)), None
-            remote = _RemoteOrigin(source.room_id, root, anchor, new_link_id())
+            remote = _RemoteOrigin(source, anchor, new_link_id())
             return origin_content(remote.id), remote
     except Exception:
         logger.warning("Thread origin could not be prepared", exc_info=True)
@@ -105,7 +100,8 @@ async def prepare_origin(
 async def publish_origin(
     context: ToolRuntimeContext,
     origin: _RemoteOrigin | None,
-    destination: Endpoint,
+    room_id: str,
+    thread_id: str | None,
     event_id: str,
 ) -> None:
     """Try the local marker only after proving the actual delivery."""
@@ -114,10 +110,10 @@ async def publish_origin(
     try:
         async with asyncio.timeout(_ORIGIN_TIMEOUT):
             access = LinkAccess(context)
-            source = Endpoint(origin.room_id, origin.thread_id)
-            room_id = destination.room_id
+            source = origin.source
             if not await _visible_source(access, source, origin.event_id, room_id):
                 return
+            destination = Endpoint(room_id, thread_id or event_id)
             event = await access.anchor(destination, event_id, output_room_id=room_id)
             if (
                 event is None
@@ -128,15 +124,7 @@ async def publish_origin(
             restrictions = TurnRestrictions.combine(
                 (context.turn_restrictions, turn_restrictions_from_trusted_content(event["content"])),
             )
-            await send_message_result(
-                context.client,
-                origin.room_id,
-                {
-                    **link_content(LinkMarker("origin", origin.id, origin.thread_id, origin.event_id)),
-                    SUPPRESS_PUSH_KEY: True,
-                },
-                provenance=TurnOutput(restrictions),
-                message_type=LINK_EVENT_TYPE,
-            )
+            marker = LinkMarker("origin", origin.id, source.thread_id, origin.event_id)
+            await send_link_marker(context.client, source.room_id, marker, restrictions)
     except Exception:
         logger.warning("Thread origin marker could not be sent", exc_info=True)

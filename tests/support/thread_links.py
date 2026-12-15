@@ -46,8 +46,7 @@ class ThreadLinksMatrix:
     """Serve Matrix point reads, relations, and scoped room history over one event stream."""
 
     def __init__(self, context: ToolRuntimeContext, journal_store: EventJournalStore) -> None:
-        wire = json.loads(THREAD_LINK_FIXTURE.read_text())
-        self.fixture = wire
+        self.fixture = json.loads(THREAD_LINK_FIXTURE.read_text())
         self.store = journal_store.principal("links")
         self.events: dict[tuple[str, str], dict[str, Any]] = {}
         self.transactions: dict[str, str] = {}
@@ -56,22 +55,16 @@ class ThreadLinksMatrix:
         self.hidden_history_events: set[str] = set()
         self.echo_sends = True
         self.attempts: list[tuple[str, str, dict[str, Any]]] = []
-        self.context = replace(
-            context,
-            target=MessageTarget.resolve(
-                room_id="!work:example.org",
-                thread_id="$planning",
-                reply_to_event_id="$suggestion",
-            ),
-            membership_turn_id="$suggestion",
-        )
+        self.context = context
+        self.state_overrides: dict[str, nio.RoomGetStateResponse] = {}
         client = context.client
         client.rooms = {}
         self.rooms = client.rooms
         client.user_id = "@actual_general:localhost"
-        for room_id in ("!work:example.org", "!notes:example.org"):
+        target = MessageTarget.resolve("!work:example.org", "$planning", "$suggestion")
+        for room_id in (target.room_id, "!notes:example.org"):
             self.add_room(room_id)
-        cast("AsyncMock", client.room_get_state).side_effect = lambda room_id: room_state_from_room(self.rooms[room_id])
+        cast("AsyncMock", client.room_get_state).side_effect = self._room_state
         cast("AsyncMock", client.joined_members).side_effect = lambda room_id: nio.JoinedMembersResponse.from_dict(
             {"joined": {user_id: {} for user_id in self.rooms[room_id].users}},
             room_id,
@@ -82,15 +75,23 @@ class ThreadLinksMatrix:
         client.room_send = AsyncMock(side_effect=self.send_event)
         client.upload = AsyncMock(return_value=(nio.UploadResponse("mxc://example.org/uploaded"), None))
         self.context = replace(
-            self.context,
+            context,
+            target=target,
+            membership_turn_id="$suggestion",
             conversation_reader=ConversationReader(
                 self.store,
                 ConversationHydrator(self.store, SimpleNamespace(client=client, config=context.config), client.user_id),
             ),
             relations=make_relation_lookup(client=client),
-            room=self.rooms[self.context.room_id],
+            room=self.rooms[target.room_id],
         )
         MatrixMessageTools._recent_actions.clear()
+
+    def _room_state(self, room_id: str) -> nio.RoomGetStateResponse:
+        """Serve an explicit snapshot or the live fixture room's state."""
+        if room_id in self.state_overrides:
+            return self.state_overrides[room_id]
+        return room_state_from_room(self.rooms[room_id])
 
     def add_room(self, room_id: str) -> nio.MatrixRoom:
         """Join a new fixture room with the agent and requester."""

@@ -606,9 +606,7 @@ async def test_target_and_turn_hint_bypass_partial_discovery(server: ThreadLinks
         room.add_member(member, "Other", None)
     state = room_state_from_room(server.rooms[notes])
     server.rooms[notes].users.pop(member)
-    cast("AsyncMock", server.context.client.room_get_state).side_effect = lambda room_id: (
-        state if room_id == notes else room_state_from_room(server.rooms[work])
-    )
+    server.state_overrides[notes] = state
     target = {"room_id": notes, "thread_id": "$notes"}
     assert (await server.tool("link", **target))["changed"]
     assert (await server.tool())["links"]

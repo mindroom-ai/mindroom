@@ -62,10 +62,9 @@ async def _automatic_edges(
     opaque: dict[tuple[str, str], set[tuple[Endpoint, str]]],
 ) -> set[_Evidence]:
     urls = linked_permalinks(message.content) if message is not None else ()
-    edited = message is not None and message.revision_event_id != event_id
     if (
         message is not None
-        and not edited
+        and message.revision_event_id == event_id
         and not (urls or parse_origin(message.content) or thread_fork_reference(message.content))
     ):
         return set()
@@ -269,10 +268,9 @@ async def collect_thread_links(
     hint = ctx.recent_thread_counterpart(focus) if room_page == 0 and other is None else None
     selected = other or hint
     endpoints = (focus,) if selected is None else (focus, selected)
-    always = tuple(dict.fromkeys(ep.room_id for ep in endpoints))
     offset = room_page * _ROOM_LIMIT
     candidates = [] if other is not None else await access.discovery_rooms()
-    rooms = tuple(dict.fromkeys((*always, *candidates[offset : offset + _ROOM_LIMIT])))
+    rooms = tuple(dict.fromkeys((*(ep.room_id for ep in endpoints), *candidates[offset : offset + _ROOM_LIMIT])))
     next_page = room_page + 1 if len(candidates) > offset + _ROOM_LIMIT else None
     records: set[LinkRecord] = set()
     evidence: set[_Evidence] = set()

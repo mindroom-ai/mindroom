@@ -5226,7 +5226,6 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.requester_identity",
     "mindroom.turn_restrictions",
-    "mindroom.matrix.thread_links",
 ]
 visibility = [
     "mindroom.custom_tools.matrix_message",
@@ -7892,8 +7891,7 @@ visibility = [
     "mindroom.email_invites.receiver",
     "mindroom.matrix.thread_fork_access",
     "mindroom.workflow_runs.answers",
-    "mindroom.custom_tools.matrix_message_origin",
-    "mindroom.custom_tools.thread_links",
+    "mindroom.custom_tools.thread_link_markers",
 ]
 
 [[modules]]
@@ -15634,12 +15632,10 @@ depends_on = []
 [[modules]]
 path = "mindroom.custom_tools.matrix_message_origin"
 depends_on = [
+    "mindroom.custom_tools.thread_link_markers",
     "mindroom.custom_tools.thread_link_access",
     "mindroom.logging_config",
-    "mindroom.matrix.client_delivery",
-    "mindroom.matrix.provenance",
     "mindroom.matrix.thread_links",
-    "mindroom.matrix_content_keys",
     "mindroom.turn_restrictions",
 ]
 
@@ -20692,7 +20688,6 @@ depends_on = [
     "mindroom.matrix.thread_links",
     "mindroom.matrix.thread_membership",
     "mindroom.requester_identity",
-    "mindroom.matrix_content_keys",
 ]
 
 [[modules]]
@@ -20712,12 +20707,19 @@ depends_on = [
 [[modules]]
 path = "mindroom.custom_tools.thread_link_markers"
 depends_on = [
+    "mindroom.matrix.client_delivery",
+    "mindroom.matrix.provenance",
+    "mindroom.matrix_content_keys",
     "mindroom.custom_tools.thread_link_access",
     "mindroom.matrix.history_visibility",
     "mindroom.matrix.thread_links",
     "mindroom.matrix_identifiers",
 ]
-visibility = ["mindroom.custom_tools.thread_links", "mindroom.custom_tools.thread_link_reads"]
+visibility = [
+    "mindroom.custom_tools.matrix_message_origin",
+    "mindroom.custom_tools.thread_links",
+    "mindroom.custom_tools.thread_link_reads",
+]
 
 [[modules]]
 path = "mindroom.custom_tools.thread_links"
@@ -20727,10 +20729,7 @@ depends_on = [
     "mindroom.custom_tools.thread_link_reads",
     "mindroom.custom_tools.thread_link_markers",
     "mindroom.custom_tools.tool_payloads",
-    "mindroom.matrix.client_delivery",
-    "mindroom.matrix.provenance",
     "mindroom.matrix.thread_links",
-    "mindroom.matrix_content_keys",
     "mindroom.tool_system.authoring",
 ]
 

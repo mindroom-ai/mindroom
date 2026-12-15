@@ -11,17 +11,42 @@ from typing import TYPE_CHECKING, Any
 from nio.api import RelationshipType
 
 from mindroom.custom_tools.thread_link_access import LINK_READ_ERRORS, LinkAccess
+from mindroom.matrix.client_delivery import send_message_result
 from mindroom.matrix.history_visibility import is_valid_history_timestamp
-from mindroom.matrix.thread_links import LINK_EVENT_TYPE, Endpoint, LinkMarker, is_event_id, parse_link_marker
+from mindroom.matrix.provenance import TurnOutput
+from mindroom.matrix.thread_links import LINK_EVENT_TYPE, Endpoint, is_event_id, link_content, parse_link_marker
+from mindroom.matrix_content_keys import SUPPRESS_PUSH_KEY
 from mindroom.matrix_identifiers import is_concrete_matrix_user_id
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
-__all__ = ["LinkRecord", "active_manual_ids", "manual_pairs", "read_local_markers", "room_markers"]
+    import nio
+
+    from mindroom.matrix.thread_links import LinkMarker
+    from mindroom.turn_restrictions import TurnRestrictions
+
+__all__ = ["LinkRecord", "active_manual_ids", "manual_pairs", "read_local_markers", "room_markers", "send_link_marker"]
 
 _RELATION_PAGE_SIZE = 100
 _RELATION_DEADLINE = 10.0
+
+
+async def send_link_marker(
+    client: nio.AsyncClient,
+    room_id: str,
+    marker: LinkMarker,
+    restrictions: TurnRestrictions,
+) -> bool:
+    """Send a silent v1 marker; the caller owns its authorization and deadline."""
+    delivered = await send_message_result(
+        client,
+        room_id,
+        {**link_content(marker), SUPPRESS_PUSH_KEY: True},
+        provenance=TurnOutput(restrictions),
+        message_type=LINK_EVENT_TYPE,
+    )
+    return delivered is not None
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,7 +62,7 @@ class LinkRecord:
 
 
 def _marker(room_id: str, source: dict[str, Any] | None) -> LinkRecord | None:
-    if source is None or "state_key" in source or source.get("type") != LINK_EVENT_TYPE:
+    if source is None or source.get("type") != LINK_EVENT_TYPE:
         return None
     content = source.get("content")
     if (
@@ -84,20 +109,16 @@ async def read_local_markers(access: LinkAccess, endpoint: Endpoint) -> tuple[se
 
 def manual_pairs(records: Iterable[LinkRecord]) -> Iterable[tuple[str, Endpoint, Endpoint]]:
     """Yield visible, distinct pairs with no known cancellation at either end."""
-    halves: dict[tuple[str, str], set[Endpoint]] = defaultdict(set)
+    halves: dict[tuple[str, str], dict[Endpoint, bool]] = defaultdict(dict)
     canceled: dict[str, set[Endpoint]] = defaultdict(set)
-    visible: dict[tuple[str, str], set[Endpoint]] = defaultdict(set)
     for record in records:
         if record.marker.op == "link":
-            key = (record.sender, record.marker.id)
-            halves[key].add(record.endpoint)
-            if record.visible:
-                visible[key].add(record.endpoint)
+            endpoints = halves[record.sender, record.marker.id]
+            endpoints[record.endpoint] = record.visible or endpoints.get(record.endpoint, False)
         elif record.marker.op == "unlink":
             canceled[record.marker.id].add(record.endpoint)
-    for key, endpoints in halves.items():
-        _, opaque = key
-        if len(endpoints) == 2 and endpoints == visible[key] and not endpoints & canceled[opaque]:
+    for (_, opaque), endpoints in halves.items():
+        if len(endpoints) == 2 and all(endpoints.values()) and not endpoints.keys() & canceled[opaque]:
             a, b = sorted(endpoints)
             yield opaque, a, b
 

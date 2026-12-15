@@ -614,7 +614,6 @@ class _Harness:
     journal_store: EventJournalStore
     journal_principal: PrincipalStore
     turn_store: TurnStore
-    tool_runtime: ToolRuntimeSupport
     gate: CoalescingGate
     gate_batches: list[PreparedTurn]
     ignored_dispatch_sources: list[tuple[str, ...]]
@@ -1007,7 +1006,6 @@ def _build_harness(
         journal_store=journal_store,
         journal_principal=journal_principal,
         turn_store=turn_store,
-        tool_runtime=tool_runtime,
         gate=gate,
         gate_batches=gate_batches,
         ignored_dispatch_sources=ignored_dispatch_sources,
@@ -7740,7 +7738,11 @@ async def _origin_from_turn(
     *originals: nio.Event,
 ) -> dict[str, object]:
     envelope = request.response_envelope
-    context = harness.tool_runtime.build_context(envelope.target, user_id=request.user_id, source_envelope=envelope)
+    context = harness.turn_store.deps.tool_runtime.build_context(
+        envelope.target,
+        user_id=request.user_id,
+        source_envelope=envelope,
+    )
     assert context is not None
     sources = {event.event_id: event.source for event in originals}
 

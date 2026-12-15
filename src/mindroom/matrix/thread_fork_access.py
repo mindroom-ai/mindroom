@@ -265,7 +265,7 @@ async def room_audience_has_history(
         )
     if groups is None:
         return False
-    if source_state.history.has_initial_visibility and source_state.history.visibility in ("shared", "world_readable"):
+    if source_state.history.has_initial_visibility:
         return True
     return (
         await _allow_timestamps_for_audience(

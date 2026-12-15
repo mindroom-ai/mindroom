@@ -40,7 +40,6 @@ from mindroom.matrix.message_builder import build_reaction_content
 from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.thread_fork_access import authorize_cross_room_fork_access
 from mindroom.matrix.thread_forks import with_fork_prefix
-from mindroom.matrix.thread_links import Endpoint
 from mindroom.matrix_content_keys import STREAM_VISIBLE_BODY_KEY, SUPPRESS_PUSH_KEY
 from mindroom.requester_identity import is_human_requester_id
 from mindroom.thread_summary.notices import set_initial_thread_summary
@@ -191,23 +190,21 @@ class MatrixMessageOperations:
     async def _send_matrix_text(
         self,
         context: ToolRuntimeContext,
+        state: _MessageSendState,
         *,
-        room_id: str,
         text: str,
-        thread_id: str | None,
         recipient_user_id: str | None,
-        known_latest_thread_event_id: str | None = None,
-        attachment_ids: list[str] | None = None,
         send_claim: MatrixMessageSendClaim | None = None,
         recipient_name: str | None = None,
         starts_thread: bool = False,
         title: str | None = None,
         attach_origin: bool,
     ) -> str | None:
+        room_id, thread_id = state.room_id, state.thread_id
         latest_thread_event_id = await context.conversation_reader.latest_thread_event_id(
             room_id=room_id,
             thread_id=thread_id,
-            known_latest_thread_event_id=known_latest_thread_event_id,
+            known_latest_thread_event_id=state.attachment_event_ids[-1] if state.attachment_event_ids else None,
         )
         extra_content: dict[str, Any] = {}
         acting_requester = None
@@ -225,8 +222,8 @@ class MatrixMessageOperations:
             elif context.requester_id in context.config.bot_accounts:
                 # Name a bot-account requester the way ordinary agent replies do, so the recipient checks its access.
                 acting_requester = context.requester_id
-        if attachment_ids:
-            extra_content[ATTACHMENT_IDS_KEY] = attachment_ids
+        if recipient_user_id is not None and state.resolved_attachment_ids:
+            extra_content[ATTACHMENT_IDS_KEY] = state.resolved_attachment_ids
         remote_origin = None
         if attach_origin:
             with send_claim.pause_deadline() if send_claim is not None else nullcontext():
@@ -264,7 +261,7 @@ class MatrixMessageOperations:
             if delivered is None:
                 return None
             event_id = delivered.event_id
-        await publish_origin(context, remote_origin, Endpoint(room_id, thread_id or event_id), event_id)
+        await publish_origin(context, remote_origin, room_id, thread_id, event_id)
         return event_id
 
     async def _send_message_attachments(
@@ -300,10 +297,8 @@ class MatrixMessageOperations:
                 if error is not None or not sent_ids:
                     return error or "Failed to send the first attachment."
                 state.thread_id = sent_ids[0]
-            if sent_ids and remote_origin is not None:
-                event_id = sent_ids[0]
-                destination = Endpoint(state.room_id, state.thread_id or event_id)
-                await publish_origin(context, remote_origin, destination, event_id)
+            if sent_ids:
+                await publish_origin(context, remote_origin, state.room_id, state.thread_id, sent_ids[0])
             if error is not None:
                 return error
             origin_content, remote_origin = {}, None
@@ -494,17 +489,12 @@ class MatrixMessageOperations:
             with _policy_approved(contact_verdict):
                 state.event_id = await self._send_matrix_text(
                     context,
-                    room_id=room_id,
+                    state,
                     text=text or "",
                     send_claim=send_claim,
                     recipient_name=recipient_name,
                     starts_thread=text_starts_thread,
-                    thread_id=state.thread_id,
                     recipient_user_id=recipient_user_id,
-                    attachment_ids=state.resolved_attachment_ids if recipient_user_id is not None else None,
-                    known_latest_thread_event_id=(
-                        state.attachment_event_ids[-1] if state.attachment_event_ids else None
-                    ),
                     title=title,
                     attach_origin=not origin_on_media,
                 )

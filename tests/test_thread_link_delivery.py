@@ -568,14 +568,12 @@ async def test_keyed_origin_is_dropped_if_encryption_changes_after_freezing(serv
 
 
 def _make_destination_root_invisible(server: ThreadLinksMatrix, late_member: str) -> None:
-    work, notes = server.rooms
+    _, notes = server.rooms
     server.rooms[notes].history_visibility = "joined"
     state = room_state_from_room(server.rooms[notes])
     next(event for event in state.events if event.get("state_key") == late_member)["origin_server_ts"] = 95
     server.events[notes, "$notes"]["origin_server_ts"] = 90
-    cast("AsyncMock", server.context.client.room_get_state).side_effect = lambda room_id: (
-        state if room_id == notes else room_state_from_room(server.rooms[work])
-    )
+    server.state_overrides[notes] = state
 
 
 @pytest.mark.parametrize("key", [None, "joined-history"])

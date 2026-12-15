@@ -7,13 +7,10 @@ from typing import TYPE_CHECKING, Literal
 
 from mindroom.custom_tools.attachment_helpers import resolve_requested_room_id
 from mindroom.custom_tools.thread_link_access import LINK_READ_ERRORS, LinkAccess
-from mindroom.custom_tools.thread_link_markers import active_manual_ids, read_local_markers
+from mindroom.custom_tools.thread_link_markers import active_manual_ids, read_local_markers, send_link_marker
 from mindroom.custom_tools.thread_link_reads import collect_thread_links
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
-from mindroom.matrix.client_delivery import send_message_result
-from mindroom.matrix.provenance import TurnOutput
-from mindroom.matrix.thread_links import LINK_EVENT_TYPE, Endpoint, LinkMarker, link_content, new_link_id
-from mindroom.matrix_content_keys import SUPPRESS_PUSH_KEY
+from mindroom.matrix.thread_links import Endpoint, LinkMarker, new_link_id
 from mindroom.tool_system.authoring import Toolkit
 
 if TYPE_CHECKING:
@@ -34,16 +31,8 @@ async def _write_marker(
 ) -> bool:
     try:
         async with asyncio.timeout(10):
-            return (
-                await send_message_result(
-                    ctx.client,
-                    endpoint.room_id,
-                    {**link_content(LinkMarker(op, link_id, endpoint.thread_id)), SUPPRESS_PUSH_KEY: True},
-                    provenance=TurnOutput(ctx.turn_restrictions),
-                    message_type=LINK_EVENT_TYPE,
-                )
-                is not None
-            )
+            marker = LinkMarker(op, link_id, endpoint.thread_id)
+            return await send_link_marker(ctx.client, endpoint.room_id, marker, ctx.turn_restrictions)
     except (*LINK_READ_ERRORS, TimeoutError):
         return False
 

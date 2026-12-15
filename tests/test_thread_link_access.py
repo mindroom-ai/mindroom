@@ -142,9 +142,7 @@ async def test_pair_hidden_without_both_history_and_audience_proofs(server: Thre
     if denied == "requester-left":
         state = room_state_from_room(server.rooms[notes])
         state.events = [event for event in state.events if event.get("state_key") != server.context.requester_id]
-        cast("AsyncMock", server.context.client.room_get_state).side_effect = lambda room_id: (
-            state if room_id == notes else room_state_from_room(server.rooms[work])
-        )
+        server.state_overrides[notes] = state
     elif denied == "wider-output":
         server.rooms[work].add_member("@not-in-notes:example.org", "Not in notes", None)
     elif denied in ("same-room-old", "local-audience-old"):
@@ -152,20 +150,11 @@ async def test_pair_hidden_without_both_history_and_audience_proofs(server: Thre
         if denied == "local-audience-old":
             for room in server.rooms.values():
                 room.add_member(late_user, "Late in work only", None)
+        server.rooms[work].history_visibility = "joined"
         state = room_state_from_room(server.rooms[work])
         member = next(event for event in state.events if event.get("state_key") == late_user)
         member["origin_server_ts"] = 1000
-        state.events.append(
-            {
-                "type": "m.room.history_visibility",
-                "state_key": "",
-                "origin_server_ts": 0,
-                "content": {"history_visibility": "joined"},
-            },
-        )
-        cast("AsyncMock", server.context.client.room_get_state).side_effect = lambda room_id: (
-            state if room_id == work else room_state_from_room(server.rooms[notes])
-        )
+        server.state_overrides[work] = state
     elif denied == "contact":
         record = ContactRecord(
             id="example-contact",
@@ -193,9 +182,7 @@ async def test_pair_hidden_without_both_history_and_audience_proofs(server: Thre
                     "content": encryption if denied == "encrypted-state" else {},
                 },
             )
-        cast("AsyncMock", server.context.client.room_get_state).side_effect = lambda room_id: (
-            state if room_id == notes else room_state_from_room(server.rooms[work])
-        )
+        server.state_overrides[notes] = state
     else:
         cast("AsyncMock", server.context.client.room_get_state).return_value = nio.RoomGetStateError("Unknown")
         cast("AsyncMock", server.context.client.room_get_state).side_effect = None
@@ -260,7 +247,7 @@ async def test_audience_history_reuses_only_successful_walks_in_one_snapshot(ser
     state = room_state_from_room(room)
     profile = next(event for event in state.events if event.get("state_key") == member_id)
     profile.update(origin_server_ts=200, unsigned={"replaces_state": "$join"})
-    cast("AsyncMock", server.context.client.room_get_state).side_effect = lambda _: state
+    server.state_overrides[room_id] = state
     get_event = cast("AsyncMock", server.context.client.room_get_event)
     join = nio.RoomGetEventResponse.from_dict(
         {
@@ -307,9 +294,7 @@ async def test_unlink_only_mirrors_a_marker_visible_to_its_local_audience(
     server.rooms[notes].history_visibility = "joined"
     state = room_state_from_room(server.rooms[notes])
     next(event for event in state.events if event.get("state_key") == late)["origin_server_ts"] = join_ts
-    cast("AsyncMock", server.context.client.room_get_state).side_effect = lambda room_id: (
-        state if room_id == notes else room_state_from_room(server.rooms[work])
-    )
+    server.state_overrides[notes] = state
     result = await server.tool("unlink", room_id=notes, thread_id="$notes")
     assert result["status"] == "ok"
     assert result["changed"]

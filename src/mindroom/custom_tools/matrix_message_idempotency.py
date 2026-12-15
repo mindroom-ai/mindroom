@@ -168,7 +168,7 @@ class MatrixMessageSendClaim:
     path: Path
     state: _State
     key: str
-    _root_timeout: asyncio.Timeout | None = None
+    _root_timeout: asyncio.Timeout
 
     @property
     def title_timeout_seconds(self) -> float:
@@ -184,17 +184,16 @@ class MatrixMessageSendClaim:
     def pause_deadline(self) -> Iterator[None]:
         """Exclude separately bounded work without renewing the ordinary send budget."""
         timeout = self._root_timeout
-        if timeout is not None and (deadline := timeout.when()) is not None:
-            loop = asyncio.get_running_loop()
-            remaining = deadline - loop.time()
-            if remaining > 0:
-                timeout.reschedule(None)
-                try:
-                    yield
-                finally:
-                    timeout.reschedule(loop.time() + remaining)
-                return
-        yield
+        loop = asyncio.get_running_loop()
+        deadline = timeout.when()
+        if deadline is None or (remaining := deadline - loop.time()) <= 0:
+            yield
+            return
+        timeout.reschedule(None)
+        try:
+            yield
+        finally:
+            timeout.reschedule(loop.time() + remaining)
 
     async def prepare(
         self,
@@ -279,8 +278,7 @@ class MatrixMessageSendClaim:
         # A prior replace may have succeeded before its directory fsync failed.
         # Re-publish even an existing receipt before reporting durable success.
         await run_blocking_until_complete(_write, self.path, self.state)
-        if self._root_timeout is not None:
-            self._root_timeout.reschedule(None)
+        self._root_timeout.reschedule(None)
         return intent.event_id, intent.event_id if intent.starts_thread else intent.thread_id
 
     async def record_title(self, title_event_id: str) -> None:
@@ -308,7 +306,7 @@ async def _claim_matrix_message_send(
     room_id: str,
     idempotency_key: str,
     *,
-    root_timeout: asyncio.Timeout | None = None,
+    root_timeout: asyncio.Timeout,
 ) -> AsyncIterator[MatrixMessageSendClaim]:
     """Serialize one requester/agent/room store across tasks and processes."""
     root = context.runtime_paths.control_state_root

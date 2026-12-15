@@ -1165,7 +1165,16 @@ async def prepare_large_message(
     sidecar_required: bool = False,
     wait_for_upload_outage: bool = True,
 ) -> dict[str, Any]:
-    """Fit ordinary content and add thread origin only to the actual clear event, never to a sidecar."""
+    """Fit ordinary content and add thread origin only to the clear event, never to a sidecar.
+
+    Oversized content uses a sidecar and a shortened envelope. With ``prepare_for_encrypted_delivery``,
+    size the message and encrypt any sidecar for safe replay even when the first attempt is clear.
+    ``sidecar_required`` forbids a lossy fallback if the upload fails; ``wait_for_upload_outage`` controls
+    whether durable preparation waits briefly for transient upload failures.
+
+    When no preparation or origin removal is needed, return the original object. Delivery uses this
+    identity guarantee to avoid an encryption recheck when preparation did not yield.
+    """
     ordinary = {key: value for key, value in content.items() if key != ORIGIN_KEY} if ORIGIN_KEY in content else content
     prepared = await _prepare_large_message(
         client,
@@ -1192,38 +1201,11 @@ async def _prepare_large_message(
     content: dict[str, Any],
     *,
     room_encrypted: bool,
-    prepare_for_encrypted_delivery: bool = False,
-    sidecar_required: bool = False,
-    wait_for_upload_outage: bool = True,
+    prepare_for_encrypted_delivery: bool,
+    sidecar_required: bool,
+    wait_for_upload_outage: bool,
 ) -> dict[str, Any]:
-    """Check if message is too large and prepare it if needed.
-
-    This function:
-    1. Checks the message size
-    2. If too large, uploads full original event content JSON as MXC
-    3. Replaces body with maximum-size preview
-    4. Adds metadata for reconstruction/hydration
-
-    Args:
-        client: The Matrix client
-        room_id: The room to send to
-        content: The message content dictionary
-        room_encrypted: Authoritative room encryption state from the delivery boundary
-        prepare_for_encrypted_delivery: Encrypt sidecars and fit a durable payload for later encrypted delivery,
-            waiting out a homeserver outage and raising ``MatrixSidecarUploadError`` on a local upload exception,
-            rather than freezing a truncated text
-        sidecar_required: Raise ``MatrixEventTooLargeError`` instead of falling back to a truncated text without
-            the content's sidecar-only keys, for a message that must arrive whole or not at all
-        wait_for_upload_outage: Wait out transient upload outages during live durable preparation. Recovery disables
-            this to make one HTTP attempt, then leave the intent owed on a transient failure.
-
-    Returns:
-        The original content object when no preparation is needed, otherwise
-        modified content with a preview and MXC reference. The identity
-        guarantee lets the delivery boundary avoid a redundant state lookup
-        when this coroutine completed without yielding.
-
-    """
+    """Fit ordinary content, using a sidecar if needed."""
     encrypted_delivery_safe = room_encrypted or prepare_for_encrypted_delivery
     if fits_one_event(client, room_id, content, room_encrypted=encrypted_delivery_safe):
         return content

@@ -11,7 +11,7 @@ from aiohttp import ClientError
 
 from mindroom.contacts.store import is_contact_room, read_contacts
 from mindroom.custom_tools.attachment_helpers import room_access_allowed
-from mindroom.custom_tools.room_read_history import RoomReadHistoryWindow
+from mindroom.custom_tools.room_read_history import RoomReadHistoryWindow, is_thread_summary_content
 from mindroom.matrix.client_visible_messages import room_timeline_event_source
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.event_types import VISIBLE_MESSAGE_EVENT_TYPES
@@ -26,7 +26,6 @@ from mindroom.matrix.thread_membership import (
     ThreadResolutionState,
     resolve_event_thread_membership,
 )
-from mindroom.matrix_content_keys import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.requester_identity import equivalent_requester_ids, is_human_requester_id
 
 if TYPE_CHECKING:
@@ -126,7 +125,7 @@ class LinkAccess:
             and isinstance(event_id := source.get("event_id"), str)
         ]
 
-    async def visible(self, room_id: str, *timestamps: object, output_room_id: str | None = None) -> bool:
+    async def visible(self, room_id: str, timestamp: object, *, output_room_id: str | None = None) -> bool:
         """Check requester and output audience history for clear evidence."""
         output_room_id = self.context.room_id if output_room_id is None else output_room_id
         if room_id == output_room_id:
@@ -135,20 +134,17 @@ class LinkAccess:
             source, output = await asyncio.gather(self.room(room_id), self.room(output_room_id))
         if source is None or output is None:
             return False
-        for ts in timestamps:
-            if not is_valid_history_timestamp(ts) or not await source[1].allows_timestamp(ts):
-                return False
-            ctx = self.context
-            if not await room_audience_has_history(
-                ctx.client,
-                ctx.current_config,
-                ctx.runtime_paths,
-                source=(room_id, source[0]),
-                output=(output_room_id, output[0]),
-                timestamp=ts,
-            ):
-                return False
-        return True
+        if not is_valid_history_timestamp(timestamp) or not await source[1].allows_timestamp(timestamp):
+            return False
+        ctx = self.context
+        return await room_audience_has_history(
+            ctx.client,
+            ctx.current_config,
+            ctx.runtime_paths,
+            source=(room_id, source[0]),
+            output=(output_room_id, output[0]),
+            timestamp=timestamp,
+        )
 
     async def event(self, room_id: str, event_id: str) -> dict[str, Any] | None:
         """Read an original message, subject to requester history and current redaction."""
@@ -175,10 +171,7 @@ class LinkAccess:
             return None
         # Derived summaries can require a full (potentially encrypted) history walk.
         # Replacements and reply ancestors are verified individually on the same raw path.
-        replacement = content.get("m.new_content")
-        if THREAD_SUMMARY_CONTENT_KEY in content or (
-            isinstance(replacement, dict) and THREAD_SUMMARY_CONTENT_KEY in replacement
-        ):
+        if is_thread_summary_content(content):
             return None
         return source
 
@@ -275,7 +268,6 @@ class LinkAccess:
         resolution = await resolve_event_thread_membership(
             room_id,
             info,
-            event_id=event_id,
             access=ThreadMembershipAccess(no_lookup, fetch, prove),
         )
         return resolution.thread_id
