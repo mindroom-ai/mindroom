@@ -266,6 +266,8 @@ class ModelRequest:
     provider_call_sink: ProviderCallSink | None = field(default=None, compare=False, repr=False)
     deadline_error: AttemptDeadlineError | None = field(default=None, compare=False, repr=False)
     refused_routes: set[str] | None = field(default=None, compare=False, repr=False)
+    # Model-loop-local inline file omissions, keyed by the actual model route's cache fingerprint.
+    rejected_inline_files: dict[str, frozenset[str]] | None = field(default=None, compare=False, repr=False)
     prompt_hold: Path | None = None
     prompt_hold_pin: list[dict[str, Any] | None] | None = None
     optional_tail_id: str | None = None

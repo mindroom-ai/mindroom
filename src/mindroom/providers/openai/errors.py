@@ -38,6 +38,7 @@ __all__ = [
     "body_retry_after",
     "provider_error",
     "rejected_download_media",
+    "rejected_inline_files",
     "rejected_media",
     "sdk_failures",
 ]
@@ -221,6 +222,32 @@ def rejected_download_media(
     return media_ids(messages, "image") if names & IMAGE_DOWNLOAD_ERROR_CODES else frozenset()
 
 
+def rejected_inline_files(
+    error: Exception,
+    failure: InvalidRequest,
+    body: Mapping[str, Any],
+    inline_file_ids: Mapping[int, str],
+) -> frozenset[str]:
+    """Trace an explicit Codex MIME rejection to the inline files actually sent under that type."""
+    import openai  # noqa: PLC0415 - keep the SDK out of module import time
+
+    if (
+        not isinstance(error, openai.BadRequestError)
+        or "unsupported mime type" not in str(failure).casefold()
+        or not isinstance(error.param, str)
+        or not re.fullmatch(r"input\[\d+\]\.content\[\d+\]\.file_data", error.param)
+    ):
+        return frozenset()
+    part = part_at(body, path_tokens(error.param))
+    if part is None or id(part) not in inline_file_ids or not (mime := _data_url_type(part.get("file_data"))):
+        return frozenset()
+    return frozenset(
+        inline_file_ids[id(sent)]
+        for sent in _sent_file_parts(body)
+        if id(sent) in inline_file_ids and _data_url_type(sent.get("file_data")) == mime
+    )
+
+
 def rejected_media(  # noqa: PLR0911 - one return per rule
     error: Exception,
     body: Mapping[str, Any],
@@ -287,16 +314,20 @@ def _data_url_type(value: object) -> str | None:
     return value.removeprefix("data:").partition(";")[0].casefold() or None
 
 
-def _sent_files(body: Mapping[str, Any]) -> Iterator[tuple[str, str | None]]:
-    """Yield the name and data-URL type of each inline file part the body sent."""
+def _sent_file_parts(body: Mapping[str, Any]) -> Iterator[Mapping[str, Any]]:
+    """Yield the file fields from each actual part of the sent body."""
     for item in (*_as_list(body.get("messages")), *_as_list(body.get("input"))):
         content = item.get("content") if isinstance(item, Mapping) else None
         for part in _as_list(content):
-            if not isinstance(part, Mapping) or part.get("type") not in {"file", "input_file"}:
-                continue
-            fields = _file_fields(part)
-            if isinstance(name := fields.get("filename"), str):
-                yield name, _data_url_type(fields.get("file_data"))
+            if isinstance(part, Mapping) and part.get("type") in {"file", "input_file"}:
+                yield _file_fields(part)
+
+
+def _sent_files(body: Mapping[str, Any]) -> Iterator[tuple[str, str | None]]:
+    """Yield the name and data-URL type of each inline file part the body sent."""
+    for fields in _sent_file_parts(body):
+        if isinstance(name := fields.get("filename"), str):
+            yield name, _data_url_type(fields.get("file_data"))
 
 
 def _as_list(value: object) -> list[Any]:
