@@ -40,7 +40,11 @@ from mindroom.history.storage import redacted_scope_history_events, remove_histo
 from mindroom.history.summary_call import SummaryBudgetExceededError
 from mindroom.history.types import HistoryScope
 from mindroom.history.warm_frames import has_fork_frame, invalidate_warm_leases, lookup_warm_lease, warm_frame_key
-from mindroom.llm.request_context import bind_llm_request_log_context, new_llm_request_log_context
+from mindroom.llm.request_context import (
+    bind_llm_request_log_context,
+    current_llm_request_log_context,
+    new_llm_request_log_context,
+)
 from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.providers import registry as provider_registry
 from mindroom.providers.credentials import prompt_cache_credential_version
@@ -68,6 +72,7 @@ __all__ = ["IdleCompactionService"]
 logger = get_logger(__name__)
 _INITIAL_DELAY_SECONDS = 1.0
 _TRANSIENT_RETRY_SECONDS = 1.0
+_KEEP_WARM_LOG_KIND = "prompt_cache_keep_warm"
 
 
 class _CandidateKey(NamedTuple):
@@ -92,6 +97,7 @@ def _idle_log_context(key: _CandidateKey, target: MessageTarget, correlation_id:
         "room_id": target.room_id,
         "thread_id": target.resolved_thread_id,
         "correlation_id": correlation_id,
+        "kind": "idle_compaction",
     }
 
 
@@ -203,21 +209,29 @@ class IdleCompactionService:
     async def _process_candidate(self, key: _CandidateKey, candidate: _PendingCandidate) -> None:
         correlation_id = f"idle-compact:{uuid4().hex}"
         fields = _idle_log_context(key, candidate.target, correlation_id)
-        with bound_log_context(**fields), new_llm_request_log_context(**fields), ExitStack() as owner_logs:
+        with bound_log_context(**fields), new_llm_request_log_context(**fields), ExitStack() as attempt_logs:
             try:
-                await self._attempt(key, candidate, correlation_id, owner_logs)
-            except ConversationChangedError:
-                logger.debug("Idle compaction no longer eligible", entity=key.entity_name)
-            except SummaryBudgetExceededError as exc:
-                logger.warning(
-                    "Idle compaction skipped",
-                    kind="idle",
-                    reason="summary_budget_exceeded",
-                    entity=key.entity_name,
-                    error=str(exc),
-                )
-            except Exception:
-                logger.warning("Idle compaction failed", entity=key.entity_name, exc_info=True)
+                await self._attempt(key, candidate, correlation_id, attempt_logs)
+            except Exception as exc:
+                refreshing = current_llm_request_log_context().get("kind") == _KEEP_WARM_LOG_KIND
+                if isinstance(exc, ConversationChangedError):
+                    event = (
+                        "Prompt cache keep-warm no longer eligible"
+                        if refreshing
+                        else "Idle compaction no longer eligible"
+                    )
+                    logger.debug(event, entity=key.entity_name)
+                elif not refreshing and isinstance(exc, SummaryBudgetExceededError):
+                    logger.warning(
+                        "Idle compaction skipped",
+                        kind="idle",
+                        reason="summary_budget_exceeded",
+                        entity=key.entity_name,
+                        error=str(exc),
+                    )
+                else:
+                    event = "Prompt cache keep-warm failed" if refreshing else "Idle compaction failed"
+                    logger.warning(event, entity=key.entity_name, exc_info=True)
             finally:
                 if self._pending.get(key) is candidate:
                     del self._pending[key]
@@ -245,17 +259,16 @@ class IdleCompactionService:
             if lease is not None:
                 lease.stopped = True
 
-        with bound_log_context(kind="idle_compaction"), bind_llm_request_log_context(kind="idle_compaction"):
-            result = await compact_idle_scope(
-                context,
-                inputs,
-                model,
-                config,
-                idle_threshold=threshold,
-                before_request=check_current,
-                on_dispatch=reserve,
-                clock=self.clock,
-            )
+        result = await compact_idle_scope(
+            context,
+            inputs,
+            model,
+            config,
+            idle_threshold=threshold,
+            before_request=check_current,
+            on_dispatch=reserve,
+            clock=self.clock,
+        )
         return dispatched or result is not None
 
     async def _attempt(  # noqa: C901, PLR0911, PLR0912, PLR0915 - coordinate one candidate and its race checks
@@ -263,7 +276,7 @@ class IdleCompactionService:
         key: _CandidateKey,
         candidate: _PendingCandidate,
         turn_id: str,
-        owner_logs: ExitStack,
+        attempt_logs: ExitStack,
     ) -> None:
         entity, session_id = key.entity_name, key.session_id
         target, requester_id = candidate.target, candidate.requester_id
@@ -283,6 +296,14 @@ class IdleCompactionService:
         keep = resolve_prompt_cache_keep_warm(config, entity) if threaded else None
         idle = history.compaction_config.idle if history.idle_compaction_enabled else None
         idle = idle.model_copy() if idle is not None else None
+
+        def bind_refresh_logs() -> None:
+            # Keep the selected action bound through errors handled by _process_candidate.
+            attempt_logs.enter_context(bound_log_context(kind=_KEEP_WARM_LOG_KIND))
+            attempt_logs.enter_context(bind_llm_request_log_context(kind=_KEEP_WARM_LOG_KIND))
+
+        if idle is None:
+            bind_refresh_logs()
         paths = self.runtime_paths
         requested = resolve_turn_model(config, paths, ModelScope(entity, room, thread), None).model_name
         private = entity in config.agents and config.agents[entity].private is not None
@@ -334,8 +355,8 @@ class IdleCompactionService:
         if private and payer != requester_id:
             return  # Never bind a private store to another user's execution identity.
         # Keep the stored owner bound through the caller's failure logs, including an ownerless answer.
-        owner_logs.enter_context(bound_log_context(requester_id=payer))
-        owner_logs.enter_context(bind_llm_request_log_context(requester_id=payer))
+        attempt_logs.enter_context(bound_log_context(requester_id=payer))
+        attempt_logs.enter_context(bind_llm_request_log_context(requester_id=payer))
         if not private:
             model_name = budget_model(config, paths, self.budget_monitor, payer, requested, log_fallback=False)
         model_config = config.models[model_name]
@@ -375,6 +396,8 @@ class IdleCompactionService:
         if action.due > now:
             schedule(action.due)
             return
+        if action.kind == "refresh" and idle is not None:
+            bind_refresh_logs()
         inputs = resolve_history_preparation_inputs(
             config=config,
             history_settings=history,
@@ -505,6 +528,8 @@ class IdleCompactionService:
             if follow.due > self.clock():
                 schedule(follow.due)
                 return False
+            if action.kind == "compact":
+                bind_refresh_logs()
             if model is None:
                 if await redacted_scope_history_events(current.storage, reloaded, redactions):
                     return False
@@ -514,22 +539,20 @@ class IdleCompactionService:
             assert budget is not None
             if lease.payer != payer:
                 return False
-            kind = "prompt_cache_keep_warm"
-            with bound_log_context(kind=kind), bind_llm_request_log_context(kind=kind):
-                refreshed = await keep_warm_idle_scope(
-                    current,
-                    model,
-                    config,
-                    runs=current_runs,
-                    answer=answer,
-                    lease=lease,
-                    covered_tokens=budget.cached_tokens,
-                    requester_id=payer,
-                    timeout_seconds=inputs.execution_plan.compaction_timeout_seconds,
-                    check_current=check_current,
-                    clock=self.clock,
-                    on_usage=partial(self._notify_budget, payer),
-                )
+            refreshed = await keep_warm_idle_scope(
+                current,
+                model,
+                config,
+                runs=current_runs,
+                answer=answer,
+                lease=lease,
+                covered_tokens=budget.cached_tokens,
+                requester_id=payer,
+                timeout_seconds=inputs.execution_plan.compaction_timeout_seconds,
+                check_current=check_current,
+                clock=self.clock,
+                on_usage=partial(self._notify_budget, payer),
+            )
             if refreshed and (next_action := plan(now=self.clock(), idle=None if checked else idle)) is not None:
                 schedule(next_action.due)
             return False

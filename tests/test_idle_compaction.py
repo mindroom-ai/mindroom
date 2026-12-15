@@ -1347,7 +1347,7 @@ async def test_fork_failure_never_tries_a_cold_model(
     if failure in {"oversized", "output-limit"}:
         assert (event["kind"], event["reason"]) == ("idle", "summary_budget_exceeded")
     else:
-        assert event["event"] == "Idle compaction failed"
+        assert (event["event"], event["kind"]) == ("Idle compaction failed", "idle_compaction")
     assert len(case.model.requests) == 1
     assert not fallback.requests
     assert not case.xml.requests
@@ -2182,7 +2182,10 @@ async def test_keep_warm_refresh_survives_a_contended_snapshot_lock(idle_compact
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["miss", "mixed", "output", "provider-error", "redaction", "room-timeline"])
+@pytest.mark.parametrize(
+    "outcome",
+    ["miss", "mixed", "output", "provider-error", "unexpected-error", "redaction", "room-timeline"],
+)
 async def test_keep_warm_failure_never_refreshes_or_changes_history(
     idle_compaction_env: _Environment,
     outcome: str,
@@ -2195,6 +2198,8 @@ async def test_keep_warm_failure_never_refreshes_or_changes_history(
 
     async def fail() -> None:
         message = "test error"
+        if outcome == "unexpected-error":
+            raise RuntimeError(message)
         raise AuthenticationFailed(message, provider="Anthropic")
 
     dispatches = outcome not in {"redaction", "room-timeline"}
@@ -2208,7 +2213,7 @@ async def test_keep_warm_failure_never_refreshes_or_changes_history(
         assert _keep_warm_touch(store) == first_touch
     case.model.turns[:] = (
         [[UsageReported(usage(0, 0, cache_read_tokens=900), final=False), Await(fail)]]
-        if outcome == "provider-error"
+        if outcome in {"provider-error", "unexpected-error"}
         else [
             answer(
                 "Unexpected" if outcome == "output" else "",
@@ -2226,7 +2231,11 @@ async def test_keep_warm_failure_never_refreshes_or_changes_history(
     if not dispatches:
         case.note(MessageTarget.resolve(_ROOM, None, None) if outcome == "room-timeline" else None)
     case.now += 3180
-    await case.due()
+    with capture_logs(processors=[merge_contextvars]) as logs:
+        await case.due()
+    if outcome == "unexpected-error":
+        (event,) = [log for log in logs if log["log_level"] == "warning"]
+        assert (event["event"], event["kind"]) == ("Prompt cache keep-warm failed", "prompt_cache_keep_warm")
     expected_sends = 2 if dispatches else 0
     assert len(case.model.requests) == expected_sends
     billed = _keep_warm_usage(store)
