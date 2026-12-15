@@ -143,6 +143,15 @@ def test_guard_config_has_no_unguarded_fallbacks() -> None:
     ).execution_plan
     assert plan.can_summarize_on_active_connection
     assert not plan.compaction_fallbacks
+    retained = Config(models={"default": unguarded})
+    plan = resolve_history_preparation_inputs(
+        config=config,
+        history_settings=history,
+        active_model_name="default",
+        active_config=retained,
+    ).execution_plan
+    assert not plan.can_summarize_on_active_connection
+    assert plan.unavailable_reason == "active_connection_changed"
     priced = _model(_EXTRA, pricing={"input": 1, "output": 1})
     with pytest.raises(ValueError, match=r"budgets\.fallback_model"):
         Config(
@@ -160,6 +169,8 @@ def test_guard_config_has_no_unguarded_fallbacks() -> None:
         {"plan_type": "unknown"},
         {"rate_limit": {**_ALLOWED, "allowed": 1}},
         {"rate_limit": {**_ALLOWED, "limit_reached": "false"}},
+        pytest.param({"rate_limit": {**_ALLOWED, "allowed": False}}, id="contradictory-both-false"),
+        pytest.param({"rate_limit": {**_ALLOWED, "limit_reached": True}}, id="contradictory-both-true"),
         {"rate_limit": {"allowed": True, "limit_reached": False}},
         {"rate_limit": {**_ALLOWED, "secondary_window": {}}},
         *(
@@ -218,25 +229,39 @@ async def test_unverified_check_never_enters_dispatch(
 
 
 @pytest.mark.asyncio
-async def test_blocked_check_does_not_retry_without_inline_media(tmp_path: Path, traffic: _Traffic) -> None:
+@pytest.mark.parametrize("status", [401, 403, 503])
+async def test_blocked_check_does_not_retry_without_inline_media(
+    tmp_path: Path,
+    traffic: _Traffic,
+    monkeypatch: pytest.MonkeyPatch,
+    status: int,
+) -> None:
     paths = _encrypted_paths(tmp_path)
     _login(paths, "work")
+    refresh = Mock()
+    monkeypatch.setattr(httpx, "post", refresh)
     identity = build_requester_execution_identity(agent_name="agent", runtime_paths=paths, requester_id=_ALICE)
     provider = registry.build_model_provider(
         Config(models={"default": _model(_EXTRA)}),
         paths,
         execution_identity=identity,
     )
-    traffic.usage.extend((httpx.Response(503), httpx.Response(200, json=_PAYLOAD)))
+    traffic.usage.extend((httpx.Response(status, text="upstream private detail"), httpx.Response(200, json=_PAYLOAD)))
     on_send = AsyncMock()
     image = Image(id="att_photo", content=b"PNG photo", mime_type="image/png")
     message = replace(_REQUEST.messages[0], images=(image,))
     with pytest.raises(ProviderError, match="Could not verify Codex included usage") as error:
         await complete(provider, replace(_REQUEST, messages=(message,), on_send=on_send))
     assert error.value.code == CODEX_INCLUDED_USAGE_BLOCKED
+    assert not error.value.retryable
     assert len(traffic.checks) == 1
     on_send.assert_not_awaited()
     assert traffic.sends == []
+    refresh.assert_not_called()
+    assert "This attempt was not sent" in str(error.value)
+    assert "upstream private detail" not in str(error.value)
+    if status in (401, 403):
+        assert "reconnect your Codex sign-in in Connections" in str(error.value)
 
 
 @pytest.mark.asyncio

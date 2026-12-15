@@ -66,7 +66,7 @@ def _limit_decision(limit: object) -> tuple[bool, str | None] | None:
     if not isinstance(limit, dict):
         return None
     allowed, reached = limit.get("allowed"), limit.get("limit_reached")
-    if not isinstance(allowed, bool) or not isinstance(reached, bool):
+    if not isinstance(allowed, bool) or not isinstance(reached, bool) or allowed == reached:
         return None
     windows = []
     for key in ("primary_window", "secondary_window"):
@@ -85,7 +85,7 @@ def _limit_decision(limit: object) -> tuple[bool, str | None] | None:
         windows.append(window)
     if not windows:
         return None
-    return (True, None) if allowed and not reached else (False, _reset_at(windows) if reached else None)
+    return (True, None) if allowed else (False, _reset_at(windows))
 
 
 def _included_usage_block(payload: object, account_id: str | None) -> str | None:
@@ -132,5 +132,11 @@ async def require_included_usage(token: str, account_id: str | None, *, provider
     with suppress(TimeoutError):
         async with asyncio.timeout(_USAGE_TIMEOUT_SECONDS):
             payload = await fetch_codex_usage(token, account_id)
-    if (message := _included_usage_block(payload, account_id)) is not None:
+    message = (
+        "Could not verify Codex included usage. Check or reconnect your Codex sign-in in Connections. "
+        "This attempt was not sent."
+        if payload == "not_signed_in"
+        else _included_usage_block(payload, account_id)
+    )
+    if message is not None:
         raise ProviderError(message, provider=provider, code=CODEX_INCLUDED_USAGE_BLOCKED)
