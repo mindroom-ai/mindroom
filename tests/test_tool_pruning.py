@@ -13,6 +13,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom.agent_cli.json_io import canonical_json
+from mindroom.agent_cli.protocol import ToolCallReceipt
 from mindroom.config.models import CompactionConfig
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.replay import prompt_visible_history, scope_visible_runs
@@ -243,6 +244,41 @@ def _overflow_handoff_record(result: Message, *, lookup: bool = True, budget: in
     [record] = unread_tool_results_data(compacted)["results"]
     assert "content" not in record
     return record
+
+
+@pytest.mark.parametrize("separator", ["\n", "\n\n"], ids=["newline", "blank-line"])
+@pytest.mark.parametrize("full", [False, True], ids=["minimal", "full"])
+def test_unread_shell_handoff_keeps_both_cli_capture_receipts(separator: str, full: bool) -> None:
+    """A single Bash result may carry several file paths and cannot be recovered through lookup."""
+    saved = [
+        {"status": "saved_to_file", "path": "outputs/first.txt", "bytes": 8192},
+        {"status": "saved_to_file", "path": "outputs/second.txt", "bytes": 4096},
+    ]
+    lines = []
+    for index, artifact in enumerate(saved, start=1):
+        capture = {**artifact, "preview": "sample preview \u2028" * 156 + "data"}
+        receipt = {"status": "completed", "outcome": {"mindroom_tool_output": capture}}
+        if full:
+            receipt = ToolCallReceipt.model_validate(
+                {
+                    **receipt,
+                    "call_id": f"00000000-0000-4000-8000-{index:012d}",
+                    "toolkit": "sample",
+                    "function": "produce",
+                },
+            ).model_dump(mode="json")
+        lines.append(canonical_json(receipt))
+    stdout = separator.join(lines)
+    notice = "A sample job finished."
+    output = format_shell_completion(stdout, "Sample warning.\n\nNot a job notice.", return_code=1)
+    result = _result("shell", f"[worker: sampler]\n{output}\n\n{notice}")
+    result.appended_tool_notice = notice
+    recovered = _overflow_handoff_record(result, budget=750)
+    assert recovered.get("receipts") == saved
+    assert recovered["appended_notice"] == notice
+    assert recovered["shell_exit_code"] == 1
+    assert not {"reader", "preview", "notices"}.intersection(recovered)
+    assert tool_output_recovery_receipt(f"{stdout}\nExtra stdout.") == "verbatim"
 
 
 @pytest.mark.asyncio

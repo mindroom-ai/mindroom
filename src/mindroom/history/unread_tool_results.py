@@ -93,6 +93,9 @@ class UnreadToolResults:
                     if isinstance(message.content, str)
                     else None
                 )
+                if receipt == "verbatim":
+                    yield {**record, "content": message.content}
+                    continue
                 if receipt is None:
                     receipt = {"status": "unavailable"}
                     if lookup and is_inline_prunable_tool_output(message, folded=True):

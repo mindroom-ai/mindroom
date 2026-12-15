@@ -171,9 +171,12 @@ def _output_envelope(
     *,
     allow_literal: bool,
     serialized_outcome: bool = False,
+    cli_line: bool = False,
 ) -> dict[str, object] | None:
     receipt = _output_dict(text, allow_literal=allow_literal)
     if receipt is None:
+        return None
+    if cli_line and (receipt.get("status") != "completed" or _SAVED_OUTPUT_KEY in receipt):
         return None
     if _SAVED_OUTPUT_KEY not in receipt:
         outcome = receipt.get("outcome")
@@ -203,19 +206,43 @@ def _tool_output_source(
     return "verbatim" if _AUTO_BACKGROUND.match(text) is not None or _looks_like_saved_output(text) else "inline"
 
 
-def _receipt_stdout(body: str) -> dict[str, object] | None:
+def _cli_capture_batch(stdout: str) -> dict[str, object] | Literal["verbatim"] | None:
+    if _SAVED_OUTPUT_KEY not in stdout:
+        return None
+    # CLI prints one JSON object per LF; a preview may contain Unicode line separators.
+    lines = [line for line in stdout.split("\n") if line.strip()]
+    if sum(line.lstrip().startswith("{") and (_SAVED_OUTPUT_KEY in line or '"outcome":' in line) for line in lines) < 2:
+        return None
+    receipts = []
+    for line in lines:
+        envelope = _output_envelope(line, allow_literal=False, serialized_outcome=True, cli_line=True)
+        if envelope is None or (receipt := _capture_receipt(envelope, {})) is None:
+            return "verbatim"  # Never publish only part of a possible batch.
+        receipts.append(receipt)
+    return {"status": "multiple_captures", "receipts": receipts}
+
+
+def _receipt_stdout(body: str) -> dict[str, object] | Literal["verbatim"] | None:
     stdout, _, _ = body.partition("\nStderr:\n")
     envelope = _output_envelope(stdout, allow_literal=True, serialized_outcome=True)
-    if envelope is not None:
-        return envelope
-    head, separator, _ = stdout.lstrip().partition("\n\n")
-    if separator:
-        return _output_envelope(head, allow_literal=True, serialized_outcome=True)
-    return None
+    if envelope is None:
+        if batch := _cli_capture_batch(stdout):
+            return batch
+        head, separator, _ = stdout.lstrip().partition("\n\n")
+        if separator:
+            envelope = _output_envelope(head, allow_literal=True, serialized_outcome=True)
+    if envelope is None:
+        return None
+    notes = {key: envelope[key] for key in ("notices", "handoff", "subagent_receipt") if key in envelope}
+    return _capture_receipt(envelope, notes)
 
 
-def tool_output_recovery_receipt(text: str, *, appended_notice: str | None = None) -> dict[str, object] | None:
-    """Describe a running command or a saved or rejected capture without including its preview."""
+def tool_output_recovery_receipt(
+    text: str,
+    *,
+    appended_notice: str | None = None,
+) -> dict[str, object] | Literal["verbatim"] | None:
+    """Project recoverable captures, or keep an ambiguous batch verbatim."""
     if spill := _LEGACY_SPILL.match(text):
         return {"status": "saved_to_file", "receipt": f"{spill['header']}{spill['saved_clause']}"}
     if background := _AUTO_BACKGROUND.match(text):
@@ -233,18 +260,17 @@ def tool_output_recovery_receipt(text: str, *, appended_notice: str | None = Non
     if shell is None:
         # Successful completions place the stderr notice before stdout, after any stdout notice.
         body = _STDERR_OMISSION.sub("", body, count=1)
-    envelope = _receipt_stdout(body)
-    if envelope is None:
-        return None
-    notes = {key: envelope[key] for key in ("notices", "handoff", "subagent_receipt") if key in envelope}
+    receipt = _receipt_stdout(body)
+    if not isinstance(receipt, dict):
+        return receipt
     if notice:
-        notes["appended_notice"] = notice
+        receipt["appended_notice"] = notice
     if shell is not None:
         if (code := shell["code"]) is not None:
-            notes["shell_exit_code"] = int(code)
+            receipt["shell_exit_code"] = int(code)
         else:
-            notes["shell_timed_out"] = True
-    return _capture_receipt(envelope, notes)
+            receipt["shell_timed_out"] = True
+    return receipt
 
 
 def _capture_receipt(envelope: dict[str, object], notes: dict[str, object]) -> dict[str, object] | None:
