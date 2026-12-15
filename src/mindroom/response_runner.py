@@ -1190,7 +1190,10 @@ class ResponseRunner:
         if request.quiet or request.participation is not None:
             return ReplyCompactionLifecycle(compactions, None)
         event_id, shows_placeholder = existing_event(request)
-        reply_to_event_id = event_id if shows_placeholder else request.reply_to_event_id
+        # A visible automation can redact its placeholder when it has no report.
+        reply_to_event_id = (
+            event_id if shows_placeholder and request.silent_schedule is None else request.reply_to_event_id
+        )
         return ReplyCompactionLifecycle(
             compactions,
             MatrixCompactionLifecycle(
