@@ -18,12 +18,12 @@ from mindroom.constants import ROUTER_AGENT_NAME, resolve_runtime_paths
 from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.matrix.identity import MatrixID, managed_account_key
 from mindroom.matrix.state import MatrixState
-from mindroom.matrix_content_keys import SCHEDULED_SLOT_EVENT_TYPE
+from mindroom.matrix_content_keys import SCHEDULED_SLOT_EVENT_TYPE, SCHEDULED_TASK_EVENT_TYPE
 from mindroom.scheduling import runtime as scheduling_runtime
 from mindroom.scheduling.executor import ScheduledWorkflowOutcome
 from mindroom.scheduling.recurring_schedule import complete_recurring_occurrence
 from mindroom.scheduling.runtime import ScheduledTaskRuntime, _TaskRunner
-from mindroom.scheduling.slots import schedule_address
+from mindroom.scheduling.slots import migrated_slot_id, schedule_address
 from mindroom.scheduling.tasks import ScheduledWorkflow, persist_scheduled_task_state
 from tests.identity_helpers import entity_ids
 from tests.matrix_state_helpers import save_matrix_state
@@ -214,6 +214,43 @@ def scheduled_task_state_event(
         "origin_server_ts": 1234567890,
         "room_id": room_id,
     }
+
+
+def mixed_schedule_observation_events(room_id: str) -> list[dict[str, Any]]:
+    """One blocked source, a moved and edited task, a settlement, and non-authoritative events."""
+    workflow = make_workflow(due=False).model_copy(update={"room_id": room_id})
+
+    def content(thread_id: str, status: str = "pending") -> dict[str, str]:
+        return {"workflow": workflow.model_copy(update={"thread_id": thread_id}).model_dump_json(), "status": status}
+
+    def source(old_id: str) -> dict[str, Any]:
+        return {
+            "type": SCHEDULED_TASK_EVENT_TYPE,
+            "state_key": old_id,
+            "content": content(f"${old_id}"),
+            "sender": SCHEDULE_WRITER_ID,
+            "event_id": f"${old_id}-legacy",
+            "origin_server_ts": 1,
+            "room_id": room_id,
+        }
+
+    def slot(old_id: str, thread_id: str, status: str = "pending") -> dict[str, Any]:
+        return scheduled_task_state_event(
+            migrated_slot_id(room_id, old_id),
+            {**content(thread_id, status), "legacy_id": old_id},
+            room_id=room_id,
+        )
+
+    return [
+        source("old-open"),
+        slot("old-moved", "$edited"),
+        source("old-moved"),
+        source("old-done"),
+        slot("old-done", "$old-done", "cancelled"),
+        {**source("foreign"), "sender": "@unmanaged:server"},
+        {**source("wrong-room"), "room_id": "!elsewhere:server"},
+        {**slot("old-open", "$foreign-slot", "completed"), "sender": "@unmanaged:server"},
+    ]
 
 
 def room_create_state_response(room_id: str, *, full_event: bool) -> nio.RoomGetStateEventResponse:

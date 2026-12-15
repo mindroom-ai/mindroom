@@ -23,6 +23,8 @@ If the source was retired after the owner's join snapshot, the owner can still r
 
 Only slots are runnable. The remaining old event during an interrupted handoff must not become a second editable or executable task. Failure to read or write one candidate must not suppress independent jobs. Report blocked upgrades and retry on room recovery. A bot restoring before its writer is ready must not permanently strand a job that another restoring bot can upgrade. Never wait for first sync inside a callback needed to complete first sync.
 
+During the bridge, lists, thread workflow facts and todo-poke suppression use the same single room snapshot of both event types as before the upgrade. A usable trusted source with no verified matching slot is visible as read-only pending work, not as a second runnable task. A matching slot wins even when edited or settled and the source could not be cleared; ordinary lists need only parse settlements that could mask a pending source. When retiring the bridge, remove the `include_unresolved_legacy` projection and return these observational reads to slot-only filters (apart from opt-in history).
+
 Keep the old-state converter isolated beside scheduling. After deployments have booted the bridge, check for unresolved pending sources and old writers before retiring it. A local storage version alone cannot certify remote rooms. Read-only historical display is independent of this cutoff. Do not roll back to a scheduler that treats a partially moved pair as two live schedules.
 
 ## Evidence required

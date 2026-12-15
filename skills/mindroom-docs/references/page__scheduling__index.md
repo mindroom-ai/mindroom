@@ -219,6 +219,7 @@ Upgrade Chat to a version that reads both schedule event types first, and do not
 MindRoom automatically moves pending schedules to reusable slots when it restores their rooms, including rooms it joins later; existing task IDs still work for edits and cancellations.
 If a room grants write power separately for `com.mindroom.scheduled.task`, keep that permission for the upgrade and grant it for `com.mindroom.scheduled.slot` too.
 If MindRoom logs a blocked schedule upgrade, check the room permissions and restart after correcting them.
+An unresolved schedule still appears as pending and suppresses todo auto-pokes for its thread, but it cannot run, be edited, or be cancelled until a slot is verified.
 
 The dashboard API's `GET /api/schedules?include_cancelled=true` includes completed, cancelled, and failed schedules still available to the room's MindRoom steward in Matrix state or timeline history.
 Retention, redaction, and room history visibility can remove older results; MindRoom keeps no separate archive.

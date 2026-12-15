@@ -617,9 +617,20 @@ def task_records(
     state_response: nio.RoomGetStateResponse,
     runtime_paths: RuntimePaths,
     include_non_pending: bool = False,
+    *,
+    include_unresolved_legacy: bool = False,
 ) -> list[ScheduledTaskRecord]:
-    """Read slots and, by explicit opt-in only, settled legacy history."""
+    """Read slots, with separate opt-ins for history and the bridge's read-only pending view."""
     runtime_account_ids = persisted_bot_user_ids(runtime_paths)
+    unresolved = (
+        {
+            decoded[0].task_id: decoded[0]
+            for event in state_response.events
+            if (decoded := decode_legacy_pending(room_id, event, runtime_account_ids)) is not None
+        }
+        if include_unresolved_legacy
+        else {}
+    )
     tasks: list[ScheduledTaskRecord] = []
     unmanaged: Counter[str] = Counter()
     for event in state_response.events:
@@ -627,7 +638,7 @@ def task_records(
             continue
         event_type = event.get("type")
         if event_type != SCHEDULED_SLOT_EVENT_TYPE and not (
-            include_non_pending and event_type == SCHEDULED_TASK_EVENT_TYPE
+            (include_non_pending or include_unresolved_legacy) and event_type == SCHEDULED_TASK_EVENT_TYPE
         ):
             continue
         sender = event.get("sender")
@@ -635,11 +646,18 @@ def task_records(
             unmanaged[sender] += 1
         if event_type == SCHEDULED_SLOT_EVENT_TYPE:
             content = event.get("content")
-            if not include_non_pending and (not isinstance(content, dict) or content.get("status") != "pending"):
+            # Only parse a settlement on an ordinary list if it can mask a legacy candidate.
+            if not include_non_pending and (
+                not isinstance(content, dict)
+                or (
+                    content.get("status") != "pending"
+                    and (not isinstance(old_id := content.get("legacy_id"), str) or old_id not in unresolved)
+                )
+            ):
                 continue
             record = decode_slot_event(room_id, event, runtime_account_ids)
         else:
-            content = trusted_schedule_content(room_id, event, runtime_account_ids)
+            content = trusted_schedule_content(room_id, event, runtime_account_ids) if include_non_pending else None
             status = content.get("status") if content else None
             legacy = (
                 legacy_task_content(event, content)
@@ -647,11 +665,9 @@ def task_records(
                 else None
             )
             record = _parse_scheduled_task_record(room_id, *legacy) if legacy else None
-        if (
-            record is not None
-            and record.workflow.room_id == room_id
-            and (include_non_pending or record.status == "pending")
-        ):
+        if record is not None and record.workflow.room_id == room_id:
+            old_id = record.legacy_id if event_type == SCHEDULED_SLOT_EVENT_TYPE else None
+            unresolved.pop(old_id or "", None)
             tasks.append(record)
 
     for sender, count in unmanaged.items():
@@ -659,13 +675,14 @@ def task_records(
         if key not in _logged_unmanaged_authors:
             _logged_unmanaged_authors.add(key)
             logger.info("scheduled_task_state_ignored_unmanaged_author", room_id=room_id, sender=sender, count=count)
-    return tasks
+    tasks.extend(unresolved.values())
+    return tasks if include_non_pending else [task for task in tasks if task.status == "pending"]
 
 
 async def _room_state_for_tasks(
     client: nio.AsyncClient,
     room_id: str,
-    event_types: tuple[str, ...] = (SCHEDULED_SLOT_EVENT_TYPE,),
+    event_types: tuple[str, ...],
 ) -> nio.RoomGetStateResponse:
     """Read room state to list or cancel its tasks, or raise that its tasks cannot be retrieved."""
     try:
@@ -692,11 +709,8 @@ async def get_scheduled_tasks_for_room(
         ScheduledTaskStateReadError: When the room's state cannot be read.
 
     """
-    event_types = (
-        (SCHEDULED_SLOT_EVENT_TYPE, SCHEDULED_TASK_EVENT_TYPE) if include_non_pending else (SCHEDULED_SLOT_EVENT_TYPE,)
-    )
-    response = await _room_state_for_tasks(client, room_id, event_types)
-    return task_records(room_id, response, runtime_paths, include_non_pending)
+    response = await _room_state_for_tasks(client, room_id, SCHEDULED_TASK_EVENT_TYPES)
+    return task_records(room_id, response, runtime_paths, include_non_pending, include_unresolved_legacy=True)
 
 
 def pending_schedule_thread_ids_from_state(
@@ -707,7 +721,7 @@ def pending_schedule_thread_ids_from_state(
     """Return existing-thread scopes suppressed by pending schedules in the given room state."""
     return frozenset(
         None if task.workflow.thread_id in {None, "main"} else task.workflow.thread_id
-        for task in task_records(room_id, state, runtime_paths)
+        for task in task_records(room_id, state, runtime_paths, include_unresolved_legacy=True)
         if not task.workflow.new_thread
     )
 
@@ -790,7 +804,7 @@ def decode_legacy_pending(
     event: object,
     authors: frozenset[str],
 ) -> tuple[ScheduledTaskRecord, dict[str, object]] | None:
-    """Recognize actionable legacy payloads only for conversion or unresolved-mutation diagnostics."""
+    """Recognize usable pending legacy payloads for conversion, observation, or mutation diagnostics."""
     if not isinstance(event, dict) or event.get("type") != SCHEDULED_TASK_EVENT_TYPE:
         return None
     content = trusted_schedule_content(room_id, event, authors)
@@ -1612,6 +1626,8 @@ async def list_scheduled_tasks(  # noqa: C901
                 "..." if len(workflow.message) > _MESSAGE_PREVIEW_LENGTH else ""
             )
             task_line = f'• `{record.task_id}` - {time_str}\n  {workflow.description}\n  Message: "{msg_preview}"'
+            if not is_slot_task_id(record.task_id):
+                task_line += "\n  Status: Upgrade pending"
             if workflow.model is not None:
                 task_line += f"\n  Model: {workflow.model}"
             if workflow.history_limit is not None:
@@ -1698,21 +1714,6 @@ async def cancel_scheduled_task(
     return f"✅ Cancelled task `{task_id}`"
 
 
-def _pending_cancellation_handles(
-    room_id: str,
-    response: nio.RoomGetStateResponse,
-    runtime_paths: RuntimePaths,
-) -> dict[str, str]:
-    """Nominate slot generations and discover pending legacy handles missing from the slot snapshot."""
-    handles = {task.task_id: task.task_id for task in task_records(room_id, response, runtime_paths)}
-    authors = persisted_bot_user_ids(runtime_paths)
-    for event in response.events:
-        if (decoded := decode_legacy_pending(room_id, event, authors)) is not None:
-            old_id = decoded[0].task_id
-            handles.setdefault(migrated_slot_id(room_id, old_id), old_id)
-    return handles
-
-
 async def cancel_all_scheduled_tasks(
     client: nio.AsyncClient,
     room_id: str,
@@ -1729,7 +1730,9 @@ async def cancel_all_scheduled_tasks(
     cancelled_count = pending_upgrades = 0
     failures: list[ScheduledTaskStateRefusedError | None] = []
 
-    for slot_id, task_id in _pending_cancellation_handles(room_id, response, runtime_paths).items():
+    for task in task_records(room_id, response, runtime_paths, include_unresolved_legacy=True):
+        task_id = task.task_id
+        slot_id = slot_id_for_handle(room_id, task_id)
         # The room snapshot only picks candidates; each task is re-read under its lock,
         # so an edit that is still writing cannot land after the cancellation.
         try:

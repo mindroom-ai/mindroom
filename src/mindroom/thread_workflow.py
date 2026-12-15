@@ -265,7 +265,7 @@ def room_thread_facts(
             facts[thread_id]["snoozed_until_ts"] = int(until.timestamp() * 1000)
     _add_thread_job_facts(facts, _published_jobs(events, bot_ids))
     runs: defaultdict[str, list[int | None]] = defaultdict(list)
-    for task in task_records(room_id, state, runtime_paths):
+    for task in task_records(room_id, state, runtime_paths, include_unresolved_legacy=True):
         workflow = task.workflow
         execute_at = None if workflow.execute_at is None else int(workflow.execute_at.timestamp() * 1000)
         if workflow.thread_id and not workflow.new_thread and (execute_at is None or execute_at > now):

@@ -26,7 +26,7 @@ from mindroom.scheduling.errors import ScheduledTaskStateReadError, ScheduledTas
 from mindroom.scheduling.executor import ScheduledWorkflowOutcome
 from mindroom.scheduling.recurring_schedule import RecurringOccurrence, _RecurringCheckpoint
 from mindroom.scheduling.runtime import ScheduledTaskRuntime, _TaskRunner
-from mindroom.scheduling.slots import schedule_address
+from mindroom.scheduling.slots import migrated_slot_id, schedule_address
 from mindroom.scheduling.tasks import (
     CronSchedule,
     ScheduledTaskRecord,
@@ -44,6 +44,7 @@ from mindroom.scheduling.tasks import (
     save_edited_scheduled_task,
     schedule_task,
     scheduled_task_timezone,
+    task_records,
 )
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
@@ -58,6 +59,7 @@ from tests.runtime_fixture_helpers import (
 from tests.scheduling_helpers import (
     SCHEDULE_WRITER_ID,
     joined_member_state,
+    mixed_schedule_observation_events,
     run_cron_task,
     run_once_task,
     schedule_runtime_paths,
@@ -1394,6 +1396,25 @@ async def test_pending_task_reads_never_parse_finished_tasks(tmp_path: Path) -> 
 
     assert [task.task_id for task in tasks] == ["s1_next000000000000_c6c1c9a9c8543f1e"]
     assert [call.args[1] for call in parse.call_args_list] == ["s1_next000000000000_c6c1c9a9c8543f1e"]
+
+
+@pytest.mark.asyncio
+async def test_list_unresolved_legacy_tasks_without_exposing_them_to_restore(tmp_path: Path) -> None:
+    """Only observational listing exposes blocked work and explains why it cannot be changed."""
+    room_id = "!test:server"
+    paths = schedule_runtime_paths(tmp_path)
+    client = AsyncMock()
+    serve_full_room_state(client, room_id, mixed_schedule_observation_events(room_id))
+
+    result = await list_scheduled_tasks(client, room_id, paths, Config())
+
+    assert "`old-open`" in result
+    assert "Upgrade pending" in result
+    assert f"`{migrated_slot_id(room_id, 'old-moved')}`" in result
+    assert result.count("•") == 2
+    assert {task.task_id for task in task_records(room_id, client.room_get_state.return_value, paths)} == {
+        migrated_slot_id(room_id, "old-moved"),
+    }
 
 
 def test_pending_schedule_thread_ids_excludes_new_threads_and_non_pending(tmp_path: Path) -> None:

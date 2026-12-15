@@ -46,7 +46,8 @@ Only pending legacy candidates go to a bot-owned upgrade task, using the room sn
 Only a verified slot with an exact pending source can be started by the bridge on another live, joined owner's behalf, and the room lifecycle must positively expect to keep that owner.
 Router-owned work uses the same retention check to elect an heir. Without an eligible heir, the source stays pending for another validated room restore.
 Remove this nomination, delegated admission and `scheduling/legacy_upgrade.py` with the converter, not the joined-room restore.
-Opt-in settled history is independent of that cutoff.
+Until then, schedule lists, thread workflow and todo-poke suppression read both event types in one snapshot. They keep a trusted unresolved source visible as pending without making it executable or writable; a matching verified slot, even if settled, hides the old source.
+At retirement, remove the read-only `include_unresolved_legacy` projection and drop the old event type from ordinary observational filters. Opt-in settled history is independent of that cutoff.
 
 ## Dependency-owned migrations
 

@@ -32,7 +32,7 @@ from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.client_room_admin import get_joined_rooms
 from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
 from mindroom.matrix.provenance import TurnOutput
-from mindroom.matrix_content_keys import SCHEDULED_SLOT_EVENT_TYPE, TODO_POKE_CONTENT_KEY, is_member_notification
+from mindroom.matrix_content_keys import SCHEDULED_TASK_EVENT_TYPES, TODO_POKE_CONTENT_KEY, is_member_notification
 from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.requester_identity import is_human_requester_id, mindroom_user_id
 from mindroom.scheduling.tasks import pending_schedule_thread_ids_from_state
@@ -166,7 +166,7 @@ class TodoPokeRuntimeCoordinator:
         response = await read_filtered_room_state(
             agent_bot.client,
             room_id,
-            (SCHEDULED_SLOT_EVENT_TYPE, THREAD_TAGS_EVENT_TYPE),
+            (*SCHEDULED_TASK_EVENT_TYPES, THREAD_TAGS_EVENT_TYPE),
         )
         if not isinstance(response, nio.RoomGetStateResponse):
             msg = f"Failed to read room state for {room_id}: {response}"

@@ -48,12 +48,11 @@ from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
 from mindroom.matrix.large_messages import prepare_large_message
 from mindroom.matrix.provenance import stamped
-from mindroom.matrix_content_keys import TODO_POKE_CONTENT_KEY
+from mindroom.matrix_content_keys import SCHEDULED_TASK_EVENT_TYPES, TODO_POKE_CONTENT_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.orchestration.todo_poke_runtime import TodoPokeRuntimeCoordinator
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.requester_identity import mindroom_user_id
-from mindroom.scheduling.tasks import ScheduledWorkflow
 from mindroom.thread_tags import RESOLVED_THREAD_TAG, SNOOZED_THREAD_TAG, THREAD_TAGS_EVENT_TYPE
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.turn_policy import TurnPolicy
@@ -76,9 +75,8 @@ from tests.runtime_fixture_helpers import (
     test_runtime_paths,
 )
 from tests.scheduling_helpers import (
-    SCHEDULE_WRITER_ID,
+    mixed_schedule_observation_events,
     schedule_runtime_paths,
-    scheduled_task_state_event,
     serve_full_room_state,
 )
 
@@ -655,15 +653,6 @@ async def test_one_room_snapshot_suppresses_schedules_and_lifecycle_tags(tmp_pat
     now = datetime.now(UTC)
     unjoined_client = _client()
     joined_client = _client(room_id)
-    workflow = ScheduledWorkflow(
-        schedule_type="once",
-        execute_at=now + timedelta(minutes=5),
-        message="Continue",
-        description="Continue",
-        room_id=room_id,
-        created_by="@user:localhost",
-        thread_id="$scheduled",
-    )
 
     def tag(thread_id: str, name: str, *, until: datetime | None = None) -> dict[str, object]:
         return {
@@ -683,17 +672,7 @@ async def test_one_room_snapshot_suppresses_schedules_and_lifecycle_tags(tmp_pat
         joined_client,
         room_id,
         [
-            scheduled_task_state_event(
-                "s1_abc_defghijklmno_ABC_DEFGHIJKLMNO",
-                {
-                    "task_id": "s1_abc_defghijklmno_ABC_DEFGHIJKLMNO",
-                    "workflow": workflow.model_dump_json(),
-                    "status": "pending",
-                    "owner": SCHEDULE_WRITER_ID,
-                    "revision": "r",
-                },
-                room_id=room_id,
-            ),
+            *mixed_schedule_observation_events(room_id),
             tag("$active", SNOOZED_THREAD_TAG, until=now + timedelta(hours=1)),
             tag("$expired", SNOOZED_THREAD_TAG, until=now),
             tag("$resolved", RESOLVED_THREAD_TAG),
@@ -722,12 +701,12 @@ async def test_one_room_snapshot_suppresses_schedules_and_lifecycle_tags(tmp_pat
     filtered_state = AsyncMock(side_effect=select)
     with patch.object(type(joined_client), "room_get_filtered_state", filtered_state, create=True):
         assert await coordinator._suppressed_threads_query(room_id, ("code", "reviewer")) == frozenset(
-            {"$scheduled", "$active", "$resolved", "$pinned"},
+            {"$old-open", "$edited", "$active", "$resolved", "$pinned"},
         )
     filtered_state.assert_awaited_once_with(
         joined_client,
         room_id,
-        ("com.mindroom.scheduled.slot", THREAD_TAGS_EVENT_TYPE),
+        (*SCHEDULED_TASK_EVENT_TYPES, THREAD_TAGS_EVENT_TYPE),
     )
     joined_client.room_get_state.assert_not_awaited()
     unjoined_client.room_get_state.assert_not_awaited()

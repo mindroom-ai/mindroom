@@ -31,7 +31,12 @@ from mindroom.thread_workflow import (
 )
 from tests.event_source_fakes import FakeEventSource, owner_only_room_check
 from tests.matrix_state_helpers import save_matrix_state
-from tests.scheduling_helpers import SCHEDULE_WRITER_ID, schedule_runtime_paths, scheduled_task_state_event
+from tests.scheduling_helpers import (
+    SCHEDULE_WRITER_ID,
+    mixed_schedule_observation_events,
+    schedule_runtime_paths,
+    scheduled_task_state_event,
+)
 from tests.trigger_store_helpers import (
     external_room_trigger,
     reactive_room_trigger,
@@ -239,6 +244,17 @@ def test_room_thread_facts_ignores_state_it_cannot_trust(tmp_path: Path) -> None
     bot_ids = {SCHEDULE_WRITER_ID, "@mindroom_gone:server", "@mindroom_other:server"}
     facts = room_thread_facts("!test:server", state, schedule_runtime_paths(tmp_path), bot_ids, _NOW)
     assert facts == {"$healthy": {"scheduled_task_count": 1}, "$job": {"has_background_job": True}}
+
+
+def test_schedule_facts_keep_unresolved_sources_but_not_residuals(tmp_path: Path) -> None:
+    """An unresolved legacy schedule still places its thread in Later."""
+    room_id = "!test:server"
+    state = nio.RoomGetStateResponse(mixed_schedule_observation_events(room_id), room_id)
+    facts = room_thread_facts(room_id, state, schedule_runtime_paths(tmp_path), {SCHEDULE_WRITER_ID}, _NOW)
+    assert {thread: values["scheduled_task_count"] for thread, values in facts.items()} == {
+        "$old-open": 1,
+        "$edited": 1,
+    }
 
 
 @pytest.mark.asyncio

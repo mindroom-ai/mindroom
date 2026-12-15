@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Literal
 from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, urlsplit
@@ -15,19 +16,24 @@ import httpx
 import nio
 import pytest
 import yaml
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from httpx import Response
 
-from mindroom.api import config_lifecycle, main
+from mindroom.api import config_lifecycle, main, schedules
 from mindroom.api.schedules import _task_response, _task_response_sort_key
 from mindroom.config.main import Config
 from mindroom.matrix.state import update_matrix_state
+from mindroom.matrix_content_keys import SCHEDULED_TASK_EVENT_TYPES
 from mindroom.scheduling.runtime import ScheduledTaskRuntime
+from mindroom.scheduling.slots import migrated_slot_id
 from mindroom.scheduling.tasks import CronSchedule, ScheduledTaskRecord, ScheduledWorkflow
 from tests.runtime_fakes import bind_test_embedded_runtime
 from tests.runtime_fixture_helpers import make_matrix_client_mock, test_runtime_paths
 from tests.scheduling_helpers import (
     SCHEDULE_WRITER_ID,
+    mixed_schedule_observation_events,
+    schedule_runtime_paths,
     scheduled_task_runtime,
     scheduled_task_state_event,
     scheduling_bot,
@@ -163,6 +169,43 @@ def test_list_schedules_success(test_client: TestClient) -> None:
     assert tasks_by_id["cron1234"]["thread_id"] is None
     assert tasks_by_id["cron1234"]["history_limit"] == 5
     assert tasks_by_id["cron1234"]["silent"] is True
+
+
+def test_list_schedules_keeps_unresolved_legacy_tasks_pending(tmp_path: Path) -> None:
+    """The dashboard sees a blocked task as pending, not a duplicate or a new status."""
+    room_id = "!test_room:localhost"
+    events = mixed_schedule_observation_events(room_id)
+    client = make_matrix_client_mock()
+    client.rooms = _EveryRoom()
+    config, paths = Config(), schedule_runtime_paths(tmp_path)
+    runtime = scheduled_task_runtime(paths, scheduling_bot(client), config=config)
+    app = FastAPI()
+    app.include_router(schedules.router)
+
+    async def select(_client: nio.AsyncClient, room_id: str, types: tuple[str, ...]) -> nio.RoomGetStateResponse:
+        return nio.RoomGetStateResponse([event for event in events if event["type"] in types], room_id)
+
+    read = AsyncMock(side_effect=select)
+    with (
+        patch.object(type(client), "room_get_filtered_state", read, create=True),
+        patch.object(
+            schedules,
+            "app_state",
+            return_value=SimpleNamespace(runtime=SimpleNamespace(scheduled_tasks=runtime)),
+        ),
+        patch.object(config_lifecycle, "read_committed_runtime_config", return_value=(config, paths)),
+        TestClient(app) as test_client,
+    ):
+        response = test_client.get("/api/schedules", params={"room_id": room_id})
+
+    assert response.status_code == 200
+    assert {task["task_id"]: (task["status"], task["thread_id"]) for task in response.json()["tasks"]} == {
+        "old-open": ("pending", "$old-open"),
+        migrated_slot_id(room_id, "old-moved"): ("pending", "$edited"),
+    }
+    read.assert_awaited_once_with(client, room_id, SCHEDULED_TASK_EVENT_TYPES)
+    client.room_get_state.assert_not_awaited()
+    client._send.assert_not_awaited()
 
 
 @pytest.mark.parametrize("history_failure", [None, "loop", "forbidden"])
