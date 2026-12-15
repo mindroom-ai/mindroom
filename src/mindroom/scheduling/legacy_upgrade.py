@@ -5,12 +5,7 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING
 
-from mindroom.entity_resolution import (
-    configured_routable_entity_names_for_room,
-    entity_identity_registry,
-    owner_matrix_id,
-    persisted_bot_user_ids,
-)
+from mindroom.entity_resolution import entity_identity_registry, owner_matrix_id, persisted_bot_user_ids
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_session import single_attempt_transport
 from mindroom.matrix.mentions import parse_mentions_in_text
@@ -128,15 +123,24 @@ def _same_trusted_source(
     )
 
 
-async def retained_owner(runtime: ScheduledTaskRuntime, room: nio.MatrixRoom, name: str, user_id: str) -> bool:
-    """Prove retention for a joined live owner without waiting for its first sync."""
-    bot = runtime._live_bot(name)
+async def retained_owner(
+    runtime: ScheduledTaskRuntime,
+    room: nio.MatrixRoom,
+    name: str,
+    user_id: str,
+    *,
+    require_live: bool = True,
+) -> bool:
+    """Prove the registered owner's retention; delegated admission also requires a live bot."""
+    bot = runtime._current_bot(name, require_live=require_live)
     return (
         _joined(room, user_id)
         and bot is not None
-        and bot.client is not None
-        and bot.client.user_id == user_id
+        and bot.agent_name == name
+        and bot.agent_user.user_id == user_id
+        and (bot.client is None or bot.client.user_id == user_id)
         and await bot.retains_joined_room(room.room_id)
+        and runtime._current_bot(name, require_live=require_live) is bot
     )
 
 
@@ -151,7 +155,6 @@ async def _slot_owner(task: ScheduledTaskRecord, room: nio.MatrixRoom, runtime: 
     if task.owner_id is not None and task.owner_id != router:
         return task.owner_id
     names = {matrix_id.full_id: name for name, matrix_id in entity_identity_registry(config, paths).current_ids.items()}
-    configured = configured_routable_entity_names_for_room(config, room.room_id, paths)
     mentioned = parse_mentions_in_text(task.workflow.message, config, paths)[1]
     trigger = "m.room.encrypted" if room.encrypted else scheduled_trigger_message_type(task.workflow.silent)
     for user_id in dict.fromkeys([*mentioned, *sorted(names)]):
@@ -159,8 +162,7 @@ async def _slot_owner(task: ScheduledTaskRecord, room: nio.MatrixRoom, runtime: 
             (name := names.get(user_id)) is not None
             and user_id != router
             and room.power_levels.can_user_send_message(user_id, trigger)
-            and not runtime.entity_is_disabled(name)
-            and ((name in configured and _joined(room, user_id)) or await retained_owner(runtime, room, name, user_id))
+            and await retained_owner(runtime, room, name, user_id, require_live=False)
         ):
             return user_id
     msg = "The router's schedule has no eligible retained heir"

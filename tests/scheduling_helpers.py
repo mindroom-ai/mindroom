@@ -18,6 +18,7 @@ from mindroom.constants import ROUTER_AGENT_NAME, resolve_runtime_paths
 from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.matrix.identity import MatrixID, managed_account_key
 from mindroom.matrix.state import MatrixState
+from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix_content_keys import SCHEDULED_SLOT_EVENT_TYPE, SCHEDULED_TASK_EVENT_TYPE
 from mindroom.scheduling import runtime as scheduling_runtime
 from mindroom.scheduling.executor import ScheduledWorkflowOutcome
@@ -386,6 +387,12 @@ def scheduling_bot(
     """Return a started, synced bot double whose client, reader, and router-backed admin scheduled-task runners borrow."""
     bot = MagicMock(spec=AgentBot)
     bot.agent_name = agent_name
+    bot.agent_user = AgentMatrixUser(
+        agent_name=agent_name,
+        user_id=client.user_id,
+        display_name=agent_name,
+        password=None,
+    )
     bot.client = client
     bot.running = True
     bot.first_sync_complete = True

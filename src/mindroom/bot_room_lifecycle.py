@@ -634,8 +634,9 @@ class BotRoomLifecycle:
             async with self._lock_for_room(self._invite_join_locks, room_id):
                 if room_id in await asyncio.to_thread(self.invited_room_ids, confirmed_only=True):
                     return True
+        client = self.deps.runtime.client
         try:
-            return await is_dm_room(self._client(), room_id) is True
+            return client is not None and await is_dm_room(client, room_id) is True
         except (TimeoutError, ClientError, nio.LocalProtocolError):
             # A failed DM probe does not prove retention or disqualify another candidate.
             return False

@@ -93,7 +93,6 @@ class ScheduledTaskRuntime:
     # The hook registry schedule:fired hooks run under; runners outlive their owners' restarts, so it ends with this
     # runtime's stop rather than with any bot generation.
     hooks: HookRegistryLifetime
-    entity_is_disabled: Callable[[str], bool] = lambda _name: False
     _runners: dict[str, tuple[_TaskRunner, asyncio.Task[None]]] = field(default_factory=dict, init=False)
     _recoveries: set[asyncio.Task[object]] = field(default_factory=set, init=False)
     # Bots that are stopping; a replacement bot is a new object and is never fenced.
@@ -406,14 +405,14 @@ class ScheduledTaskRuntime:
         with self._tracked(bot):
             yield bot.client
 
-    def _live_bot(self, entity_name: str) -> AgentBot | None:
+    def _current_bot(self, entity_name: str, *, require_live: bool) -> AgentBot | None:
         bot = self.bots().get(entity_name)
-        if bot is None or bot in self._fenced or not bot.running or bot.client is None:
+        if bot is None or bot in self._fenced or (require_live and (not bot.running or bot.client is None)):
             return None
         return bot
 
     def _ready_bot(self, entity_name: str) -> AgentBot | None:
-        bot = self._live_bot(entity_name)
+        bot = self._current_bot(entity_name, require_live=True)
         return bot if bot is not None and bot.first_sync_complete else None
 
     @contextmanager

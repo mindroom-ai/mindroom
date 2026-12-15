@@ -457,7 +457,6 @@ class _MultiAgentOrchestrator:
             config_provider=lambda: self.config,
             bots=lambda: self.agent_bots,
             hooks=self.hook_registry_state.lifetime(),
-            entity_is_disabled=self.fleet.is_disabled,
         )
         self.thread_snooze = ThreadSnoozeRuntimeCoordinator(
             runtime_paths=self.runtime_paths,

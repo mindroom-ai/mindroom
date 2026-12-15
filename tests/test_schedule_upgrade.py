@@ -17,6 +17,8 @@ from aiohttp import ClientResponse
 from mindroom.config.matrix import MatrixSyncConfig
 from mindroom.matrix import client_delivery
 from mindroom.matrix.client_session import MindRoomAsyncClient
+from mindroom.matrix.invited_rooms_store import invited_rooms_path, remember_invited_room
+from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix_content_keys import (
     SCHEDULED_SLOT_EVENT_TYPE,
     SCHEDULED_TASK_EVENT_TYPE,
@@ -44,6 +46,7 @@ from mindroom.scheduling.tasks import (
 )
 from mindroom.tool_system.runtime_context import ToolRuntimeContext
 from tests.authorization_helpers import make_test_tool_runtime_context
+from tests.bot_helpers import make_test_agent_bot
 from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
 from tests.scheduling_helpers import (
     LEGACY_TASK_ID,
@@ -67,6 +70,7 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.scheduling.recurring_schedule import RecurringOccurrence
 
+    type _LegacyHeir = tuple[AgentBot, AgentBot, SharedRoom, dict[str, str]]
     type _SoleOwner = tuple[SharedRoom, AgentBot, AsyncMock, scheduling_runtime.ScheduledTaskRuntime]
 
 
@@ -922,23 +926,43 @@ async def test_upgraded_schedule_waits_for_its_sending_owners_room_state(  # noq
         await runtime.stop()
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("startup", ["running", "retryable", "disabled"])
-async def test_upgrade_resumes_the_prepared_legacy_checkpoint(tmp_path: Path, startup: str) -> None:
-    """A retryable startup delay does not transfer the prepared trigger to the available responder."""
+@pytest_asyncio.fixture
+async def legacy_heir(tmp_path: Path) -> AsyncIterator[_LegacyHeir]:
+    """Build a clientless heir and a live steward in a real fleet, without starting either bot."""
     config, paths, ids = config_and_ids(tmp_path, "general", "helper")
-    for agent in config.agents.values():
-        agent.rooms = [ROOM_ID]
     room = SharedRoom({ids["general"]: 100, ids["helper"]: 100})
-    client = room.client(ids["helper"])
-    bot = scheduling_bot(client, agent_name="helper")
+    user = AgentMatrixUser(agent_name="helper", user_id=ids["helper"], password=None, display_name="Helper")
+    bot = make_test_agent_bot(user, config=config, runtime_paths=paths)
     steward = scheduling_bot(room.client(ids["general"]), agent_name="general")
+    orchestrator = bot.orchestrator
+    orchestrator.fleet.add("general", steward)
+    try:
+        yield bot, steward, room, ids
+    finally:
+        await orchestrator.scheduled_tasks.stop()
+        try:
+            await orchestrator._workflow_runtime.close_store()
+        finally:
+            if orchestrator._open_journal is not None:
+                await orchestrator._open_journal.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("startup", ["running", "retryable", "invited", "auth-failed"])
+async def test_upgrade_resumes_the_prepared_legacy_checkpoint(legacy_heir: _LegacyHeir, startup: str) -> None:
+    """Durable retention keeps the original sender through startup, even while waiting on repair."""
+    bot, steward, room, ids = legacy_heir
+    paths = bot.runtime_paths
+    if startup in {"retryable", "auth-failed"}:
+        bot.config.agents["helper"].rooms = [ROOM_ID]
+    if startup == "invited":
+        remember_invited_room(invited_rooms_path(paths, "helper"), ROOM_ID)
     steward.retains_joined_room.return_value = True
-    runtime = fleet_runtime(paths, config, {"general": steward, "helper": bot})
-    runtime.entity_is_disabled = lambda name: name == "helper" and startup == "disabled"
-    if startup != "running":
-        bot.client = None
-        bot.running = bot.first_sync_complete = False
+    # Reproduce the fleet flag set by a permanent startup failure, without starting a real client.
+    fleet = bot.orchestrator.fleet
+    fleet._slots["helper"].disabled = startup == "auth-failed"
+    runtime = bot.orchestrator.scheduled_tasks
+    client = room.client(ids["helper"])
     client.device_id = "TEST_DEVICE"
     workflow = make_workflow().model_copy(
         update={
@@ -975,37 +999,47 @@ async def test_upgrade_resumes_the_prepared_legacy_checkpoint(tmp_path: Path, st
 
     sent = AsyncMock(return_value=SimpleNamespace(event_id="$delivered"))
     slot = migrated_slot_id(ROOM_ID, LEGACY_TASK_ID)
-    try:
-        with (
-            patch.object(client_delivery, "send_frozen_outcome", sent),
-            patch.object(
-                scheduling_runtime,
-                "complete_recurring_occurrence",
-                new=AsyncMock(side_effect=checkpoint),
-            ) as advance,
-        ):
-            if startup == "disabled":
-                assert await restore_schedules(runtime, steward, ROOM_ID) == 1
-                assert room.task(slot)["content"]["owner"] == ids["general"]
-                return
-            if startup == "retryable":
-                restored = await restore_schedules(runtime, steward, ROOM_ID)
-                pending = room.task(slot)["content"]
-                assert (pending["owner"], pending["status"]) == (client.user_id, "pending")
-                assert room.events[source]["content"] == {}
-                assert restored == 0
-                assert not runtime._runners
-                sent.assert_not_awaited()
-                bot.client = client
-                bot.running = bot.first_sync_complete = True
-            assert await restore_schedules(runtime, bot, ROOM_ID) == 1
-            await asyncio.wait_for(settled.wait(), timeout=2)
-            sent.assert_awaited_once()
-            advance.assert_awaited_once()
-            assert sent.await_args.args[0] is client
-            assert (sent.await_args.kwargs["transaction_id"], sent.await_args.args[2]["body"]) == (
-                occurrence.transaction_id,
-                "Already prepared",
-            )
-    finally:
-        await runtime.stop()
+    with (
+        patch.object(bot, "awaiting_room_state", new=AsyncMock(return_value=False)),
+        patch.object(client_delivery, "send_frozen_outcome", sent),
+        patch.object(
+            scheduling_runtime,
+            "complete_recurring_occurrence",
+            new=AsyncMock(side_effect=checkpoint),
+        ) as advance,
+    ):
+        if startup != "running":
+            restored = await restore_schedules(runtime, steward, ROOM_ID)
+            pending = room.task(slot)["content"]
+            assert (pending["owner"], pending["status"]) == (client.user_id, "pending")
+            assert room.events[source]["content"] == {}
+            assert restored == 0
+            assert not runtime._runners
+            sent.assert_not_awaited()
+        fleet._slots["helper"].disabled = False
+        bot.client = client
+        bot.running = bot._first_sync_done = True
+        assert await restore_schedules(runtime, bot, ROOM_ID) == 1
+        await asyncio.wait_for(settled.wait(), timeout=2)
+        sent.assert_awaited_once()
+        advance.assert_awaited_once()
+        assert sent.await_args.args[0] is client
+        assert (sent.await_args.kwargs["transaction_id"], sent.await_args.args[2]["body"]) == (
+            occurrence.transaction_id,
+            "Already prepared",
+        )
+
+
+@pytest.mark.asyncio
+async def test_upgrade_leaves_a_router_schedule_pending_without_dm_proof(legacy_heir: _LegacyHeir) -> None:
+    """Membership alone cannot elect a clientless bot that has no durable retention proof."""
+    bot, steward, room, ids = legacy_heir
+    source = SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID
+    workflow = make_workflow(due=False).model_copy(update={"message": "@helper water the plants"})
+    content = {"workflow": workflow.model_dump_json()}
+    room._put(*source, content, ids["router"])
+
+    assert await restore_schedules(bot.orchestrator.scheduled_tasks, steward, ROOM_ID) == 0
+    assert schedule_address(migrated_slot_id(ROOM_ID, LEGACY_TASK_ID)) not in room.events
+    assert room.events[source]["content"] == content
+    assert not await bot.retains_joined_room(ROOM_ID)
