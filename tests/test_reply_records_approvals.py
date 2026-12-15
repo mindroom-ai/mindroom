@@ -142,15 +142,8 @@ def _pausing_stream(paused: PausedAttempt) -> Callable[..., AsyncIterator[str]]:
     return stream
 
 
-@asynccontextmanager
-async def _approval_bot(
-    tmp_path: Path,
-    *,
-    requires_human: bool,
-    cards: list[MatrixDelivery] | None = None,
-) -> AsyncIterator[AgentBot]:
-    """Start a bot whose approval cards the router posts; ``cards`` collects every card delivery it sends."""
-    bot = await _streaming_bot(tmp_path)
+def _configure_approval_test_transport(bot: AgentBot, cards: list[MatrixDelivery] | None = None) -> None:
+    """Attach the router's mock card transport to a real approval runtime."""
     # Tool markers are not what these tests are about.
     bot.config.defaults.show_tool_calls = False
 
@@ -171,6 +164,18 @@ async def _approval_bot(
         sender_bot=lambda _entity_name, _room_id: object(),
         sender_device_id=AsyncMock(return_value="DEVICE"),
     )
+
+
+@asynccontextmanager
+async def _approval_bot(
+    tmp_path: Path,
+    *,
+    requires_human: bool,
+    cards: list[MatrixDelivery] | None = None,
+) -> AsyncIterator[AgentBot]:
+    """Start a bot whose approval cards the router posts; ``cards`` collects every card delivery it sends."""
+    bot = await _streaming_bot(tmp_path)
+    _configure_approval_test_transport(bot, cards)
     try:
         with patch(
             "mindroom.approval.response.evaluate_tool_approval",
@@ -637,6 +642,7 @@ async def test_a_restart_keeps_the_conversation_of_a_pending_approval_busy(tmp_p
         assert not coordinator.approval_holds(target.room_id, target.resolved_thread_id)
         await restarted._take_over_replies()
         assert coordinator.approval_holds(target.room_id, target.resolved_thread_id)
+        assert coordinator.continued_replies == {"$event": None}
         assert target.resolved_thread_id in restarted.active_thread_ids_for_room(target.room_id)
         assert target.resolved_thread_id not in restarted.active_working_thread_ids_for_room(target.room_id)
 

@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 
 from mindroom import reply_lifecycle as rl
 from mindroom.logging_config import get_logger
+from mindroom.message_target import ResponseLifecycleKey
 from mindroom.reply_lifecycle import (
     CancelSpan,
     Effect,
@@ -693,14 +694,27 @@ def _owner_lost(
     return tuple(applied)
 
 
-def _continued_sources(transaction: Transaction, principal_id: str) -> frozenset[str]:
-    """Return the sources still pending in the journal of the replies that have not ended, which replay continues."""
-    continued: set[str] = set()
+def _continued_replies(transaction: Transaction, principal_id: str) -> dict[str, ResponseLifecycleKey | None]:
+    """Index pending physical sources; only reclaimable interrupted turns have ordering targets."""
+    continued: dict[str, ResponseLifecycleKey | None] = {}
     for found in reply_messages.in_states(transaction, principal_id, (rl.ReplyState.ACTIVE, rl.ReplyState.PAUSED)):
         last = reply_spans.load(transaction, principal_id, found.last_span_id)
         assert last is not None
-        continued.update(journal.pending_among(transaction, principal_id, last.sources.pending_event_ids))
-    return frozenset(continued)
+        pending = journal.pending_among(transaction, principal_id, last.sources.pending_event_ids)
+        if (
+            found.state is rl.ReplyState.ACTIVE
+            and last.kind is not rl.SpanKind.REGENERATION
+            and (
+                last.outcome in rl.RESTART_INTERRUPTED_OUTCOMES
+                # Approval recovery, not takeover, releases an interrupted resume to ordinary replay.
+                or (last.kind is rl.SpanKind.APPROVAL_RESUME and found.current_span_id == last.span_id)
+            )
+        ):
+            continued.update(dict.fromkeys(pending, ResponseLifecycleKey(found.room_id, found.thread_id)))
+        else:
+            for source in pending:
+                continued.setdefault(source)
+    return continued
 
 
 # ---------------------------------------------------------------------------
@@ -1082,9 +1096,9 @@ class ReplyStore(PrincipalRows):
         """End what an older bot instance left running on these replies; see ``_owner_lost``."""
         return await self._write(_owner_lost, active_generation=active_generation, now_ns=now_ns)
 
-    async def continued_sources(self) -> frozenset[str]:
-        """Return the pending sources of the replies that have not ended; see ``_continued_sources``."""
-        return await self._read(_continued_sources)
+    async def continued_replies(self) -> dict[str, ResponseLifecycleKey | None]:
+        """Return the pending replies replay continues after takeover."""
+        return await self._read(_continued_replies)
 
     async def supersede_replay(self, source_event_ids: tuple[str, ...], *, now_ns: int) -> AppliedTransition | None:
         """Settle a superseded replay's sources with the reply they left; see ``_supersede_replay``."""
