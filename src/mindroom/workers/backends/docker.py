@@ -235,6 +235,10 @@ def _open_health_http_client(*, timeout: float) -> httpx.Client:
     return client_factory(timeout=timeout)
 
 
+class _DockerBackendShuttingDownError(WorkerBackendError):
+    """Worker startup stopped because the backend is shutting down."""
+
+
 class _WorkerImageIncompatibleError(WorkerBackendError):
     """A ready worker answered the health check with another protocol."""
 
@@ -680,7 +684,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
             metadata.lifecycle = mark_worker_idle(metadata.lifecycle)
             self._save_metadata(paths, metadata)
 
-    def ensure_worker(  # noqa: PLR0915 - one locked startup and failure cleanup sequence
+    def ensure_worker(  # noqa: C901, PLR0915 - one locked startup and failure cleanup sequence
         self,
         spec: WorkerSpec,
         *,
@@ -749,6 +753,11 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
                     )
                     # A worker is replaced once; a replacement that still mismatches fails the request.
                     self._wait_for_ready(container, on_poll_tick=reporter.on_poll_tick)
+            except _DockerBackendShuttingDownError as exc:
+                self._invalidate_ready_worker(spec.worker_key)
+                if reporter is not None:
+                    reporter.finish(exc)
+                raise  # Let shutdown force-remove the container without a graceful stop here.
             except Exception as exc:
                 self._invalidate_ready_worker(spec.worker_key)
                 failure_reason = str(exc)
@@ -1341,7 +1350,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
     def _check_not_shutting_down(self) -> None:
         if self._shutdown_event.is_set():
             msg = "Docker worker backend is shutting down."
-            raise WorkerBackendError(msg)
+            raise _DockerBackendShuttingDownError(msg)
 
     def _wait_for_ready(
         self,

@@ -187,7 +187,7 @@ class _FakeContainer:
         self.reload()
 
     def remove(self, force: bool = True) -> None:
-        del force
+        assert force or self.status != "running"
         self.removed += 1
         self.status = "removed"
 
@@ -4853,14 +4853,21 @@ def test_shutdown_interrupts_docker_worker_readiness(
     """Wake a cold worker's readiness wait, release its real lease, and remove its container exactly once."""
     backend, fake_client, _sync_calls = _backend(monkeypatch, tmp_path, ready_timeout_seconds=60.0)
     _use_real_wait_for_ready(monkeypatch, backend)
-    polling, allow_ready = threading.Event(), threading.Event()
+    waiting, release_probe, allow_ready = threading.Event(), threading.Event(), threading.Event()
     ready = httpx.Response(200, json={"status": "ok", "worker_protocol": WORKER_PROTOCOL_VERSION})
-    _install_health(monkeypatch, lambda _url: ready if allow_ready.is_set() else httpx.Response(503))
+
+    def health(_url: str) -> httpx.Response:
+        if shutdown_path == "early-signal":
+            waiting.set()
+            assert release_probe.wait(timeout=5.0)
+        return ready if allow_ready.is_set() else httpx.Response(503)
+
+    _install_health(monkeypatch, health)
     monkeypatch.setattr(docker_backend_module, "_READY_POLL_INTERVAL_SECONDS", 4.0)
     monkeypatch.setattr(
         backend._progress,
         "start_reporter",
-        lambda _spec: SimpleNamespace(on_poll_tick=polling.set, finish=lambda _error: None),
+        lambda _spec: SimpleNamespace(on_poll_tick=waiting.set, finish=lambda _error: None),
     )
     spec = _spec(backend, _TEST_UNSCOPED_WORKER_KEY)
     configured = ConfiguredWorkerBackend(signature=("docker",), cleanup_signature=("docker",), build=lambda _: backend)
@@ -4877,9 +4884,11 @@ def test_shutdown_interrupts_docker_worker_readiness(
         with ThreadPoolExecutor(max_workers=2) as executor:
             startup = executor.submit(start_with_lease)
             try:
-                assert polling.wait(timeout=5.0)
+                assert waiting.wait(timeout=5.0)
                 if shutdown_path == "early-signal":
+                    # Signal while healthz is in flight; the returning 503 must not trigger a graceful stop.
                     workers_runtime_module.begin_primary_worker_manager_shutdown()
+                    release_probe.set()
                 else:
                     stopping = executor.submit(shutdown)
                 with pytest.raises(WorkerBackendError, match=r"^Docker worker backend is shutting down\.$"):
@@ -4890,8 +4899,9 @@ def test_shutdown_interrupts_docker_worker_readiness(
             finally:
                 # Even a broken implementation must let the executor join instead of waiting the full ready timeout.
                 allow_ready.set()
+                release_probe.set()
         [container] = fake_client.containers.created_containers
-        assert (container.stopped, container.removed) == (1, 1)
+        assert (container.stopped, container.removed) == (0, 1)
         [handle] = backend.list_workers()
         assert handle.status == "idle"
         with pytest.raises(WorkerBackendError, match="Docker worker backend is shutting down"):
