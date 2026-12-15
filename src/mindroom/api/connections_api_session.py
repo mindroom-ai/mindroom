@@ -36,10 +36,12 @@ if TYPE_CHECKING:
 
 __all__ = [
     "connections_api_cors_origins",
+    "exchange",
     "is_connections_data_path",
     "require_connections_api_mutation",
     "require_connections_api_user",
     "require_connections_bearer_user",
+    "revoke",
     "router",
 ]
 

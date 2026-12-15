@@ -27,7 +27,6 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import WorkerScope
 
 __all__ = [
-    "CONNECTIONS_PENDING_OAUTH_STATE_KIND",
     "PendingOAuthState",
     "consume_connections_oauth_callback",
     "consume_connections_oauth_receipt",
@@ -40,7 +39,7 @@ __all__ = [
 
 _PENDING_OAUTH_STATE_TTL_SECONDS = 600
 _PENDING_OAUTH_STATE_KIND = "dashboard_oauth_state"
-CONNECTIONS_PENDING_OAUTH_STATE_KIND = "connections_api_oauth_state"
+_CONNECTIONS_PENDING_OAUTH_STATE_KIND = "connections_api_oauth_state"
 _CONNECTIONS_OAUTH_RECEIPT_KIND = "connections_api_oauth_receipt"
 # The hosted Google relay's sealed code lives at most five minutes; a return code must not extend that window.
 _CONNECTIONS_OAUTH_RECEIPT_TTL_SECONDS = 180
@@ -107,7 +106,7 @@ def issue_pending_oauth_state(
         # Chat starts always issue both.
         assert completion_secret
         assert flow_id
-        kind = CONNECTIONS_PENDING_OAUTH_STATE_KIND
+        kind = _CONNECTIONS_PENDING_OAUTH_STATE_KIND
         chat_binding = {
             "client_origin": request.headers["origin"],
             "deployment_origin": require_connections_public_origin(request, runtime_paths),
@@ -157,7 +156,7 @@ def consume_connections_oauth_callback(
 ) -> dict[str, object] | None:
     """Consume Chat's pending provider state, never a standalone, dashboard or MCP flow's state."""
     try:
-        data = read_opaque_oauth_state(paths, kind=CONNECTIONS_PENDING_OAUTH_STATE_KIND, token=state)
+        data = read_opaque_oauth_state(paths, kind=_CONNECTIONS_PENDING_OAUTH_STATE_KIND, token=state)
     except OAuthProviderError:
         return None  # The standalone path can validate its own kind.
     if data.get("service") != service or data.get("deployment_origin") != require_connections_public_origin(
@@ -166,7 +165,7 @@ def consume_connections_oauth_callback(
     ):
         raise _invalid_receipt()
     try:
-        return consume_opaque_oauth_state(paths, kind=CONNECTIONS_PENDING_OAUTH_STATE_KIND, token=state)
+        return consume_opaque_oauth_state(paths, kind=_CONNECTIONS_PENDING_OAUTH_STATE_KIND, token=state)
     except OAuthProviderError as exc:
         raise _invalid_receipt() from exc
 
