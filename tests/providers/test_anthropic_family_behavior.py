@@ -22,13 +22,18 @@ from pydantic import BaseModel
 from structlog.testing import capture_logs
 
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks
+from mindroom.agent_loop.run import run_agent
 from mindroom.budgets.pricing import model_prices
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing, ModelPricingTier
 from mindroom.constants import resolve_runtime_paths
 from mindroom.error_handling import describe_reply_error
+from mindroom.history.request_messages import scope_history_messages
 from mindroom.history.request_size import RequestSizer
+from mindroom.history.run_checkpoint import recover_interrupted_run
+from mindroom.history.storage import new_scope_session
 from mindroom.history.summary_fork import SummaryFork, prepare_fork_request
+from mindroom.history.types import HistoryScope
 from mindroom.llm.errors import (
     MISSING_API_KEY,
     AuthenticationFailed,
@@ -58,6 +63,7 @@ from mindroom.llm.provider import (
 )
 from mindroom.llm.request_context import bind_request_headers
 from mindroom.llm.request_identity import is_v2_stamp, request_prefixes
+from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.llm.usage import MessageMetrics, RunMetrics, TokenCounts
 from mindroom.loop_hooks import _prune_in_turn_tool_images_hook
 from mindroom.native_compaction import AFTER_CHECKPOINT_KEY, native_compaction_route
@@ -75,10 +81,11 @@ from mindroom.providers.pipeline import fallback as fallback_stage
 from mindroom.providers.pipeline import retry as retry_stage
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
+from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.token_counting.counts import count
 from mindroom.tool_system.tool_function import ToolValue
 from mindroom.usage.settlement import price_provider_calls, price_run_usage
-from tests.agent_loop.helpers import run_loop, spec, toolkit
+from tests.agent_loop.helpers import collect, context, run_loop, spec, toolkit
 from tests.providers.anthropic_family_support import (
     CLAUDE_USAGE,
     ROUTE_CONFIGS,
@@ -1597,6 +1604,77 @@ _EARLIER_THINKING = {"type": "thinking", "thinking": "", "signature": "sig-earli
 _LOOP_THINKING = {"type": "thinking", "thinking": "", "signature": "sig-loop"}
 _LOOP_REDACTED = {"type": "redacted_thinking", "data": "opaque"}
 _LOOP_CALL = {"type": "tool_use", "id": "toolu_1", "name": "look", "input": {}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["completed", "recovered", "stopped"])
+@pytest.mark.parametrize("new_ephemeral", [False, True])
+async def test_ephemeral_bound_thinking_only_replays_live(tmp_path: Path, ending: str, *, new_ephemeral: bool) -> None:
+    """Even with strict binding, history omits ephemeral-bound thinking without losing the tool exchange."""
+    thinking = {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "error"}}
+    signed = {**_LOOP_THINKING, "thinking": "Check the sample."}
+    text = {"type": "text", "text": "I found the sample."}
+    blocks = [signed, _LOOP_REDACTED, text, _LOOP_CALL]
+    done = {"type": "text", "text": "The sample is ready."}
+    wire = Wire(sse_reply(blocks, stop_reason="tool_use"), sse_reply([done]))
+    provider = route_provider("anthropic", tmp_path, wire, extra_kwargs={"thinking": thinking})
+    template = replace(EMPTY_REQUEST, overrides=RequestOverrides(prompt_cache=False))
+    ephemeral = Message(role="user", content="Current sample instructions.", ephemeral=True)
+    user = Message(role="user", content="Find the sample.")
+    ctx = context()
+    scope = HistoryScope(kind="agent", scope_id="code")
+    session = new_scope_session(session_id=ctx.session_id, scope=scope)
+    store = create_agent_state_storage(scope.scope_id, tmp_path)
+
+    def look() -> str:
+        """Return the sample result."""
+        return "Found."
+
+    if ending == "recovered":
+        turn = await claude_turn(provider, replace(template, messages=(ephemeral, user)))
+        run = RunRecord(
+            run_id=ctx.run_id,
+            agent_id=scope.scope_id,
+            status=RunStatus.cancelled,
+            messages=[user, turn.message],
+            tools=[ToolExecution(tool_call_id="toolu_1", tool_name="look", result="Found.")],
+        )
+    else:
+        agent = spec(provider, toolkit(look, stop_after_call=ending == "stopped"))
+        _, run = await collect(run_agent(agent, [ephemeral, user], ctx=ctx, persist=None, request_template=template))
+        if ending == "completed":
+            assert wire.body(1)["messages"][1]["content"] == blocks
+        else:
+            assert run.messages[-1].stop_after_tool_call
+    assert {"type": "text", "text": ephemeral.content} in wire.body(0)["messages"][0]["content"]
+    assert store.save_run(session, run, record_usage=False) == "written"
+    if ending == "recovered":
+        assert recover_interrupted_run(store, session, run)
+    loaded = store.load_session(ctx.session_id)
+    assert loaded is not None
+    history = scope_history_messages(
+        loaded.runs,
+        scope=scope,
+        num_history_runs=None,
+        num_history_messages=None,
+        max_tool_calls_from_history=None,
+    )
+    assert all(message.from_history for message in history)
+    unrelated = Message(role="user", content="Unrelated instructions.", ephemeral=True)
+    unmarked = Message(role="assistant", from_history=True, provider_data={"claude_blocks": [_EARLIER_THINKING, done]})
+    follow_up = (*history, Message(role="user", content="Ready?"), unmarked, Message(role="user", content="And now?"))
+    await claude_turn(provider, replace(template, messages=(*follow_up, unrelated) if new_ephemeral else follow_up))
+
+    body = wire.body()
+    assistants = [turn["content"] for turn in body["messages"] if turn["role"] == "assistant"]
+    assert assistants[0] == [text, _LOOP_CALL]
+    assert assistants[1:-1] == ([[done]] if ending == "completed" else [])
+    assert assistants[-1] == [_EARLIER_THINKING, done]
+    assert body["messages"][2]["content"][0] == {"type": "tool_result", "tool_use_id": "toolu_1", "content": "Found."}
+    assert body["thinking"] == thinking
+    assert history[1].reasoning_content == signed["thinking"]
+    assert history[1].redacted_reasoning_content == _LOOP_REDACTED["data"]
+    assert (history[1].provider_data or {})["claude_blocks"] == blocks
 
 
 def _two_turns_with_a_tool_loop() -> list[Message]:

@@ -27,6 +27,7 @@ from mindroom.history.compaction_status import report_compaction_status
 from mindroom.history.summary_input import build_summary_input
 from mindroom.history.tool_pruning import tool_output_recovery_receipt
 from mindroom.history.turn_recorder import TurnRecorder
+from mindroom.history.unread_tool_results import UnreadToolResults
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, ToolExecution
 from mindroom.prompts import BACKGROUND_JOBS_ENDED_NOTICE
@@ -51,6 +52,7 @@ from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.toolkits import adapt_callable
 from tests.delegation_helpers import _delegate_runtime_context, _runtime_paths
 from tests.fakes.scripted_model import ScriptedModel, ScriptStep, answer, calls, tool_call
+from tests.history_helpers import unread_tool_results_data
 from tests.support.turn_mocks import make_turn_context
 from tests.tool_job_helpers import (
     always_owned,
@@ -258,7 +260,12 @@ async def test_jobs_that_end_between_steps_are_reported_once_together(tmp_path: 
         await conversation.runtime.shutdown()
 
 
+_SAMPLE_REPORT = "Sample observation. " * 500
+_SAVED_SAMPLE = {"status": "saved_to_file", "path": "report.txt", "bytes": 12, "preview": _SAMPLE_REPORT}
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lookup_enabled", [True, False])
 @pytest.mark.parametrize(
     ("tool_name", "envelope"),
     [
@@ -267,7 +274,7 @@ async def test_jobs_that_end_between_steps_are_reported_once_together(tmp_path: 
             {
                 "run_id": "workflow-1",
                 "status": "completed",
-                "report": '{"ok": true}',
+                "report": json.dumps({"sample": _SAMPLE_REPORT}),
                 "runtime": {"status": "completed"},
                 "nodes": [],
                 "notice": "1 call failed, handled by script (n1)",
@@ -276,18 +283,23 @@ async def test_jobs_that_end_between_steps_are_reported_once_together(tmp_path: 
         ),
         pytest.param(
             "workflow_write",
-            {"run_id": "workflow-2", "status": "completed", "report": {"ok": True}, "runtime": {}},
+            {"run_id": "workflow-2", "status": "completed", "report": {"sample": _SAMPLE_REPORT}, "runtime": {}},
             id="headless-workflow",
         ),
         pytest.param(
             "workflow_write",
-            {"run_id": "workflow-3", "status": "failed", "error": "Workflow failed", "runtime": {}},
+            {"run_id": "workflow-3", "status": "failed", "error": _SAMPLE_REPORT, "runtime": {}},
             id="failed-headless-workflow",
+        ),
+        pytest.param(
+            "job",
+            {"run_id": "job-1", "status": "completed", "report": _SAMPLE_REPORT, "runtime": {}},
+            id="collected-job",
         ),
         pytest.param(
             "run_subagent",
             {
-                "result": '{"ok": true}',
+                "result": _SAMPLE_REPORT,
                 "runtime": {"status": "completed"},
                 "receipt": "Subagent ID: child-1",
                 "handoff": "Subagent notes:\n- update: Check the second file.",
@@ -298,9 +310,7 @@ async def test_jobs_that_end_between_steps_are_reported_once_together(tmp_path: 
             "continue_subagent",
             {
                 "mindroom_tool_output": {
-                    "status": "saved_to_file",
-                    "path": "report.txt",
-                    "bytes": 12,
+                    **_SAVED_SAMPLE,
                     "format": "text",
                     "runtime": {"status": "completed"},
                     "subagent_receipt": "Subagent ID: child-1",
@@ -309,10 +319,11 @@ async def test_jobs_that_end_between_steps_are_reported_once_together(tmp_path: 
             },
             id="delegation-file",
         ),
+        pytest.param("write_report", {"mindroom_tool_output": _SAVED_SAMPLE}, id="ordinary-file"),
         pytest.param(
-            "write_report",
-            {"mindroom_tool_output": {"status": "saved_to_file", "path": "report.txt", "bytes": 12, "format": "text"}},
-            id="ordinary-file",
+            "shell",
+            {"mindroom_tool_output": {"status": "error", "error": "Capture rejected: " + _SAMPLE_REPORT}},
+            id="capture-rejected",
         ),
     ],
 )
@@ -320,6 +331,8 @@ async def test_background_notice_keeps_structured_delivery_json(
     tmp_path: Path,
     tool_name: str,
     envelope: dict[str, object],
+    *,
+    lookup_enabled: bool,
 ) -> None:
     """A separate job ending does not alter a structured report, receipt, or child's handoff."""
     conversation = await _conversation(tmp_path)
@@ -335,12 +348,37 @@ async def test_background_notice_keeps_structured_delivery_json(
         await conversation.start("job_a")
         with tool_runtime_context(conversation.context), job_notice_context(JobNotices()):
             response = await run_job_turn(job_actor(), model, "work", generated=generated)
-        [message] = _tool_results(response)
+        [result] = [message for message in response.messages if message.role == "tool"]
+        message = result.get_content_string()
         delivery = literal_eval(message) if tool_name == "write_report" else json.loads(message)
         notice = delivery.get("mindroom_tool_output", delivery).pop("notices")
         assert "`job_a`" in notice
         assert BACKGROUND_JOBS_ENDED_NOTICE in notice
         assert delivery == envelope
+
+        capture = envelope.get("mindroom_tool_output")
+        status_note = "Compaction skipped for this batch."
+        if isinstance(capture, dict):
+            report_compaction_status([result], response, (), status_note, strict=True)
+        assert "appended_tool_notice" not in result.to_dict()
+
+        def size(messages: list[Message]) -> tuple[list[Message], int]:
+            return messages, sum(len(message.get_content_string()) for message in messages)
+
+        unread = UnreadToolResults(((1, result),), (), lookup=lambda: lookup_enabled, keep_verbatim=frozenset())
+        handoff, measured = unread.fit(size, 1024)
+        [projected] = unread_tool_results_data(handoff)["results"]
+        assert measured <= 1024
+        assert "content" not in projected
+        if isinstance(capture, dict):
+            expected_status = "saved_to_file" if capture["status"] == "saved_to_file" else "original_not_captured"
+            assert projected["status"] == expected_status
+            assert projected["notices"] == notice
+            assert projected["appended_notice"] == status_note
+        else:
+            assert projected["status"] == ("available" if lookup_enabled else "unavailable")
+            assert projected.get("appended_notice") == notice
+        assert json.dumps(projected).count("`job_a`") == 1
     finally:
         await conversation.runtime.shutdown()
 
