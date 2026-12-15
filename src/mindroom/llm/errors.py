@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar
 
 from mindroom.llm.usage import MessageMetrics
@@ -108,10 +109,18 @@ class ContextWindowExceeded(ProviderError):  # noqa: N818
     """
 
 
+@dataclass(frozen=True, slots=True)
+class InlineFileRejection:
+    """A recognized file-only rejection: nonempty IDs are exact, empty IDs have no learnable route."""
+
+    ids: frozenset[str]
+    route: str | None
+
+
 class InvalidRequest(ProviderError):  # noqa: N818
     """The provider rejected the request body; retrying the same body cannot succeed."""
 
-    rejected_inline_route: str | None = None  # Only set when rejected_media is traced to a wire MIME rejection.
+    inline_file_rejection: InlineFileRejection | None = None  # None means no recognized inline file rejection.
 
 
 class ToolFreeRequestUnsupported(ProviderError):  # noqa: N818
@@ -260,6 +269,7 @@ __all__ = [
     "TRANSPORT_TIMEOUT",
     "AuthenticationFailed",
     "ContextWindowExceeded",
+    "InlineFileRejection",
     "InvalidRequest",
     "ModelOutputLimitError",
     "ModelSafeguardRefusal",

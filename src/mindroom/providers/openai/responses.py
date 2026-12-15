@@ -48,8 +48,8 @@ from mindroom.providers.openai.codex_auth import (
 from mindroom.providers.openai.codex_usage import require_included_usage
 from mindroom.providers.openai.errors import (
     attribute_openrouter_file_rejection,
+    codex_inline_file_rejection,
     provider_error,
-    rejected_inline_files,
     rejected_media,
     sdk_failures,
 )
@@ -448,9 +448,7 @@ class ResponsesAdapter:
         auth: CodexClientAuth | None = None,
     ) -> tuple[dict[str, Any], ResponsesReplay]:
         replay = request_replay(self.wire, request, cache_route_key=route, encrypted_owner=encrypted_owner)
-        if (self.wire.reset_scope is not None and route is not None) or (
-            self.wire.route == "codex" and request.rejected_inline_files is not None
-        ):
+        if route is not None and (self.wire.reset_scope is not None or self.wire.route == "codex"):
             replay = replace(replay, inline_file_ids={})
         return self._request_kwargs(request, replay, auth=auth), replay
 
@@ -470,30 +468,25 @@ class ResponsesAdapter:
             learning_route=learning_route,
         ):
             return
-        if (
-            self.wire.route == "codex"
-            and isinstance(failure, InvalidRequest)
-            and replay.inline_file_ids
-            and (
-                ids := rejected_inline_files(
-                    error,
-                    failure,
-                    sdk_request_body(kwargs, SDK_OPTION_KEYS),
-                    replay.inline_file_ids,
-                )
-            )
-        ):
-            failure.rejected_media = ids
-            failure.rejected_inline_route = learning_route
-        else:
-            failure.rejected_media = rejected_media(
+        if self.wire.route == "codex" and isinstance(failure, InvalidRequest) and replay.inline_file_ids is not None:
+            inline = codex_inline_file_rejection(
                 error,
-                kwargs,
-                replay.history[replay.sent_from :],
-                chat=False,
-                provider=self.identity.provider,
-                endpoint=self.identity.endpoint,
+                failure,
+                sdk_request_body(kwargs, SDK_OPTION_KEYS),
+                replay.inline_file_ids,
+                learning_route=learning_route,
             )
+            failure.inline_file_rejection = inline
+            if inline is not None and inline.ids:
+                return
+        failure.rejected_media = rejected_media(
+            error,
+            kwargs,
+            replay.history[replay.sent_from :],
+            chat=False,
+            provider=self.identity.provider,
+            endpoint=self.identity.endpoint,
+        )
 
     def _request_kwargs(
         self,
