@@ -22,6 +22,7 @@ from mindroom.matrix_content_keys import (
     SCHEDULED_TASK_EVENT_TYPE,
     SCHEDULED_TASK_EVENT_TYPES,
 )
+from mindroom.message_target import MessageTarget
 from mindroom.orchestration.entity_fleet import _FleetShutdown
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.scheduling import runtime as scheduling_runtime
@@ -39,10 +40,13 @@ from mindroom.scheduling.tasks import (
     get_scheduled_tasks_for_room,
     persist_scheduled_task_state,
     save_edited_scheduled_task,
+    schedule_task,
     scheduled_task_state_lock,
 )
+from mindroom.tool_system.runtime_context import ToolRuntimeContext
+from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.identity_helpers import entity_ids
-from tests.runtime_fixture_helpers import make_matrix_client_mock
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_matrix_client_mock, make_relation_lookup
 from tests.scheduling_helpers import (
     persist_schedule_writer,
     scheduled_task_runtime,
@@ -948,6 +952,72 @@ async def test_interrupted_upgrade_keeps_other_work_and_does_not_republish_a_new
     assert recovered.workflow.message == ("Newer edit" if existing else workflow.message)
     assert room.events[SCHEDULED_TASK_EVENT_TYPE, _LEGACY_ID]["content"] == {}
     await restarted.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source_read_fails", [False, True])
+async def test_creation_reuses_a_settled_migrated_slot_only_after_source_cleanup(
+    tmp_path: Path,
+    source_read_fails: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A settled generation keeps its physical address until it has retired the old source."""
+    config, paths, ids = _config_and_ids(tmp_path)
+    room = _SharedRoom({ids["general"]: 60})
+    client = room.client(ids["general"])
+    bot = scheduling_bot(client, agent_name="general")
+    runtime = _runtime(paths, config, {"general": bot})
+    source = SCHEDULED_TASK_EVENT_TYPE, _LEGACY_ID
+    powers = room.events["m.room.power_levels", ""]["content"]
+    powers["events"] = {SCHEDULED_TASK_EVENT_TYPE: 100}
+    room._put(*source, {"workflow": _workflow(due=False).model_dump_json()}, ids["general"])
+    context = make_test_tool_runtime_context(
+        agent_name="general",
+        conversation_reader=make_conversation_reader_mock(),
+        relations=make_relation_lookup(),
+        target=MessageTarget.resolve(room_id=ROOM_ID, thread_id="$thread", reply_to_event_id=None),
+        requester_id="@alice:localhost",
+        client=client,
+        config=config,
+        runtime_paths=paths,
+        room=client.rooms[ROOM_ID],
+    )
+    monkeypatch.setattr(
+        ToolRuntimeContext, "responder_candidates_for_current_room", AsyncMock(return_value=["general"])
+    )
+    read = client.room_get_state_event.side_effect
+
+    async def read_source_if_visible(room_id: str, event_type: str, state_key: str = "") -> nio.Response:
+        if source_read_fails and (event_type, state_key) == source:
+            return nio.RoomGetStateEventError("forbidden", "M_FORBIDDEN")
+        return await read(room_id, event_type, state_key)
+
+    try:
+        assert await runtime.restore_room(bot, ROOM_ID) == 1
+        [migrated_id] = runtime._runners
+        await cancel_scheduled_task(client, ROOM_ID, _LEGACY_ID, paths, runtime)
+        client.room_get_state_event.side_effect = read_source_if_visible
+
+        await schedule_task(context, message="Before cleanup", delay_seconds=60, new_thread=False)
+
+        assert room.task(migrated_id)["content"]["task_id"] == migrated_id
+        assert room.task(migrated_id)["content"]["status"] == "cancelled"
+        assert room.events[source]["content"]
+        assert len(await get_scheduled_tasks_for_room(client, ROOM_ID, paths)) == 1
+
+        client.room_get_state_event.side_effect = read
+        powers["events"] = {}
+        assert await runtime.restore_room(bot, ROOM_ID) == 1
+        assert room.events[source]["content"] == {}
+
+        await schedule_task(context, message="After cleanup", delay_seconds=60, new_thread=False)
+
+        replacement = room.task(migrated_id)["content"]
+        assert replacement["status"] == "pending"
+        assert replacement["task_id"] != migrated_id
+        assert await get_scheduled_task(client, ROOM_ID, _LEGACY_ID, paths) is None
+    finally:
+        await runtime.stop()
 
 
 @pytest.mark.asyncio

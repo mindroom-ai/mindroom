@@ -839,12 +839,23 @@ async def _claim_schedule_slot(context: ToolRuntimeContext) -> AsyncIterator[str
         async with scheduled_task_state_lock(client, room_id, candidate.task_id):
             try:
                 current = await _read_scheduled_task_state(client, room_id, candidate.task_id, paths)
-            except ScheduledTaskStateReadError as error:
+                if current is None or not _reusable_slot(current[0], client.user_id):
+                    continue
+                # LEGACY_COMPAT: Only the migrated generation can retire its old source.
+                # Legacy format: com.mindroom.scheduled.task with the old task ID as the state key.
+                # Last legacy release: v2026.12.457 wrote per-task state; v2026.12.458 added slots for new tasks.
+                # Handling: Reuse a settled migrated slot only after a fresh read proves the source is empty or absent.
+                # Coverage: tests/test_scheduled_task_runtime.py::test_creation_reuses_a_settled_migrated_slot_only_after_source_cleanup.
+                if (old_id := current[0].legacy_id) is not None:
+                    async with asyncio.timeout(5):
+                        source = await read_schedule_event(client, room_id, (SCHEDULED_TASK_EVENT_TYPE, old_id))
+                    if source is not None and source["content"] != {}:
+                        continue
+            except (ScheduledTaskStateReadError, TimeoutError) as error:
                 logger.warning("schedule_slot_claim_read_failed", room_id=room_id, error=str(error))
                 continue
-            if current is not None and _reusable_slot(current[0], client.user_id):
-                yield new_slot_task_id(reuse=candidate.task_id)
-                return
+            yield new_slot_task_id(reuse=candidate.task_id)
+            return
     while True:
         task_id = new_slot_task_id()
         async with scheduled_task_state_lock(client, room_id, task_id):
