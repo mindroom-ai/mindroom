@@ -60,7 +60,7 @@ agents:
 | `options[].emoji` | string | No | Reaction button for the option. Defaults to `"❓"`. |
 | `options[].label` | string | No | Text shown for the option. Defaults to `"Option"`. |
 | `options[].value` | string | No | Value passed back to the agent. Defaults to the label in lowercase. |
-| `options[].recommended` | boolean | No | Set to `true` on one option with a distinct emoji to suggest it without selecting it. Omit the field when there is no recommendation. |
+| `options[].recommended` | boolean | No | Set to `true` on exactly one option with an explicit, distinct `emoji` to suggest it without selecting it; omitting `emoji` does not recommend the default reaction. |
 
 MindRoom replaces repeated emojis, including repeated `❓` defaults, with distinct reactions so every option stays selectable by emoji or number.
 
