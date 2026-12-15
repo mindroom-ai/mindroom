@@ -442,7 +442,8 @@ Connection names select sign-ins, not data boundaries: configure only destinatio
 Set `extra_kwargs.require_included_usage: true` on every model alias for the named Codex connection you want to protect (a boolean, `false` by default).
 This requires a named user sign-in on the official endpoint and no model fallbacks; priced protected models cannot use budget substitution either.
 Leave `extra_kwargs.codex_home` unset on protected models: the guard uses the named sign-in from Connections, not a local Codex CLI login.
-Config reloads apply this setting to new replies; they do not revoke the provider already selected for an in-flight reply.
+Config reloads apply this setting to new replies; an in-flight reply keeps its original allowance setting.
+As with other provider option edits, changing this setting, even by adding an explicit `false`, can cause an AI tag allowlist to block the reply’s next request.
 MindRoom checks the selected login once before every send and stops if OpenAI reports no included usage or MindRoom cannot verify it, even when paid credits are available.
 The check supports personal plans and fixed-seat Business plans that report an included Codex allowance; unknown and usage-based plans are not treated as permission.
 If OpenAI reports additional limits, all must permit the request because MindRoom cannot reliably tell which applies to the chosen model.
