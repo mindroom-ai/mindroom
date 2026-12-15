@@ -81,7 +81,7 @@ class InvalidToolArgumentsError(ValueError):
 
 
 class UnknownToolError(ValueError):
-    """A toolkit or function the catalog lacks; the message names what it does contain."""
+    """A requested toolkit or function could not be resolved in the offered catalog."""
 
 
 @dataclass(frozen=True, slots=True)

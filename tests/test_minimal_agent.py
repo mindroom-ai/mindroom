@@ -40,6 +40,7 @@ from mindroom.config.generated_agents import GeneratedAgentInfo
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, ModelConfig
 from mindroom.constants import primary_records_dir, resolve_runtime_paths
+from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.dispatch_source import HOOK_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.error_handling import MinimalModeUnavailableError, describe_reply_error
@@ -160,7 +161,7 @@ def test_explicit_mode_keeps_standard_factory_default(tmp_path: Path) -> None:
                 role="Long authored role",
                 instructions=["Long authored instruction"],
                 minimal_instructions=["Required short rule"],
-                tools=["shell"],
+                tools=["shell", {"filesystem": {"defer": True}}],
             ),
         },
     )
@@ -181,6 +182,7 @@ def test_explicit_mode_keeps_standard_factory_default(tmp_path: Path) -> None:
         runtime,
         None,
         agent_mode="minimal",
+        tool_names=("shell", "filesystem.read_file"),
         knowledge=None,
         model=turn_model(config, runtime, "helper"),
         plugins=config_plugins(config, runtime),
@@ -195,6 +197,8 @@ def test_explicit_mode_keeps_standard_factory_default(tmp_path: Path) -> None:
     assert turn.context_documents["role"].endswith("Long authored role")
     assert "Long authored instruction" in turn.context_documents["instructions"]
     assert _function_names(presented_build(minimal)) == ["bash"]
+    assert not minimal.surface.deferred
+    assert {"read_file", "write_file"}.intersection(_function_names(minimal)) == {"read_file"}
 
 
 def test_minimal_mode_with_background_jobs_keeps_its_shell_command(tmp_path: Path) -> None:
@@ -835,6 +839,15 @@ async def test_deferred_catalog_uses_normal_builder_without_opening_unrelated_to
 
     monkeypatch.setattr(toolkit_builder, "build_agent_toolkit", build)
     monkeypatch.setattr(agent_tools, "resolve_tool_settings", resolve_settings)
+    plugins = config_plugins(runtime.config, runtime.runtime_paths)
+    tools = agent_tools.resolve_agent_tools(runtime.config, "helper", plugins.tools)
+    duckduckgo = next(entry for entry in tools.candidates() if entry.name == "duckduckgo")
+    with pytest.raises(OSError, match="unavailable settings"):
+        tools.functions_for(duckduckgo, runtime.runtime_paths, None)
+    assert tools.function_name_bound(duckduckgo, runtime.runtime_paths, None, requested_name="calculate") == (
+        frozenset(),
+        frozenset(),
+    )
     minimal = agents.create_agent(
         "helper",
         runtime.config,
@@ -843,7 +856,7 @@ async def test_deferred_catalog_uses_normal_builder_without_opening_unrelated_to
         agent_mode="minimal",
         knowledge=None,
         model=turn_model(runtime.config, runtime.runtime_paths, "helper"),
-        plugins=config_plugins(runtime.config, runtime.runtime_paths),
+        plugins=plugins,
     )
     session = _session(runtime)
     with tool_runtime_context(runtime):
@@ -871,7 +884,12 @@ async def test_deferred_catalog_uses_normal_builder_without_opening_unrelated_to
             binding = await catalog.bind(key)
             assert binding.catalog.runtime_context.agent_name == "helper"
             assert binding.function.name == "calculate"
-            assert any(item["toolkit"] == "duckduckgo" and item.get("deferred") for item in catalog.metadata())
+            assert any(
+                item["toolkit"] == "duckduckgo"
+                and item.get("deferred")
+                and item["description"] == plugins.tools.entries["duckduckgo"].description
+                for item in catalog.metadata()
+            )
         finally:
             await catalog.close()
 
@@ -880,8 +898,8 @@ async def test_deferred_catalog_uses_normal_builder_without_opening_unrelated_to
 @pytest.mark.usefixtures("agent_cli_api")
 @pytest.mark.parametrize(
     "filter_key",
-    [None, "include_tools", "exclude_tools"],
-    ids=["opaque", "allowlisted", "excluded"],
+    [None, "include_tools", "exclude_tools", "saved", "shared"],
+    ids=["opaque", "allowlisted", "excluded", "malformed-saved", "shared-exclusion"],
 )
 async def test_minimal_bare_call_needs_a_unique_owner_without_opening_opaque_plugins(
     tmp_path: Path,
@@ -895,28 +913,40 @@ async def test_minimal_bare_call_needs_a_unique_owner_without_opening_opaque_plu
 
         def __init__(self) -> None:
             built.append(self.owner)
-            super().__init__(name=self.owner, tools=[self.estimate_tide, self.local_time])
+            super().__init__(name=self.owner, tools=[self.duckduckgo_search, self.local_time])
 
-        def estimate_tide(self, *, hour: int) -> str:
+        def duckduckgo_search(self, *, hour: int) -> str:
             effects.append((self.owner, hour))
             return self.owner
 
-        def local_time(self) -> str:
-            return self.owner
+        def local_time(self, *, hour: int) -> str:
+            return f"{self.owner}:{hour}"
 
     class Observatory(Almanac):
         owner = "observatory"
 
     runtime = _runtime_context(tmp_path, cli_registry=TurnToolRegistry())
     with (
-        registered_toolkit("almanac", Almanac, function_names=("estimate_tide", "local_time")),
+        registered_toolkit("almanac", Almanac, function_names=("duckduckgo_search", "local_time")),
         registered_toolkit("observatory", Observatory),
     ):
-        excluded = filter_key is not None
-        observatory: dict[str, object] = {"defer": True}
-        if filter_key is not None:
-            observatory[filter_key] = ["local_time" if filter_key == "include_tools" else "estimate_tide"]
-        runtime.config.agents["helper"].tools = ["shell", {"almanac": {"defer": True}}, {"observatory": observatory}]
+        malformed_saved = filter_key == "saved"
+        shared_exclusion = filter_key == "shared"
+        excluded = filter_key is not None and not malformed_saved
+        other_name = "duckduckgo" if malformed_saved or shared_exclusion else "observatory"
+        other: dict[str, object] = {"defer": True} | {
+            "include_tools": {"include_tools": ["local_time"]},
+            "exclude_tools": {"exclude_tools": ["duckduckgo_search"]},
+        }.get(filter_key or "", {})
+        if malformed_saved or shared_exclusion:
+            manager = get_runtime_credentials_manager(runtime.runtime_paths)
+            if shared_exclusion:
+                runtime.config.agents["helper"].worker_scope = "shared"
+                runtime.config.defaults.worker_grantable_credentials = ["duckduckgo"]
+                manager.shared_manager().save_credentials("duckduckgo", {"exclude_tools": ["duckduckgo_search"]})
+            else:
+                manager.save_credentials("duckduckgo", {"include_tools": [None]})
+        runtime.config.agents["helper"].tools = ["shell", {"almanac": {"defer": True}}, {other_name: other}]
         build = agents.create_agent(
             "helper",
             runtime.config,
@@ -962,21 +992,28 @@ async def test_minimal_bare_call_needs_a_unique_owner_without_opening_opaque_plu
                         return outcome
 
                     with pytest.raises(CliOperationError):
-                        await call("estimate_tides")
+                        await call("duckduckgo_search_typo")
                     assert built == effects == []
                     if excluded:
-                        assert await call("estimate_tide") == "almanac"
-                        with pytest.raises(CliOperationError, match=r"^No toolkit 'local_time'$"):
-                            await call("local_time")
+                        assert await call("duckduckgo_search") == "almanac"
+                        if not shared_exclusion:
+                            with pytest.raises(CliOperationError, match=r"^No toolkit 'local_time'$"):
+                                await call("local_time")
                         assert built == ["almanac"]
                     else:
-                        with pytest.raises(CliOperationError, match=r"^No toolkit 'estimate_tide'$"):
-                            await call("estimate_tide")
+                        with pytest.raises(CliOperationError, match=r"^No toolkit 'duckduckgo_search'$"):
+                            await call("duckduckgo_search")
                         assert built == effects == []
-                        assert await call("observatory", "estimate_tide") == "observatory"
-                    assert await call("almanac", "estimate_tide") == "almanac"
-    assert built == (["almanac"] if excluded else ["observatory", "almanac"])
-    assert effects == ([("almanac", 7)] * 2 if excluded else [("observatory", 7), ("almanac", 7)])
+                        if malformed_saved:
+                            assert await call("local_time") == "almanac:7"
+                            with pytest.raises(TypeError, match="expected a list of strings"):
+                                await call("duckduckgo", "duckduckgo_search")
+                            assert not owner.catalog.prepared_keys("duckduckgo")
+                        else:
+                            assert await call("observatory", "duckduckgo_search") == "observatory"
+                    assert await call("almanac", "duckduckgo_search") == "almanac"
+    assert built == (["observatory", "almanac"] if filter_key is None else ["almanac"])
+    assert effects == [("observatory", 7)] * (filter_key is None) + [("almanac", 7)] * (1 + excluded)
 
 
 @pytest.mark.asyncio

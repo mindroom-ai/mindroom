@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from functools import cached_property
-from typing import TYPE_CHECKING, overload
+from typing import TYPE_CHECKING
 
 from mindroom.ai_policy import agent_ai_policy_scope, check_tool_allowed
 from mindroom.config.models import EffectiveToolConfig
@@ -24,7 +24,6 @@ from mindroom.tool_system.settings import (
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
-    from typing import Literal
 
     from mindroom.config.main import Config
     from mindroom.config.resolution import AgentToolFacts
@@ -261,7 +260,6 @@ class AgentTools:
             return False
         return settings.values.get("local_sandbox", "off") == "off"
 
-    @overload
     def functions_for(
         self,
         entry: EffectiveToolConfig,
@@ -269,65 +267,11 @@ class AgentTools:
         target: ResolvedWorkerTarget | None,
         *,
         validate_filters: bool = False,
-        name_bound: Literal[False] = False,
-    ) -> tuple[frozenset[str] | None, bool]: ...
-
-    @overload
-    def functions_for(
-        self,
-        entry: EffectiveToolConfig,
-        paths: RuntimePaths,
-        target: ResolvedWorkerTarget | None,
-        *,
-        name_bound: Literal[True],
-        requested_name: str | None = None,
-    ) -> _NameBound: ...
-
-    def functions_for(
-        self,
-        entry: EffectiveToolConfig,
-        paths: RuntimePaths,
-        target: ResolvedWorkerTarget | None,
-        *,
-        validate_filters: bool = False,
-        name_bound: bool = False,
-        requested_name: str | None = None,
-    ) -> tuple[frozenset[str] | None, bool] | _NameBound:
-        """Preview configured functions and writes, or bound possible names for a lazy selector.
-
-        A bound contains finite possible names, or None and enforced exclusions for an opaque toolkit.
-        """
+    ) -> tuple[frozenset[str] | None, bool]:
+        """Preview configured functions and workspace writes."""
         metadata = self.tools.entries[entry.name]
-        available = None
-        if (toolkit := self.local_toolkits.get(entry.name)) is not None:
-            # Keep schema adaptation off the config-validation import path.
-            from mindroom.tool_system.toolkits import toolkit_function_names  # noqa: PLC0415
-
-            available = toolkit_function_names(toolkit)
-        declared = available
-        if declared is None and metadata.mcp_server_id is None and entry.name not in {"apify", "composio"}:
-            declared = metadata.function_names or None
-        if name_bound and requested_name is not None and declared is not None and requested_name not in declared:
-            return frozenset(), frozenset()
-        try:
-            settings = resolve_tool_settings(
-                entry.name,
-                paths,
-                tools=self.tools,
-                worker_target=target,
-                allowed_shared_services=(
-                    self.config.get_worker_grantable_credentials()
-                    if target is not None and target.worker_scope is not None
-                    else None
-                ),
-                tool_config_overrides=entry.tool_config_overrides,
-            ).values
-        except (OSError, ValueError, TypeError):
-            if not name_bound:
-                raise
-            return None if declared is None else frozenset(declared), frozenset()
-        if name_bound:
-            return _configured_name_bound(metadata, settings, target, declared)
+        available = self._local_function_names(entry.name)
+        settings = self._settings(entry, paths, target)
         runs_in_worker = entry.name == "shell" and (
             paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"])
             or self.runs_in_worker(entry.name, tool_placement(paths, self.tools))
@@ -339,6 +283,53 @@ class AgentTools:
             validate_filters=validate_filters,
             runs_in_worker=runs_in_worker,
         )
+
+    def function_name_bound(
+        self,
+        entry: EffectiveToolConfig,
+        paths: RuntimePaths,
+        target: ResolvedWorkerTarget | None,
+        *,
+        requested_name: str | None = None,
+    ) -> _NameBound:
+        """Return finite possible names, or None and enforced exclusions for an opaque toolkit."""
+        metadata = self.tools.entries[entry.name]
+        declared = self._local_function_names(entry.name)
+        if declared is None and metadata.mcp_server_id is None and entry.name not in {"apify", "composio"}:
+            declared = metadata.function_names or None
+        if requested_name is not None and declared is not None and requested_name not in declared:
+            return frozenset(), frozenset()
+        try:
+            return _configured_name_bound(metadata, self._settings(entry, paths, target), target, declared)
+        except (OSError, ValueError, TypeError):
+            return None if declared is None else frozenset(declared), frozenset()
+
+    def _local_function_names(self, name: str) -> tuple[str, ...] | None:
+        if (toolkit := self.local_toolkits.get(name)) is None:
+            return None
+        # Keep schema adaptation off the config-validation import path.
+        from mindroom.tool_system.toolkits import toolkit_function_names  # noqa: PLC0415
+
+        return toolkit_function_names(toolkit)
+
+    def _settings(
+        self,
+        entry: EffectiveToolConfig,
+        paths: RuntimePaths,
+        target: ResolvedWorkerTarget | None,
+    ) -> dict[str, object]:
+        return resolve_tool_settings(
+            entry.name,
+            paths,
+            tools=self.tools,
+            worker_target=target,
+            allowed_shared_services=(
+                self.config.get_worker_grantable_credentials()
+                if target is not None and target.worker_scope is not None
+                else None
+            ),
+            tool_config_overrides=entry.tool_config_overrides,
+        ).values
 
     def explicit_include_tools(
         self,

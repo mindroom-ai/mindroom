@@ -145,7 +145,7 @@ def script_function_candidates(
             not room_tools and not offered_without_room(entry.name, name)
         ):
             continue
-        names, excluded = agent_tools.functions_for(entry, paths, target, name_bound=True, requested_name=name)
+        names, excluded = agent_tools.function_name_bound(entry, paths, target, requested_name=name)
         if names is None:
             if name not in excluded:
                 yield None

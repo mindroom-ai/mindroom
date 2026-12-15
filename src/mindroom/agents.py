@@ -1765,12 +1765,11 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
             return adapted
 
         name = deferred_entry.name
-        metadata = agent_tools.tools.get(name)
-        functions, excluded = agent_tools.functions_for(
+        metadata = agent_tools.tools.entries[name]
+        functions, excluded = agent_tools.function_name_bound(
             deferred_entry,
             runtime_paths,
             agent_runtime.execution.worker_target,
-            name_bound=True,
         )
 
         def eligible(function: str, toolkit: str = name, exclusions: frozenset[str] = excluded) -> bool:
@@ -1778,11 +1777,9 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
                 function not in reserved
                 and function not in exclusions
                 and (room_tools or offered_without_room(toolkit, function))
-                and (narrowed_tools is None or persona_allows(narrowed_tools, toolkit, function))
             )
 
-        description = metadata.description if metadata else ""
-        cli_deferred.append(DeferredAgentToolkit(name, description, materialize, functions, eligible))
+        cli_deferred.append(DeferredAgentToolkit(name, metadata.description, materialize, functions, eligible))
     prompt_tools = (
         _PromptToolCapabilities()
         if sandboxed
