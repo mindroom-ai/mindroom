@@ -89,11 +89,11 @@ async def _automatic_edges(
         opaque[(original["sender"], origin)].add((endpoint, event_id))
     elif isinstance(origin, LocalOrigin):
         src = Endpoint(room_id, origin.thread_id)
-        if _concerns(focus, other, src, endpoint) and await _has_anchor(access, src, origin.event_id):
+        if _concerns(focus, other, src, endpoint) and await access.anchor(src, origin.event_id) is not None:
             edges.add(_Evidence("sent" if is_reply else "started", src, endpoint, origin.event_id, event_id))
     if fork is not None and not is_reply:
         src = Endpoint(fork.resolved_room_id(room_id), fork.thread_id)
-        if _concerns(focus, other, src, endpoint) and await _has_anchor(access, src, fork.event_id):
+        if _concerns(focus, other, src, endpoint) and await access.anchor(src, fork.event_id) is not None:
             edges.add(_Evidence("fork", src, endpoint, fork.event_id, event_id))
     return edges
 
@@ -127,12 +127,6 @@ async def _revision_visible(access: LinkAccess, message: VisibleMessage, origina
     return await access.visible(message.room_id, message.revision_ts) and (
         message.revision_event_id == message.logical_event_id
         or await access.event(message.room_id, message.revision_event_id) is not None
-    )
-
-
-async def _has_anchor(access: LinkAccess, endpoint: Endpoint, event_id: str) -> bool:
-    return await access.anchor(endpoint, endpoint.thread_id) is not None and (
-        event_id == endpoint.thread_id or await access.anchor(endpoint, event_id) is not None
     )
 
 
@@ -187,7 +181,7 @@ async def _remote_edges(
             and (anchor := source.marker.anchor_id) is not None
             and source.endpoint.room_id != dest.room_id
             and _concerns(focus, other, source.endpoint, dest)
-            and await _has_anchor(access, source.endpoint, anchor)
+            and await access.anchor(source.endpoint, anchor) is not None
         ):
             kind = "started" if dest_anchor == dest.thread_id else "sent"
             edges.add(_Evidence(kind, source.endpoint, dest, anchor, dest_anchor))
@@ -346,6 +340,6 @@ async def _manual_edges(
         if (a, b) in candidates
         and snapshots[a][1]
         and snapshots[b][1]
-        and await _has_anchor(access, a, a.thread_id)
-        and await _has_anchor(access, b, b.thread_id)
+        and await access.anchor(a, a.thread_id) is not None
+        and await access.anchor(b, b.thread_id) is not None
     }

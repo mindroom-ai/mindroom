@@ -50,30 +50,9 @@ async def _visible_source(
     anchor: str,
     output_room_id: str,
 ) -> bool:
-    for event_id in dict.fromkeys((source.thread_id, anchor)):
-        if not await access.anchor(source, event_id, output_room_id=source.room_id):
-            return False
-        if output_room_id != source.room_id and not await access.anchor(
-            source,
-            event_id,
-            output_room_id=output_room_id,
-        ):
-            return False
-    return True
-
-
-async def _origin_visible(
-    access: LinkAccess,
-    source: Endpoint,
-    anchor: str,
-    room_id: str,
-    thread_id: str | None,
-) -> bool:
-    if not await _visible_source(access, source, anchor, room_id):
-        return False
-    # Before a new thread is delivered, _visible_source already proves the destination room is clear.
-    return thread_id is None or bool(
-        await access.anchor(Endpoint(room_id, thread_id), thread_id, output_room_id=room_id),
+    return await access.anchor(source, anchor, output_room_id=source.room_id) is not None and (
+        output_room_id == source.room_id
+        or await access.anchor(source, anchor, output_room_id=output_room_id) is not None
     )
 
 
@@ -96,7 +75,10 @@ async def prepare_origin(
         async with asyncio.timeout(_ORIGIN_TIMEOUT):
             access = LinkAccess(context)
             source = Endpoint(context.room_id, root)
-            if not await _origin_visible(access, source, root, room_id, thread_id):
+            if not await _visible_source(access, source, root, room_id) or (
+                thread_id is not None
+                and await access.anchor(Endpoint(room_id, thread_id), thread_id, output_room_id=room_id) is None
+            ):
                 return {}, None
             anchor = root
             trigger = context.visible_turn_source_event_id
@@ -134,7 +116,7 @@ async def publish_origin(
             access = LinkAccess(context)
             source = Endpoint(origin.room_id, origin.thread_id)
             room_id = destination.room_id
-            if not await _origin_visible(access, source, origin.event_id, room_id, destination.thread_id):
+            if not await _visible_source(access, source, origin.event_id, room_id):
                 return
             event = await access.anchor(destination, event_id, output_room_id=room_id)
             if (

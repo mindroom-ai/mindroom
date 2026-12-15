@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
+    from mindroom.matrix.history_visibility import RoomHistory
 
 __all__ = ["RoomAudience", "authorize_cross_room_fork_access", "read_room_audience", "room_audience_has_history"]
 
@@ -74,6 +75,7 @@ class RoomAudience:
     history: RoomHistoryState
     members: frozenset[str]
     encrypted: bool
+    _link_histories: dict[str, RoomHistory] = field(default_factory=dict, compare=False, repr=False, init=False)
 
 
 async def read_room_audience(client: nio.AsyncClient, room_id: str) -> RoomAudience | None:
@@ -118,6 +120,7 @@ async def _allow_timestamps_for_audience(
     parent_room_id: str,
     parent_state: RoomHistoryState,
     audience_parent_id_groups: set[frozenset[str]],
+    verified_histories: dict[str, RoomHistory] | None = None,
 ) -> CrossRoomForkDecision:
     """Require the current broad policy or every audience member's join to predate the segment."""
     visibility_ts = (
@@ -133,10 +136,14 @@ async def _allow_timestamps_for_audience(
     # Config disallows shared aliases and alias chains, so distinct groups never repeat a membership walk.
     for accounts in audience_parent_id_groups:
         for member_id in sorted(accounts):
-            try:
-                history = await parent_state.history_for(client, parent_room_id, member_id)
-            except Exception:  # noqa: S112 - Another equivalent ID can still prove the join.
-                continue
+            history = verified_histories.get(member_id) if verified_histories is not None else None
+            if history is None:
+                try:
+                    history = await parent_state.history_for(client, parent_room_id, member_id)
+                except Exception:  # noqa: S112 - Another equivalent ID can still prove the join.
+                    continue
+                if verified_histories is not None and history is not None and history.membership_read_succeeded:
+                    verified_histories[member_id] = history
             since = history.since("joined") if history is not None else None
             # A same-millisecond join does not prove it came before the original or edit.
             if since is not None and since < earliest_timestamp:
@@ -267,6 +274,7 @@ async def room_audience_has_history(
             parent_room_id=source_room_id,
             parent_state=source_state.history,
             audience_parent_id_groups=groups,
+            verified_histories=source_state._link_histories,
         )
         == CrossRoomForkDecision.ALLOWED
     )

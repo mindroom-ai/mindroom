@@ -46,7 +46,6 @@ class LinkAccess:
     context: ToolRuntimeContext
     _rooms: dict[str, tuple[RoomAudience, RoomReadHistoryWindow] | None] = field(default_factory=dict)
     _events: dict[tuple[str, str], dict[str, Any] | None] = field(default_factory=dict)
-    _audience: dict[tuple[str, str, int], bool] = field(default_factory=dict)
 
     async def discovery_rooms(self) -> list[str]:
         """Prefilter partial discovery; selected rooms and evidence still need live authorization."""
@@ -136,18 +135,15 @@ class LinkAccess:
         for ts in timestamps:
             if not is_valid_history_timestamp(ts) or not await source[1].allows_timestamp(ts):
                 return False
-            key = (room_id, output_room_id, ts)
-            if key not in self._audience:
-                ctx = self.context
-                self._audience[key] = await room_audience_has_history(
-                    ctx.client,
-                    ctx.current_config,
-                    ctx.runtime_paths,
-                    source=(room_id, source[0]),
-                    output=(output_room_id, output[0]),
-                    timestamp=ts,
-                )
-            if not self._audience[key]:
+            ctx = self.context
+            if not await room_audience_has_history(
+                ctx.client,
+                ctx.current_config,
+                ctx.runtime_paths,
+                source=(room_id, source[0]),
+                output=(output_room_id, output[0]),
+                timestamp=ts,
+            ):
                 return False
         return True
 
@@ -192,7 +188,12 @@ class LinkAccess:
         *,
         output_room_id: str | None = None,
     ) -> dict[str, Any] | None:
-        """Verify that a live event is the claimed root or a reply that belongs to it."""
+        """Prove the live root and, for a reply, its membership and visibility too."""
+        if (
+            event_id != endpoint.thread_id
+            and await self.anchor(endpoint, endpoint.thread_id, output_room_id=output_room_id) is None
+        ):
+            return None
         source = await self.event(endpoint.room_id, event_id)
         if source is None:
             return None

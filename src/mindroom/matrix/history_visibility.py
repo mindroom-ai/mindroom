@@ -176,6 +176,8 @@ class RoomHistory:
     _joined_at: int
     _invited_at: int
     _policy_timestamp_ms: int | None = None
+    membership_read_succeeded: bool = True
+    """Whether the walk stopped without an unavailable predecessor read."""
 
     def since(self, recorded_under: str | None = None) -> int | None:
         """Return where the member's view begins, in milliseconds since the epoch, or None for the whole history.
@@ -263,9 +265,9 @@ class RoomHistoryState:
         member = self.joined_members.get(user_id)
         if member is None:
             return None
-        joined_at, invited_at = await _membership_start(client, room_id, member)
+        joined_at, invited_at, succeeded = await _membership_start(client, room_id, member)
         policy_timestamp = None if self.visibility_event is None else self.visibility_event["origin_server_ts"]
-        return RoomHistory(self.visibility, joined_at, invited_at, policy_timestamp)
+        return RoomHistory(self.visibility, joined_at, invited_at, policy_timestamp, succeeded)
 
 
 async def read_authorization_room_state(
@@ -302,10 +304,11 @@ def _member_timestamp(event: Mapping[str, Any]) -> int:
     return timestamp
 
 
-async def _membership_start(client: nio.AsyncClient, room_id: str, member: Mapping[str, Any]) -> tuple[int, int]:
+async def _membership_start(client: nio.AsyncClient, room_id: str, member: Mapping[str, Any]) -> tuple[int, int, bool]:
     """Return when the member's current join began, and the invite it came from, else that join.
 
-    Profile changes are joins that replace a join, so the walk passes over them, and on over the invites before it.
+    Walk back through profile changes and invites. An unavailable predecessor still gives a conservative cutoff,
+    but it is not a reusable proof.
     """
     # The homeserver that sends an event sets its time, so only times the member's own homeserver set count.
     home = member["state_key"].partition(":")[2]
@@ -317,7 +320,7 @@ async def _membership_start(client: nio.AsyncClient, room_id: str, member: Mappi
             break
         response = await client.room_get_event(room_id, replaced)
         if isinstance(response, nio.RoomGetEventError) and response.status_code in _HIDDEN_EVENT_ERRCODES:
-            break
+            return joined_at, invited_at, False
         if not isinstance(response, nio.RoomGetEventResponse):
             msg = f"Membership event read failed: {response}"
             raise RuntimeError(msg)  # noqa: TRY004
@@ -329,4 +332,4 @@ async def _membership_start(client: nio.AsyncClient, room_id: str, member: Mappi
         invited_at = _member_timestamp(event)
         if membership == "join":
             joined_at = invited_at
-    return joined_at, invited_at
+    return joined_at, invited_at, True

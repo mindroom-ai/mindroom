@@ -250,7 +250,44 @@ async def test_list_withholds_encrypted_counterpart(server: ThreadLinksMatrix, e
     assert "$notes" not in json.dumps(targeted)
 
 
-@pytest.mark.parametrize("join_ts", [150, 250])
+async def test_audience_history_reuses_only_successful_walks_in_one_snapshot(server: ThreadLinksMatrix) -> None:
+    """Timestamp probes reuse the same profile chain, not a failed read or another call's proof."""
+    room_id = server.context.room_id
+    room = server.rooms[room_id]
+    member_id = "@reader:example.org"
+    room.add_member(member_id, "Reader", None)
+    room.history_visibility = "joined"
+    state = room_state_from_room(room)
+    profile = next(event for event in state.events if event.get("state_key") == member_id)
+    profile.update(origin_server_ts=200, unsigned={"replaces_state": "$join"})
+    cast("AsyncMock", server.context.client.room_get_state).side_effect = lambda _: state
+    get_event = cast("AsyncMock", server.context.client.room_get_event)
+    join = nio.RoomGetEventResponse.from_dict(
+        {
+            **profile,
+            "event_id": "$join",
+            "sender": member_id,
+            "origin_server_ts": 100,
+            "unsigned": {},
+        },
+    )
+    assert isinstance(join, nio.RoomGetEventResponse)
+    get_event.side_effect = [nio.RoomGetEventError("Unavailable", "M_NOT_FOUND"), join, join, join, join]
+
+    access = LinkAccess(server.context)
+    assert not await access.visible(room_id, 150)  # The unavailable predecessor cannot prove a join before 150.
+    assert await access.visible(room_id, 160)
+    assert await access.visible(room_id, 170)
+    assert not await access.visible(room_id, 100)  # An equal timestamp is still insufficient.
+    assert get_event.await_count == 2
+
+    profile["unsigned"] = {"replaces_state": "$rejoined"}
+    get_event.side_effect = [nio.RoomGetEventError("Unavailable", "M_NOT_FOUND")]
+    assert not await LinkAccess(server.context).visible(room_id, 160)
+    get_event.assert_awaited_with(room_id, "$rejoined")
+
+
+@pytest.mark.parametrize("join_ts", [150, 200, 250])
 async def test_unlink_only_mirrors_a_marker_visible_to_its_local_audience(
     server: ThreadLinksMatrix,
     join_ts: int,
