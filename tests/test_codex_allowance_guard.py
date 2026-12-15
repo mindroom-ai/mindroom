@@ -19,7 +19,8 @@ from mindroom.config.models import CompactionConfig, ModelConfig
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.summary_fork import compaction_fork_request
-from mindroom.llm.errors import AuthenticationFailed, ProviderError
+from mindroom.llm.errors import CODEX_INCLUDED_USAGE_BLOCKED, AuthenticationFailed, ProviderError
+from mindroom.llm.media import Image
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import complete
 from mindroom.providers import registry
@@ -41,6 +42,7 @@ _EXTRA = {"auth_scope": "user", "connection": "work", "require_included_usage": 
 _WINDOW = {"used_percent": 100, "limit_window_seconds": 604800, "reset_after_seconds": 60, "reset_at": 2000000000}
 _ALLOWED = {"allowed": True, "limit_reached": False, "primary_window": None, "secondary_window": _WINDOW}
 _DENIED = {**_ALLOWED, "allowed": False, "limit_reached": True, "secondary_window": {**_WINDOW, "used_percent": 0}}
+_EXTRA_LIMIT = {"limit_name": "Other Codex limit", "metered_feature": "other", "rate_limit": _ALLOWED}
 _PAYLOAD = {"plan_type": "pro", "account_id": "acct-work", "rate_limit": _ALLOWED}
 
 
@@ -160,10 +162,32 @@ def test_guard_config_has_no_unguarded_fallbacks() -> None:
         {"rate_limit": {**_ALLOWED, "limit_reached": "false"}},
         {"rate_limit": {"allowed": True, "limit_reached": False}},
         {"rate_limit": {**_ALLOWED, "secondary_window": {}}},
+        *(
+            pytest.param(
+                {"rate_limit": {**_ALLOWED, "secondary_window": {k: v for k, v in _WINDOW.items() if k != key}}},
+                id=f"missing-{key}",
+            )
+            for key in ("reset_after_seconds", "reset_at")
+        ),
+        *(
+            pytest.param(
+                {"rate_limit": {**_ALLOWED, "secondary_window": {**_WINDOW, key: value}}},
+                id=f"invalid-{key}",
+            )
+            for key, value in (("reset_after_seconds", True), ("reset_at", "2000000000"))
+        ),
         {"spend_control": {"reached": True}},
         {"rate_limit_reached_type": {"type": "rate_limit_reached"}},
         {"rate_limit_upsell": {}},
         {"additional_rate_limits": [{}]},
+        *(
+            pytest.param({"additional_rate_limits": [limit]}, id=case)
+            for case, limit in (
+                ("missing-additional-metadata", {"rate_limit": _ALLOWED}),
+                ("invalid-limit-name", {**_EXTRA_LIMIT, "limit_name": 1}),
+                ("invalid-metered-feature", {**_EXTRA_LIMIT, "metered_feature": None}),
+            )
+        ),
         httpx.Response(200, content=b"not JSON"),
         httpx.Response(302, headers={"Location": "https://example.org/redirect"}),
         httpx.Response(503),
@@ -194,6 +218,28 @@ async def test_unverified_check_never_enters_dispatch(
 
 
 @pytest.mark.asyncio
+async def test_blocked_check_does_not_retry_without_inline_media(tmp_path: Path, traffic: _Traffic) -> None:
+    paths = _encrypted_paths(tmp_path)
+    _login(paths, "work")
+    identity = build_requester_execution_identity(agent_name="agent", runtime_paths=paths, requester_id=_ALICE)
+    provider = registry.build_model_provider(
+        Config(models={"default": _model(_EXTRA)}),
+        paths,
+        execution_identity=identity,
+    )
+    traffic.usage.extend((httpx.Response(503), httpx.Response(200, json=_PAYLOAD)))
+    on_send = AsyncMock()
+    image = Image(id="att_photo", content=b"PNG photo", mime_type="image/png")
+    message = replace(_REQUEST.messages[0], images=(image,))
+    with pytest.raises(ProviderError, match="Could not verify Codex included usage") as error:
+        await complete(provider, replace(_REQUEST, messages=(message,), on_send=on_send))
+    assert error.value.code == CODEX_INCLUDED_USAGE_BLOCKED
+    assert len(traffic.checks) == 1
+    on_send.assert_not_awaited()
+    assert traffic.sends == []
+
+
+@pytest.mark.asyncio
 async def test_selected_connection_checks_every_send_and_recovers(
     tmp_path: Path,
     traffic: _Traffic,
@@ -210,7 +256,7 @@ async def test_selected_connection_checks_every_send_and_recovers(
     assert traffic.checks == traffic.sends == []
 
     work = _login(paths, "work")
-    extra_limit = {"limit_name": "Other Codex limit", "metered_feature": "other", "rate_limit": _DENIED}
+    extra_limit = {**_EXTRA_LIMIT, "rate_limit": _DENIED}
     denied = _PAYLOAD | {"credits": {"has_credits": True, "unlimited": True, "balance": "25.00"}}
     traffic.usage.extend(
         httpx.Response(200, json=payload)
@@ -218,7 +264,7 @@ async def test_selected_connection_checks_every_send_and_recovers(
             denied | {"plan_type": "promax"},
             denied | {"additional_rate_limits": [extra_limit]},
             denied | {"rate_limit": _DENIED, "rate_limit_reached_type": {"type": "rate_limit_reached"}},
-            _PAYLOAD,
+            _PAYLOAD | {"additional_rate_limits": [_EXTRA_LIMIT]},
         )
     )
     call = {

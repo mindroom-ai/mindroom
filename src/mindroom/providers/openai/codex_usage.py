@@ -51,8 +51,8 @@ async def fetch_codex_usage(token: str, account_id: str | None) -> _UsageResult:
 
 def _reset_at(windows: list[dict[str, Any]]) -> str | None:
     """Report a future provider timestamp only when it unambiguously applies to these windows."""
-    reset = windows[0].get("reset_at")
-    if type(reset) is not int or not all(type(w.get("reset_at")) is int and w["reset_at"] == reset for w in windows):
+    reset = windows[0]["reset_at"]
+    if any(w["reset_at"] != reset for w in windows):
         return None
     with suppress(OverflowError, OSError, ValueError):
         target = datetime.fromtimestamp(reset, UTC)
@@ -75,9 +75,11 @@ def _limit_decision(limit: object) -> tuple[bool, str | None] | None:
             continue
         if (
             not isinstance(window, dict)
-            or type(window.get("used_percent")) is not int
-            or type(seconds := window.get("limit_window_seconds")) is not int
-            or seconds <= 0
+            or any(
+                type(window.get(field)) is not int
+                for field in ("used_percent", "limit_window_seconds", "reset_after_seconds", "reset_at")
+            )
+            or window["limit_window_seconds"] <= 0
         ):
             return None
         windows.append(window)
@@ -95,13 +97,18 @@ def _included_usage_block(payload: object, account_id: str | None) -> str | None
     ):
         return _UNVERIFIED
     additional = payload.get("additional_rate_limits")
-    if additional is not None and not isinstance(additional, list):
+    if additional is not None and (
+        not isinstance(additional, list)
+        or any(
+            not isinstance(item, dict)
+            or not isinstance(item.get("limit_name"), str)
+            or not isinstance(item.get("metered_feature"), str)
+            for item in additional
+        )
+    ):
         return _UNVERIFIED
     denied = []
-    for limit in (
-        payload.get("rate_limit"),
-        *(item.get("rate_limit") if isinstance(item, dict) else None for item in additional or ()),
-    ):
+    for limit in (payload.get("rate_limit"), *(item.get("rate_limit") for item in additional or ())):
         if (decision := _limit_decision(limit)) is None:
             return _UNVERIFIED
         if not decision[0]:
