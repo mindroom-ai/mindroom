@@ -14,8 +14,10 @@ Use this skill when the user asks how MindRoom works, how to configure it, or wh
 
 ## Workflow
 
-1. Call `skill(name="mindroom-docs", path="references/reference-index.md")` first to discover the best page files.
-2. Load the smallest number of page references needed with `skill(name="mindroom-docs", path="references/<page-file>.md")`.
+1. Call `skill(name="mindroom-docs", path="references/reference-index.md")` first to find the relevant page or task map.
+2. Load only the references you need with `skill(name="mindroom-docs", path="references/<file>.md")`.
+   For a task map, use it to choose the task or find the file for a specific URL fragment.
+   Follow public docs links using the URL rule in the index; a bare fragment in a task file belongs to its public page, not to the task filename.
 3. Use `references/llms.txt` for high-level navigation only.
 4. For setup or administration requests, inspect the available capabilities before claiming the change cannot be performed. Discover and use `config_manager` for changes it supports, then use the documented config-file workflow for other requested changes.
 5. Keep the Matrix homeserver, Matrix client, and MindRoom dashboard distinct.
@@ -35,4 +37,4 @@ Use this skill when the user asks how MindRoom works, how to configure it, or wh
 
 - `references/reference-index.md`: mapping of docs pages to reference files.
 - `references/llms.txt`: compact docs index.
-- `references/page__*.md`: per-page rendered markdown references.
+- `references/page__*.md`: page references, task maps, and task references from the public docs.

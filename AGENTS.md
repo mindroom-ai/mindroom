@@ -32,8 +32,8 @@ MindRoom - AI agents that live in Matrix and work everywhere via bridges. The pr
 
 ### Documentation Policy
 
-- The primary reader of `docs/` is an AI agent running inside MindRoom, which loads whole pages through the bundled `mindroom-docs` skill to explain, configure, operate, and troubleshoot MindRoom for its user.
-  Every sentence on a page costs context on every question that page answers, so a sentence belongs only when that agent needs it.
+- The primary reader of `docs/` is an AI agent running inside MindRoom, which loads whole reference files (normally one per page) through the bundled `mindroom-docs` skill to explain, configure, operate, and troubleshoot MindRoom for its user.
+  Every sentence in a reference costs context on every question that reference answers, so a sentence belongs only when that agent needs it.
 - **Default to no change in user docs**, meaning the `zensical.toml` nav pages outside `docs/architecture/`.
   Bug fixes that restore documented behavior, refactors, and hardening or internal limits that normal use never reaches need none; contributor pages such as the code map, `security-posture.md`, and `migrations.md` follow their own update rules.
   Change docs only when configuration, user-visible behavior, or an operator procedure changes, and then add only the sentences that change an answer to a user question.

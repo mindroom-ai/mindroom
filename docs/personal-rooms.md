@@ -82,14 +82,16 @@ A personal room that fails its ownership or membership checks keeps retrying onl
 A join or command that arrives before the personal-room agent connects is handled once it does.
 Revoking the human's access to the agent, or disabling `personal_rooms`, cancels a welcome that has not been sent yet.
 
-| Log message | Meaning |
+| Log message | What blocked onboarding and what to check |
 | --- | --- |
-| `Personal-room validation failed for an onboarding trigger` | An existing personal room failed ownership or membership checks, for example because another account already holds the alias, or a guest the agent cannot remove was raised to the agent's power level. |
-| `Personal-room imported roster has unattested members` | An adopted room contains someone other than a MindRoom agent that its record does not list; the warning names every unlisted member, and retries repeat it only when those members change. MindRoom does not change the room, and that human's onboarding, such as the invite, admin grant, and welcome, waits until the room holds only participants its record lists. |
-| `Personal-room validation failed for an owner membership event` | The owner joined or changed their profile in a personal room that fails these checks; the agent keeps answering there. A room whose reconciliation is still failing keeps retrying up to hourly; otherwise the room is checked again on restart or config reload. |
-| `Personal-room onboarding trigger failed` | Any other failure, such as an invite refused by the human's homeserver. |
-| `Personal-room reconciliation failed` | An automatic retry failed; the log shows the attempt number and the delay before the next try. It is a warning, because a retry usually succeeds, until the third failed attempt in a row; from then on, each kind of error logs one error and its repeats stay warnings. |
-| `Personal-room reconciliation recovered` | An attempt, such as a retry or a lobby join or command, succeeded after earlier attempts failed; `failed_attempts` says how many. |
+| `Personal-room validation failed for an onboarding trigger` | An existing room failed ownership or membership checks; resolve any alias collision and give the agent enough room power to remove unauthorized guests. |
+| `Personal-room imported roster has unattested members` | The log names unlisted members of an adopted room; remove them or correct the [adoption record](#adopting-an-existing-room) for participants meant to have access before MindRoom sends the invite, admin grant, or welcome. |
+| `Personal-room validation failed for an owner membership event` | An owner join or profile change found a room that fails those checks; fix the room's ownership or membership even though the agent keeps answering there. |
+| `Personal-room onboarding trigger failed` | Check the logged cause, such as an invite refused by the human's homeserver, and fix it before retrying. |
+| `Personal-room reconciliation failed` | An automatic retry failed; the log shows the attempt number and how long until the next try. |
+| `Personal-room reconciliation recovered` | Reconciliation succeeded after earlier failures; `failed_attempts` says how many. |
+
+MindRoom leaves an adopted room unchanged while it fails the roster check.
 
 ## Adopting an Existing Room
 
