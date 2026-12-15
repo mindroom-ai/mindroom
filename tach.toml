@@ -3328,6 +3328,7 @@ depends_on = [
     "mindroom.api.connections_session",
     "mindroom.api.credentials_oauth_flows",
     "mindroom.api.egress_credentials",
+    "mindroom.background_tasks",
     "mindroom.contacts.parties",
     "mindroom.oauth.credential_lifecycle",
     "mindroom.tool_system.plugins",

@@ -24,6 +24,7 @@ from fastapi.testclient import TestClient
 from mindroom.api import connections, main
 from mindroom.api.app_state import app_state
 from mindroom.api.client_api import create_client_api_app
+from mindroom.api.egress_credentials import resolve_egress_oauth_start
 from mindroom.egress_broker.oauth_source import separate_account_provider
 from mindroom.oauth import registry as oauth_registry
 from mindroom.oauth.credential_lifecycle import OAuthCredentialConflictError
@@ -503,8 +504,6 @@ async def _cancel_oauth_at_reauthorization(
     headers: dict[str, str],
     completion: dict[str, str],
 ) -> None:
-    resolve = connections.resolve_egress_oauth_start
-
     async def cancel_at_reauthorization(
         request: Request,
         user_id: str,
@@ -512,7 +511,7 @@ async def _cancel_oauth_at_reauthorization(
         service: str,
     ) -> tuple[OAuthProvider, str | None]:
         completing.cancel()
-        return await resolve(request, user_id, agent, service)
+        return await resolve_egress_oauth_start(request, user_id, agent, service)
 
     monkeypatch.setattr(connections, "resolve_egress_oauth_start", cancel_at_reauthorization)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=PORTAL_ORIGIN) as client:
