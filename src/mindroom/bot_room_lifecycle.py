@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Protocol
 
 import nio
+from aiohttp import ClientError
 
 from mindroom.background_tasks import create_background_task
 from mindroom.commands.handler import generate_welcome_message_for_room
@@ -630,7 +631,11 @@ class BotRoomLifecycle:
             invited = await asyncio.to_thread(self.invited_room_ids, confirmed_only=True)
             if room_id in await self._retained_room_ids(invited):
                 return True
-        return await is_dm_room(self._client(), room_id) is True
+        try:
+            return await is_dm_room(self._client(), room_id) is True
+        except (TimeoutError, ClientError, nio.LocalProtocolError):
+            # A failed DM probe does not prove retention or disqualify another candidate.
+            return False
 
     async def _rooms_to_leave(self) -> list[str]:
         """Return joined rooms this bot should now leave before DM filtering.

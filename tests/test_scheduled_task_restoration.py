@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, patch
 import nio
 import pytest
 import pytest_asyncio
+from aiohttp import ClientError
 from structlog.testing import capture_logs
 
 from mindroom.background_tasks import wait_for_background_tasks
@@ -315,17 +316,21 @@ async def test_router_schedule_retries_when_a_dm_responder_joins(tmp_path: Path,
 
 
 @pytest.mark.asyncio
-async def test_failed_router_dm_probe_does_not_block_the_next_legacy_schedule(
+@pytest.mark.parametrize("retained_alternate", [True, False])
+@pytest.mark.parametrize("transport_error", [TimeoutError, ClientError, nio.LocalProtocolError])
+async def test_failed_router_dm_probe_preserves_eligible_heir_and_independent_schedule(
     tmp_path: Path,
     bot_factory: _BotFactory,
+    retained_alternate: bool,
+    transport_error: type[Exception],
 ) -> None:
-    """Unknown retention leaves the first source untouched, not the rest of the room."""
+    """Skip the unproved candidate, and leave the router's source untouched only if no heir is proven."""
     room_id = "!mixed-legacy:localhost"
     config = _bind_runtime(
         Config(
             agents={
                 "dm_candidate": AgentConfig(display_name="DM Candidate"),
-                "owner": AgentConfig(display_name="Owner", rooms=[room_id]),
+                "owner": AgentConfig(display_name="Owner", rooms=[room_id] if retained_alternate else []),
             },
         ),
         tmp_path,
@@ -346,12 +351,18 @@ async def test_failed_router_dm_probe_does_not_block_the_next_legacy_schedule(
     runtime.bots = lambda: bots
     restore.side_effect = partial(type(runtime).restore_room, runtime)
     try:
-        with patch.object(candidate.client, "list_direct_rooms", new=AsyncMock(side_effect=TimeoutError)) as probe:
+        probe = AsyncMock(side_effect=transport_error)
+        with patch.object(candidate.client, "list_direct_rooms", new=probe):
             await router._restore_joined_room(room_id)
             assert await wait_for_background_tasks(timeout=2, owner=router._runtime_view)
         probe.assert_awaited_once()
-        assert room.events[source]["content"] == payload
-        assert list(runtime._runners) == [migrated_slot_id(room_id, "agent-source")]
+        expected_slots = {migrated_slot_id(room_id, "agent-source")}
+        if retained_alternate:
+            router_slot = migrated_slot_id(room_id, source[1])
+            expected_slots.add(router_slot)
+            assert room.task(router_slot)["content"]["owner"] == owner.agent_user.user_id
+        assert room.events[source]["content"] == ({} if retained_alternate else payload)
+        assert set(runtime._runners) == expected_slots
         assert room.events[SCHEDULED_TASK_EVENT_TYPE, "agent-source"]["content"] == {}
     finally:
         await runtime.stop()
