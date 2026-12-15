@@ -196,9 +196,11 @@ class SpanHandle:
             # A durable write recorded the last progress edit's confirmation.
             self.unconfirmed_progress = None
 
-    def stopped_work(self) -> Segment | None:
-        """Return the visible stopped work a replay continues below."""
-        return self.base.segments[0] if self.span.kind is rl.SpanKind.REPLAY and self.base.segments else None
+    def stopped_work(self) -> tuple[Segment, ...]:
+        """Return the retained answers a replay continues below, not its restart notes."""
+        if self.span.kind is not rl.SpanKind.REPLAY:
+            return ()
+        return tuple(segment for segment in self.base.segments if segment.kind == "answer")
 
     def presentation(
         self,

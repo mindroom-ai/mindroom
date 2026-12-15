@@ -1863,6 +1863,8 @@ _VISIBLE_LEADER_REPORT = "All clear.\n\nNO_REPLY"
         pytest.param("NO_REPLY", "NO_REPLY", _CHECKER_OUTPUT, _CHECKER_OUTPUT, id="checker-report"),
         pytest.param("NO_REPLY", None, "NO_REPLY", "No team response generated.", id="failed-member"),
         pytest.param(_VISIBLE_LEADER_REPORT, "NO_REPLY", "NO_REPLY", _VISIBLE_LEADER_REPORT, id="leader-report"),
+        pytest.param("NO_REPLY", "No", "NO_REPLY", "**Writer**: No", id="short-member-finding"),
+        pytest.param("NO_REPLY", "No\n\nNO_REPLY", "NO_REPLY", "No\n\nNO_REPLY", id="canonical-mixed-member"),
     ],
 )
 async def test_a_direct_visible_team_wake_checks_the_whole_team_for_findings(
@@ -1877,14 +1879,17 @@ async def test_a_direct_visible_team_wake_checks_the_whole_team_for_findings(
     """A direct team wake audits a standalone marker only when every member succeeded without findings."""
 
     def provider_answer(text: str) -> list[ScriptStep]:
-        if text.strip().upper() == "NO_REPLY":
+        if text.strip().upper() in {"NO", "NO_REPLY"}:
             return answer(text)
         return [TurnCompleted(message=Message(role="assistant", content=text), stop_reason="end")]
 
     if writer_answer is None:
         # Drive a real failed member run, with diagnostic text absent from its handover.
         monkeypatch.setattr("mindroom.agent_loop.run.failure_text", lambda _: "")
-    writer_terminal = [Await(_explode)] if writer_answer is None else provider_answer(writer_answer)
+    writer_prefix = "No" if writer_answer == "No\n\nNO_REPLY" else None
+    writer_terminal = (
+        [Await(_explode)] if writer_answer is None else provider_answer("NO_REPLY" if writer_prefix else writer_answer)
+    )
 
     turn = await _turn(
         tmp_path,
@@ -1898,7 +1903,7 @@ async def test_a_direct_visible_team_wake_checks_the_whole_team_for_findings(
                 calls(tool_call("delegate_task_to_members", "call-all", task="Check")),
                 provider_answer(leader_answer),
             ],
-            "writer-model": [calls(tool_call("echo", "inspect", text="hi")), writer_terminal],
+            "writer-model": [calls(tool_call("echo", "inspect", text="hi"), content=writer_prefix), writer_terminal],
             "checker-model": [provider_answer(checker_answer)],
         },
     )
@@ -1932,6 +1937,10 @@ async def test_a_direct_visible_team_wake_checks_the_whole_team_for_findings(
         assert turn.homeserver.statuses[0] == "pending"
         assert turn.homeserver.statuses[-1] == "completed"
         final = turn.homeserver.bodies[-1]
+        assert not any(
+            status == "pending" and "**Writer**: No" in body
+            for status, body in zip(turn.homeserver.statuses, turn.homeserver.bodies, strict=True)
+        )
         if checker_answer == _CHECKER_OUTPUT:
             assert any(_CHECKER_OUTPUT in body for body in turn.homeserver.bodies[:-1])
         if report is None:
@@ -1952,6 +1961,62 @@ async def test_a_direct_visible_team_wake_checks_the_whole_team_for_findings(
         assert report in turn.homeserver.bodies[-1]
         assert turn.homeserver.statuses[-1] == "completed"
         assert not turn.homeserver.audits
+    assert all("NO_REPLY" not in body.replace(report or "", "").upper() for body in turn.homeserver.bodies)
+
+
+@pytest.mark.parametrize("report", [None, "NO_REPLY is just a label."], ids=["two-markers", "literal-suffix"])
+async def test_a_visible_check_projects_repeated_delegations_before_showing_the_member_slot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    report: str | None,
+) -> None:
+    """Two completed runs of the same member do not turn separate markers into a finding."""
+    ready, release = asyncio.Event(), asyncio.Event()
+
+    async def leader_terminal() -> None:
+        ready.set()
+        await release.wait()
+
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        scripts={
+            "default": [
+                calls(tool_call("delegate_task_to_member", "one", member_id="writer", task="Check once")),
+                calls(tool_call("delegate_task_to_member", "two", member_id="writer", task="Check again")),
+                [Await(leader_terminal), *answer("NO_REPLY")],
+            ],
+            "writer-model": [answer("NO_REPLY"), answer(report or "no_reply", chunk=80)],
+        },
+    )
+    request = _auditable_schedule(_plain_request(_target()), visible=True)
+    response = asyncio.create_task(
+        turn.runner.generate_team_response_helper(request, member_names=_MEMBERS, team_mode="coordinate"),
+    )
+    try:
+        await asyncio.wait_for(ready.wait(), timeout=10)
+        await _wait_shown(turn, "`delegate_task_to_member` [2]")
+        if report:
+            await _wait_shown(turn, report)
+        assert all("NO_REPLY" not in body.replace(report or "", "").upper() for body in turn.homeserver.bodies)
+        parent = (await turn.reply()).event_id
+        assert parent is not None
+    finally:
+        release.set()
+        assert await asyncio.wait_for(response, timeout=10) == Owned()
+
+    assert not await turn.pending()
+    if report:
+        assert turn.homeserver.bodies[-1].count(report) == 1
+        assert not turn.homeserver.audits
+        assert turn.hooks.names == ["transform", "after"]
+    else:
+        [audit] = turn.homeserver.audits.values()
+        assert audit[SILENT_SCHEDULE_RUN_CONTENT_KEY]["outcome"] == "no_report"
+        assert {call["tool_call_id"] for call in _trace_events(audit)} == {"one", "two"}
+        assert (await turn.reply()).state is rl.ReplyState.GONE
+        assert parent in {call.args[1] for call in turn.bot.client.room_redact.await_args_list}
     assert all("NO_REPLY" not in body.replace(report or "", "").upper() for body in turn.homeserver.bodies)
 
 
@@ -2152,7 +2217,8 @@ async def test_automation_no_report_after_restarting_a_tool_run(  # noqa: PLR091
 
     monkeypatch.setattr(_EchoTools, "echo", echo)
     before = calls(tool_call("echo", "before", text="before"), content=earlier_text)
-    middle = calls(tool_call("echo", "middle", text="middle"))
+    second_finding = "Second finding." if earlier_text else None
+    middle = calls(tool_call("echo", "middle", text="middle"), content=second_finding)
     after = calls(tool_call("echo", "after", text="after"))
     turn = await _turn(
         tmp_path,
@@ -2208,6 +2274,16 @@ async def test_automation_no_report_after_restarting_a_tool_run(  # noqa: PLR091
         assert not turn.homeserver.audits
         assert final.event_id == prior.event_id
         assert earlier_text in turn.homeserver.bodies[-1]
+        third = turn.models["default"].requests[2]
+        # Recovered messages may carry older accounts; the newest account is the third attempt's explicit context.
+        account = next(
+            text.split('<item key="interrupted_attempt"', 1)[1].split("</item>", 1)[0]
+            for message in reversed(third.messages)
+            if '<item key="interrupted_attempt"' in (text := message.get_content_string())
+        )
+        assert f"{earlier_text}\n\n{second_finding}" in account
+        assert _RESTART_INTERRUPTED_RESPONSE_NOTE not in account
+        assert "🔧" not in account
         assert prior.event_id not in redacted
         return
     if visible:

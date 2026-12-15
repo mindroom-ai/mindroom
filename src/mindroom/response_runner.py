@@ -79,7 +79,7 @@ from mindroom.participation import ParticipationGate
 from mindroom.participation_judgment import create_participation_decider, live_participation_settings
 from mindroom.post_response_effects import ResponseOutcome
 from mindroom.providers import registry as provider_registry
-from mindroom.reply_presentation import AGENT_PLACEHOLDER, TEAM_PLACEHOLDER, Presentation, Segment
+from mindroom.reply_presentation import AGENT_PLACEHOLDER, TEAM_PLACEHOLDER, Presentation
 from mindroom.reply_scope import (
     ClaimRefused,
     ReplyWriteRefusedError,
@@ -245,10 +245,10 @@ def _paused_with_committed_presentation(
     )
 
 
-def _stopped_work() -> Segment | None:
-    """Return what the stopped attempt at the current span's reply showed, which this attempt continues below."""
+def _has_stopped_work() -> bool:
+    """Whether this attempt continues below visible stopped work."""
     handle = current_span()
-    return None if handle is None else handle.stopped_work()
+    return handle is not None and bool(handle.stopped_work())
 
 
 def _thread_resolved_in_turn(tool_context: ToolRuntimeContext) -> bool:
@@ -1572,7 +1572,7 @@ class ResponseRunner:
         self.deps.logger.info(
             "interrupted_attempt_resumed",
             response_event_id=existing_event_id(request),
-            attempt_shown=stopped_work is not None,
+            attempt_shown=bool(stopped_work),
             recorded_tool_calls=len(recorded),
         )
         return replace(request, model_prompt=model_prompt)
@@ -2392,7 +2392,7 @@ class ResponseRunner:
         request = turn.request
         if turn.collect_only or request.quiet:
             use_streaming = False
-        elif request.silent_schedule is None and _stopped_work() is not None:
+        elif request.silent_schedule is None and _has_stopped_work():
             use_streaming = True
         else:
             streaming_decision = await self._run_cancellable_preparation(
@@ -2946,7 +2946,7 @@ class ResponseRunner:
             or thread_id is None
             # A regenerated or resumed answer follows one the agent model just gave.
             or request.edit_regeneration
-            or _stopped_work() is not None
+            or _has_stopped_work()
             # The judge cannot see media, and the cheap model may not read it.
             or request.has_media
         ):

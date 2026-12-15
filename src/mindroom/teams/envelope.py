@@ -743,6 +743,7 @@ class _TeamTurn:
             configured_team_name=self.configured_team_name,
             runtime_model_name=prepared.runtime_model_name,
             prepared_history=prepared.prepared_history,
+            hold_no_reply=self.spec.allow_standalone_no_report and not self.ctx.allow_no_report_response,
         )
         metadata = with_prior_usage(prepared.run_metadata, run.prior_usage)
         if live_ai_run is not None:
@@ -845,15 +846,15 @@ class _TeamTurn:
             live_ai_run=live_ai_run,
         )
         quiet = self.ctx.allow_no_report_response
-        visible_check = self.spec.allow_standalone_no_report and not quiet
+        visible_check = attempt.hold_no_reply
         shown: str | None = None
         try:
             async with closing_async_stream(events):
                 async for event in events:
                     if not attempt.apply(event):
                         continue
-                    chunk = attempt.chunk(finished=False, hold_no_reply=visible_check)
-                    if chunk is not None:
+                    chunk = attempt.chunk(finished=False)
+                    if chunk.content:
                         shown = chunk.content
                         yield chunk
         except Exception as error:
@@ -891,21 +892,17 @@ class _TeamTurn:
             if quiet or visible_check
             else None
         )
-        # Include completion-only findings, but don't turn a withheld slot into progress here.
-        chunk = (
-            StructuredStreamChunk(content=silent_answer)
-            if quiet and silent_answer is not None
-            else attempt.chunk(finished=True, hold_no_reply=visible_check)
-        )
-        if chunk is not None and chunk.content != shown:
-            shown = chunk.content
-            yield chunk
+        # Visible checks hand off the terminal document separately, without publishing withheld prose as progress.
+        if not visible_check:
+            chunk = StructuredStreamChunk(silent_answer) if silent_answer is not None else attempt.chunk(finished=True)
+            if (chunk.content or silent_answer is not None) and chunk.content != shown:
+                shown = chunk.content
+                yield chunk
         yield AttemptResolved(
             self.resolve_completed(
                 attempt,
                 record,
                 shown=shown,
-                visible_check=visible_check,
                 silent_answer=silent_answer,
                 budget_stopped=run.model_call_budget is not None and run.model_call_budget.stops_response,
             ),
@@ -939,12 +936,7 @@ class _TeamTurn:
         if paused is None:
             raise pause_without_approval_error(record, entity_label="team")
         return replace(
-            continued_team_pause(
-                attempt.presentation,
-                paused,
-                quiet=self.ctx.allow_no_report_response,
-                allow_standalone_no_report=self.spec.allow_standalone_no_report,
-            ),
+            continued_team_pause(attempt.presentation, paused, quiet=self.ctx.allow_no_report_response),
             runtime_model_name=attempt.runtime_model_name,
             team_member_model_names=tuple(sorted(attempt.members.model_names.items())),
         )
@@ -955,7 +947,6 @@ class _TeamTurn:
         record: TeamRunRecord,
         *,
         shown: str | None,
-        visible_check: bool,
         silent_answer: str | None,
         budget_stopped: bool,
     ) -> CompletedAttempt:
@@ -975,7 +966,7 @@ class _TeamTurn:
         rendered = header + (body_text or NO_TEAM_RESPONSE)
         if not (shown or has_visible_output) and (budget_stopped or reply_ended_for_follow_up()):
             rendered = ""
-        terminal = silent_answer or attempt.presentation.render_body(finished=True) if visible_check else None
+        terminal = silent_answer or attempt.presentation.render_body(finished=True) if attempt.hold_no_reply else None
         replayable_text = rendered if has_visible_output else ""
         if silent_answer is not None:
             replayable_text = silent_answer

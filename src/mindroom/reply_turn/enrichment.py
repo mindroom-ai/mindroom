@@ -340,19 +340,23 @@ def interrupted_attempt_model_prompt(
     model_prompt: str,
     *,
     span_kind: rl.SpanKind,
-    stopped_work: Segment | None,
+    stopped_work: tuple[Segment, ...],
     recorded: tuple[ToolTraceEntry, ...],
 ) -> str | None:
     """Return the model prompt telling a new attempt what its stopped attempts showed and which tool calls they made.
 
-    ``stopped_work`` is the stopped attempt a replay resumes in place, and ``recorded`` the tool calls the reply's
+    ``stopped_work`` holds the answers a replay resumes below, and ``recorded`` the tool calls the reply's
     records hold, the only account of its calls, since a stopped attempt's running calls no longer show as running;
     an inline delegation leaves no record of its own. Returns None when there is nothing to tell.
     """
     completed_tools, interrupted_tools = _split_recorded_calls(recorded)
-    if stopped_work is not None:
+    if stopped_work:
         attempt = render_stopped_attempt(
-            partial_text=strip_team_display(strip_visible_tool_markers(stopped_work.text).strip()),
+            partial_text="\n\n".join(
+                text
+                for segment in stopped_work
+                if (text := strip_team_display(strip_visible_tool_markers(segment.text).strip()))
+            ),
             completed_tools=completed_tools,
             interrupted_tools=interrupted_tools,
         )

@@ -49,18 +49,12 @@ from mindroom.teams.members import (
     materialized_team_label,
     resolve_exact_team_members,
 )
-from mindroom.teams.presentation import (
-    NO_TEAM_RESPONSE,
-    TeamStreamPresentation,
-    format_team_header,
-    publish_team_presentation,
-)
+from mindroom.teams.presentation import NO_TEAM_RESPONSE, TeamStreamPresentation, format_team_header
 from mindroom.teams.runtime import MemberEvent, TeamDecisions
 from mindroom.tool_jobs.consumption import finalize_consumption, set_consumption_storage
 from mindroom.tool_jobs.execution_scope import owned_tool_execution
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled
 from mindroom.tool_system.context_bound_streams import closing_async_stream
-from mindroom.tool_system.events import strip_visible_tool_markers
 from mindroom.tool_system.runtime_context import current_plugins
 from mindroom.turn_model import ModelScope, resolve_team_turn_models
 from mindroom.usage.turn_storage import prior_approval_provider_calls
@@ -252,7 +246,6 @@ def continued_team_pause(
     paused: PausedAttempt,
     *,
     quiet: bool,
-    allow_standalone_no_report: bool = False,
 ) -> PausedAttempt:
     """Render the pending calls into their slots and freeze the document the pause shows.
 
@@ -272,9 +265,7 @@ def continued_team_pause(
     shown = presentation
     if quiet:
         shown = replace(presentation)
-        _strip_no_report_lines(shown, quiet=True)
-    elif allow_standalone_no_report:
-        shown = presentation.progress_view()
+        _strip_no_report_lines(shown)
     return replace(
         paused,
         response_text=shown.render_body(finished=False),
@@ -304,21 +295,17 @@ def settle_team_no_report(
         for run in member_runs
     ):
         return answer
-    _strip_no_report_lines(presentation, quiet=quiet)
+    if quiet:
+        _strip_no_report_lines(presentation)
     return None
 
 
-def _strip_no_report_lines(presentation: TeamStreamPresentation, *, quiet: bool) -> None:
-    """Replace slot texts, preserving substantive visible slots verbatim."""
-
-    def filter_slot(text: str) -> str:
-        if quiet:
-            return without_no_report_lines(text)
-        answer = strip_visible_tool_markers(text) if presentation.show_tool_calls else text
-        return without_no_report_lines(text) if is_standalone_no_reply(answer) else text
-
-    presentation.consensus = filter_slot(presentation.consensus)
-    presentation.per_member = {member_id: filter_slot(text) for member_id, text in presentation.per_member.items()}
+def _strip_no_report_lines(presentation: TeamStreamPresentation) -> None:
+    """Keep the quiet schedule's line-based no-report rule."""
+    presentation.consensus = without_no_report_lines(presentation.consensus)
+    presentation.per_member = {
+        member_id: without_no_report_lines(text) for member_id, text in presentation.per_member.items()
+    }
 
 
 async def _build_paused_members(team: TeamSpec, paused: TeamRunRecord) -> None:
@@ -524,7 +511,9 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
             configured_team_name=team_name,
             runtime_model_name=model_name,
             prepared_history=None,
+            hold_no_reply=allow_standalone_no_report and not quiet,
         )
+        attempt.seed_paused_prefixes(persisted)
         # The resumed turn goes on from what its subagents had cost before the pause, and its reply reports it.
         subagent_cost = SubagentCost.from_metadata(persisted.metadata)
         budget = ModelCallBudget(built.spec.leader.max_model_calls_per_turn)
@@ -583,22 +572,17 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
         )
         events = with_resumed_turn_log_context(events, entity_name=entity_name)
         with helper_usage_context(scope), receiving_subagent_cost(subagent_cost):
-            publish = partial(publish_team_presentation, progress, hold_no_reply=allow_standalone_no_report)
-            await publish(presentation)
+            if progress is not None:
+                await progress(attempt.chunk(finished=False))
             async with closing_async_stream(events):
                 async for event in events:
-                    if attempt.apply(event):
-                        await publish(presentation)
+                    if attempt.apply(event) and progress is not None:
+                        await progress(attempt.chunk(finished=False))
         continued = attempt.terminal_record()
         attempt.reconcile_handovers(continued, skip_run_ids=pre_pause_finished_ids)
         paused = paused_attempt_from_response(continued, toolkit_owners=built.spec.tool_owners())
         if paused is not None:
-            return continued_team_pause(
-                presentation,
-                paused,
-                quiet=quiet,
-                allow_standalone_no_report=allow_standalone_no_report,
-            )
+            return continued_team_pause(presentation, paused, quiet=quiet)
         if continued.status is not RunStatus.completed:
             # Paused on a call no approval asks about and no delegation answers, as the agent resume fails on it.
             raise pause_without_approval_error(continued, entity_label="team")

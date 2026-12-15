@@ -12408,7 +12408,6 @@ expose = [
     "TeamStreamPresentation",
     "apply_team_event",
     "format_team_header",
-    "publish_team_presentation",
 ]
 from = ["mindroom.teams.presentation"]
 visibility = ["mindroom.teams"]
@@ -13210,7 +13209,7 @@ visibility = [
 [[interfaces]]
 expose = ["without_no_reply_prefix"]
 from = ["mindroom.tool_system.events"]
-visibility = ["mindroom.delivery_gateway", "mindroom.reply_presentation", "mindroom.streaming", "mindroom.teams.presentation"]
+visibility = ["mindroom.reply_presentation", "mindroom.streaming"]
 
 [[interfaces]]
 expose = ["StreamInputChunk"]

@@ -133,7 +133,6 @@ from mindroom.tool_system.events import (
     build_tool_trace_content,
     strip_matching_visible_tool_markers,
     tool_markers_in_text,
-    without_no_reply_prefix,
 )
 
 if TYPE_CHECKING:
@@ -266,13 +265,15 @@ def _stream_answer(
     text = span.text if span.text.strip() else candidate
     if identity.silent_schedule is None or stream.failed_reply is not None:
         return text, streamed
-    # A team's terminal candidate was withheld separately from its projected slot progress.
-    prose = strip_matching_visible_tool_markers(span.text, span.tool_trace)
-    if identity.response_kind == "team" or not prose.strip():
-        text = candidate or text
-    if candidate or prose.strip():
-        streamed = streamed and bool(without_no_reply_prefix(prose, ()).strip())
-    return text, streamed
+    prose = strip_matching_visible_tool_markers(span.text, span.tool_trace).strip()
+    if identity.response_kind == "team":
+        if not candidate:
+            return text, streamed
+        # A bare candidate is the raw team no-report decision, not a heading or a stream edit.
+        return candidate, bool(prose) and not content_keys.is_standalone_no_reply(candidate)
+    if not prose:
+        return candidate or text, streamed and not candidate
+    return text, not content_keys.is_no_reply_prefix(prose)
 
 
 def _with_note(shown: Presentation, note: Segment) -> Presentation:
@@ -2780,7 +2781,7 @@ class DeliveryGateway:
             request.response_stream,
             replaces_text=request.replaces_text,
             show_tool_calls=handle.base.show_tool_calls,
-            hold_no_reply=request.identity.silent_schedule is not None,
+            hold_no_reply=request.identity.silent_schedule is not None and request.identity.response_kind != "team",
             existing_event_id=request.existing_event_id,
             adopt_existing_placeholder=request.adopt_existing_placeholder,
             # A live view, because the caller keeps adding run metadata to its dict while the stream runs.
@@ -2842,6 +2843,7 @@ class DeliveryGateway:
         handle.base = handle.base.with_turn_restrictions(identity.response_envelope.origin.restrictions)
         provenance = TurnOutput(handle.base.turn_restrictions)
         write_ahead, progress_delivered = self._stream_progress_hooks(handle)
+        hold_no_reply = identity.silent_schedule is not None and identity.response_kind != "team"
         return stream_progress_edits(
             self._ready_client(),
             target,
@@ -2849,13 +2851,11 @@ class DeliveryGateway:
             self.deps.runtime_paths,
             event_id=event_id,
             base_presentation=(
-                without_no_reply_prefix_in_answer(handle.base, handle.span_id)
-                if identity.silent_schedule is not None
-                else handle.base
+                without_no_reply_prefix_in_answer(handle.base, handle.span_id) if hold_no_reply else handle.base
             ),
             span_id=handle.span_id,
             show_tool_calls=show_tool_calls,
-            hold_no_reply=identity.silent_schedule is not None,
+            hold_no_reply=hold_no_reply,
             extra_content=dict(extra_content) if extra_content is not None else None,
             provenance=provenance,
             active_model=lambda: handle.reply_model,

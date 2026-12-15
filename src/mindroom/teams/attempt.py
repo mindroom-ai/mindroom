@@ -6,7 +6,7 @@ the records the run hands over give its run metadata.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
@@ -16,13 +16,14 @@ from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.llm.events import ToolCompleted, ToolStarted
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunStatus, TeamRunRecord
+from mindroom.matrix_content_keys import is_no_reply_prefix, is_standalone_no_reply
 from mindroom.providers.login_notices import FallbackLoginCapture
 from mindroom.response_turn import TurnPartialSnapshot
 from mindroom.run_storage import TerminalRecord
 from mindroom.teams.presentation import apply_team_event
 from mindroom.teams.runtime import MemberEvent
 from mindroom.timing import emit_timing_event
-from mindroom.tool_system.events import StructuredStreamChunk
+from mindroom.tool_system.events import StructuredStreamChunk, append_stream_text
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -34,19 +35,6 @@ if TYPE_CHECKING:
     from mindroom.teams.presentation import TeamStreamPresentation
     from mindroom.teams.runtime import TeamRunEvent
     from mindroom.teams.spec import TeamSpec
-
-
-def _unshown_handover(run: AnyRunRecord, *, streamed: bool) -> str | None:
-    """Return what ``run`` hands over beyond its pause (``new_handover_content``) that its events have not shown.
-
-    A run's deltas show its content as it is written, so a run that streamed text has shown what it hands over,
-    unless it failed: a failed run hands over why it failed, which no delta shows. What a resumed run wrote before its
-    pause the document the resume continues already shows. A paused run shows nothing more: the document it pauses
-    in holds its text, even a stored run the delegation driver hands back unresumed, which carries nothing.
-    """
-    if run.status is RunStatus.paused or (streamed and run.status is not RunStatus.error):
-        return None
-    return run.new_handover_content
 
 
 @dataclass
@@ -66,10 +54,10 @@ class TeamAttempt:
     # The history preparation of a new run; a resume prepares none.
     prepared_history: PreparedHistoryState | None
     records: TerminalRecord[TeamRunRecord] = field(default_factory=partial(TerminalRecord, TeamRunRecord))
-    # Whether the leader's deltas gave text, and the member runs whose deltas did, by run id: a member's slot holds the
-    # text of each of its runs.
-    leader_streamed: bool = field(default=False, init=False)
-    streamed_member_runs: set[str] = field(default_factory=set, init=False)
+    hold_no_reply: bool = False
+    _streamed_runs: set[str] = field(default_factory=set, init=False, repr=False)
+    # Only a possible marker is buffered. None means the run already wrote unambiguous prose.
+    _held_text: dict[str, str | None] = field(default_factory=dict, init=False, repr=False)
 
     login_fallback: FallbackLoginCapture = field(default_factory=FallbackLoginCapture, init=False)
 
@@ -101,17 +89,41 @@ class TeamAttempt:
             finished=record is not None and record.status is RunStatus.completed,
         )
 
+    def seed_paused_prefixes(self, paused: TeamRunRecord) -> None:
+        """Retain only the projection decision from the raw legs an approval continues."""
+        if self.hold_no_reply:
+            for run in (paused, *paused.member_responses):
+                if text := (run.content or "").strip():
+                    self._held_text[run.run_id] = f"{text}\n\n" if is_no_reply_prefix(text) else None
+
+    def _project_delta(self, run_id: str, delta: TextDelta) -> TextDelta | None:
+        if self.hold_no_reply and (held := self._held_text.get(run_id, "")) is not None:
+            text = append_stream_text(held, delta.text, separate=delta.separate)
+            if is_no_reply_prefix(text):
+                self._held_text[run_id] = text
+                return None
+            self._held_text[run_id] = None
+            delta = replace(delta, text=text)
+        if delta.text:
+            self._streamed_runs.add(run_id)
+        return delta
+
     def apply(self, event: TeamRunEvent) -> bool:
-        """Fold one run event into the attempt; return whether the document changed."""
-        if isinstance(event, MemberEvent) and isinstance(event.event, TextDelta) and event.event.text:
-            self.streamed_member_runs.add(event.run_id)
-        elif isinstance(event, TextDelta) and event.text:
-            self.leader_streamed = True
+        """Project each run's text before it joins the document; pass through tool events immediately."""
         if self.records.collect(event):
             return False
         member = event if isinstance(event, MemberEvent) else None
         inner = member.event if member is not None else event
-        if isinstance(inner, ToolStarted | ToolCompleted):
+        run_id = member.run_id if member is not None else self.run_id
+        if isinstance(inner, TextDelta):
+            delta = self._project_delta(run_id, inner)
+            if delta is None:
+                return False
+            event = delta if member is None else replace(member, event=delta)
+        elif isinstance(inner, ToolStarted | ToolCompleted):
+            # In-turn delegation can resume this same run after its tool without a new prose-separation event.
+            if isinstance(inner, ToolStarted) and (held := self._held_text.get(run_id)):
+                self._held_text[run_id] = f"{held.rstrip()}\n\n"
             emit_timing_event(
                 "Dispatch tool-call timing",
                 phase="tool_call_started" if isinstance(inner, ToolStarted) else "tool_call_completed",
@@ -122,25 +134,22 @@ class TeamAttempt:
                 tool_call_id=inner.call.tool_call_id,
                 show_tool_calls=self.presentation.show_tool_calls,
             )
-        elif not isinstance(inner, TextDelta):
+        else:
             return False
         apply_team_event(self.presentation, event)
         return True
 
-    def _show_unshown_handover(self, run: AnyRunRecord) -> None:
-        """Add to ``run``'s slot what the run hands over and its events did not show.
-
-        The team run is the leader, whose text only the consensus holds; a member run goes to its member's slot and is
-        matched by its run id, so an earlier run of the same member keeps its text without standing for a later one.
-        The addition starts a paragraph of its own.
-        """
-        if isinstance(run, TeamRunRecord):
-            handover = _unshown_handover(run, streamed=self.leader_streamed)
-            self.presentation.append_consensus(handover, separate=True)
-        else:
-            member_id = self.presentation.resolve_member_id(run.agent_id, run.agent_display_name)
-            handover = _unshown_handover(run, streamed=run.run_id in self.streamed_member_runs)
-            self.presentation.append_member(member_id, handover, separate=True)
+    def _unshown_handover(self, run: AnyRunRecord) -> str | None:
+        """Use raw handovers for failures, completion-only text, or a held prefix that ended as prose."""
+        if run.status is RunStatus.paused or (run.run_id in self._streamed_runs and run.status is not RunStatus.error):
+            return None
+        if self.hold_no_reply and run.status is RunStatus.completed:
+            if is_standalone_no_reply(run.handover_content or ""):
+                return None
+            if self._held_text.get(run.run_id):
+                # A saved pause may have withheld part of this run too, so use the full handover, not its new tail.
+                return run.handover_content
+        return run.new_handover_content
 
     def reconcile_handovers(
         self,
@@ -154,22 +163,22 @@ class TeamAttempt:
         A resume skips members whose handovers were already reconciled before the pause.
         """
         for run in (record, *record.ended_member_runs):
-            if run.run_id not in skip_run_ids and (not failures_only or run.status is RunStatus.error):
-                self._show_unshown_handover(run)
+            if run.run_id in skip_run_ids or (failures_only and run.status is not RunStatus.error):
+                continue
+            if not (handover := self._unshown_handover(run)):
+                continue
+            if isinstance(run, TeamRunRecord):
+                self.presentation.append_consensus(handover, separate=True)
+            else:
+                member_id = self.presentation.resolve_member_id(run.agent_id, run.agent_display_name)
+                self.presentation.append_member(member_id, handover, separate=True)
 
-    def chunk(self, *, finished: bool, hold_no_reply: bool = False) -> StructuredStreamChunk | None:
-        """Return the rendered document as a stream chunk, or None while it is still empty.
-
-        A live chunk shows the run still running; the ``finished`` one shows the reply its completed run ends with.
-        """
-        shown = self.presentation.progress_view() if hold_no_reply else self.presentation
-        rendered_body = shown.render_body(finished=finished, provisional_tools=hold_no_reply)
-        if not rendered_body:
-            return None
+    def chunk(self, *, finished: bool) -> StructuredStreamChunk:
+        """Snapshot the document for progress, keeping tool-only activity provisional in visible checks."""
         return StructuredStreamChunk(
-            content=rendered_body,
+            content=self.presentation.render_body(finished=finished, provisional_tools=self.hold_no_reply),
             tool_trace=self.presentation.tool_trace.copy(),
-            presentation_state=shown.to_state(),
+            presentation_state=self.presentation.to_state(),
         )
 
     def metadata_content(

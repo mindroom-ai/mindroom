@@ -4,13 +4,12 @@
 ``TeamStreamPresentation`` is the structured document a streamed or collected team run renders from and the durable
 ``team_stream`` snapshot an approval continuation restores. A slot is named by its member's config name, its member id,
 and the consensus slot by None, in the document and in each tool call's ``ToolTraceEntry.member_id``.
-``publish_team_presentation`` shows a resumed run's document live in the reply it continues.
 """
 
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, cast
 
 from mindroom.constants import DEFAULT_TOOL_TRACE_PREVIEW_LIMITS, ToolTracePreviewLimits
@@ -22,7 +21,6 @@ from mindroom.teams.legacy_team_presentation import upgrade_v2_team_snapshot
 from mindroom.teams.runtime import MemberEvent
 from mindroom.tool_system.events import (
     StreamingToolTracker,
-    StructuredStreamChunk,
     ToolTraceEntry,
     append_stream_text,
     complete_pending_tool_block,
@@ -30,14 +28,12 @@ from mindroom.tool_system.events import (
     remap_visible_tool_marker_indices,
     strip_matching_visible_tool_markers,
     strip_visible_tool_markers,
-    without_no_reply_prefix,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
     from mindroom.llm.events import ReportedCall
-    from mindroom.streaming import ProgressPublisher
     from mindroom.teams.runtime import TeamRunEvent
 
 
@@ -353,19 +349,6 @@ class TeamStreamPresentation:
             ),
         )
 
-    def progress_view(self) -> TeamStreamPresentation:
-        """Project possible no-report answers out of each slot, leaving the attempt's document intact."""
-        shown = replace(
-            self,
-            consensus=without_no_reply_prefix(self.consensus, self.tool_trace),
-            per_member={
-                slot: without_no_reply_prefix(text, self.tool_trace, member_id=slot)
-                for slot, text in self.per_member.items()
-            },
-        )
-        shown.separate_next_slots = {slot for slot in self.separate_next_slots if shown._slot_text(slot)}
-        return shown
-
     def render_body(self, *, finished: bool, provisional_tools: bool = False) -> str:
         """Render the current structured document: a ``finished`` reply's, or one still running or waiting.
 
@@ -407,23 +390,10 @@ def apply_team_event(presentation: TeamStreamPresentation, event: TeamRunEvent) 
         presentation.complete_tool(event.call)
 
 
-async def publish_team_presentation(
-    progress: ProgressPublisher | None,
-    presentation: TeamStreamPresentation,
-    *,
-    hold_no_reply: bool = False,
-) -> None:
-    """Show the team continuation's current document, still running, in the reply it resumes."""
-    if progress is not None:
-        shown = presentation.progress_view() if hold_no_reply else presentation
-        await progress(StructuredStreamChunk(content=shown.render_body(finished=False), tool_trace=shown.tool_trace))
-
-
 __all__ = [
     "NO_TEAM_RESPONSE",
     "TeamStreamPresentation",
     "apply_team_event",
     "format_team_header",
-    "publish_team_presentation",
     "strip_team_display",
 ]
