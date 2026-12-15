@@ -12,7 +12,10 @@ Use HTTPS for in-app Connections except on loopback addresses; saving an empty *
 
 In-app Connections requires a compatible MindRoom server and [OpenID token binding](#token-binding), and does not share a session with the browser portal or grant dashboard or report access.
 Choose **Open in Browser** for a separate browser session, including on older servers that lack in-app support; Chat does not show this fallback when it receives a `401` or `403` sign-in refusal.
-When Chat shows **Continue in browser** for provider consent, authorize it there, then copy your one-time **Return code** to the original Connections dialog and choose **Submit code**.
+When Chat shows **Continue in browser** for provider consent, authorize it there and return to Chat.
+Chat can finish sign-in automatically when it shares the same browser and origin with the return page.
+Otherwise, copy your one-time **Return code** into the original Connections dialog and choose **Submit code**.
+After opening the browser, you can choose **Hide for now** and **Resume sign-in** without losing your place; leaving the initiating service or switching account or server discards the pending sign-in.
 Never paste it into a conversation; a **Model accounts** device code instead goes on the provider's sign-in page.
 
 ## Open The Standalone Portal
