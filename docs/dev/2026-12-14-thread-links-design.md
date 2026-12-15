@@ -1,0 +1,42 @@
+# Linked threads (v1)
+
+A thread may continue elsewhere without becoming a fork or inheriting its context.
+Readers need the reason for the connection and the real message where it happened, not a copy of the other thread.
+Chat and agent tools read the same Matrix evidence; no state migration, graph service, or backend dependency for Chat.
+
+## Wire contract
+
+The [shared fixture](thread-links-v1.json) contains complete invented Matrix event examples.
+Endpoints are `(room_id, root_event_id)` and anchors are real readable events in those threads.
+Resolve reply targets to their roots; ignore self, redacted, malformed, inaccessible, and unpaired evidence.
+
+- **Local origin:** The actual new message's original content carries `io.mindroom.origin` with `v`, `thread_id`, and `event_id` in its own room.
+  A root means a start, an `m.thread` reply means a send, and an exact unavailable source trigger falls back to the source root.
+  Ordinary same-thread or room-timeline sends carry no origin.
+- **Remote origin:** The actual message carries only `v` and a random 32-byte lowercase hex `id`.
+  The same sender writes one local `io.mindroom.thread.link` marker with `op: origin`, that `id`, the source anchor `event_id`, and an `m.reference` to the source root.
+  Resolve only a unique matching marker and message; omit the marker when policy does not permit delivery.
+- **Manual:** Two non-state `io.mindroom.thread.link` events with `op: link` share a fresh random ID and a sender, but each references only its own root.
+  Accept exactly two distinct endpoints for a sender and ID; an incomplete operation is not a link.
+  An `op: unlink` with that ID on either participating root suppresses the manual link irrespective of order or marker sender.
+  Unlink does not erase other evidence, even when several IDs describe the same pair.
+- **Forks and references:** Reuse existing fork metadata and actual supported Matrix message/thread permalinks.
+  Resolve references from effective edited content without quoted reply fallback.
+  The last deleted reference disappears without deleting other reasons for the connection.
+
+There is no copied title, preview, room selector, or foreign ID/hash in the new metadata.
+Read origin and fork data from originals, not edits; do not treat a link as authority to dispatch, read, or inherit context.
+Custom events use normal Matrix delivery, with no state power-level requirement or bookkeeping messages.
+
+## Backend boundaries
+
+Follow `thread_tags` for runtime scope and catalog integration, and the history-window and fork-audience owners for authorization.
+A friendlier error is not worth leaking whether a hidden counterpart exists.
+Read bounded Matrix pages and relations, validate the requester and output audience before returning an endpoint or an anchor, and mark partial results instead of assuming complete room history.
+No second persistent index or private-derived E2EE plaintext store.
+
+Prepare outbound origin together with the existing Matrix message send intent, after normal send checks.
+Let the existing transport choose the actual message (including attachments-only); reuse the intent and transaction identity on replay.
+A source metadata write is best-effort and cannot take precedence over the original delivery or receipt.
+
+Verify all wire variants through the parsers, tool registration and operator approval, both ends of pairing and unlink, edit and redaction, denied room/audience/history cases, bounded coverage, and actual Matrix send/replay orchestration.
