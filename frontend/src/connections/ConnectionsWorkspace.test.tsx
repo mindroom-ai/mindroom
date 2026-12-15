@@ -179,8 +179,8 @@ it("loads the narrow index without agent data and focuses the heading on drill-i
   expect(screen.queryByRole("searchbox")).not.toBeInTheDocument();
 });
 
-it("keeps the cached agent in view after Connect it from Contacts", async () => {
-  vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(1100);
+it("keeps the agent linked from Contacts in view until its scope is cleared", async () => {
+  const resize = observeWorkspaceWidth(1100);
   const you = {
     kind: "agent" as const,
     id: "reader",
@@ -257,6 +257,16 @@ it("keeps the cached agent in view after Connect it from Contacts", async () => 
   ).toBeVisible();
   expect(screen.getByRole("heading", { name: "Agents & tools" })).toHaveFocus();
   expect(pane.scrollTop).toBe(480);
+  resize(500);
+  expect(pane.scrollTop).toBe(480);
+  resize(1100);
+  expect(pane.scrollTop).toBe(480);
+
+  fireEvent.click(rail().getByRole("button", { name: "Agents & tools" }));
+  expect(
+    screen.getByRole("button", { name: "Expand Reader agent" }),
+  ).toBeVisible();
+  expect(pane.scrollTop).toBe(0);
 });
 
 it("discovers external app access, saves the tool selection and revokes a client at the selected server", async () => {

@@ -176,16 +176,21 @@ function WorkspaceLayout({
     active === "agents" ||
       (active === "apps" && mcp.selection?.enabled === true),
   );
-  const lastPage = useRef({ view, active });
+  const scopedAgentName = view === "agents" ? agentName : undefined;
+  const lastPage = useRef({ view, active, scopedAgentName });
   // Reset before panels scroll to an explicit link target, not on resize.
   useLayoutEffect(() => {
     const previous = lastPage.current;
-    lastPage.current = { view, active };
-    if (previous.view === view && (active !== null || previous.active === null))
+    lastPage.current = { view, active, scopedAgentName };
+    if (
+      previous.view === view &&
+      previous.scopedAgentName === scopedAgentName &&
+      (active !== null || previous.active === null)
+    )
       return;
     if (pane.current) pane.current.scrollTop = 0;
     heading.current?.focus({ preventScroll: true });
-  }, [view, active]);
+  }, [view, active, scopedAgentName]);
 
   const allowed: Record<Section, boolean> = {
     agents: true,
@@ -371,7 +376,7 @@ function WorkspaceLayout({
           )}
           {active === "agents" && (
             <AgentsPanel
-              agentName={view === "agents" ? agentName : undefined}
+              agentName={scopedAgentName}
               catalog={catalog}
               mcp={mcp}
             />
