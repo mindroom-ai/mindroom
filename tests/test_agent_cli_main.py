@@ -483,7 +483,7 @@ def _script_gateway(
         receipt = {
             "run_id": "run-1",
             "call_id": "call-1",
-            "toolkit_name": payload.get("toolkit_name", "slack"),
+            "toolkit_name": payload.get("toolkit_name", ""),
             "function_name": payload["function_name"],
             "arguments_digest": digest_arguments(payload["arguments"]),
             "state": state,
@@ -565,7 +565,12 @@ def test_a_background_cli_uses_the_exact_function_with_its_script_capability(cap
     submitted = _script_gateway(monkeypatch, "completed", result={"messages": 3})
 
     assert main(["tools", "call", "slack_read", '{"query":"launch"}']) == 0
-    assert json.loads(capsys.readouterr().out)["outcome"] == {"messages": 3}
+    assert json.loads(capsys.readouterr().out) == {
+        "toolkit": None,
+        "function": "slack_read",
+        "status": "completed",
+        "outcome": {"messages": 3},
+    }
     (request,) = submitted
     assert "toolkit_name" not in request
     assert (request["function_name"], request["arguments"]) == ("slack_read", {"query": "launch"})

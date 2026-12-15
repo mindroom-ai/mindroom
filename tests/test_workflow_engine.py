@@ -656,7 +656,7 @@ async def test_script_and_workflow_bind_published_mcp_function_through_remote_na
             lambda: stack.script_store.get_call(request.run_id, request.call_id).state is not ScriptCallState.PENDING,
         )
         receipt = await stack.broker.get_authenticated(request.run_id, request.call_id, authorization)
-        assert (receipt.state, receipt.grant, receipt.result) == (ScriptCallState.COMPLETED, grant, "found")
+        assert (receipt.state, receipt.grant, receipt.result) == (ScriptCallState.COMPLETED, unbound, "found")
     assert [call.args[:3] for call in remote_call.await_args_list] == [
         ("almanac", "look_up", {"item": "quartz"}),
     ] * 3

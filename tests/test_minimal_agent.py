@@ -62,6 +62,7 @@ from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.settings import resolve_tool_settings
 from mindroom.tool_system.tool_access import ToolKey, UnknownToolError
 from mindroom.turn_restrictions import TurnRestrictions
 from tests.access_schema_support import membership_index, with_responder_access
@@ -826,13 +827,11 @@ async def test_deferred_catalog_uses_normal_builder_without_opening_unrelated_to
             raise AssertionError(msg)
         return original(name, **kwargs)
 
-    resolve = agent_tools.resolve_tool_settings
-
     def resolve_settings(name, *args, **kwargs):
         if name == "duckduckgo":
             msg = "unavailable settings"
             raise OSError(msg)
-        return resolve(name, *args, **kwargs)
+        return resolve_tool_settings(name, *args, **kwargs)
 
     monkeypatch.setattr(toolkit_builder, "build_agent_toolkit", build)
     monkeypatch.setattr(agent_tools, "resolve_tool_settings", resolve_settings)
