@@ -29,7 +29,6 @@ import { useConnectionsConsent } from "./ConnectionsConsent";
 import { ContactsPanel } from "./ContactsPanel";
 import { EgressCredentialsPanel } from "./EgressCredentialsPanel";
 import { ExternalApps } from "./ExternalApps";
-import { safeExternalLink } from "./externalLink";
 import { ModelAccountsPanel, useModelAccounts } from "./ModelAccountsPanel";
 import { adaptConnectionsRequest, type ConnectionsRequest } from "./request";
 import type { ConnectionsIdentity } from "./types";
@@ -115,15 +114,7 @@ function WorkspaceScope({
       request(path, { method: "GET", signal }, readAvatar),
     [request],
   );
-  const openExternalLink = useMemo<OpenExternalLink>(
-    () => (event, url) => {
-      const safe = safeExternalLink(url);
-      if (safe) onExternalLink?.(event, safe);
-      else event.preventDefault();
-    },
-    [onExternalLink],
-  );
-  const { connect, dialog } = useConnectionsConsent(send, openExternalLink);
+  const { connect, dialog } = useConnectionsConsent(send, onExternalLink);
   return (
     <ConnectionsHostContext
       value={{
@@ -133,7 +124,7 @@ function WorkspaceScope({
           keysEnabled: identity.egress_enabled,
           navigate,
           loadAvatar,
-          onExternalLink: openExternalLink,
+          onExternalLink,
         },
       }}
     >

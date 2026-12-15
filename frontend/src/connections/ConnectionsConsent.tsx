@@ -1,10 +1,4 @@
-import {
-  useId,
-  useLayoutEffect,
-  useRef,
-  useState,
-  type MouseEvent,
-} from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import {
@@ -16,6 +10,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import type { OpenExternalLink } from "./connectionsHost";
 import { safeExternalLink } from "./externalLink";
 import type { connectWithPopup } from "./oauthPopup";
 import { errorText, type requestConnection } from "./request";
@@ -32,8 +27,6 @@ type Panel =
   | { kind: "failed"; message: string; retry: () => void }
   | { kind: "result"; result: Completion };
 
-type ExternalLink = (event: MouseEvent<HTMLAnchorElement>, url: string) => void;
-
 const CANCELLED = "Authorization was cancelled.";
 const START_FAILED = "Could not start the connection. Try again.";
 const COMPLETE_FAILED = "Could not finish the connection. Try again.";
@@ -43,7 +36,7 @@ const isTextList = (values: unknown) =>
 /** A deliberate browser handoff for Chat; standalone keeps the existing popup. */
 export function useConnectionsConsent(
   request: typeof requestConnection,
-  onExternalLink?: ExternalLink,
+  onExternalLink?: OpenExternalLink,
 ) {
   const [panel, setPanel] = useState<Panel | null>(null);
   const cancelActive = useRef<(() => void) | null>(null);

@@ -5,7 +5,7 @@
 @source "./*.{ts,tsx}";
 @source not "./*.test.{ts,tsx}";
 @source not "./{main,Connections,ConnectionsHeader,ConnectionsSignIn,StandaloneConnectionsHost}.tsx";
-@source "../components/ui/{alert,badge,button,card,checkbox,dialog,dropdown-menu,input,label,popover,select,textarea,toggle-group,toggle}.tsx";
+@source "../components/ui/{alert,badge,button,card,checkbox,dialog,dropdown-menu,input,label,popover,select,textarea,toggle-group}.tsx";
 @source "../components/shared/AvatarImage.tsx";
 @custom-variant dark (&:where([data-theme="dark"] *, .dark *));
 

@@ -241,10 +241,7 @@ export function AgentTable({
             : scope === "shared"
               ? agent.is_shared
               : scope === "exposed"
-                ? Object.prototype.hasOwnProperty.call(
-                    mcp.selection?.agents ?? {},
-                    agent.agent_name,
-                  )
+                ? mcp.selectedTools(agent.agent_name) !== undefined
                 : true,
         )
         .map((agent) => ({ ...agent, mcp })),

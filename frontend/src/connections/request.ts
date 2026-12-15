@@ -64,9 +64,9 @@ async function readDetail(response: Response): Promise<unknown> {
  * @param signal - Abort signal for canceling the request.
  * @param method - HTTP method.
  * @param body - JSON object for POST and PUT requests, empty by default.
- * @param messages - Optional wording for 403 and 404 responses. The `detail`
- * of a 409, 413, or 422 response is shown as is, and so is a 403's when
- * `forbiddenDetail` is set.
+ * @param messages - Optional wording for 403 and 404 responses. User-facing
+ * `detail` is shown for 409, 412, 413 and 422, and for 403 or 503 when
+ * `forbiddenDetail` or `unavailableDetail`, respectively, is set.
  * @returns A `Promise<T>` that resolves to the parsed response payload, or
  * `undefined` for an empty `204` response.
  */

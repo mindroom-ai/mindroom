@@ -254,7 +254,7 @@ export function ContactCard({
             <h3 id={titleId} className="break-words text-lg font-semibold">
               {contact.other.display_name}
             </h3>
-            <p className="break-all text-sm text-muted-foreground">
+            <p className="wrap-anywhere text-sm text-muted-foreground">
               {partyLine(contact.other)}
             </p>
             <p className="text-sm">
