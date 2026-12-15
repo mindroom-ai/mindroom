@@ -3,14 +3,7 @@ import { Loader2 } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
+import { ConfirmDialog } from "./ConfirmDialog";
 import { useConnectionsHost } from "./connectionsHost";
 
 interface ConnectedClient {
@@ -59,12 +52,10 @@ function mergeClients(
  */
 export function ConnectedClients() {
   const { request: requestConnection } = useConnectionsHost();
-  const [enabled, setEnabled] = useState<boolean | null>(null);
+  const [enabled, setEnabled] = useState(true);
   const [clients, setClients] = useState<ConnectedClient[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
-  const [hasAuthoritativeState, setHasAuthoritativeState] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [loadingMore, setLoadingMore] = useState(false);
+  const [loading, setLoading] = useState<"list" | "more" | null>("list");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
@@ -72,14 +63,14 @@ export function ConnectedClients() {
   const operation = useRef<AbortController | null>(null);
 
   const loadClients = useCallback(
-    async (cursor: string | null, append: boolean) => {
+    async (cursor: string | null = null) => {
       listRequest.current?.abort();
       const controller = new AbortController();
       listRequest.current = controller;
-      if (append) setLoadingMore(true);
-      else setLoading(true);
+      const append = cursor !== null;
+      setLoading(append ? "more" : "list");
       setError(null);
-      const path = cursor
+      const path = append
         ? `${clientsPath}?cursor=${encodeURIComponent(cursor)}`
         : clientsPath;
       try {
@@ -89,7 +80,6 @@ export function ConnectedClients() {
         );
         if (controller.signal.aborted) return;
         setEnabled(result.enabled);
-        setHasAuthoritativeState(true);
         setClients((current) =>
           append ? mergeClients(current, result.clients) : result.clients,
         );
@@ -104,24 +94,19 @@ export function ConnectedClients() {
           );
         }
       } finally {
-        if (!controller.signal.aborted) {
-          if (append) setLoadingMore(false);
-          else setLoading(false);
-        }
+        if (!controller.signal.aborted) setLoading(null);
       }
     },
     [requestConnection],
   );
 
-  const reload = useCallback(() => loadClients(null, false), [loadClients]);
-
   useEffect(() => {
-    void reload();
+    void loadClients();
     return () => {
       listRequest.current?.abort();
       operation.current?.abort();
     };
-  }, [reload]);
+  }, [loadClients]);
 
   const disconnect = async (client: ConnectedClient | null) => {
     if (client === null) setConfirmOpen(false);
@@ -145,8 +130,7 @@ export function ConnectedClients() {
             : [],
         );
         if (client === null) setNextCursor(null);
-        setHasAuthoritativeState(true);
-        await reload();
+        await loadClients();
       }
     } catch {
       if (!controller.signal.aborted)
@@ -195,14 +179,14 @@ export function ConnectedClients() {
             variant="outline"
             size="sm"
             className="mt-3"
-            disabled={loading || loadingMore || busy !== null}
-            onClick={() => void reload()}
+            disabled={loading !== null || busy !== null}
+            onClick={() => void loadClients()}
           >
             Reload clients
           </Button>
         </Alert>
       )}
-      {loading && (
+      {loading === "list" && (
         <Card>
           <CardContent className="pt-6">
             <p
@@ -215,17 +199,13 @@ export function ConnectedClients() {
           </CardContent>
         </Card>
       )}
-      {!loading &&
-        !error &&
-        !nextCursor &&
-        hasAuthoritativeState &&
-        clients.length === 0 && (
-          <Card>
-            <CardContent className="pt-6 text-muted-foreground">
-              No clients are connected.
-            </CardContent>
-          </Card>
-        )}
+      {loading === null && !error && !nextCursor && clients.length === 0 && (
+        <Card>
+          <CardContent className="pt-6 text-muted-foreground">
+            No clients are connected.
+          </CardContent>
+        </Card>
+      )}
       <div className="space-y-3">
         {clients.map((client) => {
           const host = clientHost(client.redirect_uri);
@@ -291,32 +271,21 @@ export function ConnectedClients() {
       {nextCursor && (
         <Button
           variant="outline"
-          disabled={loadingMore || busy !== null}
-          onClick={() => void loadClients(nextCursor, true)}
+          disabled={loading !== null || busy !== null}
+          onClick={() => void loadClients(nextCursor)}
         >
-          {loadingMore ? "Loading…" : "Load more"}
+          {loading === "more" ? "Loading…" : "Load more"}
         </Button>
       )}
 
-      <Dialog open={confirmOpen} onOpenChange={setConfirmOpen}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Disconnect all clients?</DialogTitle>
-            <DialogDescription>
-              This removes access for all connected clients. Your connected
-              service accounts will stay connected.
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setConfirmOpen(false)}>
-              Cancel
-            </Button>
-            <Button variant="destructive" onClick={() => void disconnect(null)}>
-              Disconnect all clients
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <ConfirmDialog
+        open={confirmOpen}
+        title="Disconnect all clients?"
+        description="This removes access for all connected clients. Your connected service accounts will stay connected."
+        confirmLabel="Disconnect all clients"
+        onCancel={() => setConfirmOpen(false)}
+        onConfirm={() => void disconnect(null)}
+      />
     </section>
   );
 }

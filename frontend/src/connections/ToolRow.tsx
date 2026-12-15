@@ -20,7 +20,7 @@ export function ItemName({
   children?: ReactNode;
 }) {
   return (
-    <div className="flex items-center gap-3">
+    <div className="flex min-w-0 items-center gap-3">
       <ConnectionIcon
         names={names}
         iconName={iconName}
