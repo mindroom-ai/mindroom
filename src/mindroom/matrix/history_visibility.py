@@ -176,8 +176,6 @@ class RoomHistory:
     _joined_at: int
     _invited_at: int
     _policy_timestamp_ms: int | None = None
-    membership_read_succeeded: bool = True
-    """Whether the walk stopped without an unavailable predecessor read."""
 
     def since(self, recorded_under: str | None = None) -> int | None:
         """Return where the member's view begins, in milliseconds since the epoch, or None for the whole history.
@@ -260,14 +258,26 @@ class RoomHistoryState:
         visibility = "shared" if visibility_event is None else visibility_event["content"].get("history_visibility")
         return cls(visibility if isinstance(visibility, str) else "joined", visibility_event, joined, create_event)
 
-    async def history_for(self, client: nio.AsyncClient, room_id: str, user_id: str) -> RoomHistory | None:
+    async def history_for(
+        self,
+        client: nio.AsyncClient,
+        room_id: str,
+        user_id: str,
+        *,
+        _verified_histories: dict[str, RoomHistory] | None = None,
+    ) -> RoomHistory | None:
         """Read where the member's current view starts; None unless they are joined."""
         member = self.joined_members.get(user_id)
         if member is None:
             return None
+        if _verified_histories is not None and (cached := _verified_histories.get(user_id)) is not None:
+            return cached
         joined_at, invited_at, succeeded = await _membership_start(client, room_id, member)
         policy_timestamp = None if self.visibility_event is None else self.visibility_event["origin_server_ts"]
-        return RoomHistory(self.visibility, joined_at, invited_at, policy_timestamp, succeeded)
+        history = RoomHistory(self.visibility, joined_at, invited_at, policy_timestamp)
+        if succeeded and _verified_histories is not None:
+            _verified_histories[user_id] = history
+        return history
 
 
 async def read_authorization_room_state(

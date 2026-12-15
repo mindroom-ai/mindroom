@@ -136,14 +136,15 @@ async def _allow_timestamps_for_audience(
     # Config disallows shared aliases and alias chains, so distinct groups never repeat a membership walk.
     for accounts in audience_parent_id_groups:
         for member_id in sorted(accounts):
-            history = verified_histories.get(member_id) if verified_histories is not None else None
-            if history is None:
-                try:
-                    history = await parent_state.history_for(client, parent_room_id, member_id)
-                except Exception:  # noqa: S112 - Another equivalent ID can still prove the join.
-                    continue
-                if verified_histories is not None and history is not None and history.membership_read_succeeded:
-                    verified_histories[member_id] = history
+            try:
+                history = await parent_state.history_for(
+                    client,
+                    parent_room_id,
+                    member_id,
+                    _verified_histories=verified_histories,
+                )
+            except Exception:  # noqa: S112 - Another equivalent ID can still prove the join.
+                continue
             since = history.since("joined") if history is not None else None
             # A same-millisecond join does not prove it came before the original or edit.
             if since is not None and since < earliest_timestamp:
