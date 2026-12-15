@@ -19,6 +19,7 @@ from mindroom.matrix.client_session import MatrixToDeviceSendAbortedError, MindR
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Hashable, Mapping
     from contextlib import AbstractContextManager
+    from typing import Literal
 
     from nio.crypto import OlmDevice
 
@@ -164,29 +165,62 @@ def authenticated_sender_matches(
     )
 
 
+type _WorkPhase = Literal["scope", "preparation", "revalidation", "encrypted_send"]
+
+
+@dataclass(slots=True)
+class ToDevicePhaseTiming:
+    """Track where this request's callback was interrupted, not what caused the stall."""
+
+    _phase: Literal["queue"] | _WorkPhase = field(default="queue", init=False)
+    _work_started: float | None = field(default=None, init=False)
+    _phase_started: float | None = field(default=None, init=False)
+
+    def enter(self, phase: _WorkPhase) -> None:
+        """Mark a receiver phase, up to the handoff to the encrypted transport."""
+        self._phase = phase
+        self._phase_started = time.monotonic()
+        if self._work_started is None:
+            self._work_started = self._phase_started
+
+    def timeout_fields(self, received: float) -> dict[str, object]:
+        """Time spent queued, in the interrupted phase, and in the receiver overall."""
+        now = time.monotonic()
+        work_started = now if self._work_started is None else self._work_started
+        phase_started = received if self._phase_started is None else self._phase_started
+        return {
+            "phase": self._phase,
+            "queue_ms": round((work_started - received) * 1000),
+            "phase_ms": round((now - phase_started) * 1000),
+            "elapsed_ms": round((now - received) * 1000),
+        }
+
+
 @dataclass(kw_only=True)
 class ToDeviceAdmission[Request: Hashable]:
-    """Bound queued work and completed-request rates independently for one receiver."""
+    """Bound queued work and per-user request rates for one receiver."""
 
     window_seconds: float
     max_in_flight: int
     max_user_in_flight: int
     max_user_requests: int
     max_rate_users: int
+    suppress_expired_duplicates: bool = False
     active: dict[tuple[str, str, Request], tuple[float, PinnedMatrixDevice]] = field(default_factory=dict, init=False)
     rates: OrderedDict[str, list[float]] = field(default_factory=OrderedDict, init=False)
+    _expired: OrderedDict[tuple[Request, PinnedMatrixDevice], float] = field(default_factory=OrderedDict, init=False)
 
     def reserve(self, key: tuple[str, str, Request], target: PinnedMatrixDevice) -> str | None:
         """Reserve the request until its callback releases it, or return a refusal reason key."""
         user_id = key[0]
-        if key in self.active:
-            return "duplicate_in_flight"
+        now = time.monotonic()
+        if (reason := self._duplicate_reason(key, target, now)) is not None:
+            return reason
         if len(self.active) >= self.max_in_flight:
             return "rate_limited_global"
         # One user may log in many devices, but they all share the same budget.
         if sum(sender == user_id for sender, _, _ in self.active) >= self.max_user_in_flight:
             return "rate_limited_user_inflight"
-        now = time.monotonic()
         cutoff = now - self.window_seconds
         while self.rates and next(iter(self.rates.values()))[-1] <= cutoff:
             self.rates.popitem(last=False)
@@ -200,6 +234,31 @@ class ToDeviceAdmission[Request: Hashable]:
         self.active[key] = (now + self.window_seconds, target)
         return None
 
+    def _duplicate_reason(self, key: tuple[str, str, Request], target: PinnedMatrixDevice, now: float) -> str | None:
+        if key in self.active:
+            return "duplicate_in_flight"
+        while self._expired and next(iter(self._expired.values())) <= now:
+            self._expired.popitem(last=False)
+        return "duplicate_expired" if self._expired and (key[2], target) in self._expired else None
+
+    def _report_timeout(
+        self,
+        request: Request,
+        target: PinnedMatrixDevice,
+        received: float,
+        on_timeout: Callable[[float], object] | None,
+        on_drop: Callable[[str, float], object],
+    ) -> None:
+        if self.suppress_expired_duplicates:
+            # Keep at most one wave of expired reservations, without extending it on retries.
+            self._expired[request, target] = time.monotonic() + self.window_seconds
+            if len(self._expired) > self.max_in_flight:
+                self._expired.popitem(last=False)
+        if on_timeout is None:
+            on_drop("timeout", received)
+        else:
+            on_timeout(received)
+
     async def run_admitted[Result](
         self,
         key: tuple[str, str, Request],
@@ -208,6 +267,7 @@ class ToDeviceAdmission[Request: Hashable]:
         on_drop: Callable[[str, float], object],
         on_error: Callable[[Exception, float], None],
         on_answered: Callable[[Result, float], None] | None = None,
+        on_timeout: Callable[[float], object] | None = None,
     ) -> None:
         """Run reserved work under its original deadline and report the outcome and receipt time."""
         if (admitted := self.active.get(key)) is None:
@@ -219,7 +279,7 @@ class ToDeviceAdmission[Request: Hashable]:
         try:
             # A zero-delay timeout alone lets the handler run until it yields.
             if remaining <= 0:
-                on_drop("timeout", received)
+                self._report_timeout(key[2], target, received, on_timeout, on_drop)
                 return
             async with deadline_scope:
                 result = await handler(target)
@@ -231,7 +291,7 @@ class ToDeviceAdmission[Request: Hashable]:
         except Exception as exc:
             # An inner TimeoutError is not the expiry of this request deadline.
             if isinstance(exc, TimeoutError) and deadline_scope.expired():
-                on_drop("timeout", received)
+                self._report_timeout(key[2], target, received, on_timeout, on_drop)
                 return
             on_error(exc, received)
         else:
@@ -264,6 +324,7 @@ __all__ = [
     "ToDeviceAdmission",
     "ToDeviceCallbackWrapper",
     "ToDeviceDroppedError",
+    "ToDevicePhaseTiming",
     "authenticated_sender_is_current",
     "authenticated_sender_matches",
     "pinned_authenticated_sender",

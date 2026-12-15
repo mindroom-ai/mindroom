@@ -22,7 +22,6 @@ from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ReasoningConfig
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.model_catalog_receiver import (
-    _DEADLINE_SECONDS,
     _MAX_USER_REQUESTS,
     _Receiver,
     register_model_catalog_receiver,
@@ -127,7 +126,7 @@ async def test_authenticated_catalog_reply_and_live_config(tmp_path: Path, monke
     old_revision = content["catalog_revision"]
     current[0] = current[0].model_copy(deep=True)
     current[0].models["default"].display_name = "Updated label"
-    await callback(request(request_id="request-2"))
+    await callback(request())  # A lost successful reply can be retried under the same ID.
     assert sent.call_args.kwargs["content"]["models"][0]["display_name"] == "Updated label"
     assert sent.call_args.kwargs["content"]["catalog_revision"] != old_revision
     client.verify_device.assert_not_called()
@@ -678,10 +677,15 @@ async def test_selection_reports_only_an_override_governing_every_picker_entity(
     assert sent.call_args.kwargs["content"]["selection"]["override"] is None
 
 
+@pytest.mark.parametrize("phase", ["scope", "preparation", "revalidation"])
 @pytest.mark.asyncio
-async def test_deadline_cancels_work_and_releases_capacity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Timed-out requests release reservations and never send late responses."""
-    monkeypatch.setattr("mindroom.model_catalog_receiver._DEADLINE_SECONDS", 0.02)
+async def test_deadline_cancels_work_and_suppresses_duplicate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+) -> None:
+    """A deadline cancels the current phase, not the next query with a fresh ID."""
+    monkeypatch.setattr("mindroom.model_catalog_receiver._DEADLINE_SECONDS", 0.25)
     callback, client, _, sent, _, _ = receiver_setup(tmp_path, monkeypatch)
     cancelled = asyncio.Event()
 
@@ -692,20 +696,33 @@ async def test_deadline_cancels_work_and_releases_capacity(tmp_path: Path, monke
             cancelled.set()
 
     original = client.joined_members.return_value
-    client.joined_members.side_effect = stalled
-    with capture_logs() as logs:
+
+    async def membership(*_args: object) -> object:
+        if phase == "scope" or client.joined_members.await_count == 2:
+            await stalled()
+        await asyncio.sleep(0.03)  # Time spent before revalidation should not count in its phase duration.
+        return original
+
+    if phase != "preparation":
+        client.joined_members.side_effect = membership
+    with monkeypatch.context() as patch, capture_logs() as logs:
+        if phase == "preparation":
+            patch.setattr(asyncio, "to_thread", stalled)
         await callback(request())
     assert cancelled.is_set()
     sent.assert_not_awaited()
-    assert len(logs) == 1
-    assert dropped(logs) == ["timeout"]
-    assert logs[0]["elapsed_ms"] >= 0
-    # The follow-up only proves released capacity, so give it the real deadline.
-    monkeypatch.setattr("mindroom.model_catalog_receiver._DEADLINE_SECONDS", _DEADLINE_SECONDS)
     client.joined_members.side_effect = None
-    client.joined_members.return_value = original
-    await callback(request())
-    assert sent.await_count == 1
+    with capture_logs() as retry_logs:
+        await callback(request())
+    sent.assert_not_awaited()
+    assert dropped(retry_logs) == ["duplicate_expired"]
+    assert dropped(logs) == ["timeout"]
+    assert logs[0]["phase"] == phase
+    assert 0 <= logs[0]["queue_ms"] < logs[0]["phase_ms"] <= logs[0]["elapsed_ms"]
+    if phase == "revalidation":
+        assert logs[0]["elapsed_ms"] - logs[0]["phase_ms"] - logs[0]["queue_ms"] >= 29
+    await callback(request(request_id="fresh"))
+    sent.assert_awaited_once()
 
 
 @pytest.mark.parametrize("error", [TimeoutError(), RuntimeError("secret-sentinel")])

@@ -17,6 +17,7 @@ from mindroom.matrix.device_identity import PinnedMatrixDevice
 from mindroom.matrix.olm_to_device import (
     ToDeviceAdmission,
     ToDeviceDroppedError,
+    ToDevicePhaseTiming,
     authenticated_sender_matches,
     pinned_authenticated_sender,
     register_admitted_to_device_callback,
@@ -115,9 +116,11 @@ def _drop(
     request: _Request | None,
     reason: str,
     received: float | None = None,
+    *,
+    timing: dict[str, object] | None = None,
 ) -> bool:
     """Log one silently dropped request; the client sees only a missing reply."""
-    logger.info("model_catalog_dropped", reason=reason, **_log_context(event, request, received))
+    logger.info("model_catalog_dropped", reason=reason, **_log_context(event, request, received), **(timing or {}))
     return False
 
 
@@ -143,6 +146,7 @@ class _Receiver:
             max_user_in_flight=_MAX_USER_IN_FLIGHT,
             max_user_requests=_MAX_USER_REQUESTS,
             max_rate_users=_MAX_RATE_USERS,
+            suppress_expired_duplicates=True,
         )
 
     def admit(self, event: nio.AuthenticatedToDeviceEvent) -> bool:
@@ -210,14 +214,17 @@ class _Receiver:
         event: nio.AuthenticatedToDeviceEvent,
         request: _Request,
         target: PinnedMatrixDevice,
+        timing: ToDevicePhaseTiming,
     ) -> int:
         """Send the catalog and return its model count, or raise why the request is dropped."""
+        timing.enter("scope")
         config = self.config_getter()
         if len(config.models) > _MAX_MODELS:
             raise ToDeviceDroppedError(reason="too_many_models")
         if not authenticated_sender_matches(self.client, event, target):
             raise ToDeviceDroppedError(reason="sender_device_changed")
         scope = await self._scope(event, request, config)
+        timing.enter("preparation")
         entries, revision = await self.catalog.snapshot(config)
         content: dict[str, object] = {
             "version": 1,
@@ -235,6 +242,7 @@ class _Receiver:
         if len(json.dumps(content).encode("utf-8")) > _MAX_RESPONSE_BYTES:
             raise ToDeviceDroppedError(reason="response_too_large")
 
+        timing.enter("revalidation")
         # Authorize at the NIO handoff; NIO owns preparation and delivery retries.
         if self.config_getter() is not config:
             raise ToDeviceDroppedError(reason="config_changed")
@@ -245,6 +253,7 @@ class _Receiver:
             raise ToDeviceDroppedError(reason="config_changed")
         if not authenticated_sender_matches(self.client, event, target):
             raise ToDeviceDroppedError(reason="sender_device_changed")
+        timing.enter("encrypted_send")
         await send_encrypted_to_device(
             self.client,
             target,
@@ -256,10 +265,12 @@ class _Receiver:
     async def on_event(self, event: nio.AuthenticatedToDeviceEvent) -> None:
         if (request := _parse(event)) is None:
             return
+        timing = ToDevicePhaseTiming()
         await self.admission.run_admitted(
             (event.sender, event.authenticated_sender.device_id, request),
-            lambda target: self._respond(event, request, target),
+            lambda target: self._respond(event, request, target, timing),
             on_drop=lambda reason, received: _drop(event, request, reason, received),
+            on_timeout=lambda received: _drop(event, request, "timeout", timing=timing.timeout_fields(received)),
             on_error=lambda exc, received: logger.warning(
                 "model_catalog_dropped",
                 reason="error",

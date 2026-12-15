@@ -118,12 +118,14 @@ def _sender(client: nio.AsyncClient, target: PinnedMatrixDevice) -> partial[Awai
         pytest.param(asyncio.CancelledError(), 0.0, call.dropped("cancelled", 20.0), id="cancelled"),
     ],
 )
+@pytest.mark.parametrize("suppress_expired_duplicates", [False, True])
 @pytest.mark.asyncio
 async def test_run_admitted_reports_one_outcome_and_releases_slot(
     monkeypatch: pytest.MonkeyPatch,
     failure: BaseException | None,
     elapsed_in_queue: float,
     expected: tuple[object, ...],
+    suppress_expired_duplicates: bool,
 ) -> None:
     now = 20.0
     monkeypatch.setattr("mindroom.matrix.olm_to_device.time", SimpleNamespace(monotonic=lambda: now))
@@ -131,8 +133,9 @@ async def test_run_admitted_reports_one_outcome_and_releases_slot(
         window_seconds=12.0,
         max_in_flight=1,
         max_user_in_flight=1,
-        max_user_requests=1,
+        max_user_requests=2,
         max_rate_users=1,
+        suppress_expired_duplicates=suppress_expired_duplicates,
     )
     target = PinnedMatrixDevice(RECIPIENT, "DESKTOP", "fingerprint")
     key = (target.user_id, target.device_id, "request")
@@ -158,6 +161,46 @@ async def test_run_admitted_reports_one_outcome_and_releases_slot(
     else:
         handler.assert_awaited_once_with(target)
     assert logs.mock_calls == [expected]
+    expired = elapsed_in_queue >= admission.window_seconds
+    assert admission.reserve(key, target) == ("duplicate_expired" if expired and suppress_expired_duplicates else None)
+
+
+@pytest.mark.parametrize("change", ["room", "thread", "signing_key"])
+@pytest.mark.asyncio
+async def test_expired_duplicate_retention_is_bounded_and_non_sliding(
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    now = 20.0
+    monkeypatch.setattr("mindroom.matrix.olm_to_device.time", SimpleNamespace(monotonic=lambda: now))
+    admission = ToDeviceAdmission[tuple[str, str, str]](
+        window_seconds=12.0,
+        max_in_flight=1,
+        max_user_in_flight=1,
+        max_user_requests=1,
+        max_rate_users=1,
+        suppress_expired_duplicates=True,
+    )
+    target = PinnedMatrixDevice(RECIPIENT, "DESKTOP", "fingerprint")
+    key = (target.user_id, target.device_id, ("request", "!room", "$root"))
+    expire = partial(admission.run_admitted, handler=AsyncMock(), on_drop=Mock(), on_error=Mock())
+    assert admission.reserve(key, target) is None
+    now = 34.0  # The queue was drained late: retain from observation, not the nominal deadline at 32.
+    await expire(key)
+    now = 45.0
+    assert admission.reserve(key, target) == "duplicate_expired"
+
+    # Suppression neither changes the request identity nor charges the only per-user request slot.
+    request = {"room": ("request", "!other", "$root"), "thread": ("request", "!room", "$other")}.get(change, key[2])
+    alternate = (key[0], key[1], request)
+    pin = replace(target, ed25519="rotated") if change == "signing_key" else target
+    assert admission.reserve(alternate, pin) is None
+    now = 46.0
+    assert admission.reserve(key, target) == ("duplicate_in_flight" if alternate == key else "rate_limited_global")
+    now = 57.0
+    await expire(alternate)
+    assert len(admission._expired) == 1  # Kept one wave even though no admission needed to prune during the timeout.
+    assert admission.reserve(key, target) is None
 
 
 @pytest.mark.parametrize("user_id", ["@:", "@:example.org", "@desktop:"])
