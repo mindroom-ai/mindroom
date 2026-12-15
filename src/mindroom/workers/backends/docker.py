@@ -1377,6 +1377,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
                     response = client.get(healthz_url)
                 except httpx.HTTPError:
                     response = None
+                self._check_not_shutting_down()
 
                 if response is not None and 200 <= response.status_code < 300:
                     mismatch = ready_worker_protocol_mismatch(
@@ -1387,7 +1388,6 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
                         raise _WorkerImageIncompatibleError(mismatch)
                     return
 
-                self._check_not_shutting_down()
                 if time.time() >= deadline:
                     msg = (
                         f"Docker worker did not become ready within {self.config.ready_timeout_seconds:.0f}s."

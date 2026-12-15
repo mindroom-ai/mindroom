@@ -4844,23 +4844,34 @@ def test_docker_backend_uses_distinct_container_names_for_different_storage_root
     assert first_client.containers.run_calls[0]["network"] != second_client.containers.run_calls[0]["network"]
 
 
-@pytest.mark.parametrize("shutdown_path", ["backend", "primary-manager", "early-signal"])
+@pytest.mark.parametrize(
+    ("shutdown_path", "health_status"),
+    [
+        pytest.param("backend", 503, id="backend"),
+        pytest.param("primary-manager", 503, id="primary-manager"),
+        pytest.param("early-signal", 503, id="probe-503"),
+        pytest.param("early-signal", 200, id="probe-stale-200"),
+    ],
+)
 def test_shutdown_interrupts_docker_worker_readiness(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     shutdown_path: str,
+    health_status: int,
 ) -> None:
     """Wake a cold worker's readiness wait, release its real lease, and remove its container exactly once."""
     backend, fake_client, _sync_calls = _backend(monkeypatch, tmp_path, ready_timeout_seconds=60.0)
     _use_real_wait_for_ready(monkeypatch, backend)
     waiting, release_probe, allow_ready = threading.Event(), threading.Event(), threading.Event()
+    fake_client.images.pull_image_id = "sha256:image-v2"
     ready = httpx.Response(200, json={"status": "ok", "worker_protocol": WORKER_PROTOCOL_VERSION})
+    unready = httpx.Response(health_status, json={"status": "ok", "worker_protocol": WORKER_PROTOCOL_VERSION - 1})
 
     def health(_url: str) -> httpx.Response:
         if shutdown_path == "early-signal":
             waiting.set()
             assert release_probe.wait(timeout=5.0)
-        return ready if allow_ready.is_set() else httpx.Response(503)
+        return ready if allow_ready.is_set() else unready
 
     _install_health(monkeypatch, health)
     monkeypatch.setattr(docker_backend_module, "_READY_POLL_INTERVAL_SECONDS", 4.0)
@@ -4886,7 +4897,7 @@ def test_shutdown_interrupts_docker_worker_readiness(
             try:
                 assert waiting.wait(timeout=5.0)
                 if shutdown_path == "early-signal":
-                    # Signal while healthz is in flight; the returning 503 must not trigger a graceful stop.
+                    # Signal while healthz is in flight; shutdown must take precedence over its response.
                     workers_runtime_module.begin_primary_worker_manager_shutdown()
                     release_probe.set()
                 else:
@@ -4900,6 +4911,7 @@ def test_shutdown_interrupts_docker_worker_readiness(
                 # Even a broken implementation must let the executor join instead of waiting the full ready timeout.
                 allow_ready.set()
                 release_probe.set()
+        assert fake_client.images.pulls == []
         [container] = fake_client.containers.created_containers
         assert (container.stopped, container.removed) == (0, 1)
         [handle] = backend.list_workers()
