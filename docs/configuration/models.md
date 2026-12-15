@@ -445,6 +445,7 @@ Leave `extra_kwargs.codex_home` unset on protected models: the guard uses the na
 Config reloads apply this setting to new replies; an in-flight reply keeps its original allowance setting.
 As with other provider option edits, changing this setting, even by adding an explicit `false`, can cause an AI tag allowlist to block the reply’s next request.
 MindRoom checks included usage for the selected login and can reuse a verified result for up to 15 minutes while reported usage stays below 90% in every window.
+During that window, Codex CLI or web use on the same ChatGPT account can consume the remaining allowance before MindRoom checks again.
 Response headers can update or invalidate that result, but cannot authorize a send on their own.
 Window resets, changed credentials, failed attempts, retries, and contradictory limits trigger a new check.
 MindRoom does not send to Codex when included usage is exhausted or cannot be verified, even when the login has paid credits.

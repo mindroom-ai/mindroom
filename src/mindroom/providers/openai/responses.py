@@ -519,7 +519,7 @@ class ResponsesAdapter:
         client: AsyncOpenAI,
         auth: CodexClientAuth | None,
         *,
-        refresh_login: bool,
+        force_fresh: bool,
     ) -> tuple[str | None, int | None]:
         """Admit the exact selected login before the attempt is counted as dispatched."""
         if not self.settings.require_included_usage:
@@ -535,7 +535,7 @@ class ResponsesAdapter:
             provider=self.identity.provider,
             deadline_error=request.deadline_error,
             scope_key=scope,
-            force_fresh=request.force_fresh_allowance or not refresh_login,
+            force_fresh=force_fresh or request.force_fresh_allowance or request.overrides.transient_retries == "caller",
         )
         return scope, generation
 
@@ -660,7 +660,7 @@ class ResponsesAdapter:
                 encrypted_replay_reset=self.wire.reset_scope if request.strip_encrypted_replay else None,
                 encrypted_owner=encrypted_owner,
             )
-            allowance_scope, generation = await self._before_send(request, client, auth, refresh_login=refresh_login)
+            allowance_scope, generation = await self._before_send(request, client, auth, force_fresh=not refresh_login)
             await request.on_send(sdk_request_body(kwargs, SDK_OPTION_KEYS))
             events = self._streamed(client, kwargs, accumulator, timer, auth, request, allowance_scope, generation)
             async with closing_async_stream(events):

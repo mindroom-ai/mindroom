@@ -93,6 +93,7 @@ class ProbeResult:
     observed_at: datetime | None = None
     succeeded: bool = False
     passive: bool = False
+    codex_windows: Mapping[str, PassiveWindow] | None = None
 
 
 def _as_mapping(value: object) -> Mapping[str, Any] | None:
@@ -102,7 +103,7 @@ def _as_mapping(value: object) -> Mapping[str, Any] | None:
 def _parse_codex_payload(data: Mapping[str, Any], now: datetime) -> ProbeResult:
     plan = format_codex_plan(data.get("plan_type"))
     rate_limit = _as_mapping(data.get("rate_limit")) or {}
-    windows: list[PassiveWindow] = []
+    windows: dict[str, PassiveWindow] = {}
     for slot, default_mins in (("primary", 300), ("secondary", 10080)):
         entry = _as_mapping(rate_limit.get(f"{slot}_window"))
         if entry is None or (used := finite_float(entry.get("used_percent"))) is None:
@@ -112,15 +113,16 @@ def _parse_codex_payload(data: Mapping[str, Any], now: datetime) -> ProbeResult:
         resets_at = parse_reset_timestamp(entry.get("reset_at") or entry.get("resets_at"))
         if resets_at is None and (after := finite_float(entry.get("reset_after_seconds"))) and after > 0:
             resets_at = format_utc_iso(now + timedelta(seconds=after))
-        windows.append(build_codex_window(slot, duration, used, resets_at))
+        windows[slot] = build_codex_window(slot, duration, used, resets_at)
     ok = bool(windows or plan)
     return ProbeResult(
-        windows=sort_windows(windows),
+        windows=sort_windows(list(windows.values())),
         plan=plan,
         account_label=plan,
         observed_at=now,
         succeeded=ok,
         unavailable_reason=None if ok else "probe_failed",
+        codex_windows=windows,
     )
 
 

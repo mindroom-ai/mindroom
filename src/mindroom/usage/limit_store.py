@@ -6,13 +6,13 @@ import math
 import threading
 from collections import OrderedDict
 from contextlib import suppress
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import dataclass, fields
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Mapping
     from collections.abc import Set as AbstractSet
 
 __all__ = [
@@ -58,12 +58,10 @@ class PassiveWindow:
     window_duration_mins: int | None = None
     resets_at: str | None = None
     detail: str | None = None
-    _codex_slot: str | None = field(default=None, compare=False, repr=False)
 
     def to_dict(self) -> dict[str, object]:
         """Serialize to the wire contract window shape."""
-        public = (f.name for f in fields(self) if not f.name.startswith("_"))
-        return {name: val for name in public if (val := getattr(self, name)) is not None}
+        return {f.name: val for f in fields(self) if (val := getattr(self, f.name)) is not None}
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,7 +74,8 @@ class PassiveLimitReading:
 
 
 _LOCK = threading.Lock()
-_STORE: OrderedDict[tuple[str, str], tuple[dict[str, tuple[PassiveWindow, datetime]], str | None]] = OrderedDict()
+type _WindowReading = tuple[PassiveWindow, datetime, str]
+_STORE: OrderedDict[tuple[str, str], tuple[dict[str, _WindowReading], str | None]] = OrderedDict()
 
 
 def _utc(now: datetime | None) -> datetime:
@@ -155,9 +154,9 @@ def _codex_window_metadata(slot: str, duration_mins: int | None) -> tuple[str, W
 
 
 def build_codex_window(slot: str, duration: int | None, used: float, resets_at: str | None) -> PassiveWindow:
-    """Normalize a Codex window while retaining its provider slot for merging partial headers."""
+    """Normalize a Codex window for display."""
     wid, kind, label = _codex_window_metadata(slot, duration)
-    return replace(build_window(wid, kind, label, used, duration, resets_at), _codex_slot=slot)
+    return build_window(wid, kind, label, used, duration, resets_at)
 
 
 def claude_window_metadata(bucket: str) -> tuple[str, WindowKind, str, int | None]:
@@ -191,7 +190,7 @@ def sort_windows(windows: tuple[PassiveWindow, ...] | list[PassiveWindow]) -> tu
     )
 
 
-def _store(key: tuple[str, str], readings: dict[str, tuple[PassiveWindow, datetime]], plan: str | None) -> None:
+def _store(key: tuple[str, str], readings: dict[str, _WindowReading], plan: str | None) -> None:
     _STORE[key] = (readings, plan)
     _STORE.move_to_end(key)
     if len(_STORE) > _MAX_SCOPES:
@@ -200,7 +199,7 @@ def _store(key: tuple[str, str], readings: dict[str, tuple[PassiveWindow, dateti
 
 def _record_codex(
     scope_key: str,
-    windows: Sequence[PassiveWindow],
+    windows: Mapping[str, PassiveWindow],
     *,
     observed_at: datetime,
     plan: str | None = None,
@@ -210,11 +209,11 @@ def _record_codex(
     with _LOCK:
         previous, previous_plan = _STORE.get(key, ({}, None))
         readings = (
-            {wid: row for wid, row in previous.items() if row[0]._codex_slot not in replace_slots}
+            {wid: row for wid, row in previous.items() if row[2] not in replace_slots}
             if replace_slots is not None
             else {}
         )
-        readings.update({w.id: (w, observed_at) for w in windows})
+        readings.update({window.id: (window, observed_at, slot) for slot, window in windows.items()})
         if readings:
             _store(key, readings, plan if plan is not None else previous_plan)
         else:
@@ -225,18 +224,18 @@ def _merge(provider: str, scope_key: str, window: PassiveWindow, *, observed_at:
     key = (provider, scope_key)
     with _LOCK:
         readings, plan = _STORE.get(key, ({}, None))
-        readings[window.id] = (window, observed_at)
+        readings[window.id] = (window, observed_at, window.id)
         _store(key, readings, plan)
 
 
 def record_codex_windows(
     scope_key: str,
-    windows: Sequence[PassiveWindow],
+    windows: Mapping[str, PassiveWindow],
     *,
     plan: str | None = None,
     now: datetime | None = None,
 ) -> None:
-    """Replace the displayed Codex snapshot without granting permission to send."""
+    """Replace the displayed snapshot of windows keyed by provider slot, without granting permission to send."""
     if scope_key:
         _record_codex(scope_key, windows, observed_at=_utc(now), plan=plan)
 
@@ -247,7 +246,7 @@ def record_codex_headers(scope_key: str, headers: Mapping[str, object], *, now: 
         return
     lowered = {k.lower(): v for k, v in headers.items() if isinstance(k, str)}
     observed_at = _utc(now)
-    parsed: list[PassiveWindow] = []
+    parsed: dict[str, PassiveWindow] = {}
     replace_slots: set[str] = set()
     for slot in ("primary", "secondary"):
         prefix = f"x-codex-{slot}-"
@@ -264,7 +263,7 @@ def record_codex_headers(scope_key: str, headers: Mapping[str, object], *, now: 
             with suppress(OverflowError):
                 resets_at = format_utc_iso(observed_at + timedelta(seconds=after))
         replace_slots.add(slot)
-        parsed.append(build_codex_window(slot, duration, used, resets_at))
+        parsed[slot] = build_codex_window(slot, duration, used, resets_at)
     if replace_slots:
         plan = format_codex_plan(lowered.get("x-codex-plan-type"))
         _record_codex(scope_key, parsed, observed_at=observed_at, plan=plan, replace_slots=replace_slots)
@@ -296,7 +295,7 @@ def get_passive_windows(provider: str, scope_key: str) -> PassiveLimitReading | 
         if state is None or not state[0]:
             return None
         _STORE.move_to_end(key)
-        windows, times = zip(*state[0].values(), strict=True)
+        windows, times, _ = zip(*state[0].values(), strict=True)
         return PassiveLimitReading(windows=sort_windows(windows), observed_at=min(times), plan=state[1])
 
 

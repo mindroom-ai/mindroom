@@ -19,6 +19,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from claude_agent_sdk import RateLimitEvent, RateLimitInfo
+from pydantic import TypeAdapter
 from structlog.testing import capture_logs
 
 from mindroom.config.agent import AgentConfig
@@ -458,7 +459,8 @@ def test_codex_partial_packet_preserves_omitted_window_and_its_timestamp() -> No
     """A partial packet updates its own slot, even when the display ID changes with duration."""
     old_primary = limit_store.build_codex_window("primary", 300, 10, None)
     secondary = limit_store.build_codex_window("secondary", 10080, 20, None)
-    limit_store.record_codex_windows("managed", [old_primary, secondary], plan="ChatGPT Pro", now=FIXED_NOW)
+    windows = {"primary": old_primary, "secondary": secondary}
+    limit_store.record_codex_windows("managed", windows, plan="ChatGPT Pro", now=FIXED_NOW)
     limit_store.record_codex_headers(
         "managed",
         {"x-codex-primary-used-percent": "45", "x-codex-primary-window-minutes": "1440"},
@@ -475,7 +477,8 @@ def test_codex_secondary_only_sentinel_preserves_primary() -> None:
     """An absent secondary clears its own slot without refreshing the omitted primary."""
     primary = limit_store.build_codex_window("primary", 300, 10, None)
     secondary = limit_store.build_codex_window("secondary", 10080, 20, None)
-    limit_store.record_codex_windows("managed", [primary, secondary], plan="ChatGPT Pro", now=FIXED_NOW)
+    windows = {"primary": primary, "secondary": secondary}
+    limit_store.record_codex_windows("managed", windows, plan="ChatGPT Pro", now=FIXED_NOW)
     later = FIXED_NOW + timedelta(minutes=1)
     limit_store.record_codex_headers("managed", {"x-codex-secondary-window-minutes": "0"}, now=later)
     reading = limit_store.get_passive_windows("codex", "managed")
@@ -483,6 +486,14 @@ def test_codex_secondary_only_sentinel_preserves_primary() -> None:
     assert reading.windows == (primary,)
     assert reading.observed_at == FIXED_NOW
     assert reading.plan == "ChatGPT Pro"
+
+
+def test_passive_window_pydantic_output_hides_slot() -> None:
+    """The Codex Usage response schema and serializer expose only public window fields."""
+    window = limit_store.build_codex_window("primary", 300, 30, None)
+    adapter = TypeAdapter(limit_store.PassiveWindow)
+    assert all(not name.startswith("_") for name in adapter.dump_python(window))
+    assert all(not name.startswith("_") for name in adapter.json_schema()["properties"])
 
 
 def test_claude_reading_age_is_the_oldest_merged_bucket() -> None:
@@ -2857,7 +2868,7 @@ async def test_dashboard_codex_passive_first_only_for_fresh_managed_windows(
     ends_at = FIXED_NOW if mode == "reset" else FIXED_NOW + timedelta(minutes=1)
     reset = None if mode == "no-reset" else limit_store.format_utc_iso(ends_at)
     passive_window = build_window("five_hour", "session", "5-hour window", 42, 300, reset)
-    limit_store.record_codex_windows(spec.scope_key, [passive_window], plan="ChatGPT Pro", now=observed)
+    limit_store.record_codex_windows(spec.scope_key, {"primary": passive_window}, plan="ChatGPT Pro", now=observed)
     active_window = replace(passive_window, used_percent=25, remaining_percent=75)
     probe = AsyncMock(return_value=provider_probes.ProbeResult(windows=(active_window,), succeeded=True))
     monkeypatch.setattr(provider_limits, "probe_codex", probe)
@@ -2886,7 +2897,7 @@ async def test_manual_refresh_updates_reopened_panel(tmp_path: Path, monkeypatch
     reset = limit_store.format_utc_iso(FIXED_NOW + timedelta(hours=1))
     passive = build_window("five_hour", "session", "5-hour window", 20, 300, reset)
     active = replace(passive, used_percent=60, remaining_percent=40)
-    limit_store.record_codex_windows(spec.scope_key, [passive], now=FIXED_NOW)
+    limit_store.record_codex_windows(spec.scope_key, {"primary": passive}, now=FIXED_NOW)
     probe = AsyncMock(return_value=provider_probes.ProbeResult(windows=(active,), succeeded=True))
     monkeypatch.setattr(provider_limits, "probe_codex", probe)
     seconds = [0.0]
@@ -2921,7 +2932,7 @@ async def test_manual_refresh_without_windows_clears_old_quota(
     [spec] = discover_accounts(config, paths)
     reset = limit_store.format_utc_iso(FIXED_NOW + timedelta(hours=1))
     passive = limit_store.build_codex_window("primary", 300, 20, reset)
-    limit_store.record_codex_windows(spec.scope_key, [passive], now=FIXED_NOW)
+    limit_store.record_codex_windows(spec.scope_key, {"primary": passive}, now=FIXED_NOW)
     reason = None if signed_in else "not_signed_in"
     plan = "ChatGPT Pro" if signed_in else None
     refresh = provider_probes.ProbeResult(succeeded=signed_in, plan=plan, unavailable_reason=reason)

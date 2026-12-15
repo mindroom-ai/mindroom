@@ -310,9 +310,10 @@ async def _probe_codex_account(
         return ProbeResult(unavailable_reason="not_signed_in")
     result = await probe_codex(account.target, now, credentials_manager=manager, expected_scope=account.scope_key)
     if result.succeeded:
-        record_codex_windows(account.scope_key, result.windows, plan=result.plan, now=result.observed_at or now)
+        windows = result.codex_windows or {w.id: w for w in result.windows}
+        record_codex_windows(account.scope_key, windows, plan=result.plan, now=result.observed_at or now)
     elif result.unavailable_reason == "not_signed_in":
-        record_codex_windows(account.scope_key, (), now=now)
+        record_codex_windows(account.scope_key, {}, now=now)
     return result
 
 

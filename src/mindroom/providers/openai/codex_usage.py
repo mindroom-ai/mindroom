@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.llm.provider import AttemptDeadlineError
+    from mindroom.usage.limit_store import PassiveWindow
 
 __all__ = [
     "codex_allowance_scope_key",
@@ -71,6 +72,7 @@ class _WindowSnapshot:
 class _CachedGrant:
     plan_type: str
     expires_at: float
+    expires_wall_at: float
     earliest_reset_at: int
     windows: dict[_Slot, _WindowSnapshot]
 
@@ -277,9 +279,10 @@ def _grant_or_probe_key(
             _SCOPES.move_to_end(scope_key)
             if (grant := entry.grant) is None:
                 return entry.probe_key
+            now = time.time()
             if (
                 time.monotonic() < grant.expires_at
-                and int(time.time()) < grant.earliest_reset_at
+                and now < min(grant.expires_wall_at, grant.earliest_reset_at)
                 and all(w.used_percent < _SAFE_REUSE_PERCENT for w in grant.windows.values())
             ):
                 return entry.probe_key[3]
@@ -293,7 +296,7 @@ def _grant_or_probe_key(
 
 def _publish_probe(payload: _UsageAttempt, key: _ProbeKey, *, allowed: bool) -> None:
     scope, account_id, _, _ = key
-    readings = []
+    readings: dict[str, PassiveWindow] = {}
     windows: dict[_Slot, _WindowSnapshot] = {}
     now = int(time.time())
     reusable = False
@@ -310,7 +313,7 @@ def _publish_probe(payload: _UsageAttempt, key: _ProbeKey, *, allowed: bool) -> 
                     reusable = False
                     continue
                 used, duration, reset = window["used_percent"], round(seconds / 60), window["reset_at"]
-                readings.append(build_codex_window(slot, duration, used, parse_reset_timestamp(reset)))
+                readings[slot] = build_codex_window(slot, duration, used, parse_reset_timestamp(reset))
                 reusable &= used < _SAFE_REUSE_PERCENT and window["reset_after_seconds"] > 0 and reset > now
                 windows[slot] = _WindowSnapshot(duration, used, reset)
     with _LOCK:
@@ -325,6 +328,7 @@ def _publish_probe(payload: _UsageAttempt, key: _ProbeKey, *, allowed: bool) -> 
         entry.grant = _CachedGrant(
             plan_type.strip().lower(),
             time.monotonic() + _ALLOWANCE_CACHE_TTL_SECONDS,
+            time.time() + _ALLOWANCE_CACHE_TTL_SECONDS,
             min(w.reset_at for w in windows.values()),
             windows,
         )
@@ -437,20 +441,23 @@ def observe_codex_response_headers(scope_key: str | None, headers: Mapping[str, 
     """Use response headers to refine or discard an existing grant, never to authorize a send."""
     if not scope_key:
         return
-    lowered = {k.lower(): v for k, v in headers.items()}
-    active = str(lowered.get("x-codex-active-limit") or "").strip().lower().replace("_", "-")
+    lowered = {k.lower(): v for k, v in headers.items() if isinstance(k, str)}
+    limit_names = (
+        str(lowered.get(k) or "").strip().lower().replace("_", "-")
+        for k in ("x-codex-active-limit", "x-codex-limit-name")
+    )
     with _LOCK:
         entry = _SCOPES.get(scope_key)
         if entry is None or entry.probe_key[3] != generation or (grant := entry.grant) is None:
             return
         if (
             str(lowered.get("x-codex-rate-limit-reached-type") or "").strip()
-            or (active and active not in _ORDINARY_ACTIVE_LIMITS)
+            or any(name and name not in _ORDINARY_ACTIVE_LIMITS for name in limit_names)
             or ("x-codex-plan-type" in lowered and str(lowered["x-codex-plan-type"]).strip().lower() != grant.plan_type)
             or any(
                 k.startswith("x-")
                 and k.endswith(("-primary-used-percent", "-secondary-used-percent", "-limit-name"))
-                and k not in {"x-codex-primary-used-percent", "x-codex-secondary-used-percent"}
+                and k not in {"x-codex-primary-used-percent", "x-codex-secondary-used-percent", "x-codex-limit-name"}
                 for k in lowered
             )
         ):

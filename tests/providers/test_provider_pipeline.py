@@ -13,6 +13,7 @@ import threading
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, cast
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -22,8 +23,10 @@ from mindroom.agent_loop.model_loop import EMPTY_REQUEST
 from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import AgentSpec, RunContext, UnstoredSession
 from mindroom.config.models import DebugConfig
+from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.llm.errors import (
     _MODEL_SAFEGUARD_REFUSAL_MESSAGE,
+    CONNECTION_ERROR,
     MALFORMED_TOOL_CALL,
     QUOTA_EXHAUSTED,
     SAFEGUARD_REFUSAL,
@@ -48,6 +51,7 @@ from mindroom.llm.provider import (
     ProviderCallSink,
     ReasoningDelta,
     ReportedUsage,
+    RequestOverrides,
     StopReason,
     StreamProgress,
     TextDelta,
@@ -63,6 +67,7 @@ from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.tool_search import portable_tool_search_stream
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.providers.errors import classify_provider_error
+from mindroom.providers.pipeline import connectivity as connectivity_stage
 from mindroom.providers.pipeline import request_log as request_log_stage
 from mindroom.providers.pipeline import retry as retry_stage
 from mindroom.providers.pipeline import webp as webp_stage
@@ -682,6 +687,24 @@ async def test_a_plain_retry_resends_the_request_and_marks_nothing() -> None:
     assert [sent.force_fresh_allowance for sent in inner.requests] == [False, True, True, True]
     assert isinstance(finished, TurnCompleted)
     assert finished.message.meta.attempt_rewritten is False
+
+
+@pytest.mark.asyncio
+async def test_reconnect_reissue_must_check_fresh_allowance(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    paths = resolve_primary_runtime_paths(storage_path=tmp_path, process_env={})
+    monkeypatch.setattr(connectivity_stage, "_probe_homeserver_reachable", AsyncMock(return_value=False))
+    wait = AsyncMock(return_value=True)
+    monkeypatch.setattr(connectivity_stage, "_wait_for_reconnect", wait)
+    error = ProviderUnavailable("Disconnected", provider="Scripted", code=CONNECTION_ERROR)
+    inner = _ScriptedProvider([[error], [_turn()]])
+    stage = partial(connectivity_stage.connectivity_retry_stream, runtime_paths=paths)
+    request = ModelRequest(messages=[_user()], overrides=RequestOverrides(wait_for_connectivity=True))
+
+    finished = (await drain(WrappedProvider(inner, stage), request))[-1]
+
+    wait.assert_awaited_once()
+    assert [sent.force_fresh_allowance for sent in inner.requests] == [False, True]
+    assert isinstance(finished, TurnCompleted)
 
 
 @pytest.mark.asyncio
