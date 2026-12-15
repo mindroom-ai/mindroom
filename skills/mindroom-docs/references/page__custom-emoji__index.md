@@ -162,7 +162,7 @@ A user who may not add still sees **+**.
 Their emoji goes to their own Personal Pack, and the form says so.
 To change the rule later, set **Manage Emojis & Stickers** in the room's permissions; for a room MindRoom maintains, set `server_emoji.moderators_only` instead.
 
-In MindRoom Chat, **Settings → Chats → Server Emoji** lists the server's packs when the server has an emoji room.
+In MindRoom Chat, **Settings → Chats → Server Emoji** lists the server's packs once Chat has joined the server's current emoji room.
 Opening a pack shows its emoji.
 Users who may change the pack can rename or delete them there.
 Users who may change power levels also get a **Permissions** button that opens the room's permissions.

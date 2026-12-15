@@ -181,7 +181,7 @@ These rules apply to built-in providers and to providers that plugins register (
 
 - **`<Provider> needs its OAuth client saved in the MindRoom dashboard before it can connect`**: the provider has no OAuth app client yet; save one with **Configure client** on its integration in the dashboard **Tools** tab, or seed its client config service.
 - **Credentials cannot be read**: when a stored token exists but cannot be read, `/status` returns `reset_required: true`.
-  If your personal connection is listed in the [Connections portal](https://docs.mindroom.chat/connections-portal/), choose **Reset connection** there.
+  If you can manage the affected personal or shared connection in the [Connections portal](https://docs.mindroom.chat/connections-portal/), choose **Reset connection** there.
   If eligible, you can also use a [reset link from the agent](#oauth_connections).
   If authorized to manage the connection in the dashboard, you can reset it in **Tools**, including for installation-level connections.
   After resetting, reconnect and retry the request.

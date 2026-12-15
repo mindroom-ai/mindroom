@@ -371,7 +371,7 @@ def oauth_connection_required(
     if reason == OAUTH_RESET_REQUIRED_REASON:
         instruction = (
             f"{context.provider.display_name} credentials for this requester cannot be read. "
-            "If your personal connection is listed in the Connections portal, choose Reset connection there. "
+            "If you can manage the affected connection in the Connections portal, choose Reset connection there. "
             "If eligible, you can also use an agent-issued reset link. If authorized, reset the connection in the "
             "Tools tab of the authenticated MindRoom dashboard. Then reconnect and retry the request."
         )

@@ -7918,7 +7918,7 @@ A user who may not add still sees **+**.
 Their emoji goes to their own Personal Pack, and the form says so.
 To change the rule later, set **Manage Emojis & Stickers** in the room's permissions; for a room MindRoom maintains, set `server_emoji.moderators_only` instead.
 
-In MindRoom Chat, **Settings → Chats → Server Emoji** lists the server's packs when the server has an emoji room.
+In MindRoom Chat, **Settings → Chats → Server Emoji** lists the server's packs once Chat has joined the server's current emoji room.
 Opening a pack shows its emoji.
 Users who may change the pack can rename or delete them there.
 Users who may change power levels also get a **Permissions** button that opens the room's permissions.
@@ -19896,7 +19896,7 @@ These rules apply to built-in providers and to providers that plugins register (
 
 - **`<Provider> needs its OAuth client saved in the MindRoom dashboard before it can connect`**: the provider has no OAuth app client yet; save one with **Configure client** on its integration in the dashboard **Tools** tab, or seed its client config service.
 - **Credentials cannot be read**: when a stored token exists but cannot be read, `/status` returns `reset_required: true`.
-  If your personal connection is listed in the [Connections portal](https://docs.mindroom.chat/connections-portal/), choose **Reset connection** there.
+  If you can manage the affected personal or shared connection in the [Connections portal](https://docs.mindroom.chat/connections-portal/), choose **Reset connection** there.
   If eligible, you can also use a [reset link from the agent](#oauth_connections).
   If authorized to manage the connection in the dashboard, you can reset it in **Tools**, including for installation-level connections.
   After resetting, reconnect and retry the request.
