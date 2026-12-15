@@ -243,6 +243,7 @@ class _Homeserver:
     # Text whose first write the server fails, as an unreachable homeserver does.
     fail_text: str | None = None
     lose_pending_ack: bool = False
+    lose_pending_ack_once: bool = False
     # How many writes that end a reply (``completed`` status) the server fails next, as an unreachable homeserver does.
     fail_completed: int = 0
     # Text the server refuses in every write that is still streaming, as a homeserver that keeps refusing an edit does.
@@ -276,7 +277,8 @@ class _Homeserver:
         event_id = self.events.setdefault(tx_id or f"anon-{len(self.events)}", f"$sent{len(self.events)}")
         if message_type == "m.room.message":
             self.writes.append(content)
-            if self.lose_pending_ack and content.get(STREAM_STATUS_KEY) == "pending":
+            if (self.lose_pending_ack or self.lose_pending_ack_once) and content.get(STREAM_STATUS_KEY) == "pending":
+                self.lose_pending_ack_once = False
                 return nio.RoomSendError(message="lost response", status_code="M_UNKNOWN")
             if self.hold_text is not None and self.hold_text in _body(content):
                 self.hold_text = None
@@ -4211,11 +4213,19 @@ async def test_a_user_stop_mid_stream_cancels_the_team_reply(
 
 
 @pytest.mark.usefixtures("echo_tool")
-@pytest.mark.parametrize("streaming", [True, False], ids=["streamed", "whole"])
+@pytest.mark.parametrize(
+    ("streaming", "lost_placeholder_ack"),
+    [
+        pytest.param(True, False, id="streamed"),
+        pytest.param(False, False, id="whole"),
+        pytest.param(True, True, id="lost-placeholder-ack"),
+    ],
+)
 async def test_an_approval_pause_holds_the_reply(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     streaming: bool,
+    lost_placeholder_ack: bool,
 ) -> None:
     """Pins a tool call that needs approval: the reply pauses waiting, its source stays pending, no hook fires."""
     turn = await _turn(
@@ -4226,8 +4236,12 @@ async def test_an_approval_pause_holds_the_reply(
         scripts={"default": [calls(tool_call("echo", "call-1", text="hi"), content="Before approval")]},
     )
     _require_echo_approval(turn)
+    request = _plain_request(_target())
+    if lost_placeholder_ack:
+        request = _auditable_schedule(request, visible=True)
+        turn.homeserver.lose_pending_ack_once = True
     try:
-        assert await turn.runner.generate_response(_plain_request(_target())) == Owned()
+        assert await turn.runner.generate_response(request) == Owned()
     finally:
         await shutdown_approval_runtime()
 
@@ -4243,6 +4257,11 @@ async def test_an_approval_pause_holds_the_reply(
         "Waiting for approval: `echo`",
     )
     assert (turn.homeserver.bodies[-1].rstrip(), turn.homeserver.statuses[-1]) == (shown, "approval_pending")
+    if lost_placeholder_ack:
+        assert turn.homeserver.statuses[0] == "pending"
+        parent = next(iter(turn.homeserver.events.values()))
+        assert reply.event_id == parent
+        assert turn.homeserver.writes[-1]["m.relates_to"] == {"rel_type": "m.replace", "event_id": parent}
     assert await turn.final() is None
     assert turn.hooks.fired == []
     [run] = turn.agent_runs()

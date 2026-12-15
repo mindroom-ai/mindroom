@@ -613,7 +613,7 @@ class ApprovalContinuationRunner:
         reply = await handle.runtime.store.replies.load(handle.reply_id)
         assert reply is not None, "a span's reply exists while it pauses"
         if reply.event_id is None:
-            # The pause is the reply's first visible message, so its create shows it.
+            # A fresh create can show the pause directly.
             created = await self.deps.delivery_gateway.send_text(
                 SendTextRequest(
                     provenance=TurnOutput(handle.base.turn_restrictions),
@@ -632,7 +632,10 @@ class ApprovalContinuationRunner:
                     ),
                 ),
             )
-            return _ShownPause(created, "sent", handle, display)
+            # Retrying INITIAL can bind the placeholder without showing the pause.
+            if created is None or not handle.reply.placeholder_only:
+                return _ShownPause(created, "sent", handle, display)
+            reply = handle.reply
         if not shows_text:
             return _ShownPause(reply.event_id, None, handle, display)
         return _ShownPause(reply.event_id, "edited", handle, display)
