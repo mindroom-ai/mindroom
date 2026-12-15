@@ -1805,9 +1805,9 @@ class AgentBot:
     async def ensure_rooms(self) -> None:
         """Join the rooms this entity belongs in and leave the ones it no longer does."""
         remaining = await self._room_lifecycle.join_configured_rooms()
-        await self._room_lifecycle.leave_unconfigured_rooms()
-        for room_id in sorted(remaining or ()):
-            # Preserve the join inventory but skip any departure just settled by cleanup.
+        kept = await self._room_lifecycle.leave_unconfigured_rooms(remaining)
+        for room_id in sorted(kept):
+            # A known departure still vetoes recovery in a room cleanup intended to keep.
             position = await self.journal_principal().ingestion_membership_position(room_id)
             if position is None or position.membership == "join":
                 await self.orchestrator.scheduled_tasks.restore_room(self, room_id)

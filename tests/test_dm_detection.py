@@ -294,7 +294,7 @@ class TestDMDetection:
         client = _failing_m_direct_client(room_id="!dm:server")
         leave = AsyncMock(return_value=True)
 
-        await rooms.leave_non_dm_rooms(client, ["!dm:server", "!group:server"], leave_room_action=leave)
-        await rooms.leave_non_dm_rooms(client, ["!dm:server"], leave_room_action=leave)
+        assert not await rooms.leave_non_dm_rooms(client, ["!dm:server", "!group:server"], leave_room_action=leave)
+        assert await rooms.leave_non_dm_rooms(client, ["!dm:server"], leave_room_action=leave) == {"!dm:server"}
 
         leave.assert_awaited_once_with("!group:server")

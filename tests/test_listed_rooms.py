@@ -462,7 +462,7 @@ async def test_a_room_taken_out_of_the_config_that_is_still_listed_is_kept(tmp_p
     )
     bot.lifecycle.deps = replace(bot.lifecycle.deps, get_configured_rooms=lambda: [PARENT, OTHER_ROOM])
 
-    await bot.lifecycle.leave_unconfigured_rooms()
+    assert await bot.lifecycle.leave_unconfigured_rooms({ROOM}) == {ROOM}
     await bot.lifecycle.join_configured_rooms()
     await bot.lifecycle.leave_unconfigured_rooms()
     await bot.settle()
@@ -503,7 +503,7 @@ async def test_a_cleanup_reads_only_rooms_whose_synced_list_names_the_dropped_ro
     bot = _Bot(tmp_path, {PARENT: [_create(), _child(ROOM)], ROOM: [_create(), _parent(PARENT)]}, joined=(PARENT, ROOM))
     bot.client.rooms[PARENT].children.clear()
 
-    assert await bot.lifecycle._rooms_to_leave() == [ROOM]
+    assert (await bot.lifecycle._room_cleanup_plan())[0] == [ROOM]
     bot.client.room_get_state.assert_not_awaited()
 
 
@@ -608,7 +608,7 @@ async def test_room_cleanup_during_a_follow_keeps_the_room(tmp_path: Path) -> No
 
     async def join_during_cleanup(room_id: str, target_membership: str, **kwargs: object) -> bool:
         joined = await change_membership(room_id, target_membership, **kwargs)
-        rooms_to_leave.append(await bot.lifecycle._rooms_to_leave())
+        rooms_to_leave.append((await bot.lifecycle._room_cleanup_plan())[0])
         return joined
 
     bot.lifecycle.deps = replace(bot.lifecycle.deps, change_membership=join_during_cleanup)

@@ -454,7 +454,10 @@ async def test_setup_also_restores_a_still_joined_unconfigured_room_once(
     room_id = "!manual-dm:localhost"
     bot, restore_room = bot_factory(ROUTER_AGENT_NAME, config, ("lobby", room_id))
     with (
-        patch("mindroom.bot_room_lifecycle.get_joined_rooms", new=AsyncMock(return_value=["lobby", room_id])),
+        patch(
+            "mindroom.bot_room_lifecycle.get_joined_rooms",
+            new=AsyncMock(return_value=["lobby", room_id]),
+        ) as inventory,
         patch("mindroom.bot.get_joined_rooms", new=AsyncMock(return_value=["lobby", room_id])),
         patch("mindroom.matrix.client_room_admin.join_room", new=AsyncMock(return_value=RoomJoinOutcome.JOINED)),
         patch("mindroom.bot_room_lifecycle.BotRoomLifecycle.send_welcome_message_if_empty", new=AsyncMock()),
@@ -462,6 +465,56 @@ async def test_setup_also_restores_a_still_joined_unconfigured_room_once(
         await bot.ensure_rooms()
 
     assert [call.args for call in restore_room.await_args_list] == [(bot, "lobby"), (bot, room_id)]
+    inventory.assert_awaited_once_with(bot.client)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("admitted", [None, RoomMembershipPosition("join", 1)], ids=["absent", "still-joined"])
+async def test_setup_restores_only_confirmed_leftovers_after_cleanup(
+    tmp_path: Path,
+    bot_factory: _BotFactory,
+    admitted: RoomMembershipPosition | None,
+) -> None:
+    """A successful leave need not be journaled yet; only the positively kept DM should restore."""
+    agent_name = "outgoing"
+    config = _bind_runtime(Config(agents={agent_name: AgentConfig(display_name="Outgoing")}), tmp_path)
+    departed, failed, manual, unknown, excluded, journal_left = (
+        f"!{name}:localhost" for name in ("departed", "failed", "manual", "unknown", "excluded", "journal-left")
+    )
+    joined = (departed, failed, manual, unknown, excluded, journal_left)
+    bot, restore_room = bot_factory(agent_name, config, joined)
+    bot.rooms = []
+    assert bot.client is not None
+    bot.client.joined_rooms.return_value = nio.JoinedRoomsResponse(list(joined))
+    bot.client.list_direct_rooms.return_value = nio.DirectRoomsErrorResponse("No m.direct", "M_NOT_FOUND")
+
+    async def room_state(room_id: str) -> nio.RoomGetStateResponse | nio.RoomGetStateError:
+        if room_id == unknown:
+            return nio.RoomGetStateError("State unavailable", "M_UNKNOWN")
+        return nio.RoomGetStateResponse(
+            [{"type": "m.room.member", "content": {"is_direct": room_id in {manual, journal_left}}}],
+            room_id,
+        )
+
+    bot.client.room_get_state.side_effect = room_state
+    leave = AsyncMock(side_effect=lambda room_id, _membership: room_id != failed)
+    deps = replace(
+        bot._room_lifecycle.deps,
+        change_membership=leave,
+        get_cleanup_exclusions=AsyncMock(return_value={excluded}),
+    )
+    position = AsyncMock(
+        side_effect=lambda room_id: RoomMembershipPosition("leave", 2) if room_id == journal_left else admitted,
+    )
+    with (
+        patch.object(bot._room_lifecycle, "deps", deps),
+        patch.object(type(bot.journal_principal()), "ingestion_membership_position", position),
+    ):
+        await bot.ensure_rooms()
+
+    assert {call.args for call in leave.await_args_list} == {(departed, "leave"), (failed, "leave")}
+    restore_room.assert_awaited_once_with(bot, manual)
+    assert bot.client.joined_rooms.await_count == 2  # Existing join and cleanup passes only.
 
 
 @pytest.mark.asyncio

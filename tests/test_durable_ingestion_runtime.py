@@ -783,7 +783,7 @@ async def test_joined_invitation_recovers_without_an_invite_cache(
         assert room.room_id in bot.client.rooms
         assert room.room_id not in bot.client.invited_rooms
         # Startup computes cleanup before the invitation's room setup runs.
-        assert await bot._room_lifecycle._rooms_to_leave() == ([] if policy_allows_recovery else [room.room_id])
+        assert (await bot._room_lifecycle._room_cleanup_plan())[0] == ([] if policy_allows_recovery else [room.room_id])
         room_setup.assert_not_awaited()
         await bot._room_lifecycle.reconcile_pending_invites()
         assert (room.room_id in bot._room_lifecycle.invited_room_ids()) is policy_allows_recovery

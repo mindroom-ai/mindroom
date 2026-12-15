@@ -195,10 +195,11 @@ class TestSlidingBot(ThreadingBehaviorTestBase):
             bot.rooms = ["!outside:example.org", "#unresolved:example.org"]
             joined = True
 
-        async def leave_rooms() -> None:
+        async def leave_rooms(_candidates: set[str] | None = None) -> set[str]:
             nonlocal left
             assert joined
             left = True
+            return set()
 
         monkeypatch.setattr(bot._room_lifecycle, "join_configured_rooms", join_rooms)
         monkeypatch.setattr(bot._room_lifecycle, "leave_unconfigured_rooms", leave_rooms)
