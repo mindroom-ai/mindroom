@@ -725,9 +725,10 @@ async def test_idle_worker_compacts_a_frame_from_reply_preparation(
         assert require_tool_runtime_context().execution_identity.requester_id == _REQUESTER
 
     reply = summary_turn("Short summary", usage=usage(input_tokens=2500, output_tokens=15, cache_read_tokens=2400))
-    case.model.turns[:] = [summary_steps(reply)]
+    steps = summary_steps(reply)
     if case_kind == "under-cap":
-        case.model.turns[0].insert(0, Await(check_execution_identity))
+        steps.insert(0, Await(check_execution_identity))
+    case.model.turns[:] = [steps]
 
     probe = Mock(wraps=scope_session_storage_identity)
     load = Mock(wraps=load_scope_session)
