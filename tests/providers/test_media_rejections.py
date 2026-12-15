@@ -1055,16 +1055,25 @@ def _openrouter_zip_tool_reply(api: str | None, step: int) -> httpx.Response:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("api", "sole", "bound", "alias"),
+    ("api", "sole", "bound", "alias", "zip_alias"),
     [
-        (None, False, False, False),
-        ("responses", False, False, False),
-        (None, True, False, False),
-        (None, False, True, False),
-        (None, False, False, True),
-        ("responses", False, False, True),
+        (None, False, False, False, False),
+        ("responses", False, False, False, False),
+        (None, True, False, False, False),
+        (None, False, True, False, False),
+        (None, False, False, True, False),
+        ("responses", False, False, True, False),
+        (None, False, False, False, True),
     ],
-    ids=["chat", "responses", "sole-file", "bound-route", "chat-endpoint-alias", "responses-endpoint-alias"],
+    ids=[
+        "chat",
+        "responses",
+        "sole-file",
+        "bound-route",
+        "chat-endpoint-alias",
+        "responses-endpoint-alias",
+        "zip-mime-alias",
+    ],
 )
 async def test_openrouter_retries_without_the_zip_and_does_not_replay_it_in_the_same_loop(
     tmp_path: Path,
@@ -1072,6 +1081,7 @@ async def test_openrouter_retries_without_the_zip_and_does_not_replay_it_in_the_
     sole: bool,
     bound: bool,
     alias: bool,
+    zip_alias: bool,
 ) -> None:
     """The retry preserves a same-named PDF; later steps omit the ZIP only within this loop and route."""
     spec = replace(
@@ -1084,8 +1094,13 @@ async def test_openrouter_retries_without_the_zip_and_does_not_replay_it_in_the_
             **({"extra_kwargs": {"base_url": OPENROUTER_BASE_URL_DEFAULT}} if alias else {}),
         },
     )
-    files = [_ZIP] if sole else [_ZIP, _REPORT]
-    message = Message(role="user", content=_PROMPT, files=files)
+    mime = "application/x-zip-compressed" if zip_alias else "application/zip"
+    zip_url = _ZIP_DATA_URL.replace("application/zip", mime).encode()
+    files = [replace(_ZIP, mime_type=mime), *([] if sole else [_REPORT])]
+    if zip_alias:
+        files.append(replace(_ZIP, id="att_other_zip"))  # The alternate MIME rejection says nothing about this ZIP.
+    text_type, file_type = ("input_text", "input_file") if api else ("text", "file")
+    message = Message(role="user", content=[{"type": text_type, "text": _PROMPT}], files=files.copy())
     admitted: list[Mapping[str, Any]] = []
     accepted = 0
     routes = iter(("A", "B", "B", "B"))
@@ -1099,7 +1114,7 @@ async def test_openrouter_retries_without_the_zip_and_does_not_replay_it_in_the_
 
     def respond(request: SentRequest) -> httpx.Response:
         nonlocal accepted
-        if _ZIP_DATA_URL.encode() in request.content and request.headers.get("x-portkey-config") != "B":
+        if zip_url in request.content and request.headers.get("x-portkey-config") != "B":
             # The upstream path is rewritten; even a plausible top-level SDK param may point at the PDF.
             param = None
             if api == "responses":
@@ -1109,7 +1124,7 @@ async def test_openrouter_retries_without_the_zip_and_does_not_replay_it_in_the_
                     for j, part in enumerate(item.get("content", ()))
                     if isinstance(part, dict) and part.get("file_data") == _PDF_DATA_URL
                 )
-            return _openrouter_file_error(param=param)
+            return _openrouter_file_error(param=param, mime=mime)
         accepted += 1
         return _openrouter_zip_tool_reply(api, accepted) if accepted <= 2 else spec.reply()
 
@@ -1125,16 +1140,24 @@ async def test_openrouter_retries_without_the_zip_and_does_not_replay_it_in_the_
     assert len(record.provider_calls) == 4
     assert record.metrics is not None
     assert record.metrics.tokens.total_tokens == 147
-    assert [(_ZIP_DATA_URL.encode() in sent.content) for sent in wire.requests] == [True, False, bound, bound]
+    assert [(zip_url in sent.content) for sent in wire.requests] == [True, False, bound, bound]
     assert [(_PDF_DATA_URL.encode() in sent.content) for sent in wire.requests] == [not sole, not sole, True, True]
+    assert not zip_alias or all(_ZIP_DATA_URL.encode() in sent.content for sent in wire.requests)
+    for index, omitted in enumerate((False, True, not bound, not bound)):
+        items = wire.body(index)["input" if api else "messages"]
+        parts = next(item["content"] for item in items if item.get("role") == "user")
+        assert parts[0] == {"type": text_type, "text": _PROMPT}
+        file_count = (not omitted) + (not sole) + zip_alias
+        assert [part["type"] for part in parts] == [text_type] * (1 + omitted) + [file_type] * file_count
     assert "report.pdf (att_zip)" in wire.requests[1].content.decode()
-    assert message.files == ([_ZIP] if sole else [_ZIP, _REPORT])
+    assert message.content == [{"type": text_type, "text": _PROMPT}]
+    assert message.files == files
     assert messages[1].meta.attempt_rewritten
     assert not messages[-1].meta.attempt_rewritten
 
     await run_loop(agent, [message])
     assert len(wire.requests) == 6
-    assert _ZIP_DATA_URL.encode() in wire.requests[4].content
+    assert zip_url in wire.requests[4].content
 
 
 @pytest.mark.asyncio

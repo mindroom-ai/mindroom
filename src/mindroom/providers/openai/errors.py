@@ -258,7 +258,7 @@ def attribute_openrouter_file_rejection(
     if ids and None not in ids:
         failure.rejected_media = frozenset(mid for mid in ids if mid is not None)
         if (
-            mime == "application/zip"
+            mime in {"application/zip", "application/x-zip-compressed"}
             and learning_route is not None
             and body.get("model") == identity.id
             and re.fullmatch(r"openai/[\w.-]+", identity.id) is not None
