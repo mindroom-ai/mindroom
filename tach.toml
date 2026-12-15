@@ -10284,7 +10284,6 @@ visibility = [
 path = "mindroom.tool_system.context_bound_streams"
 depends_on = ["mindroom.background_tasks"]
 visibility = [
-    "mindroom.providers.registry",
     "mindroom._headless_team",
     "mindroom.custom_tools.code_mode",
     "mindroom.approval.execution",
@@ -14583,7 +14582,6 @@ visibility = ["mindroom.providers.anthropic.prompt_cache", "mindroom.providers.c
 [[modules]]
 path = "mindroom.providers.registry"
 depends_on = [
-    "mindroom.tool_system.context_bound_streams",
     "mindroom.requester_identity",
     "mindroom.providers.identity",
     "mindroom.token_counting.families",

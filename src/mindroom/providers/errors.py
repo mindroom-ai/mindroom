@@ -26,7 +26,6 @@ from mindroom.llm.errors import (
     TLS_CERTIFICATE_ERROR,
     TOKENS_PER_MINUTE,
     TRANSPORT_TIMEOUT,
-    UPSTREAM_TIMEOUT_CODES,
     AuthenticationFailed,
     ContextWindowExceeded,
     InvalidRequest,
@@ -158,9 +157,13 @@ _CREDIT_DENIAL = re.compile(r"\binsufficient (?:credits|balance)\b(?! for extra 
 _AUTHENTICATION_ERROR_TYPE = "authentication_error"
 # Anthropic reports an overloaded model with this error type, with or without a 529 status.
 _OVERLOADED_ERROR_TYPE = "overloaded_error"
-# Wording providers use for transient failures without a matching status or error type.
-_OVERLOAD_WORDING = (_OVERLOADED_ERROR_TYPE, "currently overloaded")
-_UPSTREAM_TIMEOUT_WORDING = ("upstream idle timeout", "upstream request timeout")
+# Wording providers use when overloaded or when an upstream times out without a transient status or error type.
+_TRANSIENT_WORDING = (
+    _OVERLOADED_ERROR_TYPE,
+    "currently overloaded",
+    "upstream idle timeout",
+    "upstream request timeout",
+)
 # The names providers give a transient failure: Anthropic's error types, where ``timeout_error`` is a gateway
 # timeout, the types OpenAI-compatible servers send, and the Responses codes.
 _TRANSIENT_NAMES = frozenset(
@@ -170,7 +173,9 @@ _TRANSIENT_NAMES = frozenset(
         "server_error",
         "internal_server_error",
         "api_error",
-        *UPSTREAM_TIMEOUT_CODES,
+        "timeout_error",
+        "upstream_timeout",
+        "vector_store_timeout",
     },
 )
 
@@ -339,7 +344,6 @@ def classify_provider_error(  # noqa: C901, PLR0911 - one rule per provider fail
     )
     names = {value.casefold() for value in (code, error_type) if value}
     lowered = message.casefold()
-    upstream_timed_out = any(wording in lowered for wording in _UPSTREAM_TIMEOUT_WORDING)
     client_side = status is None or status in _HTTP_CLIENT_ERROR_RANGE
 
     def typed(kind: type[ProviderError], *, marker: str | None = None) -> ProviderError:
@@ -348,10 +352,9 @@ def classify_provider_error(  # noqa: C901, PLR0911 - one rule per provider fail
             provider=provider,
             status_code=status_code,
             code=marker,
-            # Timeout types can accompany a generic or absent code; preserve the more specific outcome.
-            provider_code=error_type if (error_type or "").casefold() in UPSTREAM_TIMEOUT_CODES else provider_code,
+            provider_code=provider_code,
             retry_after_seconds=retry_after_seconds,
-            explicit_rejection=not upstream_timed_out,
+            explicit_rejection=True,
         )
 
     if status == _PAYMENT_REQUIRED_STATUS or _is_quota_exhausted(names, lowered):
@@ -367,7 +370,7 @@ def classify_provider_error(  # noqa: C901, PLR0911 - one rule per provider fail
     if client_side and _is_context_window_error(lowered, code=code):
         return typed(ContextWindowExceeded)
     if (
-        names & _TRANSIENT_NAMES or upstream_timed_out or any(wording in lowered for wording in _OVERLOAD_WORDING)
+        names & _TRANSIENT_NAMES or any(wording in lowered for wording in _TRANSIENT_WORDING)
     ) and status not in _HTTP_CLIENT_ERROR_RANGE:
         return typed(ProviderUnavailable)
     rejected_download = status in {None, _BAD_REQUEST_STATUS} and bool(

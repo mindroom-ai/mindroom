@@ -18,7 +18,6 @@ MALFORMED_TOOL_CALL = "malformed_tool_call"
 # The marker of a transport failure that timed out, such as an HTTP connect or read timeout, so callers that report
 # timeouts need not read the error's text.
 TRANSPORT_TIMEOUT = "timeout"
-UPSTREAM_TIMEOUT_CODES = frozenset({"timeout_error", "upstream_timeout", "vector_store_timeout"})
 # The marker of a non-timeout transport failure, such as DNS failure, a refused connect, or a dropped connection.
 CONNECTION_ERROR = "connection_error"
 # The marker of a response the model's safeguards refused: neither a retry nor a resend without the request's media can
@@ -91,7 +90,7 @@ class ProviderError(Exception):
         self.retry_after_seconds = retry_after_seconds
         self.rejected_media = rejected_media
         self.already_retried = already_retried
-        # A rejection resolves the send outcome; a lost connection or upstream timeout does not.
+        # An HTTP or stream rejection is an explicit answer, unlike a lost connection.
         self.explicit_rejection = explicit_rejection
         self.replay_stripped = False
         # The retry stage's internal budget, typed ``object`` to keep ``providers.pipeline`` out of this module.
@@ -226,18 +225,6 @@ def is_transient_status(status: int | None) -> bool:
     return status in _TRANSIENT_CLIENT_STATUSES or status in _SERVER_ERROR_RANGE
 
 
-def explicit_non_timeout_rejection(error: ProviderError) -> bool:
-    """Whether a rejection tells us the send did not merely time out upstream."""
-    status = error.status_code
-    code = (error.provider_code or "").casefold()
-    return (
-        error.explicit_rejection is True
-        and status not in {408, 409, 504}
-        and code not in UPSTREAM_TIMEOUT_CODES
-        and not (status is None and code in {"408", "409", "504"})
-    )
-
-
 def fails_over(error: BaseException) -> bool:
     """Return whether another route may answer a request this provider could not serve."""
     if not isinstance(error, ProviderError):
@@ -278,7 +265,6 @@ __all__ = [
     "TLS_CERTIFICATE_ERROR",
     "TOKENS_PER_MINUTE",
     "TRANSPORT_TIMEOUT",
-    "UPSTREAM_TIMEOUT_CODES",
     "AuthenticationFailed",
     "CodexIncludedUsageExhausted",
     "ContextWindowExceeded",
@@ -291,7 +277,6 @@ __all__ = [
     "RequiredInputUnavailableError",
     "ToolFreeRequestUnsupported",
     "WarmCacheUnavailableError",
-    "explicit_non_timeout_rejection",
     "fails_over",
     "incomplete_stream_error",
     "incomplete_turn_error",

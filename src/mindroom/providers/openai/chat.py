@@ -45,7 +45,13 @@ from mindroom.providers.openai.chat_wire import (
     is_empty_keepalive_chunk,
     wraps_openrouter_gemini_tool_results,
 )
-from mindroom.providers.openai.errors import provider_error, rejected_download_media, rejected_media, sdk_failures
+from mindroom.providers.openai.errors import (
+    provider_error,
+    rejected_download_media,
+    rejected_media,
+    sdk_failures,
+    track_direct_openai_send,
+)
 from mindroom.providers.openai.openrouter_cache import (
     openrouter_prompt_cache_control,
     request_kwargs_with_prompt_cache,
@@ -311,9 +317,10 @@ class ChatAdapter:
             await request.on_send(sdk_request_body(kwargs, SDK_OPTION_KEYS))
             # Made as the request goes out: its reasoning's start is the send.
             accumulator = ChatStream(self.wire, breakpoint_cache=self._cache_control(request) is not None)
-            sdk_stream = await client.chat.completions.create(
-                **with_large_fields_untyped(kwargs, ("messages", "tools")),
-            )
+            with track_direct_openai_send(request):
+                sdk_stream = await client.chat.completions.create(
+                    **with_large_fields_untyped(kwargs, ("messages", "tools")),
+                )
             # The SDK's chunks end alike at the ``[DONE]`` sentinel and where the body just ends, but the SDK
             # stops decoding at the sentinel, so a body decoded to its end never sent one.
             body = _WatchedBody(cast("httpx2.AsyncByteStream", sdk_stream.response.stream))

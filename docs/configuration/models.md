@@ -467,8 +467,10 @@ extra_kwargs:
 
 The aliases must use `openai` with the same model ID (such as `gpt-5.6-sol`) and `openrouter` with `openai/` before that ID, respectively, on their official endpoints with no model overrides, dynamic model routing, or fallback chains.
 MindRoom tries direct OpenAI only when it verifies exhaustion of the primary included allowance before any Codex send, not when a sign-in or usage check fails.
-It tries OpenRouter only after a definite OpenAI rate-limit, quota, or service rejection without any output, usage, or uncertain send; a policy or budget block does not skip a route.
-Each paid destination needs its own [AI policy](../ai-policy.md) approval when policy is enabled and `pricing` to count its spend toward [USD budget caps](../budgets.md).
+It tries OpenRouter only after a matching OpenAI HTTP 402/429 quota or rate-limit rejection, or an HTTP 503 service-unavailable rejection, before streaming starts.
+An earlier opened OpenAI stream (even without output), a timeout, or an uncertain server or gateway failure blocks OpenRouter for that model step, even across retries.
+Each paid destination must pass [AI policy](../ai-policy.md) and [USD budget](../budgets.md) checks; a blocked route is not skipped.
+When a USD cap applies, MindRoom blocks a paid route unless `pricing` covers its provider and model ID.
 OpenRouter can share the conversation with its chosen upstream provider even for an `openai/` model ID, so include those upstreams in your trust decision.
 Composer and compaction do not use paid overflow.
 

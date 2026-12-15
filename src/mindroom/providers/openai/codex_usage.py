@@ -119,6 +119,7 @@ def _limit_decision(limit: object) -> tuple[bool, str | None] | None:
 
 
 def _included_usage_block(payload: object, account_id: str | None) -> tuple[str | None, bool]:
+    # The official usage payload does not require an account echo; the login and account header bind the GET.
     if (
         not isinstance(payload, dict)
         or ((account := payload.get("account_id")) is not None and account != account_id)

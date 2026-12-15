@@ -71,8 +71,6 @@ from mindroom.config.models import (
     allows_connection_fallback,
     effective_model_reference,
     fallback_references,
-    paid_overflow_references,
-    reachable_fallback_references,
     reject_unmergeable_spellings,
     split_model_reference,
     unsupported_level_message,
@@ -1583,11 +1581,18 @@ class Config(BaseModel):
 
     def paid_overflow_references(self, model_name: str) -> list[str]:
         """Return configured paid overflow routes in dispatch order."""
-        return paid_overflow_references(self.models, model_name)
+        name, level = split_model_reference(model_name)
+        if (overflow := self.models[name].codex_paid_overflow) is None:
+            return []
+        return [
+            ref if level is not None and (ref := f"{alias}@{level}") in self.models else alias
+            for alias in (overflow.openai, overflow.openrouter)
+            if alias is not None
+        ]
 
     def reachable_fallback_references(self, model_name: str) -> list[str]:
         """Return fallback destinations the full provider may reach."""
-        return reachable_fallback_references(self.models, model_name)
+        return self.paid_overflow_references(model_name) or self.fallback_references(model_name)
 
     def effective_model_reference(self, model_name: str) -> tuple[str, str | None]:
         """Return the model alias and its effective reasoning level."""

@@ -10,6 +10,7 @@ import json
 import re
 import time
 from collections.abc import Mapping
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.failure_text import failure_text
@@ -32,7 +33,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
     from mindroom.llm.messages import Message
-    from mindroom.llm.provider import MediaKind
+    from mindroom.llm.provider import MediaKind, ModelRequest
 
 __all__ = [
     "body_retry_after",
@@ -41,6 +42,7 @@ __all__ = [
     "rejected_inline_files",
     "rejected_media",
     "sdk_failures",
+    "track_direct_openai_send",
 ]
 
 # The media kind of each part type the Chat and Responses wires send.
@@ -71,6 +73,8 @@ _REJECTED_EXTENSION = re.compile(r"but got (\.[a-z0-9]{1,16})(?![a-z0-9])")
 # OpenRouter wraps upstream 400s in this generic message and puts the upstream payload in ``metadata.raw``.
 _OPENROUTER_PROVIDER_ERROR = "Provider returned error"
 _MAX_UPSTREAM_DETAIL_CHARS = 500
+_TIMEOUT_CODES = {"timeout", "timeout_error", "upstream_timeout", "vector_store_timeout", "408", "504"}
+_TIMEOUT_MESSAGE = re.compile(r"\b(?:time[- ]?out|timed out)\b", re.IGNORECASE)
 
 
 def sdk_failures() -> type[Exception]:
@@ -197,6 +201,32 @@ def provider_error(error: Exception, *, provider: str, endpoint: str | None = No
         )
         return quota_display_error(failure, message=message, body=error.body) if error.body is not None else failure
     return ProviderError(failure_text(error), provider=provider)
+
+
+@contextmanager
+def track_direct_openai_send(request: ModelRequest) -> Iterator[None]:
+    """Record whether the actual HTTP send rules out paid overflow to OpenRouter for this step."""
+    history = request.paid_overflow_history
+    if request.fallback_model is None or history is None or history.openrouter_blocked:
+        yield
+        return
+
+    import openai  # noqa: PLC0415 - keep the SDK out of module import time
+
+    # Once the SDK opens a stream, no SSE event (or absence of events) can prove it did no work.
+    # A transport failure also leaves the send unknown. Only an unambiguous HTTP rejection clears this attempt.
+    history.openrouter_blocked = True
+    try:
+        yield
+    except openai.APIStatusError as error:
+        status = error.status_code
+        if status == 503 or (400 <= status < 500 and status not in {408, 409}):
+            message, code, error_type, _ = _error_fields(error.body)
+            names = {name.strip().casefold() for name in (code, error_type) if name}
+            history.openrouter_blocked = bool(
+                names & _TIMEOUT_CODES or _TIMEOUT_MESSAGE.search(message or error.response.text),
+            )
+        raise
 
 
 def rejected_download_media(

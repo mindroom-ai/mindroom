@@ -8,6 +8,7 @@ limit, the media fallback prompt, and the request log, then through its fallback
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from enum import Enum
 from functools import cache, partial
 from typing import TYPE_CHECKING, Any, Final, TypedDict, cast, get_args
@@ -26,7 +27,7 @@ from mindroom.config.models import (
     unsupported_level_message,
 )
 from mindroom.llm.errors import AuthenticationFailed
-from mindroom.llm.provider import PaidOverflowState, bind_paid_overflow_state
+from mindroom.llm.provider import PaidOverflowHistory
 from mindroom.logging_config import get_logger
 from mindroom.providers.anthropic.settings import ACCEPTED_KEYS as CLAUDE_ACCEPTED_KEYS
 from mindroom.providers.anthropic.settings import ENDPOINT_VARIABLES as CLAUDE_ENDPOINT_VARIABLES
@@ -71,7 +72,6 @@ from mindroom.providers.synthetic_adapter import SyntheticSettings
 from mindroom.providers.synthetic_adapter import build_provider as build_synthetic_provider
 from mindroom.requester_identity import canonical_human_requester_id
 from mindroom.token_counting.families import counter_for_model
-from mindroom.tool_system.context_bound_streams import context_bound_async_stream
 from mindroom.tool_system.context_scope import current_budget_monitor, current_requester_id
 from mindroom.tool_system.runtime_context import live_runtime_config
 
@@ -382,13 +382,9 @@ def _paid_connectivity_stream(
     *,
     runtime_paths: RuntimePaths,
 ) -> AsyncIterator[StreamEvent]:
-    stream = partial(connectivity_retry_stream, inner, request, runtime_paths=runtime_paths)
-    if not request.overrides.allow_fallbacks or request.overrides.warm_cache_only or request.compact_on_demand:
-        return stream()
-    return context_bound_async_stream(
-        context_factory=partial(bind_paid_overflow_state, request.paid_overflow_state or PaidOverflowState()),
-        stream_factory=stream,
-    )
+    if request.paid_overflow_history is None:
+        request = replace(request, paid_overflow_history=PaidOverflowHistory())
+    return connectivity_retry_stream(inner, request, runtime_paths=runtime_paths)
 
 
 def _build_model_provider(

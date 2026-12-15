@@ -31,14 +31,13 @@ from mindroom.llm.errors import (
     ProviderUnavailable,
     RateLimited,
     RequiredInputUnavailableError,
-    explicit_non_timeout_rejection,
     fails_over,
 )
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
     DeferredTools,
     ModelSelected,
-    PaidOverflowState,
+    PaidOverflowHistory,
     ReasoningDelta,
     ReasoningReset,
     ReportedUsage,
@@ -48,9 +47,7 @@ from mindroom.llm.provider import (
     ToolCallReady,
     TurnCompleted,
     UsageReported,
-    commits_attempt,
     json_output_prompt,
-    paid_overflow_state,
 )
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
@@ -118,7 +115,7 @@ def _fallback_request(request: ModelRequest, *, model_name: str) -> ModelRequest
         fallback_model=model_name,
         refused_routes=None,
         retry_budget=None,
-        paid_overflow_state=None,
+        paid_overflow_history=None,
         prompt_hold=None,
         prompt_hold_pin=None,
     )
@@ -280,35 +277,27 @@ def _is_refusal(error: ProviderError) -> bool:
     return isinstance(error, ModelSafeguardRefusal) or error.code == SAFEGUARD_REFUSAL
 
 
-def _paid_work(event: StreamEvent) -> bool:
-    """Count work that rules out a paid reroute even when a same-route retry is safe."""
-    return (
-        commits_attempt(event)
-        or isinstance(event, TurnCompleted)
-        or (isinstance(event, StreamProgress) and (event.produced_work or event.hosted_tool))
-        or (isinstance(event, UsageReported) and event.usage.reported)
-    )
-
-
-def _may_overflow(state: PaidOverflowState, error: ProviderError, *, primary: bool) -> bool:
+def _may_overflow(history: PaidOverflowHistory, error: ProviderError, *, primary: bool) -> bool:
     if primary:
-        return not state.primary_dispatched and isinstance(error, CodexIncludedUsageExhausted)
+        return not history.primary_dispatched and isinstance(error, CodexIncludedUsageExhausted)
+    # The direct SDK send boundary records all opened streams and uncertain outcomes, including retried attempts.
     return (
-        not state.openrouter_blocked
-        and explicit_non_timeout_rejection(error)
-        and (isinstance(error, RateLimited | ProviderUnavailable) or error.code == QUOTA_EXHAUSTED)
+        not history.openrouter_blocked
+        and error.explicit_rejection
+        and (
+            (error.status_code in {402, 429} and error.code == QUOTA_EXHAUSTED)
+            or (error.status_code == 429 and isinstance(error, RateLimited))
+            or (error.status_code == 503 and isinstance(error, ProviderUnavailable))
+        )
     )
 
 
-def _paid_request(request: ModelRequest, state: PaidOverflowState, *, primary: bool) -> ModelRequest:
-    if not primary:
-        return replace(request, paid_overflow_state=state)
-
+def _track_codex_send(request: ModelRequest, history: PaidOverflowHistory) -> ModelRequest:
     async def on_send(body: Mapping[str, Any]) -> None:
-        state.primary_dispatched = True
+        history.primary_dispatched = True
         await request.on_send(body)
 
-    return replace(request, on_send=on_send, paid_overflow_state=None)
+    return replace(request, on_send=on_send)
 
 
 async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop over attempts and their stream events
@@ -347,7 +336,7 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
         if paid_overflow
         else _in_turn(primary, chain, request.refused_routes)
     )
-    state = (paid_overflow_state.get() or PaidOverflowState()) if paid_overflow and not pinned else None
+    history = request.paid_overflow_history if paid_overflow and not pinned else None
     # A success clears only the cooldown this request saw, not one a concurrent request set since.
     seen = (
         {} if paid_overflow else {member.cooldown_key: _COOLDOWN_UNTIL.get(member.cooldown_key) for member in members}
@@ -373,9 +362,12 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
                 break
             continue
         provider, sent = target
-        direct = state is not None and is_fallback and member is chain[0]
-        if state is not None and (not is_fallback or direct):
-            sent = _paid_request(sent, state, primary=not is_fallback)
+        direct = paid_overflow and is_fallback and member is chain[0]
+        if history is not None:
+            if not is_fallback:
+                sent = _track_codex_send(sent, history)
+            elif direct:
+                sent = replace(sent, paid_overflow_history=history)
         selected = ModelSelected(
             identity=provider.identity,
             model_name=member.name,
@@ -384,17 +376,12 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
             login_required_connection=connection if is_fallback and login_required_provider is not None else None,
         )
         selection: tuple[StreamEvent, ...] = (ReasoningReset(), selected) if saw_reasoning else (selected,)
-        committed_output = committed_tool = saw_paid_work = False
+        committed_output = committed_tool = False
         usage = ReportedUsage()
         try:
             events = provider.stream(sent)
             async with closing_async_stream(events):
                 async for event in events:
-                    if state is not None and _paid_work(event):
-                        if direct:
-                            state.openrouter_blocked = True  # Keep it even if a completed turn is reissued.
-                        elif not is_fallback:
-                            saw_paid_work = True
                     if selection:
                         _log_fallback(failure, to_model=member.name)
                         for transition in selection:
@@ -441,21 +428,16 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
             # Local tool calls are only executed once a completed turn accepts them.
             refusal = _is_refusal(error)
             committed = committed_output or (committed_tool and not refusal)
-            if isinstance(error, ModelSafeguardRefusal) and error.usage.reported:
-                saw_paid_work = True
-                if usage.received is None:
-                    yield UsageReported(error.usage)
+            if isinstance(error, ModelSafeguardRefusal) and error.usage.reported and usage.received is None:
+                yield UsageReported(error.usage)
             defer_transient = request.overrides.transient_retries == "caller" and error.retryable
             rejects_required_input = request.requires_optional_tail and isinstance(error, ContextWindowExceeded)
             if paid_overflow:
-                if direct and state is not None and (saw_paid_work or not explicit_non_timeout_rejection(error)):
-                    state.openrouter_blocked = True
                 can_fail_over = (
-                    state is not None
+                    history is not None
                     and (not is_fallback or direct)
                     and request.overrides.transient_retries != "caller"
-                    and not saw_paid_work
-                    and _may_overflow(state, error, primary=not is_fallback)
+                    and _may_overflow(history, error, primary=not is_fallback)
                 )
             else:
                 can_fail_over = not pinned and not defer_transient and (rejects_required_input or fails_over(error))

@@ -91,8 +91,6 @@ __all__ = [
     "fallback_references",
     "lazy_loading_prohibited_reason",
     "normalize_api_key_setting",
-    "paid_overflow_references",
-    "reachable_fallback_references",
     "reject_unmergeable_spellings",
     "split_model_reference",
     "unsupported_level_message",
@@ -1451,23 +1449,6 @@ def fallback_references(models: Mapping[str, ModelConfig], reference: str) -> li
     if level is None:
         return fallbacks
     return [ref if (ref := f"{fallback}@{level}") in models else fallback for fallback in fallbacks]
-
-
-def paid_overflow_references(models: Mapping[str, ModelConfig], reference: str) -> list[str]:
-    """List only the separately authorized paid routes, propagating a supported reasoning level."""
-    name, level = split_model_reference(reference)
-    if (overflow := models[name].codex_paid_overflow) is None:
-        return []
-    return [
-        ref if level is not None and (ref := f"{alias}@{level}") in models else alias
-        for alias in (overflow.openai, overflow.openrouter)
-        if alias is not None
-    ]
-
-
-def reachable_fallback_references(models: Mapping[str, ModelConfig], reference: str) -> list[str]:
-    """List all possible chat fallback destinations for inventory and refresh policy checks."""
-    return paid_overflow_references(models, reference) or fallback_references(models, reference)
 
 
 def unsupported_level_message(models: Mapping[str, ModelConfig], reference: object) -> str | None:

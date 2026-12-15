@@ -7,8 +7,6 @@ Per-request state travels in ``ModelRequest`` rather than on the adapter, so ada
 from __future__ import annotations
 
 import json
-from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
@@ -17,7 +15,7 @@ from mindroom.llm.prompt_cache import FIXED_5M_PROMPT_CACHE, PromptCachePolicy
 from mindroom.llm.usage import add_usage
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
     from pathlib import Path
 
     from pydantic import BaseModel
@@ -226,25 +224,12 @@ class AttemptDeadlineError:
 
 
 @dataclass(slots=True)
-class PaidOverflowState:
+class PaidOverflowHistory:
     """Send history for a single logical model step, including reconnects and corrective reissues."""
 
     primary_dispatched: bool = False
-    # Direct OpenAI showed work or usage, or left an attempt's send outcome unknown.
+    # Direct OpenAI opened a stream or left an attempt's send outcome unknown.
     openrouter_blocked: bool = False
-
-
-paid_overflow_state: ContextVar[PaidOverflowState | None] = ContextVar("paid_overflow_state", default=None)
-
-
-@contextmanager
-def bind_paid_overflow_state(state: PaidOverflowState) -> Iterator[None]:
-    """Share send history across reconnects without leaking it into independent streams."""
-    token = paid_overflow_state.set(state)
-    try:
-        yield
-    finally:
-        paid_overflow_state.reset(token)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -286,7 +271,7 @@ class ModelRequest:
     fallback_model: str | None = None
     # The retry stage's internal budget, typed ``object`` to keep ``providers.pipeline`` out of this module.
     retry_budget: object | None = None
-    paid_overflow_state: PaidOverflowState | None = field(default=None, compare=False, repr=False)
+    paid_overflow_history: PaidOverflowHistory | None = field(default=None, compare=False, repr=False)
     on_send: Callable[[Mapping[str, Any]], Awaitable[None]] = field(default=_unobserved, compare=False, repr=False)
     provider_call_sink: ProviderCallSink | None = field(default=None, compare=False, repr=False)
     deadline_error: AttemptDeadlineError | None = field(default=None, compare=False, repr=False)
@@ -712,7 +697,7 @@ __all__ = [
     "ModelTurn",
     "NativeCompactionReplay",
     "NativeHistoryRoute",
-    "PaidOverflowState",
+    "PaidOverflowHistory",
     "PromptCacheTtl",
     "ProviderCallSink",
     "ReasoningDelta",
@@ -733,12 +718,10 @@ __all__ = [
     "TurnCompleted",
     "UsageReported",
     "answering_identity",
-    "bind_paid_overflow_state",
     "commits_attempt",
     "complete",
     "count_turn_usage",
     "hosted_tool_started",
     "json_output_prompt",
-    "paid_overflow_state",
     "structured_output_tools",
 ]

@@ -832,9 +832,7 @@ class ChatStream:
             self.parts.finish_reason = finish
         if isinstance(native := choice.get("native_finish_reason"), str) and native:
             self.parts.native_finish_reason = native
-        if delta.get("refusal"):
-            self.parts.refused = True
-            events.append(StreamProgress(produced_work=True))
+        self.parts.refused |= bool(delta.get("refusal"))
         events.extend(self._add_content(chunk, delta.get("content")))
         if isinstance(calls := delta.get("tool_calls"), list) and calls:
             work = [

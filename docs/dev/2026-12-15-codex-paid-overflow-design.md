@@ -6,15 +6,19 @@ Require exact configured model references, official endpoints at configuration a
 
 The [included-usage guard](2026-12-14-codex-allowance-guard-design.md) is still the only source of authority.
 Only a fresh, account-bound check on a recognized included plan can authorize overflow: the primary limit must report `allowed: false` and `limit_reached: true` with valid allowance windows, all additional limits must parse, spend control must be absent or `reached: false`, and the denial type must be absent or `rate_limit_reached`.
+The [official usage payload](https://github.com/openai/codex/blob/3bf328077c76dc25a1112bd0a8eb730b822cb5eb/codex-rs/codex-backend-openapi-models/src/models/rate_limit_status_payload.rs) does not require an account echo: the selected login and its account header bind the authenticated GET; reject a conflicting echo.
 Extra-only exhaustion, unverified checks, contradictions, spend-control denials, auth failures and timeouts remain terminal.
 The typed pre-send signal retains the ordinary guard's non-reroutable error code; a prior Codex send in the same model step invalidates it, even across a reconnect, optional-tail reissue, or empty output-limit correction.
 
 Never skip a candidate on policy, budget or context-window failure.
-Direct OpenAI may advance only on explicit rate-limit, quota or service-unavailable rejection, excluding HTTP 408/409/504, the provider timeout codes `timeout_error`, `upstream_timeout` and `vector_store_timeout`, and provider errors that report an upstream timeout in words.
-Any unknown-send outcome or evidence of output, tool/reasoning/hosted work or usage on direct OpenAI rules out OpenRouter for that model step, even across a same-route retry or an empty output-limit correction.
+Direct OpenAI may advance only on a matching HTTP 402/429 quota or rate-limit rejection or HTTP 503 service-unavailable rejection before a stream opens.
+A timeout or an uncertain gateway/server failure, including HTTP 500/502/504, cannot authorize OpenRouter.
+Record this at the SDK send boundary, not in SSE decoders: once a stream opens, even a statusless error as the first frame does not prove no work or usage.
+One request-owned send history keeps an opened stream or an uncertain send disqualifying across same-route retries, reconnects and corrective reissues, without changing the ordinary retry rules.
 Pinned requests and deferred transient handling cannot overflow; compaction, composer and warm-cache calls cannot opt in through the chat model's configuration.
 A fresh model step, including a tool follow-up, starts with the selected subscription again.
 
-Use live policy and budget checks on each paid route, not the ordinary budget fallback exemption; USD caps need pricing on paid models.
+Use live policy and budget checks on each paid route, not the ordinary budget fallback exemption.
+When a USD cap applies, the live price table must cover the actual paid route's usage identity so reconciliation can count it.
 OpenRouter is an additional trust boundary: an `openai/` model name does not restrict which upstream provider receives the request.
 Prove ordering and non-dispatch with mocked transports and exercise the separate audit/refresh reachability without changing ordinary fallback references.

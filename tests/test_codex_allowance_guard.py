@@ -113,17 +113,16 @@ async def traffic(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Traffic]:
             super().__init__(timeout=timeout, follow_redirects=follow_redirects, transport=httpx.MockTransport(check))
 
     def send(request: httpx2.Request) -> httpx.Response:
-        assert str(request.url) == {
-            "chatgpt.com": "https://chatgpt.com/backend-api/codex/responses",
-            **(
+        allowed = {"https://chatgpt.com/backend-api/codex/responses"}
+        if calls.paid:
+            allowed.update(
                 {
-                    "api.openai.com": "https://api.openai.com/v1/responses",
-                    "openrouter.ai": "https://openrouter.ai/api/v1/responses",
-                }
-                if calls.paid
-                else {}
-            ),
-        }.get(request.url.host)
+                    "https://api.openai.com/v1/responses",
+                    "https://api.openai.com/v1/chat/completions",
+                    "https://openrouter.ai/api/v1/responses",
+                },
+            )
+        assert str(request.url) in allowed
         calls.order.append(request.url.host)
         calls.sends.append(request)
         return calls.replies.pop(0) if calls.replies else answer
