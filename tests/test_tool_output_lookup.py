@@ -23,6 +23,7 @@ from mindroom.approval.resume import resume_inputs
 from mindroom.config.agent import AgentConfig
 from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
+from mindroom.history.compaction_status import report_compaction_status
 from mindroom.history.storage import remove_history_of_redacted_events, update_pruned_tool_outputs
 from mindroom.history.tool_output_lookup import PrunedToolOutputLookupResult, ToolOutputReader, bind_tool_output_reader
 from mindroom.history.tool_pruning import apply_pruned_tool_outputs
@@ -726,6 +727,27 @@ async def test_live_lookup_does_not_adopt_paused_input(tmp_path: Path, store: Co
     lookup = next(message.get_content_string() for message in finished.messages if message.tool_call_id == "find")
     assert "approved sample" in lookup
     assert "paused sample" not in lookup
+
+
+@pytest.mark.asyncio
+async def test_live_lookup_uses_only_text_under_a_current_strict_notice() -> None:
+    """Stacked notices preserve exact source; edits and serialized copies cannot recover it."""
+    source = _result("source", "approved sample")
+    reader = bind_tool_output_reader(None)
+    reader.remember_direct_output(source)
+    shown = deepcopy(source)
+    record = _run("run")
+    for note in ("first notice", "second notice"):
+        report_compaction_status([shown], record, set(), note, strict=True)
+    assert shown.content == "approved sample\n\nfirst notice\n\nsecond notice"
+    with reader.expose_live([shown]):
+        assert (await reader("call-source", source.id)).content == source.content
+    for edited in (replace(shown, content="replacement"), Message.from_dict(shown.to_dict())):
+        with reader.expose_live([edited]):
+            assert (await reader("call-source", source.id)).status == "not_found"
+        report_compaction_status([edited], record, set(), "new notice", strict=True)
+        with reader.expose_live([edited]):
+            assert (await reader("call-source", source.id)).status == "not_found"
 
 
 @pytest.mark.asyncio

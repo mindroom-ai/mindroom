@@ -4,6 +4,7 @@ A second call to a source can return a different value, and a deliberate save on
 Direct inline tool results could not be retrieved with even their exact IDs until pruned.
 
 Allow the owning attempt's authorized callers to look up a successful direct inline result during tool dispatch if the result was present in the request that produced the current model step.
+Successful means the loop did not report the invocation as failed, regardless of status fields in the returned data.
 This does not extend recall to a sibling result from the same batch, an earlier attempt's input, failed or withheld results, media, or saved-output and background-job receipts.
 Recall uses the final, policy-approved text, including plain text that replaced a file receipt. It never falls back to the original receipt or reads the file.
 A job handoff remains a handoff even when its text is rewritten.

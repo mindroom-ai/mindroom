@@ -91,7 +91,7 @@ class ToolCallContext:
     context's ``active_model_name`` around the call's middleware; None leaves that as the surrounding context names it.
     A team member's call carries the leader's model; its innermost step (``teams.members``) shows the tool the member's.
     ``compaction_requests`` is the enclosing run's shared mapping of scopes to queued mid-turn compaction requests, or
-    None when the call runs outside a model loop. ``tool_output_reader`` recalls pruned or folded results.
+    None when the call runs outside a model loop. ``tool_output_reader`` recalls live, pruned, or folded inline results.
     """
 
     run_id: str

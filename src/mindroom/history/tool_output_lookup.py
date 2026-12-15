@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import chain, islice
 from typing import TYPE_CHECKING, Literal
 
@@ -53,10 +53,11 @@ class ToolOutputReader:
         """Expose the accepted request's direct results only while dispatching its batch."""
         if self._direct_output_ids:
             self._live = tuple(
-                message
+                message if text is message.content else replace(message, content=text)
                 for message in messages
                 if not (message.ephemeral or message.from_history)
-                and self._direct_output_ids.get(message.id) == id(message.content)
+                and (text := message.tool_text_for_recall) is not None
+                and self._direct_output_ids.get(message.id) == id(text)
             )
         try:
             yield
