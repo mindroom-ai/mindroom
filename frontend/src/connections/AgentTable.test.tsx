@@ -178,11 +178,17 @@ const managedService = (
 const office = {
   ...pilot,
   services: [
-    managedService("notes", "Notes"),
+    { ...managedService("notes", "Notes"), tools: ["notes", "write_notes"] },
     managedService("files", "Files"),
   ],
   tools: [
-    { ...agent.tools[0], display_name: "Write notes" },
+    { ...agent.tools[0], display_name: "Notes" },
+    {
+      ...agent.tools[0],
+      name: "write_notes",
+      display_name: "Write notes",
+      description: "Save a note to the notebook",
+    },
     {
       ...agent.tools[0],
       name: "files",
@@ -229,7 +235,11 @@ it("filters embedded agents by scope without dropping the current tool search", 
   fireEvent.click(shared);
   expect(shared).toBeChecked();
   expect(screen.getByRole("searchbox")).toHaveValue("Read notes");
-  expect(screen.getByRole("button", { name: "Expand Scribe" })).toBeVisible();
+  const result = screen.getByRole("button", { name: "Expand Scribe" });
+  expect(result).toBeVisible();
+  expect(result).toHaveAccessibleDescription(
+    expect.stringContaining("Matches Read notes"),
+  );
   expect(
     screen.queryByRole("button", { name: "Expand Pilot" }),
   ).not.toBeInTheDocument();
@@ -399,6 +409,10 @@ it.each(["agent", "service"])(
     const single = screen.getByRole("button", {
       name: "Connect Notes for Pilot",
     });
+    expect(screen.getByText("Find saved notes")).toBeVisible();
+    expect(screen.getByText("Write notes")).toBeVisible();
+    expect(screen.getByText("Save a note to the notebook")).toBeVisible();
+    expect(screen.getAllByText("Notes")).toHaveLength(1);
     expect(
       screen.queryByRole("button", { name: "Connect Files for Pilot" }),
     ).not.toBeInTheDocument();

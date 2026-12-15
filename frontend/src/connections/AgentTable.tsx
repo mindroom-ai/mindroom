@@ -9,7 +9,7 @@ import {
   DirectoryDisclosure,
   IssueBadge,
   ServiceDirectory,
-  agentSearchMatches,
+  agentSearchMatch,
   directoryLabel,
   serviceSearchMatches,
 } from "./ConnectionDirectory";
@@ -189,11 +189,14 @@ export function AgentTable({
           : true,
   );
   const query = search.toLowerCase().trim();
-  const matches = scoped.filter((agent) => agentSearchMatches(agent, query));
+  const matches = scoped.flatMap((agent) => {
+    const match = agentSearchMatch(agent, query);
+    return match ? [{ agent, hint: match.hint }] : [];
+  });
   const agentLabels = agents.map((agent) => agent.agent_display_name);
   const agentLabel = (agent: AgentConnections) =>
     directoryLabel(agent.agent_display_name, agent.agent_name, agentLabels);
-  const agentRow = (agent: AgentConnections) => {
+  const agentRow = (agent: AgentConnections, hint?: string) => {
     const open = expanded.has(agent.agent_name);
     const label = agentLabel(agent);
     return (
@@ -211,6 +214,9 @@ export function AgentTable({
                 <IssueBadge />
               )}
               <AgentSummary agent={agent} compact />
+              {!open && hint && (
+                <span className="basis-full">Matches {hint}</span>
+              )}
             </>
           )
         }
@@ -327,13 +333,13 @@ export function AgentTable({
         />
       ) : embedded ? (
         <>
-          {matches.map((agent) => (
+          {matches.map(({ agent, hint }) => (
             <article
               key={agent.agent_name}
               ref={agent.agent_name === agentName ? linkedRow : undefined}
               className="rounded-xl border bg-card shadow-sm"
             >
-              <h3>{agentRow(agent)}</h3>
+              <h3>{agentRow(agent, hint)}</h3>
               {expanded.has(agent.agent_name) && (
                 <AgentDetails
                   agent={agent}
@@ -387,7 +393,7 @@ export function AgentTable({
               </tr>
             </thead>
             <tbody role="rowgroup" className={STACKED.body}>
-              {matches.map((agent) => (
+              {matches.map(({ agent }) => (
                 <Fragment key={agent.agent_name}>
                   <tr
                     role="row"

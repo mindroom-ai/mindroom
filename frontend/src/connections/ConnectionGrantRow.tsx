@@ -59,15 +59,28 @@ export function ConnectionGrantRow({
           {accountKind && (
             <p className="text-xs text-muted-foreground">{accountKind}</p>
           )}
-          {tools.length > 0 && (
-            <p className="text-xs text-muted-foreground">{`Tools: ${tools.map((tool) => tool.display_name).join(", ")}`}</p>
-          )}
+          {tools.map((tool) => {
+            const name =
+              tool.display_name !== service.display_name && tool.display_name;
+            return (
+              (name || tool.description) && (
+                <p key={tool.name} className="text-xs text-muted-foreground">
+                  {name && (
+                    <span className="block font-medium text-foreground">
+                      {name}
+                    </span>
+                  )}
+                  {tool.description}
+                </p>
+              )
+            );
+          })}
         </div>
       </div>
       {details}
       <div className="min-w-0 wrap-anywhere">{actions}</div>
       {mcp.selection?.enabled && tools.length > 0 && (
-        <details className="col-span-full text-xs text-muted-foreground">
+        <details className="col-span-full min-w-0 text-xs wrap-anywhere text-muted-foreground">
           <summary className="w-fit cursor-pointer rounded py-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
             MCP tool access
           </summary>

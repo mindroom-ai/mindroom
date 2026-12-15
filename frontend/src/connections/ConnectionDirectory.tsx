@@ -29,25 +29,26 @@ export function serviceSearchMatches(
   );
 }
 
-export function agentSearchMatches(
+export function agentSearchMatch(
   agent: AgentConnections,
   query: string,
-): boolean {
-  return includes(
-    query,
-    agent.agent_name,
-    agent.agent_display_name,
-    ...agent.services.flatMap((service) => [
-      service.provider,
-      service.display_name,
-    ]),
-    ...agent.tools.flatMap((tool) => [tool.name, tool.display_name]),
-    ...(agent.egress_services ?? []).flatMap((service) => [
-      service.name,
-      service.display_name,
-      ...service.rules.map((rule) => rule.host),
-    ]),
-  );
+): { hint?: string } | null {
+  if (includes(query, agent.agent_name, agent.agent_display_name)) return {};
+  const hint =
+    agent.services.find((service) =>
+      includes(query, service.provider, service.display_name),
+    )?.display_name ??
+    agent.tools.find((tool) => includes(query, tool.name, tool.display_name))
+      ?.display_name ??
+    agent.egress_services?.find((service) =>
+      includes(
+        query,
+        service.name,
+        service.display_name,
+        ...service.rules.map((rule) => rule.host),
+      ),
+    )?.display_name;
+  return hint === undefined ? null : { hint };
 }
 
 export function directoryLabel(
