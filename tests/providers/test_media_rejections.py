@@ -1020,6 +1020,7 @@ _ZIP_BYTES = b"PK synthetic archive"
 _ZIP = File(id="att_zip", content=_ZIP_BYTES, filename="report.pdf", mime_type="application/zip")
 _ZIP_DATA_URL = "data:application/zip;base64," + base64.b64encode(_ZIP_BYTES).decode()
 _PDF_DATA_URL = "data:application/pdf;base64," + base64.b64encode(b"%PDF-1.4 report").decode()
+_RAW_FILE = base64.b64encode(b"synthetic file from raw content").decode()
 
 
 def _openrouter_file_error(*, param: str | None = None, mime: str = "application/zip") -> httpx.Response:
@@ -1163,10 +1164,10 @@ async def test_openrouter_retries_without_the_zip_and_does_not_replay_it_in_the_
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "case",
-    ["confirmed", "failed-narrowing", "mime-not-sent", "unpinned", "other-mime", "no-loop-state"],
+    ["confirmed", "failed-narrowing", "mime-not-sent", "mixed-mapping", "unpinned", "other-mime", "no-loop-state"],
 )
 async def test_openrouter_remembers_only_a_confirmed_inline_file_retry(tmp_path: Path, case: str) -> None:
-    """Only a pinned ZIP retry teaches the loop; other exact MIME rejections still preserve the PDF."""
+    """Only an exact, confirmed, pinned retry teaches the loop."""
     spec = FAMILIES["openai_responses"]
     config: dict[str, Any] = {
         "provider": "openrouter",
@@ -1179,6 +1180,7 @@ async def test_openrouter_remembers_only_a_confirmed_inline_file_retry(tmp_path:
     blob = replace(_ZIP, mime_type="text/plain") if case in {"mime-not-sent", "other-mime"} else _ZIP
     failed = case == "failed-narrowing"
     confirmed = case == "confirmed"
+    exact = case not in {"mime-not-sent", "mixed-mapping"}
     wire = Wire(
         # This is the PDF's real index, not the rejected file's index.
         _openrouter_file_error(
@@ -1191,8 +1193,14 @@ async def test_openrouter_remembers_only_a_confirmed_inline_file_retry(tmp_path:
     )
     adapter = replace(spec, config=config).adapter(tmp_path, wire)
     provider = pipeline_provider(adapter)
+    content: str | list[Any] = _PROMPT
+    if case == "mixed-mapping":
+        content = [
+            {"type": "input_text", "text": _PROMPT},
+            {"type": "input_file", "filename": "report.pdf", "file_data": f"data:application/zip;base64,{_RAW_FILE}"},
+        ]
     request = ModelRequest(
-        messages=[Message(role="user", content=_PROMPT, files=[blob, _REPORT])],
+        messages=[Message(role="user", content=content, files=[blob, _REPORT])],
         rejected_inline_files=None if case == "no-loop-state" else {},
     )
     size, key = provider.request_tokens(request), provider.context_key(request)
@@ -1200,8 +1208,10 @@ async def test_openrouter_remembers_only_a_confirmed_inline_file_retry(tmp_path:
     assert (await complete(provider, request)).content == "ok"
     assert len(wire.requests) == (3 if failed else 2)
     assert not sends(wire.body(1), _ZIP_BYTES)
-    assert sends(wire.body(1), b"%PDF-1.4 report") is (case != "mime-not-sent")
-    assert sends(wire.body(), b"%PDF-1.4 report") is (not failed and case != "mime-not-sent")
+    assert sends(wire.body(1), b"%PDF-1.4 report") is exact
+    assert sends(wire.body(), b"%PDF-1.4 report") is (not failed and exact)
+    if case == "mixed-mapping":
+        assert all(_RAW_FILE.encode() in sent.content for sent in wire.requests[:2])
     projected = Message(role="user", content=_named("report.pdf (att_zip)"), files=[_REPORT])
     assert provider.request_tokens(request) == (
         adapter.request_tokens(ModelRequest(messages=[projected])) if confirmed else size
@@ -1362,27 +1372,40 @@ async def test_codex_short_file_rejection_groups_pdfs_without_stripping_png(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("has_param", [True, False], ids=["failed-targeted-retry", "only-prose-path"])
-async def test_codex_broad_retry_does_not_remember_files(shared_codex_runtime: RuntimePaths, has_param: bool) -> None:
-    """A broad retry does not confirm attribution, including when only unstructured prose names the file."""
+@pytest.mark.parametrize("case", ["failed-targeted-retry", "only-prose-path", "mixed-mapping"])
+async def test_codex_unconfirmed_retry_does_not_remember_files(shared_codex_runtime: RuntimePaths, case: str) -> None:
+    """A retry without all matching parts or a broad retry cannot confirm attribution."""
     blob = File(id="att_blob", content=b"binary data!", filename="data.bin", mime_type="application/octet-stream")
-    error = {**_RESPONSES_BINARY_FILE, "param": "input[0].content[1].file_data"}
+    param = None if case == "only-prose-path" else f"input[0].content[{2 if case == 'mixed-mapping' else 1}].file_data"
     reply = FAMILIES["openai_responses"].reply
-    rejected = (
-        [_rejected(error), _rejected(_RESPONSES_SVG_FILE)] if has_param else [_rejected({**error, "param": None})]
-    )
+    rejected = [_rejected({**_RESPONSES_BINARY_FILE, "param": param})]
+    if case == "failed-targeted-retry":
+        rejected.append(_rejected(_RESPONSES_SVG_FILE))
+    content: str | list[Any] = _PROMPT
+    if case == "mixed-mapping":
+        content = [
+            {"type": "input_text", "text": _PROMPT},
+            {
+                "type": "input_file",
+                "filename": "data.bin",
+                "file_data": f"data:application/octet-stream;base64,{_RAW_FILE}",
+            },
+        ]
     wire = Wire(*rejected, reply(), reply())
     provider = pipeline_provider(_dashboard_codex(shared_codex_runtime, wire))
     request = ModelRequest(
-        messages=[Message(role="user", content=_PROMPT, files=[blob, _REPORT])],
+        messages=[Message(role="user", content=content, files=[blob, _REPORT])],
         rejected_inline_files={},
     )
 
     assert (await complete(provider, request)).content == "ok"
     assert len(wire.requests) == len(rejected) + 1
-    if has_param:
+    if case != "only-prose-path":
         assert sends(wire.body(1), b"%PDF-1.4 report")
-    assert not sends(wire.body(), b"%PDF-1.4 report")
+    if case == "mixed-mapping":
+        assert not sends(wire.body(1), b"binary data!")
+        assert all(_RAW_FILE.encode() in sent.content for sent in wire.requests[:2])
+    assert sends(wire.body(), b"%PDF-1.4 report") is (case == "mixed-mapping")
     assert (await complete(provider, request)).content == "ok"
     assert sends(wire.body(), b"binary data!")
 

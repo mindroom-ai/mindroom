@@ -13,7 +13,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.failure_text import failure_text
-from mindroom.llm.errors import InvalidRequest, ProviderError
+from mindroom.llm.errors import InlineFileRejection, InvalidRequest, ProviderError
 from mindroom.model_defaults import OPENROUTER_BASE_URL_DEFAULT
 from mindroom.providers.errors import (
     IMAGE_DOWNLOAD_ERROR_CODES,
@@ -249,14 +249,7 @@ def attribute_openrouter_file_rejection(
     if not inline_file_ids:
         return True  # Even without typed parts, do not fall through to OpenRouter's rewritten indices.
     mime = validator["mime"].casefold()
-    ids = {
-        inline_file_ids.get(id(fields))
-        for fields in _sent_file_parts(body)
-        if _data_url_type(fields.get("file_data")) == mime
-    }
-    # A part not rendered from a typed attachment is not removable by its attachment ID.
-    if ids and None not in ids:
-        failure.rejected_media = frozenset(mid for mid in ids if mid is not None)
+    if ids := _rendered_inline_file_ids(body, inline_file_ids, mime):
         if (
             mime in {"application/zip", "application/x-zip-compressed"}
             and learning_route is not None
@@ -264,7 +257,9 @@ def attribute_openrouter_file_rejection(
             and re.fullmatch(r"openai/[\w.-]+", identity.id) is not None
             and not is_unpinned_openrouter_route(identity.id, body)
         ):
-            failure.rejected_inline_route = learning_route
+            failure.inline_file_rejection = InlineFileRejection(ids, learning_route)
+        else:
+            failure.rejected_media = ids
     return True
 
 
@@ -287,11 +282,7 @@ def rejected_inline_files(
     part = part_at(body, path_tokens(error.param))
     if part is None or id(part) not in inline_file_ids or not (mime := _data_url_type(part.get("file_data"))):
         return frozenset()
-    return frozenset(
-        inline_file_ids[id(sent)]
-        for sent in _sent_file_parts(body)
-        if id(sent) in inline_file_ids and _data_url_type(sent.get("file_data")) == mime
-    )
+    return _rendered_inline_file_ids(body, inline_file_ids, mime)
 
 
 def rejected_media(  # noqa: PLR0911 - one return per rule
@@ -368,6 +359,21 @@ def _sent_file_parts(body: Mapping[str, Any]) -> Iterator[Mapping[str, Any]]:
         for part in _as_list(content):
             if isinstance(part, Mapping) and part.get("type") in {"file", "input_file"}:
                 yield _file_fields(part)
+
+
+def _rendered_inline_file_ids(
+    body: Mapping[str, Any],
+    inline_file_ids: Mapping[int, str],
+    mime: str,
+) -> frozenset[str]:
+    """Attribute a MIME to typed attachment IDs only if every matching wire part maps to one."""
+    ids: set[str] = set()
+    for fields in _sent_file_parts(body):
+        if _data_url_type(fields.get("file_data")) == mime:
+            if (media_id := inline_file_ids.get(id(fields))) is None:
+                return frozenset()
+            ids.add(media_id)
+    return frozenset(ids)
 
 
 def _sent_files(body: Mapping[str, Any]) -> Iterator[tuple[str, str | None]]:

@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, cast
 from mindroom.llm.errors import (
     ENCRYPTED_REPLAY_REJECTED,
     AuthenticationFailed,
+    InlineFileRejection,
     InvalidRequest,
     ProviderError,
     RateLimited,
@@ -483,8 +484,7 @@ class ResponsesAdapter:
                 )
             )
         ):
-            failure.rejected_media = ids
-            failure.rejected_inline_route = learning_route
+            failure.inline_file_rejection = InlineFileRejection(ids, learning_route)
         else:
             failure.rejected_media = rejected_media(
                 error,
