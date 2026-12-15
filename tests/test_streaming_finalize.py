@@ -276,12 +276,13 @@ async def test_streamed_final_stays_owed_until_recovery(
 
 @pytest.mark.asyncio
 async def test_transport_final_event_only_body_uses_canonical_final_candidate(tmp_path: Path) -> None:
-    """Final-only provider content should stay pre-visible until the gateway applies before_response."""
+    """A whitespace-only stream leaves the canonical final candidate intact and pre-visible."""
     config = _config(tmp_path)
     client = _client()
 
     async def final_only_stream() -> AsyncIterator[object]:
-        yield RunFinished(RunRecord(run_id="run-final", content="hello from final event"))
+        yield TextDelta(" \n")
+        yield RunFinished(RunRecord(run_id="run-final", content=" hello from final event \n"))
 
     async def record_edit(*_args: object, **_kwargs: object) -> DeliveredMatrixEvent:
         content = _args[3]
@@ -303,7 +304,7 @@ async def test_transport_final_event_only_body_uses_canonical_final_candidate(tm
     assert outcome.span.text == ""
     assert outcome.acknowledged_body == "Thinking..."
     assert outcome.acknowledged_visible_state == "placeholder_only"
-    assert outcome.answer().text == "hello from final event"
+    assert outcome.answer().text == " hello from final event \n"
 
 
 @pytest.mark.asyncio

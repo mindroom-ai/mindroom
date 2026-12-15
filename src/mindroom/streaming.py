@@ -190,7 +190,7 @@ class _CommittedDeliveryState:
 
 
 def _normalize_stream_accumulated_text(text: str) -> str:
-    """Normalize whitespace-only placeholder buffers to the committed empty state."""
+    """Treat whitespace-only stream text as empty without trimming a nonblank draft."""
     return text if text.strip() else ""
 
 
@@ -613,6 +613,8 @@ class _StreamingResponse:
                 scope = "streamed" if kind == "answer" and not is_standalone_no_reply(candidate.content) else "whole"
                 return TerminalStreamAnswer(candidate.content, scope)
             candidate = candidate.content
+        if hold_prefix and candidate is not None:
+            candidate = _normalize_stream_accumulated_text(candidate)
         text = span.text or candidate
         if has_base and visible_check and kind == "progress" and not candidate:
             # On replay, the durable display distinguishes earlier findings from tools and restart notes.

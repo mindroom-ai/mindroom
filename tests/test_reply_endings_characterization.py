@@ -1793,11 +1793,12 @@ async def test_visible_automation_no_reply_excludes_reports_and_non_automation( 
 
 
 @pytest.mark.parametrize(
-    ("veto", "replay"),
+    ("veto", "replay", "final_text"),
     [
-        pytest.param(False, False, id="keep"),
-        pytest.param(True, False, id="veto"),
-        pytest.param(True, True, id="replay-veto"),
+        pytest.param(False, False, "", id="keep"),
+        pytest.param(False, False, " \n", id="keep-with-whitespace"),
+        pytest.param(True, False, "", id="veto"),
+        pytest.param(True, True, "", id="replay-veto"),
     ],
 )
 async def test_visible_automation_runs_before_response_for_a_tool_only_answer(
@@ -1805,11 +1806,12 @@ async def test_visible_automation_runs_before_response_for_a_tool_only_answer(
     monkeypatch: pytest.MonkeyPatch,
     veto: bool,
     replay: bool,
+    final_text: str,
 ) -> None:
     """Tool progress is not prior answer text, even across a restart: a veto can still retire the reply."""
     running, release, interrupted = asyncio.Event(), asyncio.Event(), asyncio.Event()
     check = calls(tool_call("calculate", "check", action="multiply", a=6, b=7))
-    script = [check, [_blocks(running, release), *answer("")]]
+    script = [check, [_blocks(running, release), *answer(final_text)]]
     if replay:
         script[:0] = [
             calls(tool_call("calculate", "first", action="multiply", a=2, b=3)),
@@ -1845,13 +1847,13 @@ async def test_visible_automation_runs_before_response_for_a_tool_only_answer(
         assert await asyncio.wait_for(response, timeout=10) == Owned()
     assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=turn.bot._runtime_view)
 
+    if not replay:
+        assert turn.hooks.payload("before")["text"].rstrip() == marker
     if veto:
         assert turn.hooks.names == ["before", "cancelled"]
-        if not replay:
-            assert turn.hooks.payload("before")["text"] == marker
         assert "completed" not in turn.homeserver.statuses
     else:
-        assert turn.homeserver.bodies[-1] == marker
+        assert turn.homeserver.bodies[-1].rstrip() == marker
     reply = await turn.reply()
     assert reply.state is (rl.ReplyState.GONE if veto else rl.ReplyState.COMPLETED)
     assert (reply.event_id, reply.stop_button_event_id) == (None if veto else prior.event_id, None)
