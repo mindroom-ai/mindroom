@@ -254,6 +254,9 @@ def test_unread_shell_handoff_keeps_both_cli_capture_receipts(separator: str, fu
         {"status": "saved_to_file", "path": "outputs/first.txt", "bytes": 8192},
         {"status": "saved_to_file", "path": "outputs/second.txt", "bytes": 4096},
     ]
+    if full:
+        saved[0].update(subagent_receipt="child-1", handoff="sample-a.txt", notices="Note A")
+        saved[1].update(subagent_receipt="child-2", handoff="sample-b.txt", notices="Note B")
     lines = []
     for index, artifact in enumerate(saved, start=1):
         capture = {**artifact, "preview": "sample preview \u2028" * 156 + "data"}
@@ -277,7 +280,7 @@ def test_unread_shell_handoff_keeps_both_cli_capture_receipts(separator: str, fu
     assert recovered.get("receipts") == saved
     assert recovered["appended_notice"] == notice
     assert recovered["shell_exit_code"] == 1
-    assert not {"reader", "preview", "notices"}.intersection(recovered)
+    assert not {"reader", "preview", "notices", "handoff", "subagent_receipt"}.intersection(recovered)
     assert tool_output_recovery_receipt(f"{stdout}\nExtra stdout.") == "verbatim"
 
 

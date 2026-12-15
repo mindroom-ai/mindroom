@@ -216,7 +216,7 @@ def _cli_capture_batch(stdout: str) -> dict[str, object] | Literal["verbatim"] |
     receipts = []
     for line in lines:
         envelope = _output_envelope(line, allow_literal=False, serialized_outcome=True, cli_line=True)
-        if envelope is None or (receipt := _capture_receipt(envelope, {})) is None:
+        if envelope is None or (receipt := _capture_receipt(envelope)) is None:
             return "verbatim"  # Never publish only part of a possible batch.
         receipts.append(receipt)
     return {"status": "multiple_captures", "receipts": receipts}
@@ -233,8 +233,7 @@ def _receipt_stdout(body: str) -> dict[str, object] | Literal["verbatim"] | None
             envelope = _output_envelope(head, allow_literal=True, serialized_outcome=True)
     if envelope is None:
         return None
-    notes = {key: envelope[key] for key in ("notices", "handoff", "subagent_receipt") if key in envelope}
-    return _capture_receipt(envelope, notes)
+    return _capture_receipt(envelope)
 
 
 def tool_output_recovery_receipt(
@@ -273,7 +272,8 @@ def tool_output_recovery_receipt(
     return receipt
 
 
-def _capture_receipt(envelope: dict[str, object], notes: dict[str, object]) -> dict[str, object] | None:
+def _capture_receipt(envelope: dict[str, object]) -> dict[str, object] | None:
+    notes = {key: envelope[key] for key in ("notices", "handoff", "subagent_receipt") if key in envelope}
     if _saved_output_fields(envelope) is not None:
         keys = ("status", "path", "bytes", "exit_code", "timed_out", "truncated_at_bytes")
         return {**{key: envelope[key] for key in keys if key in envelope}, **notes}
