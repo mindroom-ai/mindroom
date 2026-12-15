@@ -227,9 +227,13 @@ def test_https_hand_off_ignores_a_way_back_a_sibling_host_could_plant(signin: di
     assert hand_off(client, "alice").headers["location"] == "/connections/"
 
 
-def test_signed_out_browser_without_a_chat_sign_in_page_is_told_to_sign_in(signin: dict[str, Any]) -> None:
+@pytest.mark.parametrize("origins", ['["capacitor://localhost"]', '["https://localhost"]'], ids=["bundled", "android"])
+def test_signed_out_browser_without_a_chat_sign_in_page_is_told_to_sign_in(
+    signin: dict[str, Any],
+    origins: str,
+) -> None:
     """With no Chat page to send the browser to, a plain page says sign-in is required."""
-    client = _signed_in_mode(signin, MINDROOM_CONNECTIONS_ALLOWED_ORIGINS='["capacitor://localhost"]')
+    client = _signed_in_mode(signin, MINDROOM_CONNECTIONS_ALLOWED_ORIGINS=origins)
     slug, _ = _publish_static_site(client)
 
     response = client.get(f"/reports/public/{slug}/", follow_redirects=False)

@@ -443,7 +443,8 @@ def test_session_reads_catalog_as_matrix_user(signin: dict[str, Any]) -> None:
             "https://CHAT.example.org:443/private?value=ignored",
             f"{CHAT_ORIGIN}/manage-connections/?intent=signin&server=https%3A%2F%2Fchat.example.org",
         ),
-        ("not an origin", f"{CHAT_ORIGIN}/connections?intent=signin"),
+        ("not an origin", "https://localhost/connections?intent=signin"),
+        ("http://localhost:8765", "https://localhost/connections?intent=signin&server=http%3A%2F%2Flocalhost%3A8765"),
     ],
 )
 def test_signed_out_probe_names_the_first_listed_web_chat(
@@ -454,7 +455,9 @@ def test_signed_out_probe_names_the_first_listed_web_chat(
     """Send visitors to the first listed web Chat with only the canonical portal origin, if available."""
     _serve(
         signin,
-        MINDROOM_CONNECTIONS_ALLOWED_ORIGINS=f'["capacitor://localhost", "{CHAT_ORIGIN}", "https://other-chat.example.org"]',
+        MINDROOM_CONNECTIONS_ALLOWED_ORIGINS=json.dumps(
+            ["capacitor://localhost", "https://localhost", CHAT_ORIGIN, "https://other-chat.example.org"],
+        ),
         MINDROOM_PUBLIC_URL=public_url,
     )
     anonymous = signin["client"].get("/api/connections/session")
@@ -463,7 +466,7 @@ def test_signed_out_probe_names_the_first_listed_web_chat(
     assert "no-store" in anonymous.headers["cache-control"]
 
 
-@pytest.mark.parametrize("origins", [None, "[]", '["capacitor://localhost"]', "not json"])
+@pytest.mark.parametrize("origins", [None, "[]", '["capacitor://localhost"]', '["https://localhost"]', "not json"])
 def test_signed_out_probe_names_no_chat_without_a_listed_web_chat(signin: dict[str, Any], origins: str | None) -> None:
     """Without a listed web Chat, the portal cannot know which Chat signs people in, so it names none."""
     env = {"MINDROOM_CONNECTIONS_ALLOWED_ORIGINS": origins} if origins is not None else {}
@@ -643,23 +646,25 @@ def test_signed_in_non_administrator_opening_the_dashboard_goes_back_to_chat(sig
 
 @pytest.mark.usefixtures("dashboard_dist")
 @pytest.mark.parametrize(
-    ("listed_after_sign_in", "expected"),
+    ("signed_in_from", "listed_after_sign_in", "expected"),
     [
-        (f'["{CHAT_ORIGIN}", "https://other-chat.example.org"]', "https://other-chat.example.org/"),
-        (f'["{CHAT_ORIGIN}"]', f"{CHAT_ORIGIN}/"),
+        ("https://localhost", [CHAT_ORIGIN, "https://localhost"], "https://localhost/"),
+        ("https://other-chat.example.org", ["https://localhost", CHAT_ORIGIN], f"{CHAT_ORIGIN}/"),
+        ("https://other-chat.example.org", ["https://localhost", "https://localhost:444"], "https://localhost:444/"),
     ],
-    ids=["still-listed", "no-longer-listed"],
+    ids=["still-listed", "fallback-web", "fallback-nondefault-port"],
 )
 def test_non_administrator_goes_back_to_the_chat_they_signed_in_from_while_it_is_listed(
     signin: dict[str, Any],
-    listed_after_sign_in: str,
+    signed_in_from: str,
+    listed_after_sign_in: list[str],
     expected: str,
 ) -> None:
-    """The dashboard sends them to the Chat that signed them in, or to the first listed one once that is unlisted."""
-    _serve(signin, MINDROOM_CONNECTIONS_ALLOWED_ORIGINS=f'["{CHAT_ORIGIN}", "https://other-chat.example.org"]')
+    """The dashboard prefers the actual Chat sign-in origin over the automatic browser default."""
+    _serve(signin, MINDROOM_CONNECTIONS_ALLOWED_ORIGINS=json.dumps([CHAT_ORIGIN, signed_in_from]))
     client = signin["client"]
-    assert sign_in(client, "alice", origin="https://other-chat.example.org").status_code == 200
-    _serve(signin, MINDROOM_CONNECTIONS_ALLOWED_ORIGINS=listed_after_sign_in)
+    assert sign_in(client, "alice", origin=signed_in_from).status_code == 200
+    _serve(signin, MINDROOM_CONNECTIONS_ALLOWED_ORIGINS=json.dumps(listed_after_sign_in))
 
     response = client.get("/", headers={"Accept": "text/html"}, follow_redirects=False)
     assert response.status_code == 307

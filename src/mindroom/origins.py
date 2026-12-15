@@ -169,10 +169,15 @@ def connections_client_origin_allowed(paths: RuntimePaths, client_origin: str, s
     return client_origin == _HOSTED_CHAT_ORIGIN or (is_local_origin(server_origin) and is_local_origin(client_origin))
 
 
-def connections_chat_origin(paths: RuntimePaths, signed_in_from: str | None = None) -> str | None:
-    """Return a web MindRoom Chat origin the operator lists for Connections, or `None` without one.
+def connections_chat_origin(
+    paths: RuntimePaths,
+    server_origin: str | None,
+    *,
+    signed_in_from: str | None = None,
+) -> str | None:
+    """Return the listed origin that signed this browser in, or the default web Chat destination.
 
-    That is `signed_in_from` while the list still names it, else the first listed one.
+    On a known nonlocal deployment, Android's WebView origin is not an automatic browser destination.
     """
     web_origins = [
         origin
@@ -181,15 +186,16 @@ def connections_chat_origin(paths: RuntimePaths, signed_in_from: str | None = No
     ]
     if signed_in_from in web_origins:
         return signed_in_from
-    return web_origins[0] if web_origins else None
+    remote = server_origin is not None and not is_local_origin(server_origin)
+    return next((origin for origin in web_origins if not (remote and origin == "https://localhost")), None)
 
 
 def connections_sign_in_page(paths: RuntimePaths, request_base_url: str) -> str | None:
-    """Return the first listed web Chat's sign-in page with a portal origin hint, or `None` without a web Chat."""
-    chat_origin = connections_chat_origin(paths)
+    """Return the default web Chat sign-in page with a portal origin hint, or `None` without a destination."""
+    server_origin = deployment_origin(paths.env_value("MINDROOM_PUBLIC_URL"), request_base_url)
+    chat_origin = connections_chat_origin(paths, server_origin)
     if chat_origin is None:
         return None
-    server_origin = deployment_origin(paths.env_value("MINDROOM_PUBLIC_URL"), request_base_url)
     # On a shared origin, the proxy sends /connections to the standalone portal, not to Chat.
     page = "/manage-connections/" if server_origin == chat_origin else "/connections"
     query = {"intent": "signin"}

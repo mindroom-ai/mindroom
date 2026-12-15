@@ -1005,8 +1005,10 @@ def non_administrator_chat_redirect(request: Request) -> RedirectResponse | None
     if session is None:
         return None
     snapshot = config_lifecycle.bind_current_request_snapshot(request)
-    chat_origin = connections_chat_origin(snapshot.runtime_paths, session.chat_origin)
-    owner = snapshot.runtime_paths.env_value("MINDROOM_OWNER_USER_ID")
+    paths = snapshot.runtime_paths
+    server_origin = deployment_origin(paths.env_value("MINDROOM_PUBLIC_URL"), str(request.base_url))
+    chat_origin = connections_chat_origin(paths, server_origin, signed_in_from=session.chat_origin)
+    owner = paths.env_value("MINDROOM_OWNER_USER_ID")
     if chat_origin is None or session.matrix_user_id == owner or is_administrator(session.matrix_user_id, snapshot):
         return None
     return RedirectResponse(f"{chat_origin}/")
