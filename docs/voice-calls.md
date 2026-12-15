@@ -142,6 +142,9 @@ models:
     provider: anthropic
     id: claude-opus-5-5
 
+router:
+  model: chat
+
 agents:
   assistant:
     display_name: Assistant
@@ -177,6 +180,9 @@ models:
   call_fast:
     provider: anthropic
     id: claude-haiku-5-5
+
+router:
+  model: chat
 
 agents:
   assistant:

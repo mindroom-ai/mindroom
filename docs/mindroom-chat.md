@@ -20,6 +20,9 @@ The **Threads** view lists threads across rooms under **Mine**, **Following**, a
 The **Activity** bell shows mentions, replies, and items waiting on you.
 Press `Cmd+\` (`Ctrl+\` on Linux and Windows) to show or hide the room list sidebar.
 
+Choose **Archive Room** from the room menu to hide a room from your list without leaving it.
+In **Settings → Archived Rooms**, select the room name to open it or choose **Restore Room** to bring it back to the list.
+
 Inside a room, the header's **Compact view** toggle switches between **Compact** (thread cards with status, tag, and people filters) and **Threads** (room roots in timeline order with thread chips); room-level **Jump to Time** opens a flat **Classic** timeline (inside an open thread it jumps within that thread), from which **Compact view** returns to **Compact**.
 Rooms and direct messages with an agent open in **Compact** by default (or **Threads** when the room's agents answer in the main timeline), rooms without agents default to **Threads**, and human-only direct messages stay in **Threads** with no view switcher.
 Selecting a thread opens its dedicated thread view; press `Option+Right` (`Alt+Right` on Linux and Windows) to enter the focused thread and `Option+Left` (`Alt+Left`) to return to the room view.

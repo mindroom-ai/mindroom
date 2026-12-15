@@ -136,7 +136,7 @@ Without a usable icon, Connections picks one matching the server's name, or a pl
 | `summary` | string | `null` | Short capability summary for the dashboard and catalog |
 | `icon` | string | `null` | Dashboard and Connections icon name |
 | `description` | string | `null` | What the server offers, added to the OAuth bridge tool descriptions the model sees; requires `auth` |
-| `required` | bool | `false` | Keep dependent agents and teams from starting while the server is unavailable |
+| `required` | bool | `false` | Keep dependent agents and teams from starting while a server without OAuth is unavailable |
 | `startup_timeout_seconds` | float | `20.0` | Time allowed to connect, initialize, and list tools; must be greater than 0 |
 | `call_timeout_seconds` | float | `300.0` | Default timeout per tool call; must be greater than 0 |
 | `close_timeout_seconds` | float | `5.0` | Maximum wait for session teardown, including cleanup after failed startup; must be finite and greater than 0 |
@@ -383,11 +383,12 @@ See the [MemPalace CLI reference](https://mempalaceofficial.com/reference/cli) f
 
 ## Failures and Catalog Changes
 
-MindRoom connects to MCP servers at startup and whenever `config.yaml` changes, and logs a warning for each server that fails to start, initialize, or list valid tools.
-By default a failed server does not block anything: agents and teams that use it start without its tools.
-MindRoom keeps retrying a failed server without OAuth in the background and restarts the affected agents and teams once it recovers.
-An OAuth-backed server is retried on its next tool call.
-Set `required: true` to keep dependent agents and teams from starting until the server is available.
+MindRoom connects to enabled servers without OAuth as needed at startup and on config reload, and logs a warning when one fails to start, initialize, or list valid tools.
+Agents and teams start without a failed server's tools unless you set `required: true`.
+MindRoom keeps retrying in the background and restarts affected agents and teams once the server recovers.
+
+OAuth-backed servers are registered at startup and on reload, but MindRoom opens the scoped connection on demand for a connection status check, tool list, or tool call.
+Check the connection from the scope that will use it rather than relying on startup logs.
 
 Errors that the MCP server reports for a tool call return to the agent as tool errors and are not retried.
 A tool call timeout does not close a live connection or stop other tool calls.

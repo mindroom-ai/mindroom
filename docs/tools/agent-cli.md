@@ -248,6 +248,18 @@ Such an agent is already fully trusted, as described in [the security posture](.
 ### Shell in a worker
 
 When the agent's shell runs in a worker, Bash runs in that same worker, which must use an image from the same MindRoom release.
+Worker shells also provide `apply_patch`, a separate command from `mindroom-agent` that accepts one Codex-format patch argument or reads the patch from standard input.
+Use the `*** Begin Patch` and `*** End Patch` format below, not a unified diff.
+
+```bash
+apply_patch <<'PATCH'
+*** Begin Patch
+*** Add File: notes.txt
++Remember to update the examples.
+*** End Patch
+PATCH
+```
+
 Worker shells can reach MindRoom's API, so the API must be locked down:
 
 - Set `MINDROOM_API_KEY`; `mindroom run` adds a generated key to `.env` when Docker or Kubernetes workers are configured and the dashboard has no credential, while an explicitly empty `MINDROOM_API_KEY=` in `.env` keeps open access and leaves minimal mode unavailable.

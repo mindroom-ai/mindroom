@@ -2,7 +2,8 @@
 
 Hooks are async functions in a [plugin](https://docs.mindroom.chat/plugins/) that run when MindRoom events happen.
 Use them to add context to prompts, rewrite or suppress replies, allow or decline tool calls, set the environment of the shell commands a tool call runs, rewrite, send back, or block a message an agent sends to a contact, and react to messages, reactions, schedules, room membership, sessions, compaction, startup, shutdown, and config reloads.
-Each hook has a timeout, and a failing hook is logged without crashing the bot.
+Each hook has a timeout, and MindRoom logs hook failures without stopping the bot unless a required `agent:started` hook is involved.
+If that hook fails or times out, the affected bot does not start.
 The [Plugins](https://docs.mindroom.chat/plugins/) page covers manifests, `plugins:` entries, installation, and hot reload.
 
 ## Quick start

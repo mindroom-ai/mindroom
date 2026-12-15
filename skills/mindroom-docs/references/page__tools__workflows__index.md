@@ -741,7 +741,7 @@ One script process runs for at most 30 days; a run with working time left then c
 
 A saved workflow is a Python file at `workflows/<name>.py` in the agent's workspace, where `<name>` matches `[a-z0-9][a-z0-9_-]{0,63}`.
 Its description is the first non-empty line of its module docstring, and an optional top-level literal `ARGS = {"base": "Branch to compare against"}` documents its arguments.
-`workflow_read(action="list")` and the `!workflows` command read both with Python's `ast` module and never import or execute the file.
+Listing a saved workflow does not run it.
 
 - `workflow_write(action="save", run_id=..., name=..., description=None)` writes an owned run's script to `workflows/<name>.py` through a confined, atomic, no-clobber write.
   If the script has no module docstring, MindRoom adds one from the explicit `description` or, when omitted, the run's description.
@@ -752,7 +752,8 @@ Its description is the first non-empty line of its module docstring, and an opti
   To pick up an edit, name the `run(name)` group's node ID in `workflow_write(action="resume", ..., rerun=["n4"])`.
   This refreshes the targeted group's source without changing the source pinned by other groups that call the same workflow. Rerunning an upstream or inner call does not refresh the group's source.
   `run(name, args)` is an inline call inside the current run and adds no delegation depth.
-- `!workflows` (or `/workflows`) lists the caller's recent workflow runs in the current conversation and the saved workflows of workflow-enabled agents in the room.
+- `!workflows` (or `/workflows`) lists your recent runs in this conversation and saved workflows from workflow-enabled agents you can address in the room.
+  If the runtime cannot run workflows, it replies `Workflows are not running here.`
 - Saved workflows are workspace code, like skills: anyone who can make that agent write workspace files can create or edit them, and agents that share a workspace share its `workflows/` directory.
   MindRoom writes no run results into the workspace; stored run records and reports stay in MindRoom's workflow store behind the per-requester owner check.
 

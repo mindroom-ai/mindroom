@@ -144,6 +144,7 @@ The API accepts but ignores these OpenAI parameters, because the agent's configu
 ## Streaming and tool output
 
 `stream: true` returns standard OpenAI Server-Sent Events: a role chunk, content chunks, a finish chunk, and `[DONE]`.
+See [Errors](#errors) for how failures are reported after the stream starts.
 Tool calls appear inline in the content as `<tool id="N" state="start|done">...</tool>` text, not as native OpenAI `tool_calls`.
 Streaming responses always include this tool-call text, even when the agent sets `show_tool_calls: false`; non-streaming responses carry only the answer text.
 
@@ -188,7 +189,9 @@ Unmapped keys and unauthenticated callers can use every available model but cann
 
 ## Errors
 
-Errors use the OpenAI error format with an HTTP status, message, and `code`.
+Errors reported before streaming starts, or returned for non-streaming requests, use the OpenAI error format with an HTTP status, message, and `code`.
+Once a stream has started, a handled agent or team failure arrives as answer text, not an HTTP error.
+A final `finish_reason: stop` and `[DONE]` mark the end of the stream, not proof that the run succeeded.
 
 | Status | Message or code | Fix |
 |---|---|---|

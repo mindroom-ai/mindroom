@@ -642,6 +642,9 @@ models:
       chars_per_second: 80
       tool_call_probability: 0.2
 
+router:
+  model: synthetic
+
 agents:
   load_test:
     display_name: Load Test
@@ -652,7 +655,7 @@ agents:
 ```
 
 Tag `@load_test` in Lobby to receive a streamed synthetic reply.
-Set `tool_call_probability` to `1` to call the shell tool on every turn or `0` to disable tool calls.
+To exercise the shell tool, run the test agent in a [worker](../deployment/sandbox-proxy.md) and set `tool_call_probability` to `1` for a tool call every turn or `0` for none.
 Set `chars_per_second` to `0` to stream without pacing delays for maximum throughput.
 Changing `seed` changes the response length, split point, and tool-call choice, which stay the same for a given conversation history.
 
