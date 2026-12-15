@@ -109,6 +109,19 @@ _MAX_FIRINGS_PER_DRAIN = 50
 _MAX_OBSERVED_STATE_EVENTS = 2048
 _STORE_PERSIST_ERRORS = (ReactiveTriggerStoreError, sqlite3.Error)
 
+# Retry only known infrastructure failures; all other outcomes continue to fail closed.
+_RETRYABLE_TRIAGE_FAILURES = frozenset(
+    {
+        "capacity_exhausted",
+        "http_error",  # The judgment client groups non-rate-limit HTTP status errors here.
+        "provider_error",
+        "rate_limited",
+        "timeout",
+        "transport_error",
+        "triage_error",
+    },
+)
+
 _MessageDecision = Literal["allow", "skip", "hold"]
 
 
@@ -368,9 +381,10 @@ class ReactiveTriggerService:
         for retry in retries:
             retry.cancel()
         tasks_to_await = [*retries, *([reconcile_task] if reconcile_task is not None else [])]
+        # Cancel the drainer before waiting on other tasks, including on config reload.
+        await self._loop.stop()
         if tasks_to_await:
             await asyncio.gather(*tasks_to_await, return_exceptions=True)
-        await self._loop.stop()
         await self.stop_script_checks()
         self._restored_rooms.clear()
         self._refetch_waits.clear()
@@ -1714,8 +1728,15 @@ class ReactiveTriggerService:
                     config=config,
                     runtime_paths=self.runtime_paths,
                 )
+            # Cancellation propagates from triage, but shutdown can begin before the loop is cancelled.
+            if self._process_shutting_down:
+                return False, None
             if not outcome.act:
-                await self._run_store_update_safe(store.mark_triaged_no, firing.id, outcome.failure or outcome.reason)
+                failure = outcome.failure
+                if failure is not None and failure in _RETRYABLE_TRIAGE_FAILURES:
+                    await run_coroutine_until_complete(self._record_pending_retry(firing, rule, config, failure))
+                else:
+                    await self._run_store_update_safe(store.mark_triaged_no, firing.id, failure or outcome.reason)
                 return False, None
             triage_reason = outcome.reason
             config = self.config_provider()

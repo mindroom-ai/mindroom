@@ -1646,7 +1646,7 @@ class ReactiveTriggerStore:
         now: float | None = None,
         max_attempts: int = 5,
     ) -> RetryResult:
-        """Back off a pending firing on transient pre-triage unavailability without consuming once=True."""
+        """Back off a pending firing before claim without consuming once=True or rate limits."""
         return self._retry_firing(
             firing_id,
             error,
