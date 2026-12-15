@@ -9,16 +9,17 @@ It is on by default, and users open it from MindRoom Chat.
 
 ## Open It From MindRoom Chat
 
-In MindRoom Chat, the user opens **Connections** in Settings, General, which opens `/connections/` in a new window and signs them in with the account Chat is signed in to.
-Visiting `/connections` on MindRoom Chat's own address, such as `https://chat.example.org/connections`, does the same without the button when Chat finds exactly one MindRoom server: Chat signs the browser in and opens the portal in that tab.
-An HTTPS Chat with an HTTP server, such as `http://localhost:8765`, shows the button there instead, because browsers send that cross-site post without its origin.
+In MindRoom Chat in your browser, go to **Settings → Agents & servers** and select **Open Connections** on the **Connected accounts** tile under **Connections & computers**.
+This opens the backend's `/connections/` portal in a separate window and signs you in with your Chat account.
+The `/connections/` page on Chat's web address, such as `https://chat.example.org/connections/`, signs you in and opens the backend portal in the same tab when Chat has exactly one MindRoom server and can hand off sign-in to it.
+It shows the **Connected accounts** tile instead if Chat has no server or several servers, cannot get a sign-in token, or uses HTTPS with an HTTP server such as `http://localhost:8765` (the browser omits the Chat origin from the cross-site post).
 On a homeserver that binds tokens to one deployment (MindRoom's Tuwunel fork with `mindroom_openid_audience` on, see [Token Binding](#token-binding)), MindRoom needs no settings for this when Chat opens it at `http://localhost:<MINDROOM_PORT>`, such as MindRoom on the user's own machine beside MindRoom's hosted Chat at `https://chat.mindroom.chat`, or a Docker stack opened on the machine it runs on.
 For any other address, such as a public one or a LAN address like `http://192.168.1.10:8765`, set `MINDROOM_PUBLIC_URL` to the origin Chat opens, so the homeserver accepts the tokens and OAuth callbacks come back to MindRoom.
 On a homeserver that does not bind tokens, list the Chat origins in `MINDROOM_CONNECTIONS_ALLOWED_ORIGINS`, which accepts the replay risk described under [Token Binding](#token-binding).
-Chat opens the backend set as its Computers backend: each user's Computers URL in Settings, General, or the deployment key `mindroom.computers.apiUrl` in Chat's `config.json`.
+Chat opens the backend configured for Computers: the user's **Computer service URL** under **Settings → Agents & servers → Advanced → Computers**, or the deployment key `mindroom.computers.apiUrl` in Chat's `config.json`.
 When neither is set, as in hosted MindRoom Chat, Chat on a homeserver that binds tokens opens the backend that the MindRoom agents in the user's rooms publish, the origin of `MINDROOM_PUBLIC_URL` or `http://localhost:<MINDROOM_PORT>`, with one button per backend when it finds several.
-On other homeservers, users enter their backend's URL under Computers before the card works.
-The native apps do not show the Connections card in Settings; the iOS app opens agents' connect and reset links signed in, as described under [From The iOS App](#from-the-ios-app), and the Android app opens them like a link opened outside Chat.
+On other homeservers, set a **Computer service URL** if the deployment did not configure one.
+Current MindRoom Chat native apps do not show the **Connected accounts** tile in Settings and open agents' connect and reset links directly, without signing in to the portal through Chat.
 
 Sign-in works as follows:
 
@@ -26,19 +27,19 @@ Sign-in works as follows:
    It ignores any session the browser still holds, so the account signed in to Chat replaces another account's session in the same browser.
 2. MindRoom accepts only users of its configured homeserver, and only from the Chat origins it allows (see `MINDROOM_CONNECTIONS_ALLOWED_ORIGINS` below).
 
-An agent's connect and reset links, which it posts when a tool needs an account, open the same way: MindRoom Chat opens `/connections/?next=<link>` for a link to its Computers backend, and after its sign-in attempt the portal opens the link, which accepts the session of the requester it was made for; if sign-in failed, the link behaves as if opened directly.
+In MindRoom Chat on the web, an agent's personal connect and reset links, which it posts when a tool needs an account, open the same way: Chat opens `/connections/?next=<link>` for a link to its Computers backend, and after its sign-in attempt the portal opens the link, which accepts the session of the requester it was made for; if sign-in failed, the link behaves as if opened directly.
 The portal opens only `/api/oauth/<provider>/authorize` and `/api/oauth/<provider>/reset` links on its own origin.
 Opened outside Chat, a link works in a browser that still holds that requester's session, and otherwise asks for the dashboard login.
 
 When the window that opened the portal does not answer within five seconds, such as a page that only linked to it, the portal does not trust the browser's existing session, which may belong to another account than Chat's: it goes to Chat's sign-in page described below, and without one shows its message, which a later answer from Chat still replaces with the signed-in portal.
 When the portal is opened directly rather than from Chat, or reloaded after the Chat tab that opened it closed, it uses the existing session or a [trusted upstream](deployment/trusted-upstream-auth.md) identity.
 Without a session or upstream identity, it sends the browser to `/connections` on the first web origin in `MINDROOM_CONNECTIONS_ALLOWED_ORIGINS`, so list the Chat origin people use first: Chat keeps its login per origin.
-When that Chat has this backend as its only backend, it signs the user in there and opens the portal again; a browser that comes back still signed out gets a link to that page instead, and without such an origin the portal asks the user to open Connections from Chat.
+When that Chat has this backend as its only server and supports same-tab sign-in, it signs the user in and opens the portal again; a browser that comes back still signed out gets a link to that page instead, and without such an origin the portal gives directions for opening Connections from Chat in a browser.
 If two Connections tabs, on any of its pages, are signed in as different accounts, the older tab refuses further requests and asks the user to reload.
 
 ## From The iOS App
 
-MindRoom Chat's iOS app opens an agent's connect or reset link signed in as the Chat user, through two system sign-in sheets one after the other.
+When an iOS client implements the native Connections handoff, opening an agent's connect or reset link signs the browser in as the Chat user through two system sign-in sheets, one after the other.
 Each sheet shows the system's "wants to use ... to Sign In" prompt.
 The first closes by itself, and the second opens the link and continues to the provider's pages; after the provider's success page the user closes it.
 It needs a homeserver that binds tokens (`io.mindroom.openid_audience`, see [Token Binding](#token-binding)), and `MINDROOM_CONNECTIONS_ALLOWED_ORIGINS` needs no entry for the app, because no browser origin vouches for its calls.
@@ -69,7 +70,7 @@ Over plain HTTP, sign-in comes back to the report only when Chat and MindRoom sh
 A configured allowlist replaces both defaults.
 Its entries are HTTPS origins, HTTP origins on a local address, or `capacitor://localhost`, without a path or wildcard, and one invalid entry disables the whole list.
 A local address is `localhost`, a loopback address, or a private address in `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, or `fc00::/7`, such as `http://192.168.1.10:8080`; DNS names need HTTPS even when they resolve to a private address.
-Sign-in, connect, and disconnect requests must come from MindRoom's own origin, `MINDROOM_PUBLIC_URL` when set and otherwise the address the request was sent to, so Chat's Computers URL must be that origin.
+Sign-in, connect, and disconnect requests must come from MindRoom's own origin, `MINDROOM_PUBLIC_URL` when set and otherwise the address the request was sent to, so Chat's **Computer service URL** must be that origin.
 Over plain HTTP, OAuth providers decide which redirect addresses they accept; Google, for example, accepts plain HTTP only for `localhost`.
 
 ## What The Portal Shows
@@ -106,6 +107,18 @@ In **Connections → Model accounts**, select **Connect Codex**, copy the one-ti
 If OpenAI asks you to enable device-code authorization in your ChatGPT security settings, enable it and try again.
 Leave Connections open until it shows **Connected**; future replies use your Codex login when they select a listed model.
 **Reconnect** keeps your existing sign-in until a new one succeeds, and **Disconnect** removes it from MindRoom.
+If your operator configured [named Codex connections](configuration/models.md#separate-work-and-personal-codex-sign-ins), sign in to each row with the intended ChatGPT account, then choose one of that row's listed models when you want to use it.
+**Cancel**, **Reconnect**, and **Disconnect** affect only that row; if a model is removed, you can still disconnect its saved sign-in.
+Select **Show usage** to load usage for all configured rows. It does not load automatically on a visit or sign-in.
+Each configured row then shows reported tokens for that connection over the last seven days, from currently configured agents and other visible sessions.
+Removing an agent can lower this total even if its sessions are still on disk.
+If any usage snapshots could not be read, the row warns that the displayed total may be incomplete.
+Unreadable snapshots do not necessarily mean tokens are missing from that total.
+This is not an estimate of your subscription allowance; older untracked requests and API fallbacks are not included.
+The row also shows the last reported allowance usage for the current sign-in, but only for windows whose Codex-reported reset time is still in the future.
+The last reported time refers to the allowance reading as a whole, not the reset of any individual window.
+Connections never contacts Codex to refresh those limits. After completing or canceling sign-in or disconnecting, select **Show usage** again.
+
 If your login is missing or no longer works, eligible replies use the configured fallback and MindRoom posts a one-time notice; without a fallback, sign in and retry the reply.
 Background system tasks without a requester identity, such as routing and thread summaries, use the configured fallback model instead of a personal Codex sign-in.
 Enabling or rotating `MINDROOM_CREDENTIALS_ENCRYPTION_KEY` requires users with previously saved personal Codex logins to reconnect.
@@ -156,7 +169,7 @@ Portal assets are served under `/connections/assets/`, so root `/assets/` can ke
 
 | Status and message | Fix |
 | --- | --- |
-| `401 Connections sign-in required` | Open Connections from MindRoom Chat, or enable trusted upstream auth |
+| `401 Connections sign-in required` | [Open Connections from MindRoom Chat in your browser](#open-it-from-mindroom-chat), or enable trusted upstream auth |
 | `403 Connections require a verified Matrix identity` | Configure a trusted upstream Matrix claim or email-to-Matrix template |
 | `401 Invalid sign-in request` | The sign-in body was malformed, such as an incomplete OpenID token from Chat; open Connections from MindRoom Chat again, and update MindRoom Chat and MindRoom if it keeps failing |
 | `403 Connections sign-in from MindRoom Chat needs a homeserver that binds tokens, or MINDROOM_CONNECTIONS_ALLOWED_ORIGINS` | Turn on token binding on the homeserver (`mindroom_openid_audience` on MindRoom's Tuwunel fork), and set `MINDROOM_PUBLIC_URL` to the origin Chat opens unless that is `http://localhost:<MINDROOM_PORT>`, or list the Chat origin in `MINDROOM_CONNECTIONS_ALLOWED_ORIGINS` to accept the replay risk described under [Token Binding](#token-binding) |

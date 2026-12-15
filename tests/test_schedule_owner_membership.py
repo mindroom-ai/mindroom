@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import uuid
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal
@@ -29,6 +28,7 @@ from mindroom.scheduling import tasks as scheduling
 from mindroom.scheduling.errors import SchedulingError
 from mindroom.scheduling.executor import ScheduledWorkflowOutcome
 from mindroom.scheduling.recurring_schedule import RecurringOccurrence, _RecurringCheckpoint
+from mindroom.scheduling.slots import schedule_address
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import ToolRuntimeContext
 from tests.identity_helpers import persist_entity_accounts
@@ -55,9 +55,8 @@ if TYPE_CHECKING:
 
 
 _SCHEDULE_WRITER = "@router:server"
-# Eight characters, because `schedule_task` takes the first 8 characters of a uuid,
-# so the fake room and the `uuid4` patch agree.
 _TASK_ID = "owner123"
+_SLOT_ID = "s1_abc_defghijklmno_ABC_DEFGHIJKLMNO"
 
 
 @pytest.fixture
@@ -73,6 +72,7 @@ def _owner_schedule(
     created_by: str | None = "@alice:server",
     writer: str = _SCHEDULE_WRITER,
     pre_approved_call: bool = False,
+    task_id: str = _TASK_ID,
 ) -> tuple[AsyncMock, scheduling.ScheduledWorkflow, dict[str, Any]]:
     workflow = scheduling.ScheduledWorkflow(
         schedule_type=schedule_type,
@@ -84,8 +84,9 @@ def _owner_schedule(
         created_by=created_by,
         pre_approved_call=pre_approved_call,
     )
+    address = schedule_address(task_id)
     state: dict[str, Any] = {
-        "task_id": _TASK_ID,
+        "task_id": task_id,
         "workflow": workflow.model_dump_json(),
         "status": "pending",
         "created_at": "2026-09-01T00:00:00+00:00",
@@ -105,13 +106,14 @@ def _owner_schedule(
                 return membership
             content = membership
         else:
-            assert event_type == "com.mindroom.scheduled.task"
-            assert state_key == _TASK_ID
+            assert (event_type, state_key) == address
+            if not state:
+                return nio.RoomGetStateEventError("missing", "M_NOT_FOUND")
             content = state.copy()
         return nio.RoomGetStateEventResponse(content, event_type, state_key, room_id)
 
     async def write_state(room_id: str, event_type: str, state_key: str, content: dict[str, Any]) -> object:
-        assert (room_id, event_type, state_key) == ("!test:server", "com.mindroom.scheduled.task", _TASK_ID)
+        assert (room_id, event_type, state_key) == ("!test:server", *address)
         state.clear()
         state.update(content)
         return nio.RoomPutStateResponse("$state", room_id)
@@ -767,7 +769,9 @@ async def test_running_schedule_stops_after_live_human_alias_revocation(  # noqa
         [{"membership": "leave"}],
         schedule_type=schedule_type,
         writer=_ALIAS_SCHEDULE_WRITER,
+        task_id=_SLOT_ID,
     )
+    state.clear()
     client.user_id = _ALIAS_SCHEDULE_WRITER
     config, runtime_paths = _alias_schedule_config(tmp_path)
     config.agents["helper"].rooms = ["!test:server"]
@@ -802,7 +806,7 @@ async def test_running_schedule_stops_after_live_human_alias_revocation(  # noqa
         raise asyncio.CancelledError
 
     monkeypatch.setattr(scheduling_executor, "execute_scheduled_workflow", deliver)
-    monkeypatch.setattr(uuid, "uuid4", lambda: _TASK_ID)
+    monkeypatch.setattr(scheduling, "new_slot_task_id", lambda: _SLOT_ID)
     journal = EventJournalStore.open_sqlite(tmp_path / "schedule-journal.sqlite3")
     principal = journal.principal("@router:server")
     reader = ConversationReader(
@@ -834,8 +838,8 @@ async def test_running_schedule_stops_after_live_human_alias_revocation(  # noqa
             new_thread=False,
             **timing_kwargs,
         )
-        assert f"**Task ID:** `{_TASK_ID}`" in response, response
-        _runner, task = orchestrator.scheduled_tasks._runners[_TASK_ID]
+        assert f"**Task ID:** `{_SLOT_ID}`" in response, response
+        _runner, task = orchestrator.scheduled_tasks._runners[_SLOT_ID]
         await asyncio.wait_for(alias_lookup_started.wait(), timeout=2)
 
         updated_config = config.model_copy(deep=True)

@@ -190,15 +190,16 @@ async def raw_room_messages_page(
     room_id: str,
     *,
     start: str | None,
+    event_types: Sequence[str] = (*ROOM_HISTORY_MESSAGE_TYPES, *POLL_START_EVENT_TYPES),
 ) -> _RawRoomMessagesResponse:
-    """Fetch one backward history page without automatic Megolm decryption."""
+    """Fetch one backward, type-filtered history page without automatic Megolm decryption."""
     method, path = nio.Api.room_messages(
         client.access_token,
         room_id,
         start=start,
         limit=100,
         direction=nio.MessageDirection.back,
-        message_filter={"types": [*ROOM_HISTORY_MESSAGE_TYPES, *POLL_START_EVENT_TYPES]},
+        message_filter={"types": list(event_types)},
     )
     return await _send_thread_page(client, _RawRoomMessagesResponse, method, path, room_id)
 

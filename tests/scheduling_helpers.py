@@ -14,10 +14,11 @@ from mindroom.constants import ROUTER_AGENT_NAME, resolve_runtime_paths
 from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.matrix.identity import MatrixID, managed_account_key
 from mindroom.matrix.state import MatrixState
-from mindroom.matrix_content_keys import SCHEDULED_TASK_EVENT_TYPE
+from mindroom.matrix_content_keys import SCHEDULED_SLOT_EVENT_TYPE
 from mindroom.scheduling import runtime as scheduling_runtime
 from mindroom.scheduling.recurring_schedule import complete_recurring_occurrence
 from mindroom.scheduling.runtime import ScheduledTaskRuntime, _TaskRunner
+from mindroom.scheduling.slots import schedule_address
 from tests.matrix_state_helpers import save_matrix_state
 
 if TYPE_CHECKING:
@@ -67,9 +68,10 @@ def scheduled_task_state_event(
     sender: str = SCHEDULE_WRITER_ID,
 ) -> dict[str, Any]:
     """Return one scheduled-task state event as full room-state reads report it."""
+    event_type, state_key = schedule_address(task_id)
     return {
-        "type": SCHEDULED_TASK_EVENT_TYPE,
-        "state_key": task_id,
+        "type": event_type,
+        "state_key": state_key,
         "content": content,
         "sender": sender,
         "event_id": f"$state_{task_id}",
@@ -111,11 +113,13 @@ def serve_room_schedule_state(
 ) -> None:
     """Answer the room-state snapshot and each task's own state read from the same events, as a homeserver would."""
     serve_full_room_state(client, room_id, events)
-    tasks = {event["state_key"]: event["content"] for event in events if event["type"] == SCHEDULED_TASK_EVENT_TYPE}
+    tasks = {(event["type"], event["state_key"]): event["content"] for event in events}
 
     async def get_state_event(room_id: str, event_type: str, state_key: str = "") -> object:
-        assert event_type == SCHEDULED_TASK_EVENT_TYPE
-        return nio.RoomGetStateEventResponse(dict(tasks[state_key]), event_type, state_key, room_id)
+        content = tasks.get((event_type, state_key))
+        if content is None:
+            return nio.RoomGetStateEventError("missing", "M_NOT_FOUND")
+        return nio.RoomGetStateEventResponse(dict(content), event_type, state_key, room_id)
 
     client.room_get_state_event = AsyncMock(side_effect=get_state_event)
     serve_task_state_events(client, sender=sender)
@@ -126,7 +130,7 @@ def serve_stored_task(client: Any, room_id: str, task_id: str, content: dict[str
     client.room_get_state_event = AsyncMock(
         return_value=nio.RoomGetStateEventError(message="not found", status_code="M_NOT_FOUND")
         if content is None
-        else nio.RoomGetStateEventResponse(content, SCHEDULED_TASK_EVENT_TYPE, task_id, room_id),
+        else nio.RoomGetStateEventResponse(content, *schedule_address(task_id), room_id),
     )
     serve_task_state_events(client)
 
@@ -170,10 +174,23 @@ def serve_task_state_events(
             return response
         writer = sender if isinstance(sender, str) else sender(state_key)
         event = scheduled_task_state_event(state_key, response.content, room_id=room_id, sender=writer)
+        event.update(type=event_type, state_key=state_key)
         return nio.RoomGetStateEventResponse(event, event_type, state_key, room_id)
 
     client._send = AsyncMock(side_effect=send)
     return client._send
+
+
+def serve_empty_schedule_slots(client: AsyncMock) -> None:
+    """Report candidate slots unoccupied without changing the mock's other room reads."""
+    fallback = client._send
+
+    async def send(response_class: type, method: str, path: str, *args: object, **kwargs: object) -> object:
+        if method == "GET" and f"/state/{SCHEDULED_SLOT_EVENT_TYPE}/" in path:
+            return nio.RoomGetStateEventError("missing", "M_NOT_FOUND")
+        return await fallback(response_class, method, path, *args, **kwargs)
+
+    client._send = AsyncMock(side_effect=send)
 
 
 def scheduling_bot(

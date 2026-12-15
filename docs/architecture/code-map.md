@@ -427,6 +427,8 @@ Matrix sync callback
 | `oauth/atlassian_sites.py` | Atlassian Cloud site discovery, destination selection, and OAuth access checks |
 | `tool_system/atlassian_connections.py` | Additional Atlassian Cloud connection providers and prefixed tool registration |
 | `scheduling/tasks.py` | Cron and natural-language task scheduling |
+| `scheduling/slots.py` | Generation-qualified schedule IDs and their physical Matrix room-state addresses |
+| `scheduling/history.py` | Retained Matrix schedule settlements for the opt-in dashboard history list |
 | `scheduling/runtime.py` | The one owner of scheduled-task runners and of when each runner may use its task's owner bot |
 | `scheduling/recurring_schedule.py` | Durable checkpoints for recurring task timers and their pending Matrix trigger |
 | `scheduling/ownership.py` | Which agent or team takes over a stored scheduled task the router owned, read from the room's full state |

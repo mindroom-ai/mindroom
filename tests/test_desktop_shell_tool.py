@@ -127,6 +127,20 @@ def _shell_reply(
     return DesktopResponse(request_id=request_id, session_id=session_id, ok=True, result=base)
 
 
+def _status_reply(
+    cmd: DesktopCommand,
+    state: str,
+    response: DesktopResponse | None = None,
+    *,
+    error: str | None = None,
+) -> DesktopResponse:
+    request_id = str(cmd.parameters["request_id"])
+    result: dict[str, object] = {"state": state, "request_id": request_id}
+    if response is not None:
+        result["response"] = replace(response, request_id=request_id, session_id=cmd.session_id).to_content()
+    return DesktopResponse(cmd.request_id, cmd.session_id, error is None, result=result, error=error)
+
+
 def _media(data: bytes, *, url: str = "mxc://example.org/out") -> EncryptedDesktopMedia:
     return EncryptedDesktopMedia(
         url=url,
@@ -595,20 +609,30 @@ async def test_mindroom_output_path_success_failure_timeout_and_truncation(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lost_optional_action", [None, "kill_shell", "check_shell"], ids=["normal", "stop", "confirm"])
 async def test_timeout_escalates_from_sigterm_to_sigkill_and_drains_final_output(
     monkeypatch: pytest.MonkeyPatch,
+    lost_optional_action: str | None,
 ) -> None:
     """If a timed-out command ignores SIGTERM during grace, run_desktop_shell sends force=True and drains."""
     _fast_timers(monkeypatch)
-    killed_force = False
+    term_sent = killed_force = False
+    lost_request_id = None
 
     def handler(_t: object, cmd: DesktopCommand, _to: float) -> DesktopResponse:
-        nonlocal killed_force
+        nonlocal term_sent, killed_force, lost_request_id
         if cmd.action == "run_shell":
             return _shell_reply(state="running", handle="shell:stubborn", exit_code=None, output="started\n")
+        if cmd.action == "request_status":
+            return _status_reply(cmd, "not_found")
         if cmd.action == "kill_shell":
-            if cmd.parameters.get("force"):
-                killed_force = True
+            term_sent = True
+            killed_force = bool(cmd.parameters.get("force"))
+        if cmd.action == lost_optional_action and term_sent and not killed_force:
+            lost_request_id = cmd.request_id
+            msg = "Optional timeout reply lost"
+            raise DesktopRequestError(msg, request_id=cmd.request_id)
+        if cmd.action == "kill_shell":
             return DesktopResponse(
                 cmd.request_id,
                 cmd.session_id,
@@ -645,6 +669,12 @@ async def test_timeout_escalates_from_sigterm_to_sigkill_and_drains_final_output
     assert meta == {"exit_code": -9, "computer": _COMPUTER}
     kills = [cmd.parameters for cmd, _ in recorded if cmd.action == "kill_shell"]
     assert kills == [{"handle": "shell:stubborn"}, {"handle": "shell:stubborn", "force": True}]
+    lookups = [cmd.parameters for cmd, _ in recorded if cmd.action == "request_status"]
+    if lost_optional_action is not None:
+        assert lost_request_id is not None
+        assert lookups == [{"request_id": lost_request_id}]
+    else:
+        assert lookups == []
 
 
 @pytest.mark.asyncio
@@ -708,75 +738,137 @@ async def test_cancel_kills_running_handle_and_retries_request_id_dismissal(
 
 @pytest.mark.asyncio
 async def test_request_status_auto_recovers_start_and_check_without_replaying(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Transport timeouts recover automatically via request_status without ever replaying run_shell or check_shell."""
+    """Recover a queued start and an initially missing check receipt without replaying or stopping the shell."""
     _fast_timers(monkeypatch)
     status_calls = 0
 
-    def handler(_t: object, cmd: DesktopCommand, _to: float) -> DesktopResponse:
+    def handler(target: object, cmd: DesktopCommand, _to: float) -> DesktopResponse:
         nonlocal status_calls
+        assert target == PinnedMatrixDevice("@desktop:example.org", "DESKTOP", "fingerprint")
+        assert (cmd.requester_id, cmd.agent_name) == (ALICE, "computer")
         if cmd.action == "run_shell":
             msg = "timeout on start"
             raise DesktopRequestError(msg, request_id=cmd.request_id)
         if cmd.action == "check_shell":
             msg = "timeout on check"
             raise DesktopRequestError(msg, request_id=cmd.request_id)
+        if cmd.action == "kill_shell":
+            return _shell_reply(cmd.request_id, cmd.session_id)
         assert cmd.action == "request_status"
         status_calls += 1
-        req_id = str(cmd.parameters["request_id"])
-        if status_calls == 1:
-            return DesktopResponse(
-                cmd.request_id,
-                cmd.session_id,
-                True,
-                result={"request_id": req_id, "state": "queued"},
-            )
-        if status_calls == 2:
-            return DesktopResponse(
-                cmd.request_id,
-                cmd.session_id,
-                True,
-                result={"request_id": req_id, "state": "running"},
-            )
+        if state := {1: "queued", 2: "running", 4: "not_found"}.get(status_calls):
+            return _status_reply(cmd, state)
         if status_calls == 3:
-            rec = _shell_reply(
-                request_id=req_id,
-                session_id=cmd.session_id,
-                state="running",
-                handle="shell:rec",
-                exit_code=None,
-                output="a\n",
-            )
-            return DesktopResponse(
-                cmd.request_id,
-                cmd.session_id,
-                True,
-                result={"request_id": req_id, "state": "completed", "response": rec.to_content()},
-            )
-        rec_done = _shell_reply(
-            request_id=req_id,
-            session_id=cmd.session_id,
-            state="completed",
-            handle="shell:rec",
-            exit_code=0,
-            output="b\n",
-            output_start=2,
-            next_offset=4,
-            output_bytes=4,
-        )
-        return DesktopResponse(
-            cmd.request_id,
-            cmd.session_id,
-            True,
-            result={"request_id": req_id, "state": "completed", "response": rec_done.to_content()},
-        )
+            rec = _shell_reply(state="running", handle="shell:rec", exit_code=None, output="a\n")
+            return _status_reply(cmd, "completed", rec)
+        rec_done = _shell_reply(handle="shell:rec", output="b\n", output_start=2, output_bytes=4)
+        return _status_reply(cmd, "completed", rec_done)
 
     tool, recorded = _setup_tool(monkeypatch, handler)
-    result = await tool.run_desktop_shell("flaky-link")
+    with structured_tool_result() as metadata:
+        result = await tool.run_desktop_shell("flaky-link", computer=_SELECTOR)
 
     assert result == "a\nb"
-    assert [cmd.action for cmd, _ in recorded].count("run_shell") == 1
-    assert [cmd.action for cmd, _ in recorded].count("check_shell") == 1
-    assert [cmd.action for cmd, _ in recorded].count("request_status") == 4
+    assert metadata["exit_code"] == 0
+    start_id, check_id = recorded[0][0].request_id, recorded[4][0].request_id
+    assert [(cmd.action, cmd.parameters.get("request_id")) for cmd, _ in recorded] == [
+        ("run_shell", None),
+        *[("request_status", start_id)] * 3,
+        ("check_shell", None),
+        *[("request_status", check_id)] * 2,
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("missing_action", "reject_lookup"),
+    [("run_shell", False), ("check_shell", False), ("check_shell", True)],
+    ids=["missing-start", "missing-poll", "lookup-rejected-after-miss"],
+)
+async def test_missing_receipt_retains_recovery_guidance(
+    monkeypatch: pytest.MonkeyPatch,
+    missing_action: str,
+    reject_lookup: bool,
+) -> None:
+    """Only live polls retry absence; failures preserve pinned recovery guidance and stop a known running handle."""
+    _fast_timers(monkeypatch)
+    status_calls = 0
+
+    def handler(_t: object, cmd: DesktopCommand, _to: float) -> DesktopResponse:
+        nonlocal status_calls
+        if cmd.action == missing_action:
+            msg = "response lost"
+            raise DesktopRequestError(msg, request_id=cmd.request_id)
+        if cmd.action == "run_shell":
+            return _shell_reply(cmd.request_id, cmd.session_id, state="running", handle="shell:miss", exit_code=None)
+        if cmd.action == "kill_shell":
+            return _shell_reply(cmd.request_id, cmd.session_id)
+        assert cmd.action == "request_status"
+        status_calls += 1
+        if reject_lookup and status_calls == 2:
+            return _status_reply(cmd, "not_found", error="Status lookup expired.")
+        return _status_reply(cmd, "not_found")
+
+    tool, recorded = _setup_tool(monkeypatch, handler)
+    with structured_tool_result() as metadata:
+        result = await tool.run_desktop_shell("lost-receipt", computer=_SELECTOR)
+
+    start = ["run_shell"] if missing_action == "run_shell" else ["run_shell", "check_shell"]
+    cleanup = ["kill_shell"] if missing_action == "check_shell" else []
+    reads = 1
+    if missing_action == "check_shell":
+        reads = 2 if reject_lookup else 1 + len(desktop_shell_mod._RECOVERY_DELAYS_SECONDS)
+    assert [cmd.action for cmd, _ in recorded] == [*start, *["request_status"] * reads, *cleanup], result
+    request_id = recorded[len(start) - 1][0].request_id
+    status_params = [cmd.parameters for cmd, _ in recorded if cmd.action == "request_status"]
+    assert status_params == [{"request_id": request_id}] * reads
+    assert "not_started" not in metadata
+    assert isinstance(result, str)
+    assert result.startswith("Error:")
+    assert "unknown outcome" in result
+    assert f'desktop_read(action="request_status", request_id={request_id!r}, computer="{_SELECTOR}")' in result
+    assert "do not rerun" in result
+    if reject_lookup:
+        assert "Status lookup expired." in result
+    if cleanup:
+        assert recorded[-1][0].parameters == {"handle": "shell:miss"}
+        assert 0 < recorded[-1][1] <= 2.0
+        assert "The remote command was stopped." in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("state", "response", "detail"),
+    [
+        ("unknown", None, "ended with an unknown outcome; do not repeat it automatically."),
+        ("not_found", None, "Receipt lookup rejected."),
+        ("completed", DesktopResponse("r1", "s1", False, error="Shell start rejected."), "Shell start rejected."),
+        ("completed", _shell_reply(state="running", exit_code=None), "still running but returned no handle."),
+    ],
+    ids=["unknown", "failed-lookup", "failed-action", "no-handle"],
+)
+async def test_request_status_terminal_errors_do_not_retry(
+    monkeypatch: pytest.MonkeyPatch,
+    state: str,
+    response: DesktopResponse | None,
+    detail: str,
+) -> None:
+    """Only a successful not_found lookup is treated as an unresolved receipt."""
+    _fast_timers(monkeypatch)
+
+    def handler(_t: object, cmd: DesktopCommand, _to: float) -> DesktopResponse:
+        if cmd.action == "run_shell":
+            msg = "response lost"
+            raise DesktopRequestError(msg, request_id=cmd.request_id)
+        assert cmd.action == "request_status"
+        return _status_reply(cmd, state, response, error=detail if state == "not_found" else None)
+
+    tool, recorded = _setup_tool(monkeypatch, handler)
+    result = await tool.run_desktop_shell("lost-receipt")
+    assert isinstance(result, str)
+    assert result.startswith("Error:")
+    assert result.endswith(detail)
+    assert [cmd.action for cmd, _ in recorded] == ["run_shell", "request_status"]
 
 
 @pytest.mark.asyncio

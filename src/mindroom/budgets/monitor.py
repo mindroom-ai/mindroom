@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING
 from mindroom.background_tasks import SupervisedLoop
 from mindroom.budgets.caps import BudgetCaps, UserCap, budget_caps_path
 from mindroom.budgets.limits import limit_reached
-from mindroom.budgets.pricing import model_prices
+from mindroom.budgets.pricing import is_priced_model, model_prices
 from mindroom.budgets.spend import SpendSnapshot, collect_monthly_spend, month_bounds
 from mindroom.config.models import split_model_reference
 from mindroom.constants import resolve_session_state_root
@@ -39,7 +39,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
-__all__ = ["BudgetMonitor", "budget_allows_model_fallback", "budget_model", "budget_user_id", "is_priced_model"]
+__all__ = ["BudgetMonitor", "budget_allows_model_fallback", "budget_model", "budget_user_id"]
 
 logger = get_logger(__name__)
 
@@ -64,15 +64,6 @@ def budget_user_id(user_id: str, config: Config, runtime_paths: RuntimePaths) ->
         return None
     # A bridge alias shares its canonical user's spend, so it shares one cap too.
     return resolve_human_requester_alias(user_id, config, runtime_paths)
-
-
-def is_priced_model(config: Config, model_name: str) -> bool:
-    """Return whether usage of this model adds spend: whether it or another entry with its identity has prices."""
-    model_config = config.models.get(model_name)
-    if model_config is None:
-        return False
-    identity = model_identity(model_config)
-    return (identity.provider, identity.id) in model_prices(config)
 
 
 def _scan_fingerprint(config: Config, runtime_paths: RuntimePaths) -> str:

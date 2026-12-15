@@ -11,8 +11,10 @@ from pydantic import ValidationError
 from structlog.testing import capture_logs
 
 from mindroom.ai_policy import agent_ai_policy_scope
+from mindroom.budgets.monitor import budget_model
+from mindroom.config.cold_cache import ColdCacheConfig
 from mindroom.config.judgment import LLMJudgmentConfig
-from mindroom.config.judgment_resolution import cold_cache_judgment
+from mindroom.config.judgment_resolution import cold_cache, cold_cache_judgment
 from mindroom.config.main import Config
 from mindroom.config.resolution import cheap_model
 from mindroom.judgment.answers import JudgmentResult
@@ -118,6 +120,50 @@ def test_default_cheap_model_is_validated() -> None:
         _config({}, cheap_model=None, default_cheap_model="tiny")
     # Unused by an agent without cold_cache, an ill-fitting default is harmless.
     assert cheap_model(_config(cheap_model=None, default_cheap_model="tiny"), "assistant") == "tiny"
+
+
+@pytest.mark.parametrize(
+    ("source", "target", "allowed"),
+    [("work", "personal", False), ("unnamed", "work", False), ("work", "work", True), ("unnamed", "unnamed", True)],
+)
+def test_cold_cache_switch_keeps_the_original_codex_connection(source: str, target: str, *, allowed: bool) -> None:
+    """Persist a new alias only within the same named slot or the legacy unnamed routes."""
+    models = {
+        name: {
+            "provider": "codex",
+            "id": "test",
+            "extra_kwargs": {"auth_scope": "user", **({"connection": slot} if slot != "unnamed" else {})},
+        }
+        for name, slot in (("default", source), ("cheap", target))
+    }
+    agent = {"display_name": "Assistant", "cheap_model": "cheap", "cold_cache": {}}
+    if allowed:
+        assert cold_cache(Config.model_validate({"models": models, "agents": {"assistant": agent}}), "assistant")
+    else:
+        with pytest.raises(ValidationError, match="cannot switch Codex connections"):
+            Config.model_validate({"models": models, "agents": {"assistant": agent}})
+
+
+def test_cold_cache_cannot_persist_a_priced_api_route_that_budgets_swap_to_shared(tmp_path: Path) -> None:
+    """An unpriced work turn must not persist an API default that can later select shared Codex at cap."""
+    models = {
+        "default": {"provider": "codex", "id": "work", "extra_kwargs": {"auth_scope": "user", "connection": "work"}},
+        "api": {"provider": "openai", "id": "api", "pricing": {"input": 1, "output": 1}},
+        "shared": {"provider": "codex", "id": "shared"},
+    }
+    payload = {
+        "models": models,
+        "budgets": {"monthly_limit_usd": 0, "fallback_model": "shared"},
+        "defaults": {"cheap_model": "api"},
+        "agents": {"assistant": {"display_name": "Assistant"}},
+    }
+    config = Config.model_validate(payload)
+    paths = test_runtime_paths(tmp_path)
+    requester = "@alice:example.test"
+    assert budget_model(config, paths, None, requester, "default") == "default"
+    assert budget_model(config, paths, None, requester, "api") == "shared"
+    config.agents["assistant"].cold_cache = ColdCacheConfig()
+    assert cold_cache(config, "assistant") is None
 
 
 @pytest.mark.parametrize(

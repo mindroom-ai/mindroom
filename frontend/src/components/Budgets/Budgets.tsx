@@ -117,6 +117,41 @@ function UsdInput({
   );
 }
 
+function dashboardFallbackModels(models: Config["models"]): Config["models"] {
+  const entries = Object.entries(models);
+  const unnamed = entries.filter(
+    ([, model]) => model.extra_kwargs?.connection == null,
+  );
+  if (unnamed.length === entries.length) return models;
+
+  // Match Codex usage identities as providers/identity.py does, not just the authored price fields.
+  const codex = entries.flatMap(([name, model]) => {
+    if (!/^(openai[-_])?codex$/i.test(model.provider.trim())) return [];
+    const id = model.id.trim().replace(/^openai-codex\//, "");
+    return [{ name, model, id: id === "gpt-5.6" ? "gpt-5.6-sol" : id }];
+  });
+  const pricedIds = new Set(
+    codex.filter(({ model }) => model.pricing != null).map(({ id }) => id),
+  );
+  const pricedNamed = codex.some(
+    ({ model, id }) =>
+      model.extra_kwargs?.connection != null && pricedIds.has(id),
+  );
+  if (!pricedNamed) return Object.fromEntries(unnamed);
+
+  const codexNames = new Set(codex.map(({ name }) => name));
+  function reachesCodex(name: string, seen = new Set<string>()): boolean {
+    const model = models[name];
+    // An unnamed fallback chain never enters a named Codex route.
+    if (model?.extra_kwargs?.connection != null || seen.has(name)) return false;
+    if (codexNames.has(name)) return true;
+    seen.add(name);
+    return model?.fallbacks?.some((next) => reachesCodex(next, seen)) ?? false;
+  }
+
+  return Object.fromEntries(unnamed.filter(([name]) => !reachesCodex(name)));
+}
+
 function cheapestPricedModel(models: Config["models"]): string | undefined {
   const priced = Object.entries(models)
     .filter(([, model]) => model.pricing != null)
@@ -138,9 +173,19 @@ function SettingsCard({
   budgets: BudgetsConfig | null;
   updateConfigValue: (path: ConfigPath, value: unknown) => void;
 }) {
-  const modelOptions = Object.keys(config.models)
+  const fallbackId = useId();
+  const hintId = `${fallbackId}-hint`;
+  const eligible = dashboardFallbackModels(config.models);
+  const options = Object.keys(eligible)
     .sort()
-    .map((name) => ({ value: name, label: name }));
+    .map((value) => ({ value, label: value }));
+  const defaultFallback = cheapestPricedModel(eligible);
+  const current = budgets?.fallback_model;
+  const retained =
+    current != null && !options.some(({ value }) => value === current)
+      ? { value: current, label: `${current} (current)`, disabled: true }
+      : undefined;
+  const limitedOptions = options.length < Object.keys(config.models).length;
   return (
     <Card>
       <CardHeader>
@@ -154,17 +199,20 @@ function SettingsCard({
       <CardContent className="space-y-4">
         {budgets == null ? (
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <p className="text-sm text-muted-foreground">
-              Budgets are off, so every user can use every model.
+            <p id={hintId} className="text-sm text-muted-foreground">
+              {defaultFallback === undefined
+                ? "No eligible fallback models. Add an API model without Codex fallbacks to turn on budgets here."
+                : "Budgets are off, so every user can use every model."}
             </p>
             <Button
               type="button"
+              aria-describedby={hintId}
               onClick={() =>
                 updateConfigValue(["budgets"], {
-                  fallback_model: cheapestPricedModel(config.models),
+                  fallback_model: defaultFallback,
                 })
               }
-              disabled={Object.keys(config.models).length === 0}
+              disabled={defaultFallback === undefined}
             >
               Turn on budgets
             </Button>
@@ -186,18 +234,30 @@ function SettingsCard({
                   Leave blank to cap only users with a cap of their own.
                 </span>
               </label>
-              <div className="space-y-1.5 text-sm font-medium">
-                <span>Fallback model</span>
+              <div className="min-w-0 space-y-1.5 text-sm font-medium">
+                <label htmlFor={fallbackId}>Fallback model</label>
                 <NativeSelect
+                  id={fallbackId}
                   label="Fallback model"
+                  aria-describedby={hintId}
                   value={budgets.fallback_model}
-                  options={modelOptions}
+                  options={retained ? [retained, ...options] : options}
+                  disabled={options.length === 0}
                   onChange={(value) =>
                     updateConfigValue(["budgets", "fallback_model"], value)
                   }
                 />
-                <span className="block text-xs font-normal text-muted-foreground">
-                  Pick the cheapest model that is good enough to keep working.
+                <span
+                  id={hintId}
+                  className="block text-xs font-normal text-muted-foreground"
+                >
+                  {options.length === 0 && "No alternatives in this picker. "}
+                  {limitedOptions &&
+                    "Budget fallbacks can't use named Codex models or switch Codex connections. "}
+                  {retained && "To edit an unlisted fallback, use YAML."}
+                  {!retained &&
+                    !limitedOptions &&
+                    "Pick the cheapest model that is good enough to keep working."}
                 </span>
               </div>
             </div>
@@ -513,8 +573,10 @@ function ModelPricesCard({
         <CardTitle>Model prices</CardTitle>
         <CardDescription>
           USD per million tokens. Input and output prices are required for a
-          priced model; cache prices default to the input price. Models without
-          prices are free for budgets and are never swapped for the fallback.
+          priced model; cache prices default to the input price. Aliases of the
+          same model on the same provider share prices. Models without a
+          matching price don't count toward budgets and aren't swapped for the
+          fallback.
         </CardDescription>
       </CardHeader>
       <CardContent>

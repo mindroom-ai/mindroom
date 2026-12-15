@@ -64,6 +64,7 @@ class RequestLog:
     configured_provider: str
     debug: DebugConfig
     storage_root: Path
+    codex_usage_scope: str | None = None
 
 
 def _attribution(context: Mapping[str, Any]) -> dict[str, Any]:
@@ -318,7 +319,7 @@ class _RequestAttempt:
         event: StreamEvent,
         sink: ProviderCallSink | None,
         identity: ModelIdentity,
-        model_name: str,
+        log: RequestLog,
     ) -> StreamEvent:
         """Snapshot mutable usage and attach live-only evidence when it describes a single attempt."""
         if isinstance(event, ReasoningReset):
@@ -333,7 +334,7 @@ class _RequestAttempt:
                 call = self._snapshot(
                     sink,
                     identity,
-                    model_name,
+                    log,
                     self.reported.received,
                     outcome="completed",
                     duration_ms=0.0,
@@ -378,7 +379,7 @@ class _RequestAttempt:
         self,
         sink: ProviderCallSink | None,
         identity: ModelIdentity,
-        model_name: str,
+        log: RequestLog,
         usage: MessageMetrics | None,
         *,
         outcome: ProviderCallOutcome,
@@ -390,7 +391,7 @@ class _RequestAttempt:
         return ProviderCall(
             provider_attempt_id=self.provider_attempt_id,
             provider=identity.provider,
-            model_name=model_name,
+            model_name=log.model_name,
             model_id=identity.id,
             run_id=sink.run_id,
             parent_run_id=sink.parent_run_id,
@@ -402,6 +403,7 @@ class _RequestAttempt:
             tokens=usage.tokens if usage is not None else None,
             cost_unknown=cost_unknown,
             request_tokens=self.request_tokens,
+            codex_usage_scope=log.codex_usage_scope,
         )
 
     async def finish(
@@ -418,7 +420,7 @@ class _RequestAttempt:
             call = self._snapshot(
                 sink,
                 inner.identity,
-                log.model_name,
+                log,
                 received,
                 outcome=self.outcome,
                 cost_unknown=self.unmetered_work or (self.outcome == "completed" and self.reported.pending is not None),
@@ -536,7 +538,7 @@ async def logged_stream(inner: ModelProvider, request: ModelRequest, *, log: Req
         events = inner.stream(replace(request, on_send=on_send))
         async with closing_async_stream(events):
             async for event in events:
-                yield attempt.observe(event, request.provider_call_sink, inner.identity, log.model_name)
+                yield attempt.observe(event, request.provider_call_sink, inner.identity, log)
     except Exception as error:
         attempt.fail(error)
         raise

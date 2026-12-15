@@ -263,6 +263,8 @@ def _bind_hook_context(
         replacement_kwargs["_items"] = []
     if isinstance(context, TurnLifecycleContext):
         replacement_kwargs["routing_metadata"] = deepcopy(context.routing_metadata)
+    if isinstance(context, ScheduleFiredContext):
+        replacement_kwargs["workflow"] = deepcopy(context.workflow)
     return replace(context, **replacement_kwargs)
 
 

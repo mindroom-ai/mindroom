@@ -73,6 +73,7 @@ _CompactionDecisionMode = Literal["none", "required"]
 CompactionReplyOutcome = Literal["none", "success", "failed", "timeout"]
 CompactionLifecycleStatus = Literal["failed", "timeout"]
 CompactionAvailabilityReason = Literal[
+    "active_connection_changed",
     "no_context_window",
     "non_positive_summary_input_budget",
     "summary_input_budget_without_retry_headroom",
@@ -422,6 +423,8 @@ class ResolvedHistoryExecutionPlan:
     fit_limit_tokens: int | None = None
     # The active model's window before any replay cap or reserve, including an explicit turn override.
     active_context_window: int | None = None
+    # A warm or implicit summary may reuse the active provider only within the same Codex connection.
+    can_summarize_on_active_connection: bool = True
 
 
 @dataclass(frozen=True)

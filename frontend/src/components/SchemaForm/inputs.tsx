@@ -170,24 +170,34 @@ export function NativeSelect({
   options,
   onChange,
   className,
+  disabled,
+  "aria-describedby": describedBy,
 }: {
   id?: string;
   label: string;
   value: string;
-  options: Array<{ value: string; label: string }>;
+  options: Array<{ value: string; label: string; disabled?: boolean }>;
   onChange: (value: string) => void;
   className?: string;
+  disabled?: boolean;
+  "aria-describedby"?: string;
 }) {
   return (
     <select
       id={id}
       aria-label={label}
+      aria-describedby={describedBy}
       className={cn(SELECT_CLASS, className)}
       value={value}
+      disabled={disabled}
       onChange={(event) => onChange(event.target.value)}
     >
       {options.map((option) => (
-        <option key={option.value} value={option.value}>
+        <option
+          key={option.value}
+          value={option.value}
+          disabled={option.disabled}
+        >
           {option.label}
         </option>
       ))}

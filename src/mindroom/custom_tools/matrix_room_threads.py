@@ -41,7 +41,7 @@ from mindroom.matrix.room_thread_reads import (
 )
 from mindroom.matrix_content_keys import (
     ROOM_THREAD_MODE_EVENT_TYPE,
-    SCHEDULED_TASK_EVENT_TYPE,
+    SCHEDULED_TASK_EVENT_TYPES,
     THREAD_SUMMARY_CONTENT_KEY,
 )
 from mindroom.matrix_filtered_state import AUTHORIZATION_STATE_TYPES
@@ -83,7 +83,7 @@ _THREAD_WORKFLOW_STATE_TYPES = (
     "m.room.pinned_events",
     THREAD_TAGS_EVENT_TYPE,
     BACKGROUND_JOBS_EVENT_TYPE,
-    SCHEDULED_TASK_EVENT_TYPE,
+    *SCHEDULED_TASK_EVENT_TYPES,
 )
 _SHARED_EXTRA_THREADS_PAGES = 20
 # Each summary reads a whole thread; a few at once keep a full page fast.
