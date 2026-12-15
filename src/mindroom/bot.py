@@ -1794,9 +1794,12 @@ class AgentBot:
         """Join the rooms this entity belongs in and leave the ones it no longer does."""
         remaining = await self._room_lifecycle.join_configured_rooms()
         kept = await self._room_lifecycle.leave_unconfigured_rooms(remaining)
-        # Keep cleanup-confirmed rooms until observed, including rejoins outside Sliding's discovery list.
+        # Before the first frame settles, a nio checkpoint may precede the journal's join admission.
+        # Keep the full cleanup-confirmed inventory eligible for that admission's recovery hook.
         observations = self._sliding_room_observations
-        self._kept_rooms_pending_sync = observations.unobserved(kept) if observations is not None else kept.copy()
+        self._kept_rooms_pending_sync = (
+            observations.unobserved(kept) if self.first_sync_complete and observations is not None else kept.copy()
+        )
         self.orchestrator.scheduled_tasks.queue_room_recovery(self, kept)
         if self._ingestion_session is not None:
             await self._refresh_sliding_subscriptions(self._ingestion_session)
