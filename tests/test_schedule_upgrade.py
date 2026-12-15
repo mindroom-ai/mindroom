@@ -198,6 +198,108 @@ async def test_committed_legacy_schedules_finish_while_one_source_retirement_sta
 
 
 @pytest.mark.asyncio
+async def test_stop_cancels_and_joins_all_legacy_publications_before_restart(tmp_path: Path) -> None:
+    """Scheduler shutdown owns detached recovery, even while one cancelled source is still unwinding."""
+    config, paths, ids = config_and_ids(tmp_path)
+    room = SharedRoom({ids["general"]: 100})
+    client = room.client(ids["general"])
+    bot = scheduling_bot(client, agent_name="general")
+    runtime = fleet_runtime(paths, config, {"general": bot})
+    sources = [(SCHEDULED_TASK_EVENT_TYPE, old_id) for old_id in (LEGACY_TASK_ID, "slower")]
+    payload = {"workflow": make_workflow(due=False).model_dump_json()}
+    for source in sources:
+        room._put(*source, payload, ids["general"])
+    held, cancelling, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    slow = schedule_address(migrated_slot_id(ROOM_ID, "slower"))[1]
+    write = client.room_put_state.side_effect
+
+    async def hold_publication(**kwargs: Any) -> object:  # noqa: ANN401
+        if client.room_put_state.await_count == len(sources):
+            held.set()
+        try:
+            await asyncio.Future()
+        finally:
+            if kwargs["state_key"] == slow:
+                cancelling.set()
+                await finish.wait()
+        return await write(**kwargs)
+
+    client.room_put_state.side_effect = hold_publication
+    async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+        try:
+            with patch.object(bot, "create_owned_task", side_effect=group.create_task):
+                assert await runtime.restore_room(bot, ROOM_ID) == 0
+            await held.wait()
+            stopping = group.create_task(runtime.stop())
+            unwinding = group.create_task(cancelling.wait())
+            done, _ = await asyncio.wait({stopping, unwinding}, return_when=asyncio.FIRST_COMPLETED)
+            assert unwinding in done, "stop returned without cancelling the detached recovery"
+            returned, _ = await asyncio.wait({stopping}, timeout=0.05)
+            assert not returned, "stop returned before a cancelled source finished unwinding"
+        finally:
+            finish.set()
+        await stopping
+
+    assert client.room_put_state.await_count == len(sources)
+    assert all(room.events[source]["content"] == payload for source in sources)
+    assert not any(kind == SCHEDULED_SLOT_EVENT_TYPE for kind, _ in room.events)
+
+    client.room_put_state.side_effect = write
+    restarted = fleet_runtime(paths, config, {"general": bot})
+    try:
+        assert await restore_schedules(restarted, bot, ROOM_ID) == len(sources)
+        assert set(restarted._runners) == {migrated_slot_id(ROOM_ID, key) for _, key in sources}
+        assert all(room.events[source]["content"] == {} for source in sources)
+    finally:
+        await restarted.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read_in_flight", [False, True])
+async def test_stop_refuses_room_restore_before_or_after_the_snapshot(tmp_path: Path, read_in_flight: bool) -> None:
+    """Neither a removed-owner settlement nor a legacy conversion should start after shutdown."""
+    config, paths, ids = config_and_ids(tmp_path)
+    room = SharedRoom({ids["general"]: 100})
+    client = room.client(ids["general"])
+    bot = scheduling_bot(client, agent_name="general")
+    runtime = fleet_runtime(paths, config, {"general": bot})
+    payload = {"workflow": make_workflow(due=False).model_dump_json(), "status": "pending"}
+    room._put(
+        *schedule_address(TASK_ID),
+        {**payload, "owner": "@removed:localhost", "task_id": TASK_ID, "revision": "r"},
+        ids["general"],
+    )
+    room._put(SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID, payload, ids["general"])
+    reading, release = asyncio.Event(), asyncio.Event()
+    read = client.room_get_state.side_effect
+
+    async def held_snapshot(room_id: str) -> nio.RoomGetStateResponse:
+        reading.set()
+        await release.wait()
+        return await read(room_id)
+
+    if read_in_flight:
+        client.room_get_state.side_effect = held_snapshot
+    async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+        with patch.object(bot, "create_owned_task", side_effect=group.create_task) as spawn:
+            if read_in_flight:
+                restoring = group.create_task(runtime.restore_room(bot, ROOM_ID))
+                await reading.wait()
+                await runtime.stop()
+                release.set()
+                assert await restoring == 0
+            else:
+                await runtime.stop()
+                assert await runtime.restore_room(bot, ROOM_ID) == 0
+                client.room_get_state.assert_not_awaited()
+            client.room_put_state.assert_not_awaited()
+            spawn.assert_not_called()
+
+    assert room.task()["content"]["status"] == "pending"
+    assert not runtime._runners
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("lose_write_response", [False, True])
 async def test_restore_recovers_a_committed_upgrade_after_a_transport_failure(
     tmp_path: Path,

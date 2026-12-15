@@ -99,7 +99,10 @@ async def recover_room(
             logger.exception("scheduled_task_upgrade_failed", room_id=room_id, task_id=old_id)
         return restored
 
-    return sum(await asyncio.gather(*(recover(source) for source in sources)))
+    # At shutdown, wait for every cancelled source to unwind, even after a sibling has exited.
+    async with asyncio.TaskGroup() as group:
+        recoveries = [group.create_task(recover(source)) for source in sources]
+    return sum(recovery.result() for recovery in recoveries)
 
 
 def _joined(room: nio.MatrixRoom, user_id: str) -> bool:

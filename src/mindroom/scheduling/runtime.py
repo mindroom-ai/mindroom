@@ -88,6 +88,7 @@ class ScheduledTaskRuntime:
     # runtime's stop rather than with any bot generation.
     hooks: HookRegistryLifetime
     _runners: dict[str, tuple[_TaskRunner, asyncio.Task[None]]] = field(default_factory=dict, init=False)
+    _legacy_recoveries: set[asyncio.Task[int]] = field(default_factory=set, init=False)
     # Bots that are stopping; a replacement bot is a new object and is never fenced.
     _fenced: weakref.WeakSet[AgentBot] = field(default_factory=weakref.WeakSet, init=False)
     _in_flight: dict[AgentBot, int] = field(default_factory=dict, init=False)
@@ -130,7 +131,7 @@ class ScheduledTaskRuntime:
     async def restore_room(self, bot: AgentBot, room_id: str) -> int:
         """Restore native runners now and let an owned operation finish any legacy conversion."""
         client = bot.client
-        if client is None or bot in self._fenced:
+        if self._stopping or client is None or bot in self._fenced:
             return 0
         try:
             with self._tracked(bot):
@@ -148,6 +149,8 @@ class ScheduledTaskRuntime:
             room_id,
             ("m.room.create", "m.room.member", "m.room.power_levels", "m.room.encryption", *SCHEDULED_TASK_EVENT_TYPES),
         )
+        if self._stopping:
+            return 0
         if not isinstance(response, nio.RoomGetStateResponse) or response.room_id != room_id:
             logger.warning("scheduled_task_room_state_unread", room_id=room_id, error=str(response))
             return 0
@@ -159,8 +162,13 @@ class ScheduledTaskRuntime:
         restored = 0
         for task in tasks:
             restored += await self.restore_owned_task(bot, client, room, task)
-        if sources:
-            bot.create_owned_task(self._recover_legacy(bot, room, sources), name=f"legacy_schedule_upgrade:{room_id}")
+        if sources and not self._stopping:
+            recovery = bot.create_owned_task(
+                self._recover_legacy(bot, room, sources),
+                name=f"legacy_schedule_upgrade:{room_id}",
+            )
+            self._legacy_recoveries.add(recovery)
+            recovery.add_done_callback(self._legacy_recoveries.discard)
         return restored
 
     async def _recover_legacy(self, bot: AgentBot, room: nio.MatrixRoom, sources: list[dict[str, object]]) -> int:
@@ -179,6 +187,8 @@ class ScheduledTaskRuntime:
         from_legacy_source: bool = False,
     ) -> bool:
         """Restore the bot's own slot; only conversion of a current legacy source can delegate admission."""
+        if self._stopping:
+            return False
         owner_id = task.owner_id or ""
         owner = entity_identity_registry(self.config_provider(), self.runtime_paths).current_entity_name_for_user_id(
             owner_id,
@@ -329,10 +339,10 @@ class ScheduledTaskRuntime:
             )
 
     async def stop(self) -> None:
-        """Cancel every runner before process shutdown stops the bots."""
+        """Cancel and join runners and legacy recoveries before their dependencies stop."""
         self._stopping = True
         self.hooks.end()
-        cancelled = [task for _runner, task in self._runners.values()]
+        cancelled = [*self._legacy_recoveries, *(task for _runner, task in self._runners.values())]
         self._runners.clear()
         for task in cancelled:
             task.cancel()
