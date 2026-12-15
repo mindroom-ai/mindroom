@@ -24,10 +24,12 @@ from mindroom.api.client_api import create_client_api_app
 from mindroom.egress_broker.oauth_source import separate_account_provider
 from mindroom.oauth import registry as oauth_registry
 from mindroom.oauth.providers import OAuthConsentGroup
+from tests.api.conftest import trusted_upstream_env, trusted_upstream_headers
 from tests.api.test_connections_signin import (
     _DASHBOARD_ROUTE,
     CHAT_ORIGIN,
     PORTAL_ORIGIN,
+    SIGN_IN_PAGE,
     _serve,
     sign_in,
 )
@@ -193,7 +195,7 @@ def invented_provider(signin: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -
             self.end_headers()
             self.wfile.write(body.encode())
 
-        def log_message(self, _format: str, *args: object) -> None:
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
             pass
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
@@ -438,7 +440,7 @@ def test_bearer_scope_excludes_reports_dashboard_and_client_sessions(
         assert _exchange(matrix_api).status_code == 404
     report = client.get(f"/reports/public/{slug}/", headers=headers, follow_redirects=False)
     assert report.status_code == 303
-    assert report.headers["location"] == f"{CHAT_ORIGIN}/connections?intent=signin"
+    assert report.headers["location"] == SIGN_IN_PAGE
     generic = client.post("/api/client-sessions", json={"openid_token": _OPENID})
     assert generic.status_code == 200
     headers["Authorization"] = f"Bearer {generic.json()['session_token']}"
@@ -531,6 +533,40 @@ def test_no_fallback_to_valid_cookie_and_no_stale_user_access(
     _serve(signin, {**signin["payload"], "agents": {"personal": personal}})
     assert client.get(_ME, headers=headers).status_code == 403
     assert _exchange(client).status_code == 403
+
+
+def test_raw_authorization_jwt_preserves_upstream_connections_auth(signin: dict[str, Any]) -> None:
+    """Keep the configured raw JWT on browser routes without weakening bearer-only dispatch."""
+    settings = trusted_upstream_env() | {
+        "MINDROOM_TRUSTED_UPSTREAM_JWT_HEADER": "aUtHoRiZaTiOn",
+        "MINDROOM_API_KEY": "",
+    }
+    _serve(signin, **settings)
+    client = signin["client"]
+    assert not client.cookies
+    jwt = trusted_upstream_headers()["X-Trusted-Jwt"]
+    headers = {"Authorization": jwt}
+    assert client.get("/api/connections/session", headers=headers).json()["matrix_user_id"] == "@alice:example.org"
+    response = client.get(_ME, headers=headers)
+    assert response.status_code == 200, response.text
+    assert response.json()["matrix_user_id"] == "@alice:example.org"
+    assert client.get(_ME, headers={**headers, _USER: "@bob:example.org"}).status_code == 401
+    assert client.get(_ME, headers={"Authorization": f"{jwt}broken"}).status_code == 401
+    assert client.get(_DASHBOARD_ROUTE, headers=headers).status_code == 403
+
+    connect = f"{_DRIVE}/connect"
+    assert client.post(connect, headers={**headers, "Origin": CHAT_ORIGIN}, json={}).status_code == 403
+    started = client.post(connect, headers={**headers, "Origin": PORTAL_ORIGIN}, json={})
+    assert started.status_code == 200, started.text
+    assert "completion_secret" not in started.json()
+    assert client.post(_COMPLETE, headers={**headers, "Origin": PORTAL_ORIGIN}, json={}).status_code == 401
+
+    assert sign_in(client, "bob").status_code == 200
+    assert client.get(_ME).json()["matrix_user_id"] == "@bob:example.org"
+    for authorization in (f"bEaReR {jwt}", "Bearer", f"{jwt}, Bearer invalid"):
+        assert client.get(_ME, headers={"Authorization": authorization}).status_code == 401
+    duplicate = client.get(_ME, headers=[("Authorization", jwt), ("authorization", "Bearer invalid")])
+    assert duplicate.status_code == 401
 
 
 def test_expired_connections_token_does_not_fall_back_to_the_portal_session(

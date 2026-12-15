@@ -135,9 +135,18 @@ def _require_bearer(request: Request) -> tuple[ClientSessionStore, ClientSession
 
 
 async def require_connections_api_user(request: Request) -> SignedMatrixUser:
-    """Use direct bearer authentication only when requested; never fall back if it fails."""
-    if "authorization" not in request.headers:
+    """Separate browser login from Connections Bearer, which never falls back on failure."""
+    headers = request.headers.getlist("authorization")
+    if not headers:
         return await require_connections_user(request)
+    if len(headers) == 1:
+        assertion = headers[0].strip()
+        # A configured upstream may send a raw JWT here, not a scheme or a list of credentials.
+        if len(assertion.split()) == 1 and assertion.lower() != "bearer" and "," not in assertion:
+            paths = config_lifecycle.bind_current_request_snapshot(request).runtime_paths
+            header = paths.env_value("MINDROOM_TRUSTED_UPSTREAM_JWT_HEADER", default="")
+            if header.strip().lower() == "authorization" and paths.env_flag("MINDROOM_TRUSTED_UPSTREAM_AUTH_ENABLED"):
+                return await require_connections_user(request)
     return require_connections_bearer_user(request)
 
 
