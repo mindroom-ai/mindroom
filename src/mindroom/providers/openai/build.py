@@ -26,6 +26,7 @@ from mindroom.logging_config import get_logger
 from mindroom.model_defaults import (
     AZURE_OPENAI_API_VERSION_DEFAULT,
     CEREBRAS_HOST_DEFAULT,
+    CODEX_BASE_URL,
     DEEPSEEK_BASE_URL_DEFAULT,
     GROQ_HOST_DEFAULT,
     OPENAI_BASE_URL_DEFAULT,
@@ -34,6 +35,7 @@ from mindroom.model_defaults import (
     ZAI_BASE_URL_DEFAULT,
     claude_rejects_sampling_controls,
     openai_rejects_sampling_controls,
+    uses_official_codex_endpoint,
 )
 from mindroom.providers.credentials import model_api_key, own_api_key, uses_alternative_auth
 from mindroom.providers.errors import CliLoginError, missing_api_key_error, provider_failure
@@ -55,7 +57,6 @@ from mindroom.providers.openai.chat_wire import (
     deepseek_request_thinks,
 )
 from mindroom.providers.openai.codex_auth import (
-    CODEX_BASE_URL,
     CodexAuthError,
     borrow_codex_key,
     borrow_managed_codex_login,
@@ -64,7 +65,6 @@ from mindroom.providers.openai.codex_auth import (
     shared_login_required_error,
     user_codex_home,
     uses_dashboard_shared_codex,
-    uses_official_codex_endpoint,
     without_codex_auth_headers,
 )
 from mindroom.providers.openai.kimi_auth import KIMI_BASE_URL, KimiAuthError, borrow_kimi_token
@@ -667,7 +667,7 @@ def _codex_clients(
                 user_scoped=settings.auth_scope == "user",
             )
             client = _managed_codex_client(login.access_token, login.account_id, settings, options, http_client)
-            auth = replace(auth, owner=login.owner)
+            auth = replace(auth, owner=login.owner, account_id=login.account_id)
         else:
             try:
                 token, account_id = borrow_codex_key(codex_home=auth.home)

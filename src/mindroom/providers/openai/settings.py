@@ -274,6 +274,7 @@ class ResponsesSettings(_WireSettings):
     auth_scope: CodexAuthScope = "shared"
     codex_home: str | None = field(default=None, metadata=SECRET)
     connection: str | None = field(default=None, metadata=SECRET)
+    require_included_usage: bool = False
     prompt_cache_key: str | None = None
     session_id: str | None = None
     default_instructions: str | None = None
@@ -354,6 +355,7 @@ CODEX_FIELDS = RESPONSES_FIELDS - CODEX_REJECTED_FIELDS | {
     "auth_scope",
     "codex_home",
     "connection",
+    "require_included_usage",
     "prompt_cache_key",
     "session_id",
     "default_instructions",
