@@ -230,6 +230,7 @@ class _RuntimeDashboardCorsMiddleware:
                 allow_origins=connections_api_cors_origins(Request(scope), self._current_runtime_paths()),
                 allow_methods=["GET", "HEAD", "POST", "PUT", "DELETE"],
                 allow_headers=["Authorization", "Content-Type", "If-None-Match", CONNECTIONS_USER_HEADER],
+                expose_headers=["WWW-Authenticate"],
             )
         else:
             middleware = self._middleware_for_current_runtime(path)

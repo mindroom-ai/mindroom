@@ -611,7 +611,9 @@ def test_no_fallback_to_valid_cookie_and_no_stale_user_access(
     binding_homeserver.openid_subject = "@alice:example.org"
     assert client.get(_ME).json()["matrix_user_id"] == "@bob:example.org"
     assert client.get(_ME, headers={**headers, "Authorization": "Bearer invalid"}).status_code == 401
-    assert client.get(_ME, headers={**headers, _USER: "@bob:example.org"}).status_code == 401
+    mismatched = client.get(_ME, headers={**headers, _USER: "@bob:example.org"})
+    assert mismatched.status_code == 401
+    assert "www-authenticate" not in mismatched.headers
     assert client.get(_ME, headers={key: value for key, value in headers.items() if key != _USER}).status_code == 401
     assert client.get(_ME, headers=headers).json()["matrix_user_id"] == "@alice:example.org"
     personal = {**signin["payload"]["agents"]["personal"], "access": {"users": ["@bob:example.org"]}}
@@ -702,6 +704,7 @@ def test_connections_bearer_expires_at_the_runtime_boundary(
         expired = client.get(_ME, headers=headers)
         assert expired.status_code == 401, expired.text
         assert expired.headers.get("www-authenticate") == "Bearer"
+        assert expired.headers.get("access-control-expose-headers") == "WWW-Authenticate"
         assert client.get(_ME, headers=_bearer(client, binding_homeserver)).status_code == 200
 
 

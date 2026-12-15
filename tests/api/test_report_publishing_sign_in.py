@@ -241,6 +241,7 @@ def test_signed_out_browser_without_a_chat_sign_in_page_is_told_to_sign_in(
     assert response.status_code == 401
     assert response.headers["content-type"].startswith("text/html")
     assert "Sign-in required" in response.text
+    assert "choose Open in Browser. Then open this link again." in response.text
     assert RETURN_COOKIE not in client.cookies
 
 

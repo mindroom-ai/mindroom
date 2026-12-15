@@ -31,7 +31,8 @@ _PUBLISHED_REPORT_HEADERS = {"X-Robots-Tag": "noindex, nofollow", "Referrer-Poli
 _NO_STORE_HEADERS = {**_PUBLISHED_REPORT_HEADERS, "Cache-Control": "no-store"}
 _SIGN_IN_REQUIRED_PAGE = (
     "<!doctype html><title>Sign-in required</title><p>Sign-in required. "
-    "Open Connections from MindRoom Chat to sign in, then open this link again.</p>"
+    "Sign in to the standalone Connections portal in this browser. In MindRoom Chat on the web, open Connections "
+    "and choose Open in Browser. Then open this link again.</p>"
 )
 # A sandboxed static site has an opaque origin, so its assets carry no cookie: after the sign-in check, the site is
 # served under a view link segment, `~<expiry>.<signature>`, that opens this one slug until the expiry.
