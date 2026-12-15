@@ -167,6 +167,7 @@ from mindroom.run_metadata_keys import (
 )
 from mindroom.runtime_shutdown import (
     ENTITY_REMOVED_SHUTDOWN,
+    GENERIC_SHUTDOWN,
     ORDERLY_SHUTDOWN,
     SYNC_RESTART_SHUTDOWN,
     ResponseShutdownTimeoutError,
@@ -446,6 +447,70 @@ async def test_inbox_response_releases_its_claim_before_its_sources_return_to_th
 
     assert held.is_set() is not cancel_before_start
     assert claim_live_at_retry == [False]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled", [False, True])
+@pytest.mark.parametrize(
+    ("cancel_after_seconds", "shutdown_intent"),
+    [
+        pytest.param(None, None, id="source-wait"),
+        pytest.param(None, GENERIC_SHUTDOWN, id="unbounded"),
+        pytest.param(0.0, GENERIC_SHUTDOWN, id="generic-zero"),
+        pytest.param(0.1, GENERIC_SHUTDOWN, id="generic-bounded"),
+        pytest.param(0.0, ORDERLY_SHUTDOWN, id="orderly-zero"),
+        pytest.param(0.1, ORDERLY_SHUTDOWN, id="orderly-bounded"),
+    ],
+)
+async def test_inbox_waits_for_terminal_source_cleanup(
+    cancel_after_seconds: float | None,
+    shutdown_intent: RuntimeShutdownIntent | None,
+    *,
+    cancelled: bool,
+) -> None:
+    """A terminal task's done callback still owns its claim and source retry."""
+    replies = MagicMock()
+    replies.waits_to_claim.return_value = False
+    retry_sources = Mock()
+    inbox = _inbox(replies=replies, retry_approval_sources=retry_sources)
+    claim = live_turn_claim("$source")
+    proof = Mock(return_value=False)
+    finishing = asyncio.Event()
+
+    async def response() -> None:
+        finishing.set()  # Wake the test before the task queues its done callback.
+        if cancelled:
+            raise asyncio.CancelledError
+
+    task = inbox.track_inbox_response(
+        response(),
+        name="inbox_response:$source",
+        recovery_proof_ready=proof,
+        claim=claim,
+        source_event_ids=("$source",),
+        room_id=_target().room_id,
+    )
+    await finishing.wait()
+    assert task.done()
+    assert turn_claim_is_live(claim)
+    assert inbox.has_live_inbox_response("$source")
+    assert inbox.pending_inbox_response_count == 1
+    assert inbox.pending_response_phase_counts == {"response_execution": 1}
+
+    if shutdown_intent is None:
+        await inbox.wait_for_source_owned_inbox_responses()
+    else:
+        if shutdown_intent == ORDERLY_SHUTDOWN:
+            inbox.begin_process_shutdown()
+        assert await inbox.drain_inbox_responses(
+            cancel_after_seconds=cancel_after_seconds,
+            shutdown_intent=shutdown_intent,
+        )
+
+    assert not turn_claim_is_live(claim)
+    retry_sources.assert_called_once_with(_target().room_id, ("$source",))
+    proof.assert_not_called()
+    assert inbox.pending_inbox_response_count == 0
 
 
 @pytest.mark.asyncio

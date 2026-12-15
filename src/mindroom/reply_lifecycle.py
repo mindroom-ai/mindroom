@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from mindroom.response_sources import ResponseSources
 
 __all__ = [
+    "RESTART_INTERRUPTED_OUTCOMES",
     "SOURCES_PENDING_OUTCOMES",
     "ApprovalFailureKind",
     "CancelSpan",
@@ -130,7 +131,8 @@ class SpanOutcome(StrEnum):
 
 # Outcomes after which the span's sources are still pending, so a retry or
 # replay claims the reply again.
-SOURCES_PENDING_OUTCOMES = frozenset({SpanOutcome.RELEASED, SpanOutcome.SUPERSEDED, SpanOutcome.LOST})
+RESTART_INTERRUPTED_OUTCOMES = frozenset({SpanOutcome.LOST, SpanOutcome.RELEASED})
+SOURCES_PENDING_OUTCOMES = RESTART_INTERRUPTED_OUTCOMES | {SpanOutcome.SUPERSEDED}
 
 
 class Outcome(StrEnum):
@@ -803,7 +805,7 @@ def claim(request: ClaimRequest, context: ClaimContext) -> Transition:  # noqa: 
     if last.outcome is SpanOutcome.SUPERSEDED:
         span = _new_span(request, reply, last.kind, rollback=_kept_answer(reply, last))
         return claimed(_make_current(reply, span, request.now_ns), span)
-    if last.outcome in {SpanOutcome.RELEASED, SpanOutcome.LOST}:
+    if last.outcome in RESTART_INTERRUPTED_OUTCOMES:
         if last.kind is SpanKind.REGENERATION:
             span = _new_span(request, reply, SpanKind.REGENERATION, rollback=_kept_answer(reply, last))
         else:

@@ -132,6 +132,7 @@ __all__ = [
     "OAuthConnectResponse",
     "OAuthStatusResponse",
     "PersonalConnectionView",
+    "authorization_start_errors",
     "authorize",
     "callback",
     "client_metadata",
@@ -262,23 +263,6 @@ async def _require_oauth_browser_user(request: Request, *, link: bool = False) -
     return None
 
 
-def _dynamic_client_matches_hosted_callback(
-    resolution: OAuthClientConfigResolution,
-    provider: OAuthProvider,
-    runtime_paths: RuntimePaths,
-    request_hostname: str | None,
-) -> bool:
-    """Return whether a dynamically registered client has its exact configured HTTPS callback."""
-    if not resolution.dynamically_registered:
-        return False
-    expected_redirect_uri = provider.default_redirect_uri(runtime_paths)
-    return (
-        is_valid_hosted_oauth_callback_for_request(expected_redirect_uri, request_hostname)
-        and resolution.config.redirect_uri == expected_redirect_uri
-        and resolution.registered_redirect_uri == expected_redirect_uri
-    )
-
-
 def _client_returns_to_request(
     request: Request,
     provider: OAuthProvider,
@@ -289,7 +273,16 @@ def _client_returns_to_request(
     if resolution.custom or is_oauth_loopback_hostname(request.url.hostname):
         return True
     hostname = oauth_callback_hostname(request)
-    return _dynamic_client_matches_hosted_callback(resolution, provider, runtime_paths, hostname)
+    if resolution.platform_relayed:
+        return is_valid_hosted_oauth_callback_for_request(provider.default_redirect_uri(runtime_paths), hostname)
+    if not resolution.dynamically_registered:
+        return False
+    expected_redirect_uri = provider.default_redirect_uri(runtime_paths)
+    return (
+        is_valid_hosted_oauth_callback_for_request(expected_redirect_uri, hostname)
+        and resolution.config.redirect_uri == expected_redirect_uri
+        and resolution.registered_redirect_uri == expected_redirect_uri
+    )
 
 
 def _can_attempt_client_setup(request: Request, provider: OAuthProvider, runtime_paths: RuntimePaths) -> bool:
@@ -314,24 +307,15 @@ async def _client_config_resolution_for_request(
     reject_remote_provisioned: bool,
 ) -> OAuthClientConfigResolution | None:
     """Resolve an OAuth client that can return to the requesting browser host."""
-    try:
+    with authorization_start_errors(provider, resolving_client=True):
         resolution = await provider.client_config_resolution_async(runtime_paths)
-    except OAuthClientSetupUnavailableError as exc:
-        raise OAuthClientSetupRequiredError(exc.public_detail, dashboard_detail=str(exc)) from exc
-    except OAuthUserFacingError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-    except OAuthProviderError as exc:
-        logger.warning(
-            "oauth_client_config_resolution_failed",
-            provider_id=provider.id,
-            error_type=type(exc).__name__,
-        )
-        raise HTTPException(status_code=503, detail="OAuth client configuration could not be resolved") from exc
     if resolution is None or _client_returns_to_request(request, provider, runtime_paths, resolution):
         return resolution
     if reject_remote_provisioned:
         detail = (
-            "The provisioned OAuth client is available only when MindRoom is opened on localhost. "
+            "Open MindRoom at its configured MINDROOM_PUBLIC_URL to connect Google through the platform relay."
+            if resolution.platform_relayed
+            else "The provisioned OAuth client is available only when MindRoom is opened on localhost. "
             "Set MINDROOM_PUBLIC_URL and configure a custom OAuth client for remote access."
         )
         raise HTTPException(status_code=503, detail=detail)
@@ -404,7 +388,7 @@ async def _issue_authorization_url(
         agent_name=agent_name,
         conversation_context=conversation_context,
     )
-    with _authorization_start_errors(provider):
+    with authorization_start_errors(provider):
         payload = (
             await _conversation_target_payload(context, connect_target)
             if connect_target is not None
@@ -457,7 +441,7 @@ async def _connect_context(
 
 
 @contextmanager
-def _authorization_start_errors(provider: OAuthProvider) -> Iterator[None]:
+def authorization_start_errors(provider: OAuthProvider, *, resolving_client: bool = False) -> Iterator[None]:
     """Refuse a connect whose provider cannot start the authorization, naming only what the user can act on."""
     try:
         yield
@@ -466,12 +450,13 @@ def _authorization_start_errors(provider: OAuthProvider) -> Iterator[None]:
     except OAuthUserFacingError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except OAuthProviderError as exc:
-        logger.warning(
-            "oauth_authorization_start_failed",
-            provider_id=provider.id,
-            error_type=type(exc).__name__,
+        event, detail = (
+            ("oauth_client_config_resolution_failed", "OAuth client configuration could not be resolved")
+            if resolving_client
+            else ("oauth_authorization_start_failed", "OAuth authorization could not be started")
         )
-        raise HTTPException(status_code=503, detail="OAuth authorization could not be started") from exc
+        logger.warning(event, provider_id=provider.id, error_type=type(exc).__name__)
+        raise HTTPException(status_code=503, detail=detail) from exc
 
 
 async def _authorization_response(
@@ -669,7 +654,7 @@ def _verify_browser_reset_intent(
     # Deliberate split. A reset POST deletes a live credential before provider
     # authorization, so a leaked requester-scoped link must not let another room
     # member wipe the owner's connection and bind their own provider account into
-    # that scope; only a dashboard login as the token's requester proves the clicker
+    # that scope; only a browser sign-in as the token's requester proves the clicker
     # is that requester. Shared credentials have no single human owner to log in
     # as, so the one-time bearer link is the delegated authority for a configured
     # credential manager and is consumed on POST instead.
@@ -1060,7 +1045,7 @@ async def start_group_connect(
     lead = oauth_consent_group_provider(members)
     runtime_paths = config_lifecycle.bind_current_request_snapshot(request).runtime_paths
     contexts = [await _connect_context(request, member, runtime_paths, agent_name=agent_name) for member in members]
-    with _authorization_start_errors(lead):
+    with authorization_start_errors(lead):
         group_members = [await _credential_context_binding_payload(context) for context in contexts]
         return await _authorization_response(
             request,
@@ -1828,12 +1813,13 @@ async def connection_status(
     connected = has_service_account_config or (
         not credential_status.reset_required and verification.status == "ok" and credentials_usable
     )
-    if client_config_resolution is not None:
-        client_config_service = client_config_resolution.service
-    elif provider.all_client_config_services:
-        client_config_service = provider.all_client_config_services[0]
+    if client_config_resolution is None:
+        client_config_service = next(iter(provider.all_client_config_services), None)
+    elif client_config_resolution.platform_relayed:
+        # This is the dashboard's write target, not the shared relay metadata used at runtime.
+        client_config_service = next(iter(provider.client_config_services), None)
     else:
-        client_config_service = None
+        client_config_service = client_config_resolution.service
     client_config_redirect_uri_supported = (
         client_config_service is not None and client_config_service in provider.client_config_services
     )
@@ -1852,7 +1838,7 @@ async def connection_status(
             offer_client_setup
             and not has_client_config
             and not has_service_account_config
-            and _can_attempt_client_setup(request, provider, runtime_paths)
+            and await asyncio.to_thread(_can_attempt_client_setup, request, provider, runtime_paths)
         ),
         has_custom_client_config=(client_config_resolution is not None and client_config_resolution.custom),
         has_service_account_config=has_service_account_config,

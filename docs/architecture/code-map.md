@@ -200,6 +200,7 @@ Matrix sync callback
 | `oauth/credential_binding.py` | Canonical OAuth provider and worker-target bindings for browser workflows |
 | `oauth/credential_lifecycle.py` | Single transaction owner for scoped OAuth load, refresh, callback publication, invalidation, and reset state |
 | `oauth/credential_store.py` | Per-scope SQLite OAuth credential storage, revisions, and reset receipts |
+| `oauth/google_platform_relay.py` | Hosted Google OAuth client discovery, browser state binding, and token endpoint selection |
 | `oauth/reset.py` | OAuth reset target resolution and requester-bound browser intents |
 | `oauth/reset_execution.py` | MCP retirement and durable reset execution |
 | `oauth/microsoft.py` | Microsoft 365 OAuth providers sharing one Entra app, with the tenant resolved per runtime |
@@ -426,6 +427,8 @@ Matrix sync callback
 | `oauth/atlassian_sites.py` | Atlassian Cloud site discovery, destination selection, and OAuth access checks |
 | `tool_system/atlassian_connections.py` | Additional Atlassian Cloud connection providers and prefixed tool registration |
 | `scheduling/tasks.py` | Cron and natural-language task scheduling |
+| `scheduling/slots.py` | Generation-qualified schedule IDs and their physical Matrix room-state addresses |
+| `scheduling/history.py` | Retained Matrix schedule settlements for the opt-in dashboard history list |
 | `scheduling/runtime.py` | The one owner of scheduled-task runners and of when each runner may use its task's owner bot |
 | `scheduling/recurring_schedule.py` | Durable checkpoints for recurring task timers and their pending Matrix trigger |
 | `scheduling/ownership.py` | Which agent or team takes over a stored scheduled task the router owned, read from the room's full state |
@@ -462,7 +465,7 @@ Matrix sync callback
 | `ai_runtime.py` | The queued-message notice a reply's loop appends after a tool batch, its mid-turn judgment, whether the request a model answered told it to pause, and the empty-response notice |
 | `owner_run_options.py` | Resolves invocation-local owner options into native tool offers, volatile instructions, and prose continuation; restores fulfillment from the owner's tool receipts |
 | `goal_mode.py` | The explicitly approved `start_goal` proposal, the `/goal` owner option's native `complete_goal` tool, and goal instructions and continuation reminder |
-| `providers/openai/` | OpenAI-family adapters: one Chat Completions adapter for every OpenAI-compatible route, one Responses adapter for OpenAI and Codex, personal Codex device sign-in over OpenAI HTTPS (`codex_login.py`), `build_provider`, the SDK client that encodes request bodies off the event loop (`sdk_client.py`), the OpenRouter Claude cache ladder, OpenAI server-side tool search tagging, the Responses explicit cache breakpoint on the stable system message and ordered output replay, and the Responses route's request sizing (`replay_estimate.py`) |
+| `providers/openai/` | OpenAI-family adapters: one Chat Completions adapter for every OpenAI-compatible route, one Responses adapter for OpenAI and Codex, personal Codex device sign-in over OpenAI HTTPS (`codex_login.py`), Codex included-usage admission (`codex_usage.py`), `build_provider`, the SDK client that encodes request bodies off the event loop (`sdk_client.py`), the OpenRouter Claude cache ladder, OpenAI server-side tool search tagging, the Responses explicit cache breakpoint on the stable system message and ordered output replay, and the Responses route's request sizing (`replay_estimate.py`) |
 | `providers/openai/legacy_response_replay.py` | The hosted tool-search items that Responses replies stored without an ordered output kept apart, read for replay |
 | `providers/pipeline/` | Stages composed around a provider's `stream()`: the system prompt a conversation holds while its prompt cache is warm, with later changes sent as system prompt updates, one file per conversation under `prompt_holds/` in the agent's state root (`prompt_hold.py`), portable deferred tool search (`llm/tool_search.py`), media fallback, downloads of the media URLs a route does not send (`remote_media.py`), the malformed tool-call guidance retry, stream retry, the typed safeguard refusal, the idle and exact-tail repetition guard (`stream_guard.py`), and request logging; around the whole pipeline, the model fallback chain (`fallback.py`), which reruns a request on the next configured model while a provider cannot serve it and nothing was streamed yet |
 | `providers/registry.py` | `build_model_provider`, the only way a configured model is built: the dashboard key, the family adapter, and the request pipeline around it with the model's stream idle limit, then its fallback chain, whose models it builds on first use; `check_extra_kwargs` rejects, at config load and without loading a provider SDK, `extra_kwargs` keys the model's route does not accept |
@@ -508,12 +511,14 @@ Matrix sync callback
 | `session_storage/legacy_run_requirements.py` | The layout version 8 step, and the Agno-layout conversion's decode, that fold each paused run's stored requirements into the tool rows they copy, so a paused call is stored once |
 | `session_storage/legacy_compaction_state.py` | The conversion's step that turns earlier compaction state, the compaction archive, and unpositioned run rows into summary rows and positioned runs before they convert |
 | `history/mid_turn_compaction.py` | Compaction between the model requests of one reply: the limit check, folding, and the scoped or run-local summary |
+| `history/unread_tool_results.py` | Optional one-request handoff of the latest folded text tool results |
 | `history/run_checkpoint.py` | A run's checkpoints, saved before each tool batch runs and before each later request, and the recovery that finishes a run cut short as a turn of its own stored messages with every call answered |
 | `history/turn_recorder.py` | `TurnRecorder`: what one turn did, which the turn driver writes, and the interrupted-replay snapshot the driver stores when the turn stops |
 | `history/legacy_stored_tool_calls.py` | Tool-call shapes earlier releases stored, which the conversion to storage v2 stores in the current shape in every message a converted run replays |
 | `history/tool_pruning.py` | Versioned replay-only placeholders and selection rules for large stored tool results |
 | `history/tool_output_lookup.py` | Binds retrieval of visible pruned inline results to the run's stored conversation and scope |
-| `history/summary_fork.py` | Cache-warm fork compaction eligibility, prompt construction, fold-basis verification, and the bounded live-`/compact` frame memo |
+| `history/summary_fork.py` | Cache-warm fork compaction eligibility, prompt construction, and fold-basis verification |
+| `history/warm_frames.py` | Bounded replay-frame memo shared by manual and idle compaction, keyed by store, scope, and session |
 | `history/summary_message.py` | The compaction summary as a user message: its text, its scope or run-local marker, and the marker that replays the scope's summary after a mid-turn compacted prompt |
 | `history/session_runs.py` | The follower background readers share: a conversation's Matrix turns in log order, read in one snapshot with what a redaction would cut, the due scan, backoff, and where a conversation never read starts |
 | `history/` | Persisted history: what a request replays from stored runs, the replay budget, compaction before and during a reply, summary rows, and interrupted-turn replay |

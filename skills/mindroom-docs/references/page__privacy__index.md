@@ -61,8 +61,10 @@ MindRoom is built on Matrix.
 Mobile clients use MindRoom's open-source push gateway at `https://push.mindroom.chat/_matrix/push/v1/notify` unless push is disabled or configured to use a self-hosted gateway.
 
 - **Data in transit**: The gateway is a stateless relay with no database; it forwards delivery payloads and device push tokens to Apple Push Notification service (APNs) or Google Firebase Cloud Messaging (FCM), which process notifications under Apple's and Google's respective privacy policies.
-  To render notifications with the default `full` format, the gateway can receive unencrypted event content and details such as room and event IDs, unread counts, and sender or room information; it does not receive plaintext for encrypted messages.
-  The `event_id_only` format, used when iOS registers push after discovering a homeserver's Cloudflare Access advert, omits message content, sender display names, and room names.
+  To render notifications in `full` format, the gateway can receive unencrypted event content and details such as room and event IDs, unread counts, and sender or room information; it does not receive plaintext for encrypted messages.
+  The `event_id_only` format omits message content, sender display names, and room names.
+  Moving a homeserver behind Cloudflare Access does not update existing push registrations, so `full` registrations can still send content.
+  See [Cloudflare Access & Tunnel](https://docs.mindroom.chat/deployment/cloudflare-access/) for migration precautions.
 - **Logging and retention**: Starting with the 2026-12-01 logging cutover, HTTP access and per-push delivery logging are disabled, and push payloads are not stored.
   Unexpected service or upstream dispatch errors may still be logged at `ERROR` level, with best-effort scrubbing of recognized tokens, Matrix identifiers, and IP addresses.
   Pre-cutover logs age out under existing log and backup retention schedules, but manually retained backups persist until removed.
@@ -157,6 +159,11 @@ The MindRoom software running in your selected installation accesses Google user
 Granting that access does not give the MindRoom project maintainers general access to your Google Account or automatically send them your OAuth tokens or Google data from a local or self-hosted installation.
 When a paired local installation uses MindRoom's desktop OAuth client, the provisioning service sends the app client configuration to that installation and Google returns the authorization response directly to its loopback callback.
 The local MindRoom process performs the token exchange with Google and stores the resulting tokens; the provisioning service does not receive the Google authorization code, tokens, or Google API data.
+Hosted MindRoom SaaS instances using the shared Web OAuth app send the browser's Google authorization response through the platform relay.
+The relay exchanges codes and refreshes tokens on behalf of the hosted installation without storing codes or tokens or reading Google Workspace content.
+The Google Web app client secret stays in the platform backend; it is never sent to the hosted installation.
+The installation stores its access tokens and sealed, tenant-bound refresh handles in its credential store.
+
 Control of the OAuth app registration lets the project maintainers manage or disable the client, but it does not by itself reveal a user's OAuth tokens or Google data to them.
 
 Depending on the integrations you connect, this data can include your Google identity information, Gmail messages and metadata, Drive file metadata and contents, Docs document contents, Calendar data, Sheets spreadsheet values, Tasks task lists and tasks, and Google Cloud data such as BigQuery table schemas and query results.
@@ -204,6 +211,8 @@ Active attachment references and filesystem failures can preserve local media be
 Scheduled cleanup describes the repository's configured policy, not proof that a particular deployment has completed every cleanup run.
 
 ## Account Deactivation / Deletion
+
+To download your hosted platform records, see [Export hosted account data](https://docs.mindroom.chat/support/#export-hosted-account-data).
 
 The MindRoom iOS app provides an in-app account deactivation path:
 

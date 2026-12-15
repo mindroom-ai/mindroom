@@ -122,7 +122,9 @@ With `new_thread=True`, a silent schedule posts any finding or failure as a new 
 Pass `silent=True` or `silent=False` to `scheduler(action="edit", ...)` or toggle silent delivery in the dashboard to change the mode.
 
 Outside contact rooms, a silent run with no visible reply records a room-readable `io.mindroom.scheduled.run` audit event when it has nothing to report or a hook suppresses its reply.
-The event can include bounded tool previews even when `show_tool_calls` is off; the task text and the audit travel through Matrix and are subject to homeserver retention.
+For eligible visible wakes, `show_tool_calls: false` hides tool details in the no-report audit.
+Genuinely silent runs can still include bounded tool previews in the audit with `show_tool_calls: false`.
+The task text and the audit travel through Matrix and are subject to homeserver retention.
 
 Each silent run writes a JSON receipt to `<agent-workspace>/.mindroom/scheduled_runs/`, so you can check what a silent run did.
 A receipt records the prompt, room, thread, `status` (`started` or `completed`), `result` (`reported`, `no_report`, or `suppressed`), the final response text, and UTC start and completion times.
@@ -212,6 +214,14 @@ Schedules are stored in Matrix room state and survive restarts.
 In a room MindRoom did not create, a room admin may need to raise one MindRoom account's power level to the room's state-event level, usually 50, before schedules can be saved; the account with the most power in the room stores the schedules of every agent there, and an agent that cannot save one answers `I need moderator rights in this room to save schedules.`
 MindRoom only acts on schedule state written by its own owner, agent, or team accounts; schedule state written by any other account, including a room admin, is ignored and logged.
 The homeserver must support `GET /_matrix/client/v3/rooms/{roomId}/state/{eventType}/{stateKey}?format=event` (Matrix spec v1.16), as Synapse, Tuwunel, and Dendrite do; otherwise reading tasks fails.
+
+Upgrade Chat to a version that reads both schedule event types before upgrading the scheduler, and do not downgrade to a scheduler that cannot read pending slots.
+If a room grants write power separately for the legacy `com.mindroom.scheduled.task` type, grant it for `com.mindroom.scheduled.slot` too.
+Existing schedules do not need to be migrated.
+
+The dashboard API's `GET /api/schedules?include_cancelled=true` includes completed, cancelled, and failed schedules still available to the room's MindRoom steward in Matrix state or timeline history.
+Retention, redaction, and room history visibility can remove older results; MindRoom keeps no separate archive.
+Ordinary lists show pending schedules without looking through the timeline.
 
 ### Scheduled Task Restoration
 

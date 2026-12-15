@@ -39,7 +39,9 @@ __all__ = [
     "ROUTE_VOICE_TRANSCRIPTS_LIMIT",
     "SCHEDULED_HISTORY_LIMIT_KEY",
     "SCHEDULED_MODEL_KEY",
+    "SCHEDULED_SLOT_EVENT_TYPE",
     "SCHEDULED_TASK_EVENT_TYPE",
+    "SCHEDULED_TASK_EVENT_TYPES",
     "SCHEDULED_TASK_ID_KEY",
     "SILENT_SCHEDULE_CLEARTEXT_KEY",
     "SILENT_SCHEDULE_EVENT_TYPE",
@@ -111,6 +113,9 @@ SILENT_SCHEDULE_RUN_CONTENT_KEY = "io.mindroom.scheduled_run"
 SILENT_SCHEDULE_CLEARTEXT_KEY = "io.mindroom.silent_scheduled"
 # Room state holding one scheduled task, keyed by its task ID.
 SCHEDULED_TASK_EVENT_TYPE = "com.mindroom.scheduled.task"
+# Current occupants of reusable slots, keyed by slot token rather than logical task ID.
+SCHEDULED_SLOT_EVENT_TYPE = "com.mindroom.scheduled.slot"
+SCHEDULED_TASK_EVENT_TYPES = (SCHEDULED_TASK_EVENT_TYPE, SCHEDULED_SLOT_EVENT_TYPE)
 SILENT_SCHEDULE_NO_REPLY_TOKEN = "NO_REPLY"  # noqa: S105 - Public no-report marker, not a credential.
 
 

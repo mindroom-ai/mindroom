@@ -719,7 +719,12 @@ class LockedTurns:
         async def send() -> None:
             config, paths = self.deps.runtime.config, self.deps.runtime_paths
             requester = canonical_human_requester_id(request.user_id, config, paths)
-            if requester is None or disconnected_notice_sent(paths.storage_root, requester, notice.provider):
+            if requester is None or disconnected_notice_sent(
+                paths.storage_root,
+                requester,
+                notice.provider,
+                notice.connection,
+            ):
                 return
             label, _ = model_error_labels(model_payload(config, notice.fallback_model))
             async with asyncio.timeout(5):
@@ -742,7 +747,7 @@ class LockedTurns:
                 )
             # Concurrent first replies can race, but a failed or cancelled send must not suppress the next notice.
             if event_id is not None:
-                mark_disconnected_notice_sent(paths.storage_root, requester, notice.provider)
+                mark_disconnected_notice_sent(paths.storage_root, requester, notice.provider, notice.connection)
 
         # Detached from the reply, but the bot still drains this send before closing its Matrix client.
         create_background_task(

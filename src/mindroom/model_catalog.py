@@ -8,6 +8,7 @@ import io
 import json
 import warnings
 from collections import OrderedDict
+from itertools import batched
 from pathlib import Path
 from typing import TYPE_CHECKING, NotRequired, TypedDict
 from urllib.parse import urlsplit
@@ -28,6 +29,7 @@ __all__ = [
 
 _MAX_ICON_BYTES = 1024 * 1024
 _MAX_CACHE_ENTRIES = 256
+_ICON_BATCH_SIZE = 8
 _RASTER_TYPES = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp", "GIF": "image/gif"}
 logger = get_logger(__name__)
 
@@ -98,6 +100,15 @@ def _read_raster(path: Path, config_dir: Path) -> tuple[bytes, str] | None:
     return data, mime
 
 
+def _prepare_icon_batch(config_dir: Path, values: tuple[str, ...]) -> dict[str, tuple[bytes, str, str]]:
+    prepared: dict[str, tuple[bytes, str, str]] = {}
+    for value in values:
+        if raster := _read_raster(config_dir / value, config_dir):
+            data, mime = raster
+            prepared[value] = (data, mime, hashlib.sha256(data).hexdigest())
+    return prepared
+
+
 class ModelCatalog:
     """Own icon upload serialization and cache for one runtime Matrix client."""
 
@@ -107,19 +118,7 @@ class ModelCatalog:
         self._uploads: OrderedDict[str, str] = OrderedDict()
         self._upload_lock = asyncio.Lock()
 
-    async def _icon(self, value: str | None, key: str) -> str | None:
-        if not value or _matrix_uri(value):
-            return value or None
-        # Never fetch network URLs or expose a configured filesystem path.
-        if "://" in value or Path(value).is_absolute():
-            logger.warning("model_catalog_icon_unavailable", model=key)
-            return None
-        raster = await asyncio.to_thread(_read_raster, self._config_dir / value, self._config_dir)
-        if raster is None:
-            logger.warning("model_catalog_icon_unavailable", model=key)
-            return None
-        data, mime = raster
-        digest = hashlib.sha256(data).hexdigest()
+    async def _upload_icon(self, data: bytes, mime: str, digest: str, key: str) -> str | None:
         async with self._upload_lock:
             if digest in self._uploads:
                 self._uploads.move_to_end(digest)
@@ -139,9 +138,23 @@ class ModelCatalog:
                 self._uploads.popitem(last=False)
             return response.content_uri
 
+    async def _publish_local_icons(self, entries_by_icon: dict[str, list[ModelCatalogEntry]]) -> None:
+        # Re-read and validate the current bytes each time, but bound the payloads waiting for upload.
+        for batch in batched(entries_by_icon, _ICON_BATCH_SIZE, strict=False):
+            prepared = await asyncio.to_thread(_prepare_icon_batch, self._config_dir, batch)
+            for value in batch:
+                entries = entries_by_icon[value]
+                key = entries[0]["key"]
+                if (raster := prepared.pop(value, None)) is None:
+                    logger.warning("model_catalog_icon_unavailable", model=key)
+                elif (uri := await self._upload_icon(*raster, key)) is not None:
+                    for entry in entries:
+                        entry["icon_url"] = uri
+
     async def snapshot(self, config: Config) -> tuple[list[ModelCatalogEntry], str]:
         """Publish only model labels/identifiers and Matrix-hosted icon references."""
         entries: list[ModelCatalogEntry] = []
+        entries_by_icon: dict[str, list[ModelCatalogEntry]] = {}
         for key, model in sorted(config.models.items()):
             entry: ModelCatalogEntry = {
                 "key": key,
@@ -149,12 +162,18 @@ class ModelCatalog:
                 "provider": model.provider,
                 "id": model.id,
             }
-            icon = await self._icon(model.icon, key)
-            if icon is not None:
-                entry["icon_url"] = icon
+            if icon := model.icon:
+                if _matrix_uri(icon):
+                    entry["icon_url"] = icon
+                # Never fetch network URLs or expose a configured filesystem path.
+                elif "://" in icon or Path(icon).is_absolute():
+                    logger.warning("model_catalog_icon_unavailable", model=key)
+                else:
+                    entries_by_icon.setdefault(icon, []).append(entry)
             if model.reasoning is not None:
                 entry["reasoning_levels"] = list(model.reasoning.levels)
                 entry["reasoning_default"] = model.reasoning.default
             entries.append(entry)
+        await self._publish_local_icons(entries_by_icon)
         serialized = json.dumps(entries, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         return entries, hashlib.sha256(serialized).hexdigest()

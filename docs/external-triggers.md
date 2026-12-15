@@ -96,6 +96,9 @@ triggers:
 | `max_fires_per_hour` | int | `60` | 1 to 600 | Cap on the per-rule `max_fires_per_hour` rate limit for reactive triggers. |
 | `admin_users` | list of Matrix IDs | `[]` | | Trigger-only administrators. |
 | `event_sources` | mapping | `{}` | Keys matching `^[A-Za-z0-9_-]{1,64}$` | Named [shared external event sources](#shared-external-event-sources) served at `POST /api/event-sources/{source_id}`. |
+| `github_pr_polling_enabled` | bool | `true` | | Enables poll-only GitHub PR watches, including existing watches; webhook-backed watches still work when this is off. |
+| `min_github_pr_poll_interval_seconds` | int | `60` | 30 to 3600 | Minimum interval in seconds for polled PR watches. |
+| `max_github_pr_watches_per_owner` | int | `20` | 1 to 200 | Maximum active GitHub PR watches per owner, within `max_reactive_triggers_per_owner`. |
 | `script_check_enabled` | bool | `true` | | Enables or disables scheduled `script_check` triggers (`watch_script`). |
 | `min_script_check_poll_interval_seconds` | int | `60` | 30 to 3600 | Minimum allowed `poll_interval_seconds` for `script_check` triggers. |
 | `max_script_checks_per_owner` | int | `10` | 1 to 200 | Maximum active `script_check` triggers one owner may hold (within `max_reactive_triggers_per_owner`). |
@@ -104,7 +107,8 @@ triggers:
 | `script_check_allowed_tools` | list of str or null | `null` | Non-empty toolkit names when set | Optional toolkit allowlist restricting which toolkits `script_check` ticks may call (in addition to the built-in restricted toolkit blocklist). |
 
 Each default must not exceed its matching cap.
-Lowering a cap also limits existing triggers.
+Lowering the replay window, body size, or firing rate cap also limits existing triggers.
+Lowering a per-owner watch limit restricts new or re-enabled watches without turning off active ones.
 
 Top-level `administrators` and `admin_users` can list, enable, disable, rotate, and delete any owner's triggers, can subscribe to any configured event source, and can target other agents, teams, and rooms.
 Only a trigger's owner can rotate the key of a direct trigger for a [personal agent](personal-agents.md), a created agent, or a team that includes one, because a new key signs events that run as that owner.
@@ -620,7 +624,8 @@ Use `triggers_write(action="watch_pr", repo="owner/repo", number=..., events=...
     On startup or restart, webhook-backed watches that are idle or waiting for CI to settle make one catch-up check for missed webhooks; watches in error or rate-limit backoff keep their schedule.
     Config hot reload does not trigger this check.
     Later revocation fails closed without falling back to periodic polling.
-  - **`"poll"`:** Selected at creation when no covering webhook source exists and `triggers.github_pr_polling_enabled` is `true` (interval clamped to `min_github_pr_poll_interval_seconds..86400`, default `300s`).
+  - **`"poll"`:** Selected at creation when no covering webhook source exists and `triggers.github_pr_polling_enabled` is `true`.
+    Each watch defaults to `poll_interval_seconds: 300`, clamped between `triggers.min_github_pr_poll_interval_seconds` and 86,400 seconds.
     Outside shared rooms, if an authorized source covers the repository but lacks required events, the success result includes `webhook_fallback_hint`; when polling is disabled, the error includes the same hint.
 - **Draft-only default:** New polled watches default to `draft_only=True`; watches backed by a configured webhook default to `False`. Both accept an explicit override. To use `silent=True` on a polled watch, pass `draft_only=False`. The default prompt asks for a summary and either a draft for human review or confirmation before any action not already explicitly authorized.
 - **Existing watches:** Watches keep their saved settings until updated. To enable draft-only mode on an existing watch, run `triggers_write(action="update", trigger_id=..., draft_only=True)`, pass `silent=False` if the watch is silent, and update any action-oriented saved prompt.

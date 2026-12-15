@@ -25,6 +25,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from mindroom.llm.errors import (
+    CODEX_INCLUDED_USAGE_BLOCKED,
     DLP_BLOCKED,
     ENCRYPTED_REPLAY_REJECTED,
     MALFORMED_TOOL_CALL,
@@ -70,6 +71,7 @@ _IMAGES: frozenset[MediaKind] = frozenset({"image"})
 # A retried media-free request must not repeat a failure the media cannot have caused.
 _NOT_MEDIA_RELATED_CODES = frozenset(
     {
+        CODEX_INCLUDED_USAGE_BLOCKED,
         DLP_BLOCKED,
         SAFEGUARD_REFUSAL,
         MALFORMED_TOOL_CALL,

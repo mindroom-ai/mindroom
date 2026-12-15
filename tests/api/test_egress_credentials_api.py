@@ -1234,8 +1234,8 @@ def test_agent_keys_offers_connect_before_provisioning_an_oauth_client(
     _restart_with_env(portal, MINDROOM_PROVISIONING_URL="https://provisioning.example.org")
     pairing = Mock(return_value=None)
     monkeypatch.setattr(google_oauth, "local_provisioning_client_credentials_from_env", pairing)
-    provision = AsyncMock(return_value=("test-client", "test-secret"))
-    monkeypatch.setattr(google_oauth, "_fetch_provisioned_google_client", provision)
+    provision = AsyncMock(return_value={"client_id": "test-client", "client_secret": "test-secret"})
+    monkeypatch.setattr(google_oauth, "_fetch_paired_desktop_client", provision)
     remote = portal["client"]
     local = TestClient(main.app, base_url="http://localhost")
     portal["client"] = local

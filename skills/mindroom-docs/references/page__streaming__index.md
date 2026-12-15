@@ -85,7 +85,7 @@ A reply that already showed findings keeps them across restarts or [tool approva
 An approval with no findings also finishes in place.
 
 [Explicitly silent wakes](https://docs.mindroom.chat/scheduling/#silent-delivery) do not stream and use their own no-report rule.
-A visible wake's no-report audit omits tool details when `show_tool_calls: false`; silent wakes still include them.
+See [Silent Delivery](https://docs.mindroom.chat/scheduling/#silent-delivery) for which no-report audits can show tool details.
 
 ## Presence
 
@@ -162,7 +162,7 @@ The partial text stays in the message, followed by a note explaining how it ende
 |------|-------|
 | `**[Response cancelled by user]**` | The user stopped the response. |
 | `**[Response interrupted by service restart]**` | MindRoom restarted while the response was being generated; the reply continues below the note once MindRoom is back, or ends there if nothing is left to continue. |
-| `**[Response interrupted: agent restarted to apply a config change]**` | A `config.yaml` edit restarted this agent (for example, its tools changed) while the response was being generated; MindRoom itself kept running, and the reply continues below the note once the agent is back, or ends there if nothing is left to continue. |
+| `**[Response interrupted: agent restarted to apply a config change]**` | A [`config.yaml` edit](https://docs.mindroom.chat/configuration/#configuration-file) restarted this agent (for example, Desktop access was added or removed) while the response was being generated; MindRoom itself kept running, and the reply continues below the note once the agent is back, or ends there if nothing is left to continue. |
 | `**[Response interrupted]**` | The response was interrupted for another reason. |
 | `**[Response interrupted by an error: <error description>]**` | MindRoom could not finish the reply; the description says why. |
 | `Done.` | The agent finished without writing an answer of its own, for example after tool calls hidden by `show_tool_calls: false` or after a tool posted its answer; those tool calls still ran. |

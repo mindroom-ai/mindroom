@@ -60,12 +60,19 @@ def _resolve_history_execution_plan(
     Its budgets bound a whole request, the system prompt, tools, history, and turn together, as providers report one.
     """
     compaction_config = history_settings.compaction_config
+    active_config = active_config or config
     effective_active_window = (
         active_context_window
         if pin_active_context_window or active_context_window is not None
         else config.get_model_context_window(active_model_name)
     )
     compaction_model_name = compaction_config.model or active_model_name
+    allow_active_connection = _same_compaction_connection(
+        config,
+        compaction_model_name,
+        active_config,
+        active_model_name,
+    )
     compaction_context_window = config.get_model_context_window(compaction_model_name)
     if compaction_config.model is None and compaction_context_window is None:
         # Only the active model falls back to the runtime window; an explicit summary model has just its own.
@@ -78,6 +85,8 @@ def _resolve_history_execution_plan(
         compaction_context_window=compaction_context_window,
         reserve_tokens=compaction_config.reserve_tokens,
     )
+    if compaction_config.model is None and not allow_active_connection:
+        summary_input_budget_tokens, unavailable_reason = None, "active_connection_changed"
     threshold_tokens = None
     trigger_tokens = None
     limit_tokens = None
@@ -113,12 +122,14 @@ def _resolve_history_execution_plan(
             compaction_model_name,
             active_model_name,
             effective_active_window,
-            active_config or config,
+            active_config,
+            allow_active_connection=allow_active_connection,
         ),
         compaction_context_window=compaction_context_window,
         active_model_name=active_model_name,
         fit_limit_tokens=fit_limit_tokens,
         active_context_window=effective_active_window,
+        can_summarize_on_active_connection=allow_active_connection,
     )
 
 
@@ -197,6 +208,8 @@ def classify_compaction_decision(  # noqa: PLR0911
 def describe_compaction_unavailability(plan: ResolvedHistoryExecutionPlan) -> str | None:
     """Return a short description for one unavailable text-compaction reason."""
     reason = plan.unavailable_reason
+    if reason == "active_connection_changed":
+        return "the live model's Codex connection differs from the active turn's connection"
     if reason == "no_context_window":
         if plan.explicit_compaction_model:
             return "no context_window is configured on the selected compaction model"
@@ -242,6 +255,17 @@ def _resolve_summary_input_budget(
     return summary_input_budget_tokens, None
 
 
+def _same_compaction_connection(config: Config, primary: str, active_config: Config, active: str) -> bool:
+    """Compare the intended summary slot to the retained turn's slot, not to its possibly reloaded alias."""
+    summary = config.models.get(primary)
+    bound = active_config.models.get(active) or config.models.get(active)
+    summary_slot = summary.codex_connection if summary is not None else None
+    active_slot = bound.codex_connection if bound is not None else None
+    summary_guarded = summary is not None and summary.requires_included_usage
+    active_guarded = bound is not None and bound.requires_included_usage
+    return summary_slot == active_slot and summary_guarded == active_guarded
+
+
 def static_compaction_fallbacks(
     config: Config,
     compaction: CompactionConfig,
@@ -256,6 +280,7 @@ def static_compaction_fallbacks(
         active,
         config.get_model_context_window(active),
         config,
+        allow_active_connection=_same_compaction_connection(config, primary, config, active),
     )
     return tuple(candidate.model_name for candidate in candidates)
 
@@ -267,8 +292,13 @@ def _resolve_compaction_fallbacks(
     active: str,
     active_context_window: int | None,
     active_config: Config,
+    *,
+    allow_active_connection: bool,
 ) -> tuple[CompactionFallbackCandidate, ...]:
-    refs = config.fallback_references(primary) if primary in config.models else []
+    if (summary := config.models.get(primary)) is not None and summary.requires_included_usage:
+        return ()
+    pinned = active_config.models.get(active)
+    refs = config.fallback_references(primary) if summary is not None else []
     active_reference = active_config.effective_model_reference(active)
     bound_name: str | None = active
     for name in (primary, *refs):
@@ -276,7 +306,7 @@ def _resolve_compaction_fallbacks(
         if name != active and not equivalent:
             continue
         # Keep the authored position, but don't reuse the turn's provider for a changed route.
-        pinned, live = active_config.models.get(active), config.models.get(name)
+        live = config.models.get(name)
         bound_name = (
             name
             if equivalent
@@ -287,7 +317,9 @@ def _resolve_compaction_fallbacks(
         )
         break
     else:
-        refs.append(active)
+        if allow_active_connection:
+            # Only the same connection may use the retained active route as an implicit last resort.
+            refs.append(active)
     candidates = []
     for name in refs:
         use_bound_route = name == bound_name

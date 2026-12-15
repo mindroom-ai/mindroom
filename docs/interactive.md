@@ -65,7 +65,7 @@ agents:
 | `options[].label` | string | No | Text shown for the option. Defaults to `"Option"`. |
 | `options[].value` | string | No | Value passed back to the agent. Defaults to the label in lowercase. |
 
-Give every option a different emoji; reacting with an emoji that several options share, including the default `❓`, selects the last of them, so the others can only be chosen by number.
+MindRoom replaces repeated emojis, including repeated `❓` defaults, with distinct reactions so every option stays selectable by emoji or number.
 
 ## Answering a Question
 

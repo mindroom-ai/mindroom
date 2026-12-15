@@ -1,22 +1,28 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Copy, ExternalLink } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { ConnectionIcon } from "./ConnectionIcon";
+import { ConnectionUsage } from "./ConnectionUsage";
 import { errorText, requestConnection, requestDashboard } from "./request";
 import { StatusLabel } from "./ToolRow";
 import type {
   ModelAccount,
   ModelAccountChallenge,
   ModelAccountsResponse,
+  ModelAccountUsage,
   SharedModelAccount,
 } from "./types";
 
 const expired = "Codex sign-in expired. Try again.";
 type Action = "connect" | "cancel" | "disconnect";
 type Account = ModelAccount | SharedModelAccount;
+type UpdateAccount = (
+  connection: string | undefined,
+  update: (account: Account) => Account | null,
+) => void;
 
 function DeviceCode({ challenge }: { challenge: ModelAccountChallenge }) {
   const [feedback, setFeedback] = useState("");
@@ -59,18 +65,182 @@ export function ModelAccounts({ shared = false }: { shared?: boolean }) {
     : "/api/connections/model-accounts";
   const sectionId = shared ? "shared-model-connections" : "model-accounts";
   const send = shared ? requestDashboard : requestConnection;
-  const [account, setAccount] = useState<Account | null>();
+  const [accounts, setAccounts] = useState<Account[]>([]);
+  const [usage, setUsage] = useState<
+    ModelAccountUsage[] | "loading" | "error" | null
+  >(null);
+  const usageRequest = useRef<AbortController | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [retry, setRetry] = useState(0);
+  const visible = accounts.length > 0;
+  const named = accounts.some((account) => account.connection);
+  const canShowUsage =
+    !shared && accounts.some((account) => account.models.length > 0);
+  const clearUsage = useCallback(() => {
+    usageRequest.current?.abort();
+    setUsage(null);
+  }, []);
+
+  async function showUsage() {
+    const controller = new AbortController();
+    usageRequest.current = controller;
+    setUsage("loading");
+    try {
+      const result = await requestConnection<ModelAccountUsage[]>(
+        `${path}/codex/usage`,
+        controller.signal,
+      );
+      if (!controller.signal.aborted) setUsage(result);
+    } catch {
+      if (!controller.signal.aborted) setUsage("error");
+    }
+  }
+
+  const updateAccount = useCallback<UpdateAccount>((connection, update) => {
+    setAccounts((current) =>
+      current.flatMap((account) => {
+        const next =
+          account.connection === connection ? update(account) : account;
+        return next ? [next] : [];
+      }),
+    );
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    void send<ModelAccountsResponse<Account>>(path, signal).then(
+      (response) => {
+        if (!signal.aborted) setAccounts(response.accounts);
+      },
+      (cause) => {
+        if (!signal.aborted)
+          setError(errorText(cause, "Could not check the model account."));
+      },
+    );
+    return () => controller.abort();
+  }, [path, retry, send]);
+
+  useEffect(() => () => usageRequest.current?.abort(), []);
+
+  useEffect(() => {
+    if (visible && window.location.hash === `#${sectionId}`)
+      document.getElementById(sectionId)?.scrollIntoView();
+  }, [sectionId, visible]);
+
+  if (error)
+    return (
+      <Alert variant="destructive">
+        <AlertDescription>{error}</AlertDescription>
+        <Button
+          variant="outline"
+          size="sm"
+          className="mt-3"
+          onClick={() => {
+            setError(null);
+            setRetry((value) => value + 1);
+          }}
+        >
+          Retry status
+        </Button>
+      </Alert>
+    );
+  if (!visible) return null;
+  return (
+    <section
+      id={sectionId}
+      className="space-y-4"
+      aria-labelledby={`${sectionId}-heading`}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2
+          id={`${sectionId}-heading`}
+          className="text-lg font-semibold tracking-tight"
+        >
+          {shared ? "Shared Model Connections" : "Model accounts"}
+        </h2>
+        {canShowUsage && !Array.isArray(usage) && (
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={usage === "loading"}
+            onClick={() => void showUsage()}
+          >
+            {usage === "loading" ? "Loading usage…" : "Show usage"}
+          </Button>
+        )}
+      </div>
+      {canShowUsage && usage === "error" && (
+        <p role="alert" className="text-sm text-muted-foreground">
+          Could not load usage.
+        </p>
+      )}
+      {shared && (
+        <Alert>
+          <AlertDescription>
+            Requests from users and agents using shared Codex models (
+            <code>auth_scope: shared</code>, the default) consume the active
+            ChatGPT account’s Codex plan limits. Models with{" "}
+            <code>auth_scope: user</code> use only each user’s personal
+            connection.
+          </AlertDescription>
+        </Alert>
+      )}
+      {accounts.map((account) => (
+        <ModelAccountRow
+          key={account.connection ?? "default"}
+          account={account}
+          named={named}
+          path={path}
+          shared={shared}
+          send={send}
+          usage={
+            account.models.length > 0 && Array.isArray(usage)
+              ? usage.find(
+                  (reading) =>
+                    reading.connection === (account.connection ?? null),
+                )
+              : undefined
+          }
+          updateAccount={updateAccount}
+          onInvalidateUsage={clearUsage}
+        />
+      ))}
+    </section>
+  );
+}
+
+function ModelAccountRow({
+  account,
+  named,
+  path,
+  shared,
+  send,
+  usage,
+  updateAccount,
+  onInvalidateUsage,
+}: {
+  account: Account;
+  named: boolean;
+  path: string;
+  shared: boolean;
+  send: typeof requestConnection;
+  usage?: ModelAccountUsage;
+  updateAccount: UpdateAccount;
+  onInvalidateUsage: () => void;
+}) {
+  const { connection } = account;
+  const headingId = useId();
   const [busy, setBusy] = useState<Action | null>(null);
-  const [refresh, setRefresh] = useState(true);
+  const [refresh, setRefresh] = useState(false);
   const [error, setError] = useState<{
     retryStatus: boolean;
     message: string;
   } | null>(null);
   const [confirm, setConfirm] = useState(false);
   const request = useRef<AbortController | null>(null);
-  const challenge = account?.challenge;
+  const challenge = account.challenge;
   const pending = challenge?.status === "pending" ? challenge : null;
-  const visible = !!account;
 
   async function run(action: Action) {
     request.current?.abort();
@@ -80,7 +250,7 @@ export function ModelAccounts({ shared = false }: { shared?: boolean }) {
     setError(null);
     setBusy(action);
     try {
-      const endpoint = `${path}/codex/${action}`;
+      const endpoint = `${path}/codex/${connection ? `${encodeURIComponent(connection)}/` : ""}${action}`;
       if (action === "connect") {
         const next = await send<ModelAccountChallenge>(
           endpoint,
@@ -90,23 +260,24 @@ export function ModelAccounts({ shared = false }: { shared?: boolean }) {
           { unavailableDetail: true },
         );
         if (!signal.aborted)
-          setAccount((current) => current && { ...current, challenge: next });
+          updateAccount(connection, (current) => ({
+            ...current,
+            challenge: next,
+          }));
       } else {
         await send<void>(endpoint, signal, "POST");
         if (signal.aborted) return;
         // The mutation succeeded even if its status read fails.
-        setAccount(
-          (current) =>
-            current && {
-              ...current,
-              challenge: null,
-              ...(action === "disconnect" && {
-                connected: false,
-                has_credentials: false,
-                plan_type: null,
-              }),
-            },
-        );
+        updateAccount(connection, (current) => ({
+          ...current,
+          challenge: null,
+          ...(action === "disconnect" && {
+            connected: false,
+            has_credentials: false,
+            plan_type: null,
+          }),
+        }));
+        if (!shared) onInvalidateUsage();
         setRefresh(true);
       }
     } catch (cause) {
@@ -134,7 +305,12 @@ export function ModelAccounts({ shared = false }: { shared?: boolean }) {
           path,
           signal,
         );
-        if (!signal.aborted) setAccount(accounts[0] ?? null);
+        if (signal.aborted) return;
+        const next = accounts.find((row) => row.connection === connection);
+        // A whole-list response can be stale for a sibling with a concurrent action. Only update this row.
+        updateAccount(connection, () => next ?? null);
+        if (pending && next?.challenge?.status !== "pending" && !shared)
+          onInvalidateUsage();
       } catch (cause) {
         if (!signal.aborted)
           setError({
@@ -154,13 +330,18 @@ export function ModelAccounts({ shared = false }: { shared?: boolean }) {
       window.clearTimeout(poll);
       controller.abort();
     };
-  }, [busy, path, pending, refresh, retryStatus, send]);
-
-  // A notice can link here before the account list (and its anchor) exists.
-  useEffect(() => {
-    if (visible && window.location.hash === `#${sectionId}`)
-      document.getElementById(sectionId)?.scrollIntoView();
-  }, [sectionId, visible]);
+  }, [
+    busy,
+    connection,
+    onInvalidateUsage,
+    path,
+    pending,
+    refresh,
+    retryStatus,
+    send,
+    shared,
+    updateAccount,
+  ]);
 
   const message =
     error?.message ??
@@ -191,9 +372,10 @@ export function ModelAccounts({ shared = false }: { shared?: boolean }) {
       )}
     </Alert>
   );
-  if (!account) return account === undefined ? alert || null : null;
   const { connected, has_credentials, plan_type, display_name, models } =
     account;
+  const displayName =
+    named && !connection ? `${display_name} · default` : display_name;
   const configured = models.length > 0;
   const canDisconnect = connected || has_credentials;
   const usingHost =
@@ -224,37 +406,18 @@ export function ModelAccounts({ shared = false }: { shared?: boolean }) {
         ? "Reconnect"
         : "Connect Codex";
   return (
-    <section
-      id={sectionId}
-      className="space-y-4"
-      aria-labelledby={`${sectionId}-heading`}
-    >
-      <h2
-        id={`${sectionId}-heading`}
-        className="text-lg font-semibold tracking-tight"
-      >
-        {shared ? "Shared Model Connections" : "Model accounts"}
-      </h2>
-      {shared && (
-        <Alert>
-          <AlertDescription>
-            Requests from users and agents using shared Codex models (
-            <code>auth_scope: shared</code>, the default) consume the active
-            ChatGPT account’s Codex plan limits. Models with{" "}
-            <code>auth_scope: user</code> use only each user’s personal
-            connection.
-          </AlertDescription>
-        </Alert>
-      )}
+    <div role="group" aria-labelledby={headingId} className="space-y-3">
       {alert}
       <Card>
         <CardContent className="space-y-3 pt-6">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-3">
+            <div className="flex min-w-0 items-center gap-3">
               <ConnectionIcon names={[display_name]} iconName="TbBrandOpenai" />
               <div className="min-w-0">
-                <h3 className="font-medium">{display_name}</h3>
-                <p className="text-sm text-muted-foreground">
+                <h3 id={headingId} className="break-words font-medium">
+                  {displayName}
+                </h3>
+                <p className="break-words text-sm text-muted-foreground">
                   {configured
                     ? `Models: ${models.join(", ")}`
                     : shared
@@ -300,12 +463,13 @@ export function ModelAccounts({ shared = false }: { shared?: boolean }) {
               login.
             </p>
           )}
+          {usage && <ConnectionUsage usage={usage} connected={connected} />}
           {pending && <DeviceCode key={pending.login_id} challenge={pending} />}
         </CardContent>
       </Card>
       <ConfirmDialog
         open={confirm}
-        title={`Disconnect ${display_name}?`}
+        title={`Disconnect ${displayName}?`}
         description={
           shared
             ? "Only MindRoom’s dashboard-managed login will be removed. Host CLI files (CODEX_HOME or ~/.codex) are never modified. If a host CLI login exists, it will become active again."
@@ -318,6 +482,6 @@ export function ModelAccounts({ shared = false }: { shared?: boolean }) {
           void run("disconnect");
         }}
       />
-    </section>
+    </div>
   );
 }

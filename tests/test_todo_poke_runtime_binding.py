@@ -75,7 +75,12 @@ from tests.runtime_fixture_helpers import (
     runtime_paths_for,
     test_runtime_paths,
 )
-from tests.scheduling_helpers import schedule_runtime_paths, scheduled_task_state_event, serve_full_room_state
+from tests.scheduling_helpers import (
+    SCHEDULE_WRITER_ID,
+    schedule_runtime_paths,
+    scheduled_task_state_event,
+    serve_full_room_state,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -679,8 +684,14 @@ async def test_one_room_snapshot_suppresses_schedules_and_lifecycle_tags(tmp_pat
         room_id,
         [
             scheduled_task_state_event(
-                "next",
-                {"workflow": workflow.model_dump_json(), "status": "pending"},
+                "s1_abc_defghijklmno_ABC_DEFGHIJKLMNO",
+                {
+                    "task_id": "s1_abc_defghijklmno_ABC_DEFGHIJKLMNO",
+                    "workflow": workflow.model_dump_json(),
+                    "status": "pending",
+                    "owner": SCHEDULE_WRITER_ID,
+                    "revision": "r",
+                },
                 room_id=room_id,
             ),
             tag("$active", SNOOZED_THREAD_TAG, until=now + timedelta(hours=1)),
@@ -703,15 +714,22 @@ async def test_one_room_snapshot_suppresses_schedules_and_lifecycle_tags(tmp_pat
         {"code": _bot(client=unjoined_client), "reviewer": _bot(client=joined_client)},
     )
 
-    assert await coordinator._suppressed_threads_query(room_id, ("code", "reviewer")) == frozenset(
-        {
-            "$scheduled",
-            "$active",
-            "$resolved",
-            "$pinned",
-        },
+    full_state = joined_client.room_get_state.return_value
+
+    async def select(_client: nio.AsyncClient, room_id: str, event_types: tuple[str, ...]) -> nio.RoomGetStateResponse:
+        return nio.RoomGetStateResponse([event for event in full_state.events if event["type"] in event_types], room_id)
+
+    filtered_state = AsyncMock(side_effect=select)
+    with patch.object(type(joined_client), "room_get_filtered_state", filtered_state, create=True):
+        assert await coordinator._suppressed_threads_query(room_id, ("code", "reviewer")) == frozenset(
+            {"$scheduled", "$active", "$resolved", "$pinned"},
+        )
+    filtered_state.assert_awaited_once_with(
+        joined_client,
+        room_id,
+        ("com.mindroom.scheduled.task", "com.mindroom.scheduled.slot", THREAD_TAGS_EVENT_TYPE),
     )
-    joined_client.room_get_state.assert_awaited_once_with(room_id)
+    joined_client.room_get_state.assert_not_awaited()
     unjoined_client.room_get_state.assert_not_awaited()
 
 

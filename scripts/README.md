@@ -98,6 +98,8 @@ uv run python scripts/testing/fuzz_live_matrix.py --profile chaos --seed 42 --st
 uv run python scripts/testing/fuzz_live_matrix.py --trace tests/fixtures/matrix_fuzz/limited_sync_concurrent_branch_replay.json
 ```
 
+During setup and after each batch, randomized fuzz waits for exactly one terminal direct reply per source, then observes a quiet window after reply edits before advancing.
+
 The `chaos` profile adds concurrent clients across multiple rooms, hot-thread traffic, in-flight edits and redactions, MindRoom restarts, Tuwunel restarts, and downtime followed by recovery.
 It settles at generated checkpoints and audits the final Matrix view against exact source events, response bodies, redaction provenance, and durable turn records in the current event journal.
 It uses the installed `mindroom-nio` dependency from `uv.lock`; no separate source checkout is required.
@@ -115,19 +117,20 @@ This replays the captured backlog against the event journal; it does not require
 Failure bundles retain the scenario, realized operation order, logs, runtime provenance, and audit evidence under `--artifact-root`.
 The `saturation` profile retains the original short-stream scenario; use `sustained-stream-capacity` for the long-running capacity gate.
 
-`--restart-interval` is the only knob that decides how much recovery a fuzz run exercises, so the command above passes it explicitly.
-The default of 100 buys one interruption in a 200-step run; `5` buys around forty.
+`--restart-interval` controls how frequently the randomized workload schedules interruptions, so the gate passes it explicitly.
+With seed 42, 200 steps, 45 threads, and an interval of `5`, the gate schedules 24 interruptions: 12 SIGINT restarts and 12 SIGKILLs.
 
-Forty rather than four because one interruption is not a sample.
+Repeated interruptions matter because one is not a sample.
 A crashed turn has two ways back: the journal replays it, or the homeserver re-delivers it because the sync checkpoint never advanced past it, and the second path hides a broken first one whenever it happens to fire.
 Measured against a MindRoom whose cross-process turn replay was disabled: four interruptions were all rescued by re-delivery and the run reported `PASS`, while twenty-four found the hole after sixteen batches and failed with `admitted_never_dispatched`.
 That is the whole argument for the interval, and the reason a run that quietly took the default is not the gate.
 
-Each interruption is scheduled as the tail of a batch that still owes the agent a reply, and the harness waits for that batch to become durable-but-unfinished in the journal before it takes the process down.
-That is what makes it land inside a turn instead of against an idle runtime, which is all a restart between drained batches could ever do.
-Interruptions alternate between two kinds, because they prove different things:
+Before sending an interrupted batch, the harness arms the model stub for that batch's first reply-bearing operation.
+It requires both the responder's request for that exact source to be held at the stub and the acknowledged Matrix event to be pending in the responder's journal for that room.
+The hold lasts through process exit and is released before the replacement boots, so recovery can make a fresh model call.
+Interruptions alternate between two kinds:
 
-- `restart_mindroom` sends SIGINT, so MindRoom drains.
+- `restart_mindroom` sends SIGINT, so MindRoom shuts down orderly and can hand an unfinished turn to durable recovery.
 The run fails if the child ignores the signal until the harness has to kill it, exits with an unexpected status, or never logs an orderly bot shutdown.
 - `crash_mindroom` sends SIGKILL, so nothing drains and every committed, unsettled obligation is owed to durable recovery.
   There is no shutdown verdict to check here; each interrupted source must have exact response attribution or independently proven deliberate supersession.
@@ -138,8 +141,8 @@ No router message ever resumes interrupted work: replay continues an interrupted
 `ledger_superseded_sources` and `superseded_interrupted_bodies` count superseded outcomes separately, while `completed_final_bodies` counts completed responses and the original generation remains unchanged.
 `dropped_interrupted_regenerations` counts replies left on a regeneration a restart cut short, whose edit MindRoom then declined because a later message followed.
 
-A run whose interruptions all found an idle journal fails instead of reporting the count as coverage.
-`restarts`, `crashes`, and `interruptions_with_work_outstanding` are all in the result JSON, and the third must equal the sum of the first two.
+If even one scheduled interruption cannot prove this hold and exact pending admission, the run fails rather than counting an idle or unrelated restart as coverage.
+`interruptions_with_work_outstanding` is the sum of `restarts` and `crashes` in the result JSON; both are counted only after the interruption is proven.
 `restart_drain_incomplete` counts the production `runtime_drain_incomplete_with_durable_dispatch_recovery` marker over the whole run.
 It is reported rather than gated: a graceful restart taken mid-turn is allowed to hand unfinished work to durable recovery, and that the work still comes back is what the reply oracle checks.
 
@@ -185,7 +188,7 @@ It runs the fuzz profile with restarts turned up and then the restart-recovery p
 This gate is deliberately not a CI job, and the reason is wall time and latency sensitivity rather than missing infrastructure.
 The harness needs nothing supplied: it starts its own Tuwunel through `just local-instances-create`, its own model stub, and its own MindRoom child, so Docker is the only requirement and `ubuntu-latest` has it.
 What it needs that a shared runner does not have is quiet.
-Measured here on 32 cores at load 16, a deliberately small 40-step, 6-thread, 3-interruption run took 105 seconds end to end at 4.9 seconds per agent turn; the gate above is 200 steps across 45 threads with around forty interruptions, and every interruption is a full MindRoom boot.
+Measured here on 32 cores at load 16, a deliberately small 40-step, 6-thread, 3-interruption run took 105 seconds end to end at 4.9 seconds per agent turn; the gate’s randomized profile is 200 steps across 45 threads with 24 interruptions, and every interruption includes a full MindRoom boot.
 The harness scales its deadlines from measured turn latency and prints a contention warning precisely because that latency is what decides whether a red run means anything, so a busy four-core runner does not fail fast — it fails slowly, for reasons that have nothing to do with the code under test.
 A gate that is allowed to be flaky gets muted, which leaves the same hole this section exists to close while looking like it does not.
 A job that skipped itself would be worse still: it would report green on every PR without ever having run.
@@ -210,7 +213,10 @@ The harness derives its deadlines from the outstanding work and measured latency
 - Graceful shutdown has a separate 60-second outer watchdog so the runtime can complete its sequential cleanup phases.
   Forced kills, unexpected exit status, and missing orderly shutdown evidence still fail the run.
 
-When a wait does fail, the harness reads the run's own `mindroom_data/tracking/event_journal.db` and reports where each missing reply's source event actually stopped: `not_admitted`, `admitted_never_dispatched`, `dispatched_never_sent`, `settled_without_reply`, or `sent_but_unobserved`.
+When a wait does fail, the harness reads the run's own `mindroom_data/tracking/event_journal.db` and reports where each missing reply's source event actually stopped: `not_admitted`, `admitted_never_dispatched`, `dispatched_never_sent`, `settled_without_reply`, or `matrix_acknowledged`.
+An ACK names a delivery Matrix accepted, not an observation by the harness.
+The live reply index distinguishes a visible but incomplete reply, no observed reply, and a previously observed reply that was removed, including the redaction event and sender when available.
+Neither an ACK nor a removed reply satisfies the exact reply requirement.
 The report also names the per-room pending depth and the event at the head of the blocked lane.
 
 Every run prints a preflight line describing the contention it is competing with (host cores and load average, Docker CPU and memory limits, and the number of other test processes running), and repeats it at failure.

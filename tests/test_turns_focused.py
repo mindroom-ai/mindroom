@@ -224,6 +224,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.event_info import EventInfo
     from mindroom.matrix.identity import MatrixID
     from mindroom.matrix.thread_history_result import ThreadHistoryResult
+    from mindroom.message_target import ResponseLifecycleKey
     from mindroom.response_runner import ResponseRunner
     from mindroom.teams.formation import TeamResolution
     from mindroom.turn_record import FixedReply
@@ -260,6 +261,7 @@ class _RecordingConversations:
     edited_sources: list[str] = field(default_factory=list)
     # The messages ingress asked to have told to a running reply.
     notice_requests: list[str] = field(default_factory=list)
+    continued_replies: dict[str, ResponseLifecycleKey | None] = field(default_factory=dict, init=False)
 
     def has_active_response_for_target(self, target: MessageTarget) -> bool:  # noqa: ARG002
         return False
@@ -269,6 +271,12 @@ class _RecordingConversations:
 
     def note_edited_source(self, source_event_id: str) -> None:
         self.edited_sources.append(source_event_id)
+
+    def hold_interrupted_replay(self, claim: TurnClaim, room_id: str, thread_id: str | None) -> None:
+        pass
+
+    def continues_interrupted_reply(self, key: ResponseLifecycleKey, sources: Iterable[str]) -> bool:  # noqa: ARG002
+        return False
 
     async def reserve_response_lifecycle(self, response_envelope: MessageEnvelope) -> _ImmediateLifecycleReservation:  # noqa: ARG002
         return _ImmediateLifecycleReservation()

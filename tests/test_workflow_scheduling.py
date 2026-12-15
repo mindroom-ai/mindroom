@@ -41,7 +41,7 @@ from tests.runtime_fixture_helpers import (
     runtime_paths_for,
     test_runtime_paths,
 )
-from tests.scheduling_helpers import serve_task_state_events
+from tests.scheduling_helpers import serve_empty_schedule_slots, serve_full_room_state, serve_task_state_events
 
 
 def _runtime_bound_config(config: Config, *, usernames: dict[str, str] | None = None) -> Config:
@@ -612,6 +612,9 @@ class TestIntegrationWithScheduling:
     async def test_schedule_task_workflow_path(self) -> None:
         """Test that schedule_task persists a local-time recurring cron workflow."""
         client = AsyncMock()
+        client.user_id = "@bot:server"
+        serve_full_room_state(client, "!room:server")
+        serve_empty_schedule_slots(client)
         client.room_put_state = AsyncMock(return_value=nio.RoomPutStateResponse("$scheduled-state", "!room:server"))
         config, room = _research_room_config()
 

@@ -68,6 +68,7 @@ from mindroom.config.models import (
     ModelConfig,
     ModelTable,
     RouterConfig,
+    allows_connection_fallback,
     effective_model_reference,
     fallback_references,
     reject_unmergeable_spellings,
@@ -136,6 +137,7 @@ from mindroom.matrix_identifiers import (
 from mindroom.mcp.config import MCPServerConfig, normalize_mcp_server_id
 from mindroom.prompt_templates import render_prompt_template, validate_prompt_template_fields
 from mindroom.prompts import PROMPT_DEFAULT_NAMES, PROMPT_DEFAULTS
+from mindroom.providers.identity import configured_model_prices, model_identity
 from mindroom.room_settings import REPLY_MODE, THREAD_MODE, resolve_room_setting
 from mindroom.tool_system.worker_routing import unsupported_shared_only_integration_names
 from mindroom.workspaces import runs_in_sandbox_runner, validate_workspace_template_dir
@@ -555,6 +557,18 @@ class Config(BaseModel):
         return fallback if fallback is not None else f"Unknown {label}: {model!r}"
 
     @model_validator(mode="after")
+    def validate_codex_allowance_guards(self) -> Config:
+        """Prevent bypassing the included usage guard by selecting another model on the same login."""
+        guarded: dict[str, bool] = {}
+        for model in self.models.values():
+            if (slot := model.codex_connection) is None:
+                continue
+            if guarded.setdefault(slot, model.requires_included_usage) != model.requires_included_usage:
+                msg = f"Models on Codex connection {slot!r} must agree on require_included_usage"
+                raise ValueError(msg)
+        return self
+
+    @model_validator(mode="after")
     def validate_model_fallbacks(self) -> Config:
         """Require each model's ``fallbacks`` to name other configured models, once each, without a cycle."""
         for name, model in self.models.items():
@@ -597,8 +611,26 @@ class Config(BaseModel):
     @model_validator(mode="after")
     def validate_budgets(self) -> Config:
         """Require a configured fallback model for budgets."""
-        if self.budgets is not None and self.budgets.fallback_model not in self.models:
-            msg = self._unknown_model_message("budgets fallback_model", self.budgets.fallback_model)
+        if self.budgets is None:
+            return self
+        fallback = self.budgets.fallback_model
+        if fallback not in self.models:
+            msg = self._unknown_model_message("budgets fallback_model", fallback)
+            raise ValueError(msg)
+        # Substitution starts a new chain. Check it only for named routes the budget can actually substitute.
+        destination = self.models[fallback]
+        chain = (destination, *(self.models[ref] for ref in fallback_references(self.models, fallback)))
+        priced = {identity for identity, _, _ in configured_model_prices(self.models)}
+        if destination.codex_connection is not None or any(
+            model.codex_connection is not None
+            and any(not allows_connection_fallback(model, candidate) for candidate in chain)
+            and model_identity(model) in priced
+            for model in self.models.values()
+        ):
+            msg = (
+                "budgets.fallback_model and its fallbacks cannot switch Codex connections "
+                "or substitute for models that require included Codex usage"
+            )
             raise ValueError(msg)
         return self
 

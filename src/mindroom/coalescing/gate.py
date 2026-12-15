@@ -245,6 +245,8 @@ class CoalescingGate:
         wait_for_thread_response_idle: Callable[[str, str | None], Awaitable[None]] | None = None,
         room_scope_is_single_conversation: Callable[[str], bool] | None = None,
         active_thread_ids_for_room: Callable[[str], Collection[str | None]] | None = None,
+        is_preparing_replay: Callable[[str, str | None], bool] | None = None,
+        hold_interrupted_replay: Callable[[TurnClaim, str, str | None], None] | None = None,
         timestamp_formatter: TimestampFormatter | None = None,
         on_dispatch_failure: Callable[[str, tuple[str, ...]], None] | None = None,
         on_undelivered_source: Callable[[str, str], None] | None = None,
@@ -252,9 +254,9 @@ class CoalescingGate:
     ) -> None:
         """Build the gate on the response owner's conversation state and the journal's source handoffs.
 
-        ``wait_for_thread_response_idle`` and ``active_thread_ids_for_room`` read
-        which conversations have a response running; ``on_dispatch_failure``,
-        ``on_undelivered_source``, and ``on_intentionally_ignored_sources`` hand
+        ``is_preparing_replay`` and ``active_thread_ids_for_room`` distinguish preparing
+        work from a running response, while ``wait_for_thread_response_idle`` waits for both.
+        ``on_dispatch_failure``, ``on_undelivered_source``, and ``on_intentionally_ignored_sources`` hand
         sources the gate no longer owns back to the journal.
         """
         self._dispatch_turn = dispatch_turn
@@ -263,6 +265,8 @@ class CoalescingGate:
         self._wait_for_thread_response_idle = wait_for_thread_response_idle
         self._room_scope_is_single_conversation = room_scope_is_single_conversation
         self._active_thread_ids_for_room = active_thread_ids_for_room
+        self._is_preparing_replay = is_preparing_replay
+        self._hold_interrupted_replay = hold_interrupted_replay
         self._timestamp_formatter = timestamp_formatter
         self._on_dispatch_failure = on_dispatch_failure
         self._on_undelivered_source = on_undelivered_source
@@ -392,6 +396,9 @@ class CoalescingGate:
         if submission_id is None and ready_result is not None:
             marker = submission_marker(ready_result.pending_event)
             submission_id = marker.submission_id if marker is not None else None
+        owner = ready_result.pending_event.claim if ready_result is not None else claim
+        if owner is not None and self._hold_interrupted_replay is not None and self._key_is_single_conversation(key):
+            self._hold_interrupted_replay(owner, key.room_id, key.thread_id)
         self._lanes.submit(
             slot,
             key=key,
@@ -948,9 +955,17 @@ class CoalescingGate:
         marker = submission_marker(pending_event)
         if marker is not None and self._has_queued_submission(key, event.sender, marker.submission_id):
             return key
+        if pending_event.claim is not None and pending_event.claim.prepares_replay(key.room_id, key.thread_id):
+            return key
+        active_response = self._conversation_is_busy(key)
+        preparing = (
+            self._is_preparing_replay is not None
+            and self._key_is_single_conversation(key)
+            and self._is_preparing_replay(key.room_id, key.thread_id)
+        )
         follow_up_key = active_follow_up_coalescing_key(key.room_id, key.thread_id)
         # An idle notification wakes the follow-up drain, but it may not have claimed its queue yet.
-        if not self._conversation_is_busy(key) and (
+        if not (active_response or preparing) and (
             marker is None or not self._has_queued_submission(follow_up_key, event.sender, marker.submission_id)
         ):
             return key
@@ -964,7 +979,7 @@ class CoalescingGate:
             # wait for the response. An upload still waits, since a caption that mentions this agent may follow, and so
             # does a message from a sender already waiting here, such as the next segment of a split reply.
             return key
-        if not source_kind_bypasses_coalescing(pending_event.facts.source_kind):
+        if active_response and not source_kind_bypasses_coalescing(pending_event.facts.source_kind):
             pending_event.event = replace(pending_event.event, active_follow_up=True)
         return follow_up_key
 
@@ -1196,9 +1211,7 @@ class CoalescingGate:
         """
         if (split := self._split_reply(queued, start)) is not None:
             return split.length
-        if key.thread_id is not None or (
-            self._room_scope_is_single_conversation is not None and self._room_scope_is_single_conversation(key.room_id)
-        ):
+        if self._key_is_single_conversation(key):
             return None
         end, last_batchable = self._room_send_burst(queued, start) if send_burst_at is None else send_burst_at(start)
         return end - start if last_batchable >= start else 1
@@ -1385,15 +1398,14 @@ class CoalescingGate:
             await self._dispatch_claim(key, gate, claimed_admissions)
         return True
 
-    def _allows_parallel_root_preparation(self, key: CoalescingKey) -> bool:
-        return (
-            key.thread_id is None
-            and not is_active_follow_up_coalescing_key(key)
-            and not (
-                self._room_scope_is_single_conversation is not None
-                and self._room_scope_is_single_conversation(key.room_id)
-            )
+    def _key_is_single_conversation(self, key: CoalescingKey) -> bool:
+        # A top-level lane in a threaded room can collect unrelated roots.
+        return key.thread_id is not None or (
+            self._room_scope_is_single_conversation is not None and self._room_scope_is_single_conversation(key.room_id)
         )
+
+    def _allows_parallel_root_preparation(self, key: CoalescingKey) -> bool:
+        return not is_active_follow_up_coalescing_key(key) and not self._key_is_single_conversation(key)
 
     def _finish_root_dispatch(self, task: asyncio.Task[None]) -> None:
         key, gate = self._root_dispatches.pop(task)
@@ -1648,7 +1660,8 @@ class _CoalescingDrainCoordinator:
         return [
             gate.drain_task
             for gate in self.gate._owned_gates()
-            if gate.drain_task is not None and not gate.drain_task.done()
+            if gate.drain_task is not None
+            and (not gate.drain_task.done() or gate.drain_task in self.gate._root_dispatches)
         ]
 
     async def _abandon_gate_work_for_bounded_shutdown(self) -> None:
@@ -1698,10 +1711,14 @@ class _CoalescingDrainCoordinator:
             return False, False
         if not self.gate._is_bounded_drain(self.context):
             await asyncio.gather(*tasks_to_await, return_exceptions=True)
-            return False, False
-        done, pending = await asyncio.wait(tasks_to_await, timeout=self.context.remaining_seconds())
-        if done:
-            await asyncio.gather(*done, return_exceptions=True)
+            pending: set[asyncio.Task[None]] = set()
+        else:
+            done, pending = await asyncio.wait(tasks_to_await, timeout=self.context.remaining_seconds())
+            if done:
+                await asyncio.gather(*done, return_exceptions=True)
+        if any(task.done() for task in self.gate._root_dispatches):
+            # A terminal root's done callback may still own its claimed admissions.
+            await asyncio.sleep(0)
         if not pending:
             return False, False
         if not any(

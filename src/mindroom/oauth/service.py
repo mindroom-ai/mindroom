@@ -189,9 +189,9 @@ def oauth_public_base_url(runtime_paths: RuntimePaths, provider: OAuthProvider |
         return configured
 
     if provider is not None:
-        client_config = provider.client_config(runtime_paths)
-        if client_config is not None:
-            parsed = urlparse(client_config.redirect_uri)
+        resolution = provider.client_config_resolution(runtime_paths)
+        if resolution is not None and not resolution.platform_relayed:
+            parsed = urlparse(resolution.config.redirect_uri)
             if parsed.scheme and parsed.netloc:
                 return f"{parsed.scheme}://{parsed.netloc}"
 
@@ -371,8 +371,9 @@ def oauth_connection_required(
     if reason == OAUTH_RESET_REQUIRED_REASON:
         instruction = (
             f"{context.provider.display_name} credentials for this requester cannot be read. "
-            "Use the Tools tab of the authenticated MindRoom dashboard to reset this provider connection, "
-            "then reconnect and retry the request."
+            "If you can manage the affected connection in the Connections portal, choose Reset connection there. "
+            "If eligible, you can also use an agent-issued reset link. If authorized, reset the connection in the "
+            "Tools tab of the authenticated MindRoom dashboard. Then reconnect and retry the request."
         )
         return OAuthConnectionRequired(
             instruction,

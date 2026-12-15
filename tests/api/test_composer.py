@@ -508,11 +508,13 @@ async def test_partial_model_output_cannot_replace_draft(api: _Api, stop_reason:
     assert (response.status_code, response.json()) == (502, {"detail": "Model returned an incomplete rewrite"})
 
 
-async def test_personal_codex_uses_only_the_canonical_requesters_login(api: _Api) -> None:
+@pytest.mark.parametrize("slot", [None, "work"])
+async def test_personal_codex_uses_only_the_canonical_requesters_login(api: _Api, slot: str | None) -> None:
     """Only the signed-in owner can use a personal model, including through the owner's configured alias."""
     alias = "@alicealias:localhost"
+    extra = {"auth_scope": "user"} if slot is None else {"auth_scope": "user", "connection": slot}
     api.publish(
-        models={"default": {"provider": "codex", "id": "gpt-6.2-sol", "extra_kwargs": {"auth_scope": "user"}}},
+        models={"default": {"provider": "codex", "id": "gpt-6.2-sol", "extra_kwargs": extra}},
         authorization={"aliases": {_ALICE: [alias]}},
     )
     write_codex_auth(
@@ -525,7 +527,7 @@ async def test_personal_codex_uses_only_the_canonical_requesters_login(api: _Api
     assert missing.status_code == 503
     assert "Connect your Codex account" in missing.json()["detail"]
     api.build.side_effect = None  # Don't send the draft to Codex once the test login is present.
-    home = user_codex_home(api.paths.storage_root, _ALICE)
+    home = user_codex_home(api.paths.storage_root, _ALICE, slot)
     write_codex_auth(
         home,
         {"auth_mode": "chatgpt", "tokens": {"access_token": "stored-test-access", "refresh_token": "saved"}},

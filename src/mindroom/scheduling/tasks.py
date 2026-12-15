@@ -8,7 +8,7 @@ import json
 import typing
 import uuid
 from collections import Counter
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Literal
@@ -36,10 +36,15 @@ from mindroom.config.resolution import entity_timezone
 from mindroom.config.validation import validate_timezone_name
 from mindroom.entity_resolution import entity_identity_registry, persisted_bot_user_ids
 from mindroom.logging_config import get_logger
+from mindroom.matrix.client_visible_messages import has_redaction_marker
 from mindroom.matrix.identity import MatrixID
 from mindroom.matrix.mentions import parse_mentions_in_text
 from mindroom.matrix.state_failures import StateFailure, state_failure
-from mindroom.matrix_content_keys import SCHEDULED_TASK_EVENT_TYPE
+from mindroom.matrix_content_keys import (
+    SCHEDULED_SLOT_EVENT_TYPE,
+    SCHEDULED_TASK_EVENT_TYPE,
+    SCHEDULED_TASK_EVENT_TYPES,
+)
 from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.scheduling.errors import (
     ScheduledTaskNotFoundError,
@@ -50,11 +55,14 @@ from mindroom.scheduling.errors import (
     refused_for_power,
 )
 from mindroom.scheduling.recurring_schedule import next_cron_run_utc
+from mindroom.scheduling.slots import SETTLED_SCHEDULE_STATUSES, new_slot_task_id, schedule_address
 from mindroom.steward_duties import moderator_rights_message
 from mindroom.tool_approval_grants import ScheduledCallBinding, canonical_arguments
 from mindroom.tool_system.plugins import config_plugins
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.scheduling.runtime import ScheduledTaskRuntime
@@ -100,12 +108,12 @@ SCHEDULE_CANCELLED_REASON = "Schedule cancelled."
 _SCHEDULE_TYPE_CHANGE_NOT_SUPPORTED_ERROR = "Changing schedule_type is not supported; cancel and recreate the schedule"
 
 # Shared by the runtime and API clients in this process; Matrix state has no compare-and-swap.
-_scheduled_task_state_locks: WeakValueDictionary[tuple[str, str, str], asyncio.Lock] = WeakValueDictionary()
+_scheduled_task_state_locks: WeakValueDictionary[tuple[str, str, str, str], asyncio.Lock] = WeakValueDictionary()
 
 
 def scheduled_task_state_lock(client: nio.AsyncClient, room_id: str, task_id: str) -> asyncio.Lock:
-    """Serialize every write of an existing task's state across local clients: edits, cancellations, and status writes."""
-    key = (client.homeserver, room_id, task_id)
+    """Serialize claims and mutations of one state address across local clients and task generations."""
+    key = (client.homeserver, room_id, *schedule_address(task_id))
     lock = _scheduled_task_state_locks.get(key)
     if lock is None:
         lock = asyncio.Lock()
@@ -114,41 +122,6 @@ def scheduled_task_state_lock(client: nio.AsyncClient, room_id: str, task_id: st
 
 
 _logged_unmanaged_authors: set[tuple[str, str]] = set()
-
-
-def _runtime_authored_task_content(
-    room_id: str,
-    event: dict[str, typing.Any],
-    runtime_account_ids: frozenset[str],
-) -> dict[str, typing.Any] | None:
-    """Return a scheduled-task state event's content only when a MindRoom-managed bot account wrote it.
-
-    Any member with power to write room state can write this event type, and its workflow names
-    the requester each trigger runs as, so state from any other sender is ignored.
-    """
-    content = event.get("content")
-    sender = event.get("sender")
-    if not isinstance(content, dict) or not isinstance(sender, str):
-        return None
-    if sender in runtime_account_ids:
-        # LEGACY_COMPAT: Scheduled tasks without a stored owner.
-        # Legacy format: Scheduled-task state content whose "owner" is absent, empty or not a string; every task
-        #   saved before owners were stored.
-        # Last legacy release: v2026.10.675 wrote scheduled-task state without an owner; replacement: the next
-        #   release stores the owner's Matrix ID in the task's state content when the task is saved.
-        # Handling: The account that last wrote the task reads as its owner, and every rewrite stores that owner,
-        #   so a write by the room's steward never moves the task; the router's ID marks a task the router owned.
-        # Coverage: tests/test_scheduled_task_runtime.py::test_task_saved_without_an_owner_keeps_its_writer_as_owner_through_a_rewrite.
-        owner = content.get("owner")
-        return {**content, "owner": owner if isinstance(owner, str) and owner else sender}
-    logger.debug(
-        "scheduled_task_event_ignored_unmanaged_author",
-        room_id=room_id,
-        task_id=event.get("state_key"),
-        event_id=event.get("event_id"),
-        sender=sender,
-    )
-    return None
 
 
 # ---- Workflow scheduling primitives ----
@@ -341,7 +314,7 @@ class ScheduledTaskRecord:
     workflow: ScheduledWorkflow
     revision: str | None = None
     # Matrix ID of the bot that runs the task. A record read from a room always has one: a task stored without an
-    # owner reads with its last writer (`_runtime_authored_task_content`). None only on a record built without a read.
+    # owner reads with its last writer. None only on a record built without a read.
     owner_id: str | None = None
 
 
@@ -584,6 +557,74 @@ def _cancelled_task_content(task_id: str, existing_content: dict[str, object]) -
     return cancelled_content
 
 
+@dataclass(frozen=True)
+class _StoredTask:
+    """A trusted occupant, including enough state to cancel legacy tasks whose workflows no longer parse."""
+
+    task_id: str
+    content: dict[str, object]
+    record: ScheduledTaskRecord | None
+
+
+def _decode_task_event(
+    room_id: str,
+    event: object,
+    runtime_account_ids: frozenset[str],
+    *,
+    pending_only: bool = False,
+) -> _StoredTask | None:
+    """Trust the Matrix envelope, never a claimed sender or a logical ID at the wrong address."""
+    if not isinstance(event, dict) or event.get("room_id", room_id) != room_id:
+        return None
+    event_type, state_key, sender, content = (event.get(key) for key in ("type", "state_key", "sender", "content"))
+    if (
+        event_type not in SCHEDULED_TASK_EVENT_TYPES
+        or not isinstance(state_key, str)
+        or not isinstance(sender, str)
+        or not isinstance(content, dict)
+    ):
+        return None
+    if sender not in runtime_account_ids:
+        logger.debug(
+            "scheduled_task_event_ignored_unmanaged_author",
+            room_id=room_id,
+            task_id=state_key,
+            event_id=event.get("event_id"),
+            sender=sender,
+        )
+        return None
+    task_id = state_key if event_type == SCHEDULED_TASK_EVENT_TYPE else content.get("task_id")
+    if (
+        not isinstance(task_id, str)
+        or schedule_address(task_id) != (event_type, state_key)
+        or (pending_only and _stored_task_status(content) != "pending")
+    ):
+        return None
+    owner = content.get("owner")
+    if event_type == SCHEDULED_TASK_EVENT_TYPE and (not isinstance(owner, str) or not owner):
+        # LEGACY_COMPAT: Scheduled tasks without a stored owner.
+        # Legacy format: Scheduled-task state content whose "owner" is absent, empty or not a string.
+        # Last legacy release: v2026.10.675; its successor stores an explicit owner.
+        # Handling: The last writer reads as its owner; rewrites keep that owner even through a different steward.
+        # Coverage: tests/test_scheduled_task_runtime.py::test_task_saved_without_an_owner_keeps_its_writer_as_owner_through_a_rewrite.
+        content = {**content, "owner": sender}
+    record = _parse_scheduled_task_record(room_id, task_id, content)
+    if event_type == SCHEDULED_SLOT_EVENT_TYPE and (
+        record is None
+        or record.workflow.room_id != room_id
+        or not (record.owner_id or "").strip()
+        or record.status != content.get("status")
+        or not (
+            (record.revision or "").strip()
+            if record.status == "pending"
+            else record.status in SETTLED_SCHEDULE_STATUSES
+        )
+        or has_redaction_marker(event)
+    ):
+        return None
+    return _StoredTask(task_id, content, record)
+
+
 def task_records(
     room_id: str,
     state_response: nio.RoomGetStateResponse,
@@ -595,24 +636,14 @@ def task_records(
     tasks: list[ScheduledTaskRecord] = []
     unmanaged: Counter[str] = Counter()
     for event in state_response.events:
-        if not isinstance(event, dict) or event.get("type") != SCHEDULED_TASK_EVENT_TYPE:
+        if not isinstance(event, dict) or event.get("type") not in SCHEDULED_TASK_EVENT_TYPES:
             continue
-
-        state_key = event.get("state_key")
-        content = _runtime_authored_task_content(room_id, event, runtime_account_ids)
         sender = event.get("sender")
-        if content is None and isinstance(sender, str) and isinstance(event.get("content"), dict):
+        if isinstance(sender, str) and sender not in runtime_account_ids and isinstance(event.get("content"), dict):
             unmanaged[sender] += 1
-        if not isinstance(state_key, str) or content is None:
-            continue
-        # A room keeps every finished task's state, so only the records a caller wants are parsed.
-        if not include_non_pending and _stored_task_status(content) != "pending":
-            continue
-
-        task = _parse_scheduled_task_record(room_id, state_key, content)
-        if not task:
-            continue
-        tasks.append(task)
+        stored = _decode_task_event(room_id, event, runtime_account_ids, pending_only=not include_non_pending)
+        if stored is not None and stored.record is not None:
+            tasks.append(stored.record)
 
     for sender, count in unmanaged.items():
         key = (room_id, sender)
@@ -622,12 +653,16 @@ def task_records(
     return tasks
 
 
-async def _room_state_for_tasks(client: nio.AsyncClient, room_id: str) -> nio.RoomGetStateResponse:
-    """Read a room's full state to list or cancel its tasks, or raise that its tasks cannot be retrieved."""
+async def _room_state_for_tasks(
+    client: nio.AsyncClient,
+    room_id: str,
+    event_types: tuple[str, ...] = SCHEDULED_TASK_EVENT_TYPES,
+) -> nio.RoomGetStateResponse:
+    """Read room state to list or cancel its tasks, or raise that its tasks cannot be retrieved."""
     try:
-        response = await read_filtered_room_state(client, room_id, (SCHEDULED_TASK_EVENT_TYPE,))
-    except (aiohttp.ClientError, nio.LocalProtocolError) as exc:
-        # nio raises a response that broke off, or a read through a lent client its bot closed since.
+        response = await read_filtered_room_state(client, room_id, event_types)
+    except (aiohttp.ClientError, nio.LocalProtocolError, TimeoutError) as exc:
+        # nio can raise for broken-off or timed-out reads, or a read through a lent client that has since closed.
         msg = f"Unable to retrieve scheduled tasks: {type(exc).__name__}: {exc}"
         raise ScheduledTaskStateReadError(msg) from exc
     if not isinstance(response, nio.RoomGetStateResponse):
@@ -693,21 +728,21 @@ async def _homeserver_returns_full_state_events(client: nio.AsyncClient, room_id
     return full.content.get("content") == bare.content
 
 
-async def _read_scheduled_task_state(
+async def _read_task_event(
     client: nio.AsyncClient,
     room_id: str,
     task_id: str,
-    runtime_paths: RuntimePaths,
-) -> dict[str, typing.Any] | None:
-    """Fetch one scheduled-task state payload, treating state not written by MindRoom as absent."""
+) -> dict[str, object] | None:
+    """Read one full state event at its physical address; only a bona fide missing response means empty."""
+    event_type, key = schedule_address(task_id)
     failure = f"Failed to get scheduled task `{task_id}` from room `{room_id}`"
     try:
         # Nio's state-event read omits the sender; Synapse and Tuwunel return the full event for format=event.
         response = await client._send(
             nio.RoomGetStateEventResponse,
             "GET",
-            nio.Api._build_path(["rooms", room_id, "state", SCHEDULED_TASK_EVENT_TYPE, task_id], {"format": "event"}),
-            response_data=(SCHEDULED_TASK_EVENT_TYPE, task_id, room_id),
+            nio.Api._build_path(["rooms", room_id, "state", event_type, key], {"format": "event"}),
+            response_data=(event_type, key, room_id),
         )
     except asyncio.CancelledError:
         raise
@@ -721,14 +756,64 @@ async def _read_scheduled_task_state(
         raise ScheduledTaskStateReadError(msg)
     event = response.content
     if not isinstance(event.get("sender"), str) or not isinstance(event.get("content"), dict):
-        msg = f"Scheduled task `{task_id}` in room `{room_id}` was not returned as a full state event"
+        msg = f"{failure}: was not returned as a full state event"
         raise ScheduledTaskStateReadError(msg)
     # A server that ignores format=event returns the state content itself, whose author can shape it like a
     # bot-written event, so only a server proven to return whole events names the sender.
     if not await _homeserver_returns_full_state_events(client, room_id):
-        msg = f"Scheduled task `{task_id}` in room `{room_id}` was read from a homeserver that ignores format=event"
+        msg = f"{failure}: homeserver ignores format=event"
         raise ScheduledTaskStateReadError(msg)
-    return _runtime_authored_task_content(room_id, event, persisted_bot_user_ids(runtime_paths))
+    if (event.get("type"), event.get("state_key")) != (event_type, key) or event.get("room_id", room_id) != room_id:
+        msg = f"{failure}: homeserver returned a different state address"
+        raise ScheduledTaskStateReadError(msg)
+    return event
+
+
+async def _read_scheduled_task_state(
+    client: nio.AsyncClient,
+    room_id: str,
+    task_id: str,
+    runtime_paths: RuntimePaths,
+) -> _StoredTask | None:
+    event = await _read_task_event(client, room_id, task_id)
+    stored = _decode_task_event(room_id, event, persisted_bot_user_ids(runtime_paths)) if event is not None else None
+    return stored if stored is not None and stored.task_id == task_id else None
+
+
+@asynccontextmanager
+async def _claim_schedule_slot(context: ToolRuntimeContext) -> AsyncIterator[str]:
+    """Claim a same-owner settled slot or a new address, holding its lock through publication."""
+    client, room_id, paths = context.client, context.room_id, context.runtime_paths
+    response = await _room_state_for_tasks(client, room_id, (SCHEDULED_SLOT_EVENT_TYPE,))
+    runtime_account_ids = persisted_bot_user_ids(paths)
+    for event in response.events:
+        # A full-state fallback may contain legacy tasks and unrelated state.
+        if not isinstance(event, dict) or event.get("type") != SCHEDULED_SLOT_EVENT_TYPE:
+            continue
+        candidate = _decode_task_event(room_id, event, runtime_account_ids)
+        if candidate is None or not _reusable_slot(candidate, client.user_id):
+            continue
+        async with scheduled_task_state_lock(client, room_id, candidate.task_id):
+            try:
+                current = await _read_scheduled_task_state(client, room_id, candidate.task_id, paths)
+            except ScheduledTaskStateReadError as error:
+                logger.warning("schedule_slot_claim_read_failed", room_id=room_id, error=str(error))
+                continue
+            if _reusable_slot(current, client.user_id):
+                yield new_slot_task_id(reuse=candidate.task_id)
+                return
+    while True:
+        task_id = new_slot_task_id()
+        async with scheduled_task_state_lock(client, room_id, task_id):
+            if await _read_task_event(client, room_id, task_id) is None:
+                yield task_id
+                return
+
+
+def _reusable_slot(stored: _StoredTask | None, owner_id: str) -> bool:
+    """A valid settled record, owned by this bot; callers consider only slot addresses."""
+    record = stored.record if stored is not None else None
+    return record is not None and record.owner_id == owner_id and record.status in SETTLED_SCHEDULE_STATUSES
 
 
 async def get_scheduled_task(
@@ -738,14 +823,13 @@ async def get_scheduled_task(
     runtime_paths: RuntimePaths,
 ) -> ScheduledTaskRecord | None:
     """Fetch and parse a single runtime-authored scheduled task from Matrix state."""
-    content = await _read_scheduled_task_state(client, room_id, task_id, runtime_paths)
-    if content is None:
+    stored = await _read_scheduled_task_state(client, room_id, task_id, runtime_paths)
+    if stored is None:
         return None
-    task = _parse_scheduled_task_record(room_id, task_id, content)
-    if task is None:
+    if stored.record is None:
         msg = f"Task `{task_id}` has invalid stored state; cancel it and schedule it again."
         raise SchedulingError(msg)
-    return task
+    return stored.record
 
 
 async def require_scheduled_task(
@@ -778,12 +862,13 @@ async def _put_scheduled_task_state_content(
         if writer is None:
             logger.warning("scheduled_task_state_refused", room_id=room_id, task_id=task_id, error="no steward")
             raise ScheduledTaskStateRefusedError(moderator_rights_message("save schedules"))
+        event_type, state_key = schedule_address(task_id)
         try:
             outcome: object = await writer.room_put_state(
                 room_id=room_id,
-                event_type=SCHEDULED_TASK_EVENT_TYPE,
+                event_type=event_type,
                 content=content,
-                state_key=task_id,
+                state_key=state_key,
             )
         except Exception as exc:
             outcome = f"{type(exc).__name__}: {exc!s}"
@@ -1059,27 +1144,18 @@ async def schedule_task(
         cron_timezone=cron_timezone,
     )
 
-    task_id = str(uuid.uuid4())[:8]
-    logger.info(
-        "Storing workflow task in Matrix state",
-        task_id=task_id,
-        room_id=room_id,
-        thread_id=workflow.thread_id,
-        new_thread=new_thread,
-        schedule_type=workflow.schedule_type,
-    )
-
     try:
-        # A new task is owned by the bot that saves it; the room's steward only writes its state.
-        await persist_scheduled_task_state(
-            context.client,
-            room_id,
-            task_id,
-            workflow,
-            config=config,
-            owner_id=context.client.user_id,
-            writers=task_runtime,
-        )
+        async with _claim_schedule_slot(context) as task_id:
+            # A new task is owned by the bot that saves it; the room's steward only writes its state.
+            await persist_scheduled_task_state(
+                context.client,
+                room_id,
+                task_id,
+                workflow,
+                config=config,
+                owner_id=context.client.user_id,
+                writers=task_runtime,
+            )
         if task_runtime is not None:
             task_runtime.start_new_task(task_id, workflow, owner_id=context.client.user_id)
     except SchedulingError as e:
@@ -1094,12 +1170,6 @@ def scheduled_call_workflow_digest(task_id: str, workflow: ScheduledWorkflow) ->
     execute_at = None if workflow.execute_at is None else workflow.execute_at.astimezone(UTC).isoformat()
     defining_fields = [task_id, workflow.room_id, workflow.thread_id, workflow.created_by, workflow.message, execute_at]
     return hashlib.sha256(json.dumps(defining_fields, separators=(",", ":")).encode()).hexdigest()
-
-
-def _stored_task_has_scheduled_call(room_id: str, task_id: str, content: dict[str, object]) -> bool:
-    """Return whether a stored task carries a call approval; an unreadable task counts, so cancelling fails closed."""
-    record = _parse_scheduled_task_record(room_id, task_id, content)
-    return record is None or record.workflow.pre_approved_call
 
 
 async def withdraw_scheduled_call(task_id: str, *, reason: str) -> None:
@@ -1213,7 +1283,6 @@ async def schedule_approved_tool_call(
         execute_at=execute_at,
     )
 
-    task_id = str(uuid.uuid4())[:8]
     timezone = entity_timezone(config, agent_name)
     any_arguments_offered = scheduled_call_offers_any_arguments(
         config,
@@ -1227,70 +1296,71 @@ async def schedule_approved_tool_call(
         runtime_paths=context.runtime_paths,
         agent_name=agent_name,
     )
-    workflow = ScheduledWorkflow(
-        schedule_type="once",
-        execute_at=send_at,
-        message=_scheduled_call_trigger_message(
-            agent_name,
-            task_id,
-            tool_name,
-            description,
-            any_arguments_offered=any_arguments_offered,
-        ),
-        description=description,
-        history_limit=0,
-        created_by=scheduled_by,
-        thread_id=thread_id,
-        room_id=room_id,
-        pre_approved_call=True,
-        timezone=timezone,
-        source_event_id=context.reply_to_event_id,
-    )
-    binding = ScheduledCallBinding(
-        task_id=task_id,
-        room_id=room_id,
-        thread_id=thread_id,
-        requester_id=scheduled_by,
-        agent_name=agent_name,
-        toolkit_name=call.toolkit_name,
-        tool_name=tool_name,
-        arguments_json=canonical_arguments(arguments),
-        workflow_digest=scheduled_call_workflow_digest(task_id, workflow),
-        execute_at_ns=int(send_at.timestamp() * 1_000_000_000),
-    )
-    # Publish the task only once its card exists, so no cancel or edit can reach a task whose
-    # card is still being prepared; a card whose task never published is withdrawn.
-    task_published = False
-    # None until the request answers: a request that raised may have reserved its card.
-    card_reserved: bool | None = None
-    manager = approval_manager.get_approval_store()
-    try:
-        card_reserved = manager is not None and await manager.request_scheduled_call_approval(
-            binding,
-            approver_user_id=approver_id,
-            scheduled_for_text=_format_local_time(send_at, timezone),
-            any_arguments_offered=any_arguments_offered,
-        )
-        if not card_reserved:
-            msg = "Could not post an approvable approval card for this call; nothing was scheduled."
-            raise SchedulingError(msg)
-        try:
-            await persist_scheduled_task_state(
-                context.client,
-                room_id,
+    async with _claim_schedule_slot(context) as task_id:
+        workflow = ScheduledWorkflow(
+            schedule_type="once",
+            execute_at=send_at,
+            message=_scheduled_call_trigger_message(
+                agent_name,
                 task_id,
-                workflow,
-                config=config,
-                owner_id=context.client.user_id,
-                writers=task_runtime,
+                tool_name,
+                description,
+                any_arguments_offered=any_arguments_offered,
+            ),
+            description=description,
+            history_limit=0,
+            created_by=scheduled_by,
+            thread_id=thread_id,
+            room_id=room_id,
+            pre_approved_call=True,
+            timezone=timezone,
+            source_event_id=context.reply_to_event_id,
+        )
+        binding = ScheduledCallBinding(
+            task_id=task_id,
+            room_id=room_id,
+            thread_id=thread_id,
+            requester_id=scheduled_by,
+            agent_name=agent_name,
+            toolkit_name=call.toolkit_name,
+            tool_name=tool_name,
+            arguments_json=canonical_arguments(arguments),
+            workflow_digest=scheduled_call_workflow_digest(task_id, workflow),
+            execute_at_ns=int(send_at.timestamp() * 1_000_000_000),
+        )
+        # Publish the task only once its card exists, so no cancel or edit can reach a task whose
+        # card is still being prepared; a card whose task never published is withdrawn.
+        task_published = False
+        # None until the request answers: a request that raised may have reserved its card.
+        card_reserved: bool | None = None
+        manager = approval_manager.get_approval_store()
+        try:
+            card_reserved = manager is not None and await manager.request_scheduled_call_approval(
+                binding,
+                approver_user_id=approver_id,
+                scheduled_for_text=_format_local_time(send_at, timezone),
+                any_arguments_offered=any_arguments_offered,
             )
-        except SchedulingError as e:
-            msg = f"Failed to schedule: {e}"
-            raise SchedulingError(msg) from e
-        task_published = True
-    finally:
-        if not task_published and card_reserved is not False:
-            await withdraw_scheduled_call(task_id, reason=SCHEDULE_CANCELLED_REASON)
+            if not card_reserved:
+                msg = "Could not post an approvable approval card for this call; nothing was scheduled."
+                raise SchedulingError(msg)
+            try:
+                await persist_scheduled_task_state(
+                    context.client,
+                    room_id,
+                    task_id,
+                    workflow,
+                    config=config,
+                    owner_id=context.client.user_id,
+                    writers=task_runtime,
+                )
+            except SchedulingError as e:
+                msg = f"Failed to schedule: {e}"
+                raise SchedulingError(msg) from e
+            task_published = True
+        finally:
+            if not task_published and card_reserved is not False:
+                await withdraw_scheduled_call(task_id, reason=SCHEDULE_CANCELLED_REASON)
     # Started only once the task is published, so a failed start never withdraws the approval a stored task uses.
     if task_runtime is not None:
         task_runtime.start_new_task(task_id, workflow, owner_id=context.client.user_id)
@@ -1507,8 +1577,7 @@ async def list_scheduled_tasks(  # noqa: C901
 async def _cancel_stored_task(
     client: nio.AsyncClient,
     room_id: str,
-    task_id: str,
-    content: dict[str, object],
+    stored: _StoredTask,
     task_runtime: ScheduledTaskRuntime | None,
 ) -> None:
     """Publish one stored task's cancellation and end its runner; the caller holds the task's state lock.
@@ -1516,13 +1585,14 @@ async def _cancel_stored_task(
     A scheduled call's approval is withdrawn before the cancellation is published, so an interruption between the
     two leaves a runnable task that asks again rather than a cancelled task whose approval still works.
     """
-    if _stored_task_has_scheduled_call(room_id, task_id, content):
+    task_id = stored.task_id
+    if stored.record is None or stored.record.workflow.pre_approved_call:
         await withdraw_scheduled_call(task_id, reason=SCHEDULE_CANCELLED_REASON)
     await _put_scheduled_task_state_content(
         client=client,
         room_id=room_id,
         task_id=task_id,
-        content=_cancelled_task_content(task_id, content),
+        content=_cancelled_task_content(task_id, stored.content),
         writers=task_runtime,
     )
     if task_runtime is not None:
@@ -1543,21 +1613,20 @@ async def cancel_scheduled_task(
 
     """
     async with scheduled_task_state_lock(client, room_id, task_id):
-        existing_content = await _read_scheduled_task_state(client, room_id, task_id, runtime_paths)
-        if existing_content is None:
+        stored = await _read_scheduled_task_state(client, room_id, task_id, runtime_paths)
+        if stored is None:
             raise ScheduledTaskNotFoundError(task_id)
-        status = _stored_task_status(existing_content)
+        status = _stored_task_status(stored.content)
         if status != "pending":
             msg = f"Task `{task_id}` cannot be cancelled because it is `{status}`."
             raise SchedulingError(msg)
         try:
-            await _cancel_stored_task(client, room_id, task_id, existing_content, task_runtime)
+            await _cancel_stored_task(client, room_id, stored, task_runtime)
         except ScheduledTaskStorageError as e:
             msg = f"Failed to cancel task `{task_id}`: {e}"
             raise ScheduledTaskStorageError(msg) from e
 
-    record = _parse_scheduled_task_record(room_id, task_id, existing_content)
-    if record is not None and record.workflow.pre_approved_call:
+    if stored.record is not None and stored.record.workflow.pre_approved_call:
         return f"✅ Cancelled task `{task_id}`; any approval given for its scheduled call is withdrawn."
     return f"✅ Cancelled task `{task_id}`"
 
@@ -1580,20 +1649,18 @@ async def cancel_all_scheduled_tasks(
     runtime_account_ids = persisted_bot_user_ids(runtime_paths)
 
     for event in response.events:
-        if event["type"] != SCHEDULED_TASK_EVENT_TYPE:
+        stored = _decode_task_event(room_id, event, runtime_account_ids, pending_only=True)
+        if stored is None:
             continue
-        content = _runtime_authored_task_content(room_id, event, runtime_account_ids)
-        if content is None or _stored_task_status(content) != "pending":
-            continue
-        task_id = event["state_key"]
+        task_id = stored.task_id
         # The room snapshot only picks candidates; each task is re-read under its lock,
         # so an edit that is still writing cannot land after the cancellation.
         try:
             async with scheduled_task_state_lock(client, room_id, task_id):
-                current_content = await _read_scheduled_task_state(client, room_id, task_id, runtime_paths)
-                if current_content is None or _stored_task_status(current_content) != "pending":
+                current = await _read_scheduled_task_state(client, room_id, task_id, runtime_paths)
+                if current is None or _stored_task_status(current.content) != "pending":
                     continue
-                await _cancel_stored_task(client, room_id, task_id, current_content, task_runtime)
+                await _cancel_stored_task(client, room_id, current, task_runtime)
             cancelled_count += 1
             logger.info("scheduled_task_cancelled", task_id=task_id)
         except Exception as error:

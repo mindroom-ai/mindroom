@@ -643,6 +643,7 @@ async def _get_room_thread_tags_snapshot(
     room_id: str,
     *,
     state_events: Sequence[Mapping[str, Any]] | None = None,
+    only_thread_root_id: str | None = None,
 ) -> _RoomThreadTagsSnapshot:
     """Fetch current thread tags and durable tag-state history for one room."""
     if state_events is None:
@@ -655,10 +656,15 @@ async def _get_room_thread_tags_snapshot(
             msg = f"Failed to fetch room state for thread tags in {room_id}: {response}"
             raise ThreadTagsError(msg)
         state_events = response.events
-    return _parse_room_thread_tags(room_id, state_events)
+    return _parse_room_thread_tags(room_id, state_events, only_thread_root_id=only_thread_root_id)
 
 
-def _parse_room_thread_tags(room_id: str, state_events: Sequence[Mapping[str, Any]]) -> _RoomThreadTagsSnapshot:
+def _parse_room_thread_tags(
+    room_id: str,
+    state_events: Sequence[Mapping[str, Any]],
+    *,
+    only_thread_root_id: str | None,
+) -> _RoomThreadTagsSnapshot:
     timestamps: dict[str, dict[str, object]] = {}
     per_tag_records_by_thread: dict[str, dict[str, ThreadTagRecord]] = {}
     per_tag_tombstones_by_thread: dict[str, set[str]] = {}
@@ -675,6 +681,8 @@ def _parse_room_thread_tags(room_id: str, state_events: Sequence[Mapping[str, An
             continue
 
         thread_root_id, tag = parsed_state_key
+        if only_thread_root_id is not None and thread_root_id != only_thread_root_id:
+            continue
         observed_thread_root_ids.update(_observed_root_ids(thread_root_id, tag))
         if is_thread_tag_tombstone(content):
             per_tag_tombstones_by_thread.setdefault(thread_root_id, set()).add(tag)
@@ -799,7 +807,8 @@ async def get_thread_tags(
     if normalized_thread_root_id is None:
         return None
 
-    return (await _get_room_thread_tags_snapshot(client, room_id)).tag_state.get(normalized_thread_root_id)
+    snapshot = await _get_room_thread_tags_snapshot(client, room_id, only_thread_root_id=normalized_thread_root_id)
+    return snapshot.tag_state.get(normalized_thread_root_id)
 
 
 async def set_thread_tag(
@@ -917,7 +926,7 @@ async def set_thread_tags_if_empty(
     normalized_set_by = _require_non_empty_string(set_by, field_name="set_by")
 
     async with _thread_tag_mutation_lock(room_id, normalized_thread_root_id):
-        snapshot = await _get_room_thread_tags_snapshot(client, room_id)
+        snapshot = await _get_room_thread_tags_snapshot(client, room_id, only_thread_root_id=normalized_thread_root_id)
         existing_state = snapshot.tag_state.get(normalized_thread_root_id)
         if existing_state is not None and any(tag != SNOOZED_THREAD_TAG for tag in existing_state.tags):
             return SetThreadTagsIfEmptyResult(

@@ -9,7 +9,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from mindroom.history.compaction import compact_scope_history, scope_usage_recorder
+from mindroom.history.compaction import compact_scope_history
 from mindroom.history.native_checkpoint import (
     compact_native_scope,
     native_prefix_overhead,
@@ -17,7 +17,7 @@ from mindroom.history.native_checkpoint import (
 )
 from mindroom.history.replay import estimate_prompt_visible_history_tokens, estimate_summary_tokens, scope_visible_runs
 from mindroom.history.runtime import history_budget_for_runs, scope_fork_from_warm_frame
-from mindroom.history.storage import read_scope_state, set_pending_idle_compaction
+from mindroom.history.storage import read_scope_state, record_summary_usage, set_pending_idle_compaction
 from mindroom.history.summarizer import Summarizer, SummaryModel
 from mindroom.history.tool_pruning import tier1_min_headroom
 from mindroom.history.types import PendingIdleCompaction, owner_scope
@@ -54,6 +54,7 @@ __all__ = [
     "idle_compaction_window",
     "idle_policy_eligible",
     "idle_session_blocked",
+    "latest_idle_answer",
     "resolve_idle_compaction_threshold",
     "resolve_idle_prompt_cache_policy",
 ]
@@ -74,7 +75,9 @@ def resolve_idle_compaction_threshold(
     plan: ResolvedHistoryExecutionPlan,
     idle_config: IdleCompactionConfig,
 ) -> int | None:
-    """Resolve the idle threshold without exceeding the foreground trigger or usable replay budget."""
+    """Resolve the idle threshold when the conversation's warm connection can summarize its history."""
+    if not plan.can_summarize_on_active_connection:
+        return None
     window, trigger, limit = plan.replay_window_tokens, plan.trigger_tokens, plan.limit_tokens
     if window is None or trigger is None or limit is None:
         return None
@@ -91,25 +94,25 @@ def resolve_idle_prompt_cache_policy(config: Config, model_name: str) -> PromptC
     return configured_prompt_cache_policy(model_config) if model_config is not None else None
 
 
-def _latest_answer_window(visible_runs: Sequence[AnyRunRecord]) -> tuple[float, float] | None:
-    answer = next(
+def latest_idle_answer(visible_runs: Sequence[AnyRunRecord]) -> tuple[str, str | None, Message] | None:
+    """Return the newest stored assistant answer with its run ID and owning user."""
+    return next(
         (
-            message
+            (run.run_id, run.user_id, message)
             for run in reversed(visible_runs)
             for message in reversed(run.messages)
             if message.role == "assistant" and not message.from_history
         ),
         None,
     )
-    return prompt_activity_window(answer) if answer is not None else None
 
 
 def _idle_timing(
     updated_at: float,
-    visible_runs: Sequence[AnyRunRecord],
+    answer: Message,
     now: float,
 ) -> tuple[float | None, float | None]:
-    if (window := _latest_answer_window(visible_runs)) is None:
+    if (window := prompt_activity_window(answer)) is None:
         return None, None
     earliest, latest = window
     return round(max(0.0, now - max(float(updated_at), latest)), 1), round(max(0.0, now - earliest), 1)
@@ -132,7 +135,8 @@ def idle_compaction_window(
     if not idle_policy_eligible(policy, idle_seconds_override):
         return None
     assert policy is not None
-    if (window := _latest_answer_window(visible_runs)) is None:
+    anchor = latest_idle_answer(visible_runs)
+    if anchor is None or (window := prompt_activity_window(anchor[2])) is None:
         return None
     earliest, latest = window
     ttl = policy.warm_ttl_seconds
@@ -285,10 +289,14 @@ async def compact_idle_scope(  # noqa: C901 - share completion for native checkp
 ) -> CompactionOutcome | None:
     """Compact one eligible snapshot through the warm conversation model, never an XML summary provider."""
     storage, session, plan = context.storage, context.session, inputs.execution_plan
-    if session is None or idle_session_blocked(session) or not (runs := scope_visible_runs(session)):
+    if session is None or idle_session_blocked(session):
         return None
+    runs = scope_visible_runs(session)
+    if (anchor := latest_idle_answer(runs)) is None:
+        return None
+    _, requester_id, answer = anchor
     started_wall, started_mono = clock(), time.monotonic()
-    timing = _idle_timing(session.updated_at, runs, started_wall)
+    timing = _idle_timing(session.updated_at, answer, started_wall)
     idle_elapsed_s, cache_age_s = timing
     fork = await scope_fork_from_warm_frame(context, inputs, model=model, config=config, runs=runs, fork_only=True)
     if fork is None:
@@ -306,7 +314,6 @@ async def compact_idle_scope(  # noqa: C901 - share completion for native checkp
     if budget is None:
         return None
     before, cap, request_tokens, static_tokens, history_budget = budget
-    record_usage = scope_usage_recorder(storage, session.session_id)
     last_usage: MessageMetrics | None = None
 
     async def on_usage(
@@ -319,7 +326,14 @@ async def compact_idle_scope(  # noqa: C901 - share completion for native checkp
         nonlocal last_usage
         if usage.reported:
             last_usage = usage
-        await record_usage(identity, usage, provider_calls=provider_calls)
+        await record_summary_usage(
+            identity,
+            usage,
+            storage=storage,
+            session_id=session.session_id,
+            requester_id=requester_id,
+            provider_calls=provider_calls,
+        )
 
     async def persist_pending_marker(outcome: CompactionOutcome) -> CompactionOutcome:
         checkpoint = outcome.native_checkpoint_anchor

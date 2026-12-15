@@ -596,6 +596,9 @@ def test_unreadable_credentials_return_reset_required_payload(tmp_path: Path, un
     assert payload["reason"] == "reset_required"
     assert payload["reset_required"] is True
     assert payload["connect_url"] is None
+    assert "manage the affected connection in the Connections portal, choose Reset connection there" in payload["error"]
+    assert "If eligible, you can also use an agent-issued reset link" in payload["error"]
+    assert "reconnect and retry" in payload["error"]
     assert "authenticated MindRoom dashboard" in payload["error"]
     assert "reset_oauth_connection" not in payload["error"]
 

@@ -27,6 +27,7 @@ from mindroom.scheduling import executor as scheduling_executor
 from mindroom.scheduling import recurring_schedule
 from mindroom.scheduling import runtime as scheduling
 from mindroom.scheduling.recurring_schedule import prepare_recurring_delivery
+from mindroom.scheduling.slots import schedule_address
 from mindroom.scheduling.tasks import CronSchedule, ScheduledWorkflow, scheduled_cron_timezone
 from tests.runtime_fixture_helpers import test_runtime_paths as runtime_paths
 from tests.scheduling_helpers import (
@@ -92,18 +93,25 @@ def close_owner_session(client: AsyncMock) -> None:
     client._durable_session = SimpleNamespace(closed=True)
 
 
-def client_for(task: ScheduledWorkflow) -> AsyncMock:
+def client_for(task: ScheduledWorkflow, *, task_id: str = "daily") -> AsyncMock:
     """Fake only Matrix IO; keep task parsing and runner behavior real."""
     client = AsyncMock()
     client.user_id = "@router:example.org"
     client.device_id = "TEST_DEVICE"
     client.homeserver = "https://example.org"
     client.rooms = {"!room:example.org": nio.MatrixRoom("!room:example.org", client.user_id)}
+    event_type, key = schedule_address(task_id)
     client.room_get_state_event.return_value = nio.RoomGetStateEventResponse.from_dict(
-        {"workflow": task.model_dump_json(), "status": "pending"},
+        {
+            "workflow": task.model_dump_json(),
+            "status": "pending",
+            "task_id": task_id,
+            "revision": "r",
+            "owner": client.user_id,
+        },
         room_id="!room:example.org",
-        event_type="com.mindroom.scheduled.task",
-        state_key="daily",
+        event_type=event_type,
+        state_key=key,
     )
 
     async def read_state(room_id: str, event_type: str, state_key: str = "") -> nio.RoomGetStateEventResponse:
@@ -146,6 +154,7 @@ async def run_until_wait(
     config: Config | None = None,
     hooks: HookRegistryLifetime | None = None,
     *,
+    task_id: str = "daily",
     complete_occurrence: Callable[..., Awaitable[None]] = recurring_schedule.complete_recurring_occurrence,
 ) -> None:
     """Run the production scheduler until it sleeps or finishes a delivery."""
@@ -154,7 +163,7 @@ async def run_until_wait(
     with suppress(asyncio.CancelledError):
         await run_cron_task(
             client,
-            "daily",
+            task_id,
             task,
             config or Config(),
             paths,
@@ -165,7 +174,12 @@ async def run_until_wait(
 
 
 @pytest.mark.asyncio
-async def test_restart_catches_recent_daily_run_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("task_id", ["daily", "s1_abc_defghijklmno_ABC_DEFGHIJKLMNO"])
+async def test_restart_catches_recent_daily_run_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    task_id: str,
+) -> None:
     """Recomputing from restart time would lose the due run; losing its ACK would duplicate it."""
     clock = Clock()
     monkeypatch.setattr(scheduling, "datetime", type("Time", (datetime,), {"now": staticmethod(clock.utcnow)}))
@@ -173,14 +187,14 @@ async def test_restart_catches_recent_daily_run_once(tmp_path: Path, monkeypatch
     sent = AsyncMock(side_effect=delivered_matrix_side_effect("$trigger"))
     monkeypatch.setattr(client_delivery, "send_frozen_outcome", sent)
     task = workflow()
-    client = client_for(task)
+    client = client_for(task, task_id=task_id)
 
-    await run_until_wait(task, client, tmp_path)
+    await run_until_wait(task, client, tmp_path, task_id=task_id)
     clock.now = datetime(2026, 1, 15, 7, 1, tzinfo=UTC)
-    await run_until_wait(task, client, tmp_path)
+    await run_until_wait(task, client, tmp_path, task_id=task_id)
     assert sent.await_count == 1
 
-    await run_until_wait(task, client, tmp_path)
+    await run_until_wait(task, client, tmp_path, task_id=task_id)
     assert sent.await_count == 1
 
 

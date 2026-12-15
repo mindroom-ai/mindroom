@@ -20,6 +20,7 @@ from mindroom.llm.errors import (
 from mindroom.llm.provider import NativeCompactionReplay
 from mindroom.llm.request_context import apply_request_headers, has_bound_request_headers
 from mindroom.llm.request_identity import v2_digest, wire_context_key
+from mindroom.model_defaults import CODEX_BASE_URL
 from mindroom.native_compaction import native_compaction_route
 from mindroom.providers.assistant_turn import ABNORMAL_STOP_REASONS, TurnTimer, cache_route_stamp, finished_turn
 from mindroom.providers.extra_kwargs import sdk_request_body, settings_params
@@ -34,7 +35,6 @@ from mindroom.providers.openai.adapter_common import (
 )
 from mindroom.providers.openai.chat_wire import SDK_OPTION_KEYS
 from mindroom.providers.openai.codex_auth import (
-    CODEX_BASE_URL,
     borrow_managed_codex_login,
     codex_account_id,
     codex_login_owner,
@@ -45,6 +45,7 @@ from mindroom.providers.openai.codex_auth import (
     shared_login_required_error,
     without_codex_auth_headers,
 )
+from mindroom.providers.openai.codex_usage import require_included_usage
 from mindroom.providers.openai.errors import provider_error, rejected_media, sdk_failures
 from mindroom.providers.openai.replay_estimate import (
     responses_body_parts,
@@ -181,6 +182,7 @@ class CodexClientAuth:
     home: str | None
     manager: CredentialsManager | None = None
     owner: str | None = None
+    account_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -461,6 +463,20 @@ class ResponsesAdapter:
             codex_home=self._codex_home(auth),
         )
 
+    async def _before_send(
+        self,
+        request: ModelRequest,
+        kwargs: Mapping[str, Any],
+        client: AsyncOpenAI,
+        auth: CodexClientAuth | None,
+    ) -> None:
+        """Admit the exact selected login before the attempt is counted as dispatched."""
+        if self.settings.require_included_usage:
+            if auth is None or auth.manager is None:
+                raise login_required_error()
+            await require_included_usage(client.api_key, auth.account_id, provider=self.identity.provider)
+        await request.on_send(sdk_request_body(kwargs, SDK_OPTION_KEYS))
+
     async def _streamed(
         self,
         client: AsyncOpenAI,
@@ -573,7 +589,7 @@ class ResponsesAdapter:
                 encrypted_replay_reset=self.wire.reset_scope if request.strip_encrypted_replay else None,
                 encrypted_owner=encrypted_owner,
             )
-            await request.on_send(sdk_request_body(kwargs, SDK_OPTION_KEYS))
+            await self._before_send(request, kwargs, client, auth)
             events = self._streamed(client, kwargs, accumulator, timer, auth)
             async with closing_async_stream(events):
                 async for event in events:
