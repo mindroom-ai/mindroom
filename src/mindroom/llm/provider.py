@@ -227,7 +227,7 @@ class AttemptDeadlineError:
 
 @dataclass(slots=True)
 class PaidOverflowState:
-    """Send history for a single logical request, including reconnect and optional-tail reissues."""
+    """Send history for a single logical model step, including reconnects and corrective reissues."""
 
     primary_dispatched: bool = False
     direct_unknown_send: bool = False

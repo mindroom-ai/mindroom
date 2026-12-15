@@ -280,6 +280,16 @@ def _is_refusal(error: ProviderError) -> bool:
     return isinstance(error, ModelSafeguardRefusal) or error.code == SAFEGUARD_REFUSAL
 
 
+def _paid_work(event: StreamEvent) -> bool:
+    """Count work that rules out a paid reroute even when a same-route retry is safe."""
+    return (
+        commits_attempt(event)
+        or isinstance(event, TurnCompleted)
+        or (isinstance(event, StreamProgress) and (event.produced_work or event.hosted_tool))
+        or (isinstance(event, UsageReported) and event.usage.reported)
+    )
+
+
 def _may_overflow(state: PaidOverflowState, error: ProviderError, *, primary: bool) -> bool:
     if primary:
         return not state.primary_dispatched and isinstance(error, CodexIncludedUsageExhausted)
@@ -374,7 +384,8 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
             login_required_connection=connection if is_fallback and login_required_provider is not None else None,
         )
         selection: tuple[StreamEvent, ...] = (ReasoningReset(), selected) if saw_reasoning else (selected,)
-        committed_output = committed_tool = committed_paid_work = False
+        # The route stream can report work from multiple same-route attempts.
+        committed_output = committed_tool = saw_paid_work = False
         usage = ReportedUsage()
         try:
             events = provider.stream(sent)
@@ -388,11 +399,7 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
                         saw_reasoning = False
                     usage.observe(event)
                     if paid_overflow:
-                        committed_paid_work |= (
-                            commits_attempt(event)
-                            or isinstance(event, TurnCompleted)
-                            or (isinstance(event, UsageReported) and event.usage.reported)
-                        )
+                        saw_paid_work |= _paid_work(event)
                     if isinstance(event, TextDelta):
                         committed_output |= bool(event.text)
                     elif isinstance(event, StreamProgress):
@@ -433,19 +440,19 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
             refusal = _is_refusal(error)
             committed = committed_output or (committed_tool and not refusal)
             if isinstance(error, ModelSafeguardRefusal) and error.usage.reported:
-                committed_paid_work = True
+                saw_paid_work = True
                 if usage.received is None:
                     yield UsageReported(error.usage)
             defer_transient = request.overrides.transient_retries == "caller" and error.retryable
             rejects_required_input = request.requires_optional_tail and isinstance(error, ContextWindowExceeded)
             if paid_overflow:
-                if direct and state is not None and (committed_paid_work or not explicit_non_timeout_rejection(error)):
+                if direct and state is not None and (saw_paid_work or not explicit_non_timeout_rejection(error)):
                     state.direct_unknown_send = True
                 can_fail_over = (
                     state is not None
                     and (not is_fallback or direct)
                     and request.overrides.transient_retries != "caller"
-                    and not committed_paid_work
+                    and not saw_paid_work
                     and _may_overflow(state, error, primary=not is_fallback)
                 )
             else:

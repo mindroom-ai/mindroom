@@ -91,7 +91,7 @@ class ProviderError(Exception):
         self.retry_after_seconds = retry_after_seconds
         self.rejected_media = rejected_media
         self.already_retried = already_retried
-        # An HTTP or stream rejection is an explicit answer, unlike a lost connection.
+        # A rejection resolves the send outcome; a lost connection or upstream timeout does not.
         self.explicit_rejection = explicit_rejection
         self.replay_stripped = False
         # The retry stage's internal budget, typed ``object`` to keep ``providers.pipeline`` out of this module.

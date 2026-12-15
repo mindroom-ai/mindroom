@@ -13,6 +13,7 @@ import httpx
 import pytest
 
 from mindroom.agent_loop.model_loop import LoopHooks, LoopState
+from mindroom.agent_loop.output_limit import OutputLimitPolicy
 from mindroom.config.main import Config
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.history.summary_fork import compaction_fork_request
@@ -22,10 +23,13 @@ from mindroom.llm.provider import complete
 from mindroom.providers import registry
 from mindroom.providers.pipeline import connectivity, retry
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
-from tests.agent_loop.helpers import run_loop, spec
+from tests.agent_loop.helpers import echo, run_loop, spec, toolkit
 from tests.providers.golden_support import PacedBytes, encoded_response
 from tests.providers.test_openai_family_wire import (
+    _FUNCTION_CALL,
+    _REASONING_ITEM,
     _SERVER_ERROR,
+    _argument_delta,
     _completed,
     _item_event,
     _response,
@@ -271,6 +275,42 @@ async def test_ambiguous_or_committed_direct_failure_never_sends_to_openrouter(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "events",
+    [
+        pytest.param(
+            [_item_event("added", _FUNCTION_CALL), _argument_delta('{"city"'), _SERVER_ERROR],
+            id="partial-function-arguments",
+        ),
+        pytest.param([_item_event("done", _REASONING_ITEM), _SERVER_ERROR], id="buffered-reasoning"),
+        pytest.param(
+            [_item_event("added", {"type": "tool_search_call", "id": "ts_1", "status": "in_progress"}), _SERVER_ERROR],
+            id="read-only-hosted-tool",
+        ),
+        *(
+            pytest.param([_SERVER_ERROR | {"code": code, "message": "Upstream idle timeout exceeded"}], id=case)
+            for code, case in [(None, "timeout-without-code"), ("server_error", "timeout-with-generic-code")]
+        ),
+    ],
+)
+async def test_a_direct_retry_does_not_clear_work_or_an_unknown_send(
+    paths: RuntimePaths,
+    traffic: _Traffic,
+    monkeypatch: pytest.MonkeyPatch,
+    events: list[dict[str, Any]],
+) -> None:
+    monkeypatch.setattr(retry, "_MAX_TRANSIENT_RETRIES", 1)
+    monkeypatch.setattr(retry, "_retry_delay_seconds", lambda _: 0.0)
+    traffic.replies.extend([encoded_response(_responses_reply(*events)), _reject(503)])
+
+    with pytest.raises(ProviderError) as failed:
+        await complete(_provider(paths), _REQUEST)
+
+    assert failed.value.status_code == 503
+    assert traffic.order == ["usage", "api.openai.com", "api.openai.com"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("block", ["policy", "budget", "size", "effective_endpoint"])
 async def test_unavailable_direct_route_is_never_skipped(paths: RuntimePaths, traffic: _Traffic, block: str) -> None:
     models = _models()
@@ -339,7 +379,7 @@ async def test_non_chat_pipelines_do_not_enable_paid_overflow(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reissue", ["connectivity", "optional_tail"])
+@pytest.mark.parametrize("reissue", ["connectivity", "optional_tail", "output_limit"])
 async def test_a_prior_codex_send_disqualifies_exhaustion_on_reissue(
     paths: RuntimePaths,
     traffic: _Traffic,
@@ -363,6 +403,15 @@ async def test_a_prior_codex_send_disqualifies_exhaustion_on_reissue(
             provider,
             replace(_REQUEST, overrides=replace(_REQUEST.overrides, wait_for_connectivity=True)),
         )
+    elif reissue == "output_limit":
+        response = _response("incomplete", [_REASONING_ITEM], incomplete_details={"reason": "max_output_tokens"})
+        event = {"type": "response.incomplete", "sequence_number": 1, "response": response}
+        traffic.replies.append(encoded_response(_responses_reply(event)))
+        operation = run_loop(
+            spec(provider),
+            list(_REQUEST.messages),
+            hooks=LoopHooks(retry_empty_output=OutputLimitPolicy().retry_empty_output),
+        )
     else:
         traffic.replies.append(_reject(400, "context_length_exceeded"))
         operation = run_loop(spec(provider), list(_REQUEST.messages), hooks=LoopHooks(optional_input=optional_input))
@@ -379,20 +428,20 @@ async def test_tool_followup_can_overflow_without_replaying_codex_state(paths: R
         "id": "fc_1",
         "type": "function_call",
         "call_id": "call_1",
-        "name": "weather",
-        "arguments": "{}",
+        "name": "echo",
+        "arguments": '{"text": "sunny"}',
         "status": "completed",
     }
     traffic.replies.append(
         encoded_response(_responses_reply(_item_event("added", call), _completed([reasoning, call]))),
     )
     provider = _provider(paths)
-    first = await complete(provider, _REQUEST)
-    assert "codex-only" in json.dumps(first.message.provider_data)
-    tool_result = Message(role="tool", tool_call_id="call_1", content="sunny")
-    turn = await complete(provider, replace(_REQUEST, messages=(*_REQUEST.messages, first.message, tool_result)))
+    messages = list(_REQUEST.messages)
+    await run_loop(spec(provider, toolkit(echo)), messages)
 
-    assert turn.message.meta.fallback_model == "direct"
+    first = next(message for message in messages if message.tool_calls)
+    assert "codex-only" in json.dumps(first.provider_data)
+    assert messages[-1].meta.fallback_model == "direct"
     assert traffic.order == ["usage", "chatgpt.com", "usage", "api.openai.com"]
     body = json.loads(traffic.sends[-1].content)
     assert "codex-only" not in json.dumps(body)
