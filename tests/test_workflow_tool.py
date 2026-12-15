@@ -23,6 +23,7 @@ import pytest_asyncio
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.agents import _apply_tool_approval_capability
+from mindroom.cancellation import request_task_cancel
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig, ModelConfig, ModelPricing, ModelPricingTier
@@ -36,10 +37,13 @@ from mindroom.hooks.types import EVENT_TOOL_AFTER_CALL, EVENT_TOOL_BEFORE_CALL, 
 from mindroom.llm.runs import RunStatus
 from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
 from mindroom.script_runs import manager as manager_module
-from mindroom.script_runs.manager import ScriptRunManagerError
+from mindroom.script_runs.manager import ScriptRunManager, ScriptRunManagerError
 from mindroom.script_runs.models import ScriptRunState
+from mindroom.script_runs.wire import WorkerScriptStatus
+from mindroom.script_runs.worker_client import ScriptWorkerClient
 from mindroom.tool_jobs import execution as job_execution
 from mindroom.tool_jobs import runtime as job_runtime_module
+from mindroom.tool_jobs.control import job_stopped_by_shutdown
 from mindroom.tool_jobs.execution import assembled_job_tools
 from mindroom.tool_jobs.follow_ups import follow_up_turn_restrictions
 from mindroom.tool_jobs.publication import _job_state
@@ -61,6 +65,7 @@ from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_tool_hooks import _plugin
 from tests.tool_job_helpers import (
+    intercept_job_saves,
     job_actor,
     resume_job_turn,
     run_job_turn,
@@ -739,9 +744,10 @@ async def test_an_inline_call_cancelled_because_mindroom_stops_does_not_cancel_i
     """A stopping MindRoom cancels its calls, which is no cancel of their runs: the restart judges those."""
     call = await _inline(stack)
     [run] = stack.store.list_runs()
-    stack.context.orchestrator.running = False
+    assert stack.context.orchestrator.running
+    stack.engine.begin_shutdown()
 
-    call.cancel()
+    request_task_cancel(call, process_shutdown=True)
     with pytest.raises(asyncio.CancelledError):
         await call
 
@@ -988,6 +994,57 @@ async def test_cancelling_the_job_cancels_the_run(stack: WorkflowStack) -> None:
 
     assert stack.store.get_run(handle["run_id"]).state is WorkflowRunState.CANCELLED
     assert stack.script_store.get_run(stack.scripts.launched[0].run_id).state is ScriptRunState.CANCELLED
+
+
+@pytest.mark.asyncio
+async def test_workflow_job_cancellation_saved_during_shutdown_revokes_its_attempt(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shutdown can stop the task first, but an admitted cancel still ends the run and revokes its script."""
+    handle = await _started(stack)
+    job_id = handle["job_id"]
+    execution = stack.jobs._entries[job_id].task
+    assert execution is not None
+    script_run_id = stack.attempt.run_id
+    writing, release_write = asyncio.Event(), asyncio.Event()
+    cleanup_saw_shutdown: list[bool] = []
+
+    async def blocked_save(job: dict[str, object], _payload: object) -> None:
+        if job["status"] == "cancel_requested":
+            writing.set()
+            await release_write.wait()
+
+    async def process_exited(*_args: object, **_kwargs: object) -> WorkerScriptStatus:
+        cleanup_saw_shutdown.append(job_stopped_by_shutdown())
+        return WorkerScriptStatus(state="exited", exit_code=-15)
+
+    # The harness fakes launch. Use the real manager for revocation and settlement, faking only process exit.
+    stack.engine.scripts = ScriptRunManager(
+        store=stack.script_store,
+        broker=stack.broker,
+        worker_client=ScriptWorkerClient(),
+        worker_backend=None,
+        gateway_url="",
+    )
+    monkeypatch.setattr(ScriptRunManager, "_terminate_and_confirm", process_exited)
+    intercept_job_saves(monkeypatch, before=blocked_save)
+    cancelling = asyncio.create_task(
+        stack.jobs.cancel(job_id, owner=stack.context.execution_identity, depth=0, drain=True),
+    )
+    try:
+        await asyncio.wait_for(writing.wait(), SETTLE_TIMEOUT_SECONDS)
+        stack.jobs.begin_shutdown()
+    finally:
+        release_write.set()
+        job = await cancelling
+
+    attempt = stack.script_store.get_run(script_run_id)
+    run = stack.store.get_run(handle["run_id"])
+    assert (job.status, run.state, attempt.state) == ("cancelled", WorkflowRunState.CANCELLED, ScriptRunState.CANCELLED)
+    assert attempt.cancel_requested_at is not None
+    assert cleanup_saw_shutdown == [False]
+    assert execution.cancelling() == 1
 
 
 @pytest.mark.asyncio

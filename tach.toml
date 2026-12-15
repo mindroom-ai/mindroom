@@ -472,6 +472,7 @@ expose = [
     "CliCallConflictError",
     "CliCatalogReloadedError",
     "CliOperationError",
+    "CliShuttingDownError",
     "MAX_CLI_GRANT_LIFETIME_NS",
     "RELOAD_STOPPED",
     "TurnToolBridge",
@@ -3526,6 +3527,7 @@ visibility = [
     "mindroom.api.script_gateway",
     "mindroom.api.tailnet_ssh_gateway",
     "mindroom._headless_gateway",
+    "mindroom.orchestrator",
 ]
 
 [[modules]]
@@ -6302,6 +6304,7 @@ depends_on = [
 path = "mindroom.orchestration.script_checks"
 depends_on = [
     "mindroom.background_tasks",
+    "mindroom.cancellation",
     "mindroom.reactive_triggers.monty_check",
     "mindroom.reactive_triggers.models",
     "mindroom.reactive_triggers.script_check",
@@ -6400,6 +6403,7 @@ depends_on = [
     "mindroom.orchestration.idle_compaction_runtime",
     "mindroom.api.app_state",
     "mindroom.agent_cli.session",
+    "mindroom.api.listener",
     "mindroom.api.startup_probes",
     "mindroom.approval.manager",
     "mindroom.approval.recovery",
@@ -18330,6 +18334,7 @@ visibility = ["mindroom.custom_tools.triggers", "mindroom.orchestration.script_c
 [[modules]]
 path = "mindroom.reactive_triggers.script_check_poller"
 depends_on = [
+    "mindroom.cancellation",
     "mindroom.reactive_triggers.models",
     "mindroom.reactive_triggers.script_check",
     "mindroom.logging_config",
@@ -21922,6 +21927,7 @@ depends_on = [
     "mindroom.agent_cli_launchers",
     "mindroom.ai_policy",
     "mindroom.background_tasks",
+    "mindroom.cancellation",
     "mindroom.config.resolution",
     "mindroom.config.tool_aliases",
     "mindroom.constants",

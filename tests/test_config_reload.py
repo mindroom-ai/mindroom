@@ -3950,7 +3950,7 @@ async def test_shutdown_during_active_drain_cancels_reload(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Calling stop() during an active drain must cancel the reload without applying it."""
+    """Stop config admission and a queued publication during the API drain, before core stop."""
     monkeypatch.setattr("mindroom.orchestration.config_lifecycle._CONFIG_RELOAD_DEBOUNCE_SECONDS", 0.01)
     monkeypatch.setattr("mindroom.orchestration.config_lifecycle._REPLACEMENT_DRAIN_IDLE_POLL_SECONDS", 0.01)
 
@@ -3980,12 +3980,64 @@ async def test_shutdown_during_active_drain_cancels_reload(
     load_config_mock.assert_called_once()
     orchestrator.config_reload.apply_update_plan.assert_not_awaited()
 
-    # Shutdown
-    await orchestrator.stop()
+    try:
+        orchestrator.begin_shutdown()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=3)
+        orchestrator.config_reload.request_reload()
+        assert orchestrator.config_reload._reload_task is None
+        assert orchestrator.config_reload._requested_at is None
+        load_config_mock.assert_called_once()
+        orchestrator.config_reload.apply_update_plan.assert_not_awaited()
+    finally:
+        await orchestrator.stop()
 
-    # The reload task should have been cancelled
-    assert task.done()
-    orchestrator.config_reload.apply_update_plan.assert_not_awaited()
+
+@pytest.mark.asyncio
+async def test_shutdown_during_reload_does_not_restart_paused_startup_maintenance(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Cancelling an applying reload during listener drain must not restart interrupted maintenance."""
+    monkeypatch.setattr("mindroom.orchestration.config_lifecycle._CONFIG_RELOAD_DEBOUNCE_SECONDS", 0)
+    config = _runtime_bound_config(Config(agents={"agent1": AgentConfig(display_name="Agent 1")}), tmp_path)
+    incoming = config.model_copy(update={"defaults": config.defaults.model_copy(update={"enable_streaming": False})})
+    orchestrator = _MultiAgentOrchestrator(runtime_paths_for(config), config=config)
+    orchestrator.running = True
+    bot = AsyncMock(spec=AgentBot, agent_name="agent1", running=True, pending_response_owner_count=0)
+    install_bots(orchestrator, {"agent1": bot})
+    staging_started = asyncio.Event()
+
+    async def wait_for_first_syncs(_bots: list[AgentBot], _deadline: float | None) -> None:
+        await asyncio.Event().wait()
+
+    async def stage_plugins(_plan: ConfigUpdatePlan) -> None:
+        staging_started.set()
+        await asyncio.Event().wait()
+
+    reload_lifecycle = orchestrator.config_reload
+    monkeypatch.setattr(reload_lifecycle, "load_config", lambda: published_config_load(incoming))
+    monkeypatch.setattr(orchestrator, "_stage_plugins", stage_plugins)
+    maintenance = orchestrator._startup_maintenance
+    maintenance.wait_for_first_syncs = wait_for_first_syncs
+    maintenance.start([bot], config)
+    original = maintenance.task
+    try:
+        reload_lifecycle.request_reload()
+        reload_task = reload_lifecycle._reload_task
+        assert reload_task is not None
+        await asyncio.wait_for(staging_started.wait(), timeout=5)
+        assert original is not None
+        assert original.cancelled()
+        assert maintenance.task is None
+
+        orchestrator.begin_shutdown()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(reload_task, timeout=5)
+        assert orchestrator.running
+        assert maintenance.task is None
+    finally:
+        await orchestrator.stop()
 
 
 def _owner_reload_config(rooms: list[str], *, display_name: str = "General") -> Config:

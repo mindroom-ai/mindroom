@@ -7,7 +7,7 @@ import gc
 import json
 import re
 import sqlite3
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager, closing, nullcontext
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Literal
@@ -35,7 +35,7 @@ from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_jobs import runtime as runtime_module
 from mindroom.tool_jobs.consumption import ConsumptionOwner
-from mindroom.tool_jobs.control import job_checkpoint, pending_human_messages_context
+from mindroom.tool_jobs.control import job_checkpoint, job_stopped_by_shutdown, pending_human_messages_context
 from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_background_tool_jobs
 from mindroom.tool_jobs.notices import _job_notice_text
@@ -384,6 +384,134 @@ async def test_quiescence_fences_control_but_retains_receipts_and_storage(tmp_pa
         assert (await lookup(restored, job.job_id, owner=job_owner(), depth=0)).status == "completed"
     finally:
         await restored.shutdown()
+
+
+@asynccontextmanager
+async def _pause_cancel_write(
+    runtime: ToolJobRuntime,
+    job_id: str,
+    writing: asyncio.Event,
+    release_write: asyncio.Event,
+    *,
+    fails: bool,
+) -> AsyncIterator[None]:
+    cancelling = asyncio.create_task(runtime.request_cancel(job_id))
+    try:
+        await asyncio.wait_for(writing.wait(), JOB_TEST_TIMEOUT)
+        yield
+    finally:
+        release_write.set()
+        with pytest.raises(OSError, match="cancel request save failed") if fails else nullcontext():
+            await cancelling
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_write", ["none", "succeeds", "fails"])
+async def test_quiescence_joins_job_cancellation_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cancel_write: Literal["none", "succeeds", "fails"],
+) -> None:
+    """Shutdown joins cleanup once, letting a pending cancel write decide why it begins."""
+    runtime = await tool_job_runtime(tmp_path)
+    started: asyncio.Future[asyncio.Task[None]] = asyncio.get_running_loop().create_future()
+    cleanup_started: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+    release_cleanup, cleaned_up = asyncio.Event(), asyncio.Event()
+    writing, release_write = asyncio.Event(), asyncio.Event()
+
+    async def blocked_save(job: dict[str, object], _payload: object) -> None:
+        if job["status"] == "cancel_requested":
+            writing.set()
+            await release_write.wait()
+            if cancel_write == "fails":
+                msg = "cancel request save failed"
+                raise OSError(msg)
+
+    async def operation() -> BackgroundOutcome:
+        task = asyncio.current_task()
+        assert task is not None
+        started.set_result(task)
+        try:
+            return await asyncio.Future()
+        finally:
+            cleanup_started.set_result(job_stopped_by_shutdown())
+            await release_cleanup.wait()
+            cleaned_up.set()
+
+    intercept_job_saves(monkeypatch, before=blocked_save)
+    try:
+        job = await start_job(
+            runtime,
+            "cleanup",
+            tool_name="tool",
+            depth=0,
+            adapter={},
+            owner=job_owner(),
+            operation=operation,
+        )
+        execution = await asyncio.wait_for(started, JOB_TEST_TIMEOUT)
+        if cancel_write == "none":
+            runtime.begin_shutdown()
+        else:
+            async with _pause_cancel_write(runtime, job.job_id, writing, release_write, fails=cancel_write == "fails"):
+                runtime.begin_shutdown()
+                assert execution.cancelling() == 0
+
+        runtime.changed.clear()
+        quiesce = asyncio.create_task(runtime.quiesce())
+        try:
+            await asyncio.wait_for(runtime.changed.wait(), JOB_TEST_TIMEOUT)
+            assert await asyncio.wait_for(asyncio.shield(cleanup_started), JOB_TEST_TIMEOUT) is (
+                cancel_write != "succeeds"
+            )
+            # Quiesce signalled the fence; let its scheduled shutdown task reach the join.
+            await asyncio.sleep(0)
+            assert not quiesce.done()
+        finally:
+            release_cleanup.set()
+            await quiesce
+
+        assert (execution.cancelling(), cleaned_up.is_set()) == (1, True)
+        assert (await saved_jobs(tmp_path))[job.job_id].status == (
+            "cancelled" if cancel_write == "succeeds" else "interrupted"
+        )
+    finally:
+        release_cleanup.set()
+        await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_fences_an_admission_publishing_its_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An accepted job whose admission resumes during shutdown is interrupted without running its operation."""
+    runtime = await tool_job_runtime(tmp_path)
+    publishing, finish_save = asyncio.Event(), asyncio.Event()
+    ran = False
+
+    async def blocked_save(_job: dict[str, object], _payload: object) -> None:
+        publishing.set()
+        await finish_save.wait()
+
+    async def operation() -> BackgroundOutcome:
+        nonlocal ran
+        ran = True
+        return BackgroundOutcome("completed", "done")
+
+    intercept_job_saves(monkeypatch, after=blocked_save)
+    admission = asyncio.create_task(
+        start_job(runtime, "racing", tool_name="tool", depth=0, adapter={}, owner=job_owner(), operation=operation),
+    )
+    try:
+        await asyncio.wait_for(publishing.wait(), JOB_TEST_TIMEOUT)
+        runtime.begin_shutdown()
+        finish_save.set()
+        job = await admission
+        assert not ran
+        await runtime.quiesce()
+        assert (await lookup(runtime, job.job_id, owner=job_owner(), depth=0)).status == "interrupted"
+    finally:
+        finish_save.set()
+        await asyncio.gather(admission, return_exceptions=True)
+        await runtime.shutdown()
 
 
 @pytest.mark.asyncio

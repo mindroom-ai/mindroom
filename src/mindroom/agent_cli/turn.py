@@ -47,6 +47,7 @@ from mindroom.agent_cli.session import (
     CliCallConflictError,
     CliCatalogReloadedError,
     CliOperationError,
+    CliShuttingDownError,
     TurnToolBridge,
 )
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION, bound_agent_cli_shell_env
@@ -280,6 +281,7 @@ class LiveTurnTools(TurnToolBridge):
         self.control_calls: list[ReportedCall] = []
         self._close_task: asyncio.Task[None] | None = None
         self.close_for_shutdown = False
+        self._shutting_down = False
         self._response_task: asyncio.Task | None = None
 
     @property
@@ -301,6 +303,14 @@ class LiveTurnTools(TurnToolBridge):
             or task_is_process_shutdown(self._response_task)
             or current_task_is_process_shutdown()
         )
+
+    def begin_shutdown(self) -> None:
+        """Wake receipt polls without revoking authority or ending admitted calls."""
+        if self._shutting_down:
+            return
+        self._shutting_down = True
+        for call in self._calls.values():
+            call.notify()
 
     def revoke(self) -> None:
         """Revoke bearer authority and wake any long-polling receipt readers."""
@@ -480,8 +490,10 @@ class LiveTurnTools(TurnToolBridge):
         progress_revision: int | None = None,
     ) -> dict[str, object]:
         def pending() -> bool:
-            return call.receipt.status not in _TERMINAL_STATUSES and (
-                progress_revision is None or call.receipt.progress_revision == progress_revision
+            return (
+                not self._shutting_down
+                and call.receipt.status not in _TERMINAL_STATUSES
+                and (progress_revision is None or call.receipt.progress_revision == progress_revision)
             )
 
         if wait_seconds > 0 and pending() and self._long_poll_waiters < _MAX_LONG_POLL_WAITERS:
@@ -492,6 +504,9 @@ class LiveTurnTools(TurnToolBridge):
                 self._long_poll_waiters -= 1
             self._check_live()
             self._check_result_window(call, window)
+        if wait_seconds > 0 and self._shutting_down and call.receipt.status not in _TERMINAL_STATUSES:
+            msg = "The MindRoom process is shutting down."
+            raise CliShuttingDownError(msg)
         return call.receipt.model_dump(mode="json")
 
     def _check_result_window(self, call: _Call, window: str | None) -> None:
