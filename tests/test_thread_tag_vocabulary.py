@@ -14,6 +14,7 @@ import pytest
 
 from mindroom import thread_tag_vocabulary
 from mindroom.config.main import Config
+from mindroom.matrix_filtered_state import AUTHORIZATION_STATE_TYPES
 from mindroom.thread_tag_vocabulary import (
     _MAX_TRACKED_ROOM_SCOPES,
     _REBUILD_BOUNDARY_HOUR,
@@ -636,6 +637,77 @@ async def test_public_vocabulary_counts_tags_only_under_the_current_policy(
     assert rebuilt.policy_event_id == "$other-policy"
     assert rebuilt.tags == ()
     assert rebuilt == _load_tag_vocabulary_snapshot(paths, _ROOM_A)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rebuild_visibility", ["shared", "joined"])
+async def test_vocabulary_scopes_warm_reads_and_verifies_the_rebuild_snapshot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    rebuild_visibility: str,
+) -> None:
+    """Revalidate only authorization when warm; use the combined response's policy to rebuild."""
+    policy = {
+        "type": "m.room.history_visibility",
+        "state_key": "",
+        "event_id": "$intermediate-policy",
+        "origin_server_ts": 30,
+        "content": {"history_visibility": "shared"},
+    }
+    live_state = [
+        {**_tag_state_event("$root", "old"), "origin_server_ts": 40},
+        {**_tag_state_event("$root", "current"), "origin_server_ts": 60},
+    ]
+    client = _client_with_room_state({_ROOM_A: live_state})
+    requests: list[tuple[str, ...]] = []
+
+    async def read_filtered(_client: AsyncMock, room_id: str, types: tuple[str, ...]) -> nio.RoomGetStateResponse:
+        requests.append(types)
+        response = await client.room_get_state(room_id)
+        events = [event for event in response.events if event["type"] in types]
+        if types == AUTHORIZATION_STATE_TYPES and policy in events:
+            live_state[-1] = {
+                **policy,
+                "event_id": "$rebuild-policy",
+                "origin_server_ts": 50,
+                "content": {"history_visibility": rebuild_visibility},
+            }
+        return nio.RoomGetStateResponse(events=events, room_id=room_id)
+
+    monkeypatch.setattr(type(client), "room_get_filtered_state", read_filtered, raising=False)
+    client.room_get_event.return_value = nio.RoomGetEventResponse.from_dict(
+        {
+            "event_id": "$root",
+            "sender": "@owner:localhost",
+            "type": "m.room.message",
+            "origin_server_ts": 55,
+            "content": {"msgtype": "m.text", "body": "root"},
+        },
+    )
+    paths, config = _runtime_paths(tmp_path), _config()
+    now = datetime(2026, 7, 12, 12, 0, tzinfo=UTC)
+    combined = (*AUTHORIZATION_STATE_TYPES, THREAD_TAGS_EVENT_TYPE)
+
+    cold = await maybe_rebuild_tag_vocabulary(client, _ROOM_A, config, paths, now=now)
+    assert cold is not None
+    assert cold.tags == (_TagUsage("current", 1), _TagUsage("old", 1))
+    assert await maybe_rebuild_tag_vocabulary(client, _ROOM_A, config, paths, now=now, return_verified=True) == cold
+    assert requests == [combined, AUTHORIZATION_STATE_TYPES]
+
+    live_state.append(policy)
+    rebuilt = await maybe_rebuild_tag_vocabulary(client, _ROOM_A, config, paths, now=now, return_verified=True)
+    assert requests == [combined, AUTHORIZATION_STATE_TYPES, AUTHORIZATION_STATE_TYPES, combined]
+    assert _load_tag_vocabulary_snapshot(paths, _ROOM_A) == rebuilt
+    if rebuild_visibility == "joined":
+        assert rebuilt is None
+        client.room_get_event.assert_not_awaited()
+    else:
+        assert rebuilt is not None
+        assert rebuilt.policy_event_id == "$rebuild-policy"
+        assert rebuilt.tags == (_TagUsage("current", 1),)
+        stale = await maybe_rebuild_tag_vocabulary(client, _ROOM_A, config, paths, now=now + timedelta(days=1))
+        assert stale is not None
+        assert requests[4:] == [combined]
 
 
 def _snapshot_with_n_tags(count: int) -> _TagVocabularySnapshot:
