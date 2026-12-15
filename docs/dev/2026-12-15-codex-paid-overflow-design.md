@@ -18,7 +18,7 @@ One request-owned send history keeps an opened stream or an uncertain send disqu
 Pinned requests and deferred transient handling cannot overflow; compaction, composer and warm-cache calls cannot opt in through the chat model's configuration.
 A fresh model step, including a tool follow-up, starts with the selected subscription again.
 
-Use live policy and budget checks on each paid route, not the ordinary budget fallback exemption.
-When a USD cap applies, the live price table must cover the actual paid route's usage identity so reconciliation can count it.
+Recheck policy and budget eligibility before each paid dispatch, including same-route retries, without the ordinary budget fallback exemption.
+The actual paid route's usage identity must be priced by every applicable USD cap: monthly caps use the live price table, and run caps use the retained table that prices the run's usage.
 OpenRouter is an additional trust boundary: an `openai/` model name does not restrict which upstream provider receives the request.
 Prove ordering and non-dispatch with mocked transports and exercise the separate audit/refresh reachability without changing ordinary fallback references.

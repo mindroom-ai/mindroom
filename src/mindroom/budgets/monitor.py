@@ -24,6 +24,7 @@ from mindroom.background_tasks import SupervisedLoop
 from mindroom.budgets.caps import BudgetCaps, UserCap, budget_caps_path
 from mindroom.budgets.limits import limit_reached
 from mindroom.budgets.pricing import is_priced_model, model_prices
+from mindroom.budgets.run_budget import current_run_cost_budget
 from mindroom.budgets.spend import SpendSnapshot, collect_monthly_spend, month_bounds
 from mindroom.config.models import split_model_reference
 from mindroom.constants import resolve_session_state_root
@@ -183,13 +184,16 @@ def budget_allows_model_fallback(
     *,
     paid_overflow: bool = False,
 ) -> bool:
-    """Check the live cap against the configured route actually serving the fallback."""
+    """Check applicable caps against the configured route actually serving the fallback."""
+    # Run ledgers price usage against their retained configuration, independent of monthly budgets.
+    run_metered = not paid_overflow or current_run_cost_budget() is None or is_priced_model(config, model_name)
     if (
-        live.budgets is None
+        not run_metered
+        or live.budgets is None
         or requester_id is None
         or (cap := _capped_user_spend(live, runtime_paths, monitor, requester_id)) is None
     ):
-        return True
+        return run_metered
     _, spend, limit = cap
     reached = limit_reached(spend, limit)
     pinned = config.models.get(model_name)

@@ -14,6 +14,7 @@ import pytest
 
 from mindroom.agent_loop.model_loop import ContinueText, LoopHooks, LoopState
 from mindroom.agent_loop.output_limit import OutputLimitPolicy
+from mindroom.budgets.run_budget import RunCostBudget, run_cost_budget_scope
 from mindroom.config.main import Config
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.history.summary_fork import compaction_fork_request
@@ -22,6 +23,7 @@ from mindroom.llm.messages import Message
 from mindroom.llm.provider import complete
 from mindroom.providers import registry
 from mindroom.providers.pipeline import connectivity, retry
+from mindroom.tool_system.runtime_context import live_config_context
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from tests.agent_loop.helpers import echo, run_loop, run_record, spec, toolkit
 from tests.providers.golden_support import PacedBytes, encoded_response
@@ -328,18 +330,57 @@ async def test_unavailable_direct_route_is_never_skipped(paths: RuntimePaths, tr
 
 
 @pytest.mark.asyncio
-async def test_cap_meters_paid_routes_by_model_identity(paths: RuntimePaths, traffic: _Traffic) -> None:
+async def test_run_cap_blocks_unpriced_paid_overflow(paths: RuntimePaths, traffic: _Traffic) -> None:
+    with run_cost_budget_scope(RunCostBudget(10)), pytest.raises(ProviderError, match="included usage is exhausted"):
+        await complete(_provider(paths), _REQUEST)
+    assert traffic.order == ["usage"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cap", ["monthly", "run"])
+async def test_cap_meters_paid_routes_by_model_identity(paths: RuntimePaths, traffic: _Traffic, cap: str) -> None:
     models = _models()
     # A price on another alias for the direct route counts, but does not price an OpenRouter send.
     models["priced_alias"] = models["direct"] | {"pricing": {"input": 1, "output": 1}}
-    config = Config.model_validate({"models": models, "budgets": {"monthly_limit_usd": 10, "fallback_model": "direct"}})
+    budgets = {"monthly_limit_usd": 10, "fallback_model": "direct"} if cap == "monthly" else None
+    config = Config.model_validate({"models": models, "budgets": budgets})
     provider = registry.build_model_provider(config, paths, execution_identity=_identity(paths))
     traffic.replies.append(_reject(402, "insufficient_quota"))
 
-    with pytest.raises(ProviderError) as failed:
+    with run_cost_budget_scope(RunCostBudget(10) if cap == "run" else None), pytest.raises(ProviderError) as failed:
         await complete(provider, _REQUEST)
 
     assert failed.value.code == QUOTA_EXHAUSTED
+    assert traffic.order == ["usage", "api.openai.com"]
+
+
+@pytest.mark.asyncio
+async def test_paid_route_rechecks_monthly_cap_after_retry_wait(
+    paths: RuntimePaths,
+    traffic: _Traffic,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = Config.model_validate({"models": _models()})
+    capped = Config.model_validate(
+        {"models": _models(), "budgets": {"monthly_limit_usd": 10, "fallback_model": "direct"}},
+    )
+    live = config
+
+    def apply_reload() -> None:
+        nonlocal live
+        live = capped
+
+    def reload_on_retry(_error: ProviderError, *, delay_seconds: float, **_details: object) -> None:
+        assert delay_seconds == 0.001
+        asyncio.get_running_loop().call_soon(apply_reload)
+
+    monkeypatch.setattr(retry, "_log_retry", reload_on_retry)
+    provider = registry.build_model_provider(config, paths, execution_identity=_identity(paths))
+    traffic.replies.append(_reject(429))
+
+    with live_config_context(lambda: live), pytest.raises(ProviderError, match="included usage is exhausted"):
+        await complete(provider, _REQUEST)
+    assert live is capped
     assert traffic.order == ["usage", "api.openai.com"]
 
 

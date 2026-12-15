@@ -470,7 +470,7 @@ def fallback_eligibility(
                 live=live,
             ):
                 return False
-        if live.budgets is None:
+        if live.budgets is None and not paid_overflow:
             return True
         from mindroom.budgets.monitor import budget_allows_model_fallback  # noqa: PLC0415
 

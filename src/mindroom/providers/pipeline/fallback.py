@@ -79,6 +79,23 @@ class ChainModel:
     cooldown_key: str
 
 
+class _PaidDispatchDeniedError(RuntimeError):
+    """A previously eligible paid fallback can no longer dispatch."""
+
+
+def _guard_paid_dispatch(
+    request: ModelRequest,
+    model_name: str,
+    allowed: Callable[[str], bool],
+) -> ModelRequest:
+    async def on_send(body: Mapping[str, Any]) -> None:
+        if not allowed(model_name):
+            raise _PaidDispatchDeniedError
+        await request.on_send(body)
+
+    return replace(request, on_send=on_send)
+
+
 def _follows_fallback(messages: Sequence[Message]) -> bool:
     """Return whether the latest assistant message in ``messages`` was answered by a fallback model."""
     for message in reversed(messages):
@@ -363,6 +380,9 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
             continue
         provider, sent = target
         direct = paid_overflow and is_fallback and member is chain[0]
+        if paid_overflow and is_fallback and allow_fallback is not None:
+            # The route's retries and reissues must not reuse stale eligibility from chain entry.
+            sent = _guard_paid_dispatch(sent, member.name, allow_fallback)
         if history is not None:
             if not is_fallback:
                 sent = _track_codex_send(sent, history)
@@ -412,6 +432,8 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
                         member.name,
                         omitted_optional_tail=request.optional_tail_id is not None and sent.optional_tail_id is None,
                     )
+        except _PaidDispatchDeniedError:
+            break
         except (AIPolicyError, ProviderError) as error:
             # A fallback denied before its first event never took over from the preceding route.
             if isinstance(error, AIPolicyError) and is_fallback and selection:
