@@ -10,7 +10,5 @@ export function ModelAccounts({ shared = false }: { shared?: boolean }) {
   const path = shared ? "/api/model-accounts" : personalModelsPath;
   const send = shared ? requestDashboard : requestConnection;
   const state = useModelAccounts(send, path);
-  return (
-    <ModelAccountsPanel state={state} send={send} path={path} shared={shared} />
-  );
+  return <ModelAccountsPanel state={state} shared={shared} />;
 }

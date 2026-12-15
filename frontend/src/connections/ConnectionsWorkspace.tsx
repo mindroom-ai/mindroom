@@ -104,17 +104,11 @@ export function ConnectionsWorkspace(props: ConnectionsWorkspaceProps) {
 }
 
 function WorkspaceScope({
-  backendOrigin,
   request,
-  identity,
-  view,
-  navigate,
-  agentName,
-  onBack,
-  serverPicker,
-  browserAction,
   onExternalLink,
+  ...layoutProps
 }: ConnectionsWorkspaceProps) {
+  const { identity, navigate } = layoutProps;
   const send = useMemo(() => adaptConnectionsRequest(request), [request]);
   const loadAvatar = useMemo(
     () => (path: string, signal: AbortSignal) =>
@@ -143,19 +137,7 @@ function WorkspaceScope({
         },
       }}
     >
-      <WorkspaceLayout
-        {...{
-          backendOrigin,
-          identity,
-          view,
-          navigate,
-          agentName,
-          onBack,
-          serverPicker,
-          browserAction,
-          send,
-        }}
-      />
+      <WorkspaceLayout {...layoutProps} />
       {dialog}
     </ConnectionsHostContext>
   );
@@ -170,10 +152,7 @@ function WorkspaceLayout({
   onBack,
   serverPicker,
   browserAction,
-  send,
-}: Omit<ConnectionsWorkspaceProps, "request" | "onExternalLink"> & {
-  send: ReturnType<typeof adaptConnectionsRequest>;
-}) {
+}: Omit<ConnectionsWorkspaceProps, "request" | "onExternalLink">) {
   const heading = useRef<HTMLHeadingElement>(null);
   const header = useRef<HTMLElement>(null);
   const pane = useRef<HTMLElement>(null);
@@ -199,7 +178,7 @@ function WorkspaceLayout({
   // The default is a section on desktop, but an index on phones. Keep the URL intact.
   const active = view === "overview" ? (wide ? "agents" : null) : view;
   const mcp = useMcpSelection();
-  const models = useModelAccounts(send);
+  const models = useModelAccounts();
   const catalog = useAgentCatalog(
     active === "agents" ||
       (active === "apps" && mcp.selection?.enabled === true),
@@ -395,9 +374,7 @@ function WorkspaceLayout({
               mcp={mcp}
             />
           )}
-          {active === "models" && (
-            <ModelAccountsPanel state={models} send={send} />
-          )}
+          {active === "models" && <ModelAccountsPanel state={models} />}
           {active === "apps" && (
             <ExternalApps origin={backendOrigin} mcp={mcp} catalog={catalog} />
           )}
