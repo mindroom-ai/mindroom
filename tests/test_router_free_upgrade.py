@@ -33,7 +33,14 @@ from mindroom.scheduling import runtime as scheduling_runtime
 from mindroom.scheduling.slots import migrated_slot_id
 from tests.identity_helpers import entity_ids
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
-from tests.scheduling_helpers import restore_schedules, scheduling_bot
+from tests.scheduling_helpers import (
+    ROOM_ID,
+    SharedRoom,
+    fleet_runtime,
+    make_workflow,
+    restore_schedules,
+    scheduling_bot,
+)
 from tests.support.turn_mocks import make_visible_message
 from tests.support.turn_preparation import build_unseen_context_messages_for_test
 from tests.test_hook_execution import _emit_message_as, _stewarded_registry
@@ -43,7 +50,6 @@ from tests.test_legacy_approval_records import (  # noqa: F401 - recorded_journa
     _manager,
     recorded_journal,
 )
-from tests.test_scheduled_task_runtime import ROOM_ID, _runtime, _SharedRoom, _workflow
 from tests.test_turns_focused import (
     _ROOM_ID,
     _SENDER,
@@ -103,8 +109,8 @@ async def _the_routers_schedule_fires_through_an_agent(config: Config) -> None:
     """The schedule the router owned fires through the agent its message mentions."""
     runtime_paths = runtime_paths_for(config)
     ids = {name: matrix_id.full_id for name, matrix_id in entity_ids(config, runtime_paths).items()}
-    room = _SharedRoom({ids["general"]: 100, ids["helper"]: 100})
-    workflow = _workflow().model_copy(update={"message": "@helper water the plants"})
+    room = SharedRoom({ids["general"]: 100, ids["helper"]: 100})
+    workflow = make_workflow().model_copy(update={"message": "@helper water the plants"})
     old_id = "routers-legacy-schedule"
     slot_id = migrated_slot_id(ROOM_ID, old_id)
     task = {"task_id": old_id, "workflow": workflow.model_dump_json(), "status": "pending", "owner": ids["router"]}
@@ -112,7 +118,7 @@ async def _the_routers_schedule_fires_through_an_agent(config: Config) -> None:
     reader = AsyncMock(latest_thread_event_id=AsyncMock(return_value="$latest"))
     general = scheduling_bot(room.client(ids["general"]), agent_name="general", conversation_reader=reader)
     helper = scheduling_bot(room.client(ids["helper"]), agent_name="helper", conversation_reader=reader)
-    schedules = _runtime(runtime_paths, config, {"general": general, "helper": helper})
+    schedules = fleet_runtime(runtime_paths, config, {"general": general, "helper": helper})
     # The workflow and the send path run for real; the fake homeserver clients record what reaches Matrix.
     for bot in (general, helper):
         bot.retains_joined_room.return_value = True

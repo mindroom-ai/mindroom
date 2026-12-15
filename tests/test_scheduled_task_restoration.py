@@ -32,11 +32,17 @@ from mindroom.matrix_content_keys import SCHEDULED_TASK_EVENT_TYPE
 from mindroom.scheduling.slots import migrated_slot_id
 from tests.bot_helpers import make_test_agent_bot
 from tests.runtime_fixture_helpers import bind_runtime_paths, make_matrix_client_mock, runtime_paths_for
-from tests.scheduling_helpers import persist_schedule_writer, scheduled_task_state_event, serve_task_state_events
+from tests.scheduling_helpers import (
+    TASK_ID,
+    SharedRoom,
+    make_workflow,
+    persist_schedule_writer,
+    scheduled_task_state_event,
+    serve_task_state_events,
+)
 from tests.support.config_reload import orchestrator_runtime_paths
 from tests.support.turn_deps import install_runtime_journal_support
 from tests.test_room_invites import _cache_current_invite
-from tests.test_scheduled_task_runtime import TASK_ID, _SharedRoom, _workflow
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -225,9 +231,9 @@ async def test_sync_invite_does_not_give_a_router_schedule_to_an_outgoing_agent(
     helper, restore = bot_factory("helper", config, ())
     bots = {bot.agent_name: bot for bot in (router, outgoing, helper)}
     router_id, outgoing_id, helper_id = (bot.agent_user.user_id for bot in (router, outgoing, helper))
-    room = _SharedRoom({router_id: 100, outgoing_id: 60, helper_id: 60}, room_id=room_id)
+    room = SharedRoom({router_id: 100, outgoing_id: 60, helper_id: 60}, room_id=room_id)
     room._put("m.room.member", helper_id, {"membership": "invite"}, router_id)
-    workflow = _workflow(due=False).model_copy(update={"room_id": room_id, "message": "@general water the plants"})
+    workflow = make_workflow(due=False).model_copy(update={"room_id": room_id, "message": "@general water the plants"})
     source = SCHEDULED_TASK_EVENT_TYPE, "old"
     room._put(*source, {"workflow": workflow.model_dump_json()}, router_id)
     helper.client = client = room.client(helper_id)
@@ -290,11 +296,11 @@ async def test_router_schedule_retries_when_a_dm_responder_joins(tmp_path: Path,
     router, restore_router = bot_factory(ROUTER_AGENT_NAME, config, (room_id,))
     helper, restore_helper = bot_factory("general", config, ())
     router_id, helper_id = router.agent_user.user_id, helper.agent_user.user_id
-    room = _SharedRoom({router_id: 100, helper_id: 60}, room_id=room_id)
+    room = SharedRoom({router_id: 100, helper_id: 60}, room_id=room_id)
     router.client, helper.client = room.client(router_id), room.client(helper_id)
     room._put("m.room.member", helper_id, {"membership": "invite"}, router_id)
     source = SCHEDULED_TASK_EVENT_TYPE, "old"
-    payload = {"workflow": _workflow(due=False).model_copy(update={"room_id": room_id}).model_dump_json()}
+    payload = {"workflow": make_workflow(due=False).model_copy(update={"room_id": room_id}).model_dump_json()}
     room._put(*source, payload, router_id)
     runtime = router.orchestrator.scheduled_tasks
     runtime.bots = lambda: {ROUTER_AGENT_NAME: router, "general": helper}
@@ -339,11 +345,11 @@ async def test_failed_router_dm_probe_preserves_eligible_heir_and_independent_sc
     candidate, _ = bot_factory("dm_candidate", config, (room_id,))
     owner, _ = bot_factory("owner", config, (room_id,))
     bots = {bot.agent_name: bot for bot in (router, candidate, owner)}
-    room = _SharedRoom({bot.agent_user.user_id: 100 for bot in bots.values()}, room_id=room_id)
+    room = SharedRoom({bot.agent_user.user_id: 100 for bot in bots.values()}, room_id=room_id)
     for bot in bots.values():
         bot.client = room.client(bot.agent_user.user_id)
     assert candidate.client is not None
-    payload = {"workflow": _workflow(due=False).model_copy(update={"room_id": room_id}).model_dump_json()}
+    payload = {"workflow": make_workflow(due=False).model_copy(update={"room_id": room_id}).model_dump_json()}
     source = SCHEDULED_TASK_EVENT_TYPE, "router-source"
     room._put(*source, payload, router.agent_user.user_id)
     room._put(SCHEDULED_TASK_EVENT_TYPE, "agent-source", payload, owner.agent_user.user_id)
@@ -407,7 +413,7 @@ async def test_room_setup_restores_native_schedule_before_unrelated_work(
     user_id = bot.client.user_id
     paths = runtime_paths_for(config)
     persist_schedule_writer(paths, user_id)
-    workflow = _workflow(due=False).model_copy(update={"room_id": room_id})
+    workflow = make_workflow(due=False).model_copy(update={"room_id": room_id})
     state = {
         room_id: [
             scheduled_task_state_event(

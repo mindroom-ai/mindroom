@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -11,30 +12,159 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import nio
 
 from mindroom.bot import AgentBot
+from mindroom.config.agent import AgentConfig
+from mindroom.config.main import Config
 from mindroom.constants import ROUTER_AGENT_NAME, resolve_runtime_paths
 from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.matrix.identity import MatrixID, managed_account_key
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix_content_keys import SCHEDULED_SLOT_EVENT_TYPE
 from mindroom.scheduling import runtime as scheduling_runtime
+from mindroom.scheduling.executor import ScheduledWorkflowOutcome
 from mindroom.scheduling.recurring_schedule import complete_recurring_occurrence
 from mindroom.scheduling.runtime import ScheduledTaskRuntime, _TaskRunner
 from mindroom.scheduling.slots import schedule_address
+from mindroom.scheduling.tasks import ScheduledWorkflow, persist_scheduled_task_state
+from tests.identity_helpers import entity_ids
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import make_matrix_client_mock
+from tests.support.config_reload import orchestrator_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Coroutine, Mapping
     from pathlib import Path
 
-    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.hooks.registry import HookRegistryLifetime
     from mindroom.hooks.types import HookMatrixAdmin
     from mindroom.matrix.conversation_reads import ConversationReader
-    from mindroom.scheduling.tasks import ScheduledTaskRecord, ScheduledWorkflow
+    from mindroom.scheduling.tasks import ScheduledTaskRecord
 
 SCHEDULE_WRITER_ID = "@mindroom_router:server"
+ROOM_ID = "!room:localhost"
+TASK_ID = "s1_default000000000_fixture000000000"
+LEGACY_TASK_ID = "old-reminder"
 _STATE_EVENT_PATH_PREFIX = "/_matrix/client/v3/rooms/"
+
+
+def config_and_ids(tmp_path: Path, *names: str) -> tuple[Config, RuntimePaths, dict[str, str]]:
+    """Return a config with the named agents (default ``general``), its runtime paths, and every entity's Matrix id."""
+    config = Config(agents={name: AgentConfig(display_name=name.title()) for name in names or ("general",)})
+    runtime_paths = orchestrator_runtime_paths(tmp_path)
+    ids = {name: matrix_id.full_id for name, matrix_id in entity_ids(config, runtime_paths).items()}
+    return config, runtime_paths, ids
+
+
+def make_workflow(*, due: bool = True) -> ScheduledWorkflow:
+    """Build a reminder that is overdue or safely in the future."""
+    return ScheduledWorkflow(
+        schedule_type="once",
+        execute_at=datetime.now(UTC) + (timedelta(seconds=-1) if due else timedelta(hours=1)),
+        message="Water the plants",
+        description="Plants",
+        room_id=ROOM_ID,
+        thread_id="$thread",
+        created_by="@alice:localhost",
+    )
+
+
+def fleet_runtime(runtime_paths: RuntimePaths, config: Config, bots: dict[str, AgentBot]) -> ScheduledTaskRuntime:
+    """Return a runtime whose fleet is ``bots``, which a test mutates the way a restart replaces a bot."""
+    runtime = scheduled_task_runtime(runtime_paths, config=config)
+    runtime.bots = lambda: bots
+    return runtime
+
+
+async def save_task(runtime: ScheduledTaskRuntime, client: nio.AsyncClient, workflow: ScheduledWorkflow) -> None:
+    """Save a pending task as a scheduling command does, without starting its runner."""
+    await persist_scheduled_task_state(
+        client,
+        ROOM_ID,
+        TASK_ID,
+        workflow,
+        config=runtime.config_provider(),
+        owner_id=client.user_id,
+        writers=runtime,
+    )
+
+
+def hold_writes(client: AsyncMock) -> tuple[asyncio.Event, asyncio.Event]:
+    """Hold the client's state writes: the first event is set when one starts, and it lands once the second is set."""
+    writing, release = asyncio.Event(), asyncio.Event()
+    write_state = client.room_put_state.side_effect
+
+    async def held_write(**kwargs: Any) -> object:  # noqa: ANN401
+        writing.set()
+        await release.wait()
+        return await write_state(**kwargs)
+
+    client.room_put_state.side_effect = held_write
+    return writing, release
+
+
+class SharedRoom:
+    """One room's full state, read and written by every bot's client the way a homeserver would."""
+
+    def __init__(self, members: dict[str, int], *, room_id: str = ROOM_ID) -> None:
+        self.room_id = room_id
+        self.members = members
+        self.events: dict[tuple[str, str], dict[str, Any]] = {}
+        self._version = 0
+        self._put("m.room.power_levels", "", {"users": members, "state_default": 50}, next(iter(members)))
+        for member in members:
+            self._put("m.room.member", member, {"membership": "join"}, member)
+
+    def _put(self, event_type: str, state_key: str, content: dict[str, Any], sender: str) -> None:
+        self._version += 1
+        self.events[event_type, state_key] = {
+            "type": event_type,
+            "state_key": state_key,
+            "content": content,
+            "sender": sender,
+            "event_id": f"$event-{self._version}",
+            "origin_server_ts": 1,
+            "room_id": self.room_id,
+        }
+
+    def task(self, task_id: str = TASK_ID) -> dict[str, Any]:
+        """Read the stored event for a slot address."""
+        return self.events[schedule_address(task_id)]
+
+    def client(self, user_id: str) -> AsyncMock:
+        """Return a client whose synced view of the room has its power levels and, as lazy loading leaves it, no members."""
+        client = make_matrix_client_mock(user_id=user_id)
+        client.rooms = {self.room_id: nio.MatrixRoom(self.room_id, user_id)}
+        client.rooms[self.room_id].power_levels.users.update(self.members)
+
+        async def get_state(room_id: str) -> nio.RoomGetStateResponse:
+            return nio.RoomGetStateResponse.from_dict(list(self.events.values()), room_id=room_id)
+
+        async def get_state_event(room_id: str, event_type: str, state_key: str = "") -> nio.Response:
+            if event_type == "m.room.member":
+                return nio.RoomGetStateEventResponse({"membership": "join"}, event_type, state_key, room_id)
+            event = self.events.get((event_type, state_key))
+            if event is None:
+                return nio.RoomGetStateEventError("missing", "M_NOT_FOUND")
+            return nio.RoomGetStateEventResponse(dict(event["content"]), event_type, state_key, room_id)
+
+        async def put_state(*, room_id: str, event_type: str, content: dict[str, Any], state_key: str) -> object:
+            levels = self.events["m.room.power_levels", ""]["content"]
+            required = levels.get("events", {}).get(event_type, levels.get("state_default", 50))
+            if self.members[user_id] < required:
+                return nio.RoomPutStateError("forbidden", "M_FORBIDDEN")
+            self._put(event_type, state_key, dict(content), user_id)
+            return nio.RoomPutStateResponse(f"${state_key}", room_id)
+
+        client.room_get_state.side_effect = get_state
+        client.room_get_state_event.side_effect = get_state_event
+        client.room_put_state.side_effect = put_state
+        serve_task_state_events(client, events=self.events)
+        return client
+
+
+def delivered_workflow() -> AsyncMock:
+    """Mock an executor that delivered its scheduled workflow."""
+    return AsyncMock(return_value=ScheduledWorkflowOutcome(status="delivered"))
 
 
 def persist_schedule_writer(

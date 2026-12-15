@@ -856,7 +856,7 @@ async def _claim_schedule_slot(context: ToolRuntimeContext) -> AsyncIterator[str
                 # Legacy format: com.mindroom.scheduled.task with the old task ID as the state key.
                 # Last legacy release: v2026.12.457 wrote per-task state; v2026.12.458 added slots for new tasks.
                 # Handling: Reuse a settled migrated slot only after a fresh read proves the source is empty or absent.
-                # Coverage: tests/test_scheduled_task_runtime.py::test_creation_reuses_a_settled_migrated_slot_only_after_source_cleanup.
+                # Coverage: tests/test_schedule_upgrade.py::test_creation_reuses_a_settled_migrated_slot_only_after_source_cleanup.
                 if (old_id := current[0].legacy_id) is not None:
                     async with asyncio.timeout(SCHEDULE_STATE_PROBE_TIMEOUT_SECONDS):
                         source = await read_schedule_event(client, room_id, (SCHEDULED_TASK_EVENT_TYPE, old_id))

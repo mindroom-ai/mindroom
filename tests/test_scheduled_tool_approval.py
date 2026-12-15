@@ -85,6 +85,8 @@ from tests.journal_membership_helpers import admit_room_membership
 from tests.reply_span_helpers import paused_for_approval
 from tests.runtime_fixture_helpers import make_matrix_client_mock, runtime_paths_for, test_runtime_paths
 from tests.scheduling_helpers import (
+    SharedRoom,
+    config_and_ids,
     joined_member_state,
     persist_schedule_writer,
     restore_schedules,
@@ -104,7 +106,6 @@ from tests.support.approvals import (
 )
 from tests.support.common import gc_paused
 from tests.support.turn_mocks import install_model_providers
-from tests.test_scheduled_task_runtime import _config_and_ids, _SharedRoom
 from tests.test_scheduler_tool import _bind_runtime_paths, _make_context
 from tests.test_tool_hooks import _plugin
 from tests.tool_approval_helpers import (
@@ -607,7 +608,7 @@ async def test_upgraded_call_uses_the_original_approval_and_one_time_transaction
     tmp_path: Path,
 ) -> None:
     """A real approval issued before the move is claimed by the unchanged trigger, not reissued under the slot ID."""
-    config, paths, ids = _config_and_ids(tmp_path, _AGENT)
+    config, paths, ids = config_and_ids(tmp_path, _AGENT)
     workflow = ScheduledWorkflow(
         schedule_type="once",
         execute_at=datetime.now(UTC) + timedelta(minutes=1),
@@ -620,7 +621,7 @@ async def test_upgraded_call_uses_the_original_approval_and_one_time_transaction
     )
     assert workflow.execute_at is not None
     workflow_json = workflow.model_dump_json()
-    room = _SharedRoom({ids[_AGENT]: 100}, room_id=_ROOM)
+    room = SharedRoom({ids[_AGENT]: 100}, room_id=_ROOM)
     room._put(SCHEDULED_TASK_EVENT_TYPE, _TASK, {"status": "pending", "workflow": workflow_json}, ids[_AGENT])
     bot = scheduling_bot(room.client(ids[_AGENT]), agent_name=_AGENT)
     runtime = scheduled_task_runtime(paths, bot, config=config)
