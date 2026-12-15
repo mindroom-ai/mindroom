@@ -346,33 +346,44 @@ async def test_running_bot_ready_hook_leaves_the_shutdown_budget_to_reply_cleanu
     """Stopping cancels a bot:ready hook still running at once, so the replies drained after it keep their time."""
     bot = _agent_bot(tmp_path)
     bot.client = AsyncMock()
-    entered = asyncio.Event()
-    cancelled = asyncio.Event()
+    entered, release = asyncio.Event(), asyncio.Event()
 
-    @hook(EVENT_BOT_READY)
+    # The hook's own timeout must not fire within the pytest watchdog.
+    @hook(EVENT_BOT_READY, timeout_ms=120_000)
     async def on_ready(_ctx: AgentLifecycleContext) -> None:
         entered.set()
-        try:
-            await asyncio.Event().wait()
-        except asyncio.CancelledError:
-            cancelled.set()
-            raise
+        await release.wait()
+
+    async def wait_after_hook_cancel(*, owner: object, **_kwargs: object) -> bool:
+        # Prove shutdown has already requested cancellation; the wait's timeout would cancel the hook too.
+        assert hook_task.cancelling() or hook_task.cancelled(), "shutdown must cancel bot:ready before waiting"
+        return await wait_for_background_tasks(owner=owner)
+
+    def drain_after_hook_cancel(**_kwargs: object) -> bool:
+        assert hook_task.cancelled(), "bot:ready hook was still running when reply cleanup began"
+        return True
 
     bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_plugin("test-plugin", [on_ready])])
-    drain = AsyncMock(return_value=True)
+    drain = AsyncMock(side_effect=drain_after_hook_cancel)
 
     with (
         patch("mindroom.bot.mark_matrix_sync_success", return_value=datetime.now(UTC)),
+        patch("mindroom.runtime_shutdown.time", monotonic=lambda: 0.0),
+        patch("mindroom.bot.wait_for_background_tasks", side_effect=wait_after_hook_cancel),
         patch.object(bot._response_runner.inbox, "drain_inbox_responses", drain),
     ):
         await _complete_frame(bot)
-        await asyncio.wait_for(entered.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
-        bot._sync_shutdown_budget = ShutdownBudget.start(1.0)
-        await bot.prepare_for_sync_shutdown()
+        hook_task = bot._bot_ready_hooks_task
+        assert hook_task is not None
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+            bot._sync_shutdown_budget = ShutdownBudget.start(1.0)
+            await bot.prepare_for_sync_shutdown()
+        finally:
+            release.set()
+            await wait_for_background_tasks(owner=bot._runtime_view)
 
-    assert cancelled.is_set()
-    # The drain gets half of what is left of the 1 s budget; a hook waited for would have left it nothing.
-    assert drain.await_args.kwargs["cancel_after_seconds"] > 0.25
+    drain.assert_awaited_once_with(cancel_after_seconds=0.5, shutdown_intent=ANY)
 
 
 @pytest.mark.asyncio
