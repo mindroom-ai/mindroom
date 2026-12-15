@@ -3019,7 +3019,10 @@ async def test_native_compaction_replays_without_storage_and_records_its_route(t
     built = _Built(tmp_path, _OPENAI_RESPONSES, _responses_reply(*_text_events("Pack"), _completed(output)))
     native = NativeCompactionReplay(route="route-1", threshold=50_000)
 
-    turn = await _turn(built, ModelRequest(messages=[_user()], native_compaction=native))
+    request = ModelRequest(messages=[_user()], native_compaction=native)
+    assert built.adapter.capabilities.compacts_reply_automatically(request)
+    assert not built.adapter.capabilities.compacts_reply_automatically(replace(request, compact_on_demand=True))
+    turn = await _turn(built, request)
 
     body = built.body()
     assert body["store"] is False

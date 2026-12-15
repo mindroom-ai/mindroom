@@ -65,7 +65,7 @@ from mindroom.history.types import (
     MidTurnCompactionRequest,
     with_force_compaction,
 )
-from mindroom.history.unread_tool_results import UnreadToolResults
+from mindroom.history.unread_tool_results import UnreadToolResults, tool_results_handoff, without_handoff
 from mindroom.hooks.context import CompactionHookContext, TranscriptLine
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.enrichment import continuation_notice_message, render_enrichment_block, runtime_enrichment_message
@@ -169,7 +169,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
     from pathlib import Path
 
-    from mindroom.agent_loop.model_loop import BeforeRequestHook, RequestDecision, TextContinuation
+    from mindroom.agent_loop.model_loop import BeforeRequestHook, OptionalInputHook, RequestDecision, TextContinuation
     from mindroom.agent_modes import AgentMode
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -245,6 +245,7 @@ class _Agent:
     native_compaction: NativeCompactionReplay | None = None
     max_tool_calls_per_turn: int | None = None
     retry_empty: bool = False
+    optional_input: OptionalInputHook | None = None
     before_request: tuple[BeforeRequestHook, ...] = ()
     system_messages: tuple[Message, ...] = ()
     records: list[RunRecord] = field(default_factory=list)
@@ -342,6 +343,7 @@ async def _run(
         ),
         hooks=LoopHooks(
             before_request=(*agent.before_request, compaction_hook),
+            optional_input=agent.optional_input,
             on_run_start=carry_live_compaction_request,
             retry_empty_output=OutputLimitPolicy().retry_empty_output if agent.retry_empty else None,
             on_loop_end=settle_compaction_at_loop_end,
@@ -614,6 +616,14 @@ def test_handoff_fits_at_the_provider_boundary_and_keeps_media_batch_atomic() ->
     assert first["message_id"] != second["message_id"]
     assert second["content"] == "caption"
 
+    standing = replace(continuation_notice_message("Keep working"), ephemeral=True)
+    assert tool_results_handoff(full, consumed=True) is None
+    answer_message = Message(role="assistant", content="Seen.")
+    full.extend((answer_message, standing))
+    packet = tool_results_handoff(full, consumed=True)
+    assert packet is full[0]
+    assert without_handoff(full, packet) == [answer_message, standing]
+
 
 def test_handoff_restores_atomic_media_when_text_compaction_frees_room() -> None:
     report = Message(role="tool", tool_name="scan", id="scan-result", tool_call_id="scan", content="sample " * 2_000)
@@ -716,7 +726,7 @@ async def test_run_local_handoffs_fit_the_replay_target_when_the_retained_stem_f
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("over_hard", [False, True], ids=["fits-hard-limit", "over-hard-limit"])
-async def test_run_local_oversized_stem_checks_the_hard_limit_of_a_consumed_handoff(
+async def test_run_local_oversized_stem_checks_fit_after_removing_the_consumed_handoff(
     tmp_path: Path,
     summary_calls: SummaryCalls,
     over_hard: bool,
@@ -725,7 +735,7 @@ async def test_run_local_oversized_stem_checks_the_hard_limit_of_a_consumed_hand
 
     def report(label: str) -> str:
         """Return a report that fits alongside the large stem on its own."""
-        return label * (2_500 if label == "red " or over_hard else 100)
+        return label * (4_000 if label == "new " and over_hard else 2_500)
 
     model = ScriptedModel(
         [
@@ -757,18 +767,25 @@ async def test_run_local_oversized_stem_checks_the_hard_limit_of_a_consumed_hand
     assert 4_000 < model.request_tokens(retained) < model.request_tokens(folded) <= 7_500
     last = pending[-1]
     without_handoff = replace(last, messages=tuple(message for message in last.messages if not message.ephemeral))
-    assert model.request_tokens(without_handoff) < model.request_tokens(last)
-    assert (model.request_tokens(last) > 7_500) is over_hard
+    assert model.request_tokens(last) > 7_500
+    assert (model.request_tokens(without_handoff) > 7_500) is over_hard
+    if not over_hard:
+        assert model.requests[-1].messages == without_handoff.messages
     assert len(summary_calls.inputs) == 1
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("retry_tokens", [3_500, 3_501])
+@pytest.mark.parametrize(
+    ("retry_tokens", "optional_retry_input"),
+    [(3_500, False), (3_501, False), (3_501, True)],
+    ids=["fits", "oversized-retry", "oversized-with-optional-input"],
+)
 async def test_empty_output_retry_checks_the_final_size_of_a_protected_handoff(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     summary_calls: SummaryCalls,
     retry_tokens: int,
+    optional_retry_input: bool,
 ) -> None:
     config, paths = _config(tmp_path)
     model = ScriptedModel(
@@ -779,6 +796,10 @@ async def test_empty_output_retry_checks_the_final_size_of_a_protected_handoff(
         ],
     )
     size_request = model.request_tokens
+    optional = Message(role="user", content="One more sample to consider.")
+
+    async def optional_input(state: LoopState) -> Message | None:
+        return optional if optional_retry_input and state.staged_message_ids else None
 
     def size(request: ModelRequest, *, start: int = 0) -> int:
         if any(m.role == "tool" for m in request.messages):
@@ -787,11 +808,13 @@ async def test_empty_output_retry_checks_the_final_size_of_a_protected_handoff(
             retry = any(
                 "Your previous response hit the output token limit" in m.get_content_string() for m in request.messages
             )
+            if optional_retry_input:
+                return retry_tokens if request.optional_tail_id == optional.id else 3_485
             return retry_tokens if retry else 3_485
         return size_request(request, start=start)
 
     monkeypatch.setattr(model, "request_tokens", size)
-    agent = _Agent(model, config, paths, retry_empty=True)
+    agent = _Agent(model, config, paths, retry_empty=True, optional_input=optional_input)
     if retry_tokens == 3_500:
         assert (await _run(agent, "Review the sample report.")).content == "Done"
         assert unread_tool_results_data(model.requests[2].messages) == unread_tool_results_data(
@@ -3593,16 +3616,28 @@ async def test_oversized_native_request_in_a_stored_conversation_covers_the_turn
 
 
 @pytest.mark.asyncio
-async def test_failed_text_fallback_keeps_native_compaction(tmp_path: Path, summary_calls: SummaryCalls) -> None:
+@pytest.mark.parametrize("authored", [False, True], ids=["managed", "authored"])
+async def test_failed_text_fallback_keeps_native_compaction(
+    tmp_path: Path,
+    summary_calls: SummaryCalls,
+    authored: bool,
+) -> None:
     config, paths = _config(tmp_path)
     summary_calls.fail = True
     model = ToolLoopModel(tool_rounds=5)
-    model.capabilities = replace(model.capabilities, native_compaction=True)
+    model.capabilities = replace(
+        model.capabilities,
+        native_compaction=not authored,
+        native_compaction_authored=authored,
+    )
+    replay = _native(2000)
+    if authored:
+        replay = replace(replay, threshold=None)
 
-    await _run(_Agent(model, config, paths, native_compaction=_native(2000)), "Do the task")
+    await _run(_Agent(model, config, paths, native_compaction=replay), "Do the task")
 
     assert summary_calls.inputs
-    assert model.requests[-1].request.native_compaction == _native(2000)
+    assert model.requests[-1].request.native_compaction == replay
 
 
 @pytest.mark.asyncio

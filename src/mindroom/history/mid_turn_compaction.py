@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from functools import cached_property
+from functools import cached_property, partial
 from time import monotonic
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -55,7 +55,7 @@ from mindroom.history.tool_pruning import (
     select_mid_turn_tier1_prune_ids,
 )
 from mindroom.history.types import MID_TURN_COMPACTION_QUEUED_TEXT, owner_scope
-from mindroom.history.unread_tool_results import UnreadToolResults, has_tool_results_handoff
+from mindroom.history.unread_tool_results import UnreadToolResults, tool_results_handoff, without_handoff
 from mindroom.hooks.types import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE
 from mindroom.llm.messages import (
     is_consumable_runtime_event,
@@ -375,8 +375,7 @@ def mid_turn_compaction_hook(
     )
 
     async def hook(state: LoopState) -> RequestDecision:
-        await _prepare_request(compaction, state)
-        return SendRequest()
+        return await _prepare_request(compaction, state)
 
     return hook
 
@@ -483,18 +482,25 @@ async def _maybe_emit_meter_without_full_size(
         compaction.maybe_emit_gauge(state, request, size, limit=limit)
 
 
-async def _require_dispatch_fit(compaction: _MidTurnCompaction, state: LoopState, limit: int | None) -> None:
-    if limit is None:
-        return
-    request = state.request()
-    # An ordinary reply can benefit from automatic provider compaction, not a separate on-demand request.
-    capabilities = compaction.model.capabilities
-    server_compacts = capabilities.native_compaction and not capabilities.native_compaction_client_triggered
-    if request.native_compaction is not None and server_compacts:
-        return
+async def _admit_dispatch(
+    compaction: _MidTurnCompaction,
+    state: LoopState,
+    request: ModelRequest,
+    *,
+    limit: int,
+) -> ModelRequest:
+    if compaction.model.capabilities.compacts_reply_automatically(request):
+        return request
     size = await asyncio.to_thread(compaction._sizer.size, request)
     if size.tokens <= limit:
-        return
+        return request
+    if (packet := tool_results_handoff(request.messages, consumed=True)) is not None:
+        # Keep the warm prefix if it fits, but never reject it on account of already-seen data.
+        request = replace(request, messages=tuple(without_handoff(request.messages, packet)))
+        size = await asyncio.to_thread(compaction._sizer.size, request)
+        if size.tokens <= limit:
+            state.messages[:] = without_handoff(state.messages, packet)
+            return request
     msg = (
         "Mid-turn compaction did not produce a request that fits the model's context window "
         f"({size.tokens:,} estimated tokens; {limit:,} available)."
@@ -505,7 +511,7 @@ async def _require_dispatch_fit(compaction: _MidTurnCompaction, state: LoopState
 async def _prepare_request(  # noqa: C901, PLR0912, PLR0915 - fold lifecycle and final dispatch decision
     compaction: _MidTurnCompaction,
     state: LoopState,
-) -> None:
+) -> SendRequest:
     inputs, policy = compaction.resolve_live()
     plan = inputs.execution_plan
     strict = compaction.model.capabilities.strict_tool_continuation
@@ -576,7 +582,7 @@ async def _prepare_request(  # noqa: C901, PLR0912, PLR0915 - fold lifecycle and
         else:
             if isinstance(fold, _Fold):
                 await _finish_fold(compaction, state, policy, fold, folded_messages=layout.folded, requested=requested)
-                return
+                return SendRequest()
             failure = fold
             if failure is not None and not requested:
                 compaction.stopped_config = policy.config
@@ -613,9 +619,13 @@ async def _prepare_request(  # noqa: C901, PLR0912, PLR0915 - fold lifecycle and
         )
     elif meter_without_size:
         await _maybe_emit_meter_without_full_size(compaction, state, limit=plan.limit_tokens)
-    # A report or meter can change the request. Even consumed packets stay live until a later fold.
-    if requested or failure is not None or has_tool_results_handoff(messages):
-        await _require_dispatch_fit(compaction, state, plan.fit_limit_tokens)
+    # Check the request after reporting and any remaining preparation. Keep checking a stopped run even after
+    # evicting a consumed packet: the next tool result can exceed the hard limit without triggering another fold.
+    if plan.fit_limit_tokens is not None and (
+        requested or failure is not None or compaction.stopped_config is not None or tool_results_handoff(messages)
+    ):
+        return SendRequest(admit=partial(_admit_dispatch, compaction, state, limit=plan.fit_limit_tokens))
+    return SendRequest()
 
 
 def _unread_results(

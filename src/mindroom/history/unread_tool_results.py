@@ -12,20 +12,31 @@ from mindroom.llm.messages import Message, stable_serialize
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
 
-__all__ = ["UnreadToolResults", "has_tool_results_handoff"]
+__all__ = ["UnreadToolResults", "tool_results_handoff", "without_handoff"]
 
 _HANDOFF_KEY = "untrusted_tool_results"
 
 
-def has_tool_results_handoff(messages: Sequence[Message]) -> bool:
-    """Whether an unread-results packet is still part of the request."""
-    return any(
-        message.ephemeral
-        and not message.from_history
-        and message.meta.runtime_event == "notice"
-        and f'key="{_HANDOFF_KEY}"' in message.get_content_string()
-        for message in messages
-    )
+def tool_results_handoff(messages: Sequence[Message], *, consumed: bool = False) -> Message | None:
+    """Find the live packet, optionally only if a later assistant answer has read it."""
+    answered = False
+    for message in reversed(messages):
+        if message.from_history:
+            continue
+        if message.role == "assistant":
+            answered = True
+        if (
+            message.ephemeral
+            and message.meta.runtime_event == "notice"
+            and f'key="{_HANDOFF_KEY}"' in message.get_content_string()
+        ):
+            return message if answered or not consumed else None
+    return None
+
+
+def without_handoff(messages: Sequence[Message], packet: Message) -> list[Message]:
+    """Remove only the packet and its media copies, which share its metadata instance."""
+    return [part for part in messages if not (part.ephemeral and part.meta is packet.meta)]
 
 
 @dataclass(frozen=True)
@@ -75,7 +86,11 @@ class UnreadToolResults:
                 "is_error": bool(message.tool_call_error),
             }
             if compact and message.id not in self.keep_verbatim:
-                receipt = tool_output_recovery_receipt(message.content) if isinstance(message.content, str) else None
+                receipt = (
+                    tool_output_recovery_receipt(message.content, appended_notice=message.appended_tool_notice)
+                    if isinstance(message.content, str)
+                    else None
+                )
                 if receipt is None:
                     receipt = {"status": "unavailable"}
                     if lookup and is_inline_prunable_tool_output(message, folded=True):

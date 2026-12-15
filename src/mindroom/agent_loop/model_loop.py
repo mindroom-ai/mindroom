@@ -190,9 +190,14 @@ class LoopState:
         return request.without_tools() if self.no_tools else request
 
 
+type _RequestAdmission = Callable[[ModelRequest], Awaitable[ModelRequest]]
+
+
 @dataclass(frozen=True, slots=True)
 class SendRequest:
-    """Send the request with the live messages as the hooks left them."""
+    """Send the live request, optionally admitting or narrowing it after request preparation."""
+
+    admit: _RequestAdmission | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -485,11 +490,14 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                 retrying_without_tail = False
                 while True:
                     attempt_refused_routes = set(refused_routes)
+                    request = replace(request, refused_routes=attempt_refused_routes)
+                    for admit in decision:
+                        request = await admit(request)
                     tracker = StreamTracker(identity)
                     turn: _TurnResult | None = None
                     events = _stream_turn(
                         model,
-                        replace(request, refused_routes=attempt_refused_routes),
+                        request,
                         state,
                         tracker,
                         hooks,
@@ -659,8 +667,8 @@ def _stage_retry_notice(state: LoopState, notice: Message | None) -> Iterator[No
             state.messages[:] = [message for message in state.messages if message.id != notice.id]
 
 
-async def _before_request(hooks: LoopHooks, state: LoopState) -> RequestDecision:
-    """Apply request limits and interruption before invoking pre-request hooks."""
+async def _before_request(hooks: LoopHooks, state: LoopState) -> tuple[_RequestAdmission, ...] | EndRun:
+    """Apply request limits and collect admission hooks for the request the hooks leave behind."""
     if _interrupted(hooks):
         return EndRun("interrupted")
     if (limit := state._request_limit) is not None:
@@ -676,13 +684,16 @@ async def _before_request(hooks: LoopHooks, state: LoopState) -> RequestDecision
             assert budget is not None
             budget.stop_if_exhausted(entity=_entity(state.record))
         return EndRun(limit)
+    admissions = []
     for hook in hooks.before_request:
         decision = await hook(state)
         if isinstance(decision, EndRun):
             return decision
         if _interrupted(hooks):
             return EndRun("interrupted")
-    return SendRequest()
+        if decision.admit is not None:
+            admissions.append(decision.admit)
+    return tuple(admissions)
 
 
 async def _continue_after_text(hooks: LoopHooks, state: LoopState, turn: TurnCompleted) -> ContinueText | StopText:

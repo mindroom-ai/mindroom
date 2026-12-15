@@ -186,21 +186,30 @@ def _tool_output_source(
     return "verbatim" if _AUTO_BACKGROUND.match(text) is not None or _looks_like_saved_output(text) else "inline"
 
 
-def tool_output_recovery_receipt(text: str) -> dict[str, object] | None:
+def _receipt_stdout(body: str, notice: str) -> tuple[dict[str, object] | None, str]:
+    # A blank line inside stderr cannot delimit a job notice; only the producer can identify that suffix.
+    stdout, stderr_header, _ = body.partition("\nStderr:\n")
+    envelope = _output_envelope(stdout, allow_literal=True, serialized_outcome=True)
+    if envelope is not None:
+        return envelope, notice
+    head, separator, tail = stdout.lstrip().partition("\n\n")
+    if separator:
+        envelope = _output_envelope(head, allow_literal=True, serialized_outcome=True)
+    return envelope, notice or ("" if stderr_header else tail)
+
+
+def tool_output_recovery_receipt(text: str, *, appended_notice: str | None = None) -> dict[str, object] | None:
     """Describe a saved or rejected capture without mistaking a rejection receipt for the original payload."""
     if spill := _LEGACY_SPILL.match(text):
         return {"status": "saved_to_file", "receipt": f"{spill['header']}{spill['saved_clause']}"}
+    notice = ""
+    if appended_notice and text.endswith(suffix := f"\n\n{appended_notice}"):
+        text = text.removesuffix(suffix)
+        notice = appended_notice
     text = re.sub(rf"\A{_WORKER_HEADER}", "", text, count=1)
     shell = _SHELL_RECEIPT_WRAPPER.match(text)
     body = text[shell.end() :] if shell is not None else text
-    # The job hook appends plain text to receipts that don't accept a structured note, e.g. a nested CLI outcome.
-    notice = ""
-    envelope = _output_envelope(body, allow_literal=True, serialized_outcome=True)
-    if envelope is None:
-        head, notice_separator, notice = body.lstrip().partition("\n\n")
-        stdout, stderr_separator, _ = head.partition("\nStderr:\n")
-        if notice_separator or stderr_separator:
-            envelope = _output_envelope(stdout, allow_literal=True, serialized_outcome=True)
+    envelope, notice = _receipt_stdout(body, notice)
     if envelope is None:
         return None
     notes = {key: envelope[key] for key in ("notices", "handoff") if key in envelope}

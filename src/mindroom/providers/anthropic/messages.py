@@ -312,7 +312,7 @@ class ClaudeProvider:
         if not client_triggered and threshold is not None and threshold < MIN_COMPACTION_THRESHOLD:
             threshold = None
         if threshold is None or not self.capabilities.native_compaction:
-            if not allow_authored or not authored_native_compaction_supported(route=self.route, settings=self.settings):
+            if not allow_authored or not self.capabilities.native_compaction_authored:
                 return None
             threshold = None
         # Only Bedrock has no endpoint identity, and it compacts neither way.
@@ -1062,6 +1062,7 @@ def _claude_capabilities(
         omitted_media=frozenset({"audio", "video"}),
         native_tool_search=native_tool_search_supported(route, sent_model_id),
         native_compaction=protocol is not None,
+        native_compaction_authored=authored_native_compaction_supported(route=route, settings=settings),
         native_compaction_on_demand=on_demand,
         native_compaction_client_triggered=on_demand,
         # Only a model that keeps API version 2023-06-01 sends sampling controls (``_SAMPLING_CONTROL_NAMES``).

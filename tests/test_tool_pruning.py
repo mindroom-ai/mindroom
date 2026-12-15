@@ -214,6 +214,7 @@ async def test_cli_outcome_keeps_the_path_from_the_live_response_receipt(
             else format_shell_completion(text, stderr, return_code=int(status == "failure"))
         )
         wrapped = _result("shell", f"{worker}{output}\n\n{notice}")
+        wrapped.appended_tool_notice = notice
         assert len(wrapped.get_content_string().encode()) > 2048
         assert not select_pre_reply_tier1_prune_ids([_run("old", wrapped), _run("new")], already_pruned={})
         assert apply_pruned_tool_outputs([wrapped], {wrapped.id: _VERSION}) == [wrapped]
@@ -251,10 +252,12 @@ async def test_live_cli_serialized_capture_rejection_is_not_recallable_in_handof
         assert receipt["status"] == "completed"
         assert isinstance(receipt["outcome"], str)
         stdout = format_shell_completion(canonical_json(receipt), "Sample warning", return_code=0)
-        result = _result("shell", f"[worker: sampler]\n{stdout}\n\nSample job finished.")
+        notice = "Sample job finished."
+        result = _result("shell", f"[worker: sampler]\n{stdout}\n\n{notice}")
+        result.appended_tool_notice = notice
         recovered = _overflow_handoff_record(result)
         assert recovered["status"] == "original_not_captured"
-        assert recovered["appended_notice"] == "Sample job finished."
+        assert recovered["appended_notice"] == notice
         assert "shell_timed_out" not in recovered
         assert "reader" not in recovered
     finally:
@@ -816,6 +819,17 @@ def test_capture_rejection_is_not_a_recovery_reference(serializer: Callable[[obj
         "status": "original_not_captured",
         "appended_notice": "A sample job finished.",
     }
+
+
+def test_multiline_shell_stderr_is_not_an_appended_job_notice() -> None:
+    """Stderr is payload, even when a blank line separates its paragraphs."""
+    saved = {"status": "saved_to_file", "path": "outputs/sample.txt", "bytes": 32768}
+    text = format_shell_completion(
+        json.dumps({"mindroom_tool_output": saved}),
+        "A warning.\n\n" + "Another line of stderr.\n" * 2000,
+        return_code=1,
+    )
+    assert tool_output_recovery_receipt(text) == {**saved, "shell_exit_code": 1}
 
 
 @pytest.mark.parametrize("serializer", [json.dumps, repr])

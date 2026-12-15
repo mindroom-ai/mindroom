@@ -164,6 +164,8 @@ def job_notice_hook(entity_name: str) -> AfterToolBatchHook:
                 if result.content
                 else None
             )
+            if appended is None:
+                result.appended_tool_notice = text
             result.content = appended or "\n\n".join(filter(None, (result.content, text)))
 
     return after_tool_batch

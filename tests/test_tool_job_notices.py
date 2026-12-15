@@ -24,12 +24,14 @@ from mindroom.delegation.parent_updates import (
     serialize_parent_channel,
 )
 from mindroom.history.summary_input import build_summary_input
+from mindroom.history.tool_pruning import tool_output_recovery_receipt
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord
 from mindroom.prompts import BACKGROUND_JOBS_ENDED_NOTICE
 from mindroom.response_turn import TurnContinuationRunState
 from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.shell.output import format_shell_completion
 from mindroom.token_counting.counts import utf8_byte_bound
 from mindroom.tool_jobs.consumption import set_consumption_storage
 from mindroom.tool_jobs.conversation_key import ConversationKey
@@ -159,6 +161,35 @@ async def _after_tool_batch_notice(context: ToolRuntimeContext) -> str:
     with tool_runtime_context(context), job_notice_context(JobNotices()):
         await job_notice_hook(context.recipient)([result], [result])
     return result.get_content_string()
+
+
+@pytest.mark.asyncio
+async def test_job_notice_on_shell_receipt_is_distinct_from_stderr(tmp_path: Path) -> None:
+    """A plain job notice survives compaction without copying the stderr it followed."""
+    conversation = await _conversation(tmp_path)
+    try:
+        await conversation.start("job_a")
+        await conversation.end("job_a")
+        saved = {"status": "saved_to_file", "path": "outputs/sample.txt", "bytes": 4096}
+        text = format_shell_completion(
+            json.dumps({"mindroom_tool_output": saved}),
+            "warn\n\nmore stderr",
+            return_code=0,
+        )
+        result = Message(role="tool", content=text)
+        with tool_runtime_context(conversation.context), job_notice_context(JobNotices()):
+            await job_notice_hook(conversation.context.recipient)([result], [result])
+
+        notice = f"`job_a` (tool_job_a) completed\n{BACKGROUND_JOBS_ENDED_NOTICE}"
+        assert result.get_content_string() == f"{text}\n\n{notice}"
+        receipt = tool_output_recovery_receipt(result.get_content_string(), appended_notice=result.appended_tool_notice)
+        assert receipt == {
+            **saved,
+            "appended_notice": notice,
+        }
+        assert "appended_tool_notice" not in result.to_dict()
+    finally:
+        await conversation.runtime.shutdown()
 
 
 @pytest.mark.asyncio

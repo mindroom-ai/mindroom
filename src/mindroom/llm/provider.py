@@ -64,6 +64,8 @@ class Capabilities:
     example on prefix-checked Claude routes without ``drop_block``). ``prompt_cache`` brackets the route's cache lifetime,
     or is None when caching is disabled or unsupported. ``strict_tool_continuation`` marks live sessions that accept
     only the tool results while waiting for calls, not new user input in that same request.
+    ``native_compaction`` is MindRoom-managed compaction; ``native_compaction_authored`` instead recognizes an
+    operator's automatic compaction edit on a replayable route.
     """
 
     structured_output: StructuredOutput = "json_mode"
@@ -71,6 +73,7 @@ class Capabilities:
     url_media: frozenset[MediaKind] = frozenset()
     native_tool_search: bool = False
     native_compaction: bool = False
+    native_compaction_authored: bool = False
     native_compaction_on_demand: bool = False
     native_compaction_client_triggered: bool = False
     provider_default_sampling: bool = False
@@ -80,6 +83,15 @@ class Capabilities:
     sticky_replay_recovery: Callable[[ModelRequest, ProviderError], ModelRequest | None] | None = None
     replay_reset_scope: str | None = None
     prompt_cache: PromptCachePolicy | None = FIXED_5M_PROMPT_CACHE
+
+    def compacts_reply_automatically(self, request: ModelRequest) -> bool:
+        """Whether the ordinary request enables server-side automatic compaction on this route."""
+        replay = request.native_compaction
+        if replay is None or request.compact_on_demand:
+            return False
+        if replay.threshold is None:
+            return self.native_compaction_authored
+        return self.native_compaction and not self.native_compaction_client_triggered
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
