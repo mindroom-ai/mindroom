@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock
+from dataclasses import replace
+from typing import TYPE_CHECKING, cast
+from unittest.mock import AsyncMock, Mock, patch
 
 import nio
 import pytest
 
 from mindroom import reply_lifecycle as rl
+from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.config.agent import RoomConfig
 from mindroom.constants import MID_TURN_MODE_KEY, SUBMISSION_CONTENT_KEY, VOICE_PREFIX
 from mindroom.event_journal.models import EventClass, EventKind
@@ -20,17 +22,25 @@ from mindroom.matrix.media import MATRIX_MEDIA_EVENT_TYPES
 from mindroom.response_lifecycle import ResponseHookService
 from mindroom.response_payload_preparation import _STEER_CONTINUATION_LINE
 from mindroom.response_runner import ResponseRunner
-from mindroom.runtime_shutdown import SYNC_RESTART_SHUTDOWN
+from mindroom.runtime_shutdown import ORDERLY_SHUTDOWN, SYNC_RESTART_SHUTDOWN
 from mindroom.session_ids import create_session_id
 from mindroom.tool_jobs.control import current_pending_human_messages
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.voice import handler as voice_handler
 from tests.access_schema_support import with_responder_access
 from tests.bot_helpers import _matrix_room, _room_audio_event, unique_room_send_responses
 from tests.response_runner_helpers import _noop_typing
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_mocks import patch_response_runner_module
 from tests.test_live_message_coalescing import _image_event, _make_bot, _text_event, _wait_for
-from tests.test_reply_records_turns import _sent_bodies
+from tests.test_reply_records_approvals import (
+    _configure_approval_test_transport,
+    _paused,
+    _pausing_stream,
+    _resume_until_cancelled,
+)
+from tests.test_reply_records_turns import _model_stream, _sent_bodies
 from tests.threading_helpers import seed_hydrated_conversation
 
 if TYPE_CHECKING:
@@ -42,6 +52,7 @@ if TYPE_CHECKING:
     from mindroom.coalescing.batch import PreparedTurn
     from mindroom.delivery_gateway import ResponseIdentity
     from mindroom.response_turn import ResponseTurnContext
+    from mindroom.runtime_shutdown import RuntimeShutdownIntent
     from mindroom.turn_policy import PreparedDispatch
 
 _ROOM = "!room:localhost"
@@ -62,6 +73,7 @@ async def _bot(
     *,
     mode: Literal["thread", "room"] = "thread",
     debounce_ms: int = 0,
+    shutdown_intent: RuntimeShutdownIntent = SYNC_RESTART_SHUTDOWN,
 ) -> AsyncIterator[AgentBot]:
     bot = _make_bot(path, debounce_ms=debounce_ms)
     with_responder_access(bot.config, bot.agent_name, users=(_USER, _SECOND_USER))
@@ -75,16 +87,19 @@ async def _bot(
         return nio.DownloadResponse(b"\xff\xd8\xff" + b"\0" * 32, "image/jpeg", "photo.jpg")
 
     bot.client.download = AsyncMock(side_effect=download)
+    if shutdown_intent is ORDERLY_SHUTDOWN:
+        cast("AsyncMock", bot.client).begin_process_shutdown_transport_fence = Mock()
     streaming = bot.config.defaults.streaming
     streaming.update_interval = streaming.min_update_interval = streaming.max_idle = 0.0
     journal = bot.orchestrator._open_journal
     assert journal is not None
     try:
+        await bot._journal_store.load_approval_signals()
         await bot._take_over_replies()
         yield bot
     finally:
         try:
-            await bot.stop(shutdown_intent=SYNC_RESTART_SHUTDOWN)
+            await bot.stop(shutdown_intent=shutdown_intent)
         finally:
             await journal.close()
 
@@ -510,3 +525,111 @@ async def test_replayed_room_submission_owns_the_captions_reply_thread(
             assert recovered.state is rl.ReplyState.COMPLETED
             assert recovered.event_id == shown.event_id
             await _assert_idle(bot, shown.thread_id, *sources, _NEXT)
+
+
+async def _interrupt_approval_turn(path: Path, event: nio.RoomMessageText, *, in_place: bool) -> rl.Reply:
+    interrupted = asyncio.Event()
+    paused = replace(
+        _paused(),
+        session_id=create_session_id(_ROOM, _ROOT),
+        toolkit_owners={("test_agent", "read_document"): "test_toolkit"},
+    )
+
+    async def approve_in_place(*_args: object, **_kwargs: object) -> str:
+        context = get_tool_runtime_context()
+        assert context is not None
+        assert context.cli_approval_handler is not None
+        cli_call = {"kind": "agent_cli", "call_id": "inner", "parent_bash_call_id": "bash"}
+        await context.cli_approval_handler(replace(paused, cli_call=cli_call))
+        interrupted.set()
+        await asyncio.Event().wait()
+        return "Never answered."
+
+    try:
+        async with _bot(path, "$before-", shutdown_intent=ORDERLY_SHUTDOWN) as bot:
+            _configure_approval_test_transport(bot)
+            runner = unwrap_extracted_collaborator(bot._response_runner)
+            stream = _model_stream(AsyncMock(side_effect=approve_in_place)) if in_place else _pausing_stream(paused)
+            with (
+                patch_response_runner_module(
+                    stream_agent_response=stream,
+                    should_use_streaming=AsyncMock(return_value=False),
+                    typing_indicator=_noop_typing,
+                ),
+                patch.object(type(runner.approvals), "_continue_entity_call", _resume_until_cancelled(interrupted)),
+                patch("mindroom.approval.response.evaluate_tool_approval", AsyncMock(return_value=(False, 60.0))),
+            ):
+                await _admit(bot, _text_event(event_id=_ROOT, body="Inventory", server_timestamp=_AT), actionable=False)
+                await seed_hydrated_conversation(bot, room_id=_ROOM, thread_id=_ROOT)
+                await _admit(bot, event)
+                bot.release_pending_turn_journal_replay()
+                await asyncio.wait_for(interrupted.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+                principal = bot.journal_principal()
+                shown = await principal.replies.for_sources((event.event_id,))
+                assert shown is not None
+                assert shown.thread_id == _ROOT
+                assert shown.event_id is not None
+                return shown
+    finally:
+        await shutdown_approval_runtime()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("in_place", [False, True], ids=["resume-span", "approved-in-place"])
+async def test_interrupted_approval_releases_to_replay_before_queue(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    in_place: bool,
+) -> None:
+    """The journal must hand the source back to the original reply before later Queue text."""
+    source = _text_event(event_id="$approval-turn", body="Read the document", thread_id=_ROOT, server_timestamp=_AT + 1)
+    source.source["content"]["m.mentions"] = {"user_ids": [_BOT]}
+    shown = await _interrupt_approval_turn(tmp_path, source, in_place=in_place)
+    order: list[str | None] = []
+
+    async def stream(ctx: ResponseTurnContext, *_args: object, **_kwargs: object) -> AsyncIterator[str]:
+        order.append(ctx.reply_to_event_id)
+        yield "An answer."
+
+    try:
+        with patch_response_runner_module(stream_agent_response=stream, typing_indicator=_noop_typing):
+            async with _bot(tmp_path, "$after-") as bot:
+                _configure_approval_test_transport(bot)
+                principal = bot.journal_principal()
+                continuation = await principal.approvals.approval_continuation_for_source(source.event_id)
+                assert continuation is not None
+                assert bot._response_runner.lifecycle_coordinator.approval_holds(_ROOM, _ROOT) == (
+                    continuation.approval_id,
+                )
+                waiting = _observe_thread_wait(bot, monkeypatch)
+                async with _pause_preparation(bot, monkeypatch, source.event_id, after_target=True) as (_, prepared):
+                    assert prepared is not None
+                    assert prepared.target.resolved_thread_id == _ROOT
+                    assert await principal.approvals.approval_continuation_for_source(source.event_id) is None
+                    last = await principal.replies.span(shown.last_span_id)
+                    assert last is not None
+                    expected = (
+                        (rl.SpanKind.TURN, rl.SpanOutcome.LOST)
+                        if in_place
+                        else (
+                            rl.SpanKind.APPROVAL_RESUME,
+                            rl.SpanOutcome.RELEASED,
+                        )
+                    )
+                    assert (last.kind, last.outcome) == expected
+                    assert await principal.is_pending(source.event_id)
+                    follow_up = _follow_up("queue", sender=_SECOND_USER)
+                    follow_up.source["content"]["m.mentions"] = {"user_ids": [_BOT]}
+                    await _admit(bot, follow_up)
+                    await _wait_for(lambda: waiting.is_set() or _NEXT in order)
+                    assert not order
+                await _settled(bot, source.event_id, _NEXT)
+                assert order == [source.event_id, _NEXT]
+                reply = await principal.replies.load(shown.reply_id)
+                assert reply is not None
+                assert reply.state is rl.ReplyState.COMPLETED
+                assert reply.event_id == shown.event_id
+                await _assert_idle(bot, _ROOT, source.event_id, _NEXT)
+    finally:
+        await shutdown_approval_runtime()

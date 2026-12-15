@@ -703,10 +703,12 @@ def _continued_replies(transaction: Transaction, principal_id: str) -> dict[str,
         pending = journal.pending_among(transaction, principal_id, last.sources.pending_event_ids)
         if (
             found.state is rl.ReplyState.ACTIVE
-            and found.current_span_id is None
-            and found.approval_id is None
-            and last.outcome in rl.RESTART_INTERRUPTED_OUTCOMES
-            and last.kind in {rl.SpanKind.TURN, rl.SpanKind.REPLAY}
+            and last.kind is not rl.SpanKind.REGENERATION
+            and (
+                last.outcome in rl.RESTART_INTERRUPTED_OUTCOMES
+                # Approval recovery, not takeover, releases an interrupted resume to ordinary replay.
+                or (last.kind is rl.SpanKind.APPROVAL_RESUME and found.current_span_id == last.span_id)
+            )
         ):
             continued.update(dict.fromkeys(pending, ResponseLifecycleKey(found.room_id, found.thread_id)))
         else:
