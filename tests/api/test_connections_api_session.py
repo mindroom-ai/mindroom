@@ -594,6 +594,9 @@ def test_expired_connections_token_does_not_fall_back_to_the_portal_session(
     now = store.clock()
     monkeypatch.setattr(store, "clock", lambda: now + 86_400)
     assert client.get(_ME, headers=headers).status_code == 401
+    selection = client.get(_SELECTION, headers=headers)
+    assert selection.status_code == 401
+    assert selection.headers.get("www-authenticate") == "Bearer"
     assert client.get(_ME).status_code == 200
 
 

@@ -158,7 +158,7 @@ def selection_routes(runtime_for_request: Callable[[Request], _SelectionRuntime]
             return JSONResponse(
                 {"detail": exc.detail},
                 status_code=exc.status_code,
-                headers=CONNECTIONS_HEADERS,
+                headers={**(exc.headers or {}), **CONNECTIONS_HEADERS},
             )
         except SelectionAccessDeniedError:
             return JSONResponse(
