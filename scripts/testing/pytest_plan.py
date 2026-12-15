@@ -53,7 +53,8 @@ _GLOBAL = {
 }
 # Path patterns followed by their audited test consumers. Unlisted paths fail closed, including other skills.
 _DOCS_CHECKS = """
-    tests/test_docs_*.py tests/test_commands.py tests/test_extra_kwargs.py tests/test_operational_log_events.py
+    tests/test_docs_*.py tests/test_generate_skill_references.py tests/test_commands.py tests/test_extra_kwargs.py
+    tests/test_operational_log_events.py
     tests/test_atlassian_oauth_provider.py tests/test_browser_tool.py tests/test_website_tool.py
     tests/test_plugin_agent_file_io.py tests/test_release_workflow.py tests/test_script_docs.py
     tests/test_tools_metadata.py tests/slack/test_manifest_docs.py
@@ -137,7 +138,8 @@ _PATH_RULES = {
     """,
     ".github/workflows/*": "tests/test_ci_*.py tests/test_release_*.py tests/test_desktop_native_packaging.py",
     "skills/mindroom-docs/*": """
-        tests/test_skills.py tests/test_script_docs.py tests/test_skill_learning.py tests/test_cli_config.py
+        tests/test_generate_skill_references.py tests/test_hatch_build.py tests/test_skills.py tests/test_script_docs.py
+        tests/test_skill_learning.py tests/test_cli_config.py
         tests/test_agent_system_prompt.py
     """,
     "vulture_whitelist.py": "tests/test_vulture_whitelist.py",

@@ -182,17 +182,41 @@ For shared CLI call budgets, receipt limits, and shell lifetimes, see [Approvals
 ## Shell-Free Code Mode (`code_mode`)
 
 Unlike `mindroom-agent python`, [`code_mode(code, reset_state=False)`](execution-and-coding.md#code_mode) runs snippets in a Monty sandbox without a shell grant.
-The sandbox has a 30-second Python compute limit. Time spent waiting for guest tool calls does not count; any timeout set by the called tool still applies.
-Discover tools with `list_tools(limit=100, offset=0, toolkit=None)` or `search_tools(query="", toolkit=None, limit=100)`.
-Use `describe_tool(toolkit, function=None)` to see compact schemas; shell-free `code_mode` returns a list for a toolkit-only selector, even for a single-function toolkit.
-Call one with `tool("toolkit.function", **arguments)`, or call several with `batch(calls, max_concurrent=8)`, which clamps concurrency to 8.
-Each snippet can make up to 64 tool calls within the remaining turn budget, with no direct OS access, including shell or filesystem access.
-The guest catalog excludes `shell`, code-execution tools, approval-gated tools, and tools that wait for human input.
+The snippet has no direct OS access, including shell, filesystem, network, environment, or subprocess access.
+The guest catalog excludes `shell`, code-execution tools (but not sandbox inspection tools), approval-gated tools, jobs, run controls, delegation, recursive Code Mode calls, and tools that wait for human input.
 If the agent has `filesystem`, the snippet can call its ungated functions under the agent's [`file_access` rules](../architecture/security-posture.md#file-access).
-Variables, functions, imports, and the pre-initialized `state` dict carry over between calls within the turn.
-Pass `reset_state=True` to start a call with a fresh namespace.
-Media returned by successful inner tool calls attaches natively to the `code_mode` result.
+
+Discover callable tools with `list_tools(limit=100, offset=0, toolkit=None)` or `search_tools(query="", toolkit=None, limit=100)`.
+`describe_tool(toolkit)` returns a list of descriptors even for a single-function toolkit; use `describe_tool(toolkit, function)` or `describe_tool("toolkit.function")` for a single descriptor.
+Each descriptor shows compact `parameters` and includes `output_schema` and `returns` when declared, omitting empty or unconstrained object output schemas.
+Call one with `tool("toolkit.function", **arguments)` or `tool(toolkit, function, **arguments)`.
+Tools may return structured dicts or lists, or JSON strings you can parse with `json.loads(...)` when needed.
+
+```python
+import json
+
+first = json.loads(tool("calculator", "calculate", action="multiply", a=6, b=7))
+second = json.loads(tool("calculator.calculate", action="add", a=first["result"], b=1))
+second["result"]  # 43
+```
+
+Use `batch([(toolkit, function, kwargs), ...], max_concurrent=8)` to run independent tool calls concurrently, with concurrency capped at 8 and one result or error per item, in input order.
+A failed `tool()` call raises `RuntimeError` in the script.
+The tool returns bounded printed output, the final expression's value if not `None`, and a call summary.
+Intermediate results and derived tool arguments stay out of the model context, reply recovery records, and `tool_calls.jsonl` unless the script prints them, returns them, or raises an uncaught exception containing them.
+Individual tools may still write to their own application logs.
 Nested calls leave summaries in history, not their arguments or raw results.
+Media returned by successful inner tool calls attaches natively to the result in call order, deduplicated and capped at 8 items (10 MiB per item, 20 MiB total, retaining the newest items).
+
+The sandbox has a 30-second Python compute limit.
+Time spent waiting for guest tool calls does not count; any timeout set by the called tool still applies.
+Each snippet can make up to 64 tool calls within the remaining turn budget.
+Concurrent `code_mode` calls within a turn run one at a time.
+Variables, functions, imports, and a pre-initialized `state` dict persist across calls within the turn, up to a 2 MiB in-memory snapshot.
+The namespace resets when the turn finishes or pauses for approval and is never written to disk or storage.
+Pass `reset_state=True` to start a call with a fresh namespace and an empty `state` dict.
+If a cell fails or its snapshot cannot be saved, the previous namespace is retained even with `reset_state=True`, and completed tool calls are not undone.
+If a cell completes but its snapshot exceeds 2 MiB, it still returns its output normally with a note that the previous namespace was retained.
 
 ### Keep Toolkit Schemas Out Of Standard Requests
 

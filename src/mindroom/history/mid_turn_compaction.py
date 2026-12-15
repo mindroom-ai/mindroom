@@ -54,6 +54,7 @@ from mindroom.history.tool_pruning import (
     select_mid_turn_tier1_prune_ids,
 )
 from mindroom.history.types import owner_scope
+from mindroom.history.unread_tool_results import sized_unread_results
 from mindroom.history.warm_frames import remember_fork_frame, warm_frame_key
 from mindroom.hooks.types import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE
 from mindroom.llm.messages import (
@@ -141,6 +142,7 @@ class _MidTurnCompaction:
     pruned_tool_output_version: int
     execution_identity: ToolExecutionIdentity | None = None
     on_handoff_folded: Callable[[], None] | None = None
+    offer_unread_results: Callable[[Message], None] | None = None
     show_tool_limit: bool = True
     child_limits: Callable[[AnyRunRecord], ChildMeterLimits | None] | None = None
     last_meter_at: float | None = None
@@ -334,6 +336,7 @@ def mid_turn_compaction_hook(
     allow_tool_output_pruning: bool = True,
     pruned_tool_output_version: int = PRUNED_TOOL_OUTPUT_VERSION,
     on_handoff_folded: Callable[[], None] | None = None,
+    offer_unread_results: Callable[[Message], None] | None = None,
     show_tool_limit: bool = True,
     child_limits: Callable[[AnyRunRecord], ChildMeterLimits | None] | None = None,
 ) -> BeforeRequestHook:
@@ -341,7 +344,8 @@ def mid_turn_compaction_hook(
 
     A fold lands in the scope of ``storage`` when the run's requests replay its stored history under ``replay_plan``;
     ``lifecycle`` shows the fold through the reply's notices and ``turn_recorder`` records the folded calls for an
-    interrupted record. Refreshes the compaction policy after a config reload without changing the request sizer.
+    interrupted record. ``offer_unread_results`` stages optional input only after the fold and its effects commit.
+    Refreshes the compaction policy after a config reload without changing the request sizer.
     """
     resolved = inputs or resolve_history_preparation_inputs(
         config=config,
@@ -364,6 +368,7 @@ def mid_turn_compaction_hook(
         pruned_tool_output_version=pruned_tool_output_version,
         execution_identity=execution_identity,
         on_handoff_folded=on_handoff_folded,
+        offer_unread_results=offer_unread_results,
         show_tool_limit=show_tool_limit,
         child_limits=child_limits,
     )
@@ -598,6 +603,7 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
     else:
         if isinstance(fold, _Fold):
             await _finish_fold(compaction, state, policy, fold, folded_messages=layout.folded, requested=requested)
+            await _offer_unread_results(compaction, state, policy, layout, live_request)
             return
         failure = fold
         # A failed manual compact_context request must not stop automatic compaction.
@@ -639,6 +645,47 @@ async def _finish_fold(
     else:
         # A manual fold that brings the request under budget re-enables automatic compaction.
         compaction.stopped_config = None
+
+
+async def _offer_unread_results(
+    compaction: _MidTurnCompaction,
+    state: LoopState,
+    policy: _Policy,
+    layout: _Layout,
+    original: ModelRequest,
+) -> None:
+    """Try one extra request size estimate after the baseline fold and all its effects have committed."""
+    model = compaction.model
+    capabilities = model.capabilities
+    if (
+        (offer := compaction.offer_unread_results) is None
+        or capabilities.strict_tool_continuation
+        # A prefix binding can apply on the next request or resume even when it does not apply now.
+        or capabilities.strict_thinking_prefix is not None
+        or original.fallback_model is not None
+        or state.staged_message_ids
+        or layout.after_summary
+    ):
+        return
+    # The policy caps replay at the provider's fit window before applying the same reserve to both.
+    limit = policy.inputs.execution_plan.limit_tokens
+    if limit is None:
+        return
+    try:
+        tail = await asyncio.to_thread(
+            sized_unread_results,
+            model,
+            state.request(),
+            original.messages,
+            layout.folded,
+            limit,
+        )
+    except Exception:
+        # A failed rendering/estimate is no reason to change the already-committed fold or its continuation.
+        logger.warning("mid_turn_unread_results_skipped", run_id=state.record.run_id)
+    else:
+        if tail is not None:
+            offer(tail)
 
 
 async def _prune_before_fold(

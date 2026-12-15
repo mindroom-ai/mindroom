@@ -582,9 +582,13 @@ async def test_start_helper_honors_disable_knob() -> None:
     detector.stop()
 
 
-def _short_stall_detector(monkeypatch: pytest.MonkeyPatch) -> tuple[EventLoopStallDetector, list[None]]:
+def _short_stall_detector(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    stack_threshold_seconds: float = 0.25,
+) -> tuple[EventLoopStallDetector, list[None]]:
     """Return a detector whose loop-thread stack snapshots are deterministic and counted."""
-    detector = EventLoopStallDetector(heartbeat_interval_seconds=0.05, stack_threshold_seconds=0.25)
+    detector = EventLoopStallDetector(heartbeat_interval_seconds=0.05, stack_threshold_seconds=stack_threshold_seconds)
     detector._loop_thread_ident = 1
     captures: list[None] = []
 
@@ -619,19 +623,60 @@ def test_short_stall_logs_mid_stall_stack_with_total_lag_after_recovery(monkeypa
 
 
 def test_short_stall_stacks_share_a_cooldown_and_count_suppressed_stalls(monkeypatch: pytest.MonkeyPatch) -> None:
-    """At most one stack per cooldown; skipped stalls are counted on the next reported stack."""
+    """Subsecond stalls share a cooldown, and a pending stall can outlast it."""
     detector, captures = _short_stall_detector(monkeypatch)
 
     with capture_logs() as logs:
-        for last_beat in (1.0, 3.0, 5.0, 12.0):
+        for last_beat in (1.0, 3.0, 5.0):
             detector._observe_short_stall(last_beat + 0.4, last_beat)
             detector._observe_short_stall(last_beat + 0.5, last_beat + 0.45)
+        detector._observe_short_stall(11.2, 10.8)  # Still in cooldown.
+        detector._observe_short_stall(11.45, 10.8)  # Cooldown ended while still subsecond.
+        detector._observe_short_stall(11.55, 11.5)
 
     assert len(captures) == 2
-    assert [(entry["event"], entry["suppressed_count"]) for entry in logs] == [
-        ("event_loop_stall_stack", 0),
-        ("event_loop_stall_stack", 2),
+    assert [(entry["event"], entry["stack_lag_ms"], entry["suppressed_count"]) for entry in logs] == [
+        ("event_loop_stall_stack", 350.0, 0),
+        ("event_loop_stall_stack", 600.0, 2),
     ]
+
+
+def test_seconds_long_stalls_each_capture_once_during_cooldown(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only a recovered stall that never got sampled counts as suppressed."""
+    detector, captures = _short_stall_detector(monkeypatch)
+
+    with capture_logs() as logs:
+        for last_beat, polls, recovery in (
+            (1.0, (1.4,), 1.5),  # Starts cooldown.
+            (2.0, (2.4, 2.45), 2.5),  # Recovers without a snapshot.
+            (3.0, (4.55, 4.8), 4.95),  # Already seconds-long when first observed.
+            (5.0, (5.4, 6.02, 6.05, 6.5), 7.15),  # Crosses one second of lag while suppressed.
+        ):
+            for now in polls:
+                detector._observe_short_stall(now, last_beat)
+            detector._observe_short_stall(recovery + 0.05, recovery)
+
+    assert len(captures) == 3
+    assert [(entry["lag_ms"], entry["stack_lag_ms"], entry["suppressed_count"]) for entry in logs] == [
+        (450.0, 350.0, 0),
+        (1900.0, 1500.0, 1),
+        (2100.0, 1000.0, 0),
+    ]
+
+
+def test_seconds_long_stall_still_honors_configured_stack_threshold(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Bypassing cooldown does not lower a stack threshold above one second."""
+    detector, captures = _short_stall_detector(monkeypatch, stack_threshold_seconds=1.5)
+
+    with capture_logs() as logs:
+        detector._observe_short_stall(1.65, 0.0)
+        detector._observe_short_stall(1.8, 1.75)
+        detector._observe_short_stall(4.4, 3.0)  # Already over one second, but below the threshold.
+        detector._observe_short_stall(4.65, 3.0)
+        detector._observe_short_stall(5.0, 4.95)
+
+    assert len(captures) == 2
+    assert [(entry["threshold_ms"], entry["stack_lag_ms"]) for entry in logs] == [(1500.0, 1600.0), (1500.0, 1600.0)]
 
 
 @pytest.mark.asyncio
