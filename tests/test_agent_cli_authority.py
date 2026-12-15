@@ -746,14 +746,18 @@ async def test_exact_function_collision_cannot_skip_authorized_deferred_binding(
             qualified = selector.model_copy(update={"toolkit": "mcp_library", "function": "mcp_almanac"})
             assert (await owner.operation(window=window, operation=qualified))["function"] == "mcp_almanac"
             checked.clear()
-            error, pattern = (
-                (CliCatalogReloadedError, "configuration was reloaded")
-                if failure == "reload"
-                else (CliOperationError, r"^Tool is unavailable$")
-            )
+            error = CliCatalogReloadedError if failure == "reload" else CliOperationError
+            pattern = {
+                "duplicate": (
+                    r"^Toolkit 'mcp_almanac' has multiple functions: "
+                    r"mcp_almanac, read_index; specify TOOLKIT\.FUNCTION$"
+                ),
+                "reload": "configuration was reloaded",
+            }.get(failure, r"^Tool is unavailable$")
             for _ in range(2 if failure == "empty" else 1):
                 with pytest.raises(error, match=pattern):
                     await owner.operation(window=window, operation=selector)
+            assert failure != "duplicate" or not catalog.prepared_keys("mcp_almanac")
             if failure == "empty":
                 assert not checked
                 assert (await owner.operation(window=window, operation=qualified))["function"] == "mcp_almanac"

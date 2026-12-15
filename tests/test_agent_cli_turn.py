@@ -2538,7 +2538,8 @@ _DIGEST_AMBIGUITY = "Toolkit 'read_digest' has multiple functions: index, refres
         pytest.param(False, None, 422, "Invalid Agent CLI operation", id="stale"),
         pytest.param(True, "absent", 422, _DIGEST_AMBIGUITY, id="named-absent"),
         pytest.param(True, TypeError("private factory error"), 422, _DIGEST_AMBIGUITY, id="named-type-error"),
-        pytest.param(True, "duplicate", 422, "Tool is unavailable", id="named-duplicate"),
+        pytest.param(True, "duplicate", 422, _DIGEST_AMBIGUITY, id="named-duplicate"),
+        pytest.param(True, "opaque", 422, _DIGEST_AMBIGUITY, id="named-opaque"),
     ],
 )
 async def test_inferred_describe_does_not_expose_setup_errors_or_mask_control_flow(
@@ -2571,8 +2572,9 @@ async def test_inferred_describe_does_not_expose_setup_errors_or_mask_control_fl
 
     if failure != "absent":
         catalog.add_deferred(DeferredAgentToolkit("gazette", "Gazette", materialize, frozenset({"read_digest"})))
-    if failure == "duplicate":
-        catalog.add_deferred(DeferredAgentToolkit("periodical", "Periodical", materialize, frozenset({"read_digest"})))
+    if failure in {"duplicate", "opaque"}:
+        functions = frozenset({"read_digest"}) if failure == "duplicate" else None
+        catalog.add_deferred(DeferredAgentToolkit("periodical", "Periodical", materialize, functions))
     owner = live_turn_tools_for_test(
         CliTurnOwner(catalog.runtime_context.execution_identity, "turn", "run"),
         catalog=catalog,

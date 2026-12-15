@@ -1119,14 +1119,14 @@ class LiveTurnTools(TurnToolBridge):
         return {"toolkit": toolkit, "functions": functions}
 
     async def _describe_inferred(self, name: str, *, resolved: tuple[ToolKey, ...] = ()) -> dict[str, object] | None:
-        if (key := self.catalog.exact_key(name, resolved=resolved)) is None:
-            return None
         try:
+            if (key := self.catalog.exact_key(name, resolved=resolved)) is None:
+                return None
             return await self._describe_function(key)
         except (CliAuthenticationError, CliOperationError, _StaleAttemptError):
             raise
         except Exception:
-            # A refused or failed inferred bind must not reveal the candidate or its diagnostics.
+            # A failed inference must not reveal the candidate or its diagnostics.
             return None
 
     async def _describe_named_call(self, toolkit: str, name: str) -> dict[str, object]:
@@ -1152,9 +1152,8 @@ class LiveTurnTools(TurnToolBridge):
             return await self._describe_toolkit(toolkit, require_single=False)
         # A miss may suggest only independently authorized bindings that predated inference.
         candidates = self.catalog.bindings() if self._suggest_toolkit else ()
-        with suppress(UnknownToolError):  # For an unnamed selector, a collision is indistinguishable from a miss.
-            if (described := await self._describe_inferred(operation.toolkit)) is not None:
-                return described
+        if (described := await self._describe_inferred(operation.toolkit)) is not None:
+            return described
         suggestion = await self._suggest_toolkit(candidates, toolkit) if self._suggest_toolkit else None
         raise UnknownToolkitError(toolkit, suggestion=suggestion)
 
