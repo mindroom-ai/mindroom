@@ -15,6 +15,7 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 from mindroom.ai_policy import AIPolicyError, allowed_tags, intersect_allowlists
+from mindroom.config.models import fallback_references
 from mindroom.embeddings.health_state import (
     EmbedderHealthRecorder,
     capture_embedder_health_recorder,
@@ -67,7 +68,7 @@ def _chunk_context_route(
     base = config.knowledge_bases.get(base_id)
     if base is None or base.mode != "semantic" or (model := base.chunk_context_model) is None:
         return None
-    refs = (model, *config.reachable_fallback_references(model))
+    refs = (model, *fallback_references(config.models, model))
     return tuple((ref, config.models[ref]) for ref in refs), allowed_tags(config.ai_policy, "memory")
 
 
@@ -398,7 +399,7 @@ class KnowledgeRefreshScheduler:
         saved_model = saved_base.chunk_context_model if saved_base else None
         live_model = live_base.chunk_context_model if live_base else None
         model = saved_model or live_model
-        refs = (model, *live.reachable_fallback_references(model)) if model and model in live.models else (model,)
+        refs = (model, *fallback_references(live.models, model)) if model and model in live.models else (model,)
         if (
             saved.ai_policy != live.ai_policy
             or saved.memory.embedder != live.memory.embedder

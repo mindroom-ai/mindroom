@@ -407,7 +407,7 @@ def _build_model_provider(
         purpose=purpose,
         bound_scope=bound_scope,
     )
-    paid_refs = config.paid_overflow_references(model_name) if fallback_models is None else []
+    paid_refs = config.paid_overflow_references(model_name) if purpose == "chat" and fallback_models is None else []
     chain = _fallback_chain(
         config,
         runtime_paths,

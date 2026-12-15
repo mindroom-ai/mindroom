@@ -130,8 +130,8 @@ MindRoom tries direct OpenAI only when it verifies exhaustion of the primary inc
 It tries OpenRouter only after a matching OpenAI HTTP 402/429 quota or rate-limit rejection, or an HTTP 503 service-unavailable rejection, before streaming starts.
 An earlier opened OpenAI stream (even without output), a timeout, or an uncertain server or gateway failure blocks OpenRouter for that model step, even across retries.
 Each paid destination must pass [AI policy](https://docs.mindroom.chat/ai-policy/) and [USD budget](https://docs.mindroom.chat/budgets/) checks before every send, including retries; a blocked route is not skipped.
+With monthly budgets enabled, paid overflow is unavailable without a budget monitor, and capped users must wait for spend to be calculated for the current month and settings.
 When a monthly or per-run USD cap applies, MindRoom blocks a paid route unless the cap's effective price table covers that provider and model ID; a price configured on another alias for the same provider and ID counts.
 Under a cap, every paid request must retain `stream: true` after any `extra_body` overrides. Chat Completions requests must also retain `stream_options.include_usage: true`.
 OpenRouter can share the conversation with its chosen upstream provider even for an `openai/` model ID, so include those upstreams in your trust decision.
-Composer and conversation history compaction do not use paid overflow.
-Other calls that use the selected model's full provider pipeline, such as skill compaction, can inherit its paid overflow opt-in.
+Paid overflow applies only to chat replies, not composer edits, conversation history or skill compaction, memory, summaries, routing, judgments, or knowledge tasks.

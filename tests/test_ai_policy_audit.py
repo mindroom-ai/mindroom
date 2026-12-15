@@ -1923,7 +1923,7 @@ def test_audit_paid_overflow_cannot_skip_excluded_direct_route() -> None:
                 "direct": {"provider": "openai", "id": "gpt-5.6-sol"},
                 "broker": {"provider": "openrouter", "id": "openai/gpt-5.6-sol", "tags": ["allowed"]},
             },
-            "agents": {"mind": {"display_name": "Mind", "model": "default"}},
+            "agents": {"mind": {"display_name": "Mind", "model": "default", "skill_learning": {"model": "default"}}},
         },
     )
     rows = audit_ai_policy(config)["entries"]
@@ -1934,3 +1934,5 @@ def test_audit_paid_overflow_cannot_skip_excluded_direct_route() -> None:
     ]
     assert config.fallback_references("default") == []
     assert [row["destination"] for row in rows if row["site"] == "defaults.composer_edit_model"] == ["models.default"]
+    for site in ("agents.mind.skill_learning.model", "defaults.thread_summary_model", "router.model"):
+        assert [row["destination"] for row in rows if row["site"] == site] == ["models.default"]

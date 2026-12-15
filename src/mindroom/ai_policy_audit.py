@@ -88,8 +88,12 @@ def _rows(config: Config, use: _Site) -> Iterator[dict[str, Any] | _Warning]:
     refs = [target]
     strict = False
     if isinstance(target, str):
-        refs.extend(use.fallbacks if use.fallbacks is not None else config.reachable_fallback_references(target))
-        strict = use.fallbacks is None and bool(config.paid_overflow_references(target))
+        if use.fallbacks is not None:
+            refs.extend(use.fallbacks)
+        else:
+            paid = config.paid_overflow_references(target) if use.purpose == "chat" else []
+            refs.extend(paid or config.fallback_references(target))
+            strict = bool(paid)
     unreachable = False
     site = use.name
     for i, ref in enumerate(refs):

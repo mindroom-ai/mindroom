@@ -1594,10 +1594,6 @@ class Config(BaseModel):
             if alias is not None
         ]
 
-    def reachable_fallback_references(self, model_name: str) -> list[str]:
-        """Return fallback destinations the full provider may reach."""
-        return self.paid_overflow_references(model_name) or self.fallback_references(model_name)
-
     def effective_model_reference(self, model_name: str) -> tuple[str, str | None]:
         """Return the model alias and its effective reasoning level."""
         return effective_model_reference(self.models, model_name)

@@ -191,13 +191,16 @@ def budget_allows_model_fallback(
     run_allowed = run_budget is None or (
         usage_requested and run_budget.exhausted_run_limit() is None and is_priced_model(config, model_name)
     )
+    # Without the monitor, an unset default does not rule out persisted per-user caps.
+    budget_available = not paid_overflow or live.budgets is None or monitor is not None
     if (
         not run_allowed
+        or not budget_available
         or live.budgets is None
         or requester_id is None
         or (cap := _capped_user_spend(live, runtime_paths, monitor, requester_id)) is None
     ):
-        return run_allowed
+        return run_allowed and budget_available
     _, spend, limit = cap
     reached = limit_reached(spend, limit)
     pinned = config.models.get(model_name)
@@ -205,8 +208,10 @@ def budget_allows_model_fallback(
         # The live budget must be able to meter the identity actually serving the retained request.
         identity = model_identity(pinned) if pinned is not None else None
         return (
-            usage_requested
+            monitor is not None
+            and usage_requested
             and not reached
+            and monitor.spend_ready_for(live)
             and identity is not None
             and (identity.provider, identity.id) in model_prices(live)
         )

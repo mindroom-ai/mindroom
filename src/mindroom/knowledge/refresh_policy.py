@@ -27,6 +27,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from mindroom.ai_policy import agent_ai_policy_scope, check_tags_allowed, is_model_allowed, restricted_ai_policy_scope
+from mindroom.config.models import fallback_references
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.knowledge.availability import KnowledgeAvailability
 from mindroom.knowledge.redaction import embedded_http_userinfo
@@ -96,7 +97,7 @@ def agent_knowledge_refresh_allowed(agent_name: str, config: Config, base_id: st
         with agent_ai_policy_scope(config, agent_name):
             if restricted_ai_policy_scope() is not None and any(
                 not is_model_allowed(config.ai_policy, config.models, ref, purpose="memory")
-                for ref in (model, *config.reachable_fallback_references(model))
+                for ref in (model, *fallback_references(config.models, model))
             ):
                 return False
     return True

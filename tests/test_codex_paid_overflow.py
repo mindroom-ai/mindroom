@@ -14,6 +14,8 @@ import pytest
 
 from mindroom.agent_loop.model_loop import ContinueText, LoopHooks, LoopState
 from mindroom.agent_loop.output_limit import OutputLimitPolicy
+from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.budgets.monitor import BudgetMonitor
 from mindroom.budgets.run_budget import RunCostBudget, run_cost_budget_scope
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
@@ -24,7 +26,8 @@ from mindroom.llm.messages import Message
 from mindroom.llm.provider import complete
 from mindroom.providers import registry
 from mindroom.providers.pipeline import connectivity, retry
-from mindroom.tool_system.runtime_context import live_config_context
+from mindroom.tool_system.context_scope import detached_requester_context
+from mindroom.tool_system.runtime_context import DetachedRequesterContext
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from tests.agent_loop.helpers import echo, run_loop, run_record, spec, toolkit
 from tests.providers.golden_support import PacedBytes, encoded_response
@@ -45,6 +48,7 @@ from tests.test_codex_user_auth import _ALICE, _REQUEST, _encrypted_paths
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.config.ai_policy import AIPurpose
     from mindroom.constants import RuntimePaths
     from mindroom.llm.provider import ModelProvider, TurnCompleted
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -346,6 +350,54 @@ async def test_run_cap_blocks_unpriced_paid_overflow(paths: RuntimePaths, traffi
     assert traffic.order == ["usage"]
 
 
+def _budget_context(config: Config, paths: RuntimePaths, monitor: BudgetMonitor | None) -> DetachedRequesterContext:
+    return DetachedRequesterContext(
+        requester_id=_ALICE,
+        config=config,
+        runtime_paths=paths,
+        agent_reply_memberships=AgentReplyMembershipIndex(),
+        config_provider=lambda: config,
+        budget_monitor=monitor,
+    )
+
+
+async def _scanned_monitor(config: Config, paths: RuntimePaths) -> BudgetMonitor | None:
+    if config.budgets is None:
+        return None
+    monitor = BudgetMonitor(runtime_paths=paths, config_provider=lambda: config)
+    await monitor._scan(requested=True)
+    assert monitor.spend_ready_for(config)
+    return monitor
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["missing", "cold", "ready", "capped"])
+async def test_paid_overflow_requires_ready_monthly_spend_for_a_persisted_cap(
+    paths: RuntimePaths,
+    traffic: _Traffic,
+    state: str,
+) -> None:
+    models = _models()
+    models["direct"]["pricing"] = {"input": 1, "output": 1}
+    config = Config.model_validate({"models": models, "budgets": {"fallback_model": "direct"}})
+    monitor = BudgetMonitor(runtime_paths=paths, config_provider=lambda: config)
+    monitor.caps.set(_ALICE, 10, updated_by=_ALICE, now=monitor.clock())
+    if state in {"ready", "capped"}:
+        await monitor._scan(requested=True)
+        assert monitor.spend_ready_for(config)
+        if state == "capped":
+            monitor.response_finished(_ALICE, 10, monitor.clock())
+    provider = registry.build_model_provider(config, paths, execution_identity=_identity(paths))
+
+    with detached_requester_context(_budget_context(config, paths, None if state == "missing" else monitor)):
+        if state == "ready":
+            await complete(provider, _REQUEST)
+        else:
+            with pytest.raises(ProviderError, match="included usage is exhausted"):
+                await complete(provider, _REQUEST)
+    assert traffic.order == (["usage", "api.openai.com"] if state == "ready" else ["usage"])
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cap", ["monthly", "run"])
 async def test_cap_meters_paid_routes_by_model_identity(paths: RuntimePaths, traffic: _Traffic, cap: str) -> None:
@@ -357,7 +409,11 @@ async def test_cap_meters_paid_routes_by_model_identity(paths: RuntimePaths, tra
     provider = registry.build_model_provider(config, paths, execution_identity=_identity(paths))
     traffic.replies.append(_reject(402, "insufficient_quota"))
 
-    with run_cost_budget_scope(RunCostBudget(10) if cap == "run" else None), pytest.raises(ProviderError) as failed:
+    with (
+        detached_requester_context(_budget_context(config, paths, await _scanned_monitor(config, paths))),
+        run_cost_budget_scope(RunCostBudget(10) if cap == "run" else None),
+        pytest.raises(ProviderError) as failed,
+    ):
         await complete(provider, _REQUEST)
 
     assert failed.value.code == QUOTA_EXHAUSTED
@@ -369,6 +425,7 @@ async def test_cap_meters_paid_routes_by_model_identity(paths: RuntimePaths, tra
     ("cap", "route", "nested", "include_usage"),
     [
         ("monthly", "direct", False, None),
+        ("monthly", "direct", False, True),
         ("run", "direct", True, False),
         ("run", "broker", False, False),
         (None, "direct", False, None),
@@ -401,7 +458,10 @@ async def test_paid_chat_requires_wire_usage_under_a_cap(
         del reply["sse"][-2]  # The usage chunk was not requested.
     traffic.replies.append(encoded_response(reply))
 
-    with run_cost_budget_scope(RunCostBudget(10) if cap == "run" else None):
+    with (
+        detached_requester_context(_budget_context(config, paths, await _scanned_monitor(config, paths))),
+        run_cost_budget_scope(RunCostBudget(10) if cap == "run" else None),
+    ):
         if cap is not None and include_usage is not True:
             with pytest.raises(ProviderError) as failed:
                 await complete(provider, _REQUEST)
@@ -435,20 +495,20 @@ async def test_paid_route_rechecks_cap_after_retry_wait(
     cap: str,
 ) -> None:
     models = _models()
-    if cap != "monthly":
-        models["direct"]["pricing"] = {"input": 1, "output": 1}
+    models["direct"]["pricing"] = {"input": 1, "output": 1}
     ledger = RunCostBudget(10) if cap != "monthly" else None
     budget = ledger.for_send(5, 1) if cap == "session" and ledger is not None else ledger
-    config = Config.model_validate({"models": models})
-    capped = Config.model_validate(
-        {"models": _models(), "budgets": {"monthly_limit_usd": 10, "fallback_model": "direct"}},
-    )
+    budgets = {"monthly_limit_usd": 10, "fallback_model": "direct"} if cap == "monthly" else None
+    config = Config.model_validate({"models": models, "budgets": budgets})
+    monitor = await _scanned_monitor(config, paths)
+    models["direct"]["pricing"] = {"input": 2, "output": 1}
+    reloaded = Config.model_validate({"models": models, "budgets": budgets})
     live = config
 
     def spend_or_reload() -> None:
         nonlocal live
         if ledger is None:
-            live = capped
+            live = reloaded
         else:
             ledger.record_spend("parallel-work", 10, is_child=True)
 
@@ -461,13 +521,15 @@ async def test_paid_route_rechecks_cap_after_retry_wait(
     traffic.replies.append(_reject(429))
 
     with (
-        live_config_context(lambda: live),
+        detached_requester_context(replace(_budget_context(config, paths, monitor), config_provider=lambda: live)),
         run_cost_budget_scope(budget),
         pytest.raises(ProviderError, match="included usage is exhausted"),
     ):
         await complete(provider, _REQUEST)
     if budget is None:
-        assert live is capped
+        assert live is reloaded
+        assert monitor is not None
+        assert not monitor.spend_ready_for(live)
     else:
         assert budget.remaining_run_usd == 0
     assert traffic.order == ["usage", "api.openai.com"]
@@ -512,6 +574,38 @@ async def test_non_chat_pipelines_do_not_enable_paid_overflow(
         with pytest.raises(ProviderError, match="included usage is exhausted"):
             await complete(provider, request)
         assert traffic.order == ["usage"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("purpose", ["memory", "summary", "routing", "judgment", "speech"])
+async def test_non_chat_purposes_do_not_inherit_paid_overflow(
+    paths: RuntimePaths,
+    traffic: _Traffic,
+    purpose: AIPurpose,
+) -> None:
+    provider = registry.build_model_provider(
+        Config.model_validate({"models": _models()}),
+        paths,
+        execution_identity=_identity(paths),
+        purpose=purpose,
+    )
+    with pytest.raises(ProviderError, match="included usage is exhausted"):
+        await complete(provider, _REQUEST)
+    assert traffic.order == ["usage"]
+
+
+@pytest.mark.asyncio
+async def test_memory_pipeline_keeps_ordinary_fallbacks(paths: RuntimePaths, traffic: _Traffic) -> None:
+    models = _models()
+    models["helper"] = models["direct"] | {"id": "gpt-5.6-terra", "fallbacks": ["direct"]}
+    config = Config.model_validate({"models": models})
+    provider = registry.build_model_provider(config, paths, "helper", purpose="memory")
+    traffic.replies.append(_reject(402, "insufficient_quota"))
+
+    turn = await complete(provider, _REQUEST)
+
+    assert turn.message.meta.fallback_model == "direct"
+    assert traffic.order == ["api.openai.com", "api.openai.com"]
 
 
 @pytest.mark.asyncio
