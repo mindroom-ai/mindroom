@@ -18,7 +18,8 @@ from mindroom.custom_tools import matrix_message_idempotency as durable
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.matrix import large_messages
 from mindroom.matrix.client_delivery import send_frozen_outcome
-from mindroom.matrix.thread_links import ORIGIN_KEY
+from mindroom.matrix.thread_links import ORIGIN_KEY, LocalOrigin
+from mindroom.matrix_content_keys import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.turn_restrictions import TurnRestrictions
 from tests.matrix_state_helpers import room_state_from_room
@@ -282,43 +283,74 @@ async def test_implicitly_grouped_text_and_file_put_origin_on_the_root(
         assert "m.relates_to" not in attachment
 
 
-@pytest.mark.parametrize("recipient", [None, "general"])
+@pytest.mark.parametrize(
+    ("recipient", "file_count", "fail_followup"),
+    [(None, 1, False), ("general", 1, False), (None, 2, False), ("general", 2, True)],
+)
 async def test_media_root_gets_origin_before_any_recipient_dispatch(
     server: ThreadLinksMatrix,
     tmp_path: Path,
     recipient: str | None,
+    file_count: int,
+    fail_followup: bool,
 ) -> None:
-    """A media-only start links the actual first file; a recipient dispatch doesn't get a second edge."""
+    """Only the first file carries the origin, even when the next file fails before dispatch or title."""
     work = server.context.room_id
     await server.message(work, "$planning")
     await server.message(work, "$suggestion", **{"m.relates_to": {"rel_type": "m.thread", "event_id": "$planning"}})
     ctx = _register_sample_file(server, tmp_path)
+
+    async def reject_reply(**kwargs: Any) -> object:  # noqa: ANN401 - Matrix transport fixture.
+        if "m.relates_to" in kwargs["content"]:
+            return nio.RoomSendError("Unavailable", "M_UNKNOWN")
+        return await server.send_event(**kwargs)
+
+    if fail_followup:
+        cast("AsyncMock", ctx.client.room_send).side_effect = reject_reply
     with tool_runtime_context(ctx):
         result = json.loads(
             await MatrixMessageTools().matrix_message(
                 action="send",
                 new_thread=True,
-                attachments=["att_sample"],
+                attachments=["att_sample"] * file_count,
                 recipient=recipient,
+                title="Follow up",
             ),
         )
-    assert result["status"] == "ok", result
-    (attachment,) = result["attachment_event_ids"]
-    assert attachment == result["thread_id"]
-    first = server.attempts[0][2]
+    attempts = [call.kwargs["content"] for call in cast("AsyncMock", ctx.client.room_send).await_args_list]
+    first, *rest = attempts
+    root = result["thread_id"]
+    assert result["attachment_event_ids"][0] == root
     assert first["msgtype"] == "m.file"
-    assert first["io.mindroom.origin"] == {"v": 1, "thread_id": "$planning", "event_id": "$suggestion"}
-    if recipient is not None:
-        second = server.attempts[1][2]
-        assert "io.mindroom.origin" not in second
-        assert second["m.relates_to"]["event_id"] == attachment
-        assert second["m.mentions"]["user_ids"]
+    assert first[ORIGIN_KEY] == {"v": 1, "thread_id": "$planning", "event_id": "$suggestion"}
+    if file_count == 2:
+        second, *rest = rest
+        assert second["m.relates_to"]["event_id"] == root
+    assert all(ORIGIN_KEY not in event for event in attempts[1:])
+    if fail_followup:
+        assert result["status"] == "error", result
+        assert result["attachment_event_ids"] == [root]
+        assert not rest  # No dispatch or initial title after a failed file.
+    else:
+        assert result["status"] == "ok", result
+        assert len(result["attachment_event_ids"]) == file_count
+        followup = result["attachment_event_ids"][-1]
+        if recipient is None:
+            (notice,) = rest
+        else:
+            dispatch, notice = rest
+            assert dispatch["m.relates_to"]["event_id"] == root
+            assert dispatch["m.relates_to"]["m.in_reply_to"] == {"event_id": followup}
+            assert dispatch["m.mentions"]["user_ids"]
+        latest = followup if recipient is None else result["event_id"]
+        assert notice["m.relates_to"]["m.in_reply_to"] == {"event_id": latest}
+        assert notice[THREAD_SUMMARY_CONTENT_KEY]["message_count"] == len(attempts) - 1
     assert (await server.tool())["links"][0]["evidence"] == [
         {
             "kind": "started",
             "direction": "out",
             "here_event_id": "$suggestion",
-            "there_event_id": attachment,
+            "there_event_id": root,
         },
     ]
 
@@ -497,11 +529,20 @@ async def test_keyed_origin_is_dropped_if_encryption_changes_after_freezing(serv
         frozen: FrozenContent,
         *,
         transaction_id: str,
+        first_origin: LocalOrigin | str | None = None,
     ) -> MatrixSendOutcome:
-        assert ORIGIN_KEY in frozen
+        [intent] = json.loads(_ledger_path(server).read_text())["sends"].values()
+        assert frozen == intent["payload"]
+        assert first_origin == LocalOrigin("$planning", "$suggestion")
         server.rooms[work].encrypted = True
         client.olm = Mock()
-        return await send_frozen_outcome(client, room_id, frozen, transaction_id=transaction_id)
+        return await send_frozen_outcome(
+            client,
+            room_id,
+            frozen,
+            transaction_id=transaction_id,
+            first_origin=first_origin,
+        )
 
     with (
         patch.object(durable, "send_frozen_outcome", side_effect=enable_encryption),

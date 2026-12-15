@@ -1009,6 +1009,7 @@ async def test_matrix_message_send_multiple_attachments_only_auto_threads_under_
         "room_id": ctx.room_id,
         "thread_id": None,
         "attachments": [first_attachment],
+        "known_latest_thread_event_id": None,
         "suppress_push": False,
         "first_message_content": None,
     }
@@ -1322,6 +1323,7 @@ async def test_matrix_message_send_multiple_attachments_only_returns_error_when_
         room_id=ctx.room_id,
         thread_id=None,
         attachments=[first_attachment],
+        known_latest_thread_event_id=None,
         suppress_push=False,
         first_message_content=None,
     )

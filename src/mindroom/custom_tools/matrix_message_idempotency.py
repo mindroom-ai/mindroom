@@ -20,7 +20,7 @@ from mindroom.durable_write import create_directory_durable, write_json_file_dur
 from mindroom.file_locks import async_exclusive_file_lock
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, prepare_message_content, send_frozen_outcome
 from mindroom.matrix.provenance import FrozenContent
-from mindroom.matrix.thread_links import ORIGIN_KEY
+from mindroom.matrix.thread_links import ORIGIN_KEY, parse_origin
 from mindroom.requester_identity import resolve_human_requester_alias
 from mindroom.turn_restrictions import TurnRestrictions, parse_turn_restrictions, turn_restrictions_from_trusted_content
 
@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.matrix.provenance import TurnOutput
+    from mindroom.matrix.thread_links import LocalOrigin
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 __all__ = ["MatrixMessageIdempotencyError", "MatrixMessageSendClaim", "claim_matrix_message_send"]
@@ -205,16 +206,18 @@ class MatrixMessageSendClaim:
         thread_id: str | None,
         starts_thread: bool,
         title: str | None = None,
-    ) -> FrozenContent:
-        """Persist ordinary content and return the sized envelope for the first attempt."""
+    ) -> LocalOrigin | str | None:
+        """Persist the prepared message and return only its sized, first-attempt origin."""
         context = self.context
         assert context.client.device_id is not None
         prepared = await prepare_message_content(context.client, self.state.scope[2], content, provenance=provenance)
         if not isinstance(prepared, dict):
             msg = "Matrix message could not be prepared; retry with the same idempotency_key."
             raise MatrixMessageIdempotencyError(msg)
+        origin = parse_origin(prepared)
+        prepared.pop(ORIGIN_KEY, None)
         self.state.sends[self.key] = _Intent(
-            payload={key: value for key, value in prepared.items() if key != ORIGIN_KEY},
+            payload=prepared,
             transaction_id=f"matrix-message-{uuid4().hex}",
             sender_id=context.client.user_id,
             device_id=context.client.device_id,
@@ -232,9 +235,9 @@ class MatrixMessageSendClaim:
         if reserved_size > _MAX_STORE_BYTES:
             raise MatrixMessageIdempotencyError(_CAPACITY_ERROR)
         await run_blocking_until_complete(_write, self.path, self.state)
-        return prepared
+        return origin
 
-    async def deliver(self, *, first_envelope: FrozenContent | None = None) -> tuple[str, str | None]:
+    async def deliver(self, *, first_origin: LocalOrigin | str | None = None) -> tuple[str, str | None]:
         """Return success only after Matrix acknowledgement and durable receipt storage."""
         intent = self.intent
         assert intent is not None
@@ -249,8 +252,9 @@ class MatrixMessageSendClaim:
             outcome = await send_frozen_outcome(
                 self.context.client,
                 self.state.scope[2],
-                first_envelope if first_envelope is not None else FrozenContent(intent.payload),
+                FrozenContent(intent.payload),
                 transaction_id=intent.transaction_id,
+                first_origin=first_origin,
             )
             if not isinstance(outcome, DeliveredMatrixEvent):
                 msg = "Matrix delivery is unconfirmed; retry with the same idempotency_key."

@@ -12,12 +12,13 @@ from mindroom.matrix.client_delivery import send_message_result
 from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.thread_links import (
     LINK_EVENT_TYPE,
-    ORIGIN_KEY,
     Endpoint,
     LinkMarker,
+    LocalOrigin,
     is_event_id,
     link_content,
     new_link_id,
+    origin_content,
     parse_origin,
 )
 from mindroom.matrix_content_keys import SUPPRESS_PUSH_KEY
@@ -111,9 +112,9 @@ async def prepare_origin(
                 ):
                     anchor = event_id
             if room_id == source.room_id:
-                return {ORIGIN_KEY: {"v": 1, "thread_id": root, "event_id": anchor}}, None
+                return origin_content(LocalOrigin(root, anchor)), None
             remote = _RemoteOrigin(source.room_id, root, anchor, new_link_id())
-            return {ORIGIN_KEY: {"v": 1, "id": remote.id}}, remote
+            return origin_content(remote.id), remote
     except Exception:
         logger.warning("Thread origin could not be prepared", exc_info=True)
         return {}, None

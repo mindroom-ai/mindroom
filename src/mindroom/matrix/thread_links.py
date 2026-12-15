@@ -27,6 +27,7 @@ __all__ = [
     "link_content",
     "linked_permalinks",
     "new_link_id",
+    "origin_content",
     "parse_link_marker",
     "parse_origin",
 ]
@@ -130,6 +131,12 @@ def parse_origin(content: Mapping[str, object]) -> LocalOrigin | str | None:
     ):
         return LocalOrigin(root, anchor)
     return None
+
+
+def origin_content(origin: LocalOrigin | str) -> dict[str, object]:
+    """Serialize only the optional v1 origin field of a message."""
+    value = {"id": origin} if isinstance(origin, str) else {"thread_id": origin.thread_id, "event_id": origin.event_id}
+    return {ORIGIN_KEY: {"v": 1, **value}}
 
 
 def parse_link_marker(content: Mapping[str, object]) -> LinkMarker | None:

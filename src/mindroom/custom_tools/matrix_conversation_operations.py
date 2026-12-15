@@ -202,7 +202,7 @@ class MatrixMessageOperations:
         recipient_name: str | None = None,
         starts_thread: bool = False,
         title: str | None = None,
-        attach_origin: bool = True,
+        attach_origin: bool,
     ) -> str | None:
         latest_thread_event_id = await context.conversation_reader.latest_thread_event_id(
             room_id=room_id,
@@ -249,7 +249,7 @@ class MatrixMessageOperations:
             content["m.mentions"] = {"user_ids": [recipient_user_id]}
         provenance = TurnOutput(context.turn_restrictions, acting_requester=acting_requester)
         if send_claim is not None:
-            first_envelope = await send_claim.prepare(
+            first_origin = await send_claim.prepare(
                 content,
                 provenance=provenance,
                 recipient=recipient_name,
@@ -258,7 +258,7 @@ class MatrixMessageOperations:
                 starts_thread=starts_thread,
                 title=title,
             )
-            event_id, _ = await send_claim.deliver(first_envelope=first_envelope)
+            event_id, _ = await send_claim.deliver(first_origin=first_origin)
         else:
             delivered = await send_message_result(context.client, room_id, content, provenance=provenance)
             if delivered is None:
@@ -273,52 +273,40 @@ class MatrixMessageOperations:
         state: _MessageSendState,
         attachments: list[AttachmentRecord | RuntimeEncryptedMediaAttachment],
         *,
-        room_mode: bool,
-        needs_thread: bool,
+        starts_thread: bool,
+        attach_origin: bool,
         suppress_push: bool = False,
-        attach_origin: bool = False,
     ) -> str | None:
-        thread_id = state.thread_id
-        starts = thread_id is None and not room_mode and (needs_thread or len(attachments) > 1)
         origin_content, remote_origin = (
-            await prepare_origin(context, state.room_id, thread_id, starts_thread=starts)
+            await prepare_origin(context, state.room_id, state.thread_id, starts_thread=starts_thread)
             if attach_origin
             else ({}, None)
         )
-        if starts:
-            first_ids, error = await send_resolved_attachments(
-                context,
-                room_id=state.room_id,
-                thread_id=None,
-                attachments=attachments[:1],
-                suppress_push=suppress_push,
-                first_message_content=origin_content or None,
-            )
-            state.attachment_event_ids.extend(first_ids)
-            if error is not None or not first_ids:
-                return error or "Failed to send the first attachment."
-            thread_id = first_ids[0]
-            await publish_origin(context, remote_origin, Endpoint(state.room_id, thread_id), thread_id)
-            origin_content, remote_origin = {}, None
-            attachments = attachments[1:]
-        state.thread_id = thread_id
-        if attachments:
+        batches = (attachments[:1], attachments[1:]) if starts_thread else (attachments,)
+        for batch in filter(None, batches):
             sent_ids, error = await send_resolved_attachments(
                 context,
                 room_id=state.room_id,
-                thread_id=thread_id,
-                attachments=attachments,
+                thread_id=state.thread_id,
+                attachments=batch,
                 known_latest_thread_event_id=(
                     state.attachment_event_ids[-1] if state.attachment_event_ids else state.event_id
                 ),
                 suppress_push=suppress_push,
                 first_message_content=origin_content or None,
             )
-            if sent_ids:
-                event_id = sent_ids[0]
-                await publish_origin(context, remote_origin, Endpoint(state.room_id, thread_id or event_id), event_id)
             state.attachment_event_ids.extend(sent_ids)
-            return error
+            if starts_thread and state.thread_id is None:
+                if error is not None or not sent_ids:
+                    return error or "Failed to send the first attachment."
+                state.thread_id = sent_ids[0]
+            if sent_ids and remote_origin is not None:
+                event_id = sent_ids[0]
+                destination = Endpoint(state.room_id, state.thread_id or event_id)
+                await publish_origin(context, remote_origin, destination, event_id)
+            if error is not None:
+                return error
+            origin_content, remote_origin = {}, None
         return None
 
     async def _apply_initial_title(
@@ -483,27 +471,26 @@ class MatrixMessageOperations:
                 **asdict(state),
             )
 
-        # An agent must receive the files before the message that dispatches it.
-        media_starts_thread = (
-            recipient_user_id is not None and bool(resolved) and state.thread_id is None and not room_mode
-        )
-        if recipient_user_id is not None and resolved:
+        sent_text = text is not None or recipient_user_id is not None
+        media_first = recipient_user_id is not None and bool(resolved)
+        implicit_thread = recipient_user_id is not None or len(resolved) > 1 or (sent_text and bool(resolved))
+        starts_thread = thread_id is None and (new_thread or (not room_mode and implicit_thread))
+        # A recipient sees files before dispatch, so the first file can own the new root.
+        media_starts_thread = starts_thread and (media_first or not sent_text)
+        origin_on_media = media_starts_thread or not sent_text
+        if media_first:
             error = await self._send_message_attachments(
                 context,
                 state,
                 resolved,
-                room_mode=room_mode,
-                needs_thread=True,
+                starts_thread=media_starts_thread,
                 suppress_push=True,
-                attach_origin=media_starts_thread,
+                attach_origin=origin_on_media,
             )
             if error is not None:
                 return self._result("error", action="send", message=error, **asdict(state))
-        sent_text = text is not None or recipient_user_id is not None
         if sent_text:
-            text_starts_thread = state.thread_id is None and (
-                new_thread or (not room_mode and (recipient_user_id is not None or bool(resolved)))
-            )
+            text_starts_thread = starts_thread and not media_starts_thread
             with _policy_approved(contact_verdict):
                 state.event_id = await self._send_matrix_text(
                     context,
@@ -519,7 +506,7 @@ class MatrixMessageOperations:
                         state.attachment_event_ids[-1] if state.attachment_event_ids else None
                     ),
                     title=title,
-                    attach_origin=not media_starts_thread,
+                    attach_origin=not origin_on_media,
                 )
             if state.event_id is None:
                 return self._result(
@@ -530,14 +517,13 @@ class MatrixMessageOperations:
                 )
             if text_starts_thread:
                 state.thread_id = state.event_id
-        if recipient_user_id is None and resolved:
+        if not media_first and resolved:
             error = await self._send_message_attachments(
                 context,
                 state,
                 resolved,
-                room_mode=room_mode,
-                needs_thread=new_thread,
-                attach_origin=not sent_text,
+                starts_thread=media_starts_thread,
+                attach_origin=origin_on_media,
             )
             if error is not None:
                 return self._result("error", action="send", message=error, **asdict(state))
