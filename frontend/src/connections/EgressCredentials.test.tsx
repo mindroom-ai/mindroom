@@ -2816,7 +2816,10 @@ describe("adding another account", () => {
   const OWN_ACCOUNT = `${KEYS}/google_gmail-2`;
   let listing: EgressCredentialAgent[];
   let calls: { method: string; path: string; body: unknown }[];
-  let savePut: (headers?: HeadersInit) => Response | Promise<Response>;
+  let savePut: (
+    path: string,
+    headers?: HeadersInit,
+  ) => Response | Promise<Response>;
 
   const writes = () => calls.filter((call) => call.method !== "GET");
   // The new service has no display name, so its row is Gmail too; only the administrator's has the link.
@@ -2859,7 +2862,8 @@ describe("adding another account", () => {
       if (path === "/api/connections/me") return json(identity);
       if (path === "/api/connections/egress") return json({ agents: listing });
       if (path === PRESETS) return json(egressPresets);
-      if (method === "PUT" && path === OWN) return savePut(options?.headers);
+      if (method === "PUT" && path.startsWith(`${SERVICES}/`))
+        return savePut(path, options?.headers);
       if (method === "PUT" && path === `${OWN_ACCOUNT}/oauth-reuse`)
         return new Response(null, { status: 204 });
       if (method === "POST" && path === `${OWN_ACCOUNT}/connect`)
@@ -2908,21 +2912,38 @@ describe("adding another account", () => {
     expect(screen.queryByRole("form", { name: "Add service" })).toBeNull();
   });
 
-  it("reports a stale name collision without signing in", async () => {
+  it("reports a stale name collision and uses a fresh name on retry", async () => {
     const replace = savePut;
-    savePut = (headers) =>
-      new Headers(headers).get("If-None-Match") === "*"
-        ? json({ detail: "You already have a service with this name" }, 412)
-        : replace();
+    savePut = (path, headers) => {
+      if (new Headers(headers).get("If-None-Match") !== "*")
+        return replace(path, headers);
+      if (path === OWN)
+        return json(
+          { detail: "You already have a service with this name" },
+          412,
+        );
+      listing[0].services.push({ ...ownGmail, name: "google_gmail-3" });
+      return new Response(null, { status: 204 });
+    };
     await renderPage();
     const addAccount = await link();
+    listing[0].services.push({ ...userService, name: ownGmail.name });
     await act(async () => fireEvent.click(addAccount));
 
     expect(screen.queryByRole("alert")).toHaveTextContent(
       "You already have a service with this name",
     );
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    expect(writes()).toHaveLength(1);
+    expect(writes().map(({ path }) => path)).toEqual([OWN]);
+
+    await act(async () => fireEvent.click(await link()));
+    expect(writes().map(({ path }) => path)).toEqual([
+      OWN,
+      `${SERVICES}/google_gmail-3`,
+    ]);
+    expect(await screen.findByRole("dialog")).toHaveAccessibleName(
+      "Sign in to another Gmail account?",
+    );
   });
 
   it("Save and sign in opens the new row's allow dialog", async () => {

@@ -316,8 +316,10 @@ export function EgressAgentSection({
             onChanged();
             setSignInNext({ name, provider: login.id });
           },
-          (cause) =>
-            setError(errorText(cause, "Could not add the account. Try again.")),
+          (cause) => {
+            setError(errorText(cause, "Could not add the account. Try again."));
+            onChanged();
+          },
         );
       };
     },
