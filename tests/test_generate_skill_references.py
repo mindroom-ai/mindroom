@@ -200,6 +200,12 @@ def test_bundled_references_cover_the_entire_nav_corpus() -> None:
             "saved-workflows-script-runtime",
             "## Saved Workflows",
         ),
+        (
+            "tools__workflows__saved-workflows-script-runtime",
+            "tools/workflows/#resume-a-run",
+            "resume-interruptions-working-time",
+            "## Resume A Run",
+        ),
     ],
 )
 def test_real_links_route_to_the_piece_that_contains_the_heading(
