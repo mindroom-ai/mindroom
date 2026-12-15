@@ -9,6 +9,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConsentGroupConnect } from "./ConsentGroupConnect";
+import { StandaloneConnectionsHost } from "./StandaloneConnectionsHost";
 import type {
   AgentConnections,
   ConnectionService,
@@ -97,6 +98,7 @@ const renderGroup = (
       statuses={statuses}
       onConnectionChange={onConnectionChange}
     />,
+    { wrapper: StandaloneConnectionsHost },
   );
   return { onConnectionChange };
 };

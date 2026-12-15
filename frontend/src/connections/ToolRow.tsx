@@ -108,3 +108,52 @@ export function ToolExposure({
     />
   );
 }
+
+/** Select all gateway tools for an agent or summarize a subset. */
+export function McpAgentChoice({
+  agent,
+  mcp,
+}: {
+  agent: AgentConnections;
+  mcp: McpSelectionState;
+}) {
+  if (!agent.can_use)
+    return (
+      <span className="text-xs text-muted-foreground">
+        Credential management only
+      </span>
+    );
+  if (!mcp.selection?.enabled)
+    return <span className="text-muted-foreground">—</span>;
+  if (!agent.mcp_available)
+    return (
+      <span
+        className="text-xs text-muted-foreground"
+        title="Runs tools with shared credentials, so it is not exposed through MCP"
+      >
+        MindRoom only
+      </span>
+    );
+  const choice = mcp.selectedTools(agent.agent_name);
+  return (
+    <label className="inline-flex items-center gap-2.5 whitespace-nowrap">
+      <Checkbox
+        aria-label={`Expose ${agent.agent_display_name} through MCP`}
+        checked={
+          choice === null ? true : choice?.length ? "indeterminate" : false
+        }
+        disabled={mcp.loading || mcp.saving || mcp.error !== null}
+        onCheckedChange={(checked) =>
+          void mcp.toggle(agent.agent_name, checked === true)
+        }
+      />
+      <span className="text-xs text-muted-foreground">
+        {choice === null
+          ? "All tools"
+          : choice?.length
+            ? `${choice.length} selected`
+            : "Off"}
+      </span>
+    </label>
+  );
+}

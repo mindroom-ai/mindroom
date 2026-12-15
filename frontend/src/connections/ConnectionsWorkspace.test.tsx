@@ -1,0 +1,380 @@
+import { useState } from "react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  within,
+} from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import {
+  ConnectionsWorkspace,
+  type ConnectionsIdentity,
+  type ConnectionsView,
+  type ConnectionsWorkspaceProps,
+} from "./ConnectionsWorkspace";
+import { presets, validation } from "@/test/egressServiceTestKit";
+import type { ConnectionsRequest } from "./request";
+import type {
+  AgentConnections,
+  ConnectionService,
+  ModelAccount,
+} from "./types";
+
+const api = "/api/connections";
+const identity: ConnectionsIdentity = {
+  matrix_user_id: "@reader:example.test",
+  display_name: "Reader",
+  email: null,
+  is_administrator: true,
+  egress_enabled: false,
+  contacts_enabled: false,
+  dashboard_url: "/dashboard",
+};
+const agent: AgentConnections = {
+  agent_name: "reader",
+  agent_display_name: "Reader agent",
+  is_shared: false,
+  can_use: true,
+  managers: [],
+  mcp_available: true,
+  services: [],
+  tools: [
+    {
+      name: "notes",
+      display_name: "Notes",
+      description: "Find notes",
+      provider: null,
+      icon: null,
+      mcp_available: true,
+    },
+  ],
+};
+const json = (value: unknown) => new Response(JSON.stringify(value));
+type Answer = (
+  path: string,
+  init: Parameters<ConnectionsRequest>[1],
+) => Response | Promise<Response>;
+function hostRequest(answer: Answer): ConnectionsRequest {
+  return async (path, init, read) => {
+    const response = await answer(path, init);
+    return read(response);
+  };
+}
+function workspaceProps(answer: Answer): ConnectionsWorkspaceProps {
+  return {
+    identity,
+    backendOrigin: "https://gateway.example.test",
+    request: hostRequest(answer),
+    view: "overview",
+    navigate: vi.fn(),
+    onBack: vi.fn(),
+  };
+}
+function baseResponse(path: string): Response {
+  if (path === api) return json({ agents: [agent] });
+  if (path === `${api}/mcp/selection`)
+    return json({ enabled: false, agents: {} });
+  if (path === `${api}/model-accounts`) return json({ accounts: [] });
+  if (path.endsWith("/state"))
+    return json({ connected: {}, egress_services: [] });
+  if (path.endsWith("/avatar")) return new Response(null, { status: 204 });
+  throw new Error(`Unexpected request: ${path}`);
+}
+function RoutedWorkspace({ props }: { props: ConnectionsWorkspaceProps }) {
+  const [[view, agentName], go] = useState<[ConnectionsView, string?]>([
+    props.view,
+    props.agentName,
+  ]);
+  return (
+    <ConnectionsWorkspace
+      {...props}
+      view={view}
+      agentName={agentName}
+      navigate={(next, name) => go([next, name])}
+    />
+  );
+}
+const rail = () =>
+  within(screen.getByRole("navigation", { name: "Connections sections" }));
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
+
+it("discovers external app access, saves the tool selection and revokes a client at the selected server", async () => {
+  let selected = {};
+  let clients = [
+    {
+      id: "sample",
+      client_name: "Notes desktop",
+      redirect_uri: null,
+      created_at: null,
+      last_used_at: null,
+      idle_expires_at: 2000000000,
+      expires_at: 2100000000,
+    },
+  ];
+  const props = workspaceProps((path, init) => {
+    if (path === `${api}/mcp/selection`) {
+      if (init.method === "POST") selected = JSON.parse(init.body!).agents;
+      return json({ enabled: true, agents: selected });
+    }
+    if (path === `${api}/mcp/clients/sample/revoke`) {
+      clients = [];
+      return new Response(null, { status: 204 });
+    }
+    if (path === `${api}/mcp/clients`) return json({ enabled: true, clients });
+    return baseResponse(path);
+  });
+  render(<RoutedWorkspace props={props} />);
+  fireEvent.click(await rail().findByRole("button", { name: /External apps/ }));
+  expect(
+    await screen.findByText(
+      /codex mcp add mindroom --url 'https:\/\/gateway\.example\.test\/mcp'/,
+    ),
+  ).toBeVisible();
+  fireEvent.click(await screen.findByText("Reader agent"));
+  const choice = await screen.findByRole("checkbox", {
+    name: "Expose Notes for Reader agent through MCP",
+  });
+  fireEvent.click(choice);
+  expect(selected).toEqual({ reader: ["notes"] });
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Disconnect Notes desktop" }),
+  );
+  expect(await screen.findByText("No clients are connected.")).toBeVisible();
+  expect(
+    rail().queryByRole("button", {
+      name: /Model accounts|Agent Keys|Contacts/,
+    }),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("link", { name: "Dashboard" }),
+  ).not.toBeInTheDocument();
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it("drops a late avatar when the backend changes without loading it through the document", async () => {
+  let resolveAvatar!: (response: Response) => void;
+  let previousSignal: AbortSignal | null | undefined;
+  const create = vi.spyOn(URL, "createObjectURL");
+  const props = workspaceProps((path, init) => {
+    if (!path.endsWith("/avatar")) return baseResponse(path);
+    previousSignal = init.signal;
+    return new Promise<Response>((resolve) => {
+      resolveAvatar = resolve;
+    });
+  });
+  const { rerender } = render(
+    <ConnectionsWorkspace {...props} view="agents" />,
+  );
+  await screen.findByRole("button", { name: "Expand Reader agent" });
+  expect(previousSignal?.aborted).toBe(false);
+  rerender(
+    <ConnectionsWorkspace
+      {...workspaceProps(baseResponse)}
+      backendOrigin="https://other.example.test"
+      view="agents"
+    />,
+  );
+  expect(previousSignal?.aborted).toBe(true);
+  await act(async () =>
+    resolveAvatar(
+      new Response("invented picture", {
+        headers: { "Content-Type": "image/png" },
+      }),
+    ),
+  );
+  expect(create).not.toHaveBeenCalled();
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it("keeps two account challenges independent and hands a trusted browser link to the host on click", async () => {
+  const account = (connection: string): ModelAccount => ({
+    provider: "codex",
+    connection,
+    display_name: `${connection} Codex`,
+    models: [`${connection} model`],
+    connected: false,
+    has_credentials: false,
+    plan_type: null,
+    challenge: null,
+  });
+  const modelPath = `${api}/model-accounts`;
+  const onExternalLink = vi.fn<
+    NonNullable<ConnectionsWorkspaceProps["onExternalLink"]>
+  >((event) => event.preventDefault());
+  const props = workspaceProps((path) => {
+    if (path === modelPath)
+      return json({ accounts: [account("blue"), account("green")] });
+    if (path.endsWith("/connect")) {
+      const parts = path.split("/");
+      const slot = parts[parts.length - 2];
+      return json({
+        login_id: slot,
+        status: "pending",
+        user_code: `${slot}-CODE`,
+        verification_url: "https://auth.example.test/device",
+      });
+    }
+    if (path.endsWith("/cancel")) return new Response(null, { status: 204 });
+    return baseResponse(path);
+  });
+  render(
+    <ConnectionsWorkspace
+      {...props}
+      view="models"
+      onExternalLink={onExternalLink}
+    />,
+  );
+  const blue = within(await screen.findByRole("group", { name: "blue Codex" }));
+  const green = within(screen.getByRole("group", { name: "green Codex" }));
+  fireEvent.click(blue.getByRole("button", { name: "Connect Codex" }));
+  fireEvent.click(green.getByRole("button", { name: "Connect Codex" }));
+  expect(await green.findByText("green-CODE")).toBeVisible();
+  expect(await blue.findByText("blue-CODE")).toBeVisible();
+  fireEvent.click(green.getByRole("link", { name: "Open OpenAI sign-in" }));
+  expect(onExternalLink).toHaveBeenCalledWith(
+    expect.anything(),
+    "https://auth.example.test/device",
+  );
+  fireEvent.click(blue.getByRole("button", { name: "Cancel" }));
+  await blue.findByRole("button", { name: "Connect Codex" });
+  expect(green.getByText("green-CODE")).toBeVisible();
+});
+
+it("opens the matching Agent Keys editor panel from the agent's scoped detail", async () => {
+  const props = workspaceProps((path) =>
+    path === `${api}/egress`
+      ? json({
+          agents: [
+            {
+              agent_name: "reader",
+              agent_display_name: "Reader agent",
+              can_manage: true,
+              shared: false,
+              scope: "user_agent",
+              scope_agents: [],
+              managers: [],
+              services: [],
+              inactive_services: [],
+            },
+          ],
+        })
+      : path === `${api}/egress/presets`
+        ? json({ presets, validation, oauth_providers: [] })
+        : baseResponse(path),
+  );
+  render(
+    <RoutedWorkspace
+      props={{
+        ...props,
+        view: "agents",
+        agentName: "reader",
+        identity: { ...identity, egress_enabled: true },
+      }}
+    />,
+  );
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Manage services" }),
+  );
+  expect(
+    await screen.findByRole("button", { name: "Collapse Reader agent" }),
+  ).toHaveAttribute("aria-expanded", "true");
+  expect(screen.getByRole("button", { name: "Recent requests" })).toBeVisible();
+});
+
+it("completes grouped consent in the workspace and refreshes only what the server granted", async () => {
+  const providers = ["notes", "files"];
+  const services = providers.map((provider): ConnectionService => ({
+    provider,
+    display_name: provider,
+    can_manage: true,
+    is_shared: false,
+    description: "",
+    icon: null,
+    tools: [provider],
+    consent_group: { key: "docs", display_name: "Example docs" },
+  }));
+  const list = {
+    agents: [
+      {
+        ...agent,
+        services,
+        tools: services.map((service) => ({
+          name: service.provider,
+          display_name: service.display_name,
+          provider: service.provider,
+          description: "",
+          icon: null,
+          mcp_available: true,
+        })),
+      },
+    ],
+  };
+  let granted = false;
+  const props = workspaceProps((path, init) => {
+    if (path === api) return json(list);
+    if (path.endsWith("/state"))
+      return json({
+        connected: { notes: granted, files: false },
+        egress_services: null,
+      });
+    if (path.endsWith("/status")) {
+      const provider = path.includes("/notes/") ? "notes" : "files";
+      return json({
+        provider,
+        connected: granted && provider === "notes",
+        can_connect: true,
+        reset_required: false,
+        account_label: null,
+        service_account: false,
+      });
+    }
+    if (path.endsWith("/consent-groups/docs/connect"))
+      return json({
+        provider: "notes",
+        auth_url: "https://auth.example.test/consent",
+        completion_origin: "https://gateway.example.test",
+        flow_id: "sample-flow",
+        completion_secret: "sample-proof",
+      });
+    if (path === `${api}/oauth/complete`) {
+      expect(JSON.parse(init.body!)).toEqual({
+        provider: "notes",
+        flow_id: "sample-flow",
+        completion_secret: "sample-proof",
+        receipt: "sample-return",
+      });
+      granted = true;
+      return json({
+        connected: ["notes"],
+        skipped: [{ provider: "files", reason: "Access not granted" }],
+        missing_capabilities: [],
+      });
+    }
+    return baseResponse(path);
+  });
+  render(<ConnectionsWorkspace {...props} view="agents" agentName="reader" />);
+  fireEvent.click(
+    await screen.findByRole("button", {
+      name: "Connect all Example docs services",
+    }),
+  );
+  const dialog = within(await screen.findByRole("dialog"));
+  const input = await dialog.findByRole("textbox", { name: "Return code" });
+  expect(
+    dialog.getByRole("link", { name: "Continue in browser" }),
+  ).toHaveAttribute("href", "https://auth.example.test/consent");
+  fireEvent.change(input, { target: { value: "sample-return" } });
+  fireEvent.click(dialog.getByRole("button", { name: "Submit code" }));
+  expect(await dialog.findByText("files: Access not granted")).toBeVisible();
+  fireEvent.click(dialog.getByRole("button", { name: "Done" }));
+  expect(
+    await screen.findByRole("button", { name: "Disconnect for notes" }),
+  ).toBeVisible();
+  expect(screen.getByRole("button", { name: "Connect files" })).toBeVisible();
+});

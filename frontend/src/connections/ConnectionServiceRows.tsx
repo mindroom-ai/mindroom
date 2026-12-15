@@ -9,8 +9,9 @@ import {
 } from "./accountCopy";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { servicesUsingAccount } from "./egressRowText";
-import { connectWithPopup, type OAuthAuthorization } from "./oauthPopup";
-import { errorText, requestConnection } from "./request";
+import { useConnectionsHost } from "./connectionsHost";
+import type { OAuthAuthorization } from "./oauthPopup";
+import { errorText } from "./request";
 import { SharedAccountDialog } from "./SharedAccountDialog";
 import { STACKED, STACKED_CELL, STACKED_LABEL } from "./stackedTable";
 import { StatusLabel, ToolName, ToolExposure } from "./ToolRow";
@@ -75,6 +76,11 @@ export function ConnectionServiceRows({
     status: ConnectionStatus,
   ) => void;
 }) {
+  const {
+    request: requestConnection,
+    connect: authorizeConnect,
+    embedded,
+  } = useConnectionsHost();
   const [status, setStatus] = useState<ConnectionStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -108,7 +114,13 @@ export function ConnectionServiceRows({
     } finally {
       if (!controller.signal.aborted) setLoading(false);
     }
-  }, [basePath, agent.agent_name, service.provider, onStatus]);
+  }, [
+    basePath,
+    agent.agent_name,
+    service.provider,
+    onStatus,
+    requestConnection,
+  ]);
 
   useEffect(() => {
     void loadStatus();
@@ -142,7 +154,7 @@ export function ConnectionServiceRows({
     // A second click on Continue, while the first connect is under way, starts nothing.
     if (busy !== null) return;
     void run("connect", "Could not connect. Try again.", (signal) =>
-      connectWithPopup(
+      authorizeConnect(
         service.provider,
         () =>
           requestConnection<OAuthAuthorization>(
@@ -285,12 +297,14 @@ export function ConnectionServiceRows({
                 )}
               </td>
             )}
-            <td
-              data-label="MCP gateway"
-              className={`px-4 py-3 ${STACKED_CELL} ${STACKED_LABEL} max-sm:py-1`}
-            >
-              <ToolExposure agent={agent} tool={tool} mcp={mcp} />
-            </td>
+            {!embedded && (
+              <td
+                data-label="MCP gateway"
+                className={`px-4 py-3 ${STACKED_CELL} ${STACKED_LABEL} max-sm:py-1`}
+              >
+                <ToolExposure agent={agent} tool={tool} mcp={mcp} />
+              </td>
+            )}
             {index === 0 && (
               <td
                 rowSpan={tools.length}

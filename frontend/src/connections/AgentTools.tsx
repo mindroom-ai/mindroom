@@ -1,6 +1,7 @@
 import { useCallback, useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { ConnectionServiceRows } from "./ConnectionServiceRows";
+import { useConnectionsHost } from "./connectionsHost";
 import { ConsentGroupConnect } from "./ConsentGroupConnect";
 import { STACKED, STACKED_CELL, STACKED_LABEL } from "./stackedTable";
 import { ToolExposure, ToolName } from "./ToolRow";
@@ -25,6 +26,7 @@ export function AgentTools({
     status: ConnectionStatus,
   ) => void;
 }) {
+  const { embedded } = useConnectionsHost();
   const [otherOpen, setOtherOpen] = useState(false);
   const [statuses, setStatuses] = useState<Record<string, ConnectionStatus>>(
     {},
@@ -66,9 +68,11 @@ export function AgentTools({
             <th scope="col" className="w-[25%] px-5 py-3 font-medium">
               Connection
             </th>
-            <th scope="col" className="w-[15%] px-4 py-3 font-medium">
-              MCP gateway
-            </th>
+            {!embedded && (
+              <th scope="col" className="w-[15%] px-4 py-3 font-medium">
+                MCP gateway
+              </th>
+            )}
             <th scope="col" className="px-5 py-3 text-right font-medium">
               Actions
             </th>
@@ -89,7 +93,7 @@ export function AgentTools({
           {otherTools.length > 0 && (
             <>
               <tr className={`border-t border-border/60 ${STACKED.row}`}>
-                <td colSpan={4} className={STACKED_CELL}>
+                <td colSpan={embedded ? 3 : 4} className={STACKED_CELL}>
                   <button
                     type="button"
                     className="flex w-full items-center gap-2 px-5 py-3 text-left text-sm hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
@@ -130,12 +134,14 @@ export function AgentTools({
                     >
                       No setup needed
                     </td>
-                    <td
-                      data-label="MCP gateway"
-                      className={`px-4 py-3 ${STACKED_CELL} ${STACKED_LABEL} max-sm:py-1`}
-                    >
-                      <ToolExposure agent={agent} tool={tool} mcp={mcp} />
-                    </td>
+                    {!embedded && (
+                      <td
+                        data-label="MCP gateway"
+                        className={`px-4 py-3 ${STACKED_CELL} ${STACKED_LABEL} max-sm:py-1`}
+                      >
+                        <ToolExposure agent={agent} tool={tool} mcp={mcp} />
+                      </td>
+                    )}
                     <td className="max-sm:hidden" />
                   </tr>
                 ))}

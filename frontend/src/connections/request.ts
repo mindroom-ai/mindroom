@@ -124,7 +124,9 @@ function requestInit(
 }
 
 /** Use the same parser and conditional mutation headers, but the host's scope and transport. */
-export function adaptConnectionsRequest(request: ConnectionsRequest): typeof requestConnection {
+export function adaptConnectionsRequest(
+  request: ConnectionsRequest,
+): typeof requestConnection {
   return async <T>(
     path: string,
     signal: AbortSignal,
@@ -137,9 +139,12 @@ export function adaptConnectionsRequest(request: ConnectionsRequest): typeof req
     if (
       !/^\/api\/connections(?:[/?]|$)/.test(path) ||
       !/^\/api\/connections(?:\/|$)/.test(pathname)
-    ) throw new Error("Invalid Connections path.");
-    return request(path, requestInit(signal, method, body, headers), (response) =>
-      readResponse<T>(response, messages),
+    )
+      throw new Error("Invalid Connections path.");
+    return request(
+      path,
+      requestInit(signal, method, body, headers),
+      (response) => readResponse<T>(response, messages),
     );
   };
 }
@@ -164,7 +169,10 @@ export async function requestSameOrigin<T>(
   return readResponse<T>(response, messages);
 }
 
-async function readResponse<T>(response: Response, messages: RequestErrorMessages): Promise<T> {
+async function readResponse<T>(
+  response: Response,
+  messages: RequestErrorMessages,
+): Promise<T> {
   if (response.status === 401)
     throw new Error(
       "Your session has expired. Reload this page to sign in again.",

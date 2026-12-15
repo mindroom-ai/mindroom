@@ -37,12 +37,9 @@ import {
   ServiceHosts,
 } from "./EgressServiceTable";
 import { coversGithub } from "./githubLimits";
-import { connectWithPopup, type OAuthAuthorization } from "./oauthPopup";
-import {
-  errorText,
-  type RequestErrorMessages,
-  requestConnection,
-} from "./request";
+import { useConnectionsHost } from "./connectionsHost";
+import type { OAuthAuthorization } from "./oauthPopup";
+import { errorText, type RequestErrorMessages } from "./request";
 import { SharedAccountDialog } from "./SharedAccountDialog";
 import { ItemName } from "./ToolRow";
 import type { EgressAccess, EgressCredentialService } from "./types";
@@ -139,6 +136,8 @@ export function EgressServiceItem({
   agent: RowAgent;
   hideKeyActions: boolean;
 }) {
+  const { request: requestConnection, connect: authorizeConnect } =
+    useConnectionsHost();
   const [editing, setEditing] = useState(false);
   const [secret, setSecret] = useState("");
   const [busy, setBusy] = useState<
@@ -290,7 +289,7 @@ export function EgressServiceItem({
     // A second click on Continue, while the first connect is under way, starts nothing.
     if (!oauth || busy !== null) return;
     void run("connect", "Could not connect. Try again.", (signal) =>
-      connectWithPopup(
+      authorizeConnect(
         oauth.provider,
         async () => {
           // Connecting here is for Agent Keys, so it allows the account first; the popup is already open.

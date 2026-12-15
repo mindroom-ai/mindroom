@@ -3,8 +3,9 @@ import { FaGoogle, FaMicrosoft } from "react-icons/fa";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { hasExistingConnection } from "./ConnectionServiceRows";
-import { connectWithPopup, type OAuthAuthorization } from "./oauthPopup";
-import { errorText, requestConnection } from "./request";
+import { useConnectionsHost } from "./connectionsHost";
+import type { OAuthAuthorization } from "./oauthPopup";
+import { errorText } from "./request";
 import { SharedAccountDialog } from "./SharedAccountDialog";
 import type {
   AgentConnections,
@@ -68,6 +69,8 @@ function ConsentGroupRow({
   agent: AgentConnections;
   onConnectionChange: () => void;
 }) {
+  const { request: requestConnection, connect: authorizeConnect } =
+    useConnectionsHost();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [sharedOpen, setSharedOpen] = useState(false);
@@ -85,7 +88,7 @@ function ConsentGroupRow({
     setError(null);
     try {
       // The server picks the leading service, which the page may not know yet.
-      await connectWithPopup(
+      await authorizeConnect(
         null,
         () =>
           requestConnection<OAuthAuthorization>(

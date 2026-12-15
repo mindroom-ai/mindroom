@@ -1,4 +1,4 @@
-import { Fragment, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import {
   type ColumnDef,
   type ExpandedState,
@@ -12,12 +12,13 @@ import {
   useTable,
 } from "@tanstack/react-table";
 import { ChevronDown, ChevronRight, Search } from "lucide-react";
-import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { AgentTools } from "./AgentTools";
 import { AgentIdentity } from "./AgentAvatar";
 import { keyCounts, keysSetText } from "./egressRowText";
-import { openInPage } from "./navigation";
+import { ConnectionsLink } from "./ConnectionsLink";
+import { useConnectionsHost } from "./connectionsHost";
+import { McpAgentChoice } from "./ToolRow";
 import { STACKED, STACKED_CELL, STACKED_LABEL } from "./stackedTable";
 import type { AgentConnections, ConnectionStatus } from "./types";
 import type { McpSelectionState } from "./useMcpSelection";
@@ -65,7 +66,7 @@ const features = tableFeatures({
   filteredRowModel: createFilteredRowModel(),
 });
 
-const columns: ColumnDef<typeof features, AgentTableRow>[] = [
+const portalColumns: ColumnDef<typeof features, AgentTableRow>[] = [
   {
     id: "agent",
     header: "Agent",
@@ -141,49 +142,12 @@ const columns: ColumnDef<typeof features, AgentTableRow>[] = [
     id: "mcp",
     header: "MCP gateway",
     cell: ({ row }) => {
-      const mcp = row.original.mcp;
-      if (!row.original.can_use)
-        return (
-          <span className="text-xs text-muted-foreground">
-            Credential management only
-          </span>
-        );
-      if (!mcp.selection?.enabled)
-        return <span className="text-muted-foreground">—</span>;
-      if (!row.original.mcp_available)
-        return (
-          <span
-            className="text-xs text-muted-foreground"
-            title="Runs tools with shared credentials, so it is not exposed through MCP"
-          >
-            MindRoom only
-          </span>
-        );
-      const choice = mcp.selectedTools(row.original.agent_name);
-      return (
-        <label className="inline-flex items-center gap-2.5 whitespace-nowrap">
-          <Checkbox
-            aria-label={`Expose ${row.original.agent_display_name} through MCP`}
-            checked={
-              choice === null ? true : choice?.length ? "indeterminate" : false
-            }
-            disabled={mcp.loading || mcp.saving || mcp.error !== null}
-            onCheckedChange={(checked) =>
-              void mcp.toggle(row.original.agent_name, checked === true)
-            }
-          />
-          <span className="text-xs text-muted-foreground">
-            {choice === null
-              ? "All tools"
-              : choice?.length
-                ? `${choice.length} selected`
-                : "Off"}
-          </span>
-        </label>
-      );
+      return <McpAgentChoice agent={row.original} mcp={row.original.mcp} />;
     },
   },
 ];
+
+const embeddedColumns = portalColumns.filter((column) => column.id !== "mcp");
 
 /**
  * How many of an agent's API keys and accounts are set, when the viewer may
@@ -203,25 +167,27 @@ function AgentEgress({ agent }: { agent: AgentConnections }) {
       <span className="text-sm text-muted-foreground tabular-nums">
         {keysSetText(services)}
       </span>
-      <a
-        href={`/connections/egress#egress-agent-${agent.agent_name}`}
-        onClick={openInPage}
-        className="ml-auto text-xs font-medium text-primary underline-offset-4 hover:underline"
+      <ConnectionsLink
+        view="keys"
+        agentName={agent.agent_name}
+        className="ms-auto min-h-8 content-center rounded text-xs font-medium text-primary underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >
         {viewOnly ? "View services" : "Manage services"}
-      </a>
+      </ConnectionsLink>
     </div>
   );
 }
 
 export function AgentTable({
   agents,
+  agentName,
   mcp,
   refreshVersion,
   onConnectionChange,
   onAccountStatus,
 }: {
   agents: AgentConnections[];
+  agentName?: string;
   mcp: McpSelectionState;
   refreshVersion: number;
   onConnectionChange: () => void;
@@ -232,9 +198,17 @@ export function AgentTable({
     status: ConnectionStatus,
   ) => void;
 }) {
-  const [expanded, setExpanded] = useState<ExpandedState>({});
+  const { embedded } = useConnectionsHost();
+  const columns = embedded ? embeddedColumns : portalColumns;
+  const [expanded, setExpanded] = useState<ExpandedState>(() =>
+    agentName ? { [`connection:${agentName}`]: true } : {},
+  );
   const [search, setSearch] = useState("");
   const [scope, setScope] = useState("all");
+  const linkedRow = useRef<HTMLTableRowElement>(null);
+  useEffect(() => {
+    linkedRow.current?.scrollIntoView({ block: "nearest" });
+  }, [agentName]);
   const data = useMemo(
     () =>
       agents
@@ -307,7 +281,7 @@ export function AgentTable({
             <option value="all">All agents</option>
             <option value="personal">Personal</option>
             <option value="shared">Shared</option>
-            {mcp.selection?.enabled && (
+            {!embedded && mcp.selection?.enabled && (
               <option value="exposed">On MCP gateway</option>
             )}
           </select>
@@ -343,6 +317,11 @@ export function AgentTable({
             {table.getRowModel().rows.map((row) => (
               <Fragment key={row.id}>
                 <tr
+                  ref={
+                    row.original.agent_name === agentName
+                      ? linkedRow
+                      : undefined
+                  }
                   className={`border-t transition-colors hover:bg-muted/30 ${STACKED.row} max-sm:px-0 max-sm:py-2 ${row.getIsExpanded() ? "bg-muted/30" : ""}`}
                 >
                   {row.getAllCells().map((cell) => (

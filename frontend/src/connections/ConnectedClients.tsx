@@ -11,7 +11,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { requestConnection } from "./request";
+import { useConnectionsHost } from "./connectionsHost";
 
 interface ConnectedClient {
   id: string;
@@ -58,6 +58,7 @@ function mergeClients(
  * Render the connected-clients section, or return `null` when the gateway is disabled.
  */
 export function ConnectedClients() {
+  const { request: requestConnection } = useConnectionsHost();
   const [enabled, setEnabled] = useState<boolean | null>(null);
   const [clients, setClients] = useState<ConnectedClient[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
@@ -109,7 +110,7 @@ export function ConnectedClients() {
         }
       }
     },
-    [],
+    [requestConnection],
   );
 
   const reload = useCallback(() => loadClients(null, false), [loadClients]);
@@ -190,6 +191,15 @@ export function ConnectedClients() {
       {error && (
         <Alert variant="destructive">
           <AlertDescription>{error}</AlertDescription>
+          <Button
+            variant="outline"
+            size="sm"
+            className="mt-3"
+            disabled={loading || loadingMore || busy !== null}
+            onClick={() => void reload()}
+          >
+            Reload clients
+          </Button>
         </Alert>
       )}
       {loading && (

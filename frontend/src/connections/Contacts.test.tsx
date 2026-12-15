@@ -8,6 +8,8 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Contacts } from "./Contacts";
+import { ConnectionsWorkspace } from "./ConnectionsWorkspace";
+import type { ConnectionsRequest } from "./request";
 import type { ContactAgent, ContactView, ContactsPage } from "./types";
 
 const json = (value: unknown, status = 200) =>
@@ -629,4 +631,70 @@ describe("contacts page", () => {
     expect(pending).not.toHaveTextContent("null");
     expect(declined).not.toHaveTextContent("null");
   });
+});
+
+it("scopes a workspace contact deep link and sends edited terms before accepting", async () => {
+  const request: ConnectionsRequest = (path, init, read) => {
+    if (path === "/api/connections/contacts") {
+      const unrelated = contact({
+        id: "unrelated",
+        you: party("other", "@reader:example.test", "Other"),
+        other: party("neighbor", "@neighbor:example.test", "Neighbor"),
+      });
+      return read(json(page([contact({}), unrelated])));
+    }
+    if (path === "/api/connections/contacts/c1/accept") {
+      expect(JSON.parse(init.body!)).toEqual({
+        rules: "Only share the total.",
+        tools: ["calculator", "shell"],
+      });
+      return read(
+        json(
+          page([contact({ status: "active", rules: "Only share the total." })]),
+        ),
+      );
+    }
+    if (path === "/api/connections/model-accounts")
+      return read(json({ accounts: [] }));
+    if (path === "/api/connections/mcp/selection")
+      return read(json({ enabled: false, agents: {} }));
+    if (path === "/api/connections") return read(json({ agents: [] }));
+    return read(json({ connected: {}, egress_services: null }));
+  };
+  render(
+    <ConnectionsWorkspace
+      backendOrigin="https://gateway.example.test"
+      request={request}
+      view="contacts"
+      agentName={agent.agent_name}
+      identity={{
+        matrix_user_id: "@reader:example.test",
+        display_name: "Reader",
+        email: null,
+        is_administrator: false,
+        egress_enabled: false,
+        contacts_enabled: true,
+        dashboard_url: "/",
+      }}
+      navigate={vi.fn()}
+      onBack={vi.fn()}
+    />,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Accept…" }));
+  expect(
+    screen.queryByRole("article", { name: "Neighbor" }),
+  ).not.toBeInTheDocument();
+  const dialog = within(await screen.findByRole("dialog"));
+  const shell = dialog.getByRole("checkbox", { name: "Shell Commands" });
+  expect(shell).toHaveAccessibleDescription(
+    expect.stringContaining("Runs code"),
+  );
+  fireEvent.click(shell);
+  fireEvent.change(dialog.getByLabelText("Your rules"), {
+    target: { value: "Only share the total." },
+  });
+  fireEvent.click(dialog.getByRole("button", { name: "Accept" }));
+  expect(await screen.findByRole("heading", { name: "Active" })).toBeVisible();
+  expect(screen.getByText("Only share the total.")).toBeVisible();
+  expect(fetch).not.toHaveBeenCalled();
 });
