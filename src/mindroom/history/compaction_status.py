@@ -25,6 +25,7 @@ __all__ = [
     "restore_paused_tool_notices",
     "settle_compaction_at_loop_end",
     "take_paused_handoff_marker",
+    "take_paused_tool_notice",
 ]
 
 _PAUSE_SKIP = "Mid-turn compaction skipped: the run paused before compaction could run."
@@ -155,20 +156,34 @@ def _unread_tool_messages(messages: Sequence[Message]) -> Iterator[Message]:
             yield message
 
 
+def _merged_tool_notice(saved: object, current: str | None) -> str | None:
+    if not isinstance(saved, str) or not saved:
+        return current
+    if not current:
+        return saved
+    if current == saved or current.startswith(f"{saved}\n\n"):
+        return current
+    return f"{saved}\n\n{current}"
+
+
+def take_paused_tool_notice(message: Message, record: AnyRunRecord) -> str | None:
+    """Take one result's suffix before replacing its text, leaving other results for the request hook."""
+    metadata = record.metadata
+    if metadata is None or not isinstance(notices := metadata.get(PAUSED_TOOL_NOTICES_KEY), dict):
+        return message.appended_tool_notice
+    saved = notices.pop(message.id, None)
+    if not notices:
+        metadata.pop(PAUSED_TOOL_NOTICES_KEY)
+    return _merged_tool_notice(saved, message.appended_tool_notice)
+
+
 def restore_paused_tool_notices(messages: Sequence[Message], record: AnyRunRecord) -> None:
     """Restore runtime suffix tracking without touching the already persisted message text."""
     notices = (record.metadata or {}).pop(PAUSED_TOOL_NOTICES_KEY, None)
     if not isinstance(notices, dict):
         return
     for message in _unread_tool_messages(messages):
-        saved = notices.get(message.id)
-        if not isinstance(saved, str) or not saved:
-            continue
-        current = message.appended_tool_notice
-        if not current:
-            message.appended_tool_notice = saved
-        elif current != saved and not current.startswith(f"{saved}\n\n"):
-            message.appended_tool_notice = f"{saved}\n\n{current}"
+        message.appended_tool_notice = _merged_tool_notice(notices.get(message.id), message.appended_tool_notice)
 
 
 def _save_paused_handoff_state(messages: Sequence[Message], record: AnyRunRecord) -> None:

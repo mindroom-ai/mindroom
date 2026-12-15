@@ -46,12 +46,13 @@ from mindroom.media_inputs import MediaInputs
 from mindroom.providers import registry
 from mindroom.providers.anthropic.wire import format_claude_messages
 from mindroom.providers.claude_wire_blocks import CLAUDE_BLOCKS_KEY
-from mindroom.response_turn import CompletedApprovalRun, ResponsePausedForApproval
+from mindroom.response_turn import CompletedApprovalRun, PausedAttempt, ResponsePausedForApproval
 from mindroom.run_metadata_keys import PAUSED_TOOL_NOTICES_KEY
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.store import persist_to
 from mindroom.session_storage.summary_rows import folded_tool_call_ids
+from mindroom.teams import envelope as team_envelope
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import DetachedRequesterContext, detached_authority_scope, live_config_context
@@ -94,12 +95,13 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.agent_loop.build import AgentBuild
-    from mindroom.agent_loop.model_loop import AfterToolBatchHook
+    from mindroom.agent_loop.model_loop import AfterToolBatchHook, LoopHooks
     from mindroom.constants import RuntimePaths
     from mindroom.llm.events import RunEvent
     from mindroom.llm.provider import ModelRequest, StreamEvent
     from mindroom.session_storage.store import ConversationStore
     from mindroom.session_storage.types import ConversationSession
+    from mindroom.teams.members import BuiltTeam
     from tests.fakes.scripted_model import ScriptStep
 
 # Metadata a follow-up after an approval resume seeds from the resumed run, including that run's folded usage.
@@ -1226,6 +1228,133 @@ async def test_team_approval_resume_after_mid_turn_compaction(
     assert stored is not None
     assert stored.summary is not None
     assert stored.summary.text == rows[-1].summary
+
+
+def _assert_delegation_notice(
+    resumed: ModelRequest,
+    delegation: str,
+    *,
+    delivery: str,
+    expected: str,
+    notice: str,
+) -> None:
+    if delivery == "uncompacted":
+        [updated] = [m for m in resumed.messages if m.tool_call_id == delegation]
+        assert updated.content == expected
+        assert updated.appended_tool_notice == notice
+        assert tool_results_handoff(resumed.messages) is None
+        return
+    [entry] = unread_tool_results_data(resumed.messages)["results"]
+    assert entry["tool_call_id"] == delegation
+    if delivery == "receipt":
+        assert "content" not in entry
+        assert entry["appended_notice"] == notice
+    else:
+        assert entry["content"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("squad_probe", "summary_calls")
+@pytest.mark.parametrize(
+    ("mode", "repauses", "delivery"),
+    [
+        ("coordinate", False, "uncompacted"),
+        ("coordinate", False, "verbatim"),
+        ("coordinate", False, "receipt"),
+        ("collaborate", False, "verbatim"),
+        ("collaborate", True, "verbatim"),
+    ],
+)
+async def test_saved_team_approval_preserves_the_delegation_notice_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    *,
+    repauses: bool,
+    delivery: str,
+) -> None:
+    """A notice acknowledged on the pause stays on the completed delegation, in whichever form the leader reads it."""
+    notice = "The background sample review finished."
+    delegation = "call-team"
+    collaborate = mode == "collaborate"
+    writer_check = calls(tool_call("touch", "touch-w", label="draft"))
+    checker_recheck = calls(tool_call("touch", "touch-c2", label="recheck"))
+    member_answer = "sample " * 8_000 if delivery == "receipt" else "Done."
+    team = squad_turn(
+        tmp_path,
+        monkeypatch,
+        leader=[
+            calls(tool_call("delegate_task_to_members", delegation, task="Review it"))
+            if collaborate
+            else _delegation(delegation, "checker", "Review it"),
+            answer("Leader done."),
+        ],
+        writer=[writer_check, answer("Drafted.")] if collaborate else [],
+        checker=[
+            calls(tool_call("touch", "touch-c", label="check")),
+            *([checker_recheck] if repauses else []),
+            answer(member_answer),
+        ],
+        mode=mode,
+        approval_rules=[ApprovalRuleConfig(match="touch", action="require_approval")],
+        context_window=4_000,
+    )
+    leader_hooks = team_envelope.leader_loop_hooks
+
+    def with_job_notice(built: BuiltTeam, turn: HookTurn) -> LoopHooks:
+        hooks = leader_hooks(built, turn)
+
+        async def append_notice(_messages: list[Message], results: Sequence[Message]) -> None:
+            # Inject the acknowledged update at the same boundary as the job notice hook.
+            for message in results:
+                if message.tool_call_id == delegation:
+                    message.append_plain_tool_notice(notice)
+
+        return replace(hooks, after_tool_batch=(*hooks.after_tool_batch, append_notice))
+
+    def size(request: ModelRequest, *, start: int = 0) -> int:
+        del start
+        if delivery != "uncompacted" and any(
+            m.role == "tool" and m.tool_call_id == delegation for m in request.messages
+        ):
+            return 4_100
+        if delivery == "receipt" and (packet := tool_results_handoff(request.messages)) is not None:
+            [result] = unread_tool_results_data([packet])["results"]
+            return 3_501 if "content" in result else 200
+        return 200
+
+    monkeypatch.setattr(team_envelope, "leader_loop_hooks", with_job_notice)
+    leader = team.models["default"]
+    monkeypatch.setattr(leader, "request_tokens", size)
+    with pytest.raises(ResponsePausedForApproval) as raised:
+        await team.stream(show_tool_calls=False)
+    paused, _ = team.stored_runs()
+    [message] = [m for m in paused.messages if m.tool_call_id == delegation]
+    assert message.get_content_string().endswith(f"\n\n{notice}")
+    assert message.appended_tool_notice is None  # SQLite supplies the suffix only through run metadata.
+    assert paused.metadata is not None
+    assert paused.metadata[PAUSED_TOOL_NOTICES_KEY] == {message.id: notice}
+
+    approvals = (member_approval("touch-w", "draft", agent="writer"),) if collaborate else ()
+    result = await team.resume(
+        raised.value.paused,
+        approved=True,
+        approvals=(*approvals, member_approval("touch-c", "check")),
+    )
+    if repauses:
+        assert isinstance(result, PausedAttempt)
+        paused, _ = team.stored_runs()
+        assert paused.metadata is not None
+        assert paused.metadata[PAUSED_TOOL_NOTICES_KEY] == {message.id: notice}
+        result = await team.resume(result, approved=True, approvals=(member_approval("touch-c2", "recheck"),))
+
+    assert isinstance(result, CompletedApprovalRun)
+    _, resumed = leader.requests
+    prefix = "Agent Writer: Drafted.\n\nAgent Checker: " if collaborate else ""
+    expected = f"{prefix}{member_answer}\n\n{notice}"
+    _assert_delegation_notice(resumed, delegation, delivery=delivery, expected=expected, notice=notice)
+    completed, _ = team.stored_runs()
+    assert PAUSED_TOOL_NOTICES_KEY not in (completed.metadata or {})
 
 
 @pytest.mark.asyncio
