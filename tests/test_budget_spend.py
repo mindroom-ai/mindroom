@@ -37,7 +37,7 @@ from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.usage import stats
 from mindroom.usage.evidence import BillableEvidence
 from mindroom.usage.settlement import price_run_usage
-from mindroom.usage.stats import UsageRequestBreakdownRow, collect_admin_daily_usage_with_entities, collect_admin_usage
+from mindroom.usage.stats import UsageRequestBreakdownRow, collect_admin_usage
 from mindroom.usage.stats_storage import (
     UsageModelMetrics,
     UsageRequestMetrics,
@@ -58,6 +58,13 @@ ALICE = "@alice:example.test"
 BOB = "@bob:example.test"
 ALICE_BRIDGE = "@bridge-alice:example.test"
 NOW = datetime(2026, 10, 9, 12, tzinfo=UTC)
+
+
+def _daily_usage(config: Config, paths: RuntimePaths) -> stats.DailyUsageScan:
+    return stats.collect_admin_daily_usage_with_entities(
+        prices=model_prices(config),
+        sources=stats.discover_admin_usage_sources(config=config, runtime_paths=paths),
+    )
 
 
 def _config() -> Config:
@@ -696,7 +703,7 @@ def test_retained_dispatch_keeps_billable_request_boundaries(
     assert retained == call
     _wire(monkeypatch, {_source(): (replace(run, provider_calls=(retained,)),)})
 
-    (day,), _ = collect_admin_daily_usage_with_entities(config=config, runtime_paths=paths)
+    (day,), _ = _daily_usage(config, paths)
     (model,) = day.model_breakdown
     assert model.cost_usd == pytest.approx(cost)
     assert collect_monthly_spend(config, paths, NOW, model_prices(config)).spend_usd == {ALICE: pytest.approx(cost)}
@@ -872,7 +879,7 @@ def test_retained_tiers_price_requests_not_daily_totals(
         lambda *_a, **_kw: iter([_usage_row(source, run)]),
     )
     paths = _paths(tmp_path)
-    (day,), _ = collect_admin_daily_usage_with_entities(config=config, runtime_paths=paths)
+    (day,), _ = _daily_usage(config, paths)
     (model,) = day.model_breakdown
     assert model.cost_usd == pytest.approx(expected)
     assert model.cache_savings_usd == (None if savings is None else pytest.approx(savings))
@@ -958,7 +965,7 @@ def test_live_and_scans_keep_attempts_alongside_logical_usage(
         ),
     )
     assert collect_monthly_spend(config, paths, NOW, model_prices(config)).spend_usd == {ALICE: pytest.approx(live)}
-    (day,), _ = collect_admin_daily_usage_with_entities(config=config, runtime_paths=paths)
+    (day,), _ = _daily_usage(config, paths)
     assert day.totals == totals
     assert day.model_breakdown[0].cost_usd == pytest.approx(live)
     report = collect_admin_usage(config=config, runtime_paths=paths, include_requests=True)
@@ -1123,7 +1130,7 @@ def test_equal_sized_dispatches_keep_their_own_completion_dates(
     )
     _wire(monkeypatch, {_source(): (replace(run, provider_calls=(long, short)),)})
     paths = _paths(tmp_path)
-    days, _ = collect_admin_daily_usage_with_entities(config=config, runtime_paths=paths)
+    days, _ = _daily_usage(config, paths)
     assert [day.date for day in days] == ["2026-09-30", "2026-10-01"]
     assert [day.model_breakdown[0].cost_usd for day in days] == pytest.approx([0.12, 0.60])
     assert collect_monthly_spend(config, paths, NOW, model_prices(config)).spend_usd == {ALICE: pytest.approx(0.60)}
@@ -1194,7 +1201,7 @@ def test_retained_revalues_corrected_dispatch_but_live_honors_settled_quote(
     _wire(monkeypatch, {_source(): (run,)})
     paths = _paths(tmp_path)
     assert collect_monthly_spend(config, paths, NOW, prices).spend_usd == {ALICE: pytest.approx(0.36)}
-    (day,), _ = collect_admin_daily_usage_with_entities(config=config, runtime_paths=paths)
+    (day,), _ = _daily_usage(config, paths)
     assert day.model_breakdown[0].cost_usd == pytest.approx(0.36)
 
 
