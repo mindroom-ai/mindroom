@@ -674,15 +674,16 @@ async def _validate_shell_call(
     context: ToolExecutionContext,
     arguments: dict[str, object],
 ) -> None:
-    """Refuse unsupported service requests and invalid worker options before taking a run slot."""
+    """Refuse unsupported service requests and invalid qualified worker options before taking a run slot."""
     read_shell_service(arguments, allow=False)
-    if _has_shell_worker_options(arguments):
+    if "toolkit" in node.request and _has_shell_worker_options(arguments):
         await asyncio.to_thread(_prepare_shell_worker, engine, run, node, context, arguments, commit=False)
 
 
 async def _new_call_error(
     engine: WorkflowEngine,
     run: WorkflowRun,
+    attempt: ScriptRunRecord,
     node: WorkflowNode,
     grant: ScriptToolGrant | None,
     arguments: dict[str, object],
@@ -690,9 +691,9 @@ async def _new_call_error(
     turn_ctx: _TurnContext | None,
 ) -> dict[str, object] | None:
     """Return a terminal error dict if a new tool/agent/turn call is refused before dispatch, else None."""
+    bare = node.kind == "tool" and "toolkit" not in node.request
     authorized: ToolExecutionContext | None = None
     if grant is not None:
-        bare = node.kind == "tool" and "toolkit" not in node.request
         access = engine.authorize(run, grant) if grant.toolkit_name else TOOL_UNAVAILABLE
         if access is None:
             raise ScriptRuntimeUnavailableError(OWNER_NOT_READY)
@@ -711,11 +712,17 @@ async def _new_call_error(
         schema_src = {**turn_ctx.session.request, **node.request} if turn_ctx is not None else node.request
         if (bad_schema := schema_failure(schema_src)) is not None:
             return {"kind": "schema", "message": bad_schema}
-    if grant == _SHELL_COMMAND and "toolkit" in node.request and authorized is not None:
+    if grant == _SHELL_COMMAND and authorized is not None:
         try:
             await _validate_shell_call(engine, run, node, authorized, arguments)
         except (NamedWorkerError, ValueError) as exc:
-            return {"kind": "failed", "message": str(exc)}
+            # Bare admission only found a candidate. Prove it live before explaining the service refusal.
+            proven = not bare or await asyncio.to_thread(
+                engine.broker.workflow_shell_context,
+                attempt.run_id,
+                _broker_call_id(node),
+            )
+            return {"kind": "failed", "message": str(exc) if proven else TOOL_UNAVAILABLE}
     return None
 
 
@@ -763,7 +770,7 @@ async def _dispatch_new(
         session_key=None if turn_ctx is None else turn_ctx.session.key,
         started_at=utc_timestamp(),
     )
-    if (error := await _new_call_error(engine, run, node, grant, arguments, delegated, turn_ctx)) is not None:
+    if (error := await _new_call_error(engine, run, attempt, node, grant, arguments, delegated, turn_ctx)) is not None:
         failed = replace(node, state=WorkflowNodeState.FAILED, error=error, ended_at=node.started_at)
         return receipt(await asyncio.to_thread(engine.store.put_node, failed, epoch, dirty_after=True))
     if saved is not None and shown in ("agent", "turn", "send"):
