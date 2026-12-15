@@ -88,8 +88,6 @@ _NOT_MEDIA_RELATED_CODES = frozenset(
 _INPUT_SPECIFIC_ERROR_MARKERS = ("exceed", "too large", "size", "format", "media_type", "media type", "mime", "webp")
 _MIME_NAME = r"[a-z0-9][a-z0-9!#$&^_.+-]*"
 _MIME_TYPE = re.compile(rf"\b{_MIME_NAME}/{_MIME_NAME}")
-_CUT_MIME_TYPE = re.compile(rf"\b{_MIME_NAME}/?\Z")
-_MIME_SLOT = "X"  # It cannot occur in the lowercased error text.
 _MEDIA_KIND_NAMES: dict[MediaKind, str] = {
     "audio": r"audio",
     "image": r"(?:images?|vision)",
@@ -97,24 +95,15 @@ _MEDIA_KIND_NAMES: dict[MediaKind, str] = {
     "file": r"(?:files?|pdfs?|documents?)",
 }
 _MEDIA_KIND = rf"(?:{'|'.join(_MEDIA_KIND_NAMES.values())})"
-
-
-def _capability_gap_pattern(*, mime_slots: bool) -> re.Pattern[str]:
-    """Match an unsupported clause, allowing masked MIME list members only during learning."""
-    item = rf"(?:{_MEDIA_KIND}|{_MIME_SLOT})" if mime_slots else _MEDIA_KIND
-    items = rf"{item}(?:(?:,\s*(?:(?:and|or)\s+)?|\s+(?:and|or)\s+){item})*"
-    inputs = r"(?:inputs?\s+)?" if mime_slots else ""
-    # A kind that opens its own "is/are ..." clause ends the list.
-    return re.compile(
-        rf"\b(?:(?:does not|doesn't) support|no endpoints found that support) (?:inputs? )?{items}\b"
-        rf"(?!\s+{inputs}(?:is|are)\b)"
-        rf"|\b(?:input )?{items}(?: inputs?)? (?:is |are )?not supported\b"
-        rf"|\b{items}(?: inputs?)? is only supported by certain models\b",
-    )
-
-
-_CAPABILITY_GAP_ERRORS = _capability_gap_pattern(mime_slots=False)
-_MASKED_CAPABILITY_GAP_ERRORS = _capability_gap_pattern(mime_slots=True)
+_MEDIA_KIND_LIST = rf"{_MEDIA_KIND}(?:(?:,\s*(?:(?:and|or)\s+)?|\s+(?:and|or)\s+){_MEDIA_KIND})*"
+# Bind the unsupported claim to its coordinated kind list, not to supported kinds elsewhere in the error;
+# a kind that opens its own "is/are ..." clause ends the list.
+_CAPABILITY_GAP_ERRORS = re.compile(
+    rf"\b(?:(?:does not|doesn't) support|no endpoints found that support) (?:inputs? )?{_MEDIA_KIND_LIST}\b"
+    r"(?!\s+(?:is|are)\b)"
+    rf"|\b(?:input )?{_MEDIA_KIND_LIST}(?: inputs?)? (?:is |are )?not supported\b"
+    rf"|\b{_MEDIA_KIND_LIST}(?: inputs?)? is only supported by certain models\b",
+)
 
 
 # Learned limits live for the process only; a provider may add a capability at any time.
@@ -263,19 +252,16 @@ def _named_capability_gaps(text: str, *, ignore_mime_types: bool = False) -> fro
     """Return kinds explicitly described as unsupported, ignoring unrelated media mentions."""
     limit = webp.MAX_SCANNED_ERROR_CHARS
     window = text[:limit]
-    pattern = _CAPABILITY_GAP_ERRORS
+    kind_text = window
     if ignore_mime_types:
-        masked = _MIME_TYPE.sub(_MIME_SLOT, window)
-        # Peek only for a slash at the cut; don't classify text beyond the window.
-        if len(text) > limit and "/" in text[limit - 1 : limit + 1]:
-            masked = _CUT_MIME_TYPE.sub(_MIME_SLOT, masked)
-        if masked != window:
-            window, pattern = masked, _MASKED_CAPABILITY_GAP_ERRORS
+        # Mask in place so the original clause spans stay valid and no new clauses are matched.
+        # Read two extra characters to mask a MIME token whose "/x" falls just past the cutoff.
+        kind_text = _MIME_TYPE.sub(lambda token: "_" * len(token[0]), text[: limit + 2])
     return frozenset(
         kind
-        for clause in pattern.finditer(window)
+        for clause in _CAPABILITY_GAP_ERRORS.finditer(window)
         for kind, name in _MEDIA_KIND_NAMES.items()
-        if re.search(rf"\b{name}\b", clause.group())
+        if re.search(rf"\b{name}\b", kind_text[clause.start() : clause.end()])
     )
 
 

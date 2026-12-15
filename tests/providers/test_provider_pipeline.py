@@ -910,40 +910,25 @@ async def test_media_learning_requires_a_named_capability_gap_not_an_input_error
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("error", "removed"),
-    [("Unsupported file", "file"), ("Unsupported image type", "image")],
-)
-async def test_unsupported_payload_retries_only_named_kind_without_learning(error: str, removed: str) -> None:
-    inner = _ScriptedProvider([[_rejection(message=error)], [_turn()], [_turn()]])
-    request = ModelRequest(messages=[_user(images=[_image()], audio=[_CLIP], files=[_REPORT])])
-
-    await drain(_fallback_stage(inner), request)
-    await drain(_fallback_stage(inner), request)
-
-    assert len(inner.requests) == 3
-    retry = inner.requests[1].messages[0]
-    assert retry.images == (None if removed == "image" else [_image()])
-    assert retry.files == (None if removed == "file" else [_REPORT])
-    assert retry.audio == [_CLIP]
-    subsequent = inner.requests[2].messages[0]
-    assert subsequent.images == [_image()]
-    assert subsequent.files == [_REPORT]
-    assert subsequent.audio == [_CLIP]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
     ("error", "removed", "learn_audio"),
     [
+        ("Unsupported file", {"file"}, False),
+        ("Unsupported image type", {"image"}, False),
         ("This model does not support image/jpeg", {"image"}, False),
-        ("This model does not support image/jpeg; audio is supported", {"image"}, False),
         ("This model does not support audio/mpeg", {"audio"}, False),
         ("application/pdf is not supported", {"file"}, False),
-        ("This model does not support application/pdf and audio", {"file", "audio"}, True),
-        ("audio and image/jpeg are not supported", {"audio", "image"}, True),
         ("This model does not support image/jpeg and audio is supported", {"image"}, False),
-        ("This model does not support application/pdf and audio is supported", {"file", "audio"}, False),
-        ("This model does not support application/pdf and audio inputs are supported", {"file", "audio"}, False),
+        ("This model does not support audio and image/jpeg", {"audio", "image"}, True),
+        ("This model does not support audio; application/pdf is not supported", {"audio", "file"}, True),
+        ("This model does not support application/pdf and audio", {"file", "audio"}, False),
+        ("audio and image/jpeg are not supported", {"audio", "image"}, False),
+        (
+            "This model does not support application/pdf, audio and images are supported",
+            {"file", "audio", "image"},
+            False,
+        ),
+        ("This model does not support application/pdf, and audio must be WAV", {"file", "audio"}, False),
+        ("audio and image/jpeg are not supported together", {"audio", "image"}, False),
         pytest.param(
             "does not support image".rjust(webp_stage.MAX_SCANNED_ERROR_CHARS) + "/jpeg",
             {"image"},
@@ -964,7 +949,7 @@ async def test_unsupported_payload_retries_only_named_kind_without_learning(erro
         ),
     ],
 )
-async def test_mime_subtype_retries_only_named_kinds_and_learns_only_whole_kinds(
+async def test_unsupported_payload_retries_only_named_kinds_without_learning_subtypes(
     error: str,
     removed: set[str],
     learn_audio: bool,
