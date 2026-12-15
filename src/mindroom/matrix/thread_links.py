@@ -11,6 +11,7 @@ from secrets import token_hex
 from typing import TYPE_CHECKING, Literal, TypeIs
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from mindroom.matrix.visible_body import strip_matrix_rich_reply_fallback
 from mindroom.matrix_identifiers import storable_matrix_id
 
 if TYPE_CHECKING:
@@ -36,7 +37,6 @@ LINK_EVENT_TYPE = "io.mindroom.thread.link"
 ORIGIN_KEY = "io.mindroom.origin"
 _ID = re.compile("[0-9a-f]{64}")
 _URL = re.compile(r"(?:(?<![\w@/])https://|(?<![^\s(<])matrix:(?:roomid|r)/)[^\s<>\[\]()\"']+")
-_REPLY_PREFIX = re.compile(r"\A(?:>[^\n]*\n)+\n")
 _CHAT_SECTIONS = frozenset({"home", "direct", "room", "activity", "threads"})
 _HIDDEN_HTML = frozenset(
     ["code", "pre", "mx-reply", "style", "script", "textarea", "option", "noscript", "iframe", "template"],
@@ -264,6 +264,8 @@ def linked_permalinks(content: Mapping[str, object]) -> tuple[tuple[str, str, st
             urls = parser.urls
     if urls is None:
         body = content.get("body")
-        urls = _URL.findall(_REPLY_PREFIX.sub("", body)) if isinstance(body, str) else []
+        urls = (
+            _URL.findall(strip_matrix_rich_reply_fallback(body, allow_bare_quote=True)) if isinstance(body, str) else []
+        )
     # Bound work and point lookups even for a message full of links.
     return tuple(dict.fromkeys(parsed for url in urls[:32] if (parsed := _permalink(url)) is not None))

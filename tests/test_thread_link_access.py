@@ -22,6 +22,8 @@ from mindroom.custom_tools.thread_links import ThreadLinksTools
 from mindroom.matrix.client_delivery import send_message_result
 from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.conversation_reads import ConversationReader
+from mindroom.matrix.event_types import STABLE_POLL_START_TYPE, UNSTABLE_POLL_START_TYPE
+from mindroom.matrix.polls import PollAnswer, PollStart, build_poll_start_content
 from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.thread_links import LINK_EVENT_TYPE, ORIGIN_KEY, LinkMarker, link_content, new_link_id
 from mindroom.matrix_content_keys import SUPPRESS_PUSH_KEY
@@ -93,6 +95,45 @@ async def test_plain_reply_requires_a_native_child_visible_to_requester_and_audi
     assert await access.endpoint(notes, "$notes") is not None
     assert await access.visible(notes, server.events[notes, "$plain"]["origin_server_ts"])
     assert await access.endpoint(notes, "$plain") is None
+
+
+@pytest.mark.parametrize("kind", ["unknown", "malformed-poll", "stable-poll", "unstable-poll", "voice"])
+async def test_unindexed_native_child_must_be_a_visible_message(server: ThreadLinksMatrix, kind: str) -> None:
+    """Direct reads and relation proofs agree on what can be linked as a visible message."""
+    _, notes = server.rooms
+    await server.message(notes, "$notes", echo=False)
+    await server.message(notes, "$plain", echo=False, **{"m.relates_to": {"m.in_reply_to": {"event_id": "$notes"}}})
+    event_type = "m.room.message"
+    content: dict[str, object]
+    if kind == "unknown":
+        content = {"msgtype": "m.unknown", "body": "Not readable by the journal"}
+    elif kind == "malformed-poll":
+        event_type = STABLE_POLL_START_TYPE
+        content = {"m.poll": {"answers": []}}
+    elif kind == "voice":
+        content = {"msgtype": "m.audio", "body": "Voice message", "url": "mxc://example.org/voice", "m.voice": {}}
+    else:
+        event_type = STABLE_POLL_START_TYPE if kind == "stable-poll" else UNSTABLE_POLL_START_TYPE
+        content = build_poll_start_content(
+            PollStart("Which?", (PollAnswer("a", "Yes"), PollAnswer("b", "No")), event_type=event_type),
+        )
+    await server.ingest(
+        {
+            "room_id": notes,
+            "event_id": "$native",
+            "type": event_type,
+            "sender": "@reader:example.org",
+            "content": {**content, "m.relates_to": {"rel_type": "m.thread", "event_id": "$notes"}},
+        },
+        echo=False,
+    )
+
+    access = LinkAccess(server.context)
+    expected = kind not in {"unknown", "malformed-poll"}
+    assert (
+        await access.endpoint(notes, "$plain") is not None,
+        await access.endpoint(notes, "$native") is not None,
+    ) == (expected, expected)
 
 
 @pytest.mark.parametrize("scenario", ["same-room", "cross-room", "different-sender"])

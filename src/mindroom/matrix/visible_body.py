@@ -38,13 +38,16 @@ def _strip_explicit_warmup_suffix(body: str, *, warmup_suffix: str) -> str:
     return body
 
 
-def strip_matrix_rich_reply_fallback(body: str) -> str:
-    """Remove the quoted Matrix rich-reply fallback prefix from one body."""
+def strip_matrix_rich_reply_fallback(body: str, *, allow_bare_quote: bool = False) -> str:
+    """Remove a rich-reply fallback; thread links also accept legacy quotes without the space."""
+    quote_prefix = ">" if allow_bare_quote else "> "
+    if not body.startswith(quote_prefix):
+        return body
     lines = body.splitlines()
     quoted_line_count = 0
-    while quoted_line_count < len(lines) and lines[quoted_line_count].startswith("> "):
+    while quoted_line_count < len(lines) and lines[quoted_line_count].startswith(quote_prefix):
         quoted_line_count += 1
-    if quoted_line_count == 0 or quoted_line_count >= len(lines) or lines[quoted_line_count] != "":
+    if quoted_line_count >= len(lines) or lines[quoted_line_count] != "":
         return body
     return "\n".join(lines[quoted_line_count + 1 :])
 

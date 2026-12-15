@@ -453,6 +453,36 @@ async def test_html_permalinks_resolve_replies_but_ignore_quotes(server: ThreadL
     ]
 
 
+@pytest.mark.parametrize(
+    ("fallback", "quoted_visible"),
+    [
+        ("> <@reader:example.org> {url}\r\n> Another line\r\n\r\n", False),
+        (">{url}\n\n", False),
+        (">\n> {url}\n\n", False),
+        ("> {url}\nNo blank separator\n", True),
+    ],
+    ids=["crlf", "legacy-bare", "empty-quoted-line", "ordinary-quote"],
+)
+async def test_plain_text_permalinks_exclude_only_the_reply_fallback(
+    server: ThreadLinksMatrix,
+    fallback: str,
+    quoted_visible: bool,
+) -> None:
+    """Only the visible part of a plain Matrix reply can supply a link."""
+    work, notes = server.rooms
+    await server.message(work, "$planning")
+    await server.message(notes, "$quoted")
+    await server.message(notes, "$visible")
+    await server.message(
+        work,
+        "$ref",
+        fallback.format(url=f"https://matrix.to/#/{notes}/$quoted") + f"https://matrix.to/#/{notes}/$visible",
+        **{"m.relates_to": {"rel_type": "m.thread", "event_id": "$planning"}},
+    )
+    expected = {"$quoted", "$visible"} if quoted_visible else {"$visible"}
+    assert {row["thread_id"] for row in (await server.tool())["links"]} == expected
+
+
 @pytest.mark.parametrize("targeted", [False, True])
 async def test_malformed_html_does_not_hide_references(server: ThreadLinksMatrix, targeted: bool) -> None:
     """Keep the malformed message's plain-text link and continue scanning to the older link."""

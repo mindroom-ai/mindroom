@@ -14,9 +14,12 @@ from nio.api import RelationshipType
 from mindroom.contacts.store import is_contact_room, read_contacts
 from mindroom.custom_tools.attachment_helpers import room_access_allowed
 from mindroom.custom_tools.room_read_history import RoomReadHistoryWindow, is_thread_summary_content
-from mindroom.matrix.client_visible_messages import room_timeline_event_source
+from mindroom.matrix.client_visible_messages import (
+    is_visible_poll_start_event,
+    is_visible_room_message,
+    room_timeline_event_source,
+)
 from mindroom.matrix.event_info import EventInfo
-from mindroom.matrix.event_types import VISIBLE_MESSAGE_EVENT_TYPES
 from mindroom.matrix.history_visibility import is_valid_history_timestamp
 from mindroom.matrix.room_membership import cached_joined_member_ids
 from mindroom.matrix.room_thread_pages import RoomThreadsPageError, raw_room_event, raw_room_messages_page
@@ -175,7 +178,7 @@ class LinkAccess:
         source = self.event_source(room_id, event)
         if (
             source is not None
-            and source.get("type") in VISIBLE_MESSAGE_EVENT_TYPES
+            and (is_visible_room_message(event) or is_visible_poll_start_event(event))
             and isinstance(content := source.get("content"), dict)
             # Derived summaries can require a full (potentially encrypted) history walk.
             and not is_thread_summary_content(content)
