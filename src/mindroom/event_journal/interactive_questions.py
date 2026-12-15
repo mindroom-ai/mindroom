@@ -14,7 +14,7 @@ from mindroom.interactive_models import (
 from mindroom.matrix_identifiers import storable_matrix_id
 
 from .identity import decode_thread_id, encode_thread_id, journal_principal_id
-from .membership_state import claim_membership_epoch
+from .membership_state import claim_membership_epoch, current_membership_epoch
 from .models import EventClass, EventKind, SemanticConsumer
 from .schema import PENDING_STATE
 
@@ -25,6 +25,8 @@ if TYPE_CHECKING:
     from .models import InboundEvent
 
 __all__ = [
+    "AnswerableQuestion",
+    "answerable_question",
     "claim_reaction",
     "claim_text",
     "has_open_text_prompt",
@@ -433,6 +435,74 @@ def oldest_open_text_prompt(
         + _OLDEST_TEXT_PROMPT_FIRST
         + "LIMIT 1",
         (room_id, encode_thread_id(thread_id), principal_id, membership_epoch),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class AnswerableQuestion:
+    """One question's visible revision, as a typed option number would meet it."""
+
+    principal_id: str
+    room_id: str
+    thread_id: str | None
+    # The label of each option a single typed digit selects, by that digit.
+    numbered_labels: dict[str, str]
+    answered: bool
+    # Whether a digit typed in its thread now selects this question.
+    oldest_open: bool
+    # Whether another agent's question in its thread is open, which the same digit could answer too.
+    other_agent_open: bool
+
+
+def answerable_question(transaction: Transaction, question_event_id: str) -> AnswerableQuestion | None:
+    """Load one question's visible revision in its owner's current membership, or None."""
+    row = transaction.fetchone(
+        """
+        SELECT iq.principal_id, iq.room_id, iq.question_json, iq.consumed_by_source_event_id,
+               vm.thread_id, vm.membership_epoch
+        FROM interactive_questions AS iq
+        JOIN visible_messages AS vm
+          ON vm.principal_id = iq.principal_id
+         AND vm.room_id = iq.room_id
+         AND vm.logical_event_id = iq.question_event_id
+         AND vm.revision_event_id = iq.revision_event_id
+        WHERE iq.question_event_id = ?
+        ORDER BY vm.revision_ts DESC
+        LIMIT 1
+        """,
+        (question_event_id,),
+    )
+    if row is None:
+        return None
+    principal_id, room_id = str(row["principal_id"]), str(row["room_id"])
+    membership_epoch = current_membership_epoch(transaction, principal_id, room_id)
+    if int(row["membership_epoch"]) != membership_epoch:
+        return None
+    thread_id = decode_thread_id(str(row["thread_id"]))
+    oldest = oldest_open_text_prompt(
+        transaction,
+        principal_id,
+        room_id=room_id,
+        thread_id=thread_id,
+        membership_epoch=membership_epoch,
+    )
+    payload = cast("dict[str, object]", json.loads(str(row["question_json"])))
+    options = cast("dict[str, object]", payload["options"])
+    labels = cast("dict[str, object]", payload["option_labels"])
+    return AnswerableQuestion(
+        principal_id=principal_id,
+        room_id=room_id,
+        thread_id=thread_id,
+        numbered_labels={
+            key: str(labels.get(key, value)) for key, value in options.items() if len(key) == 1 and key.isdigit()
+        },
+        answered=row["consumed_by_source_event_id"] is not None,
+        oldest_open=oldest is not None and oldest["question_event_id"] == question_event_id,
+        other_agent_open=transaction.fetchone(
+            _OPEN_TEXT_PROMPTS + " AND iq.principal_id != ? LIMIT 1",
+            (room_id, encode_thread_id(thread_id), principal_id),
+        )
+        is not None,
     )
 
 
