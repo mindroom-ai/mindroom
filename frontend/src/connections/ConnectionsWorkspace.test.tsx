@@ -431,8 +431,10 @@ it("opens the matching Agent Keys editor panel from the agent's scoped detail", 
   expect(screen.getByRole("heading", { name: "Agent Keys" })).toHaveFocus();
 });
 
-it("completes the original grouped consent after resizing the default Agents pane", async () => {
-  const width = vi.spyOn(HTMLElement.prototype, "clientWidth", "get");
+function observeWorkspaceWidth(initial: number) {
+  const width = vi
+    .spyOn(HTMLElement.prototype, "clientWidth", "get")
+    .mockReturnValue(initial);
   let measure!: () => void;
   vi.stubGlobal(
     "ResizeObserver",
@@ -444,11 +446,52 @@ it("completes the original grouped consent after resizing the default Agents pan
       disconnect() {}
     },
   );
-  const resize = (pixels: number) => {
+  return (pixels: number) => {
     width.mockReturnValue(pixels);
     act(measure);
   };
-  width.mockReturnValue(1100);
+}
+
+it("keeps one scoped browser action on a directly opened detail across resizes", async () => {
+  const resize = observeWorkspaceWidth(500);
+  const props = workspaceProps((path) =>
+    path === `${api}/egress`
+      ? json({ agents: [keyAgent()] })
+      : path === `${api}/egress/presets`
+        ? json({ presets, validation, oauth_providers: [] })
+        : baseResponse(path),
+  );
+  const href =
+    "https://gateway.example.test/connections/egress#egress-agent-reader";
+  render(
+    <ConnectionsWorkspace
+      {...props}
+      view="keys"
+      agentName="reader"
+      identity={{ ...identity, egress_enabled: true }}
+      browserAction={<a href={href}>Open in browser</a>}
+    />,
+  );
+  const name = "Collapse Reader agent";
+  await screen.findByRole("button", { name });
+  const expectScopedAction = () => {
+    const link = screen.getByRole("link", { name: "Open in browser" });
+    expect(link).toBeVisible();
+    expect(link).toHaveAttribute("href", href);
+    expect(screen.getByRole("button", { name })).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+  };
+  expectScopedAction();
+  resize(1100);
+  expectScopedAction();
+  resize(500);
+  expectScopedAction();
+});
+
+it("completes the original grouped consent after resizing the default Agents pane", async () => {
+  const resize = observeWorkspaceWidth(1100);
   const providers = ["notes", "files"];
   const services = providers.map((provider): ConnectionService => ({
     provider,

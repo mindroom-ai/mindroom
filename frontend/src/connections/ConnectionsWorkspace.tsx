@@ -352,6 +352,7 @@ function WorkspaceLayout({
             <div className="ms-auto min-w-0 max-w-full wrap-anywhere text-sm text-muted-foreground [&>*]:max-w-full">
               {serverPicker ?? <bdi>{backendOrigin}</bdi>}
             </div>
+            {!wide && active && browserAction}
           </div>
           {!active && navigation}
           {wide && section && (
