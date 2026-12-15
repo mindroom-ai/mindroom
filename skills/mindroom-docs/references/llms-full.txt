@@ -11675,7 +11675,7 @@ Listing a saved workflow does not run it.
   Resume and restart replay use the group's recorded snapshot, even if the file was edited or deleted.
   To pick up an edit, name the `run(name)` group's node ID in `workflow_write(action="resume", ..., rerun=["n4"])`.
   This refreshes the targeted group's source without changing the source pinned by other groups that call the same workflow.
-  Before resuming, check which side effects could repeat: [calls after the group can run again](#resume-a-run), even if they already succeeded.
+  Before resuming, check what can repeat: plain Python side effects inside the refreshed workflow and [calls after the group](#resume-a-run), even if those calls already succeeded.
   Rerunning an upstream or inner call does not refresh the group's source.
   `run(name, args)` is an inline call inside the current run and adds no delegation depth.
 - `!workflows` (or `/workflows`) lists your recent runs in this conversation and saved workflows from workflow-enabled agents you can address in the room.

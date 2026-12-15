@@ -393,9 +393,10 @@ def _write_reference_index(nav_pages: list[NavPage], project: dict[str, Any]) ->
     lines = [
         "# MindRoom Docs Reference Index",
         "",
-        f"For a public URL under {site_url}, take its path without the leading slash, append `index.md` "
+        f"For a listed page under {site_url}, take its URL path without the leading slash, append `index.md` "
         "(add a trailing slash first if needed), replace `/` with `__`, and prefix `page__`.",
         "The site root is `page__index.md`.",
+        "For an unlisted page, give its public link and say it is not bundled.",
         "For a task map, choose a task or match the URL's `#fragment` to its file.",
         "A bare `#fragment` in a task file refers to its public page; use that page's task map.",
     ]
