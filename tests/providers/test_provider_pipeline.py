@@ -933,15 +933,42 @@ async def test_unsupported_payload_retries_only_named_kind_without_learning(erro
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("error", "removed"),
+    ("error", "removed", "learn_audio"),
     [
-        ("This model does not support image/jpeg", "image"),
-        ("This model does not support image/jpeg; audio is supported", "image"),
-        ("This model does not support audio/mpeg", "audio"),
-        ("application/pdf is not supported", "file"),
+        ("This model does not support image/jpeg", {"image"}, False),
+        ("This model does not support image/jpeg; audio is supported", {"image"}, False),
+        ("This model does not support audio/mpeg", {"audio"}, False),
+        ("application/pdf is not supported", {"file"}, False),
+        ("This model does not support application/pdf and audio", {"file", "audio"}, True),
+        ("audio and image/jpeg are not supported", {"audio", "image"}, True),
+        ("This model does not support image/jpeg and audio is supported", {"image"}, False),
+        ("This model does not support application/pdf and audio is supported", {"file", "audio"}, False),
+        ("This model does not support application/pdf and audio inputs are supported", {"file", "audio"}, False),
+        pytest.param(
+            "does not support image".rjust(webp_stage.MAX_SCANNED_ERROR_CHARS) + "/jpeg",
+            {"image"},
+            False,
+            id="cut-before-slash",
+        ),
+        pytest.param(
+            "does not support image/".rjust(webp_stage.MAX_SCANNED_ERROR_CHARS) + "jpeg",
+            {"image"},
+            False,
+            id="cut-after-slash",
+        ),
+        pytest.param(
+            "does not support application/pdf".rjust(webp_stage.MAX_SCANNED_ERROR_CHARS) + " and audio",
+            {"file", "audio"},
+            False,
+            id="list-member-after-cutoff",
+        ),
     ],
 )
-async def test_mime_subtype_retries_only_named_kind_without_learning(error: str, removed: str) -> None:
+async def test_mime_subtype_retries_only_named_kinds_and_learns_only_whole_kinds(
+    error: str,
+    removed: set[str],
+    learn_audio: bool,
+) -> None:
     inner = _ScriptedProvider([[_rejection(message=error)], [_turn()], [_turn()]])
     provider = _fallback_stage(inner)
     original = _user(
@@ -960,10 +987,12 @@ async def test_mime_subtype_retries_only_named_kind_without_learning(error: str,
 
     first, retry, subsequent = inner.requests
     assert first.messages == [original]
-    assert retry.messages[0].images == (None if removed == "image" else original.images)
-    assert retry.messages[0].audio == (None if removed == "audio" else original.audio)
-    assert retry.messages[0].files == (None if removed == "file" else original.files)
-    assert subsequent.messages == [new]
+    assert retry.messages[0].images == (None if "image" in removed else original.images)
+    assert retry.messages[0].audio == (None if "audio" in removed else original.audio)
+    assert retry.messages[0].files == (None if "file" in removed else original.files)
+    assert subsequent.messages[0].images == new.images
+    assert subsequent.messages[0].audio == (None if learn_audio else new.audio)
+    assert subsequent.messages[0].files == new.files
 
 
 @pytest.mark.asyncio
