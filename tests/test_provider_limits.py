@@ -471,6 +471,20 @@ def test_codex_partial_packet_preserves_omitted_window_and_its_timestamp() -> No
     assert reading.windows == (secondary, limit_store.build_codex_window("primary", 1440, 45, None))
 
 
+def test_codex_secondary_only_sentinel_preserves_primary() -> None:
+    """An absent secondary clears its own slot without refreshing the omitted primary."""
+    primary = limit_store.build_codex_window("primary", 300, 10, None)
+    secondary = limit_store.build_codex_window("secondary", 10080, 20, None)
+    limit_store.record_codex_windows("managed", [primary, secondary], plan="ChatGPT Pro", now=FIXED_NOW)
+    later = FIXED_NOW + timedelta(minutes=1)
+    limit_store.record_codex_headers("managed", {"x-codex-secondary-window-minutes": "0"}, now=later)
+    reading = limit_store.get_passive_windows("codex", "managed")
+    assert reading is not None
+    assert reading.windows == (primary,)
+    assert reading.observed_at == FIXED_NOW
+    assert reading.plan == "ChatGPT Pro"
+
+
 def test_claude_reading_age_is_the_oldest_merged_bucket() -> None:
     """A newer update to one window does not make all the other cached windows fresh."""
     later = FIXED_NOW + timedelta(minutes=1)
@@ -2896,6 +2910,47 @@ async def test_manual_refresh_updates_reopened_panel(tmp_path: Path, monkeypatch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("signed_in", [False, True], ids=["unauthorized", "plan-only"])
+async def test_manual_refresh_without_windows_clears_old_quota(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    signed_in: bool,
+) -> None:
+    """Neither passive nor last-good windows can resurrect quota after an authoritative refresh."""
+    config, paths, _ = _panel_setup(tmp_path, monkeypatch)
+    [spec] = discover_accounts(config, paths)
+    reset = limit_store.format_utc_iso(FIXED_NOW + timedelta(hours=1))
+    passive = limit_store.build_codex_window("primary", 300, 20, reset)
+    limit_store.record_codex_windows(spec.scope_key, [passive], now=FIXED_NOW)
+    reason = None if signed_in else "not_signed_in"
+    plan = "ChatGPT Pro" if signed_in else None
+    refresh = provider_probes.ProbeResult(succeeded=signed_in, plan=plan, unavailable_reason=reason)
+    probe = AsyncMock(side_effect=[refresh, provider_probes.ProbeResult(unavailable_reason="probe_failed")])
+    monkeypatch.setattr(provider_limits, "probe_codex", probe)
+    seconds = [0.0]
+    monkeypatch.setattr(provider_limits, "_monotonic", lambda: seconds[0])
+
+    async def snapshot(*, refresh: bool = False) -> ProviderUsageSnapshot:
+        now = FIXED_NOW + timedelta(seconds=seconds[0])
+        return await get_provider_usage_snapshot(config=config, runtime_paths=paths, now=now, force_refresh=refresh)
+
+    assert (await snapshot()).accounts[0].windows == (passive,)
+    probe.assert_not_awaited()
+    seconds[0] += 1
+    [refreshed] = (await snapshot(refresh=True)).accounts
+    assert refreshed.windows == ()
+    assert refreshed.unavailable_reason == reason
+    assert refreshed.plan == plan
+
+    seconds[0] += 61
+    [reopened] = (await snapshot()).accounts
+    assert reopened.windows == ()
+    assert reopened.unavailable_reason == (None if signed_in else "probe_failed")
+    assert reopened.plan == plan
+    assert probe.await_count == 2
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("signed_out", [False, True])
 async def test_dashboard_checks_managed_login_again_after_discovery(
     tmp_path: Path,
@@ -2952,7 +3007,9 @@ async def test_refresh_does_not_join_inflight_passive_snapshot(tmp_path: Path, m
         return await original(account, now, config, paths, force_refresh=force_refresh)
 
     monkeypatch.setattr(provider_limits, "_probe_account", wait_for_passive)
-    probe = AsyncMock(return_value=provider_probes.ProbeResult(plan="Active plan", succeeded=True))
+    reset = limit_store.format_utc_iso(FIXED_NOW + timedelta(minutes=1))
+    window = limit_store.build_codex_window("primary", 300, 60, reset)
+    probe = AsyncMock(return_value=provider_probes.ProbeResult(windows=(window,), plan="Active plan", succeeded=True))
     monkeypatch.setattr(provider_limits, "probe_codex", probe)
     passive = asyncio.create_task(get_provider_usage_snapshot(config=config, runtime_paths=paths, now=FIXED_NOW))
     try:
@@ -2965,5 +3022,5 @@ async def test_refresh_does_not_join_inflight_passive_snapshot(tmp_path: Path, m
     finally:
         release.set()
         ordinary = await passive
-    assert ordinary.accounts[0].windows[0].used_percent == 20
+    assert ordinary.accounts[0].windows == (window,)
     probe.assert_awaited_once()

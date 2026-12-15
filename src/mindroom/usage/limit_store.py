@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
+    from collections.abc import Set as AbstractSet
 
 __all__ = [
     "PassiveLimitReading",
@@ -203,15 +204,21 @@ def _record_codex(
     *,
     observed_at: datetime,
     plan: str | None = None,
-    partial: bool = False,
+    replace_slots: AbstractSet[str] | None = None,
 ) -> None:
     key = ("codex", scope_key)
     with _LOCK:
         previous, previous_plan = _STORE.get(key, ({}, None))
-        slots = {w._codex_slot for w in windows}
-        readings = {wid: row for wid, row in previous.items() if row[0]._codex_slot not in slots} if partial else {}
+        readings = (
+            {wid: row for wid, row in previous.items() if row[0]._codex_slot not in replace_slots}
+            if replace_slots is not None
+            else {}
+        )
         readings.update({w.id: (w, observed_at) for w in windows})
-        _store(key, readings, plan if plan is not None else previous_plan)
+        if readings:
+            _store(key, readings, plan if plan is not None else previous_plan)
+        else:
+            _STORE.pop(key, None)
 
 
 def _merge(provider: str, scope_key: str, window: PassiveWindow, *, observed_at: datetime) -> None:
@@ -241,17 +248,13 @@ def record_codex_headers(scope_key: str, headers: Mapping[str, object], *, now: 
     lowered = {k.lower(): v for k, v in headers.items() if isinstance(k, str)}
     observed_at = _utc(now)
     parsed: list[PassiveWindow] = []
-    present = 0
-    absent = False
+    replace_slots: set[str] = set()
     for slot in ("primary", "secondary"):
         prefix = f"x-codex-{slot}-"
-        if not any(k.startswith(prefix) for k in lowered):
-            continue
-        present += 1
         duration = None
         if (key := prefix + "window-minutes") in lowered:
             if (mins := finite_float(lowered[key])) is None or mins <= 0:
-                absent = True
+                replace_slots.add(slot)
                 continue
             duration = round(mins)
         if (used := finite_float(lowered.get(prefix + "used-percent"))) is None:
@@ -260,10 +263,11 @@ def record_codex_headers(scope_key: str, headers: Mapping[str, object], *, now: 
         if resets_at is None and (after := finite_float(lowered.get(prefix + "reset-after-seconds"))) and after > 0:
             with suppress(OverflowError):
                 resets_at = format_utc_iso(observed_at + timedelta(seconds=after))
+        replace_slots.add(slot)
         parsed.append(build_codex_window(slot, duration, used, resets_at))
-    if present:
+    if replace_slots:
         plan = format_codex_plan(lowered.get("x-codex-plan-type"))
-        _record_codex(scope_key, parsed, observed_at=observed_at, plan=plan, partial=present == 1 and not absent)
+        _record_codex(scope_key, parsed, observed_at=observed_at, plan=plan, replace_slots=replace_slots)
 
 
 def record_claude_rate_limit(

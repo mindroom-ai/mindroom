@@ -228,6 +228,8 @@ def _build_account(
         if spec.probe_kind == "codex" and not spec.managed_credentials and probe.unavailable_reason == "not_signed_in":
             chosen = _passive_as_probe(spec)
             stale = chosen is not None
+        if chosen is None and record_last_good:
+            _LAST_GOOD.pop(last_good_key, None)
     else:
         candidates = [c for c in (_LAST_GOOD.get(last_good_key), _passive_as_probe(spec)) if c is not None]
         if candidates:
@@ -307,8 +309,10 @@ async def _probe_codex_account(
             return passive
         return ProbeResult(unavailable_reason="not_signed_in")
     result = await probe_codex(account.target, now, credentials_manager=manager, expected_scope=account.scope_key)
-    if result.succeeded and result.windows:
+    if result.succeeded:
         record_codex_windows(account.scope_key, result.windows, plan=result.plan, now=result.observed_at or now)
+    elif result.unavailable_reason == "not_signed_in":
+        record_codex_windows(account.scope_key, (), now=now)
     return result
 
 
