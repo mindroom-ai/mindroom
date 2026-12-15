@@ -19,7 +19,7 @@ from mindroom.mcp.registry import (
     mcp_tool_name,
     with_catalog_function_names,
 )
-from mindroom.mcp.toolkit import bind_mcp_server_manager
+from mindroom.mcp.toolkit import MindRoomMCPToolkit, bind_mcp_server_manager
 from mindroom.mcp.types import MCPDiscoveredTool, MCPServerCatalog, MCPServerState
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.declarations import SetupType, ToolManagedInitArg, ToolStatus
@@ -370,7 +370,10 @@ def test_mcp_tool_registry_returns_empty_toolkit_without_bound_manager(tmp_path:
     assert toolkit.instructions is None
 
 
-def test_registry_built_toolkit_does_not_trust_remote_instructions(tmp_path: Path) -> None:
+def test_registry_built_toolkit_does_not_trust_remote_instructions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Remote guidance must not become trusted prompt instructions or a registry summary."""
     runtime_paths = _runtime_paths(tmp_path)
     config = _config(tmp_path)
@@ -393,7 +396,11 @@ def test_registry_built_toolkit_does_not_trust_remote_instructions(tmp_path: Pat
     assert toolkit.instructions is None
     assert with_catalog_function_names(registry.entries)["mcp_demo"].description == "Tools provided by this MCP server"
 
+    def fail_if_constructed(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("MCP name preview must not construct a toolkit")
+
     # A deferred CLI or workflow lookup can use the published name without building a toolkit.
+    monkeypatch.setattr(MindRoomMCPToolkit, "__init__", fail_if_constructed)
     tools = resolve_agent_tools(config, "code", registry)
     (entry,) = (item for item in tools.candidates() if item.name == "mcp_demo")
     assert tools.functions_for(entry, runtime_paths, None)[0] is None
