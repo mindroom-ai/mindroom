@@ -983,7 +983,9 @@ async def test_creation_reuses_a_settled_migrated_slot_only_after_source_cleanup
         room=client.rooms[ROOM_ID],
     )
     monkeypatch.setattr(
-        ToolRuntimeContext, "responder_candidates_for_current_room", AsyncMock(return_value=["general"])
+        ToolRuntimeContext,
+        "responder_candidates_for_current_room",
+        AsyncMock(return_value=["general"]),
     )
     read = client.room_get_state_event.side_effect
 
