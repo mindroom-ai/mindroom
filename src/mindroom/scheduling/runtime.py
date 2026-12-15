@@ -31,7 +31,7 @@ from mindroom.runtime_shutdown import SYNC_SHUTDOWN_PREPARATION_TIMEOUT_SECONDS
 from mindroom.scheduling import executor as scheduling_executor
 from mindroom.scheduling.errors import ScheduledTaskStateReadError, ScheduledTaskStorageError, SchedulingError
 from mindroom.scheduling.legacy_upgrade import defer_upgrades, pending_legacy_events, recover_room
-from mindroom.scheduling.ownership import ROOM_AUTH_STATE, room_from_state
+from mindroom.scheduling.ownership import room_from_state
 from mindroom.scheduling.recurring_schedule import (
     RecurringCheckpointUnavailableError,
     complete_recurring_occurrence,
@@ -151,7 +151,7 @@ class ScheduledTaskRuntime:
         response = await read_filtered_room_state(
             client,
             room_id,
-            (*ROOM_AUTH_STATE, *SCHEDULED_TASK_EVENT_TYPES),
+            ("m.room.create", "m.room.member", "m.room.power_levels", "m.room.encryption", *SCHEDULED_TASK_EVENT_TYPES),
         )
         if not isinstance(response, nio.RoomGetStateResponse) or response.room_id != room_id:
             logger.warning("scheduled_task_room_state_unread", room_id=room_id, error=str(response))

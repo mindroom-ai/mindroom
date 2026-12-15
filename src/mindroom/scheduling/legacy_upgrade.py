@@ -7,13 +7,10 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING
 
-import nio
-
 from mindroom.entity_resolution import entity_identity_registry, owner_matrix_id, persisted_bot_user_ids
 from mindroom.logging_config import get_logger
 from mindroom.matrix.mentions import parse_mentions_in_text
 from mindroom.matrix_content_keys import SCHEDULED_SLOT_EVENT_TYPE, SCHEDULED_TASK_EVENT_TYPE
-from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.scheduling.errors import (
     ScheduledTaskStateReadError,
     ScheduledTaskStateRefusedError,
@@ -21,7 +18,6 @@ from mindroom.scheduling.errors import (
     SchedulingError,
 )
 from mindroom.scheduling.executor import scheduled_trigger_message_type
-from mindroom.scheduling.ownership import ROOM_AUTH_STATE, room_from_state
 from mindroom.scheduling.slots import migrated_slot_id, schedule_address
 from mindroom.scheduling.tasks import (
     decode_legacy_pending,
@@ -34,6 +30,8 @@ from mindroom.scheduling.tasks import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+
+    import nio
 
     from mindroom.bot import AgentBot
     from mindroom.scheduling.runtime import ScheduledTaskRuntime
@@ -65,82 +63,50 @@ def pending_legacy_events(
     ]
 
 
-type _Sources = list[dict[str, object]]
-_nominator: ContextVar[Callable[[ScheduledTaskRuntime, AgentBot, str, _Sources], bool] | None] = ContextVar(
-    "legacy_schedule_setup_nominator",
+_nominate: ContextVar[Callable[[ScheduledTaskRuntime, AgentBot, nio.MatrixRoom], bool] | None] = ContextVar(
+    "legacy_schedule_nomination",
     default=None,
 )
 
 
 @contextmanager
 def defer_upgrades(runtime: ScheduledTaskRuntime) -> Iterator[None]:
-    """Collect positive nominations during setup; after success, let the observing bots finish them."""
-    pending: dict[str, dict[AgentBot, _Sources]] | None = {}
+    """Hand off only rooms known to have pending legacy state, once per setup pass."""
+    pending: dict[str, tuple[bool, AgentBot]] | None = {}
 
-    def nominate(candidate_runtime: ScheduledTaskRuntime, bot: AgentBot, room_id: str, sources: _Sources) -> bool:
-        if pending is None or candidate_runtime is not runtime:
+    def nominate(candidate_runtime: ScheduledTaskRuntime, bot: AgentBot, room: nio.MatrixRoom) -> bool:
+        if pending is None or candidate_runtime is not runtime or bot.client is None:
             return False
-        pending.setdefault(room_id, {}).setdefault(bot, []).extend(sources)
+        user_id = bot.client.user_id
+        can_write = _joined(room, user_id) and room.power_levels.can_user_send_state(user_id, SCHEDULED_SLOT_EVENT_TYPE)
+        existing = pending.get(room.room_id)
+        if existing is None or (can_write and not existing[0]):
+            pending[room.room_id] = can_write, bot
         return True
 
-    token = _nominator.set(nominate)
+    token = _nominate.set(nominate)
     try:
         yield
     finally:
-        rooms, pending = pending, None  # A listed-room child task can outlive its inherited scope.
-        _nominator.reset(token)
-    for room_id, observers in (rooms or {}).items():
-        bot = next(iter(observers))
-        bot.create_owned_task(
-            _finish_setup_room(runtime, room_id, observers),
-            name=f"legacy_schedule_upgrade:{room_id}",
-        )
+        rooms, pending = pending, None  # A child task can outlive its inherited scope.
+        _nominate.reset(token)
+    for room_id, (_, bot) in (rooms or {}).items():
+        bot.create_owned_task(_restore_after_setup(runtime, bot, room_id), name=f"legacy_schedule_upgrade:{room_id}")
 
 
-async def _finish_setup_room(
-    runtime: ScheduledTaskRuntime,
-    room_id: str,
-    observers: dict[AgentBot, _Sources],
-) -> None:
-    try:
-        for bot in observers:
-            if (client := bot.client) is None:
-                continue
-            response = await read_filtered_room_state(client, room_id, ROOM_AUTH_STATE)
-            if not isinstance(response, nio.RoomGetStateResponse) or response.room_id != room_id:
-                continue
-            room = room_from_state(room_id, client.user_id, response.events)
-            if not _joined(room, client.user_id):
-                continue
-            # A capable observer can write even if the steward's sync/cache is not ready.
-            writer = next(
-                (
-                    peer
-                    for peer in observers
-                    if peer.client is not None
-                    and _joined(room, peer.client.user_id)
-                    and room.power_levels.can_user_send_state(peer.client.user_id, SCHEDULED_SLOT_EVENT_TYPE)
-                ),
-                bot,
-            )
-            sources = {event["state_key"]: event for events in observers.values() for event in events}
-            await recover_room(runtime, writer, room, list(sources.values()))
-            return
-    except Exception:
-        logger.warning("scheduled_task_upgrade_room_unread", room_id=room_id, exc_info=True)
-    else:
-        logger.warning("scheduled_task_upgrade_room_unread", room_id=room_id)
+async def _restore_after_setup(runtime: ScheduledTaskRuntime, bot: AgentBot, room_id: str) -> None:
+    # A nomination proves presence of pending state, not authority. Reuse the normal fresh read and checks.
+    await runtime.restore_room(bot, room_id)
 
 
 async def recover_room(
     runtime: ScheduledTaskRuntime,
     bot: AgentBot,
     room: nio.MatrixRoom,
-    sources: _Sources,
+    sources: list[dict[str, object]],
 ) -> int:
     """Defer only the legacy part of a setup restore; other joins can convert immediately."""
-    nominate = _nominator.get()
-    if nominate is not None and nominate(runtime, bot, room.room_id, sources):
+    if (nominate := _nominate.get()) is not None and nominate(runtime, bot, room):
         return 0
     client = bot.client
     if client is None:

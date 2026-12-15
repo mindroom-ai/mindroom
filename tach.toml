@@ -10091,10 +10091,8 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.matrix.mentions",
     "mindroom.matrix_content_keys",
-    "mindroom.matrix_filtered_state",
     "mindroom.scheduling.errors",
     "mindroom.scheduling.executor",
-    "mindroom.scheduling.ownership",
     "mindroom.scheduling.slots",
     "mindroom.scheduling.tasks",
 ]
@@ -10149,7 +10147,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.scheduling.ownership"
 depends_on = []
-visibility = ["mindroom.scheduling.legacy_upgrade", "mindroom.scheduling.runtime"]
+visibility = ["mindroom.scheduling.runtime"]
 
 [[modules]]
 path = "mindroom.scheduling.executor"
