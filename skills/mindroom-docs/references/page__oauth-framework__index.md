@@ -180,7 +180,11 @@ These rules apply to built-in providers and to providers that plugins register (
 ### Troubleshooting OAuth Connections
 
 - **`<Provider> needs its OAuth client saved in the MindRoom dashboard before it can connect`**: the provider has no OAuth app client yet; save one with **Configure client** on its integration in the dashboard **Tools** tab, or seed its client config service.
-- **Credentials cannot be read**: when a stored token exists but cannot be read, `/status` returns `reset_required: true`, and tools tell the requester that the credentials "cannot be read" and to reset the connection from the dashboard (the **Tools** tab), then reconnect.
+- **Credentials cannot be read**: when a stored token exists but cannot be read, `/status` returns `reset_required: true`.
+  If you can manage the affected personal or shared connection in the [Connections portal](https://docs.mindroom.chat/connections-portal/), choose **Reset connection** there.
+  If eligible, you can also use a [reset link from the agent](#oauth_connections).
+  If authorized to manage the connection in the dashboard, you can reset it in **Tools**, including for installation-level connections.
+  After resetting, reconnect and retry the request.
 - **Provider token endpoint changed**: MindRoom sends refresh tokens only to the token endpoint recorded when the account was connected.
   If the provider now resolves a different endpoint, MindRoom deletes the stored credential and the user must reconnect; the log shows `oauth_credentials_refresh_failed` with `reason="token_endpoint_changed"` and both endpoint origins.
 - **Connections stored as `<credential_service>_credentials.json`**: these older token files are not read; reconnect the account.
@@ -192,8 +196,9 @@ Tools labeled `SetupType.OAUTH` without an `auth_provider` use their own setup i
 When `config_manager` creates or updates an agent with one of these tools, it returns a connect URL scoped to that agent and the current requester when available.
 Present that URL directly instead of asking the configuring agent to call the new tool, because newly configured tools may not be available in the current run.
 When the current agent already has a MindRoom-managed provider tool, call a safe status, read, or list operation to check its connection; for an OAuth MCP server, use its `*_connection_status` or `*_list_tools` operation.
-A disconnected tool returns an `OAuthConnectionRequired` result with `oauth_connection_required: true`, a scoped `connect_url` when available, and `requires_host_browser: true` when the URL uses a loopback host.
-Present `connect_url` directly instead of sending the user to the dashboard; use the dashboard only when no `connect_url` is available.
+A tool that needs an OAuth connection returns `oauth_connection_required: true`, a scoped `connect_url` when available, and `requires_host_browser: true` when the URL uses a loopback host.
+When `reset_required: true`, relay the recovery instructions in the result's `error` instead of sending the user to the dashboard just because there is no `connect_url`.
+Otherwise, present `connect_url` directly or use the dashboard as the manual fallback if no link is available.
 When `requires_host_browser` is true, explain that the loopback URL (`localhost`, `127.0.0.1`, or `::1`) must be opened in a browser on the computer where MindRoom is running, not on a phone or another computer.
 After the user connects, have the target agent retry the safe operation or the original request.
 
@@ -222,9 +227,11 @@ agents:
 | Connection type | Who confirms the reset | What the reset affects |
 | --- | --- | --- |
 | Shared (`shared`) | An administrator or configured credential manager can request the link. Anyone with the complete link can confirm it once before it expires. | Everyone using this agent |
-| Personal (`user`) | The same MindRoom user who requested the link, signed in to the dashboard | That user's connection across agents |
-| Personal for one agent (`user_agent`) | The same MindRoom user who requested the link, signed in to the dashboard | That user's connection for this agent only |
+| Personal (`user`) | The same MindRoom user who requested the link, signed in as described below | That user's connection across agents |
+| Personal for one agent (`user_agent`) | The same MindRoom user who requested the link, signed in as described below | That user's connection for this agent only |
 
+For either personal scope, sign in through the dashboard, trusted upstream auth, or a Connections session.
+For example, opening the link from [MindRoom Chat on the web](https://docs.mindroom.chat/connections-portal/#open-it-from-mindroom-chat) can start a Connections session as that requester.
 Requesting a personal reset link needs the same authority as connecting that account (see [Who Can Connect An Account](#who-can-connect-an-account)), and on a private agent every connection is personal.
 Some providers always use personal connections, regardless of the agent's scope.
 Keep a shared reset link private, because confirming it disconnects the service for everyone using that agent until someone reconnects.

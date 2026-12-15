@@ -1201,7 +1201,12 @@ async def test_generate_response_skips_signal_for_non_human_prompt_ingress(
 
 
 @pytest.mark.asyncio
-async def test_replay_of_a_message_a_restart_cut_short_is_not_a_newer_message(tmp_path: Path) -> None:
+@pytest.mark.parametrize("released", [False, True], ids=["lost-owner", "released-before-takeover"])
+async def test_replay_of_a_message_a_restart_cut_short_is_not_a_newer_message(
+    tmp_path: Path,
+    *,
+    released: bool,
+) -> None:
     """A restart replays the message whose reply it cut short; the turn that holds its thread meanwhile is not told."""
     bot = _bot(tmp_path)
     runner = unwrap_extracted_collaborator(bot._response_runner)
@@ -1240,10 +1245,16 @@ async def test_replay_of_a_message_a_restart_cut_short_is_not_a_newer_message(tm
         ),
     )
     assert claimed.transition.reply is not None
+    if released:
+        await principal.replies.decide(
+            reply_id="reply-1",
+            span_id="span-1",
+            decide=lambda reply, span: rl.release(reply, span, now_ns=11),
+        )
     await bot._take_over_replies()
     # A second takeover before replay reclaims the reply, as a retried start does, still knows it continues.
     await bot._take_over_replies()
-    assert lifecycle.continued_sources == frozenset({"$replayed"})
+    assert lifecycle.continued_replies == {"$replayed": target.lifecycle_key}
 
     lifecycle_lock = lifecycle._conversation_for(target).lock
     queued_signal = lifecycle._conversation_for(target)

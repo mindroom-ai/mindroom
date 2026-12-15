@@ -45,7 +45,7 @@ from mindroom.history.runtime import compaction_failure_reason, run_scope_compac
 from mindroom.history.storage import new_scope_session, read_fold_basis, read_scope_state
 from mindroom.history.summarizer import load_summarizer, summarize_runs
 from mindroom.history.summary_call import SummaryBudgetExceededError
-from mindroom.history.summary_fork import SummaryFork, holds_fold_basis, remember_fork_frame, warm_frame_key
+from mindroom.history.summary_fork import SummaryFork, holds_fold_basis
 from mindroom.history.summary_message import (
     compaction_summary_message,
     compaction_summary_text,
@@ -61,6 +61,7 @@ from mindroom.history.tool_pruning import (
 )
 from mindroom.history.types import MID_TURN_COMPACTION_QUEUED_TEXT, owner_scope
 from mindroom.history.unread_tool_results import UnreadToolResults, tool_results_handoff, without_handoff
+from mindroom.history.warm_frames import remember_fork_frame, warm_frame_key
 from mindroom.hooks.types import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE
 from mindroom.llm.messages import (
     is_consumable_runtime_event,

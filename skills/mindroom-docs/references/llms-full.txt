@@ -5990,7 +5990,8 @@ This page lists every command and covers `/help`, `/hi`, `/config`, and conversa
 | `/config <operation>` | View and modify configuration (disabled by default, platform administrators only) | [`/config`](#config) |
 | `/reload-plugins` | Force-reload all configured plugins (platform administrators only) | [Plugins](https://docs.mindroom.chat/plugins/#reload-plugins) |
 
-In MindRoom Chat for macOS, bare `/desktop` opens the access sheet instead of reporting status, just like the **Give Mac Access** button (shown as **Mac Access** once connected). Subcommands such as `/desktop status` still go to the agent.
+In MindRoom Chat for Mac on Apple silicon, bare `/desktop` opens the access sheet instead of reporting status, just like the **Give Mac Access** button (shown as **Mac Access** once connected).
+Subcommands such as `/desktop status` still go to the agent.
 
 Command names are case-insensitive.
 Other messages starting with `!` (apart from `!goal`) get ``❌ Unknown command. Try `/help` (or `!help`) for available commands.``
@@ -7373,12 +7374,14 @@ Other people in the room who use MindRoom Chat on the agent's homeserver see the
 ### Find a canvas again
 
 A canvas the user comes back to, such as a landing page an agent keeps current or a checklist used every day, does not have to be found in its thread again.
-Where canvases are on, Chat's sidebar gets a **Canvases** button once the user has a canvas; it lists the canvases agents made for the user: pinned ones first, then the most recently updated, with the thread each was shown in (by its summary, as the sidebar names it), the room, the agent, and when each was updated and created.
+The **Canvases** sidebar button is off by default; where canvases are enabled, turn on **Show Canvases in the sidebar** under **Settings → Sidebar → MindRoom**.
+The setting follows the user across devices, and the button appears once Chat has a canvas to list, either one received on this device or a pinned one.
+When the button is hidden and Chat has a canvas to list, choose **Canvases** from the **Home** (⋮) menu instead.
+The list shows pinned canvases first, then the most recently updated, with each canvas's thread, room, agent, and update and creation times.
 Choosing a title opens the canvas at its latest version, filling the conversation's column; choosing the thread or the room opens that conversation.
 
 Pins are kept in the user's Matrix account data (`io.mindroom.pinned_canvases`, room and event IDs only), so they show on every device.
 The rest of the list holds the canvases this browser has received, so a new device starts with recent canvases and older ones appear once their thread is opened.
-Users who don't want the button turn off **Show Canvases in the sidebar** under Settings → General → Interface; the choice follows them to every device.
 For a page the user returns to, update the same canvas with `canvas_event_id` rather than showing a new one, so its row and pin keep pointing at it.
 
 ## Answering a canvas
@@ -7612,7 +7615,7 @@ Output paths ending in `.`, `..`, or an empty name are rejected, as are symlinke
 
 # Workspace Files
 
-A chat client such as MindRoom Chat can browse and edit the files of an agent's workspace, the folder its file, coding, and shell tools work in, and follow changes to them live.
+The Workspace Files API lets compatible clients browse and edit the files in an agent's workspace, the folder its file, coding, and shell tools work in, and follow changes live.
 
 ## Who may open and change a workspace
 
@@ -7915,11 +7918,10 @@ A user who may not add still sees **+**.
 Their emoji goes to their own Personal Pack, and the form says so.
 To change the rule later, set **Manage Emojis & Stickers** in the room's permissions; for a room MindRoom maintains, set `server_emoji.moderators_only` instead.
 
-In MindRoom Chat, the **Server Emoji** section of **Settings → Emojis & Stickers** lists the server's packs.
+In MindRoom Chat, **Settings → Chats → Server Emoji** lists the server's packs once Chat has joined the server's current emoji room.
 Opening a pack shows its emoji.
 Users who may change the pack can rename or delete them there.
 Users who may change power levels also get a **Permissions** button that opens the room's permissions.
-Simple Mode (**Settings → General → Interface**) hides the Emojis & Stickers page, so turn it off to manage the packs.
 
 ## Moderate the room
 
@@ -7950,7 +7952,7 @@ MindRoom Chat also mutes the room when it joins it, so a mention hidden in a pac
   Only MindRoom Chat hides the room, so other clients logged in to the same account list it like any other room.
 - Other Matrix clients do not join the room or add to its packs by themselves.
 - Custom emoji a user picks appear under Recent, in the `:` autocomplete list and in the quick reactions, ranked by use like Unicode emoji.
-- The shrinking, the GIF limit and the taken-name check apply to **Add custom emoji** in the emoji board; the pack editor under **Settings → Emojis & Stickers**, which also serves sticker packs, uploads images as they are and numbers duplicate names.
+- The shrinking, the GIF limit and the taken-name check apply to **Add custom emoji** in the emoji board; the pack editor under **Settings → Chats**, which also serves sticker packs, uploads images as they are and numbers duplicate names.
 - Emoji show no "added by", and existing personal emoji do not move to the server, so add them again to share them.
 
 # Usage Tracking
@@ -12019,10 +12021,13 @@ To drive the user's signed-in browser, also enable the [`browser`](https://docs.
 
 ## 2. Pair the Computer
 
-**In MindRoom Chat for macOS**, click the **Give Mac Access** button (shown as **Mac Access** once connected) in the room header, or send `/desktop` with no subcommand.
+**In MindRoom Chat for Mac on Apple silicon**, click the **Give Mac Access** button (shown as **Mac Access** once connected) in the room header, or send `/desktop` with no subcommand.
 Follow the prompts in the access sheet; there is no setup command or pairing code to copy.
 
-**In a browser or another client**, or if you prefer the terminal, use the manual pairing flow:
+**In web Chat**, **Give Mac Access** can send a pairing request to a registered Mac signed in to the same Matrix account.
+Confirm the six-digit code and choose access on the Mac, not in the browser.
+
+If web Chat cannot relay to your Mac, you use another client, or you prefer the terminal, use the manual pairing flow:
 
 1. In a private Matrix room containing only you and one Desktop-enabled agent, plus the owner account if it is in the room, send `!desktop setup`.
    The reply contains a `mindroom desktop setup` command with a short-lived pairing code.
@@ -14002,7 +14007,8 @@ Use it to pick a tool, configure it, and understand why a URL was refused.
 | [`browserbase`](#browserbase) | Hosted remote browser sessions for navigation, screenshots, and page reads | `BROWSERBASE_API_KEY` and `BROWSERBASE_PROJECT_ID` |
 | [`browser`](#browser) | Multi-step automation of MindRoom's browser or the user's own signed-in browser | None |
 
-Each credential can be stored as the tool's `api_key` (or `apify_api_token`, `username`, and `password`) through the dashboard or credential store, or supplied as the environment variable shown.
+Use the environment variables shown, or save credentials in the dashboard or credential store for tools that expose credential fields such as `api_key`.
+Spider has no dashboard credential field and requires `SPIDER_API_KEY` in the process environment.
 Keep password fields out of inline YAML.
 `crawl4ai`, `agentql`, `browserbase`, and `browser` need a working Playwright browser runtime.
 For a visible, persistent browser that the user can watch or control in MindRoom Chat, see [Worker Computer](https://docs.mindroom.chat/tools/worker-computer/) and [Agent Chat UI Actions](https://docs.mindroom.chat/tools/chat-ui/).
@@ -19889,7 +19895,11 @@ These rules apply to built-in providers and to providers that plugins register (
 ### Troubleshooting OAuth Connections
 
 - **`<Provider> needs its OAuth client saved in the MindRoom dashboard before it can connect`**: the provider has no OAuth app client yet; save one with **Configure client** on its integration in the dashboard **Tools** tab, or seed its client config service.
-- **Credentials cannot be read**: when a stored token exists but cannot be read, `/status` returns `reset_required: true`, and tools tell the requester that the credentials "cannot be read" and to reset the connection from the dashboard (the **Tools** tab), then reconnect.
+- **Credentials cannot be read**: when a stored token exists but cannot be read, `/status` returns `reset_required: true`.
+  If you can manage the affected personal or shared connection in the [Connections portal](https://docs.mindroom.chat/connections-portal/), choose **Reset connection** there.
+  If eligible, you can also use a [reset link from the agent](#oauth_connections).
+  If authorized to manage the connection in the dashboard, you can reset it in **Tools**, including for installation-level connections.
+  After resetting, reconnect and retry the request.
 - **Provider token endpoint changed**: MindRoom sends refresh tokens only to the token endpoint recorded when the account was connected.
   If the provider now resolves a different endpoint, MindRoom deletes the stored credential and the user must reconnect; the log shows `oauth_credentials_refresh_failed` with `reason="token_endpoint_changed"` and both endpoint origins.
 - **Connections stored as `<credential_service>_credentials.json`**: these older token files are not read; reconnect the account.
@@ -19901,8 +19911,9 @@ Tools labeled `SetupType.OAUTH` without an `auth_provider` use their own setup i
 When `config_manager` creates or updates an agent with one of these tools, it returns a connect URL scoped to that agent and the current requester when available.
 Present that URL directly instead of asking the configuring agent to call the new tool, because newly configured tools may not be available in the current run.
 When the current agent already has a MindRoom-managed provider tool, call a safe status, read, or list operation to check its connection; for an OAuth MCP server, use its `*_connection_status` or `*_list_tools` operation.
-A disconnected tool returns an `OAuthConnectionRequired` result with `oauth_connection_required: true`, a scoped `connect_url` when available, and `requires_host_browser: true` when the URL uses a loopback host.
-Present `connect_url` directly instead of sending the user to the dashboard; use the dashboard only when no `connect_url` is available.
+A tool that needs an OAuth connection returns `oauth_connection_required: true`, a scoped `connect_url` when available, and `requires_host_browser: true` when the URL uses a loopback host.
+When `reset_required: true`, relay the recovery instructions in the result's `error` instead of sending the user to the dashboard just because there is no `connect_url`.
+Otherwise, present `connect_url` directly or use the dashboard as the manual fallback if no link is available.
 When `requires_host_browser` is true, explain that the loopback URL (`localhost`, `127.0.0.1`, or `::1`) must be opened in a browser on the computer where MindRoom is running, not on a phone or another computer.
 After the user connects, have the target agent retry the safe operation or the original request.
 
@@ -19931,9 +19942,11 @@ agents:
 | Connection type | Who confirms the reset | What the reset affects |
 | --- | --- | --- |
 | Shared (`shared`) | An administrator or configured credential manager can request the link. Anyone with the complete link can confirm it once before it expires. | Everyone using this agent |
-| Personal (`user`) | The same MindRoom user who requested the link, signed in to the dashboard | That user's connection across agents |
-| Personal for one agent (`user_agent`) | The same MindRoom user who requested the link, signed in to the dashboard | That user's connection for this agent only |
+| Personal (`user`) | The same MindRoom user who requested the link, signed in as described below | That user's connection across agents |
+| Personal for one agent (`user_agent`) | The same MindRoom user who requested the link, signed in as described below | That user's connection for this agent only |
 
+For either personal scope, sign in through the dashboard, trusted upstream auth, or a Connections session.
+For example, opening the link from [MindRoom Chat on the web](https://docs.mindroom.chat/connections-portal/#open-it-from-mindroom-chat) can start a Connections session as that requester.
 Requesting a personal reset link needs the same authority as connecting that account (see [Who Can Connect An Account](#who-can-connect-an-account)), and on a private agent every connection is personal.
 Some providers always use personal connections, regardless of the agent's scope.
 Keep a shared reset link private, because confirming it disconnects the service for everyone using that agent until someone reconnects.
@@ -31791,7 +31804,10 @@ See the [Matrix Desktop Bridge](https://docs.mindroom.chat/tools/desktop/) guide
 
 ### desktop setup
 
-Log in when needed and claim the pairing from `!desktop setup`. Use **Computer access** in **MindRoom Chat** for GUI setup.
+Log in when needed and claim the pairing from `!desktop setup`.
+For GUI setup on an Apple silicon Mac, open the agent's room in **MindRoom Chat for Mac** and choose **Give Mac Access** or send `/desktop` with no subcommand.
+If **Give Mac Access** in web Chat lists a registered Mac signed in to the same Matrix account, send the pairing request there, then confirm the six-digit code and choose access on the Mac.
+Use the CLI pairing flow if web Chat cannot relay to your Mac, you use another client, or you prefer the terminal.
 For CLI-only setup, use `--allow-app` to save an app when pairing, or run `mindroom desktop run --allow-app APPLICATION_ID`
 to allow an app for one run. To save access before `mindroom desktop run`, use
 `mindroom desktop access --allow-folder PATH` for a read-only folder or `mindroom desktop access --shell` for shell requests.
@@ -31831,8 +31847,9 @@ to allow an app for one run. To save access before `mindroom desktop run`, use
 │                                logged-in account. Repeat as needed.                    │
 │ --allow-agent            TEXT  Agent name from the setup message; prompts if omitted.  │
 │                                Repeat as needed.                                       │
-│ --allow-app              TEXT  Save allowed app IDs for CLI runs. Use Computer access  │
-│                                in MindRoom Chat for GUI setup.                         │
+│ --allow-app              TEXT  Save allowed app IDs for CLI runs. For GUI setup, use   │
+│                                Give Mac Access or bare /desktop in MindRoom Chat for   │
+│                                Mac on Apple silicon.                                   │
 ╰────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Matrix connection ────────────────────────────────────────────────────────────────────╮
 │ --user-id                         TEXT  Expected Matrix user ID; required for password │
