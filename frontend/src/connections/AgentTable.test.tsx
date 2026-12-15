@@ -357,6 +357,27 @@ it("filters grants by service and toolkit without retargeting a managed action",
   ).not.toBeInTheDocument();
 });
 
+it("labels a server service account only after checking status", async () => {
+  renderTable({
+    agents: [{ ...office, services: [office.services[0]] }],
+    statuses: {
+      "/pilot/notes": {
+        ...officeStatuses["/pilot/notes"],
+        can_connect: false,
+        service_account: true,
+      },
+    },
+  });
+  fireEvent.click(await screen.findByRole("button", { name: "Expand Pilot" }));
+  expect(screen.getByText("Checking connection…")).toBeVisible();
+  expect(screen.queryByText("Personal account")).not.toBeInTheDocument();
+  expect(await screen.findByText("Server service account")).toBeVisible();
+  expect(screen.queryByText("Personal account")).not.toBeInTheDocument();
+  expect(
+    screen.getByRole("button", { name: "Connect Notes for Pilot" }),
+  ).toBeDisabled();
+});
+
 it.each(["agent", "service"])(
   "offers the same grouped sign-in before individual actions by %s",
   async (view) => {

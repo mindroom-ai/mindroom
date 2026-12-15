@@ -34,6 +34,9 @@ The standalone portal and protected report handoff keep their browser sessions.
 ## Browser return for Chat consent
 
 1. Single-provider, consent-group and Agent Keys starts resolve the target with their existing permission checks.
+   Chat sends `expected_providers` (the provider IDs shown for the group) on a consent-group start.
+   If that set differs from the server-selected members, the server returns 409 before issuing an OAuth challenge and directs the user to connect individually.
+   Omitting the field, including the standalone portal's `{}`, retains the existing server-selected behavior.
    In addition to `provider`, `auth_url`, `completion_origin` and `flow_id`, a bearer start returns a random `completion_secret` to the initiating dialog.
    Only its digest is retained in the opaque state.
    Neither the secret nor the bearer travels to the provider or the callback tab.

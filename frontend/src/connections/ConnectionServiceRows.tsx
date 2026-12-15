@@ -446,6 +446,7 @@ export function ConnectionServiceRows({
         agentLabel={agentLabel}
         byService={byService}
         service={service}
+        serviceAccount={loading ? undefined : status?.service_account}
         tools={tools}
         mcp={mcp}
         details={details}

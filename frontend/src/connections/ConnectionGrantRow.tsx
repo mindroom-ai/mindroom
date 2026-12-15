@@ -15,6 +15,7 @@ export function ConnectionGrantRow({
   agentLabel,
   byService,
   service,
+  serviceAccount,
   tools,
   mcp,
   details,
@@ -25,12 +26,20 @@ export function ConnectionGrantRow({
   agentLabel: string;
   byService: boolean;
   service: ConnectionService;
+  serviceAccount: boolean | undefined;
   tools: ConnectionTool[];
   mcp: McpSelectionState;
   details: ReactNode;
   actions: ReactNode;
   children: ReactNode;
 }) {
+  const accountKind = serviceAccount
+    ? "Server service account"
+    : service.is_shared
+      ? "Shared account"
+      : serviceAccount === false
+        ? "Personal account"
+        : null;
   return (
     <div className="grid min-w-0 grid-cols-2 gap-x-4 gap-y-2.5 border-t border-border/60 px-3 py-3 text-sm @md:px-4 @2xl:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)_minmax(0,1fr)] @2xl:items-start">
       <div className="col-span-full flex min-w-0 items-start gap-3 @2xl:col-span-1">
@@ -47,9 +56,9 @@ export function ConnectionGrantRow({
           <p className="font-medium">
             {byService ? agentLabel : service.display_name}
           </p>
-          <p className="text-xs text-muted-foreground">
-            {service.is_shared ? "Shared account" : "Personal account"}
-          </p>
+          {accountKind && (
+            <p className="text-xs text-muted-foreground">{accountKind}</p>
+          )}
           {tools.length > 0 && (
             <p className="text-xs text-muted-foreground">{`Tools: ${tools.map((tool) => tool.display_name).join(", ")}`}</p>
           )}

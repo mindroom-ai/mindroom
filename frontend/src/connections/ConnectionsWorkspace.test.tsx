@@ -560,38 +560,122 @@ it("keeps one scoped browser action on a directly opened detail across resizes",
   expectScopedAction();
 });
 
-it("completes the original grouped consent after resizing the default Agents pane", async () => {
-  resizeWorkspace(1100);
-  const providers = ["notes", "files"];
-  const services = providers.map((provider): ConnectionService => ({
+const groupedServices = ["notes", "files"].map(
+  (provider): ConnectionService => ({
     provider,
-    display_name: provider,
+    display_name: provider === "notes" ? "Notes" : "Files",
     can_manage: true,
     is_shared: false,
     description: "",
     icon: null,
     tools: [provider],
     consent_group: { key: "docs", display_name: "Example docs" },
-  }));
-  const list = {
-    agents: [
-      {
-        ...agent,
-        services,
-        tools: services.map((service) => ({
-          name: service.provider,
-          display_name: service.display_name,
-          provider: service.provider,
-          description: "",
-          icon: null,
-          mcp_available: true,
-        })),
-      },
-    ],
-  };
+  }),
+);
+const groupedAgent = {
+  ...agent,
+  services: groupedServices,
+  tools: groupedServices.map((service) => ({
+    name: service.provider,
+    display_name: service.display_name,
+    provider: service.provider,
+    description: "",
+    icon: null,
+    mcp_available: true,
+  })),
+};
+
+it("discards a late receipt when search removes the sign-in action, not when search matches it", async () => {
+  const flowId = "example_files_123";
+  const receiver = new EventTarget();
+  const close = vi.fn();
+  vi.stubGlobal(
+    "BroadcastChannel",
+    class {
+      addEventListener = receiver.addEventListener.bind(receiver);
+      close = close;
+    },
+  );
+  const answer = vi.fn<Answer>((path, init) => {
+    if (path === api) return json({ agents: [groupedAgent] });
+    if (path.endsWith("/status"))
+      return json({
+        connected: false,
+        can_connect: true,
+        reset_required: false,
+        service_account: false,
+      });
+    if (path.endsWith("/files/connect"))
+      return json({
+        provider: "files",
+        auth_url: "https://auth.example.test/consent",
+        completion_origin: window.location.origin,
+        flow_id: flowId,
+        completion_secret: "sample-proof",
+      });
+    if (path === `${api}/oauth/complete` && init.method === "POST")
+      return json({
+        connected: ["files"],
+        skipped: [],
+        missing_capabilities: [],
+      });
+    return baseResponse(path);
+  });
+  render(<ConnectionsWorkspace {...workspaceProps(answer)} />);
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Expand Reader agent" }),
+  );
+  fireEvent.click(
+    await screen.findByRole("button", {
+      name: "Connect Files for Reader agent",
+    }),
+  );
+  fireEvent.click(
+    await screen.findByRole("link", { name: "Continue in browser" }),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Hide for now" }));
+
+  const search = screen.getByRole("searchbox");
+  await act(async () =>
+    fireEvent.change(search, { target: { value: "Files" } }),
+  );
+  expect(screen.getByRole("button", { name: "Resume sign-in" })).toBeVisible();
+  expect(close).not.toHaveBeenCalled();
+  await act(async () =>
+    fireEvent.change(search, { target: { value: "Notes" } }),
+  );
+  // The group remains available and still needs the off-filter Files status.
+  expect(
+    screen.getByRole("button", {
+      name: "Connect all Example docs services for Reader agent",
+    }),
+  ).toBeEnabled();
+  expect(
+    screen.queryByRole("button", { name: "Connect Files for Reader agent" }),
+  ).not.toBeInTheDocument();
+  await act(async () =>
+    receiver.dispatchEvent(
+      new MessageEvent("message", {
+        origin: window.location.origin,
+        data: { flow_id: flowId, receipt: "r".repeat(43) },
+      }),
+    ),
+  );
+  expect(
+    answer.mock.calls.some(([path]) => path === `${api}/oauth/complete`),
+  ).toBe(false);
+  expect(close).toHaveBeenCalledOnce();
+  expect(
+    screen.queryByRole("button", { name: "Resume sign-in" }),
+  ).not.toBeInTheDocument();
+});
+
+it("completes the original grouped consent after resizing the default Agents pane", async () => {
+  resizeWorkspace(1100);
   let granted = false;
+  let groupRequest: string | undefined;
   const props = workspaceProps((path, init) => {
-    if (path === api) return json(list);
+    if (path === api) return json({ agents: [groupedAgent] });
     if (path.endsWith("/state"))
       return json({
         connected: { notes: granted, files: false },
@@ -608,7 +692,8 @@ it("completes the original grouped consent after resizing the default Agents pan
         service_account: false,
       });
     }
-    if (path.endsWith("/consent-groups/docs/connect"))
+    if (path.endsWith("/consent-groups/docs/connect")) {
+      groupRequest = init.body;
       return json({
         provider: "notes",
         auth_url: "https://auth.example.test/consent",
@@ -616,6 +701,7 @@ it("completes the original grouped consent after resizing the default Agents pan
         flow_id: "sample-flow",
         completion_secret: "sample-proof",
       });
+    }
     if (path === `${api}/oauth/complete`) {
       expect(JSON.parse(init.body!)).toEqual({
         provider: "notes",
@@ -648,6 +734,9 @@ it("completes the original grouped consent after resizing the default Agents pan
   );
   const dialog = within(await screen.findByRole("dialog"));
   const input = await dialog.findByRole("textbox", { name: "Return code" });
+  expect(JSON.parse(groupRequest!)).toEqual({
+    expected_providers: ["notes", "files"],
+  });
   const browser = dialog.getByRole("link", { name: "Continue in browser" });
   expect(browser).toHaveAttribute("href", "https://auth.example.test/consent");
   fireEvent.click(browser);
@@ -668,11 +757,11 @@ it("completes the original grouped consent after resizing the default Agents pan
   fireEvent.click(resumed.getByRole("button", { name: "Done" }));
   expect(
     await screen.findByRole("button", {
-      name: "Disconnect notes for Reader agent",
+      name: "Disconnect Notes for Reader agent",
     }),
   ).toBeVisible();
   expect(
-    screen.getByRole("button", { name: "Connect files for Reader agent" }),
+    screen.getByRole("button", { name: "Connect Files for Reader agent" }),
   ).toBeVisible();
 });
 

@@ -162,20 +162,24 @@ export function AgentTools({
         service.consent_group &&
         groups.has(service.consent_group.key)),
   );
-  const accounts = services.map((service) => (
-    <ConnectionServiceRows
-      key={service.provider}
-      agent={agent}
-      agentLabel={agentLabel}
-      service={service}
-      byService={byService}
-      inspectOnly={!visible(service.provider)}
-      mcp={mcp}
-      refreshVersion={refreshVersion}
-      onConnectionChange={onConnectionChange}
-      onStatus={onStatus}
-    />
-  ));
+  const accounts = services.map((service) => {
+    const inspectOnly = !visible(service.provider);
+    return (
+      <ConnectionServiceRows
+        // Keep checking grouped status without keeping a hidden action alive.
+        key={`${service.provider}:${inspectOnly ? "status" : "action"}`}
+        agent={agent}
+        agentLabel={agentLabel}
+        service={service}
+        byService={byService}
+        inspectOnly={inspectOnly}
+        mcp={mcp}
+        refreshVersion={refreshVersion}
+        onConnectionChange={onConnectionChange}
+        onStatus={onStatus}
+      />
+    );
+  });
   if (!services.length && !agent.tools.length)
     return (
       <p className="px-4 py-5 text-sm text-muted-foreground">

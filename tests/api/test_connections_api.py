@@ -1488,11 +1488,12 @@ def _group_connect(
     *,
     agent: str = "personal",
     group: str = "google",
+    expected_providers: list[str] | None = None,
 ) -> httpx.Response:
     return portal["client"].post(
         f"/api/connections/agents/{agent}/consent-groups/{group}/connect",
         headers=portal["headers"][user],
-        json={},
+        json={} if expected_providers is None else {"expected_providers": expected_providers},
     )
 
 
@@ -1595,7 +1596,7 @@ def test_group_connect_bootstraps_a_paired_google_client_before_any_live_status(
     fetch_client.assert_awaited_once()
 
 
-def test_group_connect_requires_same_origin_and_empty_body(google_group_portal: dict[str, Any]) -> None:
+def test_group_connect_requires_same_origin_and_rejects_unexpected_fields(google_group_portal: dict[str, Any]) -> None:
     """Cross-site requests and hidden body selectors cannot start a group connect."""
     client, headers = google_group_portal["client"], google_group_portal["headers"]["alice"]
     url = "/api/connections/agents/personal/consent-groups/google/connect"
@@ -1603,6 +1604,23 @@ def test_group_connect_requires_same_origin_and_empty_body(google_group_portal: 
     no_origin = {key: value for key, value in headers.items() if key != "Origin"}
     assert client.post(url, headers=no_origin, json={}).status_code == 403
     assert client.post(url, headers=headers, json={"provider": "google_sheets"}).status_code == 422
+
+
+def test_group_connect_checks_expected_providers_before_start(
+    google_group_portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Matching sets can sign in; an extra eligible member must not be added silently."""
+    start_group = AsyncMock(wraps=oauth.start_group_connect)
+    monkeypatch.setattr(oauth, "start_group_connect", start_group)
+    response = _group_connect(google_group_portal, "alice", expected_providers=["google_drive"])
+    assert response.status_code == 409, response.text
+    assert "Connect each service individually" in response.json()["detail"]
+    start_group.assert_not_awaited()
+
+    response = _group_connect(google_group_portal, "alice", expected_providers=["google_sheets", "google_drive"])
+    assert response.json()["provider"] == "google_drive"
+    assert _requested_scopes(response) == {"drive.scope", "sheets.scope"}
 
 
 def test_group_connect_connects_every_member(google_group_portal: dict[str, Any]) -> None:
@@ -1835,6 +1853,10 @@ def test_group_connect_skips_a_member_that_signs_in_elsewhere(
     response = _group_connect(google_group_portal, "alice")
     assert response.json()["provider"] == "google_drive"
     assert _requested_scopes(response) == {"drive.scope"}
+
+    response = _group_connect(google_group_portal, "alice", expected_providers=["google_drive", "google_sheets"])
+    assert response.status_code == 409, response.text
+    assert "Connect each service individually" in response.json()["detail"]
 
 
 def test_group_connect_masks_endpoint_errors_from_a_provider_with_a_stored_client(

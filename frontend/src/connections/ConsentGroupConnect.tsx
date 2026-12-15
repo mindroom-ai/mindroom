@@ -17,7 +17,7 @@ import type {
 
 interface ConnectableGroup {
   group: ConnectionConsentGroup;
-  /** What this page counts; the server picks the members and the leading service itself. */
+  /** What this page displays; the server still selects the authorized members and lead. */
   candidates: ConnectionService[];
 }
 
@@ -97,6 +97,7 @@ function ConsentGroupRow({
     operation.current = controller;
     setBusy(true);
     setError(null);
+    const candidateProviders = candidates.map((service) => service.provider);
     try {
       // The server picks the leading service, which the page may not know yet.
       await authorizeConnect(
@@ -106,15 +107,14 @@ function ConsentGroupRow({
             `${agentPath}/consent-groups/${encodeURIComponent(group.key)}/connect`,
             signal,
             "POST",
+            embedded ? { expected_providers: candidateProviders } : {},
           ),
         signal,
         // The lead may have been skipped while another member was granted.
         async (lead) => {
           const providers = [
             lead,
-            ...candidates
-              .map((service) => service.provider)
-              .filter((provider) => provider !== lead),
+            ...candidateProviders.filter((provider) => provider !== lead),
           ];
           for (const provider of providers) {
             if (signal.aborted) return false;

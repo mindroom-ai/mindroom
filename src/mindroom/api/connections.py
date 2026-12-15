@@ -624,17 +624,24 @@ async def _consent_group_members(
     return members
 
 
+class _ConsentGroupStart(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_providers: list[str] | None = None
+
+
 @router.post("/agents/{agent_name}/consent-groups/{group}/connect")
 async def connect_consent_group(
     agent_name: str,
     group: str,
     request: Request,
     context: _ConnectionsContext,
-    _body: EmptyMutation,
+    body: _ConsentGroupStart,
 ) -> oauth.ConnectionsOAuthConnectResponse | oauth.OAuthConnectResponse:
     """Start one sign-in that connects each service of a consent group this user may connect and has not connected.
 
     The response names the first of those services, whose callback finishes the sign-in, as a per-service connect does.
+    If provided, the expected provider IDs must match the selected set; they do not select or authorize its members.
     """
     require_connections_api_mutation(request)
     agent = _agent(context, agent_name)
@@ -642,6 +649,12 @@ async def connect_consent_group(
         _consent_group_members(request, context, agent, group),
         "Could not start account connection",
     )
+    if body.expected_providers is not None and set(body.expected_providers) != {provider.id for provider in members}:
+        raise HTTPException(
+            409,
+            "The services available for this sign-in do not match. Connect each service individually.",
+            headers=CONNECTIONS_HEADERS,
+        )
     if not members:
         raise HTTPException(409, "Nothing in this group can be connected here", headers=CONNECTIONS_HEADERS)
     return await masked_oauth_call(
