@@ -11,7 +11,8 @@ import subprocess
 import sys
 import time
 import uuid
-from contextlib import closing, contextmanager, suppress
+from contextlib import closing, contextmanager, nullcontext, suppress
+from errno import EBADF
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -471,6 +472,73 @@ def test_clean_postgres_teardown_releases_owner_and_watcher(
     _wait_until(lambda: _watcher_exited(fake_docker), "Detached watcher survived clean teardown")
     assert _fake_calls(fake_docker)[-1] == ["rm", "-f", "-v", _FAKE_CONTAINER_ID]
     assert not postgres._owner_pipe_dir(hold.call_args.args[0]).exists()
+
+
+@pytest.mark.parametrize(
+    ("outcome", "error", "keep_fifo"),
+    [
+        ("interrupted", KeyboardInterrupt, True),
+        ("not-created", RuntimeError, False),
+        ("remove-failed", RuntimeError, True),
+        ("removed", None, False),
+    ],
+)
+def test_native_launch_releases_owner_without_stranding_a_late_container(
+    fake_docker: Path,
+    mocker: MockerFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    outcome: str,
+    error: type[BaseException] | None,
+    keep_fifo: bool,
+) -> None:
+    """The FIFO must remain openable until Docker has resolved launch and removal."""
+    monkeypatch.setattr(postgres, "_docker_shares_host_kernel", lambda _: True)
+    monkeypatch.setattr(postgres, "ensure_docker_library_image", lambda _docker, image: image)
+    monkeypatch.setattr(postgres, "_wait_for_postgres_container_port", lambda *_: "test-url")
+    monkeypatch.setattr(postgres, "_wait_for_postgres_container", lambda _: None)
+    hold = mocker.spy(postgres, "_hold_owner_pipe")
+    launch = subprocess.CompletedProcess([str(fake_docker), "run"], int(outcome == "not-created"), "", "start failed")
+    remove = subprocess.CompletedProcess([str(fake_docker), "rm"], int(outcome == "remove-failed"), "", "remove failed")
+    mocker.patch.object(
+        subprocess,
+        "run",
+        side_effect=KeyboardInterrupt if outcome == "interrupted" else [launch, remove],
+    )
+
+    with pytest.raises(error) if error is not None else nullcontext():
+        list(postgres.postgres_journal_server("master", "test-run"))
+
+    with pytest.raises(OSError, match=os.strerror(EBADF)):
+        os.fstat(hold.spy_return)
+    directory = postgres._owner_pipe_dir(hold.call_args.args[0])
+    if keep_fifo:
+        pipe = directory / postgres._POSTGRES_OWNER_PIPE_NAME
+        assert pipe.is_fifo()
+        # A watcher that starts only now must be able to open and see EOF.
+        with os.fdopen(os.open(pipe, os.O_RDONLY | os.O_NONBLOCK), "rb", buffering=0) as reader:
+            assert reader.read(1) == b""
+    else:
+        assert not directory.exists()
+
+
+def test_controller_removal_failure_leaves_fifo_for_the_watcher(fake_docker: Path, mocker: MockerFixture) -> None:
+    """If normal removal fails, the native reaper must still be able to open the FIFO."""
+    run_id = "failed-controller-removal"
+    config = SimpleNamespace(stash=pytest.Stash())
+    session = SimpleNamespace(config=config, exitstatus=0)
+    postgres.configure_postgres_worker(SimpleNamespace(config=config, workerinput={"testrunuid": run_id}))
+    owner_fd = config.stash[postgres._POSTGRES_OWNER_FD_STASH_KEY]
+    removal = mocker.patch.object(postgres, "_remove_postgres_container", side_effect=RuntimeError("remove failed"))
+
+    with pytest.warns(pytest.PytestWarning, match="remove failed"):
+        postgres.finish_postgres_session(session)
+
+    removal.assert_called_once_with(str(fake_docker), postgres._POSTGRES_JOURNAL_CONTAINER_PREFIX + run_id)
+    assert session.exitstatus == pytest.ExitCode.TESTS_FAILED
+    assert (postgres._owner_pipe_dir(run_id) / postgres._POSTGRES_OWNER_PIPE_NAME).is_fifo()
+    with pytest.raises(OSError, match=os.strerror(EBADF)):
+        os.fstat(owner_fd)
 
 
 def test_removing_the_postgres_server_takes_its_storage_with_it(mocker: MockerFixture) -> None:

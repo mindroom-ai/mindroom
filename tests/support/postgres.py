@@ -446,24 +446,25 @@ def finish_postgres_session(session: pytest.Session) -> None:
     owner_fd = stash[_POSTGRES_OWNER_FD_STASH_KEY]
     del stash[_POSTGRES_JOURNAL_RUN_ID_STASH_KEY]
     del stash[_POSTGRES_OWNER_FD_STASH_KEY]
+    remove_dir = False
     try:
         docker = shutil.which("docker")
-        if docker is None:
-            return
-        if subprocess.run([docker, "info"], check=False, capture_output=True).returncode != 0:
-            # The fixture skipped on this same condition, so nothing was ever created.
-            return
-        _remove_postgres_container(docker, _postgres_container_name(run_id, _POSTGRES_JOURNAL_CONTAINER_PREFIX))
+        if docker is not None and subprocess.run([docker, "info"], check=False, capture_output=True).returncode == 0:
+            _remove_postgres_container(docker, _postgres_container_name(run_id, _POSTGRES_JOURNAL_CONTAINER_PREFIX))
+        remove_dir = True
     except RuntimeError as exc:
         warnings.warn(pytest.PytestWarning(str(exc)), stacklevel=1)
         session.exitstatus = pytest.ExitCode.TESTS_FAILED
     finally:
-        _release_owner_pipe(run_id, owner_fd)
+        _release_owner_pipe(run_id, owner_fd, remove_dir=remove_dir)
 
 
-def _release_owner_pipe(run_id: str, owner_fd: int) -> None:
+def _release_owner_pipe(run_id: str, owner_fd: int, *, remove_dir: bool = True) -> None:
     try:
-        shutil.rmtree(_owner_pipe_dir(run_id), ignore_errors=True)
+        # An unresolved Docker operation can leave a watcher that still
+        # needs to open this path to observe EOF from the closed writer.
+        if remove_dir:
+            shutil.rmtree(_owner_pipe_dir(run_id), ignore_errors=True)
     finally:
         os.close(owner_fd)
 
@@ -528,6 +529,7 @@ def postgres_journal_server(worker_id: str, testrun_uid: str) -> Iterator[str]:
     container_name = _postgres_container_name(run_id, _POSTGRES_JOURNAL_CONTAINER_PREFIX)
     # Under xdist the controller already owns the FIFO before workers start.
     owner_fd = None if shared_across_workers else _hold_owner_pipe(run_id)
+    launch_resolved = False
     created_container = False
     try:
         with _ignore_tia_harness_spawns():
@@ -544,6 +546,7 @@ def postgres_journal_server(worker_id: str, testrun_uid: str) -> Iterator[str]:
                 else _run_with_host_owner_watch(command, run_id)
             )
             created_container = run_result.returncode == 0
+            launch_resolved = True
             if not created_container:
                 if "is already in use by container" not in run_result.stderr:
                     msg = f"Could not start Postgres journal container: {run_result.stderr.strip()}"
@@ -561,13 +564,15 @@ def postgres_journal_server(worker_id: str, testrun_uid: str) -> Iterator[str]:
         yield database_url
     finally:
         if owner_fd is not None:
+            remove_dir = launch_resolved and not created_container
             try:
                 # Only the run that created the container may destroy it.
                 if created_container:
                     with _ignore_tia_harness_spawns():
                         _remove_postgres_container(docker, container_name)
+                    remove_dir = True
             finally:
-                _release_owner_pipe(run_id, owner_fd)
+                _release_owner_pipe(run_id, owner_fd, remove_dir=remove_dir)
 
 
 @dataclass(frozen=True, slots=True)
