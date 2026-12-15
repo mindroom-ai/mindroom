@@ -179,7 +179,7 @@ function ConsentGroupRow({
             <GroupLogo groupKey={group.key} />
             {busy ? "Connecting…" : label}
           </Button>
-          {busy && (
+          {!embedded && busy && (
             <Button
               size="sm"
               variant="ghost"

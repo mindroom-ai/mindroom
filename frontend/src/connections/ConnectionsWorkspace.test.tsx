@@ -634,6 +634,9 @@ it("discards a late receipt when search removes the sign-in action, not when sea
     await screen.findByRole("link", { name: "Continue in browser" }),
   );
   fireEvent.click(screen.getByRole("button", { name: "Hide for now" }));
+  expect(screen.getAllByRole("button", { name: /^Cancel/ })).toEqual([
+    screen.getByRole("button", { name: "Cancel sign-in" }),
+  ]);
 
   const search = screen.getByRole("searchbox");
   await act(async () =>
@@ -746,6 +749,9 @@ it("completes the original grouped consent after resizing the default Agents pan
   expect(input).toHaveFocus();
   expect(screen.getByRole("textbox", { name: "Return code" })).toBe(input);
   fireEvent.click(dialog.getByRole("button", { name: "Hide for now" }));
+  expect(screen.getAllByRole("button", { name: /^Cancel/ })).toEqual([
+    screen.getByRole("button", { name: "Cancel sign-in" }),
+  ]);
   resizeWorkspace(1100);
   fireEvent.click(screen.getByRole("button", { name: "Resume sign-in" }));
   const resumed = within(await screen.findByRole("dialog"));

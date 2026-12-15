@@ -1100,6 +1100,7 @@ describe("connections", () => {
     fireEvent.click(
       await screen.findByRole("button", { name: "Connect Mail" }),
     );
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled();
     unmount();
     await waitFor(() => expect(popup.close).toHaveBeenCalledOnce());
   });

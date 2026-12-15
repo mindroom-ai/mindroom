@@ -390,12 +390,10 @@ export function ConnectionServiceRows({
             {hasExistingConnection(status) && removeButton}
           </>
         )}
-        {busy === "connect" && (
+        {!embedded && busy === "connect" && (
           <Button
             size="sm"
             variant="ghost"
-            className={actionStyle}
-            aria-label={embedded ? actionName("Cancel sign-in for") : undefined}
             onClick={() => {
               operation.current?.abort();
               setBusy(null);
