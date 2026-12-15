@@ -1,6 +1,6 @@
 # Workspace Files
 
-A chat client such as MindRoom Chat can browse and edit the files of an agent's workspace, the folder its file, coding, and shell tools work in, and follow changes to them live.
+The Workspace Files API lets compatible clients browse and edit the files in an agent's workspace, the folder its file, coding, and shell tools work in, and follow changes live.
 
 ## Who may open and change a workspace
 
