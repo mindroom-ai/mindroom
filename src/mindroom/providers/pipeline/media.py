@@ -346,9 +346,7 @@ def _narrowed_removal(
         # Only a rejected request body can name its parts; a request too large for the window shrinks as a whole.
         # An explicit MIME attribution can also give the media-free retry a stable, named note.
         inline = error.inline_file_rejection
-        exact = (
-            inline.ids if inline is not None and inline.route is not None and inline.ids <= sent.keys() else frozenset()
-        )
+        exact = inline.ids if inline is not None and inline.ids <= sent.keys() else frozenset()
         if (selective := (known, exact) if exact else _selective_removal(named, sent, known)) is not None:
             removed, ids = selective
             log("Retrying model request without the inline media its failure names", rejected_media=len(ids))

@@ -449,9 +449,7 @@ class ResponsesAdapter:
         auth: CodexClientAuth | None = None,
     ) -> tuple[dict[str, Any], ResponsesReplay]:
         replay = request_replay(self.wire, request, cache_route_key=route, encrypted_owner=encrypted_owner)
-        if (self.wire.reset_scope is not None and route is not None) or (
-            self.wire.route == "codex" and request.rejected_inline_files is not None
-        ):
+        if route is not None and (self.wire.reset_scope is not None or self.wire.route == "codex"):
             replay = replace(replay, inline_file_ids={})
         return self._request_kwargs(request, replay, auth=auth), replay
 

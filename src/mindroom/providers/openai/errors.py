@@ -246,21 +246,15 @@ def attribute_openrouter_file_rejection(
         or (validator := _OPENROUTER_FILE_VALIDATOR.fullmatch(str(failure))) is None
     ):
         return False
-    if not inline_file_ids:
-        return True  # Even without typed parts, do not fall through to OpenRouter's rewritten indices.
     mime = validator["mime"].casefold()
-    if ids := _rendered_inline_file_ids(body, inline_file_ids, mime):
-        if (
-            mime in {"application/zip", "application/x-zip-compressed"}
-            and learning_route is not None
-            and body.get("model") == identity.id
+    if inline_file_ids and (ids := _rendered_inline_file_ids(body, inline_file_ids, mime)):
+        pinned = (
+            body.get("model") == identity.id
             and re.fullmatch(r"openai/[\w.-]+", identity.id) is not None
             and not is_unpinned_openrouter_route(identity.id, body)
-        ):
-            failure.inline_file_rejection = InlineFileRejection(ids, learning_route)
-        else:
-            failure.rejected_media = ids
-    return True
+        )
+        failure.inline_file_rejection = InlineFileRejection(ids, learning_route if pinned else None)
+    return True  # Even without exact IDs, do not fall through to OpenRouter's rewritten indices.
 
 
 def rejected_inline_files(
@@ -298,7 +292,7 @@ def rejected_media(  # noqa: PLR0911 - one return per rule
 
     ``chat`` says the body is a Chat Completions request, else a Responses one. The first rule that matches decides:
 
-    1. A ``param`` path to a media part names its kind, or for a file its type: the files the body sent under the
+    1. A trustworthy ``param`` path names the part's kind, or for a file its type: the files the body sent under the
        part's data-URL type, or the file at the part's URL. A path that ends at a file part's ``type`` names every
        file, as for a model without file input.
     2. A download failure that quotes a URL names the media at that URL.
@@ -311,14 +305,15 @@ def rejected_media(  # noqa: PLR0911 - one return per rule
 
     if not isinstance(error, openai.APIError):
         return frozenset()
+    openrouter = _is_openrouter(provider, endpoint)
     message, code, error_type, _stream_code = _error_fields(
         error.body,
-        openrouter=_is_openrouter(provider, endpoint),
+        openrouter=openrouter,
         has_http_status=isinstance(error, openai.APIStatusError),
     )
     text = message or ""
     lowered = text.casefold()
-    if isinstance(error.param, str):
+    if isinstance(error.param, str) and not (openrouter and text.startswith(_OPENROUTER_PROVIDER_ERROR)):
         tokens = path_tokens(error.param)
         part = part_at(body, tokens)
         if part is not None and (kind := _PART_KINDS.get(part["type"])) is not None:

@@ -1021,21 +1021,30 @@ _ZIP = File(id="att_zip", content=_ZIP_BYTES, filename="report.pdf", mime_type="
 _ZIP_DATA_URL = "data:application/zip;base64," + base64.b64encode(_ZIP_BYTES).decode()
 _PDF_DATA_URL = "data:application/pdf;base64," + base64.b64encode(b"%PDF-1.4 report").decode()
 _RAW_FILE = base64.b64encode(b"synthetic file from raw content").decode()
+_NEW_FILE_BYTES = b"new file of the same type"
 
 
-def _openrouter_file_error(*, param: str | None = None, mime: str = "application/zip") -> httpx.Response:
+def _openrouter_file_error(
+    *,
+    param: str | None = None,
+    mime: str = "application/zip",
+    exact: bool = True,
+) -> httpx.Response:
     detail = (
         "Invalid file data: 'input[42].content[3].file_data'. Expected a base64-encoded data URL with a valid "
         "file MIME type (e.g. 'data:text/plain;base64,SGVsbG8='), but got unsupported MIME type "
         f"'{mime}'. Please see https://docs.test/files for supported file types."
     )
-    error: dict[str, Any] = {"message": "Provider returned error", "metadata": {"raw": json.dumps({"message": detail})}}
+    error: dict[str, Any] = {
+        "message": "Provider returned error",
+        "metadata": {"raw": json.dumps({"message": detail if exact else "Invalid file data."})},
+    }
     if param is not None:
         error["param"] = param
     return _rejected(error)
 
 
-def _openrouter_zip_tool_reply(api: str | None, step: int) -> httpx.Response:
+def _openrouter_file_tool_reply(api: str | None, step: int) -> httpx.Response:
     call = {"name": "inspect_files", "arguments": "{}"}
     if api is None:
         delta = {"tool_calls": [{"index": 0, "id": f"call_{step}", "type": "function", "function": call}]}
@@ -1056,15 +1065,17 @@ def _openrouter_zip_tool_reply(api: str | None, step: int) -> httpx.Response:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("api", "sole", "bound", "alias", "zip_alias"),
+    ("api", "sole", "bound", "alias", "mime"),
     [
-        (None, False, False, False, False),
-        ("responses", False, False, False, False),
-        (None, True, False, False, False),
-        (None, False, True, False, False),
-        (None, False, False, True, False),
-        ("responses", False, False, True, False),
-        (None, False, False, False, True),
+        (None, False, False, False, "application/zip"),
+        ("responses", False, False, False, "application/zip"),
+        (None, True, False, False, "application/zip"),
+        (None, False, True, False, "application/zip"),
+        (None, False, False, True, "application/zip"),
+        ("responses", False, False, True, "application/zip"),
+        (None, False, False, False, "application/x-zip-compressed"),
+        (None, False, False, False, "text/markdown"),
+        ("responses", False, False, False, "text/markdown"),
     ],
     ids=[
         "chat",
@@ -1074,17 +1085,19 @@ def _openrouter_zip_tool_reply(api: str | None, step: int) -> httpx.Response:
         "chat-endpoint-alias",
         "responses-endpoint-alias",
         "zip-mime-alias",
+        "chat-non-zip",
+        "responses-non-zip",
     ],
 )
-async def test_openrouter_retries_without_the_zip_and_does_not_replay_it_in_the_same_loop(
+async def test_openrouter_retries_without_the_rejected_file_and_does_not_replay_it_in_the_same_loop(
     tmp_path: Path,
     api: str | None,
     sole: bool,
     bound: bool,
     alias: bool,
-    zip_alias: bool,
+    mime: str,
 ) -> None:
-    """The retry preserves a same-named PDF; later steps omit the ZIP only within this loop and route."""
+    """Keep the same-named PDF and newly added files of the rejected MIME in this loop."""
     spec = replace(
         FAMILIES["openai_chat" if api is None else "openai_responses"],
         config={
@@ -1095,9 +1108,10 @@ async def test_openrouter_retries_without_the_zip_and_does_not_replay_it_in_the_
             **({"extra_kwargs": {"base_url": OPENROUTER_BASE_URL_DEFAULT}} if alias else {}),
         },
     )
-    mime = "application/x-zip-compressed" if zip_alias else "application/zip"
-    zip_url = _ZIP_DATA_URL.replace("application/zip", mime).encode()
+    rejected_url = _ZIP_DATA_URL.replace("application/zip", mime).encode()
     files = [replace(_ZIP, mime_type=mime), *([] if sole else [_REPORT])]
+    new_file = replace(files[0], id="att_new", content=_NEW_FILE_BYTES)
+    zip_alias = mime == "application/x-zip-compressed"
     if zip_alias:
         files.append(replace(_ZIP, id="att_other_zip"))  # The alternate MIME rejection says nothing about this ZIP.
     text_type, file_type = ("input_text", "input_file") if api else ("text", "file")
@@ -1110,24 +1124,23 @@ async def test_openrouter_retries_without_the_zip_and_does_not_replay_it_in_the_
         admitted.append(body)
 
     def inspect_files() -> ToolValue:
-        """Return a supported file when the original ZIP was the only input file."""
-        return ToolValue(content="tool ran", files=(_REPORT,) if sole else ())
+        """Return another file to inspect on the next model step."""
+        return ToolValue(
+            content="tool ran",
+            files=(_REPORT,) if sole else (new_file,) if mime == "text/markdown" and accepted == 1 else (),
+        )
 
     def respond(request: SentRequest) -> httpx.Response:
         nonlocal accepted
-        if zip_url in request.content and request.headers.get("x-portkey-config") != "B":
-            # The upstream path is rewritten; even a plausible top-level SDK param may point at the PDF.
-            param = None
-            if api == "responses":
-                param = next(
-                    f"input[{i}].content[{j}].file_data"
-                    for i, item in enumerate(json.loads(request.content)["input"])
-                    for j, part in enumerate(item.get("content", ()))
-                    if isinstance(part, dict) and part.get("file_data") == _PDF_DATA_URL
-                )
-            return _openrouter_file_error(param=param, mime=mime)
+        if (
+            (mime != "text/markdown" or accepted in {0, 3})
+            and rejected_url in request.content
+            and request.headers.get("x-portkey-config") != "B"
+        ):
+            # A plausible top-level SDK path can still point at the PDF, not the rejected file.
+            return _openrouter_file_error(param="input[0].content[2].file_data" if api else None, mime=mime)
         accepted += 1
-        return _openrouter_zip_tool_reply(api, accepted) if accepted <= 2 else spec.reply()
+        return _openrouter_file_tool_reply(api, accepted) if accepted <= 2 else spec.reply()
 
     wire = Wire(respond)
     agent = agent_spec(pipeline_provider(spec.adapter(tmp_path, wire)), toolkit(inspect_files))
@@ -1141,9 +1154,15 @@ async def test_openrouter_retries_without_the_zip_and_does_not_replay_it_in_the_
     assert len(record.provider_calls) == 4
     assert record.metrics is not None
     assert record.metrics.tokens.total_tokens == 147
-    assert [(zip_url in sent.content) for sent in wire.requests] == [True, False, bound, bound]
+    assert [(rejected_url in sent.content) for sent in wire.requests] == [True, False, bound, bound]
     assert [(_PDF_DATA_URL.encode() in sent.content) for sent in wire.requests] == [not sole, not sole, True, True]
     assert not zip_alias or all(_ZIP_DATA_URL.encode() in sent.content for sent in wire.requests)
+    assert [(base64.b64encode(_NEW_FILE_BYTES) in sent.content) for sent in wire.requests] == [
+        False,
+        False,
+        mime == "text/markdown",
+        mime == "text/markdown",
+    ]
     for index, omitted in enumerate((False, True, not bound, not bound)):
         items = wire.body(index)["input" if api else "messages"]
         parts = next(item["content"] for item in items if item.get("role") == "user")
@@ -1158,13 +1177,22 @@ async def test_openrouter_retries_without_the_zip_and_does_not_replay_it_in_the_
 
     await run_loop(agent, [message])
     assert len(wire.requests) == 6
-    assert zip_url in wire.requests[4].content
+    assert rejected_url in wire.requests[4].content
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "case",
-    ["confirmed", "failed-narrowing", "mime-not-sent", "mixed-mapping", "unpinned", "other-mime", "no-loop-state"],
+    [
+        "confirmed",
+        "failed-narrowing",
+        "invalid-validator",
+        "mime-not-sent",
+        "mixed-mapping",
+        "unpinned",
+        "other-mime",
+        "no-loop-state",
+    ],
 )
 async def test_openrouter_remembers_only_a_confirmed_inline_file_retry(tmp_path: Path, case: str) -> None:
     """Only an exact, confirmed, pinned retry teaches the loop."""
@@ -1177,15 +1205,19 @@ async def test_openrouter_remembers_only_a_confirmed_inline_file_retry(tmp_path:
     }
     if case == "unpinned":
         config["extra_kwargs"] = {"extra_body": {"models": ["openai/gpt-6-astra", "openai/gpt-6-luna"]}}
-    blob = replace(_ZIP, mime_type="text/plain") if case in {"mime-not-sent", "other-mime"} else _ZIP
+    no_loop = case == "no-loop-state"
+    blob = replace(_ZIP, mime_type="text/plain") if case in {"mime-not-sent", "other-mime", "no-loop-state"} else _ZIP
+    if case == "invalid-validator":
+        blob = replace(blob, filename="archive.zip")
     failed = case == "failed-narrowing"
-    confirmed = case == "confirmed"
-    exact = case not in {"mime-not-sent", "mixed-mapping"}
+    confirmed = case in {"confirmed", "other-mime"}
+    keeps_pdf = case not in {"invalid-validator", "mime-not-sent", "mixed-mapping", "no-loop-state"}
     wire = Wire(
         # This is the PDF's real index, not the rejected file's index.
         _openrouter_file_error(
             param="input[0].content[2].file_data",
-            mime="text/plain" if case == "other-mime" else "application/zip",
+            mime="text/plain" if case == "other-mime" or no_loop else "application/zip",
+            exact=case != "invalid-validator",
         ),
         *([_rejected(_RESPONSES_SVG_FILE)] if failed else []),
         spec.reply(),
@@ -1200,16 +1232,18 @@ async def test_openrouter_remembers_only_a_confirmed_inline_file_retry(tmp_path:
             {"type": "input_file", "filename": "report.pdf", "file_data": f"data:application/zip;base64,{_RAW_FILE}"},
         ]
     request = ModelRequest(
-        messages=[Message(role="user", content=content, files=[blob, _REPORT])],
-        rejected_inline_files=None if case == "no-loop-state" else {},
+        messages=[Message(role="user", content=content, files=[blob] if no_loop else [blob, _REPORT])],
+        rejected_inline_files=None if no_loop else {},
     )
     size, key = provider.request_tokens(request), provider.context_key(request)
 
     assert (await complete(provider, request)).content == "ok"
     assert len(wire.requests) == (3 if failed else 2)
     assert not sends(wire.body(1), _ZIP_BYTES)
-    assert sends(wire.body(1), b"%PDF-1.4 report") is exact
-    assert sends(wire.body(), b"%PDF-1.4 report") is (not failed and exact)
+    assert sends(wire.body(1), b"%PDF-1.4 report") is keeps_pdf
+    assert sends(wire.body(), b"%PDF-1.4 report") is (not failed and keeps_pdf)
+    if no_loop:
+        assert prompt_text(wire.body(1)) == _named("report.pdf (att_zip)")
     if case == "mixed-mapping":
         assert all(_RAW_FILE.encode() in sent.content for sent in wire.requests[:2])
     projected = Message(role="user", content=_named("report.pdf (att_zip)"), files=[_REPORT])
@@ -1228,7 +1262,7 @@ async def test_openrouter_zip_rejection_does_not_cross_same_model_fallback_alias
     config = {"provider": "openrouter", "id": "openai/gpt-6-astra", "api_key": "test-key-a"}
     spec = replace(FAMILIES["openai_chat"], config=config)
     quota = httpx.Response(402, json={"error": {"message": "Insufficient credits"}})
-    first = Wire(_openrouter_file_error(), _openrouter_zip_tool_reply(None, 1), quota)
+    first = Wire(_openrouter_file_error(), _openrouter_file_tool_reply(None, 1), quota)
     second = Wire(spec.reply())
     primary = pipeline_provider(spec.adapter(tmp_path, first))
     backup = pipeline_provider(replace(spec, config={**config, "api_key": "test-key-b"}).adapter(tmp_path, second))
