@@ -21,6 +21,7 @@ from mindroom.agent_reply_membership import (
 from mindroom.api import client_agents, main
 from mindroom.api.client_sessions import client_session_store
 from mindroom.api.config_lifecycle import require_api_state
+from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig
 from mindroom.config.generated_agents import GeneratedAgentInfo
 from mindroom.config.main import Config
@@ -281,15 +282,33 @@ def test_generated_agent_discovery_honors_live_co_owner_revocation(paths: Runtim
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reload", [False, True], ids=["same-publication", "new-publication"])
+@pytest.mark.parametrize(
+    ("publication", "expected_agents", "expected_reads"),
+    [
+        ("unchanged", ("a_shared", "created"), 1),
+        ("same-policy", None, 2),
+        ("new-policy", ("b_shared",), 2),
+        ("unavailable", None, 1),
+    ],
+    ids=["unchanged", "same-policy", "new-policy", "unavailable"],
+)
 async def test_discovery_rechecks_state_after_nonblocking_roster_read(
     paths: RuntimePaths,
     monkeypatch: pytest.MonkeyPatch,
-    reload: bool,
+    publication: str,
+    expected_agents: tuple[str, ...] | None,
+    expected_reads: int,
 ) -> None:
     """The loop can publish changes while a read is blocked; stale results cannot authorize discovery."""
     config = Config.model_validate(
-        {"agents": {name: {"display_name": name, "access": {"users": [_ALICE]}} for name in ("a_shared", "created")}},
+        {
+            "rooms": {"lobby": {}, "office": {}},
+            "agents": {
+                "a_shared": {"display_name": "Old room agent", "access": {"members_of_rooms": ["lobby"]}},
+                "b_shared": {"display_name": "New room agent"},
+                "created": {"display_name": "Created", "access": {"users": [_ALICE]}},
+            },
+        },
     )
     config.record_generated_agents(
         {"created": GeneratedAgentInfo(created=True, allowed_tools=(), owners=(_ALICE,))},
@@ -297,6 +316,28 @@ async def test_discovery_rechecks_state_after_nonblocking_roster_read(
     )
     persist_offline_entity_accounts(config, paths)
     publish_api_config(main.app, config)
+    state = require_api_state(main.app)
+    memberships = AgentReplyMembershipIndex()
+    memberships.invalidate(config, reason="initial policy")
+
+    async def publish_membership() -> None:
+        pending = memberships.snapshot
+        (room,) = pending.rooms
+        memberships._publish(
+            replace(
+                pending,
+                rooms=(replace(room, room_id=_ROOM, ready=True, raw_joined_user_ids=frozenset({_ALICE})),),
+                possible_joined_room_ids=frozenset({_ROOM}),
+                refresh_required=False,
+            ),
+        )
+
+    refresh = AsyncMock(side_effect=publish_membership)
+    bind_test_embedded_runtime(
+        main.app,
+        agent_reply_memberships=memberships,
+        refresh_agent_reply_memberships_when_needed=refresh,
+    )
 
     loop = asyncio.get_running_loop()
     started, release = asyncio.Event(), threading.Event()
@@ -314,9 +355,15 @@ async def test_discovery_rechecks_state_after_nonblocking_roster_read(
     async def progress_during_read() -> None:
         try:
             await asyncio.wait_for(started.wait(), timeout=5)
-            if reload:
-                state = require_api_state(main.app)
-                updated = config.model_copy(update={"agents": {"created": config.agents["created"]}})
+            refresh.assert_awaited_once_with()
+            if publication == "unavailable":
+                state.snapshot = replace(state.snapshot, runtime_config=None)
+            elif publication != "unchanged":
+                updated = config.model_copy(deep=True)
+                if publication == "new-policy":
+                    del updated.agents["a_shared"]
+                    updated.agents["b_shared"].access = ResponderAccessConfig(members_of_rooms=["office"])
+                memberships.invalidate(updated, reason="reload during roster read")
                 state.snapshot = replace(state.snapshot, runtime_config=updated)
         finally:
             release.set()
@@ -329,13 +376,15 @@ async def test_discovery_rechecks_state_after_nonblocking_roster_read(
             progress_during_read(),
         )
 
-    assert response.status_code == 200
-    assert response.json() == {
-        "agents": []
-        if reload
-        else [{"user_id": f"@mindroom_{name}:localhost", "kind": "agent"} for name in ("a_shared", "created")],
-    }
-    assert reads == (2 if reload else 1)
+    assert response.status_code == (503 if expected_agents is None else 200), response.json()
+    if expected_agents is not None:
+        assert response.json() == {
+            "agents": [{"user_id": f"@mindroom_{name}:localhost", "kind": "agent"} for name in expected_agents],
+        }
+    elif publication == "unavailable":
+        assert response.json() == {"detail": "Agent discovery is not available."}
+    assert refresh.await_count == (2 if publication == "new-policy" else 1)
+    assert reads == expected_reads
 
 
 def test_private_workspace_uses_one_shared_identity(paths: RuntimePaths) -> None:

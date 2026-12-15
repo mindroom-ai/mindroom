@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
 from mindroom.access_policy import resolve_responder_access
-from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.agent_reply_membership import AgentReplyMembershipIndex, agent_reply_membership_policy_changed
 from mindroom.api.app_state import app_state
 from mindroom.api.config_lifecycle import bind_current_request_snapshot, rebind_current_request_snapshot
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder
@@ -140,6 +140,10 @@ async def list_client_agents(
             current = rebind_current_request_snapshot(request)
             # Recheck loop-owned state even if config did not change during the read.
             live_owners = owners if current is snapshot else None
+            replacement = current.runtime_config
+            if refreshed and replacement is not None and replacement is not config:
+                # Keep the attempt spent unless the roster wait crossed into a different policy.
+                refreshed = not agent_reply_membership_policy_changed(config, replacement)
             snapshot = current
             continue
         agents, pending = visibility
