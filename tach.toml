@@ -6219,7 +6219,6 @@ depends_on = [
     "mindroom.ai_policy",
     "mindroom.background_tasks",
     "mindroom.budgets.monitor",
-    "mindroom.budgets.pricing",
     "mindroom.history.compaction",
     "mindroom.history.idle_compaction",
     "mindroom.history.policy",

@@ -39,7 +39,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
-__all__ = ["BudgetMonitor", "budget_allows_model_fallback", "budget_model", "budget_user_id"]
+__all__ = ["BudgetMonitor", "budget_allows_model_fallback", "budget_fallback_model", "budget_model", "budget_user_id"]
 
 logger = get_logger(__name__)
 
@@ -158,6 +158,17 @@ def budget_model(
             limit_usd=limit,
         )
     return budgets.fallback_model
+
+
+def budget_fallback_model(config: Config, monitor: BudgetMonitor | None, model_name: str) -> str | None:
+    """Return the possible budget fallback before the requester and their spend are known."""
+    budgets = config.budgets
+    if budgets is None or (
+        budgets.monthly_limit_usd != 0
+        and (monitor is None or (budgets.monthly_limit_usd is None and not monitor.caps.entries()))
+    ):
+        return None
+    return budgets.fallback_model if is_priced_model(config, model_name) else None
 
 
 def budget_allows_model_fallback(

@@ -12,8 +12,7 @@ from uuid import uuid4
 
 from mindroom.ai_policy import entity_ai_policy_scope
 from mindroom.background_tasks import SupervisedLoop, run_blocking_until_complete
-from mindroom.budgets.monitor import budget_model
-from mindroom.budgets.pricing import is_priced_model
+from mindroom.budgets.monitor import budget_fallback_model, budget_model
 from mindroom.history.compaction import ConversationChangedError
 from mindroom.history.idle_compaction import (
     compact_idle_scope,
@@ -213,23 +212,10 @@ class IdleCompactionService:
         )
         policy = resolve_idle_prompt_cache_policy(config, model_name)
         # A shared scope's fallback could be warm even if its requested route cannot be.
-        # Without a monitor, only a zero default cap can trigger fallback.
-        budgets = config.budgets
         if not idle_policy_eligible(policy, idle.idle_seconds) and (
             private
-            or budgets is None
-            or (
-                budgets.monthly_limit_usd != 0
-                and (
-                    self.budget_monitor is None
-                    or (budgets.monthly_limit_usd is None and not self.budget_monitor.caps.entries())
-                )
-            )
-            or not is_priced_model(config, requested)
-            or not idle_policy_eligible(
-                resolve_idle_prompt_cache_policy(config, budgets.fallback_model),
-                idle.idle_seconds,
-            )
+            or (fallback := budget_fallback_model(config, self.budget_monitor, requested)) is None
+            or not idle_policy_eligible(resolve_idle_prompt_cache_policy(config, fallback), idle.idle_seconds)
         ):
             return
         scope = HistoryScope("team" if entity in config.teams else "agent", entity)
