@@ -86,6 +86,8 @@ _NOT_MEDIA_RELATED_CODES = frozenset(
 )
 # Rejections naming one input's size or type prove only that this input failed, not the whole media kind.
 _INPUT_SPECIFIC_ERROR_MARKERS = ("exceed", "too large", "size", "format", "media_type", "media type", "mime", "webp")
+_MIME_NAME = r"[a-z0-9][a-z0-9!#$&^_.+-]*"
+_MIME_TYPE = re.compile(rf"\b{_MIME_NAME}/{_MIME_NAME}")
 _MEDIA_KIND_NAMES: dict[MediaKind, str] = {
     "audio": r"audio",
     "image": r"(?:images?|vision)",
@@ -246,33 +248,44 @@ def _without_media(
     return stripped
 
 
-def _named_capability_gaps(error: ProviderError) -> frozenset[MediaKind]:
+def _named_capability_gaps(text: str, *, ignore_mime_types: bool = False) -> frozenset[MediaKind]:
     """Return kinds explicitly described as unsupported, ignoring unrelated media mentions."""
-    text = str(error).lower()[: webp.MAX_SCANNED_ERROR_CHARS]
+    limit = webp.MAX_SCANNED_ERROR_CHARS
+    window = text[:limit]
+    kind_text = window
+    if ignore_mime_types:
+        # Mask in place so the original clause spans stay valid and no new clauses are matched.
+        # Read two extra characters to mask a MIME token whose "/x" falls just past the cutoff.
+        kind_text = _MIME_TYPE.sub(lambda token: "_" * len(token[0]), text[: limit + 2])
     return frozenset(
         kind
-        for clause in _CAPABILITY_GAP_ERRORS.finditer(text)
+        for clause in _CAPABILITY_GAP_ERRORS.finditer(window)
         for kind, name in _MEDIA_KIND_NAMES.items()
-        if re.search(rf"\b{name}\b", clause.group())
+        if re.search(rf"\b{name}\b", kind_text[clause.start() : clause.end()])
     )
 
 
 def _named_media_kinds(error: ProviderError) -> frozenset[MediaKind]:
     """Prefer explicit unsupported kinds, otherwise narrow even input-specific failures to the kinds they name."""
     text = str(error).lower()
-    return _named_capability_gaps(error) or frozenset(
+    return _named_capability_gaps(text) or frozenset(
         kind for kind, name in _MEDIA_KIND_NAMES.items() if re.search(rf"\b{name}\b", text)
     )
 
 
-def _names_capability_gap(error: ProviderError, removed: frozenset[MediaKind]) -> frozenset[MediaKind]:
+def _names_capability_gap(
+    error: ProviderError,
+    removed: frozenset[MediaKind],
+    *,
+    ignore_mime_types: bool = False,
+) -> frozenset[MediaKind]:
     """Return explicitly unsupported kinds fully removed by a successful retry, excluding input-specific errors."""
     if isinstance(error, ContextWindowExceeded) or error.status_code == webp.PAYLOAD_TOO_LARGE_STATUS:
         return frozenset()
     text = str(error).lower()
     if any(marker in text for marker in _INPUT_SPECIFIC_ERROR_MARKERS):
         return frozenset()
-    return _named_capability_gaps(error) & removed
+    return _named_capability_gaps(text, ignore_mime_types=ignore_mime_types) & removed
 
 
 def _selective_removal(
@@ -406,7 +419,7 @@ def _remember_successful_omissions(
     ):
         webp.LEARNED_WEBP_UNSUPPORTED.add(route)
     # Successful removal of a whole named kind can teach the route; partial item removal cannot.
-    if failure is not None and (learned := _names_capability_gap(failure, state.removed_kinds)):
+    if failure is not None and (learned := _names_capability_gap(failure, state.removed_kinds, ignore_mime_types=True)):
         _LEARNED_UNSUPPORTED.setdefault(route, set()).update(learned)
 
 
