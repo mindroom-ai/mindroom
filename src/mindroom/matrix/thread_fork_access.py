@@ -248,10 +248,11 @@ async def room_audience_has_history(
     source_room_id, source_state = source
     output_room_id, output_state = output
     if source_room_id == output_room_id:
-        if source_state.history.visibility == "world_readable":
-            # A public output can be read by people outside the membership snapshot.
-            policy = source_state.history.visibility_event
-            return policy is not None and policy["origin_server_ts"] < timestamp
+        history = source_state.history
+        if history.visibility in ("shared", "world_readable"):
+            # Future joiners (or public readers) need the policy, not today's membership proof.
+            policy = history.visibility_event
+            return history.has_initial_visibility if policy is None else policy["origin_server_ts"] < timestamp
         groups = {frozenset({member}) for member in output_state.members}
     else:
         groups = _collect_authorized_destination_audience(

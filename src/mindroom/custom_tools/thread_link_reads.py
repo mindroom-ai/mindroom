@@ -61,16 +61,20 @@ async def _automatic_edges(
     message: VisibleMessage | None,
     opaque: dict[tuple[str, str], set[tuple[Endpoint, str]]],
 ) -> set[_Evidence]:
-    urls = linked_permalinks(message.content) if message is not None else ()
-    if (
-        message is not None
-        and message.revision_event_id == event_id
-        and not (urls or parse_origin(message.content) or thread_fork_reference(message.content))
+    indexed_original = message if message is not None and message.revision_event_id == event_id else None
+    urls = linked_permalinks(indexed_original.content) if indexed_original is not None else ()
+    if indexed_original is not None and not (
+        urls or parse_origin(indexed_original.content) or thread_fork_reference(indexed_original.content)
     ):
         return set()
     original = await access.event(room_id, event_id)
     if original is None:
         return set()
+    urls = (
+        linked_permalinks(message.content, original_content=original["content"])
+        if indexed_original is None and message is not None
+        else urls
+    )
     origin = parse_origin(original["content"])
     fork = thread_fork_reference(original["content"])
     if (

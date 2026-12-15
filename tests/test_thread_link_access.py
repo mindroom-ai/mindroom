@@ -347,10 +347,12 @@ async def test_audience_history_reuses_only_successful_walks_in_one_snapshot(ser
     get_event.assert_awaited_with(room_id, "$rejoined")
 
 
-@pytest.mark.parametrize("join_ts", [150, 200, 250])
+@pytest.mark.parametrize("visibility", ["joined", "shared"])
+@pytest.mark.parametrize("cutoff", [150, 200, 250])
 async def test_unlink_only_mirrors_a_marker_visible_to_its_local_audience(
     server: ThreadLinksMatrix,
-    join_ts: int,
+    visibility: str,
+    cutoff: int,
 ) -> None:
     """A readable counterpart root does not prove its prior marker is readable there."""
     work, notes = server.rooms
@@ -363,15 +365,26 @@ async def test_unlink_only_mirrors_a_marker_visible_to_its_local_audience(
 
     # Matrix timestamps from different servers need not follow event arrival order.
     late = "@late:example.org"
-    server.rooms[notes].add_member(late, "Late", None)
-    server.rooms[notes].history_visibility = "joined"
+    server.rooms[notes].history_visibility = visibility
+    if visibility == "joined":
+        server.rooms[notes].add_member(late, "Late", None)
     state = room_state_from_room(server.rooms[notes])
-    next(event for event in state.events if event.get("state_key") == late)["origin_server_ts"] = join_ts
+    if visibility == "joined":
+        next(event for event in state.events if event.get("state_key") == late)["origin_server_ts"] = cutoff
+    else:
+        state.events.append(
+            {
+                "type": "m.room.history_visibility",
+                "state_key": "",
+                "origin_server_ts": cutoff,
+                "content": {"history_visibility": "shared"},
+            },
+        )
     server.state_overrides[notes] = state
     result = await server.tool("unlink", room_id=notes, thread_id="$notes")
     assert result["status"] == "ok"
     assert result["changed"]
-    assert {room for room, _, _ in server.attempts} == ({work, notes} if join_ts == 150 else {work})
+    assert {room for room, _, _ in server.attempts} == ({work, notes} if cutoff < 200 else {work})
     assert (await server.tool())["links"] == []
 
 

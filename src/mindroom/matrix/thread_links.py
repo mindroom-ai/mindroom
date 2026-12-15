@@ -248,7 +248,11 @@ def _permalink(url: str) -> tuple[str, str, str | None] | None:
     return (segments[0], segments[1], hint) if is_event_id(segments[1]) else None
 
 
-def linked_permalinks(content: Mapping[str, object]) -> tuple[tuple[str, str, str | None], ...]:
+def linked_permalinks(
+    content: Mapping[str, object],
+    *,
+    original_content: Mapping[str, object] | None = None,
+) -> tuple[tuple[str, str, str | None], ...]:
     """Read visible URL or anchor targets without following quote fallback or arbitrary URLs."""
     urls = None
     if (
@@ -264,8 +268,12 @@ def linked_permalinks(content: Mapping[str, object]) -> tuple[tuple[str, str, st
             urls = parser.urls
     if urls is None:
         body = content.get("body")
-        urls = (
-            _URL.findall(strip_matrix_rich_reply_fallback(body, allow_bare_quote=True)) if isinstance(body, str) else []
-        )
+        if not isinstance(body, str):
+            return ()
+        # Edits replace the body, not the original's reply relation. A thread alone is not a quoted reply.
+        relation = (content if original_content is None else original_content).get("m.relates_to")
+        reply = relation.get("m.in_reply_to") if isinstance(relation, dict) else None
+        legacy_reply = isinstance(reply, dict) and is_event_id(reply.get("event_id"))
+        urls = _URL.findall(strip_matrix_rich_reply_fallback(body, allow_bare_quote=legacy_reply))
     # Bound work and point lookups even for a message full of links.
     return tuple(dict.fromkeys(parsed for url in urls[:32] if (parsed := _permalink(url)) is not None))

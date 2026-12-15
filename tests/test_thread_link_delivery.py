@@ -429,6 +429,42 @@ async def test_send_origin_is_scoped_to_permitted_branch(server: ThreadLinksMatr
         assert "io.mindroom.origin" not in content
 
 
+@pytest.mark.parametrize("policy_ts", [None, 99, 100, 101], ids=["default", "older", "same-ms", "newer"])
+async def test_same_room_links_cannot_publish_a_pre_shared_thread_id(
+    server: ThreadLinksMatrix,
+    policy_ts: int | None,
+) -> None:
+    """The current members can see the old root, but future readers of a shared marker or send might not."""
+    work = server.context.room_id
+    await server.message(work, "$planning")  # The fixture's first timestamp is 100, after all joins.
+    await server.message(work, "$other")
+    await server.message(work, "$newer")
+    if policy_ts is not None:
+        state = room_state_from_room(server.rooms[work])
+        state.events.append(
+            {
+                "type": "m.room.history_visibility",
+                "state_key": "",
+                "origin_server_ts": policy_ts,
+                "content": {"history_visibility": "shared"},
+            },
+        )
+        server.state_overrides[work] = state
+
+    linked = await server.tool("link", thread_id="$newer")
+    listed = await server.tool("list", thread_id="$newer")
+    with tool_runtime_context(server.context):
+        sent = json.loads(await MatrixMessageTools().matrix_message(action="send", thread_id="$newer", message="memo"))
+    assert sent["status"] == "ok", sent
+    allowed = policy_ts is None or policy_ts < 100
+    assert (linked["status"], bool(listed.get("links")), ORIGIN_KEY in server.attempts[-1][2]) == (
+        "ok" if allowed else "error",
+        allowed,
+        allowed,
+    )
+    assert len(server.attempts) == (3 if allowed else 1)
+
+
 async def test_start_is_listed_before_sync_echo_even_with_only_a_point_read(server: ThreadLinksMatrix) -> None:
     """Live discovery gets a chance before busy edited history consumes the room budget."""
     work = server.context.room_id
