@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING
 import nio
 
 from mindroom.approval import manager as approval_manager
-from mindroom.entity_resolution import entity_identity_registry
+from mindroom.entity_resolution import entity_identity_registry, persisted_bot_user_ids
 from mindroom.failure_text import failure_text
 from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.matrix_content_keys import SCHEDULED_SLOT_EVENT_TYPE, SCHEDULED_TASK_EVENT_TYPES
@@ -30,8 +30,8 @@ from mindroom.room_steward import room_steward
 from mindroom.runtime_shutdown import SYNC_SHUTDOWN_PREPARATION_TIMEOUT_SECONDS
 from mindroom.scheduling import executor as scheduling_executor
 from mindroom.scheduling.errors import ScheduledTaskStateReadError, ScheduledTaskStorageError, SchedulingError
-from mindroom.scheduling.legacy_upgrade import pending_legacy_events, upgrade_legacy_event
-from mindroom.scheduling.ownership import room_from_state
+from mindroom.scheduling.legacy_upgrade import defer_upgrades, pending_legacy_events, recover_room
+from mindroom.scheduling.ownership import ROOM_AUTH_STATE, room_from_state
 from mindroom.scheduling.recurring_schedule import (
     RecurringCheckpointUnavailableError,
     complete_recurring_occurrence,
@@ -49,8 +49,8 @@ from mindroom.scheduling.tasks import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
-    from contextlib import AbstractAsyncContextManager
+    from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+    from contextlib import AbstractAsyncContextManager, AbstractContextManager
 
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
@@ -88,7 +88,6 @@ class ScheduledTaskRuntime:
     # The hook registry schedule:fired hooks run under; runners outlive their owners' restarts, so it ends with this
     # runtime's stop rather than with any bot generation.
     hooks: HookRegistryLifetime
-    wait_for_initial_memberships: Callable[[], Awaitable[None]] | None = None
     _runners: dict[str, tuple[_TaskRunner, asyncio.Task[None]]] = field(default_factory=dict, init=False)
     # Bots that are stopping; a replacement bot is a new object and is never fenced.
     _fenced: weakref.WeakSet[AgentBot] = field(default_factory=weakref.WeakSet, init=False)
@@ -129,12 +128,9 @@ class ScheduledTaskRuntime:
         if running is not None:
             running[1].cancel()
 
-    async def restore_live_join(self, bot: AgentBot, room_id: str) -> None:
-        """Restore in the background, after initial room policy and membership are reconciled."""
-        if self.wait_for_initial_memberships is not None:
-            await self.wait_for_initial_memberships()
-        if room_id in (await bot.current_joined_room_ids() or ()):
-            await self.restore_room(bot, room_id)
+    def defer_legacy_upgrades(self) -> AbstractContextManager[None]:
+        """Hold only legacy conversion until this setup has finished joining and leaving rooms."""
+        return defer_upgrades(self)
 
     async def restore_room(self, bot: AgentBot, room_id: str) -> int:
         """Upgrade pending legacy tasks and restore this bot's room schedules; return how many runners started."""
@@ -155,32 +151,29 @@ class ScheduledTaskRuntime:
         response = await read_filtered_room_state(
             client,
             room_id,
-            ("m.room.create", "m.room.member", "m.room.power_levels", "m.room.encryption", *SCHEDULED_TASK_EVENT_TYPES),
+            (*ROOM_AUTH_STATE, *SCHEDULED_TASK_EVENT_TYPES),
         )
         if not isinstance(response, nio.RoomGetStateResponse) or response.room_id != room_id:
             logger.warning("scheduled_task_room_state_unread", room_id=room_id, error=str(response))
             return 0
         tasks = task_records(room_id, response, self.runtime_paths)
-        sources = pending_legacy_events(response.events)
+        sources = pending_legacy_events(room_id, response.events, persisted_bot_user_ids(self.runtime_paths))
         if not tasks and not sources:
             return 0
         room = room_from_state(room_id, client.user_id, response.events)
         restored = 0
         for task in tasks:
-            restored += await self._restore_owned_task(bot, client, room, task)
-        for source in sources:
-            task = await upgrade_legacy_event(client, room, source, self)
-            if task is not None:
-                restored += await self._restore_owned_task(bot, client, room, task)
-        return restored
+            restored += await self.restore_owned_task(bot, client, room, task)
+        return restored + (await recover_room(self, bot, room, sources) if sources else 0)
 
-    async def _restore_owned_task(
+    async def restore_owned_task(
         self,
         bot: AgentBot,
         client: nio.AsyncClient,
         room: nio.MatrixRoom,
         task: ScheduledTaskRecord,
     ) -> bool:
+        """Admit one verified slot, including one published after its owner's restore."""
         owner_id = task.owner_id or ""
         owner = entity_identity_registry(self.config_provider(), self.runtime_paths).current_entity_name_for_user_id(
             owner_id,

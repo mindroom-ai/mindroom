@@ -306,7 +306,7 @@ async def test_room_setup_without_owner_creates_nothing_and_says_so_once(tmp_pat
         Config(agents={"agent1": AgentConfig(display_name="Agent 1", rooms=["room1"])}),
         tmp_path,
     )
-    agent = MagicMock(agent_name="agent1", ensure_rooms=AsyncMock(), restore_room_schedules=AsyncMock())
+    agent = MagicMock(agent_name="agent1", ensure_rooms=AsyncMock())
     refresh = AsyncMock()
     setup = RoomSetup(
         runtime_paths_for(config),

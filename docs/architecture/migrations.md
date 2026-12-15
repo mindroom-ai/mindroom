@@ -41,6 +41,7 @@ Immutable Matrix events, unrecoverable compaction provenance, and multi-GB histo
 Pending schedules converge when a joined room is restored, not when the local storage stamp changes.
 The [schedule bridge](../dev/2026-12-15-schedule-upgrade-design.md) publishes a reusable slot before retiring its old state, because the homeserver cannot atomically replace two keys.
 Retire this converter only after deployments have booted the bridge and a room-state check finds no unresolved pending sources or old writers; an installation's local format stamp cannot prove either.
+Native slots recover on the normal joined-room path. During setup, only rooms with a pending legacy candidate are handed to bot-owned upgrade tasks after policy and membership reconciliation, with a fresh membership and power view. This handoff lives in `scheduling/legacy_upgrade.py`; remove it and its setup hook with the converter, not the joined-room restore.
 Opt-in settled history is independent of that cutoff.
 
 ## Dependency-owned migrations

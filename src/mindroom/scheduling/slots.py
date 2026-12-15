@@ -10,7 +10,14 @@ from secrets import token_urlsafe
 
 from mindroom.matrix_content_keys import SCHEDULED_SLOT_EVENT_TYPE
 
-__all__ = ["SETTLED_SCHEDULE_STATUSES", "is_slot_task_id", "migrated_slot_id", "new_slot_task_id", "schedule_address"]
+__all__ = [
+    "SETTLED_SCHEDULE_STATUSES",
+    "is_slot_task_id",
+    "migrated_slot_id",
+    "new_slot_task_id",
+    "schedule_address",
+    "slot_id_for_handle",
+]
 
 SETTLED_SCHEDULE_STATUSES = frozenset({"completed", "cancelled", "failed"})
 # Tokens can contain underscores, so this must not be parsed by splitting on them.
@@ -37,6 +44,11 @@ def migrated_slot_id(room_id: str, old_id: str) -> str:
     digest = hashlib.sha256(key).digest()
     slot, generation = (urlsafe_b64encode(part).decode() for part in (digest[:12], digest[12:24]))
     return f"s1_{slot}_{generation}"
+
+
+def slot_id_for_handle(room_id: str, task_id: str) -> str:
+    """Resolve a handle to one generation, never to the key's current occupant."""
+    return task_id if is_slot_task_id(task_id) else migrated_slot_id(room_id, task_id)
 
 
 def new_slot_task_id(*, reuse: str | None = None) -> str:

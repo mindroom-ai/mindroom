@@ -226,7 +226,6 @@ def _invitee_room_lifecycle(
             admit_response=MagicMock(),
             on_configured_room_joined=AsyncMock(),
             on_room_joined=AsyncMock(),
-            recover_joined_schedules=MagicMock(),
             publish_server_state=AsyncMock(),
             get_conversation_reader=MagicMock(),
             get_agent_bot=lambda _name: None,
@@ -1229,17 +1228,14 @@ async def test_accepted_agent_invite_persists_and_rejoins_on_startup(
     monkeypatch.setattr("mindroom.matrix.client_room_admin.join_room", join_room)
     welcome_message = AsyncMock()
     monkeypatch.setattr(bot._room_lifecycle, "send_welcome_message_if_empty", welcome_message)
-    restored = asyncio.Event()
-    restore_room = AsyncMock(side_effect=lambda *_args: restored.set())
+    restore_room = AsyncMock(return_value=0)
     monkeypatch.setattr(bot.orchestrator.scheduled_tasks, "restore_room", restore_room)
-    monkeypatch.setattr(bot, "current_joined_room_ids", AsyncMock(return_value=frozenset({"!agent-invited:localhost"})))
 
     room = MagicMock(room_id="!agent-invited:localhost")
     room.canonical_alias = None
     event = MagicMock(sender="@mindroom_agent1:localhost")
 
     await _handle_invite(bot, room, event)
-    await asyncio.wait_for(restored.wait(), timeout=2)
 
     join_room.assert_awaited_once_with(bot.client, "!agent-invited:localhost")
     restore_room.assert_awaited_once_with(bot, "!agent-invited:localhost")

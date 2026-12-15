@@ -63,6 +63,7 @@ from mindroom.scheduling.slots import (
     migrated_slot_id,
     new_slot_task_id,
     schedule_address,
+    slot_id_for_handle,
 )
 from mindroom.steward_duties import moderator_rights_message
 from mindroom.tool_approval_grants import ScheduledCallBinding, canonical_arguments
@@ -85,6 +86,7 @@ __all__ = [
     "build_edited_scheduled_workflow",
     "cancel_all_scheduled_tasks",
     "cancel_scheduled_task",
+    "decode_legacy_pending",
     "decode_slot_event",
     "edit_scheduled_task",
     "get_scheduled_task",
@@ -772,20 +774,27 @@ async def read_schedule_event(
     return event
 
 
-def _pending_legacy_id(room_id: str, event: object, authors: frozenset[str]) -> str | None:
+def decode_legacy_pending(
+    room_id: str,
+    event: object,
+    authors: frozenset[str],
+) -> tuple[ScheduledTaskRecord, dict[str, object]] | None:
+    """Recognize actionable legacy payloads only for conversion or unresolved-mutation diagnostics."""
     if not isinstance(event, dict) or event.get("type") != SCHEDULED_TASK_EVENT_TYPE:
         return None
     content = trusted_schedule_content(room_id, event, authors)
-    legacy = legacy_task_content(event, content) if content else None
-    if legacy is None or legacy[1]["status"] != "pending":
+    if (
+        not content
+        or content.get("status", "pending") != "pending"
+        or not (legacy := legacy_task_content(event, content))
+    ):
         return None
     task = _parse_scheduled_task_record(room_id, *legacy)
-    if task is None or task.workflow.room_id != room_id:
-        return None
-    workflow = task.workflow
-    return (
-        task.task_id if (workflow.execute_at if workflow.schedule_type == "once" else workflow.cron_schedule) else None
-    )
+    if task is not None and task.workflow.room_id == room_id:
+        workflow = task.workflow
+        if workflow.execute_at if workflow.schedule_type == "once" else workflow.cron_schedule:
+            return task, legacy[1]
+    return None
 
 
 async def _read_scheduled_task_state(
@@ -796,14 +805,14 @@ async def _read_scheduled_task_state(
     *,
     report_pending_upgrade: bool = False,
 ) -> tuple[ScheduledTaskRecord, dict[str, object]] | None:
-    slot_id = task_id if is_slot_task_id(task_id) else migrated_slot_id(room_id, task_id)
+    slot_id = slot_id_for_handle(room_id, task_id)
     event = await read_schedule_event(client, room_id, schedule_address(slot_id))
     authors = persisted_bot_user_ids(runtime_paths)
     record = decode_slot_event(room_id, event, authors) if event is not None else None
     if record is None:
         if report_pending_upgrade and slot_id != task_id:
             legacy = await read_schedule_event(client, room_id, (SCHEDULED_TASK_EVENT_TYPE, task_id))
-            if _pending_legacy_id(room_id, legacy, authors) is not None:
+            if decode_legacy_pending(room_id, legacy, authors) is not None:
                 raise ScheduledTaskUpgradePendingError(task_id)
         return None
     if record.task_id != slot_id or task_id not in (record.task_id, record.legacy_id):
@@ -867,7 +876,7 @@ async def require_scheduled_task(
     runtime_paths: RuntimePaths,
 ) -> ScheduledTaskRecord:
     """Read the task to edit, distinguishing a missing handle from a pending upgrade."""
-    slot_id = task_id if is_slot_task_id(task_id) else migrated_slot_id(room_id, task_id)
+    slot_id = slot_id_for_handle(room_id, task_id)
     async with scheduled_task_state_lock(client, room_id, slot_id):
         stored = await _read_scheduled_task_state(client, room_id, task_id, runtime_paths, report_pending_upgrade=True)
     if stored is None:
@@ -1646,7 +1655,7 @@ async def cancel_scheduled_task(
         SchedulingError: Why the task was not cancelled; ScheduledTaskNotFoundError when the room does not store it.
 
     """
-    slot_id = task_id if is_slot_task_id(task_id) else migrated_slot_id(room_id, task_id)
+    slot_id = slot_id_for_handle(room_id, task_id)
     async with scheduled_task_state_lock(client, room_id, slot_id):
         stored = await _read_scheduled_task_state(client, room_id, task_id, runtime_paths, report_pending_upgrade=True)
         if stored is None:
@@ -1676,8 +1685,9 @@ def _pending_cancellation_handles(
     handles = {task.task_id: task.task_id for task in task_records(room_id, response, runtime_paths)}
     authors = persisted_bot_user_ids(runtime_paths)
     for event in response.events:
-        if (legacy_id := _pending_legacy_id(room_id, event, authors)) is not None:
-            handles.setdefault(migrated_slot_id(room_id, legacy_id), legacy_id)
+        if (decoded := decode_legacy_pending(room_id, event, authors)) is not None:
+            old_id = decoded[0].task_id
+            handles.setdefault(migrated_slot_id(room_id, old_id), old_id)
     return handles
 
 

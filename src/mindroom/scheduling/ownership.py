@@ -9,7 +9,9 @@ import nio
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
-__all__ = ["room_from_state"]
+__all__ = ["ROOM_AUTH_STATE", "room_from_state"]
+
+ROOM_AUTH_STATE = ("m.room.create", "m.room.member", "m.room.power_levels", "m.room.encryption")
 
 
 def room_from_state(room_id: str, own_user_id: str, events: Iterable[dict[str, object]]) -> nio.MatrixRoom:

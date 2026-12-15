@@ -42,7 +42,6 @@ class ReadyRuntime(_MultiAgentOrchestrator):
         super().__post_init__()
         self.running = True
         self._runtime_ready_event.set()
-        self._rooms._memberships_ready.set()
         self.config_reload.status = ConfigReloadStatus(status="applied", fingerprint=self.config.source_fingerprint)
 
     def running_entity_names(self) -> frozenset[str]:

@@ -121,8 +121,6 @@ class BotRoomLifecycleDeps:
     on_configured_room_joined: Callable[[str], Awaitable[None]]
     # Restore state-driven features after configured, invited, and listed joins.
     on_room_joined: Callable[[str], Awaitable[None]]
-    # Configured/startup schedule recovery is a separate pass after fleet membership setup.
-    recover_joined_schedules: Callable[[str], None]
     # Publishes the entity's server state in a room it is in without a membership command.
     publish_server_state: Callable[[str], Awaitable[None]]
     get_conversation_reader: Callable[[], ConversationReader]
@@ -437,8 +435,8 @@ class BotRoomLifecycle:
         if event_id is None:
             self._logger().warning("Managed room notice delivery failed", room_id=room.room_id)
 
-    async def join_configured_rooms(self) -> None:
-        """Join configured, retained and invited rooms this bot should preserve."""
+    async def join_configured_rooms(self) -> set[str]:
+        """Join configured, retained and invited rooms, returning already joined rooms outside that pass."""
         invited_rooms = await self._invited_room_ids_after_joined_invites()
         client = self._client()
         joined_rooms = await get_joined_rooms(client)
@@ -500,6 +498,7 @@ class BotRoomLifecycle:
             self.deps.agent_name,
             self.deps.get_agent_bot,
         )
+        return current_rooms - configured_and_retained - invited_only
 
     async def _forget_unreachable_invited_room(self, room_id: str, error: HttpError) -> bool:
         """Remove a stale saved room, without dropping its pending invite or racing a new join."""
@@ -549,10 +548,7 @@ class BotRoomLifecycle:
         await leave_non_dm_rooms(
             client,
             rooms_to_leave,
-            leave_room_action=lambda room_id: self.deps.change_membership(
-                room_id,
-                "leave",
-            ),
+            leave_room_action=lambda room_id: self.deps.change_membership(room_id, "leave"),
         )
 
     async def leave_all_rooms(self, *, timeout_seconds: float) -> None:
@@ -825,7 +821,6 @@ class BotRoomLifecycle:
             if not joined:
                 await self._send_managed_room_notice(room, sender)
             await self._room_joined(room.room_id)
-            self.deps.recover_joined_schedules(room.room_id)
             await self._forget_pending_room_invite(room.room_id, expected_sender=sender)
 
     async def _is_contact_room(self, room_id: str) -> bool:
@@ -921,7 +916,6 @@ class BotRoomLifecycle:
             if joined and await names_canonical_parent(self._client(), room_id, parent_id):
                 self._logger().info("Joined listed room", room_id=room_id, parent_id=parent_id)
                 await self._room_joined(room_id)
-                self.deps.recover_joined_schedules(room_id)
                 return
             await self.forget_invited_room(room_id)
             if joined:
