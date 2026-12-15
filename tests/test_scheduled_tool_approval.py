@@ -64,6 +64,7 @@ from mindroom.scheduling.tasks import (
     get_scheduled_tasks_for_room,
     save_edited_scheduled_task,
     scheduled_call_workflow_digest,
+    task_records,
 )
 from mindroom.tool_approval_grants import ScheduledCallBinding, canonical_arguments
 from mindroom.tool_jobs.execution import agent_tool_middleware
@@ -2078,15 +2079,19 @@ async def test_cancelling_a_task_settles_its_scheduled_call_card(tmp_path: Path,
     event = scheduled_task_state_event(slot_id, existing)
     if legacy:
         event = {
+            **event,
             "type": SCHEDULED_TASK_EVENT_TYPE,
             "state_key": handle,
-            "sender": event["sender"],
-            "room_id": room_id,
             "content": {**existing, "legacy_id": "unrelated-approval"},
-        }  # A snapshot need not carry the exact read's event ID to advertise pending work.
+        }
     serve_room_schedule_state(client, room_id, [event])
     paths = schedule_runtime_paths(tmp_path)
     [pending] = await get_scheduled_tasks_for_room(client, room_id, paths)
+    if legacy:
+        # A decoded snapshot need not carry the exact read's event ID to advertise pending work.
+        snapshot = {key: value for key, value in event.items() if key != "event_id"}
+        state = nio.RoomGetStateResponse([snapshot], room_id)
+        assert task_records(room_id, state, paths, include_unresolved_legacy=True) == [pending]
 
     with scheduled_call_approvals(withdraw_scheduled_call_approval=cancel):
         result = await cancel_scheduled_task(client, room_id, handle, paths)
