@@ -1069,7 +1069,7 @@ class _MultiAgentOrchestrator:
 
     def _commit_plugins(self, staged: _StagedPlugins, config: Config) -> PluginReloadResult:
         """Publish the staged plugins, hooks and watcher baselines together."""
-        if self._shutdown_pending():
+        if self._stopping:
             msg = "Cannot publish plugins during shutdown."
             raise RuntimeError(msg)
         result = publish_plugins(staged.generation)

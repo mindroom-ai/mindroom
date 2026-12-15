@@ -712,23 +712,12 @@ class ScriptRuntimeLifecycle:
         if unfinished:
             await self._drain_already_revoked_runs()
 
-        launch_fence_started = False
-        try:
-            async with asyncio.timeout(self.pass_timeout_seconds):
-                async with self._worker_refresh_lock:
-                    if not self._reload_launch_fence_started:
-                        await self.manager.begin_startup_reconciliation()
-                        self._reload_launch_fence_started = True
-                        launch_fence_started = True
-                    self.broker.close_call_admission()
-                if await self._snapshot_unfinished_runs():
-                    raise ScriptReloadBlockedError(_PLUGIN_RELOAD_UNFINISHED_MESSAGE)  # noqa: TRY301 - unwind the fence.
-        except BaseException as exc:
-            if launch_fence_started:
-                await self.finish_reload()
-            if isinstance(exc, TimeoutError):
-                raise ScriptReloadBlockedError(_RELOAD_DEADLINE_MESSAGE) from None
-            raise
+        async def verify_idle(runs: Sequence[ScriptRunRecord]) -> None:
+            if runs:
+                raise ScriptReloadBlockedError(_PLUGIN_RELOAD_UNFINISHED_MESSAGE)
+
+        # One read under the fence, not an interruption pass eligible for retries.
+        await self._apply_fenced_update(verify_idle, plugins_changed=False)
 
     async def _apply_fenced_update(
         self,

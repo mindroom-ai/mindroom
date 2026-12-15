@@ -1370,6 +1370,7 @@ async def test_shutdown_during_plugin_reload_releases_fence_without_publishing(
         config: Config,
         watch: orchestrator_module._PluginWatchCapture,
     ) -> orchestrator_module._StagedPlugins:
+        assert runtime._reload_launch_fence_started
         staged = await prepare(config, watch)
         shutdown_requested.set()
         return staged
@@ -2035,6 +2036,33 @@ async def test_initialize_binds_nothing_when_entity_account_preparation_fails(tm
 
     assert orchestrator._open_journal is None
     assert orchestrator.agent_bots == {}
+
+
+@pytest.mark.asyncio
+async def test_initialize_can_finish_after_shutdown_is_requested(tmp_path: Path) -> None:
+    """The shutdown signal closes reload admission without failing already-running initialization."""
+    write_hook_plugin(tmp_path / "plugin", "demo", [_audit])
+    config = _runtime_bound_config(Config(plugins=["./plugin"], server_emoji={"enabled": False}), tmp_path)
+    shutdown_requested = asyncio.Event()
+    orchestrator = _MultiAgentOrchestrator(
+        runtime_paths_for(config),
+        config=config,
+        shutdown_requested=shutdown_requested,
+    )
+
+    async def prepare_accounts(*_args: object, **_kwargs: object) -> dict[str, AgentMatrixUser]:
+        shutdown_requested.set()
+        return {}
+
+    try:
+        with patch("mindroom.orchestrator.prepare_managed_accounts", side_effect=prepare_accounts):
+            await orchestrator.initialize(sync_mcp=False)
+
+        assert shutdown_requested.is_set()
+        assert not orchestrator._stopping
+        assert _live_hook_plugins(orchestrator) == ["demo"]
+    finally:
+        await orchestrator.stop()
 
 
 @pytest.mark.asyncio

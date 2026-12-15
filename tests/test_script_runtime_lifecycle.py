@@ -2233,6 +2233,48 @@ async def test_passive_plugin_reload_rechecks_for_a_launch_at_the_fence(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_passive_plugin_reload_releases_fence_when_idle_recheck_times_out(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stalled fenced store read still reopens both launch and call admission."""
+    runtime_paths = _runtime_paths(tmp_path)
+    store = ScriptRunStore(runtime_paths)
+    manager = _manager_stub(request_revocation=MagicMock())
+    broker = _mock_broker()
+    runtime = _lifecycle(
+        runtime_paths,
+        manager=manager,
+        store=store,
+        broker=broker,
+        pass_timeout_seconds=_LOADED_HOST_PASS_TIMEOUT_SECONDS,
+    )
+    runtime.bind_api("http://primary.test")
+    release_read = threading.Event()
+
+    def list_runs(*, include_finished: bool) -> list[ScriptRunRecord]:
+        assert not include_finished
+        if runtime._reload_launch_fence_started:
+            release_read.wait()
+        return []
+
+    monkeypatch.setattr(store, "list_runs", list_runs)
+    try:
+        with pytest.raises(ScriptReloadBlockedError, match="before the reload deadline"):
+            async with asyncio.timeout(5):
+                await runtime.interrupt_for_plugin_reload(only_if_idle=True)
+    finally:
+        release_read.set()
+
+    assert not runtime._reload_launch_fence_started
+    manager.request_revocation.assert_not_called()
+    manager.begin_startup_reconciliation.assert_awaited_once()
+    manager.end_startup_reconciliation.assert_awaited_once()
+    broker.close_call_admission.assert_called_once()
+    broker.open_call_admission.assert_called_once()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stall_at", [1, 2], ids=["pre-drain-baseline", "pre-drain-confirmation"])
 async def test_plugin_reload_blocks_without_fencing_when_a_pre_drain_snapshot_stalls(
     tmp_path: Path,
