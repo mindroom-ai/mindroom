@@ -256,7 +256,9 @@ export function AgentTable({
             </span>
           </div>
         )}
-        <div className="relative min-w-0 grow basis-52 @xl:max-w-96">
+        <div
+          className={`relative min-w-0 grow @xl:max-w-96 ${embedded ? "basis-52" : "basis-full @xl:ms-auto @xl:basis-0"}`}
+        >
           <Search
             className="absolute start-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"
             aria-hidden="true"
