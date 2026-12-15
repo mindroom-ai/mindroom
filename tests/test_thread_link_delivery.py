@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
@@ -173,8 +174,27 @@ async def test_send_origin_is_scoped_to_permitted_branch(server: ThreadLinksMatr
 
 
 async def test_start_is_listed_before_sync_echo_even_with_only_a_point_read(server: ThreadLinksMatrix) -> None:
-    """Discovery sees the actual sent message before it exists in the journal."""
-    await server.message(server.context.room_id, "$planning")
+    """Live discovery gets a chance before busy edited history consumes the room budget."""
+    work = server.context.room_id
+    await server.message(work, "$planning")
+    for i in range(21):
+        event_id = f"$older-{i}"
+        await server.message(work, event_id)
+        await server.message(
+            work,
+            f"$edit-{i}",
+            "* No link",
+            **{
+                "m.relates_to": {"rel_type": "m.replace", "event_id": event_id},
+                "m.new_content": {"msgtype": "m.text", "body": "No link"},
+            },
+        )
+
+    async def get_event(room_id: str, event_id: str) -> nio.RoomGetEventResponse | nio.RoomGetEventError:
+        if event_id.startswith("$older-"):
+            await asyncio.sleep(0.1)
+        return server.get_event(room_id, event_id)
+
     server.echo_sends = False
     with tool_runtime_context(server.context):
         result = json.loads(
@@ -182,7 +202,8 @@ async def test_start_is_listed_before_sync_echo_even_with_only_a_point_read(serv
         )
     assert result["status"] == "ok"
     root = result["thread_id"]
-    assert (await server.tool())["links"][0]["thread_id"] == root
+    with patch.object(server.context.client, "room_get_event", AsyncMock(side_effect=get_event)):
+        assert (await server.tool())["links"][0]["thread_id"] == root
     server.hidden_history_events.add(root)
     assert (await server.tool(thread_id=root))["links"][0]["evidence"][0]["kind"] == "started"
 

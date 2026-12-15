@@ -160,6 +160,41 @@ async def test_pair_hidden_without_both_history_and_audience_proofs(server: Thre
     assert "$notes" not in json.dumps(rejected)
 
 
+@pytest.mark.parametrize("late_requester", [False, True])
+@pytest.mark.parametrize("late_in_source", [False, True])
+async def test_encrypted_shared_history_does_not_authorize_pre_join_links(
+    server: ThreadLinksMatrix,
+    *,
+    late_requester: bool,
+    late_in_source: bool,
+) -> None:
+    """Even when the bot can read both halves, a late join does not establish key access."""
+    work, notes = server.rooms
+    for room in server.rooms.values():
+        room.encrypted = True
+    await server.message(work, "$planning")
+    await server.message(notes, "$notes")
+    for half in server.fixture["manualHalves"]:
+        await server.ingest(half)
+    assert (await server.tool())["links"]
+
+    late_user = server.context.requester_id if late_requester else "@late:example.org"
+    if not late_requester:
+        for room in server.rooms.values():
+            room.add_member(late_user, "Participant", None)
+    late_room = work if late_in_source else notes
+
+    def room_state(room_id: str) -> nio.RoomGetStateResponse:
+        state = room_state_from_room(server.rooms[room_id])
+        if room_id == late_room:
+            membership = next(event for event in state.events if event.get("state_key") == late_user)
+            membership["origin_server_ts"] = 1000
+        return state
+
+    cast("AsyncMock", server.context.client.room_get_state).side_effect = room_state
+    assert not (await server.tool()).get("links")
+
+
 async def test_fixture_evidence_edits_redaction_and_original_metadata(server: ThreadLinksMatrix) -> None:
     """One counterpart can have several reasons, which are independently retractable."""
     work, notes = server.rooms

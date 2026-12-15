@@ -10190,6 +10190,7 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.hooks.execution",
     "mindroom.judgment.observation",
+    "mindroom.turn_origin",
     "mindroom.turn_restrictions",
     "mindroom.hooks.context",
     "mindroom.hooks.types",

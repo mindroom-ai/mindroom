@@ -301,6 +301,10 @@ async def collect_thread_links(
                     async with asyncio.timeout(_ROOM_READ_DEADLINE):
                         if await access.room(room_id) is None:
                             return
+                        # See acknowledged sends before serial history validation spends the room budget.
+                        for event_id in sorted(await _recent_originals(access, room_id)):
+                            edges = await _automatic_edges(access, focus, other, room_id, event_id, None, opaque)
+                            evidence.update(edges)
                         records.update(await room_markers(access, room_id))
                         roots = tuple(ep.thread_id for ep in endpoints if ep.room_id == room_id)
                         messages = await _projected_candidates(access, room_id, roots)
@@ -308,9 +312,6 @@ async def collect_thread_links(
                             evidence.update(
                                 await _automatic_edges(access, focus, other, room_id, event_id, message, opaque),
                             )
-                        for event_id in sorted(await _recent_originals(access, room_id)):
-                            edges = await _automatic_edges(access, focus, other, room_id, event_id, None, opaque)
-                            evidence.update(edges)
 
             await asyncio.gather(*(scan_room(room_id) for room_id in rooms))
             evidence.update(await _remote_edges(access, focus, other, records, opaque))

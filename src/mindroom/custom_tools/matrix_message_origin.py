@@ -79,7 +79,7 @@ async def prepare_origin(
             if keyed and not await _clear_pair(access, source.room_id, room_id):
                 # Neither a pending payload nor its plaintext receipt can safely hold the pair.
                 return {}, None
-            trigger = context.membership_turn_id  # The envelope's source; not necessarily the reply target.
+            trigger = context.visible_turn_source_event_id
             anchor = (
                 trigger if is_event_id(trigger) and await _visible_source(access, source, trigger, room_id) else root
             )

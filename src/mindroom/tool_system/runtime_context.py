@@ -32,6 +32,7 @@ from mindroom.tool_system.worker_routing import (
     build_tool_execution_identity,
     detached_execution_identity,
 )
+from mindroom.turn_origin import TurnIntent
 from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.workers.placements import placement_for_session
 
@@ -192,6 +193,7 @@ class ToolRuntimeContext:
     persona: SubagentPersona | None = None
     membership: PrincipalStore | None = None
     membership_turn_id: str | None = None
+    _routed_source_event_id: str | None = field(default=None, kw_only=True, repr=False, compare=False)
     source_kind: str | None = None
     silent: bool = field(default=False, kw_only=True)
     config_provider: Callable[[], Config] | None = None
@@ -376,6 +378,11 @@ class ToolRuntimeContext:
     def reply_to_event_id(self) -> str | None:
         """Return the reply event ID from the canonical target."""
         return self.target.reply_to_event_id
+
+    @property
+    def visible_turn_source_event_id(self) -> str | None:
+        """The triggering event, substituting the trusted human source for a hidden steward route."""
+        return self._routed_source_event_id or self.membership_turn_id
 
     @property
     def session_id(self) -> str:
@@ -617,6 +624,11 @@ class ToolRuntimeSupport:
             orchestrator=self.runtime.orchestrator,
             membership=self.membership,
             membership_turn_id=source_envelope.source_event_id if source_envelope is not None else None,
+            _routed_source_event_id=(
+                source_envelope.target.reply_to_event_id
+                if source_envelope is not None and source_envelope.origin.intent is TurnIntent.ROUTER_HANDOFF
+                else None
+            ),
             source_kind=source_envelope.source_kind if source_envelope is not None else None,
             silent=source_envelope is not None and source_envelope.origin.silent,
             automation_origin=(

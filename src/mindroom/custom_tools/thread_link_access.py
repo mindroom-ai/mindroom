@@ -102,6 +102,7 @@ class LinkAccess:
                     ctx.runtime_paths,
                     source=(room_id, source[0]),
                     output=(output_room_id, output[0]),
+                    requester_id=ctx.requester_id,
                     timestamp=ts,
                 )
             if not self._audience[key]:
