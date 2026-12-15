@@ -8081,6 +8081,7 @@ visibility = [
     "mindroom.matrix.users",
     "mindroom.orchestration.runtime",
     "mindroom.room_steward",
+    "mindroom.scheduling.legacy_upgrade",
 ]
 
 [[modules]]
@@ -12700,7 +12701,7 @@ visibility = [
 [[interfaces]]
 expose = ["single_attempt_transport"]
 from = ["mindroom.matrix.client_session"]
-visibility = ["mindroom.matrix.large_messages", "mindroom.matrix.personal_rooms"]
+visibility = ["mindroom.matrix.large_messages", "mindroom.matrix.personal_rooms", "mindroom.scheduling.legacy_upgrade"]
 
 [[interfaces]]
 expose = ["MatrixRoomSendAbortedError"]
