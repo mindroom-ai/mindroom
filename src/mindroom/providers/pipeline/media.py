@@ -12,7 +12,7 @@ Item-specific rejections (``ProviderError.rejected_media``) remove only those it
 an error naming media kinds removes only those kinds present. Untyped rejections and failed narrowed retries
 use the all-media-free backstop. Explicitly named unsupported kinds are remembered for the route only after a
 successful retry sends no items of those kinds, and WebP incompatibility is remembered only after a transcoded
-retry succeeds without stripping images. A Codex MIME rejection traced to rendered inline files remembers just
+retry succeeds without stripping images. A MIME rejection traced to rendered inline files remembers just
 their IDs in the current model loop after a successful targeted retry on the same route. Input size/type errors never
 teach route media-kind capabilities, nor do failed, cancelled, or partially visible attempts.
 """
@@ -171,7 +171,7 @@ def _prepared_messages(
 def _known_rejected_files(inner: ModelProvider, request: ModelRequest) -> frozenset[str]:
     # Bound headers can change the route at every send; the configured key cannot identify it.
     if request.rejected_inline_files and not has_bound_request_headers() and any(msg.files for msg in request.messages):
-        return request.rejected_inline_files.get(inner.cache_route_key, frozenset())
+        return request.rejected_inline_files.get((inner.cache_route_key, request.fallback_model), frozenset())
     return frozenset()
 
 
@@ -395,7 +395,9 @@ def _remember_successful_omissions(
         and (files := request.rejected_inline_files) is not None
         and not has_bound_request_headers()
     ):
-        files[answered_route] = files.get(answered_route, frozenset()) | failure.rejected_media
+        # Distinct aliases can have the same cache fingerprint but different credentials.
+        key = (answered_route, request.fallback_model)
+        files[key] = files.get(key, frozenset()) | failure.rejected_media
     if (
         state.transcoded_webp
         and not state.stripped_image
@@ -483,7 +485,8 @@ async def media_fallback_stream(
                 messages = _without_media(state.base, removed, ids | rejected, fallback_prompt)
                 state.removed_kinds = remaining - _media_kinds(messages)
                 state.stripped_image |= "image" in removed or any(sent[mid] == "image" for mid in rejected)
-                return Retry(replace(request, messages=messages))
+                stamp = bool(rejected) and isinstance(error, InvalidRequest) and error.rejected_inline_route is not None
+                return Retry(replace(request, messages=messages, stamp_inline_retry_route=stamp))
         state.sent_broad = True
         state.removed_kinds = remaining
         state.stripped_image = state.stripped_image or "image" in remaining

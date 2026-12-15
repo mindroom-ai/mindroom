@@ -25,6 +25,7 @@ from mindroom.providers.errors import (
     quota_display_error,
     retry_after_seconds,
 )
+from mindroom.providers.names import is_unpinned_openrouter_route
 from mindroom.providers.openai.media import file_part_name
 from mindroom.redaction import redact_sensitive_text
 
@@ -32,9 +33,10 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
     from mindroom.llm.messages import Message
-    from mindroom.llm.provider import MediaKind
+    from mindroom.llm.provider import MediaKind, ModelIdentity
 
 __all__ = [
+    "attribute_openrouter_file_rejection",
     "body_retry_after",
     "provider_error",
     "rejected_download_media",
@@ -71,6 +73,12 @@ _REJECTED_EXTENSION = re.compile(r"but got (\.[a-z0-9]{1,16})(?![a-z0-9])")
 # OpenRouter wraps upstream 400s in this generic message and puts the upstream payload in ``metadata.raw``.
 _OPENROUTER_PROVIDER_ERROR = "Provider returned error"
 _MAX_UPSTREAM_DETAIL_CHARS = 500
+_OPENROUTER_FILE_VALIDATOR = re.compile(
+    rf"{_OPENROUTER_PROVIDER_ERROR}: Invalid file data: '[^'\r\n]+\.file_data'\. "
+    r"Expected a base64-encoded data URL with a valid file MIME type \(e\.g\. 'data:[^'\r\n]+'\), "
+    r"but got unsupported MIME type '(?P<mime>[\w.+-]+/[\w.+-]+)'\."
+    r"(?: Please see \S+ for supported file types\.)?",
+)
 
 
 def sdk_failures() -> type[Exception]:
@@ -222,6 +230,44 @@ def rejected_download_media(
     return media_ids(messages, "image") if names & IMAGE_DOWNLOAD_ERROR_CODES else frozenset()
 
 
+def attribute_openrouter_file_rejection(
+    failure: ProviderError,
+    body: Mapping[str, Any],
+    inline_file_ids: Mapping[int, str] | None,
+    *,
+    identity: ModelIdentity,
+    learning_route: str | None,
+) -> bool:
+    """Handle OpenRouter's wrapped file validator without interpreting either of its rewritten paths."""
+    if (
+        identity.endpoint != OPENROUTER_BASE_URL_DEFAULT
+        or not isinstance(failure, InvalidRequest)
+        or failure.status_code != 400
+        or (validator := _OPENROUTER_FILE_VALIDATOR.fullmatch(str(failure))) is None
+    ):
+        return False
+    if not inline_file_ids:
+        return True  # Even without typed parts, do not fall through to OpenRouter's rewritten indices.
+    mime = validator["mime"].casefold()
+    ids = {
+        inline_file_ids.get(id(fields))
+        for fields in _sent_file_parts(body)
+        if _data_url_type(fields.get("file_data")) == mime
+    }
+    # A part not rendered from a typed attachment is not removable by its attachment ID.
+    if ids and None not in ids:
+        failure.rejected_media = frozenset(mid for mid in ids if mid is not None)
+        if (
+            mime in {"application/zip", "application/x-zip-compressed"}
+            and learning_route is not None
+            and body.get("model") == identity.id
+            and re.fullmatch(r"openai/[\w.-]+", identity.id) is not None
+            and not is_unpinned_openrouter_route(identity.id, body)
+        ):
+            failure.rejected_inline_route = learning_route
+    return True
+
+
 def rejected_inline_files(
     error: Exception,
     failure: InvalidRequest,
@@ -311,7 +357,8 @@ def _data_url_type(value: object) -> str | None:
     """Return the MIME type a ``data:`` URL declares, or None for any other value."""
     if not isinstance(value, str) or not value.startswith("data:"):
         return None
-    return value.removeprefix("data:").partition(";")[0].casefold() or None
+    end = value.find(";", len("data:"))
+    return value[len("data:") : end if end != -1 else None].casefold() or None
 
 
 def _sent_file_parts(body: Mapping[str, Any]) -> Iterator[Mapping[str, Any]]:

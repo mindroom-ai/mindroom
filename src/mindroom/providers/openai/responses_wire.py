@@ -274,8 +274,14 @@ def request_replay(
 def _prompt_item(message: Message, provider: str, inline_file_ids: dict[int, str] | None) -> dict[str, Any]:
     """Return a system or user message as a Responses input message with its images, videos, and files."""
     item: dict[str, Any] = {"role": "developer" if message.role == "system" else "user"}
-    if message.content is not None:
-        item["content"] = message.content
+    if isinstance(content := message.content, list):
+        # Media fallback appends a plain text block; Responses needs input_text for prompt blocks.
+        item["content"] = [
+            {**part, "type": "input_text"} if isinstance(part, dict) and part.get("type") == "text" else part
+            for part in content
+        ]
+    elif content is not None:
+        item["content"] = content
     if message.images and isinstance(message.content, str):
         item["content"] = [
             {"type": "input_text", "text": message.content},
