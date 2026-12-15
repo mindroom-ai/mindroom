@@ -1,4 +1,4 @@
-import { type FormEvent, useEffect, useRef, useState } from "react";
+import { type FormEvent, useContext, useEffect, useRef, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -37,7 +37,10 @@ import {
   ServiceHosts,
 } from "./EgressServiceTable";
 import { coversGithub } from "./githubLimits";
-import { useConnectionsHost } from "./connectionsHost";
+import {
+  EgressSignInScopeContext,
+  useConnectionsHost,
+} from "./connectionsHost";
 import type { OAuthAuthorization } from "./oauthPopup";
 import { errorText, type RequestErrorMessages } from "./request";
 import { SharedAccountDialog } from "./SharedAccountDialog";
@@ -141,6 +144,7 @@ export function EgressServiceItem({
     connect: authorizeConnect,
     embedded,
   } = useConnectionsHost();
+  const getSignInScope = useContext(EgressSignInScopeContext);
   const [editing, setEditing] = useState(false);
   const [secret, setSecret] = useState("");
   const [busy, setBusy] = useState<
@@ -233,7 +237,7 @@ export function EgressServiceItem({
   const run = async (
     kind: "save" | "remove" | "connect" | "disconnect" | "reuse",
     failure: string,
-    action: (signal: AbortSignal) => Promise<unknown>,
+    action: (signal: AbortSignal) => Promise<void | false>,
   ) => {
     setConfirm(null);
     operation.current?.abort();
@@ -242,8 +246,8 @@ export function EgressServiceItem({
     setBusy(kind);
     setError(null);
     try {
-      await action(controller.signal);
-      if (controller.signal.aborted) return;
+      const completed = await action(controller.signal);
+      if (controller.signal.aborted || completed === false) return;
       if (kind === "save") closeEditor();
       onChanged();
     } catch (cause) {
@@ -282,6 +286,8 @@ export function EgressServiceItem({
   const connect = (allowAccess?: EgressAccess) => {
     if (!oauth || busy !== null) return;
     const { provider } = oauth;
+    const pendingScope = embedded && getSignInScope();
+    if (pendingScope?.aborted) return;
     const allowReuse = allowAccess
       ? write(paths.reuse, "PUT", reuseBody(allowAccess))
       : null;
@@ -303,10 +309,24 @@ export function EgressServiceItem({
           if (signal.aborted) return;
           onChanged(); // The allowance persists even if sign-in is cancelled.
         }
-        return authorizeConnect(provider, start, signal, accountConnected, {
-          agentName: agent.displayName,
-          serviceName: service.display_name,
-        });
+        if (pendingScope?.aborted) return false;
+        try {
+          await authorizeConnect(
+            provider,
+            start,
+            signal,
+            accountConnected,
+            {
+              agentName: agent.displayName,
+              serviceName: service.display_name,
+            },
+            pendingScope,
+          );
+        } catch (cause) {
+          if (!pendingScope?.aborted) throw cause;
+          return false;
+        }
+        return;
       }
       // Standalone opens the popup synchronously before it invokes this once.
       let waiting = true;

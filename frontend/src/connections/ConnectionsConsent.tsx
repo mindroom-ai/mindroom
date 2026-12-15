@@ -78,6 +78,7 @@ export function useConnectionsConsent(
     signal,
     _confirmConnected,
     displayLabel,
+    pendingScope,
   ) => {
     if (signal.aborted) throw new Error(CANCELLED);
     if (cancelActive.current)
@@ -93,6 +94,7 @@ export function useConnectionsConsent(
       const detach = () => {
         stopListening?.();
         signal.removeEventListener("abort", close);
+        pendingScope?.removeEventListener("abort", close);
         cancelActive.current = null;
       };
       cancelActive.current = () => {
@@ -113,6 +115,11 @@ export function useConnectionsConsent(
       };
       const start = async () => {
         if (controller.signal.aborted || starting) return;
+        if (pendingScope?.aborted) {
+          close();
+          return;
+        }
+        pendingScope?.addEventListener("abort", close, { once: true });
         starting = true;
         setDraft("");
         setPanel({ kind: "starting" });
@@ -143,6 +150,8 @@ export function useConnectionsConsent(
           const submit = async (receipt: string) => {
             if (!receipt || submitted || controller.signal.aborted) return;
             submitted = true;
+            // Leaving the action can abandon sign-in, not an exchange already submitted.
+            pendingScope?.removeEventListener("abort", close);
             stopListening?.();
             stopListening = undefined;
             setDraft("");

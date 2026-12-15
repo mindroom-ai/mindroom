@@ -23,6 +23,7 @@ export type ConnectAccount = (
   ...args: [
     ...Parameters<typeof connectWithPopup>,
     label?: ConnectionConsentLabel,
+    pendingScope?: AbortSignal,
   ]
 ) => ReturnType<typeof connectWithPopup>;
 
@@ -47,6 +48,11 @@ export const ConnectionsHostContext = createContext<ConnectionsHost>({
 });
 
 export const useConnectionsHost = () => useContext(ConnectionsHostContext);
+
+/** The open lifetime of one Agent Keys row, sampled before any allowance write. */
+export const EgressSignInScopeContext = createContext<
+  () => AbortSignal | undefined
+>(() => undefined);
 
 export function useConnectionsRefresh(refresh: () => void) {
   const { subscribeConnected } = useConnectionsHost();

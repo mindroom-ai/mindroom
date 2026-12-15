@@ -585,8 +585,7 @@ const groupedAgent = {
   })),
 };
 
-it("discards a late receipt when search removes the sign-in action, not when search matches it", async () => {
-  const flowId = "example_files_123";
+function mockReturnChannel() {
   const receiver = new EventTarget();
   const close = vi.fn();
   vi.stubGlobal(
@@ -596,6 +595,12 @@ it("discards a late receipt when search removes the sign-in action, not when sea
       close = close;
     },
   );
+  return { receiver, close };
+}
+
+it("discards a late receipt when search removes the sign-in action, not when search matches it", async () => {
+  const flowId = "example_files_123";
+  const { receiver, close } = mockReturnChannel();
   const answer = vi.fn<Answer>((path, init) => {
     if (path === api) return json({ agents: [groupedAgent] });
     if (path.endsWith("/status"))
@@ -771,6 +776,107 @@ it("completes the original grouped consent after resizing the default Agents pan
   ).toBeVisible();
 });
 
+it.each(["waiting", "submitting"] as const)(
+  "collapses an Agent Keys row while its sign-in is %s",
+  async (phase) => {
+    const flowId = "example_keys_1234";
+    const { receiver, close } = mockReturnChannel();
+    let finishExchange!: (value: Response) => void;
+    const exchange = new Promise<Response>((resolve) => {
+      finishExchange = resolve;
+    });
+    const complete = vi.fn(
+      (_signal: AbortSignal | null | undefined) => exchange,
+    );
+    const props = workspaceProps((path, init) => {
+      if (path === `${api}/egress`)
+        return json({
+          agents: [
+            keyAgent([credentialService({ oauth: oauthStatus() })]),
+            { ...keyAgent(), agent_name: "other_reader" },
+          ],
+        });
+      if (path.endsWith("/connect"))
+        return json({
+          provider: "github",
+          auth_url: "https://auth.example.test/consent",
+          completion_origin: window.location.origin,
+          flow_id: flowId,
+          completion_secret: "sample-proof",
+        });
+      if (path === `${api}/oauth/complete`) return complete(init.signal);
+      return baseResponse(path);
+    });
+    render(
+      <ConnectionsWorkspace
+        {...props}
+        view="keys"
+        identity={{ ...identity, egress_enabled: true }}
+      />,
+    );
+    const expand = await screen.findAllByRole("button", {
+      name: "Expand Reader agent",
+    });
+    expand.forEach((button) => fireEvent.click(button));
+    const [owner, other] = screen.getAllByRole("button", {
+      name: "Collapse Reader agent",
+    });
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Connect GitHub for Agent Keys for GitHub",
+      }),
+    );
+    fireEvent.click(
+      await screen.findByRole("link", { name: "Continue in browser" }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Hide for now" }));
+    fireEvent.click(other);
+    const resume = () =>
+      screen.queryByRole("button", { name: "Resume sign-in" });
+    expect(resume()).toBeVisible();
+    expect(close).not.toHaveBeenCalled();
+    const receive = () =>
+      act(async () =>
+        receiver.dispatchEvent(
+          new MessageEvent("message", {
+            origin: window.location.origin,
+            data: { flow_id: flowId, receipt: "r".repeat(43) },
+          }),
+        ),
+      );
+    if (phase === "submitting") await receive();
+    fireEvent.click(owner);
+    if (phase === "waiting") {
+      await receive();
+      expect(complete).not.toHaveBeenCalled();
+    } else {
+      expect(complete).toHaveBeenCalledOnce();
+      expect(complete.mock.calls[0][0]?.aborted).toBe(false);
+      expect(screen.getByText(/Finishing sign-in/)).toBeVisible();
+      await act(async () =>
+        finishExchange(
+          json({
+            connected: ["github"],
+            skipped: [],
+            missing_capabilities: [],
+          }),
+        ),
+      );
+    }
+    expect(close).toHaveBeenCalledOnce();
+    expect(resume()).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/Browser sign-in in progress/),
+    ).not.toBeInTheDocument();
+    fireEvent.click(owner);
+    expect(
+      screen.getByRole("button", {
+        name: "Connect GitHub for Agent Keys for GitHub",
+      }),
+    ).toBeEnabled();
+  },
+);
+
 it.each([
   {
     behavior: "retries browser sign-in without writing Agent Keys reuse again",
@@ -780,11 +886,22 @@ it.each([
     behavior: "requires fresh consent after the Agent Keys allowance fails",
     reuseFails: true,
   },
-])("$behavior", async ({ reuseFails }) => {
+  {
+    behavior:
+      "keeps a pending Agent Keys allowance write but skips sign-in after collapse",
+    reuseFails: false,
+    collapse: true,
+  },
+])("$behavior", async ({ reuseFails, collapse }) => {
+  let finishAllowance!: (value: Response) => void;
+  const allowance = new Promise<Response>((resolve) => {
+    finishAllowance = resolve;
+  });
+  let writeSignal: AbortSignal | null | undefined;
   let reuseWrites = 0;
   let reuseAllowed = false;
   let starts = 0;
-  const props = workspaceProps((path) => {
+  const props = workspaceProps((path, init) => {
     if (path === `${api}/egress`)
       return json({
         agents: [
@@ -805,6 +922,10 @@ it.each([
       if (reuseFails && reuseWrites === 1)
         return json({ detail: "Could not allow Agent Keys." }, 409);
       reuseAllowed = true;
+      if (collapse) {
+        writeSignal = init.signal;
+        return allowance;
+      }
       return new Response(null, { status: 204 });
     }
     if (path.endsWith("/connect")) {
@@ -844,6 +965,20 @@ it.each([
 
   await openConsent();
   await confirmReuse();
+  if (collapse) {
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Collapse Reader agent" }),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "Expand Reader agent" }),
+    );
+    expect(writeSignal?.aborted).toBe(false);
+    await act(async () => finishAllowance(new Response(null, { status: 204 })));
+    expect(reuseWrites).toBe(1);
+    expect(starts).toBe(0);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    return;
+  }
   if (reuseFails) {
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Could not allow Agent Keys.",

@@ -1,5 +1,7 @@
+import { useLayoutEffect, useRef } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { AgentIdentity } from "./AgentAvatar";
+import { EgressSignInScopeContext } from "./connectionsHost";
 import { EgressAgentSection } from "./EgressAgentSection";
 import { keysSetText } from "./egressRowText";
 import { STACKED, STACKED_CELL, STACKED_LABEL } from "./stackedTable";
@@ -19,6 +21,14 @@ export function EgressAgentRow({
   onToggle: () => void;
   onChanged: () => void;
 }) {
+  const signInScope = useRef<AbortController | null>(null);
+  useLayoutEffect(() => {
+    if (!open) return;
+    const scope = new AbortController();
+    signInScope.current = scope;
+    return () => scope.abort();
+  }, [open]);
+
   return (
     <>
       <tr
@@ -66,11 +76,15 @@ export function EgressAgentRow({
           colSpan={2}
           className={`border-t border-border/60 p-0 ${STACKED_CELL}`}
         >
-          <EgressAgentSection
-            agent={agent}
-            catalog={catalog}
-            onChanged={onChanged}
-          />
+          <EgressSignInScopeContext
+            value={() => signInScope.current?.signal ?? AbortSignal.abort()}
+          >
+            <EgressAgentSection
+              agent={agent}
+              catalog={catalog}
+              onChanged={onChanged}
+            />
+          </EgressSignInScopeContext>
         </td>
       </tr>
     </>
