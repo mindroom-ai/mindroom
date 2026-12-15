@@ -38,9 +38,9 @@ if TYPE_CHECKING:
 __all__ = [
     "attribute_openrouter_file_rejection",
     "body_retry_after",
+    "codex_inline_file_rejection",
     "provider_error",
     "rejected_download_media",
-    "rejected_inline_files",
     "rejected_media",
     "sdk_failures",
 ]
@@ -247,23 +247,25 @@ def attribute_openrouter_file_rejection(
     ):
         return False
     mime = validator["mime"].casefold()
-    if inline_file_ids and (ids := _rendered_inline_file_ids(body, inline_file_ids, mime)):
-        pinned = (
-            body.get("model") == identity.id
-            and re.fullmatch(r"openai/[\w.-]+", identity.id) is not None
-            and not is_unpinned_openrouter_route(identity.id, body)
-        )
-        failure.inline_file_rejection = InlineFileRejection(ids, learning_route if pinned else None)
+    ids = _rendered_inline_file_ids(body, inline_file_ids, mime) if inline_file_ids else frozenset()
+    model_pinned = (
+        body.get("model") == identity.id
+        and re.fullmatch(r"openai/[\w.-]+", identity.id) is not None
+        and not is_unpinned_openrouter_route(identity.id, body)
+    )
+    failure.inline_file_rejection = InlineFileRejection(ids, learning_route if ids and model_pinned else None)
     return True  # Even without exact IDs, do not fall through to OpenRouter's rewritten indices.
 
 
-def rejected_inline_files(
+def codex_inline_file_rejection(
     error: Exception,
     failure: InvalidRequest,
     body: Mapping[str, Any],
     inline_file_ids: Mapping[int, str],
-) -> frozenset[str]:
-    """Trace an explicit Codex MIME rejection to the inline files actually sent under that type."""
+    *,
+    learning_route: str | None,
+) -> InlineFileRejection | None:
+    """Recognize a Codex MIME rejection of a rendered inline file, including a raw part without a typed ID."""
     import openai  # noqa: PLC0415 - keep the SDK out of module import time
 
     if (
@@ -272,11 +274,12 @@ def rejected_inline_files(
         or not isinstance(error.param, str)
         or not re.fullmatch(r"input\[\d+\]\.content\[\d+\]\.file_data", error.param)
     ):
-        return frozenset()
+        return None
     part = part_at(body, path_tokens(error.param))
-    if part is None or id(part) not in inline_file_ids or not (mime := _data_url_type(part.get("file_data"))):
-        return frozenset()
-    return _rendered_inline_file_ids(body, inline_file_ids, mime)
+    if part is None or part.get("type") != "input_file" or not (mime := _data_url_type(part.get("file_data"))):
+        return None
+    ids = _rendered_inline_file_ids(body, inline_file_ids, mime)
+    return InlineFileRejection(ids, learning_route if ids else None)
 
 
 def rejected_media(  # noqa: PLR0911 - one return per rule
@@ -352,7 +355,7 @@ def _sent_file_parts(body: Mapping[str, Any]) -> Iterator[Mapping[str, Any]]:
     for item in (*_as_list(body.get("messages")), *_as_list(body.get("input"))):
         content = item.get("content") if isinstance(item, Mapping) else None
         for part in _as_list(content):
-            if isinstance(part, Mapping) and part.get("type") in {"file", "input_file"}:
+            if isinstance(part, Mapping) and part.get("type") in ("file", "input_file"):
                 yield _file_fields(part)
 
 

@@ -72,6 +72,7 @@ _UNSUPPORTED_VIEW_MESSAGE = (
 )
 # The ids of stored attachments, which ``attachment(action="get", ...)`` takes, so the note names them beside their labels.
 _ATTACHMENT_ID_PREFIX = "att_"
+_FILES: frozenset[MediaKind] = frozenset({"file"})
 _IMAGES: frozenset[MediaKind] = frozenset({"image"})
 # A retried media-free request must not repeat a failure the media cannot have caused.
 _NOT_MEDIA_RELATED_CODES = frozenset(
@@ -351,7 +352,7 @@ def _narrowed_removal(
             removed, ids = selective
             log("Retrying model request without the inline media its failure names", rejected_media=len(ids))
             return removed, ids
-        kinds = _named_media_kinds(error) & remaining
+        kinds = (_FILES if inline is not None else _named_media_kinds(error)) & remaining
         if kinds and kinds != remaining and not (named & sent.keys()):
             log(
                 "Retrying model request without the inline media kinds its failure names",
@@ -393,6 +394,7 @@ def _remember_successful_omissions(
     if (
         not state.sent_broad
         and (inline := state.inline_retry) is not None
+        and inline.ids
         and answered_route is not None
         and inline.route == answered_route
         and (files := request.rejected_inline_files) is not None
@@ -489,7 +491,7 @@ async def media_fallback_stream(
                 state.removed_kinds = remaining - _media_kinds(messages)
                 state.stripped_image |= "image" in removed or any(sent[mid] == "image" for mid in rejected)
                 inline = error.inline_file_rejection if isinstance(error, InvalidRequest) else None
-                if inline is not None and inline.route is not None and rejected == inline.ids:
+                if inline is not None and inline.ids and inline.route is not None and rejected == inline.ids:
                     state.inline_retry = inline
                 stamp = state.inline_retry is not None
                 return Retry(replace(request, messages=messages, stamp_inline_retry_route=stamp))

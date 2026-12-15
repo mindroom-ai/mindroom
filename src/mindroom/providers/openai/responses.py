@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING, Any, cast
 from mindroom.llm.errors import (
     ENCRYPTED_REPLAY_REJECTED,
     AuthenticationFailed,
-    InlineFileRejection,
     InvalidRequest,
     ProviderError,
     RateLimited,
@@ -49,8 +48,8 @@ from mindroom.providers.openai.codex_auth import (
 from mindroom.providers.openai.codex_usage import require_included_usage
 from mindroom.providers.openai.errors import (
     attribute_openrouter_file_rejection,
+    codex_inline_file_rejection,
     provider_error,
-    rejected_inline_files,
     rejected_media,
     sdk_failures,
 )
@@ -469,29 +468,25 @@ class ResponsesAdapter:
             learning_route=learning_route,
         ):
             return
-        if (
-            self.wire.route == "codex"
-            and isinstance(failure, InvalidRequest)
-            and replay.inline_file_ids
-            and (
-                ids := rejected_inline_files(
-                    error,
-                    failure,
-                    sdk_request_body(kwargs, SDK_OPTION_KEYS),
-                    replay.inline_file_ids,
-                )
-            )
-        ):
-            failure.inline_file_rejection = InlineFileRejection(ids, learning_route)
-        else:
-            failure.rejected_media = rejected_media(
+        if self.wire.route == "codex" and isinstance(failure, InvalidRequest) and replay.inline_file_ids is not None:
+            inline = codex_inline_file_rejection(
                 error,
-                kwargs,
-                replay.history[replay.sent_from :],
-                chat=False,
-                provider=self.identity.provider,
-                endpoint=self.identity.endpoint,
+                failure,
+                sdk_request_body(kwargs, SDK_OPTION_KEYS),
+                replay.inline_file_ids,
+                learning_route=learning_route,
             )
+            failure.inline_file_rejection = inline
+            if inline is not None and inline.ids:
+                return
+        failure.rejected_media = rejected_media(
+            error,
+            kwargs,
+            replay.history[replay.sent_from :],
+            chat=False,
+            provider=self.identity.provider,
+            endpoint=self.identity.endpoint,
+        )
 
     def _request_kwargs(
         self,

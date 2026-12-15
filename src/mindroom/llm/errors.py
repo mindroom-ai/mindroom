@@ -111,7 +111,7 @@ class ContextWindowExceeded(ProviderError):  # noqa: N818
 
 @dataclass(frozen=True, slots=True)
 class InlineFileRejection:
-    """Exact IDs from the rendered inline file parts, and their dispatch route if it can be learned."""
+    """A recognized file-only rejection: nonempty IDs are exact, empty IDs have no learnable route."""
 
     ids: frozenset[str]
     route: str | None
@@ -120,7 +120,7 @@ class InlineFileRejection:
 class InvalidRequest(ProviderError):  # noqa: N818
     """The provider rejected the request body; retrying the same body cannot succeed."""
 
-    inline_file_rejection: InlineFileRejection | None = None
+    inline_file_rejection: InlineFileRejection | None = None  # None means no recognized inline file rejection.
 
 
 class ToolFreeRequestUnsupported(ProviderError):  # noqa: N818
