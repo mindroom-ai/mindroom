@@ -66,8 +66,8 @@ jobs:
         with:
           cache-suffix: smoke-stacks
 
-      - name: Set up Python
-        run: uv python install 3.13
+      - name: Prepare Python smoke environment
+        run: uv sync --locked --no-dev --python 3.13
 
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2
@@ -109,7 +109,9 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and load images and smoke the stacks
-        run: exec bash cluster/k8s/kind/build_load_images.sh --smoke "${GITHUB_WORKSPACE}/mindroom-stack"
+        run: |
+          export PATH="${GITHUB_WORKSPACE}/.venv/bin:${PATH}"
+          exec bash cluster/k8s/kind/build_load_images.sh --smoke "${GITHUB_WORKSPACE}/mindroom-stack"
         env:
           BUILD_MINDROOM_IMAGES: "1"
           BUILD_PLATFORM_IMAGES: "1"

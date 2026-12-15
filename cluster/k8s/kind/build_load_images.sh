@@ -61,7 +61,10 @@ start_job() {
 }
 
 start_smoke_job() {
-  start_job "$@"
+  local name="$1"
+  shift
+  # CI prepares Python on PATH. A non-TTY uv supervisor would forward a second SIGINT.
+  start_job "${name}" python -m "$@"
   smoke_jobs[$!]=1
 }
 
@@ -90,7 +93,7 @@ join_jobs() {
 }
 
 finish_jobs() {
-  local signal_status="${1:-0}" pid running deadline signal grace=6
+  local signal_status="${1:-0}" pid deadline
   # A signal can interrupt the ordinary failure drain. Do not enter EXIT cleanup twice.
   trap - EXIT
   if (( signal_status )); then
@@ -100,33 +103,20 @@ finish_jobs() {
     if [[ "${smoke_jobs[pid]:-}" != 1 ]]; then
       kill -TERM -- "-${pid}" 2>/dev/null || true
     elif (( signal_status )); then
-      # uv and Python share the job group. Like Ctrl-C, INT lets Python unwind through finally.
       kill -INT -- "-${pid}" 2>/dev/null || true
     fi
   done < <(jobs -p)
 
   if (( signal_status )); then
-    # Leave time for Docker teardown, but don't hang if uv or a check ignored INT.
-    for signal in TERM KILL; do
-      deadline=$((SECONDS + grace))
-      while :; do
-        running=0
-        for pid in "${!smoke_jobs[@]}"; do
-          if kill -0 -- "-${pid}" 2>/dev/null; then
-            running=1
-            break
-          fi
-        done
-        (( running && SECONDS < deadline )) || break
+    # One shared grace period for finally blocks, then end any stuck CI check.
+    deadline=$((SECONDS + 6))
+    for pid in "${!smoke_jobs[@]}"; do
+      while (( SECONDS < deadline )) && kill -0 -- "-${pid}" 2>/dev/null; do
         sleep 0.1
       done
-      (( running )) || break
-      for pid in "${!smoke_jobs[@]}"; do
-        if kill "-${signal}" -- "-${pid}" 2>/dev/null; then
-          printf '[%s] Did not exit after cancellation; sent %s.\n' "${names[pid]}" "${signal}" >&2
-        fi
-      done
-      grace=2
+      if kill -KILL -- "-${pid}" 2>/dev/null; then
+        printf '[%s] Did not exit after cancellation; sent KILL.\n' "${names[pid]}" >&2
+      fi
     done
   fi
 
@@ -197,12 +187,11 @@ if [[ -n "${stack_dir}" ]]; then
   start_job wheel uv build --wheel
   start_job probe-mindroom docker run --rm "${MINDROOM_IMAGE}" mindroom version
   start_job probe-mindroom-minimal docker run --rm "${MINDROOM_MINIMAL_IMAGE}" mindroom version
-  start_smoke_job platform-docker uv run --no-project --python 3.13 python -m scripts.smoke_platform_images
+  start_smoke_job platform-docker scripts.smoke_platform_images
 
   # Compose may repull :latest. Save and probe the freshly built tags before running it.
   join_jobs image-save probe-mindroom probe-mindroom-minimal
-  MINDROOM_IMAGE="${MINDROOM_IMAGE}" start_smoke_job sandbox \
-    uv run --no-project --python 3.13 python -m scripts.smoke_local_instance_sandbox
+  MINDROOM_IMAGE="${MINDROOM_IMAGE}" start_smoke_job sandbox scripts.smoke_local_instance_sandbox
   join_jobs kind-up
 else
   join_jobs image-save
@@ -216,15 +205,15 @@ echo "[images] Done. Helm will use these images with imagePullPolicy=IfNotPresen
 
 if [[ -n "${stack_dir}" ]]; then
   # Shell-reach has its own namespace and does not change the kubeconfig or use host ports.
-  start_smoke_job shell-reach uv run --no-project --with pyyaml python -m cluster.k8s.kind.smoke_tailnet_ssh_worker
+  start_smoke_job shell-reach cluster.k8s.kind.smoke_tailnet_ssh_worker
   start_job platform-chart bash "${kind_dir}/install_platform.sh"
 
   # Release 18000/13000 before kind port-forwards, and let the host Docker checks finish before Compose.
   join_jobs platform-docker sandbox wheel
   # Compose and kind both default to 18008/18765. Move only Compose's overlapping ports.
   STACK_SYNAPSE_PORT=28008 STACK_MINDROOM_PORT=28765 start_smoke_job stack-compose \
-    uv run python -m scripts.smoke_mindroom_stack "${stack_dir}"
+    scripts.smoke_mindroom_stack "${stack_dir}"
   join_jobs platform-chart
-  start_smoke_job kind-instance uv run --no-project --python 3.13 python -m cluster.k8s.kind.smoke_instance
+  start_smoke_job kind-instance cluster.k8s.kind.smoke_instance
   join_jobs kind-instance shell-reach stack-compose
 fi

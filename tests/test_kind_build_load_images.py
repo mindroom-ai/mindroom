@@ -81,7 +81,6 @@ def phase(name, *, after=(), alongside=()):
         detached.touch()
     if mode == "smoke-cancel" and name == "shell-reach":
         signal.signal(signal.SIGINT, signal.SIG_IGN)
-        mark_on_term(name)
     (state / f"{name}.started").touch()
     try:
         await_started(*alongside)
@@ -101,6 +100,9 @@ def phase(name, *, after=(), alongside=()):
         (state / f"{name}.done").touch()
     finally:
         if owns_docker_resources:
+            if mode == "smoke-cancel" and name == "compose":
+                # Model a slow Compose down before the detached network is removed.
+                time.sleep(1.3)
             detached.unlink()
             (state / f"{name}.cleaned").touch()
 
@@ -120,25 +122,26 @@ elif tool == "helm":
         peers = ("shell-reach", "compose") if mode == "smoke-fail-install" else ("shell-reach",)
         phase("install", after=("load",), alongside=peers)
 elif tool == "uv":
-    if args[:2] == ["build", "--wheel"]:
-        phase("wheel", after=image_names, alongside=("load",))
+    assert args == ["build", "--wheel"]
+    phase("wheel", after=image_names, alongside=("load",))
+elif tool == "python":
+    assert args[0] == "-m"
+    module = args[1].rsplit(".", 1)[-1]
+    if module == "smoke_mindroom_stack":
+        assert args[-1] == "stack-checkout"
+        assert int(os.environ["STACK_SYNAPSE_PORT"]) != 18008
+        assert int(os.environ["STACK_MINDROOM_PORT"]) != 18765
+        peers = () if mode == "smoke-fail-install" else ("instance",)
+        phase("compose", after=("save", "wheel", "sandbox", "platform"), alongside=peers)
+    elif module == "smoke_tailnet_ssh_worker":
+        peers = ("compose",) if mode == "smoke-fail-install" else ("instance", "compose")
+        phase("shell-reach", after=("load",), alongside=peers)
+    elif module == "smoke_instance":
+        phase("instance", after=("install", "platform"), alongside=("compose", "shell-reach"))
     else:
-        module = args[args.index("-m") + 1].rsplit(".", 1)[-1]
-        if module == "smoke_mindroom_stack":
-            assert args[-1] == "stack-checkout"
-            assert int(os.environ["STACK_SYNAPSE_PORT"]) != 18008
-            assert int(os.environ["STACK_MINDROOM_PORT"]) != 18765
-            peers = () if mode == "smoke-fail-install" else ("instance",)
-            phase("compose", after=("save", "wheel", "sandbox", "platform"), alongside=peers)
-        elif module == "smoke_tailnet_ssh_worker":
-            peers = ("compose",) if mode == "smoke-fail-install" else ("instance", "compose")
-            phase("shell-reach", after=("load",), alongside=peers)
-        elif module == "smoke_instance":
-            phase("instance", after=("install", "platform"), alongside=("compose", "shell-reach"))
-        else:
-            name = {"smoke_platform_images": "platform", "smoke_local_instance_sandbox": "sandbox"}[module]
-            after = (*image_names, "save", "probe-mindroom", "probe-mindroom-minimal") if name == "sandbox" else image_names
-            phase(name, after=after, alongside=("load",))
+        name = {"smoke_platform_images": "platform", "smoke_local_instance_sandbox": "sandbox"}[module]
+        after = (*image_names, "save", "probe-mindroom", "probe-mindroom-minimal") if name == "sandbox" else image_names
+        phase(name, after=after, alongside=("load",))
 elif args[0] == "run":
     assert args[-2:] == ["mindroom", "version"]
     phase(f"probe-{args[2].rsplit('/', 1)[-1].split(':')[0]}", after=image_names, alongside=("save",))
@@ -186,7 +189,7 @@ else:
 def _fake_tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> Path:
     scratch = tmp_path / "scratch"
     scratch.mkdir()
-    for name in ("docker", "kind", "kubectl", "helm", "uv"):
+    for name in ("docker", "kind", "kubectl", "helm", "uv", "python"):
         command = tmp_path / name
         command.write_text(f"#!{sys.executable}\n{_FAKE_TOOL}", encoding="utf-8")
         command.chmod(0o755)
@@ -332,7 +335,7 @@ def test_smoke_stacks_overlap(mode: str, status: int, tmp_path: Path, monkeypatc
     if mode == "smoke-cancel":
         assert (tmp_path / "compose.cleaned").exists()
         assert not list(tmp_path.glob("*.detached"))
-        assert {p.stem for p in tmp_path.glob("*.stopped")} == {"shell-reach"}
+        assert "[shell-reach] Did not exit after cancellation; sent KILL." in result.stderr
     else:
         for name in ("shell-reach", "instance", "compose"):
             assert f"start {name}\nend {name}\n" in result.stdout
