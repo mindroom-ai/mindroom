@@ -1328,7 +1328,11 @@ def resumed_in_place(reply: Reply, span: Span, *, approval_id: str, now_ns: int)
         return _unchanged(Outcome.STALE, reply)
     # The span still runs for its approval, which a Stop must fence and whose
     # finish settles the sources and ends the reply, as for a resume.
-    return Transition(outcome=Outcome.APPLIED, reply=_set_state(reply, ReplyState.ACTIVE, now_ns))
+    return Transition(
+        outcome=Outcome.APPLIED,
+        reply=_set_state(reply, ReplyState.ACTIVE, now_ns),
+        spans=(replace(span, approval_id=approval_id),) if span.approval_id is None else (),
+    )
 
 
 def approval_settled(

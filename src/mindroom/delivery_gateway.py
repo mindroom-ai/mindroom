@@ -2497,8 +2497,12 @@ class DeliveryGateway:
         automation = identity.response_envelope.origin.silent or (
             identity.silent_schedule is not None and not identity.contact_turn
         )
-        if automation and reply is not None and handle.provisional_reply(reply):
-            # Report the hook failure even if the wake has so far shown only progress (or nothing).
+        if (
+            automation
+            and reply is not None
+            and (handle.provisional_reply(reply) or (handle.replayed_approval and reply.approval_id is None))
+        ):
+            # Report the hook failure without replacing a live approval's own settlement.
             note = note_segment(NoteKind.ERROR, _BEFORE_RESPONSE_HOOK_FAILURE_TEXT)
             return await self._end_reply_span_with_note(
                 handle,

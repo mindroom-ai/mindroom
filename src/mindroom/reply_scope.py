@@ -705,8 +705,10 @@ class ReplyRuntime:
         stopped = [span.bot_generation for span in spans if span.span_id != claimed.span_id]
         config_change = bool(stopped) and replaced_for_config_change(stopped[-1])
         handle = _handle_for(self, transition.reply, claimed, empty, config_change=config_change)
-        # A paused span proves this parent showed an approval, even after its live hold was released.
-        handle.replayed_approval = any(span.outcome is rl.SpanOutcome.PAUSED for span in spans)
+        # Approval history outlives the continuation that held this reply, including in-place resumes.
+        handle.replayed_approval = any(
+            span.outcome is rl.SpanOutcome.PAUSED or span.approval_id is not None for span in spans
+        )
         return handle
 
     async def _new_request(

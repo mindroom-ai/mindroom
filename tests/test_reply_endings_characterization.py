@@ -77,9 +77,10 @@ from mindroom.hooks.types import (
     EVENT_SESSION_STARTED,
 )
 from mindroom.ingress_validation import IngressValidator
+from mindroom.llm.events import ToolCallOrigin
 from mindroom.llm.messages import Message, system_text
 from mindroom.llm.provider import TextDelta, TurnCompleted, UsageReported
-from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
+from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import MessageMetrics
 from mindroom.matrix.large_messages import fits_one_event
 from mindroom.matrix.users import AgentMatrixUser
@@ -109,6 +110,7 @@ from mindroom.reply_presentation import (
 from mindroom.reply_scope import ReplyRuntime
 from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.response_sources import Owned, SourceFate
+from mindroom.response_turn import PausedAttempt
 from mindroom.run_metadata_keys import (
     AI_RUN_METADATA_KEY,
     CONTINUED_RUNS_METADATA_KEY,
@@ -117,12 +119,13 @@ from mindroom.run_metadata_keys import (
 from mindroom.streaming import _flush_phase_boundary_if_needed
 from mindroom.teams.resume import continued_team_pause
 from mindroom.tool_system.authoring import Toolkit
-from mindroom.tool_system.events import tool_markers_in_text
+from mindroom.tool_system.events import CollectedStreamPresentation, tool_markers_in_text
 from mindroom.tool_system.runtime_context import (
     WorkerProgressEvent,
     get_worker_progress_pump,
     require_tool_runtime_context,
 )
+from mindroom.tool_system.tool_function import POLICY_CONFIRMATION_APPROVAL_TYPE
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_policy import ResponseAction
 from mindroom.turn_record import SourceDisposition, TurnRecord
@@ -176,7 +179,6 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.response_runner import ResponseRunner
-    from mindroom.response_turn import PausedAttempt
     from mindroom.teams.presentation import TeamStreamPresentation
     from mindroom.turns.facts import IngressFacts
 
@@ -751,10 +753,10 @@ def _silent_schedule(request: ResponseRequest) -> ResponseRequest:
     )
 
 
-def _require_echo_approval(turn: _Turn) -> None:
-    """Make ``echo`` need approval, pausing the reply, and start the approval runtime whose cards ``turn`` sends."""
+def _require_echo_approval(turn: _Turn, *, tool_name: str = "echo") -> None:
+    """Gate the named tool and start the approval runtime whose cards ``turn`` sends."""
     turn.bot.config.tool_approval = ToolApprovalConfig(
-        rules=[ApprovalRuleConfig(match="echo", action="require_approval")],
+        rules=[ApprovalRuleConfig(match=tool_name, action="require_approval")],
     )
     turn.bot.config.background_tool_jobs.enabled = False
 
@@ -2733,9 +2735,15 @@ async def test_a_silent_schedule_that_reports_nothing_after_an_approval_ends_its
     assert all(_QUIET_DELIVERY in system_text(request.messages) for request in after_pause)
 
 
-async def _replay_interrupted_approval(turn: _Turn, request: ResponseRequest, running: asyncio.Event) -> str:
+async def _replay_interrupted_approval(
+    turn: _Turn,
+    request: ResponseRequest,
+    running: asyncio.Event,
+    *,
+    tool_name: str = "echo",
+) -> str:
     """Interrupt the approved run, replay its turn, and return the approval's original event ID."""
-    _require_echo_approval(turn)
+    _require_echo_approval(turn, tool_name=tool_name)
     try:
         with patch("mindroom.approval.response.evaluate_tool_approval", AsyncMock(return_value=(False, 60.0))):
             response = asyncio.create_task(turn.runner.generate_response(request))
@@ -2829,14 +2837,54 @@ async def test_a_silent_schedule_replayed_after_a_restart_stopped_its_approved_r
 
 
 @pytest.mark.usefixtures("echo_tool")
-@pytest.mark.parametrize("show_tool_calls", [True, False], ids=["calls-shown", "calls-hidden"])
+@pytest.mark.parametrize(
+    ("show_tool_calls", "case"),
+    [
+        pytest.param(True, "native", id="calls-shown"),
+        pytest.param(False, "native", id="calls-hidden"),
+        pytest.param(True, "in-place", id="cli-in-place"),
+        pytest.param(True, "hook-error", id="hook-error"),
+    ],
+)
 async def test_visible_automation_no_reply_after_restarting_an_approved_run(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     show_tool_calls: bool,
+    case: str,
 ) -> None:
-    """A replay with no finding finishes its approval message even when nothing else was shown."""
+    """A replay with no finding finishes its approval message, also when a hook fails."""
     running = asyncio.Event()
+    in_place = case == "in-place"
+
+    async def echo(self: _EchoTools, text: str) -> str:
+        """Ask the running turn's CLI approval handler to authorize a hidden call."""
+        handler = require_tool_runtime_context().cli_approval_handler
+        assert handler is not None
+        inner = ToolExecution(
+            tool_call_id="inner",
+            tool_name="read_document",
+            requires_confirmation=True,
+            approval_type=POLICY_CONFIRMATION_APPROVAL_TYPE,
+        )
+        presentation = CollectedStreamPresentation(show_tool_calls=True)
+        presentation.start_tool(inner.call, origin=ToolCallOrigin("call-1", "echo"))
+        [decided] = await handler(
+            PausedAttempt(
+                session_id=_target().session_id,
+                run_id="inner-run",
+                requirements=(RunRequirement(inner),),
+                toolkit_owners={("general", "read_document"): "echo"},
+                response_text=presentation.final_text(),
+                tool_trace=tuple(presentation.tool_trace),
+                cli_call={"kind": "agent_cli", "call_id": "inner", "parent_bash_call_id": "call-1"},
+            ),
+        )
+        assert decided.tool_execution.confirmed is True
+        type(self).calls.append(text)
+        return f"echoed {text}"
+
+    if in_place:
+        monkeypatch.setattr(_EchoTools, "echo", echo)
     turn = await _turn(
         tmp_path,
         monkeypatch,
@@ -2846,14 +2894,30 @@ async def test_visible_automation_no_reply_after_restarting_an_approved_run(
         scripts={"default": [calls(tool_call("echo", "call-1", text="hi")), [_blocks(running)], answer("NO_REPLY")]},
     )
     request = _auditable_schedule(_plain_request(_target()), visible=True)
-    parent = await _replay_interrupted_approval(turn, request, running)
+    if case == "hook-error":
+        hooks = turn.runner.deps.delivery_gateway.deps.response_hooks
+        monkeypatch.setattr(hooks, "apply_before_response", AsyncMock(side_effect=RuntimeError("hook down")))
+    parent = await _replay_interrupted_approval(
+        turn,
+        request,
+        running,
+        tool_name="read_document" if in_place else "echo",
+    )
+    if in_place:
+        assert _EchoTools.calls == ["hi"]
 
     reply = await turn.reply()
     spans = await turn.bot.journal_principal().replies.spans(reply.reply_id)
-    assert [span.kind for span in spans] == [rl.SpanKind.TURN, rl.SpanKind.APPROVAL_RESUME, rl.SpanKind.REPLAY]
+    resumed = [] if in_place else [rl.SpanKind.APPROVAL_RESUME]
+    assert [span.kind for span in spans] == [rl.SpanKind.TURN, *resumed, rl.SpanKind.REPLAY]
     assert len(turn.models["default"].requests) == 3
-    assert (reply.state, reply.event_id) == (rl.ReplyState.COMPLETED, parent)
-    assert turn.homeserver.statuses[-1] == "completed"
+    if case == "hook-error":
+        assert reply.state is rl.ReplyState.FAILED
+        assert turn.homeserver.bodies[-1].endswith("Response failed. Please retry.")
+    else:
+        assert reply.state is rl.ReplyState.COMPLETED
+        assert turn.homeserver.statuses[-1] == "completed"
+    assert reply.event_id == parent
     assert turn.homeserver.writes[-1]["m.relates_to"] == {"rel_type": "m.replace", "event_id": parent}
     assert parent not in {call.args[1] for call in turn.bot.client.room_redact.await_args_list}
     assert all("NO_REPLY" not in body for body in turn.homeserver.bodies)
