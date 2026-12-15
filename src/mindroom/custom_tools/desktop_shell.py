@@ -165,11 +165,11 @@ async def _bind_managed_pairing(context: ToolRuntimeContext, scope: tuple[str, s
 
 
 def _unwrap_request_status(response: DesktopResponse, request_id: str) -> DesktopResponse | None:
-    """Return the recorded response, None if still queued/running, or raise ``_DesktopShellError``."""
+    """Return the recorded response, None if missing or pending, or raise ``_DesktopShellError``."""
     if not response.ok:
         raise _DesktopShellError(response.error or f"Desktop request_status failed for {request_id!r}.")
     state = response.result.get("state")
-    if state in {"queued", "running"}:
+    if state in {"not_found", "queued", "running"}:
         return None
     if state == "completed" and "response" in response.result:
         return DesktopResponse.from_content(response.result["response"])
@@ -180,8 +180,7 @@ def _unwrap_request_status(response: DesktopResponse, request_id: str) -> Deskto
             f"Desktop shell request {request_id!r} ended with an unknown outcome; do not repeat it automatically."
         )
         raise _DesktopShellError(warning or fallback)
-    detail = "was not found on the desktop device." if state == "not_found" else f"reported unexpected state {state!r}."
-    msg = f"Desktop shell request {request_id!r} {detail}"
+    msg = f"Desktop shell request {request_id!r} reported unexpected state {state!r}."
     raise _DesktopShellError(msg)
 
 
@@ -235,18 +234,21 @@ class _DesktopShellRunner:
             return await self._recover_request(exc.request_id)
 
     async def _recover_request(self, request_id: str) -> DesktopResponse:
+        missing_receipt = False
         for attempt, delay in enumerate((0.0, *_RECOVERY_DELAYS_SECONDS)):
             await self._sleep(delay)
             try:
                 status_response = await self._raw("request_status", {"request_id": request_id}, self.transport_timeout)
             except (DesktopRequestError, OlmToDeviceError) as exc:
-                if attempt == len(_RECOVERY_DELAYS_SECONDS):
+                if attempt == len(_RECOVERY_DELAYS_SECONDS) and not missing_receipt:
                     msg = f"Failed to recover the desktop shell request. Try {self.computer.recovery_call(request_id)}; do not rerun it."
                     raise _DesktopShellError(msg) from exc
             else:
                 if (recovered := _unwrap_request_status(status_response, request_id)) is not None:
                     return recovered
-        msg = f"Desktop shell request did not settle. Try {self.computer.recovery_call(request_id)}; do not rerun it."
+                missing_receipt = status_response.result.get("state") == "not_found"
+        detail = "has an unknown outcome" if missing_receipt else "did not settle"
+        msg = f"Desktop shell request {detail}. Try {self.computer.recovery_call(request_id)}; do not rerun it."
         raise _DesktopShellError(msg)
 
     async def _request_optional(
