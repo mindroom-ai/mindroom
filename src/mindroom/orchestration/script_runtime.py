@@ -606,8 +606,8 @@ class ScriptRuntimeLifecycle:
             plugins_changed=bool(plan.plugin_changes),
         )
 
-    async def interrupt_for_plugin_reload(self) -> None:
-        """Interrupt every active run before a live plugin reload replaces the code they call."""
+    async def interrupt_for_plugin_reload(self, *, only_if_idle: bool = False) -> None:
+        """Fence launches before plugin replacement, optionally without interrupting active runs."""
         current_config = self.config_provider()
         if current_config is not None:
             await self._apply_update(
@@ -615,6 +615,7 @@ class ScriptRuntimeLifecycle:
                 removed_entities=frozenset(),
                 authorization_changed=False,
                 plugins_changed=True,
+                only_if_idle=only_if_idle,
             )
 
     async def _apply_update(
@@ -624,9 +625,13 @@ class ScriptRuntimeLifecycle:
         removed_entities: frozenset[str],
         authorization_changed: bool,
         plugins_changed: bool,
+        only_if_idle: bool = False,
     ) -> None:
         current_config = self.config_provider()
         if current_config is None:
+            return
+        if plugins_changed and only_if_idle:
+            await self._fence_idle_plugin_reload()
             return
         # The worker manager's identity is its backend settings, which a config reload never changes, and script
         # workers use per-run keys no other call ensures, so a reload leaves their processes running.
@@ -695,6 +700,35 @@ class ScriptRuntimeLifecycle:
         if plugins_changed:
             await self._drain_already_revoked_runs()
         await self._apply_fenced_update(apply_update_pass, plugins_changed=plugins_changed)
+
+    async def _fence_idle_plugin_reload(self) -> None:
+        """Retain a launch fence only if no script needs to be interrupted."""
+        try:
+            unfinished = await self._snapshot_unfinished_runs()
+        except TimeoutError:
+            raise ScriptReloadBlockedError(_RELOAD_DEADLINE_MESSAGE) from None
+        if any(run.cancel_requested_at is None for run in unfinished):
+            raise ScriptReloadBlockedError(_PLUGIN_RELOAD_UNFINISHED_MESSAGE)
+        if unfinished:
+            await self._drain_already_revoked_runs()
+
+        launch_fence_started = False
+        try:
+            async with asyncio.timeout(self.pass_timeout_seconds):
+                async with self._worker_refresh_lock:
+                    if not self._reload_launch_fence_started:
+                        await self.manager.begin_startup_reconciliation()
+                        self._reload_launch_fence_started = True
+                        launch_fence_started = True
+                    self.broker.close_call_admission()
+                if await self._snapshot_unfinished_runs():
+                    raise ScriptReloadBlockedError(_PLUGIN_RELOAD_UNFINISHED_MESSAGE)  # noqa: TRY301 - unwind the fence.
+        except BaseException as exc:
+            if launch_fence_started:
+                await self.finish_reload()
+            if isinstance(exc, TimeoutError):
+                raise ScriptReloadBlockedError(_RELOAD_DEADLINE_MESSAGE) from None
+            raise
 
     async def _apply_fenced_update(
         self,

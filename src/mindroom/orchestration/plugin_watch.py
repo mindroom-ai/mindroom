@@ -79,13 +79,14 @@ class _PluginWatcherRuntime(Protocol):
         source: str,
         changed_paths: tuple[Path, ...] = (),
         expected_revision: int,
+        only_if_idle: bool = False,
     ) -> PluginReloadResult | None:
         """Reload only if no newer publication consumed the watcher's edits."""
 
 
 @dataclass
 class _PendingPluginReload:
-    """Debounced file edits and their bounded retry budget for one watch revision."""
+    """Debounced file edits and their capped retry backoff for one watch revision."""
 
     watch_state_revision: int
     paths: set[Path] = field(default_factory=set)
@@ -97,7 +98,7 @@ class _PendingPluginReload:
         self.retry_count = 0
         self.retry_after = None
 
-    def _clear(self) -> None:
+    def clear(self) -> None:
         self.paths.clear()
         self.last_change_at = None
         self.reset_backoff()
@@ -106,8 +107,13 @@ class _PendingPluginReload:
         if self.watch_state_revision == revision:
             return False
         self.watch_state_revision = revision
-        self._clear()
+        self.clear()
         return True
+
+    def retain_configured_paths(self, roots: tuple[Path, ...]) -> None:
+        self.paths = {path for path in self.paths if _path_is_under_any_root(path, roots)}
+        if not self.paths:
+            self.reset_backoff()
 
     def is_due(self, now: float) -> bool:
         if not self.paths:
@@ -124,27 +130,34 @@ class _PendingPluginReload:
                 source="watcher",
                 changed_paths=changed_paths,
                 expected_revision=self.watch_state_revision,
+                only_if_idle=self.retry_count > 0,
             )
         except PluginReloadDeferredError as exc:
             if self.sync_revision(orchestrator.plugin_watch.revision):
                 return
-            if self.retry_count < len(WATCH_DEFERRED_RELOAD_BACKOFF_SECONDS):
-                self.paths.update(changed_paths)
-                delay = WATCH_DEFERRED_RELOAD_BACKOFF_SECONDS[self.retry_count]
-                self.retry_after = loop.time() + delay
-                self.retry_count += 1
-                logger.warning("Plugin reload deferred; retrying", retry_in_seconds=delay, error=str(exc))
-            else:
-                self._clear()
-                logger.error("Plugin reload retry budget exhausted; waiting for a new edit", error=str(exc))  # noqa: TRY400
+            backoff = WATCH_DEFERRED_RELOAD_BACKOFF_SECONDS
+            delay = backoff[min(self.retry_count, len(backoff) - 1)]
+            self.paths.update(changed_paths)
+            self.retry_after = loop.time() + delay
+            log = logger.warning if self.retry_count < len(backoff) else logger.debug
+            log(
+                "Plugin reload deferred; retrying when background scripts are idle",
+                retry_in_seconds=delay,
+                error=str(exc),
+            )
+            self.retry_count += 1
         except Exception:
-            self._clear()
+            self.clear()
             raise
         else:
-            self._clear()
+            self.clear()
 
 
-async def watch_plugins_task(orchestrator: _PluginWatcherRuntime) -> None:
+async def watch_plugins_task(
+    orchestrator: _PluginWatcherRuntime,
+    *,
+    shutdown_requested: asyncio.Event | None = None,
+) -> None:
     """Watch configured plugin roots and hot-reload them after debounced edits."""
     watch_state = orchestrator.plugin_watch
     loop = asyncio.get_running_loop()
@@ -158,6 +171,9 @@ async def watch_plugins_task(orchestrator: _PluginWatcherRuntime) -> None:
     # Runs until cancelled: a supervised loop that returned would be restarted.
     while True:
         await asyncio.sleep(file_watcher.WATCH_SCAN_INTERVAL_SECONDS)
+        if shutdown_requested is not None and shutdown_requested.is_set():
+            pending.clear()
+            continue
 
         try:
             if not orchestrator.running:
@@ -165,10 +181,11 @@ async def watch_plugins_task(orchestrator: _PluginWatcherRuntime) -> None:
 
             configured_roots = watch_state.sync_roots(orchestrator.config)
             pending.sync_revision(watch_state.revision)
-            pending.paths = _filter_pending_plugin_changes(pending.paths, configured_roots)
-            if not pending.paths:
-                pending.reset_backoff()
+            pending.retain_configured_paths(configured_roots)
             changed_paths = await _collect_plugin_root_changes(configured_roots, watch_state.last_snapshot_by_root)
+            if shutdown_requested is not None and shutdown_requested.is_set():
+                pending.clear()
+                continue
             if pending.sync_revision(watch_state.revision):
                 continue
 
@@ -180,14 +197,6 @@ async def watch_plugins_task(orchestrator: _PluginWatcherRuntime) -> None:
                 await pending.reload(orchestrator, loop)
         except Exception:
             logger.exception("Exception during plugin watcher callback - continuing to watch")
-
-
-def _filter_pending_plugin_changes(
-    pending_changes: set[Path],
-    configured_roots: tuple[Path, ...],
-) -> set[Path]:
-    """Drop pending changes for roots that are no longer configured."""
-    return {path for path in pending_changes if _path_is_under_any_root(path, configured_roots)}
 
 
 async def _collect_plugin_root_changes(

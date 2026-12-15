@@ -2201,6 +2201,38 @@ async def test_plugin_reload_drains_already_revoked_runs_before_fencing(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_passive_plugin_reload_rechecks_for_a_launch_at_the_fence(tmp_path: Path) -> None:
+    """A launch admitted before the fence must neither be revoked nor published over."""
+    runtime_paths = _runtime_paths(tmp_path)
+    store = ScriptRunStore(runtime_paths)
+
+    async def finish_admitted_launch() -> None:
+        _stored_run(store, runtime_paths, run_id="raced")
+
+    manager = _manager_stub(
+        begin_startup_reconciliation=AsyncMock(side_effect=finish_admitted_launch),
+        request_revocation=MagicMock(side_effect=store.request_cancel),
+    )
+    broker = _mock_broker()
+    runtime = _lifecycle(runtime_paths, manager=manager, store=store, broker=broker)
+    runtime.bind_api("http://primary.test")
+
+    with pytest.raises(
+        ScriptReloadBlockedError,
+        match="Plugin reload did not interrupt every active background script",
+    ):
+        await runtime.interrupt_for_plugin_reload(only_if_idle=True)
+
+    assert store.get_run("raced").cancel_requested_at is None
+    assert not runtime._reload_launch_fence_started
+    manager.request_revocation.assert_not_called()
+    manager.begin_startup_reconciliation.assert_awaited_once()
+    manager.end_startup_reconciliation.assert_awaited_once()
+    broker.close_call_admission.assert_called_once()
+    broker.open_call_admission.assert_called_once()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stall_at", [1, 2], ids=["pre-drain-baseline", "pre-drain-confirmation"])
 async def test_plugin_reload_blocks_without_fencing_when_a_pre_drain_snapshot_stalls(
     tmp_path: Path,

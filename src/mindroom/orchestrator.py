@@ -366,6 +366,7 @@ class _MultiAgentOrchestrator:
     api_enabled: bool = True
     matrix_http_target: MatrixHttpTarget | None = field(default=None, init=False, repr=False)
     on_session_poisoned: Callable[[str], None] | None = None
+    shutdown_requested: asyncio.Event | None = field(default=None, repr=False)
     fleet: EntityFleet = field(init=False)
     scheduled_tasks: ScheduledTaskRuntime = field(init=False)
     thread_snooze: ThreadSnoozeRuntimeCoordinator = field(init=False)
@@ -1052,9 +1053,23 @@ class _MultiAgentOrchestrator:
         """End the journal replies of removed entities; no bot remains to finish them."""
         await self.event_journal_store().end_entity_replies(entity_names.__contains__, now_ns=time.time_ns())
 
+    def _shutdown_pending(self) -> bool:
+        return self._stopping or (self.shutdown_requested is not None and self.shutdown_requested.is_set())
+
+    def _plugin_reload_available(self, *, watcher: bool) -> bool:
+        if self._shutdown_pending():
+            if watcher:
+                return False
+            msg = "Plugin reload unavailable during shutdown."
+            raise RuntimeError(msg)
+        if not self.running:
+            msg = "Plugin reload unavailable until startup finishes."
+            raise RuntimeError(msg)
+        return True
+
     def _commit_plugins(self, staged: _StagedPlugins, config: Config) -> PluginReloadResult:
         """Publish the staged plugins, hooks and watcher baselines together."""
-        if self._stopping:
+        if self._shutdown_pending():
             msg = "Cannot publish plugins during shutdown."
             raise RuntimeError(msg)
         result = publish_plugins(staged.generation)
@@ -1083,6 +1098,7 @@ class _MultiAgentOrchestrator:
         source: str,
         changed_paths: tuple[Path, ...] = (),
         expected_revision: int,
+        only_if_idle: bool = False,
     ) -> PluginReloadResult | None: ...
 
     async def reload_plugins_now(
@@ -1091,12 +1107,15 @@ class _MultiAgentOrchestrator:
         source: str,
         changed_paths: tuple[Path, ...] = (),
         expected_revision: int | None = None,
+        only_if_idle: bool = False,
     ) -> PluginReloadResult | None:
         """Rebuild and atomically swap the live plugin registry snapshot."""
-        if not self.running:
-            msg = "Plugin reload unavailable until startup finishes."
-            raise RuntimeError(msg)
+        watcher = expected_revision is not None
+        if not self._plugin_reload_available(watcher=watcher):
+            return None
         async with self._config_update_lock:
+            if not self._plugin_reload_available(watcher=watcher):
+                return None
             if expected_revision is not None and self.plugin_watch.revision != expected_revision:
                 logger.info(
                     "Skipping stale watcher plugin reload",
@@ -1106,10 +1125,12 @@ class _MultiAgentOrchestrator:
                 return None
             config = self.config
             try:
-                await self._script_runtime.interrupt_for_plugin_reload()
+                await self._script_runtime.interrupt_for_plugin_reload(only_if_idle=only_if_idle)
             except ScriptReloadBlockedError as exc:
                 raise PluginReloadDeferredError(str(exc)) from exc
             try:
+                if not self._plugin_reload_available(watcher=watcher):
+                    return None
                 logger.info(
                     "Reloading plugins",
                     source=source,
@@ -1126,6 +1147,8 @@ class _MultiAgentOrchestrator:
                     )
                     raise
                 async with self._plugin_publication(staged):
+                    if not self._plugin_reload_available(watcher=watcher):
+                        return None
                     result = self._commit_plugins(staged, config)
                 await self._plugin_lifespans.apply_published()
                 logger.info(
@@ -2495,7 +2518,11 @@ def _start_auxiliary_tasks(
             lambda: _watch_config_task(orchestrator.runtime_paths.config_path, orchestrator),
             "config_watcher_supervisor",
         ),
-        ("plugins watcher", lambda: watch_plugins_task(orchestrator), "plugins_watcher_supervisor"),
+        (
+            "plugins watcher",
+            lambda: watch_plugins_task(orchestrator, shutdown_requested=shutdown_requested),
+            "plugins_watcher_supervisor",
+        ),
         ("skills watcher", lambda: _watch_skills_task(orchestrator), "skills_watcher_supervisor"),
     ]
     tasks = [
@@ -2646,6 +2673,7 @@ async def _run_runtime(  # noqa: C901, PLR0915
                 config=startup_config,
                 api_enabled=api,
                 on_session_poisoned=request_poisoned_session_shutdown,
+                shutdown_requested=shutdown_requested,
             )
             # Hold the journal and finish its legacy imports before serving API requests or starting bots.
             blockers = [*pre_blockers, *post_blockers]
