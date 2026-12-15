@@ -156,7 +156,7 @@ async def test_router_restores_tasks_without_rejoining_existing_room(tmp_path: P
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("state", ["first_sync", "current", "superseded"])
+@pytest.mark.parametrize("state", ["first_sync", "current", "superseded", "stopping"])
 async def test_only_current_reported_join_after_first_sync_queues_recovery(
     tmp_path: Path,
     bot_factory: _BotFactory,
@@ -175,7 +175,7 @@ async def test_only_current_reported_join_after_first_sync_queues_recovery(
         previous_membership_epoch=1,
         membership_epoch=2,
     )
-    checking, release = asyncio.Event(), asyncio.Event()
+    checking, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
     calls = 0
 
     async def position(_room_id: str) -> RoomMembershipPosition:
@@ -184,7 +184,10 @@ async def test_only_current_reported_join_after_first_sync_queues_recovery(
         if calls == 1:
             return RoomMembershipPosition("join", 2)
         checking.set()
-        await release.wait()
+        try:
+            await release.wait()
+        finally:
+            finished.set()
         return RoomMembershipPosition("join", 3 if state == "superseded" else 2)
 
     with (
@@ -200,8 +203,13 @@ async def test_only_current_reported_join_after_first_sync_queues_recovery(
             restore_room.assert_not_awaited()
             if state != "first_sync":
                 await checking.wait()
-                release.set()
-                await wait_for_background_tasks(timeout=2, owner=bot._runtime_view)
+                try:
+                    if state == "stopping":
+                        await bot.orchestrator.scheduled_tasks.stop()
+                        assert finished.is_set(), "scheduler stop left the reported join recovery running"
+                finally:
+                    release.set()
+                    assert await wait_for_background_tasks(timeout=2, owner=bot._runtime_view)
     joined_rooms.assert_not_awaited()
     if state == "current":
         restore_room.assert_awaited_once_with(bot, room_id)
@@ -445,27 +453,78 @@ async def test_router_startup_leaves_the_outgoing_owners_overdue_schedule_pendin
 
 
 @pytest.mark.asyncio
-async def test_setup_also_restores_a_still_joined_unconfigured_room_once(
+async def test_managed_setup_and_responder_restore_do_not_wait_for_a_router_leftover(
     tmp_path: Path,
     bot_factory: _BotFactory,
 ) -> None:
-    """A retained manual room has no configured join callback; a configured room must not be scanned twice."""
-    config = _bind_runtime(Config(models={"default": {"provider": "openai", "id": "test-model"}}), tmp_path)
-    room_id = "!manual-dm:localhost"
-    bot, restore_room = bot_factory(ROUTER_AGENT_NAME, config, ("lobby", room_id))
+    """Keep the router's existing inventory, but never put its leftover read on the managed setup path."""
+    manual, later, native = "!manual:localhost", "!other-leftover:localhost", "!native:localhost"
+    config = _bind_runtime(Config(agents={"helper": AgentConfig(display_name="Helper", rooms=[native])}), tmp_path)
+    router, restore_router = bot_factory(ROUTER_AGENT_NAME, config, ("lobby", manual, later))
+    helper, restore_helper = bot_factory("helper", config, (native,))
+    helper.rooms = [native]
+    helper_id = helper.agent_user.user_id
+    room = SharedRoom({helper_id: 100}, room_id=native)
+    helper.client = room.client(helper_id)
+    workflow = make_workflow(due=False).model_copy(update={"room_id": native})
+    room._put(
+        *schedule_address(TASK_ID),
+        {
+            "task_id": TASK_ID,
+            "owner": helper_id,
+            "status": "pending",
+            "revision": "r",
+            "workflow": workflow.model_dump_json(),
+        },
+        helper_id,
+    )
+    runtime, setup = router.orchestrator.scheduled_tasks, router.orchestrator._rooms
+    runtime.bots = lambda: {ROUTER_AGENT_NAME: router, "helper": helper}
+    restore_router.side_effect = restore_helper.side_effect = partial(type(runtime).restore_room, runtime)
+    entered, finished, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    assert router.client is not None
+    router.client.joined_rooms.return_value = nio.JoinedRoomsResponse(["lobby", manual, later])
+    helper.client.joined_rooms.return_value = nio.JoinedRoomsResponse([native])
+
+    async def read_router(room_id: str) -> nio.RoomGetStateResponse:
+        if room_id == manual:
+            entered.set()
+            try:
+                await release.wait()
+            finally:
+                finished.set()
+        return nio.RoomGetStateResponse([], room_id)
+
+    router.client.room_get_state.side_effect = read_router
     with (
-        patch(
-            "mindroom.bot_room_lifecycle.get_joined_rooms",
-            new=AsyncMock(return_value=["lobby", room_id]),
-        ) as inventory,
-        patch("mindroom.bot.get_joined_rooms", new=AsyncMock(return_value=["lobby", room_id])),
-        patch("mindroom.matrix.client_room_admin.join_room", new=AsyncMock(return_value=RoomJoinOutcome.JOINED)),
+        patch.object(setup, "owner_client", return_value=router.client),
+        patch("mindroom.orchestration.rooms.reconcile_managed_rooms", new=AsyncMock(return_value={})) as managed,
+        patch.object(setup, "ensure_rooms_exist", new=AsyncMock(return_value={})),
+        patch.object(setup, "ensure_server_emoji_room", new=AsyncMock()),
+        patch.object(setup, "_ensure_room_invitations", new=AsyncMock()) as invitations,
+        patch.object(setup, "resolve_aliases"),
+        patch.object(setup, "refresh_agent_reply_memberships", new=AsyncMock()),
+        patch.object(setup, "publish_room_state", new=AsyncMock()),
         patch("mindroom.bot_room_lifecycle.BotRoomLifecycle.send_welcome_message_if_empty", new=AsyncMock()),
     ):
-        await bot.ensure_rooms()
+        try:
+            async with asyncio.timeout(4), asyncio.TaskGroup() as group:
+                setup_task = group.create_task(setup.setup([router, helper]))
+                await entered.wait()
+                await setup_task
+                managed.assert_awaited_once()
+                invitations.assert_awaited_once()
+                assert runtime._runners[TASK_ID][0].owner == "helper"
+                assert not finished.is_set()
+                await runtime.stop()
+                assert finished.is_set(), "scheduler stop left the router scan running"
+        finally:
+            release.set()
+            await runtime.stop()
+            assert await wait_for_background_tasks(timeout=2, owner=router._runtime_view)
 
-    assert [call.args for call in restore_room.await_args_list] == [(bot, "lobby"), (bot, room_id)]
-    inventory.assert_awaited_once_with(bot.client)
+    assert [call.args for call in restore_router.await_args_list] == [(router, "lobby"), (router, manual)]
+    router.client.joined_rooms.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -511,6 +570,7 @@ async def test_setup_restores_only_confirmed_leftovers_after_cleanup(
         patch.object(type(bot.journal_principal()), "ingestion_membership_position", position),
     ):
         await bot.ensure_rooms()
+        assert await wait_for_background_tasks(timeout=2, owner=bot._runtime_view)
 
     assert {call.args for call in leave.await_args_list} == {(departed, "leave"), (failed, "leave")}
     restore_room.assert_awaited_once_with(bot, manual)

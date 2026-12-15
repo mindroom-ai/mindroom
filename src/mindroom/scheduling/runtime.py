@@ -49,7 +49,7 @@ from mindroom.scheduling.tasks import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+    from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Mapping
 
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
@@ -88,7 +88,7 @@ class ScheduledTaskRuntime:
     # runtime's stop rather than with any bot generation.
     hooks: HookRegistryLifetime
     _runners: dict[str, tuple[_TaskRunner, asyncio.Task[None]]] = field(default_factory=dict, init=False)
-    _legacy_recoveries: set[asyncio.Task[int]] = field(default_factory=set, init=False)
+    _recoveries: set[asyncio.Task[object]] = field(default_factory=set, init=False)
     # Bots that are stopping; a replacement bot is a new object and is never fenced.
     _fenced: weakref.WeakSet[AgentBot] = field(default_factory=weakref.WeakSet, init=False)
     _in_flight: dict[AgentBot, int] = field(default_factory=dict, init=False)
@@ -128,6 +128,20 @@ class ScheduledTaskRuntime:
         if running is not None:
             running[1].cancel()
 
+    def queue_recovery(
+        self,
+        bot: AgentBot,
+        recover: Callable[[], Coroutine[object, object, object]],
+        *,
+        name: str,
+    ) -> None:
+        """Own detached room scans and conversions until the bot or the scheduler stops."""
+        if self._stopping or bot in self._fenced:
+            return
+        task = bot.create_owned_task(recover(), name=name)
+        self._recoveries.add(task)
+        task.add_done_callback(self._recoveries.discard)
+
     async def restore_room(self, bot: AgentBot, room_id: str) -> int:
         """Restore native runners now and let an owned operation finish any legacy conversion."""
         client = bot.client
@@ -162,13 +176,12 @@ class ScheduledTaskRuntime:
         restored = 0
         for task in tasks:
             restored += await self.restore_owned_task(bot, client, room, task)
-        if sources and not self._stopping:
-            recovery = bot.create_owned_task(
-                self._recover_legacy(bot, room, sources),
+        if sources:
+            self.queue_recovery(
+                bot,
+                lambda: self._recover_legacy(bot, room, sources),
                 name=f"legacy_schedule_upgrade:{room_id}",
             )
-            self._legacy_recoveries.add(recovery)
-            recovery.add_done_callback(self._legacy_recoveries.discard)
         return restored
 
     async def _recover_legacy(self, bot: AgentBot, room: nio.MatrixRoom, sources: list[dict[str, object]]) -> int:
@@ -339,10 +352,10 @@ class ScheduledTaskRuntime:
             )
 
     async def stop(self) -> None:
-        """Cancel and join runners and legacy recoveries before their dependencies stop."""
+        """Cancel and join runners and detached recovery before their dependencies stop."""
         self._stopping = True
         self.hooks.end()
-        cancelled = [*self._legacy_recoveries, *(task for _runner, task in self._runners.values())]
+        cancelled = [*self._recoveries, *(task for _runner, task in self._runners.values())]
         self._runners.clear()
         for task in cancelled:
             task.cancel()

@@ -130,7 +130,7 @@ from .voice.readiness import VoiceReadiness
 from .voice.visible_voice_echo import VisibleVoiceEchoLifecycle
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Coroutine
+    from collections.abc import Awaitable, Callable, Collection, Coroutine
     from contextlib import AbstractAsyncContextManager
     from datetime import datetime
     from pathlib import Path
@@ -1290,22 +1290,28 @@ class AgentBot:
         await self.orchestrator.thread_snooze.restore_room(self, room_id)
         await self.orchestrator.reactive_triggers.restore_room(self, room_id)
 
-    def _queue_joined_schedule_recovery(self, room_id: str, epoch: int) -> None:
-        async def restore() -> None:
-            position = await self.journal_principal().ingestion_membership_position(room_id)
-            if (
-                self.accepting_work
-                and position is not None
-                and position.membership == "join"
-                and position.membership_epoch == epoch
-            ):
-                await self.orchestrator.scheduled_tasks.restore_room(self, room_id)
+    def _queue_schedule_recovery(self, room_ids: Collection[str], *, epoch: int | None = None) -> None:
+        if not room_ids or not self.accepting_work:
+            return
+        scheduler = self.orchestrator.scheduled_tasks
 
-        create_background_task(
-            restore(),
-            name=f"schedule_recovery:{self.agent_name}:{room_id}",
-            owner=self._runtime_view,
-        )
+        async def restore() -> None:
+            for room_id in sorted(room_ids):
+                if not self.accepting_work:
+                    return
+                try:
+                    position = await self.journal_principal().ingestion_membership_position(room_id)
+                    # Only the positively kept startup batch can have no journal position yet.
+                    if position is None:
+                        joined = epoch is None
+                    else:
+                        joined = position.membership == "join" and (epoch is None or position.membership_epoch == epoch)
+                    if joined and self.accepting_work:
+                        await scheduler.restore_room(self, room_id)
+                except Exception:
+                    self.logger.exception("scheduled_task_join_recovery_failed", room_id=room_id)
+
+        scheduler.queue_recovery(self, restore, name=f"schedule_recovery:{self.agent_name}")
 
     async def _in_room(self, room_id: str) -> bool:
         """Return whether this bot is in the room: its client lists the room and its journal has no leave of it.
@@ -1793,7 +1799,7 @@ class AgentBot:
                 and self.accepting_work
             ):
                 # First-sync baselines and local joins already have a validated setup path.
-                self._queue_joined_schedule_recovery(room_id, position.membership_epoch)
+                self._queue_schedule_recovery((room_id,), epoch=position.membership_epoch)
         if not joined and admission.previous_membership == "join":
             await self._reply_runtime.departed(room_id)
             if (runtime := get_background_runtime(self.runtime_paths)) is not None:
@@ -1806,11 +1812,7 @@ class AgentBot:
         """Join the rooms this entity belongs in and leave the ones it no longer does."""
         remaining = await self._room_lifecycle.join_configured_rooms()
         kept = await self._room_lifecycle.leave_unconfigured_rooms(remaining)
-        for room_id in sorted(kept):
-            # A known departure still vetoes recovery in a room cleanup intended to keep.
-            position = await self.journal_principal().ingestion_membership_position(room_id)
-            if position is None or position.membership == "join":
-                await self.orchestrator.scheduled_tasks.restore_room(self, room_id)
+        self._queue_schedule_recovery(kept)
         if self._ingestion_session is not None:
             await subscribe_sliding_rooms(self._ingestion_session, self.config, self.rooms)
 

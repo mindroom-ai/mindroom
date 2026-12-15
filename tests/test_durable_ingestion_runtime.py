@@ -1500,7 +1500,7 @@ async def test_sliding_join_of_an_unconfigured_room_keeps_it_subscribed_until_ni
     configured = "!configured:localhost"
     bot.rooms = [configured]
     monkeypatch.setattr(bot._room_lifecycle, "join_configured_rooms", AsyncMock())
-    monkeypatch.setattr(bot._room_lifecycle, "leave_unconfigured_rooms", AsyncMock())
+    monkeypatch.setattr(bot._room_lifecycle, "leave_unconfigured_rooms", AsyncMock(return_value=set()))
     joined: list[str] = []
     delivered_with: list[set[str]] = []
     subscribed = asyncio.Event()
