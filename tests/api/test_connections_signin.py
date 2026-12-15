@@ -445,6 +445,7 @@ def test_session_reads_catalog_as_matrix_user(signin: dict[str, Any]) -> None:
         ),
         ("not an origin", "https://localhost/connections?intent=signin"),
         ("http://localhost:8765", "https://localhost/connections?intent=signin&server=http%3A%2F%2Flocalhost%3A8765"),
+        (LAN_PORTAL, f"{CHAT_ORIGIN}/connections?intent=signin&server=http%3A%2F%2F192.168.1.10%3A8765"),
     ],
 )
 def test_signed_out_probe_names_the_first_listed_web_chat(
@@ -466,15 +467,30 @@ def test_signed_out_probe_names_the_first_listed_web_chat(
     assert "no-store" in anonymous.headers["cache-control"]
 
 
-@pytest.mark.parametrize("origins", [None, "[]", '["capacitor://localhost"]', '["https://localhost"]', "not json"])
-def test_signed_out_probe_names_no_chat_without_a_listed_web_chat(signin: dict[str, Any], origins: str | None) -> None:
-    """Without a listed web Chat, the portal cannot know which Chat signs people in, so it names none."""
+@pytest.mark.parametrize(
+    ("origins", "public_url"),
+    [
+        (None, PORTAL_ORIGIN),
+        ("[]", PORTAL_ORIGIN),
+        ('["capacitor://localhost"]', PORTAL_ORIGIN),
+        ('["https://localhost"]', PORTAL_ORIGIN),
+        ('["https://localhost"]', LAN_PORTAL),
+        ("not json", PORTAL_ORIGIN),
+    ],
+)
+def test_signed_out_probe_names_no_chat_without_a_listed_web_chat(
+    signin: dict[str, Any],
+    origins: str | None,
+    public_url: str,
+) -> None:
+    """Without an eligible web Chat, the portal names no automatic sign-in destination."""
     env = {"MINDROOM_CONNECTIONS_ALLOWED_ORIGINS": origins} if origins is not None else {}
     paths = replace(
         signin["paths"],
         process_env={
             **{k: v for k, v in signin["paths"].process_env.items() if k != "MINDROOM_CONNECTIONS_ALLOWED_ORIGINS"},
             **env,
+            "MINDROOM_PUBLIC_URL": public_url,
         },
     )
     main.initialize_api_app(main.app, paths)

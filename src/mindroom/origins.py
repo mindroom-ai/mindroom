@@ -177,7 +177,7 @@ def connections_chat_origin(
 ) -> str | None:
     """Return the listed origin that signed this browser in, or the default web Chat destination.
 
-    On a known nonlocal deployment, Android's WebView origin is not an automatic browser destination.
+    On a known non-loopback deployment, Android's WebView origin is not an automatic browser destination.
     """
     web_origins = [
         origin
@@ -186,7 +186,7 @@ def connections_chat_origin(
     ]
     if signed_in_from in web_origins:
         return signed_in_from
-    remote = server_origin is not None and not is_local_origin(server_origin)
+    remote = server_origin is not None and not is_loopback_host(urlsplit(server_origin).hostname or "")
     return next((origin for origin in web_origins if not (remote and origin == "https://localhost")), None)
 
 
