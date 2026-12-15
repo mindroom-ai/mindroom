@@ -49,10 +49,12 @@ from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.file_locks import advisory_file_lock, touch_file_version
 from mindroom.history import compaction as history_compaction
 from mindroom.history import idle_compaction, idle_keep_warm, native_checkpoint
+from mindroom.history import runtime as history_runtime
 from mindroom.history.idle_compaction import resolve_idle_prompt_cache_policy
 from mindroom.history.idle_policy import _idle_compaction_window
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.reply_compactions import ReplyCompactionLifecycle, ReplyCompactions
+from mindroom.history.request_size import request_sizer
 from mindroom.history.session_context import create_scope_session_storage, load_scope_session
 from mindroom.history.storage import (
     append_compaction_chunk,
@@ -150,7 +152,7 @@ from tests.runtime_fixture_helpers import (
 )
 from tests.support.sessions import seed_session
 from tests.support.turn_mocks import install_model_providers, make_turn_context
-from tests.support.turn_preparation import prepare_history_for_run_for_test
+from tests.support.turn_preparation import prepare_history_for_run_for_test, request_frame
 from tests.tool_job_helpers import start_job, tool_job_runtime, wait_for_status
 
 if TYPE_CHECKING:
@@ -1918,6 +1920,64 @@ def _keep_warm_snapshot(store: ConversationStore, *, used: bool) -> Path:
             lease=lease,
         )
     return snapshot
+
+
+@pytest.mark.asyncio
+async def test_required_foreground_compaction_forks_after_idle_refresh(
+    idle_compaction_env: _Environment,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The incoming turn must not replace the confirmed lease before its text summary forks."""
+    case = idle_compaction_env
+    store = _enable_keep_warm(case, compaction=True)
+    compaction = case.config.defaults.compaction
+    assert compaction is not None
+    compaction.idle = None
+    compaction.model = "default"
+    compaction.threshold_tokens = 1_000
+    case.model.turns[:] = [answer("", usage(0, 0, cache_read_tokens=4100)), summary_steps("Short warm summary")]
+    case.note()
+    case.now += 53 * 60
+    await case.due()
+    assert _keep_warm_touch(store) == case.now
+    assert len(_keep_warm_usage(store)) == 1
+
+    case.now = _T0 + 70 * 60
+    load_summarizer = history_runtime.load_summarizer
+    monkeypatch.setattr(
+        history_runtime,
+        "load_summarizer",
+        lambda *args, **kwargs: replace(load_summarizer(*args, **kwargs), clock=lambda: case.now),
+    )
+    scope = HistoryScope("agent", "agent")
+    context = load_scope_session(scope, _SESSION, case.paths, case.config, None)
+    assert context is not None
+    prepared = await history_runtime.prepare_scope_history(
+        sizer=request_sizer(
+            pipeline_provider(case.model),
+            case.config,
+            "default",
+            frame_key=warm_frame_key(store.identity_key, scope, _SESSION),
+        ),
+        frame=request_frame("Continue the project."),
+        resolved_inputs=resolve_history_preparation_inputs(
+            config=case.config,
+            history_settings=case.config.resolve_scope("agent").history_settings,
+            active_model_name="default",
+        ),
+        runtime_paths=case.paths,
+        config=case.config,
+        scope_context=context,
+        compaction_lifecycle=None,
+        pipeline_timing=None,
+        allow_native_compaction=False,
+    )
+    assert prepared.compaction_decision.mode == "required"
+    ping, summary = case.model.requests
+    assert ping.prewarm
+    assert [message.role for message in summary.messages] == ["user", "assistant", "user"]
+    assert "SYSTEM DIRECTIVE — CONTEXT COMPACTION" in str(summary.messages[-1].content)
+    assert _stored(store).summary is not None
 
 
 @pytest.mark.asyncio
