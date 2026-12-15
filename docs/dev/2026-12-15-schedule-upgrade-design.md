@@ -15,7 +15,21 @@ Leave settled history alone. Emptying a Matrix state key retires its content, no
 
 ## Interruption and retirement
 
-Matrix cannot atomically move two state keys. Use the scheduler's existing physical-address exclusion and one deployment per managed bot. Serialize competing restores with normal mutations. Publish the slot before retiring the source: clearing first risks losing a schedule or hiding it when new-type writes are refused. Never write to a destination unless it is provably missing. After an interrupted move, a matching trusted generation wins over the source, including edits, cancellations and completion. A different occupant is not free space. Never reconstruct pending work over it. Publication uses the Matrix client’s configured retries for explicit rate-limit refusals. Never replay a PUT after an ambiguous outcome; verify the destination with bounded reads even if the acknowledgement is lost. Release the destination lock before runner admission. Best-effort retirement uses the old key’s lock and a fresh trusted read, without transport retries. It must not delay the committed runner or other candidates in the room. Do not clear an unrelated or changed event.
+Matrix cannot atomically move two state keys.
+Use the scheduler's existing physical-address exclusion and one deployment per managed bot.
+Serialize competing restores with normal mutations.
+Publish the slot before retiring the source: clearing first risks losing a schedule or hiding it when new-type writes are refused.
+Never write to a destination unless it is provably missing.
+After an interrupted move, a matching trusted generation wins over the source, including edits, cancellations and completion.
+A different occupant is not free space.
+Never reconstruct pending work over it.
+Publication uses the Matrix client’s configured retries for explicit rate-limit refusals.
+After an ambiguous outcome, the same recovery does not issue another application-level PUT; it verifies the destination with bounded reads even if the acknowledgement was lost.
+A later restore can publish if the destination is still provably missing.
+Release the destination lock before runner admission.
+Best-effort retirement uses the old key’s lock and a fresh trusted read, without transport retries.
+It must not delay the committed runner or other candidates in the room.
+Do not clear an unrelated or changed event.
 
 Normal slot restore, including slots with a legacy ID, admits only the restoring bot's own work, apart from removed-owner settlement.
 Rooms outside the configured join pass recover in one serial batch per bot, off the setup path, and only if cleanup positively keeps them from the existing inventory. Reported joins use the same recovery path with their exact journal epoch. A stale or missing membership journal entry is not proof of retention: a successful leave can precede journal admission.

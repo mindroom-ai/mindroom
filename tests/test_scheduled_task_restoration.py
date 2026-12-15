@@ -674,6 +674,7 @@ async def test_room_setup_restores_native_schedule_before_unrelated_work(
                     assert TASK_ID in runtime._runners
                 finally:
                     unblock.set()
-                    await wait_for_background_tasks(timeout=2, owner=bot._runtime_view)
+                    recovered = await wait_for_background_tasks(timeout=2, owner=bot._runtime_view)
+                assert recovered
         finally:
             await runtime.stop()

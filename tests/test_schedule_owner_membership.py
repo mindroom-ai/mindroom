@@ -872,7 +872,8 @@ _ALPHA = "@mindroom_alpha:server"
 def test_owner_room_view_parses_only_matrix_state() -> None:
     """The room view never parses MindRoom's own state, of which a busy room holds thousands of events."""
     finished = [
-        scheduled_task_state_event(f"s1_test000000000000_{index:016d}", {"status": "completed"}) for index in range(3)
+        scheduled_task_state_event(f"s1_test000000000000_{index:016d}", {"status": "completed"}, room_id=_OWNER_ROOM)
+        for index in range(3)
     ]
     state = SharedRoom({_ROUTER_ID: 100, _ALPHA: 0}, room_id=_OWNER_ROOM).events.values()
 

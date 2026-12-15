@@ -584,7 +584,8 @@ class _TaskRunner:
             ):
                 return "expired"
             if ready:
-                return "ready"
+                # The first successful probe can suspend too; later successes already rechecked above.
+                return "ready" if waited or await self._runnable_task() == task else "recheck"
             waited = True
             await asyncio.sleep(_TASK_STATE_POLL_INTERVAL_SECONDS)
             if await self._runnable_task() != task:
