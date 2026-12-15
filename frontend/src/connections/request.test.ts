@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { type RequestErrorMessages, requestConnection } from "./request";
+import { adaptConnectionsRequest, type ConnectionsRequest, type RequestErrorMessages, requestConnection } from "./request";
 
 const reply = (body: unknown, status: number) =>
   vi
@@ -102,4 +102,30 @@ describe("requestConnection 403 details", () => {
       "Connections are not available for this account.",
     );
   });
+});
+
+describe("host Connections requests", () => {
+  it("passes the create-only precondition and parses errors without using the browser origin", async () => {
+    const signal = new AbortController().signal;
+    const operations: [string, string | null, string | null | undefined][] = [];
+    const transport: ConnectionsRequest = (path, init, read) => {
+      operations.push([path, new Headers(init.headers).get("If-None-Match"), init.body]);
+      return read(new Response(JSON.stringify({ detail: "That service already exists." }), { status: 412 }));
+    };
+    const send = adaptConnectionsRequest(transport);
+    const path = "/api/connections/egress/agents/assistant/services/sample";
+    await expect(send(path, signal, "PUT", { rules: [] }, {}, { "If-None-Match": "*" })).rejects.toThrow("That service already exists.");
+    expect(operations).toEqual([[path, "*", '{"rules":[]}']]);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it.each(["/api/model-accounts", "//other.test/api/connections", "/api/connections/../admin", "/api/connections/%2e%2e/admin"])(
+    "refuses to send %s to the selected server",
+    async (path) => {
+      const transport = vi.fn<ConnectionsRequest>();
+      const send = adaptConnectionsRequest(transport);
+      await expect(send(path, new AbortController().signal)).rejects.toThrow("Invalid Connections path");
+      expect(transport).not.toHaveBeenCalled();
+    },
+  );
 });

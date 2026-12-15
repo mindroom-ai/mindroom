@@ -98,30 +98,73 @@ export function requestDashboard<T>(
   });
 }
 
-async function requestSameOrigin<T>(
+/** The host owns transport authentication, origin trust, and stale-response rejection. */
+export type ConnectionsRequest = <T>(
   path: string,
+  init: Pick<RequestInit, "method" | "headers" | "signal"> & { body?: string },
+  read: (response: Response) => Promise<T>,
+) => Promise<T>;
+
+function requestInit(
   signal: AbortSignal,
   method: string,
   body: object,
-  messages: RequestErrorMessages,
+  headers: Record<string, string>,
+) {
+  const hasBody = method === "POST" || method === "PUT";
+  return {
+    method,
+    signal,
+    headers: {
+      ...(hasBody ? { "Content-Type": "application/json" } : {}),
+      ...headers,
+    },
+    ...(hasBody ? { body: JSON.stringify(body) } : {}),
+  };
+}
+
+/** Use the same parser and conditional mutation headers, but the host's scope and transport. */
+export function adaptConnectionsRequest(request: ConnectionsRequest): typeof requestConnection {
+  return async <T>(
+    path: string,
+    signal: AbortSignal,
+    method = "GET",
+    body: object = {},
+    messages: RequestErrorMessages = {},
+    headers: Record<string, string> = {},
+  ) => {
+    const pathname = new URL(path, "https://connections.invalid").pathname;
+    if (
+      !/^\/api\/connections(?:[/?]|$)/.test(path) ||
+      !/^\/api\/connections(?:\/|$)/.test(pathname)
+    ) throw new Error("Invalid Connections path.");
+    return request(path, requestInit(signal, method, body, headers), (response) =>
+      readResponse<T>(response, messages),
+    );
+  };
+}
+
+export async function requestSameOrigin<T>(
+  path: string,
+  signal: AbortSignal,
+  method = "GET",
+  body: object = {},
+  messages: RequestErrorMessages = {},
   headers: Record<string, string> = {},
 ): Promise<T> {
-  const hasBody = method === "POST" || method === "PUT";
   let response: Response;
   try {
     response = await fetch(path, {
-      method,
-      signal,
+      ...requestInit(signal, method, body, headers),
       credentials: "same-origin",
-      headers: {
-        ...(hasBody ? { "Content-Type": "application/json" } : {}),
-        ...headers,
-      },
-      ...(hasBody ? { body: JSON.stringify(body) } : {}),
     });
   } catch {
     throw new Error("Could not reach the server. Try again.");
   }
+  return readResponse<T>(response, messages);
+}
+
+async function readResponse<T>(response: Response, messages: RequestErrorMessages): Promise<T> {
   if (response.status === 401)
     throw new Error(
       "Your session has expired. Reload this page to sign in again.",
