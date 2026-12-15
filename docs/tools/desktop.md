@@ -67,7 +67,10 @@ To drive the user's signed-in browser, also enable the [`browser`](web-scraping-
 **In MindRoom Chat for Mac on Apple silicon**, click the **Give Mac Access** button (shown as **Mac Access** once connected) in the room header, or send `/desktop` with no subcommand.
 Follow the prompts in the access sheet; there is no setup command or pairing code to copy.
 
-**In a browser or another client**, or if you prefer the terminal, use the manual pairing flow:
+**In web Chat**, **Give Mac Access** can send a pairing request to a registered Mac signed in to the same Matrix account.
+Confirm the six-digit code and choose access on the Mac, not in the browser.
+
+If web Chat cannot relay to your Mac, you use another client, or you prefer the terminal, use the manual pairing flow:
 
 1. In a private Matrix room containing only you and one Desktop-enabled agent, plus the owner account if it is in the room, send `!desktop setup`.
    The reply contains a `mindroom desktop setup` command with a short-lived pairing code.

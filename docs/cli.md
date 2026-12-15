@@ -806,7 +806,8 @@ See the [Matrix Desktop Bridge](tools/desktop.md) guide for setup, security, and
 
 Log in when needed and claim the pairing from `!desktop setup`.
 For GUI setup on an Apple silicon Mac, open the agent's room in **MindRoom Chat for Mac** and choose **Give Mac Access** or send `/desktop` with no subcommand.
-From a browser or another client, use the CLI pairing flow above.
+If **Give Mac Access** in web Chat lists a registered Mac signed in to the same Matrix account, send the pairing request there, then confirm the six-digit code and choose access on the Mac.
+Use the CLI pairing flow if web Chat cannot relay to your Mac, you use another client, or you prefer the terminal.
 For CLI-only setup, use `--allow-app` to save an app when pairing, or run `mindroom desktop run --allow-app APPLICATION_ID`
 to allow an app for one run. To save access before `mindroom desktop run`, use
 `mindroom desktop access --allow-folder PATH` for a read-only folder or `mindroom desktop access --shell` for shell requests.

@@ -7376,6 +7376,7 @@ Other people in the room who use MindRoom Chat on the agent's homeserver see the
 A canvas the user comes back to, such as a landing page an agent keeps current or a checklist used every day, does not have to be found in its thread again.
 The **Canvases** sidebar button is off by default; where canvases are enabled, turn on **Show Canvases in the sidebar** under **Settings → Sidebar → MindRoom**.
 The setting follows the user across devices, and the button appears once Chat has a canvas to list, either one received on this device or a pinned one.
+When the button is hidden and Chat has a canvas to list, choose **Canvases** from the **Home** (⋮) menu instead.
 The list shows pinned canvases first, then the most recently updated, with each canvas's thread, room, agent, and update and creation times.
 Choosing a title opens the canvas at its latest version, filling the conversation's column; choosing the thread or the room opens that conversation.
 
@@ -12023,7 +12024,10 @@ To drive the user's signed-in browser, also enable the [`browser`](https://docs.
 **In MindRoom Chat for Mac on Apple silicon**, click the **Give Mac Access** button (shown as **Mac Access** once connected) in the room header, or send `/desktop` with no subcommand.
 Follow the prompts in the access sheet; there is no setup command or pairing code to copy.
 
-**In a browser or another client**, or if you prefer the terminal, use the manual pairing flow:
+**In web Chat**, **Give Mac Access** can send a pairing request to a registered Mac signed in to the same Matrix account.
+Confirm the six-digit code and choose access on the Mac, not in the browser.
+
+If web Chat cannot relay to your Mac, you use another client, or you prefer the terminal, use the manual pairing flow:
 
 1. In a private Matrix room containing only you and one Desktop-enabled agent, plus the owner account if it is in the room, send `!desktop setup`.
    The reply contains a `mindroom desktop setup` command with a short-lived pairing code.
@@ -19907,8 +19911,9 @@ Tools labeled `SetupType.OAUTH` without an `auth_provider` use their own setup i
 When `config_manager` creates or updates an agent with one of these tools, it returns a connect URL scoped to that agent and the current requester when available.
 Present that URL directly instead of asking the configuring agent to call the new tool, because newly configured tools may not be available in the current run.
 When the current agent already has a MindRoom-managed provider tool, call a safe status, read, or list operation to check its connection; for an OAuth MCP server, use its `*_connection_status` or `*_list_tools` operation.
-A disconnected tool returns an `OAuthConnectionRequired` result with `oauth_connection_required: true`, a scoped `connect_url` when available, and `requires_host_browser: true` when the URL uses a loopback host.
-Present `connect_url` directly instead of sending the user to the dashboard; use the dashboard only when no `connect_url` is available.
+A tool that needs an OAuth connection returns `oauth_connection_required: true`, a scoped `connect_url` when available, and `requires_host_browser: true` when the URL uses a loopback host.
+When `reset_required: true`, relay the recovery instructions in the result's `error` instead of sending the user to the dashboard just because there is no `connect_url`.
+Otherwise, present `connect_url` directly or use the dashboard as the manual fallback if no link is available.
 When `requires_host_browser` is true, explain that the loopback URL (`localhost`, `127.0.0.1`, or `::1`) must be opened in a browser on the computer where MindRoom is running, not on a phone or another computer.
 After the user connects, have the target agent retry the safe operation or the original request.
 
@@ -31801,7 +31806,8 @@ See the [Matrix Desktop Bridge](https://docs.mindroom.chat/tools/desktop/) guide
 
 Log in when needed and claim the pairing from `!desktop setup`.
 For GUI setup on an Apple silicon Mac, open the agent's room in **MindRoom Chat for Mac** and choose **Give Mac Access** or send `/desktop` with no subcommand.
-From a browser or another client, use the CLI pairing flow above.
+If **Give Mac Access** in web Chat lists a registered Mac signed in to the same Matrix account, send the pairing request there, then confirm the six-digit code and choose access on the Mac.
+Use the CLI pairing flow if web Chat cannot relay to your Mac, you use another client, or you prefer the terminal.
 For CLI-only setup, use `--allow-app` to save an app when pairing, or run `mindroom desktop run --allow-app APPLICATION_ID`
 to allow an app for one run. To save access before `mindroom desktop run`, use
 `mindroom desktop access --allow-folder PATH` for a read-only folder or `mindroom desktop access --shell` for shell requests.

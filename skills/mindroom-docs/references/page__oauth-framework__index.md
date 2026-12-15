@@ -196,8 +196,9 @@ Tools labeled `SetupType.OAUTH` without an `auth_provider` use their own setup i
 When `config_manager` creates or updates an agent with one of these tools, it returns a connect URL scoped to that agent and the current requester when available.
 Present that URL directly instead of asking the configuring agent to call the new tool, because newly configured tools may not be available in the current run.
 When the current agent already has a MindRoom-managed provider tool, call a safe status, read, or list operation to check its connection; for an OAuth MCP server, use its `*_connection_status` or `*_list_tools` operation.
-A disconnected tool returns an `OAuthConnectionRequired` result with `oauth_connection_required: true`, a scoped `connect_url` when available, and `requires_host_browser: true` when the URL uses a loopback host.
-Present `connect_url` directly instead of sending the user to the dashboard; use the dashboard only when no `connect_url` is available.
+A tool that needs an OAuth connection returns `oauth_connection_required: true`, a scoped `connect_url` when available, and `requires_host_browser: true` when the URL uses a loopback host.
+When `reset_required: true`, relay the recovery instructions in the result's `error` instead of sending the user to the dashboard just because there is no `connect_url`.
+Otherwise, present `connect_url` directly or use the dashboard as the manual fallback if no link is available.
 When `requires_host_browser` is true, explain that the loopback URL (`localhost`, `127.0.0.1`, or `::1`) must be opened in a browser on the computer where MindRoom is running, not on a phone or another computer.
 After the user connects, have the target agent retry the safe operation or the original request.
 
