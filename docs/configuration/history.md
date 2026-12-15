@@ -187,7 +187,9 @@ MindRoom can pay the cache-read price to extend a large, already-warm prompt cac
 This applies only to unresolved Matrix threads that replay all history on a supported one-hour Claude cache (direct Anthropic or OpenRouter Messages or Chat Completions), and only when idle compaction has not sent a request for that reply.
 Configure both `cache_read` and `cache_write` for the model and its applicable pricing tier; MindRoom does not pay to refresh without explicit rates that show a saving.
 Keep-warm skips API credentials supplied through `*_FILE` environment variables.
-Keep-warm does not reset configured inactivity timers for compaction. The [cold-cache model switch](models.md) and turn planner still use the real reply time, before MindRoom can verify the exact replay. A model switch can leave a paid refresh unused.
+Keep-warm does not reset configured inactivity timers for compaction.
+The [cold-cache model switch](models.md) and turn planner still use the real reply time, before MindRoom can verify the exact replay.
+A model switch can leave a paid refresh unused.
 
 Set `defaults.prompt_cache_keep_warm` globally, or override individual fields on an agent or team:
 

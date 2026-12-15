@@ -9,7 +9,8 @@ A refresh is useful only if the next ordinary request can still extend what it r
 Being idle for two hours and having a warm cache are compatible.
 Only conversation activity changes an explicit inactivity timer, including a configured cold-model switch or compaction delay.
 A confirmed provider read can extend the cache window for automatic expiry decisions, never the conversation clock.
-The cold-cache judge and turn planner run before history replay, so they use the real reply time, not the refresh time. A model switch can leave a paid refresh unused.
+The cold-cache judge and turn planner run before history replay, so they use the real reply time, not the refresh time.
+A model switch can leave a paid refresh unused.
 
 A warm replay lease is temporary evidence about one completed answer in one conversation store, scope and session, on one route.
 A pre-send template is not evidence of completion.
@@ -24,7 +25,8 @@ Retaining serialized requests would duplicate large histories and risk replaying
 Keep the message-free template and the evidence needed to reconstruct the prefix from current history under the conversation lock.
 Use the same route, held prompt, native checkpoint boundary and prefix proof as foreground replay.
 A checkpoint cannot justify refreshing the context it replaced.
-Replay-changing tool, model or prompt configuration changes invalidate the old opportunity, even if resending the old template would still hit. Idle-only tuning changes are allowed while the same replay remains valid.
+Replay-changing tool, model or prompt configuration changes invalidate the old opportunity, even if resending the old template would still hit.
+Idle-only tuning changes are allowed while the same replay remains valid.
 Only refresh unchanged prompt and memory copies that participated in the hit.
 These are runtime state, not files to lock in a worker workspace; see the [security model](../architecture/security-posture.md).
 
