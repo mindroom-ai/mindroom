@@ -11,8 +11,9 @@ from contextlib import suppress
 from copy import deepcopy
 from dataclasses import replace
 from datetime import date
+from itertools import accumulate
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -21,6 +22,7 @@ import pytest
 import yaml
 from structlog.testing import capture_logs
 
+import mindroom.orchestration.plugin_watch as plugin_watch_module
 import mindroom.orchestrator as orchestrator_module
 import mindroom.tool_system.plugin_imports as plugin_module
 from mindroom.ai_policy import AIPolicyError, is_mem0_extraction_allowed
@@ -52,11 +54,14 @@ from mindroom.orchestration.config_updates import (
 )
 from mindroom.orchestration.entity_fleet import EntityStartResults
 from mindroom.orchestration.plugin_watch import (
+    WATCH_DEFERRED_RELOAD_BACKOFF_SECONDS,
+    PluginReloadDeferredError,
     _collect_plugin_root_changes,
     _drop_unconfigured_plugin_root_snapshots,
     watch_plugins_task,
 )
 from mindroom.orchestration.runtime import log_startup_phase_finished, log_startup_phase_started
+from mindroom.orchestration.script_runtime import ScriptReloadBlockedError
 from mindroom.orchestrator import _MultiAgentOrchestrator, _watch_skills_task
 from mindroom.personal_agents import _append_personal_agent_roster_entry
 from mindroom.reply_turn.request import ResponseRequest
@@ -813,6 +818,204 @@ def _plugin_watcher_race_runtime(tmp_path: Path) -> tuple[_MultiAgentOrchestrato
     orchestrator = _MultiAgentOrchestrator(runtime_paths_for(config), config=config)
     orchestrator.running = True
     return orchestrator, config, plugin_root, hooks_path
+
+
+async def _watch_plugin_ticks(
+    monkeypatch: pytest.MonkeyPatch,
+    orchestrator: _MultiAgentOrchestrator,
+    *,
+    ticks: int,
+    on_tick: Callable[[int], object],
+) -> None:
+    """Drive real scans against a virtual polling clock without changing other asyncio users."""
+    now = 0
+
+    async def tick(_delay: float) -> None:
+        nonlocal now
+        now += 1
+        if now > ticks:
+            raise asyncio.CancelledError
+        on_tick(now)
+
+    monkeypatch.setattr(
+        plugin_watch_module,
+        "asyncio",
+        SimpleNamespace(
+            sleep=tick,
+            get_running_loop=lambda: SimpleNamespace(time=lambda: now),
+            to_thread=asyncio.to_thread,
+        ),
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await watch_plugins_task(orchestrator)
+
+
+@pytest.mark.asyncio
+async def test_plugin_watcher_publishes_after_interruption_timeout_without_another_edit(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A transient script interruption deadline must not consume the only edit notification."""
+    orchestrator, _, plugin_root, _ = _plugin_watcher_race_runtime(tmp_path)
+    interrupt = AsyncMock(side_effect=[TimeoutError, None])
+    monkeypatch.setattr(type(orchestrator.script_runtime), "_interrupt_runs", interrupt)
+    retry_at = int(2 + WATCH_DEFERRED_RELOAD_BACKOFF_SECONDS[0])
+
+    def edit_once(tick: int) -> None:
+        if tick == 1:
+            write_hook_plugin(plugin_root, "demo", [_audit])
+        if tick == retry_at:
+            assert interrupt.await_count == 1
+            assert _live_hook_plugins(orchestrator) == []
+
+    await _watch_plugin_ticks(monkeypatch, orchestrator, ticks=retry_at, on_tick=edit_once)
+
+    assert _live_hook_plugins(orchestrator) == ["demo"]
+    assert interrupt.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edit_during_backoff", [False, True])
+async def test_plugin_watcher_bounds_deferred_retries(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    edit_during_backoff: bool,
+) -> None:
+    """Retry on schedule, but allow new edits to merge with old paths and start a fresh budget."""
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_TREE_DEBOUNCE_SECONDS", 2.0)
+    orchestrator, _, root, hooks = _plugin_watcher_race_runtime(tmp_path)
+    helper = root / "helper.py"
+    now = 0
+    attempts: list[tuple[int, tuple[Path, ...]]] = []
+
+    def edit(tick: int) -> None:
+        nonlocal now
+        now = tick
+        if tick == 1:
+            hooks.write_text("VALUE = 2\n", encoding="utf-8")
+        if edit_during_backoff and tick == 4:
+            helper.touch()
+
+    async def defer(*, changed_paths: tuple[Path, ...], **_: object) -> None:
+        attempts.append((now, changed_paths))
+        msg = "Script is still stopping"
+        raise PluginReloadDeferredError(msg)
+
+    orchestrator.reload_plugins_now = AsyncMock(side_effect=defer)
+    expected = [(3, (hooks,))] if edit_during_backoff else []
+    paths = tuple(sorted((hooks, helper))) if edit_during_backoff else (hooks,)
+    backoff = WATCH_DEFERRED_RELOAD_BACKOFF_SECONDS
+    expected.extend((int(tick), paths) for tick in accumulate(backoff, initial=6 if edit_during_backoff else 3))
+    with capture_logs() as logs:
+        await _watch_plugin_ticks(monkeypatch, orchestrator, ticks=expected[-1][0] + 100, on_tick=edit)
+
+    assert attempts == expected
+    assert [log["retry_in_seconds"] for log in logs if log["log_level"] == "warning"] == [
+        *([backoff[0]] if edit_during_backoff else []),
+        *backoff,
+    ]
+    assert [log["event"] for log in logs if log["log_level"] == "error"] == [
+        "Plugin reload retry budget exhausted; waiting for a new edit",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("publish_during_attempt", [False, True])
+async def test_plugin_watcher_discards_deferred_reload_on_revision_change(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    publish_during_attempt: bool,
+) -> None:
+    """Another publication consumes the edit, whether it races the attempt or its backoff."""
+    orchestrator, config, _, hooks = _plugin_watcher_race_runtime(tmp_path)
+
+    def publish() -> None:
+        orchestrator.plugin_watch.replace_snapshots(*orchestrator.plugin_watch.capture(config))
+
+    def edit(tick: int) -> None:
+        if tick == 1:
+            hooks.write_text("VALUE = 2\n", encoding="utf-8")
+        if tick == 3 and not publish_during_attempt:
+            publish()
+
+    async def defer(**_: object) -> None:
+        if publish_during_attempt:
+            publish()
+        msg = "Script is still stopping"
+        raise PluginReloadDeferredError(msg)
+
+    reload = AsyncMock(side_effect=defer)
+    orchestrator.reload_plugins_now = reload
+    with capture_logs() as logs:
+        await _watch_plugin_ticks(monkeypatch, orchestrator, ticks=20, on_tick=edit)
+
+    reload.assert_awaited_once_with(source="watcher", changed_paths=(hooks,), expected_revision=0)
+    assert len([log for log in logs if "retry_in_seconds" in log]) == int(not publish_during_attempt)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stage", "error"),
+    [
+        ("capture", OSError("snapshot failed")),
+        ("capture", asyncio.CancelledError()),
+        ("prepare", SyntaxError("invalid syntax")),
+        ("prepare", ImportError("invalid import")),
+        ("prepare", ScriptReloadBlockedError("not from the script interruption boundary")),
+    ],
+)
+async def test_plugin_reload_failures_after_interruption_release_the_fence_without_deferring(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    stage: str,
+    error: BaseException,
+) -> None:
+    """Snapshot and source failures are untranslated and cannot leak the fence or schedule a retry."""
+    orchestrator, _, root, _ = _plugin_watcher_race_runtime(tmp_path)
+    runtime = orchestrator.script_runtime
+
+    def fail(*_: object) -> None:
+        assert runtime._reload_launch_fence_started
+        raise error
+
+    target = (
+        patch.object(type(orchestrator.plugin_watch), "capture", side_effect=fail)
+        if stage == "capture"
+        else patch("mindroom.orchestrator.prepare_plugins", side_effect=fail)
+    )
+    with target as failing_call:
+        with pytest.raises(type(error)) as raised:
+            await orchestrator.reload_plugins_now(source="command")
+        assert raised.value is error
+        assert not runtime._reload_launch_fence_started
+
+        if not isinstance(error, asyncio.CancelledError):
+            failing_call.reset_mock()
+            await _watch_plugin_ticks(
+                monkeypatch,
+                orchestrator,
+                ticks=20,
+                on_tick=lambda tick: (root / "new.py").touch() if tick == 1 else None,
+            )
+            failing_call.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_plugin_reload_translates_only_the_script_interruption_block(tmp_path: Path) -> None:
+    """A blocked script drain is retryable and doesn't get as far as taking a plugin snapshot."""
+    orchestrator, _, _, _ = _plugin_watcher_race_runtime(tmp_path)
+    blocked = ScriptReloadBlockedError("Script is still stopping")
+    with (
+        patch.object(type(orchestrator.script_runtime), "interrupt_for_plugin_reload", side_effect=blocked),
+        patch.object(type(orchestrator.plugin_watch), "capture") as capture,
+        pytest.raises(PluginReloadDeferredError, match=str(blocked)) as raised,
+    ):
+        await orchestrator.reload_plugins_now(source="command")
+
+    assert raised.value.__cause__ is blocked
+    capture.assert_not_called()
 
 
 @pytest.mark.asyncio

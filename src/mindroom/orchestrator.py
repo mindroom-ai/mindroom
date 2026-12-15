@@ -159,7 +159,12 @@ from .orchestration.entity_fleet import EntityFleet, EntityFleetHooks, EntitySta
 from .orchestration.external_trigger_runtime import ExternalTriggerRuntimeCoordinator
 from .orchestration.idle_compaction_runtime import IdleCompactionService
 from .orchestration.plugin_http_runtime import bind_room_members, unbind_room_members
-from .orchestration.plugin_watch import PluginWatchState, watch_plugins_task
+from .orchestration.plugin_watch import (
+    WATCH_DEFERRED_RELOAD_BACKOFF_SECONDS,
+    PluginReloadDeferredError,
+    PluginWatchState,
+    watch_plugins_task,
+)
 from .orchestration.rooms import RoomSetup
 from .orchestration.runtime import (
     is_permanent_startup_error,
@@ -171,7 +176,12 @@ from .orchestration.runtime import (
     wait_for_matrix_homeserver,
 )
 from .orchestration.script_checks import build_script_check_tick_runner
-from .orchestration.script_runtime import ScriptRuntimeLifecycle, build_script_runtime, optional_script_gateway_url
+from .orchestration.script_runtime import (
+    ScriptReloadBlockedError,
+    ScriptRuntimeLifecycle,
+    build_script_runtime,
+    optional_script_gateway_url,
+)
 from .orchestration.storage_preparation import prepare_configured_storage, prepare_runtime_storage
 from .orchestration.thread_auto_reopen_runtime import ThreadAutoReopenCoordinator
 from .orchestration.thread_snooze_runtime import ThreadSnoozeRuntimeCoordinator
@@ -1100,14 +1110,17 @@ class _MultiAgentOrchestrator:
                 )
                 return None
             config = self.config
-            await self._script_runtime.interrupt_for_plugin_reload()
-            logger.info(
-                "Reloading plugins",
-                source=source,
-                changed_paths=[str(path) for path in changed_paths],
-            )
-            watch = self.plugin_watch.capture(config)
             try:
+                await self._script_runtime.interrupt_for_plugin_reload()
+            except ScriptReloadBlockedError as exc:
+                raise PluginReloadDeferredError(str(exc)) from exc
+            try:
+                logger.info(
+                    "Reloading plugins",
+                    source=source,
+                    changed_paths=[str(path) for path in changed_paths],
+                )
+                watch = self.plugin_watch.capture(config)
                 try:
                     staged = await self._prepare_serving_plugins(config, watch)
                 except Exception as exc:
@@ -2487,7 +2500,11 @@ def _start_auxiliary_tasks(
             lambda: _watch_config_task(orchestrator.runtime_paths.config_path, orchestrator),
             "config_watcher_supervisor",
         ),
-        ("plugins watcher", lambda: watch_plugins_task(orchestrator), "plugins_watcher_supervisor"),
+        (
+            "plugins watcher",
+            lambda: watch_plugins_task(orchestrator, backoff_seconds=WATCH_DEFERRED_RELOAD_BACKOFF_SECONDS),
+            "plugins_watcher_supervisor",
+        ),
         ("skills watcher", lambda: _watch_skills_task(orchestrator), "skills_watcher_supervisor"),
     ]
     tasks = [
