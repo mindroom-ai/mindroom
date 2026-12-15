@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.entity_resolution import entity_identity_registry, owner_matrix_id, persisted_bot_user_ids
 from mindroom.logging_config import get_logger
+from mindroom.matrix.client_session import single_attempt_transport
 from mindroom.matrix.mentions import parse_mentions_in_text
 from mindroom.matrix_content_keys import SCHEDULED_TASK_EVENT_TYPE
 from mindroom.scheduling.errors import (
@@ -23,7 +24,7 @@ from mindroom.scheduling.tasks import (
     decode_slot_event,
     put_schedule_state,
     read_schedule_event,
-    scheduled_task_state_lock,
+    schedule_state_address_lock,
     trusted_schedule_content,
 )
 
@@ -69,15 +70,33 @@ async def recover_room(
     client = bot.client
     if client is None:
         return 0
-    restored = 0
-    for source in sources:
+    authors = persisted_bot_user_ids(runtime.runtime_paths)
+    room_id = room.room_id
+
+    async def recover(source: dict[str, object]) -> bool:
+        restored = False
+        old_id = source.get("state_key")
         try:
-            task = await _upgrade_legacy_event(client, room, source, runtime)
-            if task is not None:
-                restored += await runtime.restore_owned_task(bot, client, room, task)
+            slot = await _publish_legacy_slot(client, room, source, authors, runtime)
+            if slot is None:
+                return False
+            if slot.status == "pending":
+                restored = await runtime.restore_owned_task(bot, client, room, slot)
+            # Verification commits the move. Retirement must not hold the slot's runner or mutation lock.
+            assert isinstance(old_id, str)  # The slot was verified for this exact source.
+            address = SCHEDULED_TASK_EVENT_TYPE, old_id
+            async with schedule_state_address_lock(client, room_id, address):
+                with single_attempt_transport():
+                    current = await read_schedule_event(client, room_id, address)
+                    if _same_event(source, current) and trusted_schedule_content(room_id, current, authors) is not None:
+                        await _write(client, room, address, {}, authors, runtime)
+        except SchedulingError as error:
+            logger.warning("scheduled_task_upgrade_blocked", room_id=room_id, task_id=old_id, error=str(error))
         except Exception:
-            logger.exception("scheduled_task_upgrade_failed", room_id=room.room_id, task_id=source.get("state_key"))
-    return restored
+            logger.exception("scheduled_task_upgrade_failed", room_id=room_id, task_id=old_id)
+        return restored
+
+    return sum(await asyncio.gather(*(recover(source) for source in sources)))
 
 
 def _joined(room: nio.MatrixRoom, user_id: str) -> bool:
@@ -124,15 +143,15 @@ async def _slot_owner(task: ScheduledTaskRecord, room: nio.MatrixRoom, runtime: 
     raise SchedulingError(msg)
 
 
-async def _upgrade_legacy_event(
+async def _publish_legacy_slot(
     client: nio.AsyncClient,
     room: nio.MatrixRoom,
     candidate: dict[str, object],
+    authors: frozenset[str],
     runtime: ScheduledTaskRuntime,
 ) -> ScheduledTaskRecord | None:
-    """Verify and convert one candidate without suppressing unrelated schedules on IO failure."""
+    """Find or publish the sole valid destination under its physical lock, including a settled generation."""
     room_id = room.room_id
-    authors = persisted_bot_user_ids(runtime.runtime_paths)
     legacy = decode_legacy_pending(room_id, candidate, authors)
     if legacy is None:
         return None
@@ -140,48 +159,39 @@ async def _upgrade_legacy_event(
     old_id = task.task_id
     slot_id = migrated_slot_id(room_id, old_id)
     source, destination = (SCHEDULED_TASK_EVENT_TYPE, old_id), schedule_address(slot_id)
-    slot = None
-    try:
-        async with scheduled_task_state_lock(client, room_id, slot_id):
-            current = await read_schedule_event(client, room_id, source)
-            if not _same_event(candidate, current) or trusted_schedule_content(room_id, current, authors) is None:
-                return None
-            event = await read_schedule_event(client, room_id, destination)
-            if event is None:
-                owner = await _slot_owner(task, room, runtime)
-                revision = task.revision
-                content = {
-                    **payload,
-                    "task_id": slot_id,
-                    "legacy_id": old_id,
-                    "owner": owner,
-                    "revision": revision if revision and revision.strip() else candidate["event_id"],
-                }
-                try:
-                    await _write(client, room, destination, content, authors, runtime)
-                except ScheduledTaskStateRefusedError:
-                    raise
-                except ScheduledTaskStorageError as error:
-                    # A lost PUT response need not mean the write failed. Never reissue it here.
-                    logger.warning(
-                        "scheduled_task_publication_uncertain",
-                        room_id=room_id,
-                        task_id=old_id,
-                        error=str(error),
-                    )
-                event = await _verify_publication(client, room_id, destination)
-            decoded = decode_slot_event(room_id, event, authors) if event is not None else None
-            if decoded is None or decoded.task_id != slot_id or decoded.legacy_id != old_id:
-                logger.warning("scheduled_task_upgrade_destination_unverified", room_id=room_id, task_id=old_id)
-                return None
-            slot = decoded
-            current = await read_schedule_event(client, room_id, source)
-            if _same_event(candidate, current) and trusted_schedule_content(room_id, current, authors) is not None:
-                await _write(client, room, source, {}, authors, runtime)
-    except SchedulingError as error:
-        # After positive verification the slot won even if cleanup fails; no runner ever reads the source.
-        logger.warning("scheduled_task_upgrade_blocked", room_id=room_id, task_id=old_id, error=str(error))
-    return slot if slot is not None and slot.status == "pending" else None
+    async with schedule_state_address_lock(client, room_id, destination):
+        current = await read_schedule_event(client, room_id, source)
+        if not _same_event(candidate, current) or trusted_schedule_content(room_id, current, authors) is None:
+            return None
+        event = await read_schedule_event(client, room_id, destination)
+        if event is None:
+            owner = await _slot_owner(task, room, runtime)
+            revision = task.revision
+            content = {
+                **payload,
+                "task_id": slot_id,
+                "legacy_id": old_id,
+                "owner": owner,
+                "revision": revision if revision and revision.strip() else candidate["event_id"],
+            }
+            try:
+                await _write(client, room, destination, content, authors, runtime)
+            except ScheduledTaskStateRefusedError:
+                raise
+            except ScheduledTaskStorageError as error:
+                # A lost PUT response need not mean the write failed. Never reissue it here.
+                logger.warning(
+                    "scheduled_task_publication_uncertain",
+                    room_id=room_id,
+                    task_id=old_id,
+                    error=str(error),
+                )
+            event = await _verify_publication(client, room_id, destination)
+        decoded = decode_slot_event(room_id, event, authors) if event is not None else None
+        if decoded is None or decoded.task_id != slot_id or decoded.legacy_id != old_id:
+            logger.warning("scheduled_task_upgrade_destination_unverified", room_id=room_id, task_id=old_id)
+            return None
+        return decoded
 
 
 async def _verify_publication(

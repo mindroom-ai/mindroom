@@ -100,6 +100,7 @@ __all__ = [
     "require_scheduled_task",
     "save_edited_scheduled_task",
     "schedule_approved_tool_call",
+    "schedule_state_address_lock",
     "schedule_task",
     "scheduled_call_workflow_digest",
     "scheduled_cron_timezone",
@@ -127,8 +128,13 @@ _scheduled_task_state_locks: WeakValueDictionary[tuple[str, str, str, str], asyn
 
 
 def scheduled_task_state_lock(client: nio.AsyncClient, room_id: str, task_id: str) -> asyncio.Lock:
-    """Serialize claims and mutations of one state address across local clients and task generations."""
-    key = (client.homeserver, room_id, *schedule_address(task_id))
+    """Serialize claims and mutations of a slot across local clients and task generations."""
+    return schedule_state_address_lock(client, room_id, schedule_address(task_id))
+
+
+def schedule_state_address_lock(client: nio.AsyncClient, room_id: str, address: tuple[str, str]) -> asyncio.Lock:
+    """Serialize writes to one physical Matrix state address across local clients."""
+    key = (client.homeserver, room_id, *address)
     lock = _scheduled_task_state_locks.get(key)
     if lock is None:
         lock = asyncio.Lock()

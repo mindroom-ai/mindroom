@@ -742,6 +742,49 @@ async def test_concurrent_legacy_recovery_with_stale_snapshots_publishes_and_sta
 
 
 @pytest.mark.asyncio
+async def test_committed_legacy_schedules_finish_while_one_source_retirement_stalls(tmp_path: Path) -> None:
+    """The old key's cleanup cannot delay admission or settlement, including of a sibling source."""
+    config, paths, ids = _config_and_ids(tmp_path)
+    room = _SharedRoom({ids["general"]: 100})
+    bot = scheduling_bot(room.client(ids["general"]), agent_name="general")
+    runtime = _runtime(paths, config, {"general": bot})
+    old_ids = (_LEGACY_ID, "other-reminder")
+    slots = {schedule_address(migrated_slot_id(ROOM_ID, old_id)): asyncio.Event() for old_id in old_ids}
+    payload = {"workflow": _workflow().model_dump_json()}
+    for old_id in old_ids:
+        room._put(SCHEDULED_TASK_EVENT_TYPE, old_id, payload, ids["general"])
+    started, release = asyncio.Event(), asyncio.Event()
+    write = bot.client.room_put_state.side_effect
+
+    async def hold_retirement(**kwargs: Any) -> object:  # noqa: ANN401
+        address = kwargs["event_type"], kwargs["state_key"]
+        if address == (SCHEDULED_TASK_EVENT_TYPE, _LEGACY_ID):
+            started.set()
+            await release.wait()
+        outcome = await write(**kwargs)
+        if address in slots and kwargs["content"]["status"] == "completed":
+            slots[address].set()
+        return outcome
+
+    bot.client.room_put_state.side_effect = hold_retirement
+    try:
+        with patch("mindroom.scheduling.executor.execute_scheduled_workflow", new=_delivered()) as execute:
+            async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+                restored = group.create_task(restore_schedules(runtime, bot, ROOM_ID))
+                await started.wait()
+                try:
+                    await asyncio.gather(*(completed.wait() for completed in slots.values()))
+                    assert room.events[SCHEDULED_TASK_EVENT_TYPE, _LEGACY_ID]["content"] == payload
+                    assert sorted(call.args[6] for call in execute.await_args_list) == sorted(old_ids)
+                finally:
+                    release.set()
+            assert restored.result() == 2
+        assert room.events[SCHEDULED_TASK_EVENT_TYPE, _LEGACY_ID]["content"] == {}
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("lose_write_response", [False, True])
 async def test_restore_recovers_a_committed_upgrade_after_a_transport_failure(
     tmp_path: Path,

@@ -50,7 +50,6 @@ from mindroom.scheduling.tasks import (
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator, Mapping
-    from contextlib import AbstractAsyncContextManager
 
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
@@ -410,9 +409,6 @@ class _TaskRunner:
     room_id: str
     task_id: str
 
-    def _operation(self) -> AbstractAsyncContextManager[tuple[AgentBot, nio.AsyncClient]]:
-        return self.runtime.operation(self.owner)
-
     async def _runnable_task(self) -> ScheduledTaskRecord | None:  # noqa: C901
         """Return runnable state, cancelling departed creators' tasks and retrying uncertainty."""
         runtime = self.runtime
@@ -420,7 +416,7 @@ class _TaskRunner:
         task: ScheduledTaskRecord | None = None
         while True:
             try:
-                async with self._operation() as (_bot, client):
+                async with self.runtime.operation(self.owner) as (_bot, client):
                     task = await _get_pending_task_record(
                         client=client,
                         room_id=self.room_id,
@@ -488,7 +484,7 @@ class _TaskRunner:
 
     async def _checkpoint_identity(self) -> tuple[str, str]:
         """Return the homeserver and account that key the owner's recurring checkpoint."""
-        async with self._operation() as (_bot, client):
+        async with self.runtime.operation(self.owner) as (_bot, client):
             return client.homeserver, client.user_id
 
     async def _plan_occurrence(self, task: ScheduledTaskRecord, cron: str) -> RecurringOccurrence:
@@ -515,7 +511,7 @@ class _TaskRunner:
         task: ScheduledTaskRecord,
         occurrence: RecurringOccurrence | None = None,
     ) -> scheduling_executor.ScheduledWorkflowOutcome:
-        async with self._operation() as (bot, client):
+        async with self.runtime.operation(self.owner) as (bot, client):
             return await scheduling_executor.execute_scheduled_workflow(
                 client,
                 task.workflow,
@@ -530,7 +526,7 @@ class _TaskRunner:
             )
 
     async def _send_failure_notice(self, target: MessageTarget, message: str) -> None:
-        async with self._operation() as (bot, client):
+        async with self.runtime.operation(self.owner) as (bot, client):
             await scheduling_executor.send_scheduled_failure_notice(
                 client,
                 target,
@@ -549,7 +545,7 @@ class _TaskRunner:
         loop = asyncio.get_running_loop()
         give_up_at = loop.time() + _STATUS_WRITE_RETRY_SECONDS
         while True:
-            async with self._operation() as (_bot, client):
+            async with self.runtime.operation(self.owner) as (_bot, client):
                 try:
                     async with scheduled_task_state_lock(client, self.room_id, self.task_id):
                         stored = await _get_pending_task_record(client, task.room_id, task.task_id, paths)
