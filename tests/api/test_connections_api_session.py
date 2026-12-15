@@ -281,8 +281,15 @@ def test_provider_http_round_trip_requires_the_original_chat_authority(
     bob = _bearer(client, binding_homeserver)
     for headers in (other_origin, bob):
         assert client.post(_COMPLETE, headers=headers, json=body).status_code == 403
-    for wrong in ({"flow_id": "other-flow"}, {"provider": "other-provider"}, {"completion_secret": "A" * 43}):
-        assert client.post(_COMPLETE, headers=alice, json=body | wrong).status_code == 400
+    invalid = [
+        client.post(_COMPLETE, headers=alice, json=body | wrong)
+        for wrong in (
+            {"receipt": "A" * 43},
+            {"flow_id": "other-flow"},
+            {"provider": "other-provider"},
+            {"completion_secret": "A" * 43},
+        )
+    ]
     malformed = client.post(_COMPLETE, headers=alice, json={**body, secret: body["receipt"]})
     assert malformed.status_code == 422
     assert all(value not in malformed.text for value in (secret, body["receipt"]))
@@ -292,7 +299,10 @@ def test_provider_http_round_trip_requires_the_original_chat_authority(
     assert completed.status_code == 200, completed.text
     assert completed.json() == {"connected": ["google_drive"], "skipped": [], "missing_capabilities": []}
     assert completed.headers["access-control-allow-origin"] == CHAT_ORIGIN
-    assert client.post(_COMPLETE, headers=alice, json=body).status_code == 400
+    repeated = client.post(_COMPLETE, headers=alice, json=body)
+    for unavailable in [repeated, *invalid]:
+        assert unavailable.status_code == 404, unavailable.text
+        assert unavailable.json() == {"detail": "OAuth return code is invalid or expired"}
     assert len(invented_provider) == 1
     assert invented_provider[0]["code"] == ["invented-provider-code"]
     assert invented_provider[0]["code_verifier"]
@@ -324,7 +334,7 @@ def test_chat_oauth_return_does_not_override_current_policy_or_provider_result(
         if change == "expired":
             now = time.time()
             monkeypatch.setattr("mindroom.oauth.state.time.time", lambda: now + 181)
-            expected = 400
+            expected = 404
         elif change == "deployment":
             changed = "https://other-portal.example.org"
             _serve(signin, MINDROOM_PUBLIC_URL=changed)

@@ -144,8 +144,8 @@ def _completion_secret_digest(secret: str) -> str:
     return hashlib.sha256(secret.encode("ascii")).hexdigest()
 
 
-def _invalid_receipt() -> HTTPException:
-    return HTTPException(400, "OAuth return code is invalid or expired", headers=CONNECTIONS_HEADERS)
+def _invalid_receipt(status_code: int = 400) -> HTTPException:
+    return HTTPException(status_code, "OAuth return code is invalid or expired", headers=CONNECTIONS_HEADERS)
 
 
 def consume_connections_oauth_callback(
@@ -195,7 +195,7 @@ def consume_connections_oauth_receipt(
     try:
         data = read_opaque_oauth_state(paths, kind=_CONNECTIONS_OAUTH_RECEIPT_KIND, token=receipt)
     except OAuthProviderError as exc:
-        raise _invalid_receipt() from exc
+        raise _invalid_receipt(404) from exc
     if (
         user.source is not AuthSource.CONNECTIONS_BEARER
         or data.get("auth_source") != user.source
@@ -213,11 +213,11 @@ def consume_connections_oauth_receipt(
         or not secrets.compare_digest(digest, _completion_secret_digest(completion_secret))
         or code is None
     ):
-        raise _invalid_receipt()
+        raise _invalid_receipt(404)
     try:
         consume_opaque_oauth_state(paths, kind=_CONNECTIONS_OAUTH_RECEIPT_KIND, token=receipt)
     except OAuthProviderError as exc:
-        raise _invalid_receipt() from exc
+        raise _invalid_receipt(404) from exc
     return _parse_pending_oauth_state(data), code
 
 
