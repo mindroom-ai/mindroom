@@ -215,12 +215,16 @@ In a room MindRoom did not create, a room admin may need to raise one MindRoom a
 MindRoom only acts on schedule state written by its own owner, agent, or team accounts; schedule state written by any other account, including a room admin, is ignored and logged.
 The homeserver must support `GET /_matrix/client/v3/rooms/{roomId}/state/{eventType}/{stateKey}?format=event` (Matrix spec v1.16), as Synapse, Tuwunel, and Dendrite do; otherwise reading tasks fails.
 
-Upgrade Chat to a version that reads both schedule event types first, and do not downgrade the scheduler after it starts upgrading rooms.
+Before upgrading the scheduler, update Chat to a version that can reconcile old and new state events for the same schedule.
+Do not downgrade the scheduler after it starts upgrading rooms.
 MindRoom automatically moves pending schedules to reusable slots when it restores their rooms, including rooms it joins later; existing task IDs still work for edits and cancellations.
 If a room grants write power separately for `com.mindroom.scheduled.task`, keep that permission for the upgrade and grant it for `com.mindroom.scheduled.slot` too.
 If MindRoom logs a blocked schedule upgrade, check the room permissions and restart after correcting them.
-An unresolved schedule still appears as pending and suppresses todo auto-pokes for its thread, but it cannot run or be edited until a slot is verified.
-You can still cancel a valid unresolved schedule before it moves if its destination slot is empty and MindRoom can write there, even if no responder is available to run it.
+A valid schedule that hasn't moved yet appears as pending, but it can't run or be edited until MindRoom verifies its slot.
+It suppresses todo auto-pokes only in the room's main timeline or the existing thread it targets, not when it is set to create a new thread.
+Schedules with invalid workflows are not listed and do not suppress auto-pokes.
+You can cancel a valid schedule before it moves, even without a responder, if MindRoom has write power and no state event exists at the destination.
+An event with empty content still occupies the destination.
 
 The dashboard API's `GET /api/schedules?include_cancelled=true` includes completed, cancelled, and failed schedules still available to the room's MindRoom steward in Matrix state or timeline history.
 Retention, redaction, and room history visibility can remove older results; MindRoom keeps no separate archive.
