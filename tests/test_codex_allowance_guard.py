@@ -120,6 +120,7 @@ async def traffic(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Traffic]:
                     "https://api.openai.com/v1/responses",
                     "https://api.openai.com/v1/chat/completions",
                     "https://openrouter.ai/api/v1/responses",
+                    "https://openrouter.ai/api/v1/chat/completions",
                 },
             )
         assert str(request.url) in allowed
@@ -271,6 +272,40 @@ async def test_unverified_check_never_enters_dispatch(
     on_send.assert_not_awaited()
     assert len(traffic.checks) == 1
     assert traffic.sends == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "individual_limit",
+    [
+        None,
+        {
+            "limit": "100",
+            "used": "0",
+            "remaining": "100",
+            "used_percent": 0,
+            "remaining_percent": 100,
+            "reset_after_seconds": 60,
+            "reset_at": 2000000000,
+        },
+    ],
+)
+async def test_spend_control_details_do_not_block_available_allowance(
+    tmp_path: Path,
+    traffic: _Traffic,
+    individual_limit: dict[str, object] | None,
+) -> None:
+    paths = _encrypted_paths(tmp_path)
+    _login(paths, "work")
+    payload = _PAYLOAD | {
+        "plan_type": "business",
+        "spend_control": {"reached": False, "individual_limit": individual_limit},
+    }
+    traffic.usage.append(httpx.Response(200, json=payload))
+
+    await complete(_guarded_provider(paths), _REQUEST)
+
+    assert traffic.order == ["usage", "chatgpt.com"]
 
 
 @pytest.mark.asyncio

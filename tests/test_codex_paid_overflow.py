@@ -31,6 +31,7 @@ from tests.providers.test_openai_family_wire import (
     _REASONING_ITEM,
     _SERVER_ERROR,
     _chat_reply,
+    _chunk,
     _completed,
     _item_event,
     _response,
@@ -352,6 +353,56 @@ async def test_cap_meters_paid_routes_by_model_identity(paths: RuntimePaths, tra
 
     assert failed.value.code == QUOTA_EXHAUSTED
     assert traffic.order == ["usage", "api.openai.com"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cap", "route", "nested", "include_usage"),
+    [
+        ("monthly", "direct", False, None),
+        ("run", "direct", True, False),
+        ("run", "broker", False, False),
+        (None, "direct", False, None),
+        ("run", "direct", True, True),
+    ],
+)
+async def test_paid_chat_requires_wire_usage_under_a_cap(
+    paths: RuntimePaths,
+    traffic: _Traffic,
+    cap: str | None,
+    route: str,
+    nested: bool,
+    include_usage: bool | None,
+) -> None:
+    models = _models()
+    options = {"include_obfuscation": False} if include_usage is None else {"include_usage": include_usage}
+    extra = {"extra_body": {"stream_options": options}}
+    models[route].update(api="chat_completions", extra_kwargs={"request_params": extra} if nested else extra)
+    for model in ("direct", "broker"):
+        models[model]["pricing"] = {"input": 1, "output": 1}
+    budgets = {"monthly_limit_usd": 10, "fallback_model": "direct"} if cap == "monthly" else None
+    config = Config.model_validate({"models": models, "budgets": budgets})
+    provider = registry.build_model_provider(config, paths, execution_identity=_identity(paths))
+    order = ["usage"]
+    if route == "broker":
+        order.append("api.openai.com")
+        traffic.replies.append(_reject(402))
+    reply = _chat_reply(_chunk({"content": "Answered"}, finish_reason="stop"))
+    if include_usage is not True:
+        del reply["sse"][-2]  # The usage chunk was not requested.
+    traffic.replies.append(encoded_response(reply))
+
+    with run_cost_budget_scope(RunCostBudget(10) if cap == "run" else None):
+        if cap is not None and include_usage is not True:
+            with pytest.raises(ProviderError) as failed:
+                await complete(provider, _REQUEST)
+            assert failed.value.code == (QUOTA_EXHAUSTED if route == "broker" else CODEX_INCLUDED_USAGE_BLOCKED)
+        else:
+            turn = await complete(provider, _REQUEST)
+            assert turn.message.metrics.reported == (include_usage is True)
+            assert json.loads(traffic.sends[-1].content)["stream_options"] == options
+            order.append("api.openai.com")
+    assert traffic.order == order
 
 
 @pytest.mark.asyncio

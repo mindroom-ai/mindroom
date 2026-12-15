@@ -7,6 +7,7 @@ Require exact configured model references, official endpoints at configuration a
 The [included-usage guard](2026-12-14-codex-allowance-guard-design.md) is still the only source of authority.
 Only a fresh, account-bound check on a recognized included plan can authorize overflow: the primary limit must report `allowed: false` and `limit_reached: true` with valid allowance windows, all additional limits must parse, spend control must be absent or `reached: false`, and the denial type must be absent or `rate_limit_reached`.
 The [official usage payload](https://github.com/openai/codex/blob/3bf328077c76dc25a1112bd0a8eb730b822cb5eb/codex-rs/codex-backend-openapi-models/src/models/rate_limit_status_payload.rs) does not require an account echo: the selected login and its account header bind the authenticated GET; reject a conflicting echo.
+Optional `spend_control.individual_limit` details do not change the `reached` decision.
 Extra-only exhaustion, unverified checks, contradictions, spend-control denials, auth failures and timeouts remain terminal.
 The typed pre-send signal retains the ordinary guard's non-reroutable error code; a prior Codex send in the same model step invalidates it, even across a reconnect, optional-tail reissue, or empty output-limit correction.
 
@@ -20,5 +21,6 @@ A fresh model step, including a tool follow-up, starts with the selected subscri
 
 Recheck policy and budget eligibility before each paid dispatch, including same-route retries, without the ordinary budget fallback exemption.
 The actual paid route's usage identity must be priced by every applicable USD cap: monthly caps use the live price table, and run caps use the retained table that prices the run's usage.
+Under either cap, a paid Chat Completions dispatch must request streaming usage in the final body, after SDK extra-body overrides.
 OpenRouter is an additional trust boundary: an `openai/` model name does not restrict which upstream provider receives the request.
 Prove ordering and non-dispatch with mocked transports and exercise the separate audit/refresh reachability without changing ordinary fallback references.

@@ -14,8 +14,9 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, Protocol
 
 from mindroom.ai_policy import AIPolicyError
 from mindroom.llm.errors import (
@@ -54,13 +55,13 @@ from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+    from collections.abc import AsyncIterator, Callable, Sequence
     from collections.abc import Set as AbstractSet
     from typing import Any
 
     from mindroom.llm.provider import ModelProvider, ModelRequest, StreamEvent
 
-__all__ = ["ChainModel", "clear_cooldowns_for_scope", "fallback_stream"]
+__all__ = ["ChainModel", "FallbackEligibility", "clear_cooldowns_for_scope", "fallback_stream"]
 
 logger = get_logger(__name__)
 
@@ -83,13 +84,26 @@ class _PaidDispatchDeniedError(RuntimeError):
     """A previously eligible paid fallback can no longer dispatch."""
 
 
+class FallbackEligibility(Protocol):
+    """Check a route at chain entry or with its final usage request at dispatch."""
+
+    def __call__(self, model_name: str, /, *, usage_requested: bool = True) -> bool:
+        """Return whether the fallback route is currently eligible."""
+        ...
+
+
 def _guard_paid_dispatch(
     request: ModelRequest,
     model_name: str,
-    allowed: Callable[[str], bool],
+    allowed: FallbackEligibility,
 ) -> ModelRequest:
     async def on_send(body: Mapping[str, Any]) -> None:
-        if not allowed(model_name):
+        # Unlike Responses, Chat Completions uses `messages` and needs an explicit streaming usage request.
+        options = body.get("stream_options")
+        usage_requested = "messages" not in body or (
+            body.get("stream") is True and isinstance(options, Mapping) and options.get("include_usage") is True
+        )
+        if not allowed(model_name, usage_requested=usage_requested):
             raise _PaidDispatchDeniedError
         await request.on_send(body)
 
@@ -325,7 +339,7 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
     chain: Sequence[ChainModel],
     cooldown_key: str,
     connection: str | None = None,
-    allow_fallback: Callable[[str], bool] | None = None,
+    allow_fallback: FallbackEligibility | None = None,
     paid_overflow: bool = False,
 ) -> AsyncIterator[StreamEvent]:
     """Stream ``request`` on ``inner`` (``model_name``), then on eligible ``chain`` members while models fail over.

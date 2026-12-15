@@ -183,10 +183,15 @@ def budget_allows_model_fallback(
     model_name: str,
     *,
     paid_overflow: bool = False,
+    usage_requested: bool = True,
 ) -> bool:
     """Check applicable caps against the configured route actually serving the fallback."""
     # Run ledgers price usage against their retained configuration, independent of monthly budgets.
-    run_metered = not paid_overflow or current_run_cost_budget() is None or is_priced_model(config, model_name)
+    run_metered = (
+        not paid_overflow
+        or current_run_cost_budget() is None
+        or (usage_requested and is_priced_model(config, model_name))
+    )
     if (
         not run_metered
         or live.budgets is None
@@ -200,7 +205,12 @@ def budget_allows_model_fallback(
     if paid_overflow:
         # The live budget must be able to meter the identity actually serving the retained request.
         identity = model_identity(pinned) if pinned is not None else None
-        return not reached and identity is not None and (identity.provider, identity.id) in model_prices(live)
+        return (
+            usage_requested
+            and not reached
+            and identity is not None
+            and (identity.provider, identity.id) in model_prices(live)
+        )
     if not reached:
         return True
     current = live.models.get(model_name)

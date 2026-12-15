@@ -130,10 +130,7 @@ def _included_usage_block(payload: object, account_id: str | None) -> tuple[str 
     spend = payload.get("spend_control")
     denial_type = payload.get("rate_limit_reached_type")
     if (
-        (
-            spend is not None
-            and (not isinstance(spend, dict) or spend.keys() != {"reached"} or spend["reached"] is not False)
-        )
+        (spend is not None and (not isinstance(spend, dict) or spend.get("reached") is not False))
         or (denial_type is not None and denial_type != {"type": "rate_limit_reached"})
         or payload.get("rate_limit_upsell") is not None
     ):

@@ -85,6 +85,7 @@ if TYPE_CHECKING:
     from mindroom.config.models import ModelConfig
     from mindroom.constants import RuntimePaths
     from mindroom.llm.provider import ModelProvider, ModelRequest, StreamEvent, TokenCounter
+    from mindroom.providers.pipeline.fallback import FallbackEligibility
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = [
@@ -453,12 +454,12 @@ def fallback_eligibility(
     purpose: AIPurpose = "chat",
     budget_monitor: BudgetMonitor | None = None,
     paid_overflow: bool = False,
-) -> Callable[[str], bool]:
+) -> FallbackEligibility:
     """Bind the requester and policy scope, checking current policy and budget spend at each candidate attempt."""
     bound_scope = current_ai_policy_scope()
     requester = execution_identity.requester_id if execution_identity is not None else None
 
-    def allowed(candidate: str) -> bool:
+    def allowed(candidate: str, *, usage_requested: bool = True) -> bool:
         live = live_runtime_config() or config
         with rebind_ai_policy_scope(bound_scope), refresh_active_ai_policy_scope(live):
             if _model_denial(
@@ -482,6 +483,7 @@ def fallback_eligibility(
             requester if requester is not None else current_requester_id(),
             candidate,
             paid_overflow=paid_overflow,
+            usage_requested=usage_requested,
         )
 
     return allowed
