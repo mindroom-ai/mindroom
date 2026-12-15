@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import test from "node:test";
 import postcss from "postcss";
 import { build } from "vite";
+import { test } from "vitest";
 
-// Run from frontend: node --test scripts/connections-package.test.mjs
-await test("packed CSS includes the workspace rules without styling the host", async () => {
+// Run from frontend: bun run test --run --maxWorkers=1 scripts/connections-package.test.mjs
+test("packed CSS includes the workspace rules without styling the host", async () => {
   const buildResult = await build({
     configFile: "vite.connections-library.config.ts",
     build: { write: false },
