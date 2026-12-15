@@ -11,7 +11,7 @@ import type { MouseEvent } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { useConnectionsConsent } from "./ConnectionsConsent";
 import type { OAuthAuthorization } from "./oauthPopup";
-import type { requestConnection } from "./request";
+import { adaptConnectionsRequest, type requestConnection } from "./request";
 
 const auth = {
   provider: "calendar",
@@ -188,16 +188,22 @@ it.each(["Cancel", "Close", "Escape", "outside click"])(
   },
 );
 
-it("clears the submitted code and asks for a fresh browser sign-in after expiry", async () => {
+it("asks to check connection status after a missing return code", async () => {
   const { authorize, complete, accepted } = setup();
-  complete.mockRejectedValueOnce(new Error("That return code has expired."));
+  complete.mockImplementationOnce(
+    adaptConnectionsRequest(async (_path, _init, read) =>
+      read(new Response(null, { status: 404 })),
+    ),
+  );
   authorize
     .mockResolvedValueOnce(auth)
     .mockResolvedValueOnce({ ...auth, flow_id: "new-flow" });
   start();
   await screen.findByRole("link", { name: "Continue in browser" });
   submit();
-  expect(await screen.findByRole("alert")).toHaveTextContent("expired");
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "This return code is invalid, expired, or already used. Check connection status before trying again.",
+  );
   expect(accepted).not.toHaveBeenCalled();
   expect(complete).toHaveBeenCalledTimes(1);
   fireEvent.click(screen.getByRole("button", { name: "Try again" }));

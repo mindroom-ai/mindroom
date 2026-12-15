@@ -132,7 +132,7 @@ export function useConnectionsConsent(
                     "You no longer have permission to connect this account.",
                   forbiddenDetail: true,
                   notFound:
-                    "This return code is invalid or has expired. Start again in the browser.",
+                    "This return code is invalid, expired, or already used. Check connection status before trying again.",
                 },
               );
               if (controller.signal.aborted) return;
