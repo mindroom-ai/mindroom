@@ -17,13 +17,13 @@ from mindroom.agent_loop.output_limit import OutputLimitPolicy
 from mindroom.config.main import Config
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.history.summary_fork import compaction_fork_request
-from mindroom.llm.errors import CODEX_INCLUDED_USAGE_BLOCKED, ProviderError
+from mindroom.llm.errors import CODEX_INCLUDED_USAGE_BLOCKED, QUOTA_EXHAUSTED, ProviderError
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import complete
 from mindroom.providers import registry
 from mindroom.providers.pipeline import connectivity, retry
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
-from tests.agent_loop.helpers import echo, run_loop, spec, toolkit
+from tests.agent_loop.helpers import echo, run_loop, run_record, spec, toolkit
 from tests.providers.golden_support import PacedBytes, encoded_response
 from tests.providers.test_openai_family_wire import (
     _FUNCTION_CALL,
@@ -378,6 +378,12 @@ async def test_non_chat_pipelines_do_not_enable_paid_overflow(
         assert traffic.order == ["usage"]
 
 
+def _output_limit_response() -> httpx.Response:
+    response = _response("incomplete", [_REASONING_ITEM], incomplete_details={"reason": "max_output_tokens"})
+    event = {"type": "response.incomplete", "sequence_number": 1, "response": response}
+    return encoded_response(_responses_reply(event))
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reissue", ["connectivity", "optional_tail", "output_limit"])
 async def test_a_prior_codex_send_disqualifies_exhaustion_on_reissue(
@@ -404,9 +410,7 @@ async def test_a_prior_codex_send_disqualifies_exhaustion_on_reissue(
             replace(_REQUEST, overrides=replace(_REQUEST.overrides, wait_for_connectivity=True)),
         )
     elif reissue == "output_limit":
-        response = _response("incomplete", [_REASONING_ITEM], incomplete_details={"reason": "max_output_tokens"})
-        event = {"type": "response.incomplete", "sequence_number": 1, "response": response}
-        traffic.replies.append(encoded_response(_responses_reply(event)))
+        traffic.replies.append(_output_limit_response())
         operation = run_loop(
             spec(provider),
             list(_REQUEST.messages),
@@ -418,6 +422,26 @@ async def test_a_prior_codex_send_disqualifies_exhaustion_on_reissue(
     with pytest.raises(ProviderError, match="included usage is exhausted"):
         await operation
     assert traffic.order == ["usage", "chatgpt.com", "usage"]
+
+
+@pytest.mark.asyncio
+async def test_direct_work_blocks_openrouter_on_output_limit_reissue(paths: RuntimePaths, traffic: _Traffic) -> None:
+    traffic.usage.append(httpx.Response(200, json=_EXHAUSTED))
+    traffic.replies.extend([_output_limit_response(), _reject(429, "insufficient_quota")])
+    record = run_record()
+
+    with pytest.raises(ProviderError) as failed:
+        await run_loop(
+            spec(_provider(paths)),
+            list(_REQUEST.messages),
+            hooks=LoopHooks(retry_empty_output=OutputLimitPolicy().retry_empty_output),
+            record=record,
+        )
+
+    assert failed.value.code == QUOTA_EXHAUSTED
+    assert record.metrics is not None
+    assert record.metrics.tokens.total_tokens > 0
+    assert traffic.order == ["usage", "api.openai.com", "usage", "api.openai.com"]
 
 
 @pytest.mark.asyncio

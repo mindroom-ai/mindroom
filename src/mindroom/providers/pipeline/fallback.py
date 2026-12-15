@@ -294,7 +294,7 @@ def _may_overflow(state: PaidOverflowState, error: ProviderError, *, primary: bo
     if primary:
         return not state.primary_dispatched and isinstance(error, CodexIncludedUsageExhausted)
     return (
-        not state.direct_unknown_send
+        not state.openrouter_blocked
         and explicit_non_timeout_rejection(error)
         and (isinstance(error, RateLimited | ProviderUnavailable) or error.code == QUOTA_EXHAUSTED)
     )
@@ -384,13 +384,17 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
             login_required_connection=connection if is_fallback and login_required_provider is not None else None,
         )
         selection: tuple[StreamEvent, ...] = (ReasoningReset(), selected) if saw_reasoning else (selected,)
-        # The route stream can report work from multiple same-route attempts.
         committed_output = committed_tool = saw_paid_work = False
         usage = ReportedUsage()
         try:
             events = provider.stream(sent)
             async with closing_async_stream(events):
                 async for event in events:
+                    if state is not None and _paid_work(event):
+                        if direct:
+                            state.openrouter_blocked = True  # Keep it even if a completed turn is reissued.
+                        elif not is_fallback:
+                            saw_paid_work = True
                     if selection:
                         _log_fallback(failure, to_model=member.name)
                         for transition in selection:
@@ -398,8 +402,6 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
                         selection = ()
                         saw_reasoning = False
                     usage.observe(event)
-                    if paid_overflow:
-                        saw_paid_work |= _paid_work(event)
                     if isinstance(event, TextDelta):
                         committed_output |= bool(event.text)
                     elif isinstance(event, StreamProgress):
@@ -447,7 +449,7 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
             rejects_required_input = request.requires_optional_tail and isinstance(error, ContextWindowExceeded)
             if paid_overflow:
                 if direct and state is not None and (saw_paid_work or not explicit_non_timeout_rejection(error)):
-                    state.direct_unknown_send = True
+                    state.openrouter_blocked = True
                 can_fail_over = (
                     state is not None
                     and (not is_fallback or direct)

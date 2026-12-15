@@ -230,7 +230,8 @@ class PaidOverflowState:
     """Send history for a single logical model step, including reconnects and corrective reissues."""
 
     primary_dispatched: bool = False
-    direct_unknown_send: bool = False
+    # Direct OpenAI showed work or usage, or left an attempt's send outcome unknown.
+    openrouter_blocked: bool = False
 
 
 paid_overflow_state: ContextVar[PaidOverflowState | None] = ContextVar("paid_overflow_state", default=None)

@@ -164,7 +164,7 @@ def retrying_stream(
             and request.paid_overflow_state is not None
             and not explicit_non_timeout_rejection(error)
         ):
-            request.paid_overflow_state.direct_unknown_send = True
+            request.paid_overflow_state.openrouter_blocked = True
         if error.code in {SAFEGUARD_REFUSAL, DLP_BLOCKED}:
             return None
         error.retry_budget = budget

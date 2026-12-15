@@ -11,7 +11,7 @@ The typed pre-send signal retains the ordinary guard's non-reroutable error code
 
 Never skip a candidate on policy, budget or context-window failure.
 Direct OpenAI may advance only on explicit rate-limit, quota or service-unavailable rejection, excluding HTTP 408/409/504, the provider timeout codes `timeout_error`, `upstream_timeout` and `vector_store_timeout`, and provider errors that report an upstream timeout in words.
-Any unknown-send outcome in an earlier direct attempt, or any evidence of output, tool/reasoning/hosted work or usage, rules out OpenRouter even if the direct request was safe to retry on the same route.
+Any unknown-send outcome or evidence of output, tool/reasoning/hosted work or usage on direct OpenAI rules out OpenRouter for that model step, even across a same-route retry or an empty output-limit correction.
 Pinned requests and deferred transient handling cannot overflow; compaction, composer and warm-cache calls cannot opt in through the chat model's configuration.
 A fresh model step, including a tool follow-up, starts with the selected subscription again.
 
