@@ -297,7 +297,9 @@ async def test_manual_halves_use_real_encrypted_matrix_delivery(
     tmp_path: Path,
     journal_store: EventJournalStore,
 ) -> None:
-    """Normal nio delivery encrypts the wire and relation discovery decrypts it without storing a graph."""
+    """Keep real encrypted link writes without exposing the pairing to an audience missing keys."""
+    no_key = "@no-key:example.org"
+    shares: list[dict[str, Any]] = []
     wire_events: list[dict[str, Any]] = []
 
     @web.middleware
@@ -333,7 +335,7 @@ async def test_manual_halves_use_real_encrypted_matrix_delivery(
         )
         return web.json_response({"event_id": event_id})
 
-    app = _membership_app([USER, PEER], [], [])
+    app = _membership_app([USER, PEER, no_key], shares, [])
     app.middlewares.append(routes)
     runner = web.AppRunner(app)
     await runner.setup()
@@ -350,6 +352,8 @@ async def test_manual_halves_use_real_encrypted_matrix_delivery(
             room = nio.MatrixRoom(ROOM, USER, encrypted=True)
             room.add_member(USER, "Bot", None)
             room.add_member(PEER, "Peer", None)
+            # This member joined with the others (timestamp 0) but was never sent a session key.
+            room.add_member(no_key, "No historical key", None)
             client.rooms[ROOM] = room
             store = journal_store.principal("encrypted-links")
             ctx = replace(
@@ -384,16 +388,16 @@ async def test_manual_halves_use_real_encrypted_matrix_delivery(
                 ),
                 tool_runtime_context(ctx),
             ):
-                toolkit = ThreadLinksTools()
-                linked = json.loads(await toolkit.thread_links("link", "$b"))
-                assert linked["status"] == "ok", linked
-                listed = json.loads(await toolkit.thread_links("list"))
-                assert [link["thread_id"] for link in listed["links"]] == ["$b"]
-            assert len(wire_events) == 2
-            for event, local_root in zip(wire_events, ("$a", "$b"), strict=True):
+                await _assert_encrypted_mutation_receipts(wire_events)
+            assert len(wire_events) == 4
+            assert any(PEER in share for share in shares)
+            assert all(no_key not in share for share in shares)
+            for pair in (wire_events[:2], wire_events[2:]):
+                assert {event["content"]["m.relates_to"]["event_id"] for event in pair} == {"$a", "$b"}
+            for event in wire_events:
                 wire = event["content"]
                 assert wire[SUPPRESS_PUSH_KEY] is True
-                assert wire["m.relates_to"] == {"rel_type": "m.reference", "event_id": local_root}
+                assert wire["m.relates_to"]["rel_type"] == "m.reference"
                 assert "ciphertext" in wire
                 assert not {"id", "op", "body", "m.mentions"}.intersection(wire)
         finally:
@@ -401,3 +405,19 @@ async def test_manual_halves_use_real_encrypted_matrix_delivery(
             await client.close()
     finally:
         await runner.cleanup()
+
+
+async def _assert_encrypted_mutation_receipts(wire_events: list[dict[str, Any]]) -> None:
+    toolkit = ThreadLinksTools()
+    linked = json.loads(await toolkit.thread_links("link", "$b"))
+    assert linked["status"] == "ok", linked
+    listed = json.loads(await toolkit.thread_links("list"))
+    assert not listed.get("links")
+    assert "$b" not in json.dumps(listed)
+    assert "changed" not in linked
+    assert json.loads(await toolkit.thread_links("link", "$b")) == linked
+    assert len(wire_events) == 2
+    unlinked = json.loads(await toolkit.thread_links("unlink", "$b"))
+    assert unlinked["status"] == "ok", unlinked
+    assert "changed" not in unlinked
+    assert json.loads(await toolkit.thread_links("unlink", "$b")) == unlinked

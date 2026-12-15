@@ -17,7 +17,7 @@ from mindroom.matrix.conversation_hydration import readable_event
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.event_types import VISIBLE_MESSAGE_EVENT_TYPES
 from mindroom.matrix.history_visibility import is_valid_history_timestamp
-from mindroom.matrix.thread_fork_access import RoomAudience, read_room_audience, room_audience_can_read
+from mindroom.matrix.thread_fork_access import RoomAudience, read_room_audience, room_audience_has_history
 from mindroom.matrix.thread_links import Endpoint, is_event_id, is_room_id
 from mindroom.matrix.thread_membership import (
     ThreadMembershipAccess,
@@ -30,17 +30,9 @@ from mindroom.requester_identity import equivalent_requester_ids, is_human_reque
 if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
-__all__ = ["LINK_READ_ERRORS", "LinkAccess", "link_event_source"]
+__all__ = ["LINK_READ_ERRORS", "LinkAccess"]
 
 LINK_READ_ERRORS = (ClientError, nio.LocalProtocolError, nio.RemoteProtocolError, OSError, ValueError)
-
-
-def link_event_source(client: nio.AsyncClient, room_id: str, event: nio.Event) -> dict[str, Any] | None:
-    """Decrypt one event in memory without accepting redacted or foreign-room sources."""
-    if isinstance(event, nio.MegolmEvent) and not event.room_id:
-        event.room_id = room_id
-    clear = readable_event(client, event)
-    return room_timeline_event_source(clear, room_id) if clear is not None else None
 
 
 @dataclass(slots=True)
@@ -48,6 +40,8 @@ class LinkAccess:
     """Cache verified snapshots for this invocation only; never trust sync membership alone."""
 
     context: ToolRuntimeContext
+    # Only use encrypted reads to operate on opaque Matrix metadata, never for shared disclosure.
+    for_wire: bool = field(default=False, kw_only=True)
     _rooms: dict[str, tuple[RoomAudience, RoomReadHistoryWindow] | None] = field(default_factory=dict)
     _events: dict[tuple[str, str], dict[str, Any] | None] = field(default_factory=dict)
     _audience: dict[tuple[str, str, int], bool] = field(default_factory=dict)
@@ -75,14 +69,26 @@ class LinkAccess:
         if audience is None or ctx.client.user_id not in audience.history.joined_members:
             return None
         cached = ctx.client.rooms.get(room_id)
-        if audience.encrypted and cached is not None and not cached.encrypted:
-            return None  # The delivery owner would trust a stale cleartext cache entry.
+        # Fail closed on inconsistent delivery state; the bot's keys cannot prove anyone else's.
+        if (cached is not None and cached.encrypted != audience.encrypted) or (
+            audience.encrypted and not self.for_wire
+        ):
+            return None
         if not (audience.history.joined_members.keys() & equivalent_requester_ids(ctx.requester_id, config, paths)):
             return None
         return audience, RoomReadHistoryWindow(ctx, room_id, audience.history, _for_requester=True)
 
+    def event_source(self, room_id: str, event: nio.Event) -> dict[str, Any] | None:
+        """Reject foreign or redacted events, and read ciphertext only for wire operations."""
+        if not self.for_wire and (isinstance(event, nio.MegolmEvent) or event.decrypted):
+            return None
+        if isinstance(event, nio.MegolmEvent) and not event.room_id:
+            event.room_id = room_id
+        clear = readable_event(self.context.client, event)
+        return room_timeline_event_source(clear, room_id) if clear is not None else None
+
     async def visible(self, room_id: str, *timestamps: object, output_room_id: str | None = None) -> bool:
-        """Prove originals and replacements safe for the requester and the output audience."""
+        """Check requester and audience history for the allowed evidence channel."""
         output_room_id = self.context.room_id if output_room_id is None else output_room_id
         if room_id == output_room_id:
             source = output = await self.room(room_id)
@@ -96,7 +102,7 @@ class LinkAccess:
             key = (room_id, output_room_id, ts)
             if key not in self._audience:
                 ctx = self.context
-                self._audience[key] = await room_audience_can_read(
+                self._audience[key] = await room_audience_has_history(
                     ctx.client,
                     ctx.current_config,
                     ctx.runtime_paths,
@@ -125,7 +131,7 @@ class LinkAccess:
             return None
         if not isinstance(response, nio.RoomGetEventResponse) or not isinstance(response.event, nio.Event):
             return None
-        source = link_event_source(self.context.client, room_id, response.event)
+        source = self.event_source(room_id, response.event)
         if (
             source is None
             or source.get("event_id") != event_id

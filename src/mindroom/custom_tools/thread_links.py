@@ -57,22 +57,26 @@ async def _mutate(access: LinkAccess, action: Literal["link", "unlink"], focus: 
     if not a[1] or not b[1]:
         return _payload("error", action=action, message="Could not verify both endpoints' link records.")
     existing = active_manual_ids(a[0] | b[0], focus, other)
+    rooms = (await access.room(focus.room_id), await access.room(other.room_id))
+    disclose_change = all(room is not None and not room[0].encrypted for room in rooms)
     if action == "link":
         if not existing:
             link_id = new_link_id()
             for endpoint in (focus, other):
                 if not await _write_marker(access.context, endpoint, action, link_id):
                     return _payload("error", action=action, message="Could not confirm both halves of the link.")
-        access.context.remember_thread_link(focus, other)
-        return _payload("ok", action=action, changed=not existing)
-    writable = (focus, other) if can_write_other else (focus,)
-    for link_id in existing:
-        written = await asyncio.gather(
-            *(_write_marker(access.context, ep, action, link_id) for ep in writable),
-        )
-        if not any(written):
-            return _payload("error", action=action, message="Could not confirm removal of every manual link.")
-    return _payload("ok", action=action, changed=bool(existing))
+        if disclose_change:
+            access.context.remember_thread_link(focus, other)
+        changed = not existing
+    else:
+        writable = (focus, other) if can_write_other else (focus,)
+        for link_id in existing:
+            written = await asyncio.gather(*(_write_marker(access.context, ep, action, link_id) for ep in writable))
+            if not any(written):
+                return _payload("error", action=action, message="Could not confirm removal of every manual link.")
+        changed = bool(existing)
+    # Do not reveal whether an encrypted pairing already existed in shared tool output.
+    return _payload("ok", action=action, **({"changed": changed} if disclose_change else {}))
 
 
 class ThreadLinksTools(Toolkit):
@@ -108,7 +112,7 @@ class ThreadLinksTools(Toolkit):
         if isinstance(ctx := tool_context_or_error(_payload, "Thread links"), str):
             return ctx
         try:
-            access = LinkAccess(ctx)
+            access = LinkAccess(ctx, for_wire=action != "list")
             focus, other = await _select_endpoints(access, thread_id, room_id)
             if focus is None:
                 return _payload("error", action=action, message="No accessible current thread or distinct counterpart.")

@@ -4,23 +4,19 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import nio
 import pytest
 
-from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
 from mindroom.matrix_content_keys import SUPPRESS_PUSH_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
-from tests.matrix_state_helpers import room_state_from_room
 from tests.support.thread_links import server as server  # noqa: PLC0414
 from tests.test_matrix_agent_discovery import context as context  # noqa: PLC0414
 
 if TYPE_CHECKING:
-    from unittest.mock import AsyncMock
-
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from tests.support.thread_links import ThreadLinksMatrix
 
@@ -85,114 +81,6 @@ async def test_manual_pairing_writes_two_local_halves_and_no_duplicate(server: T
     server.fail_room = work
     assert (await server.tool("unlink", room_id=work, thread_id="$planning"))["changed"]
     assert (await server.tool())["links"] == []
-
-
-@pytest.mark.parametrize(
-    "denied",
-    [
-        "requester-left",
-        "wider-output",
-        "same-room-old",
-        "local-audience-old",
-        "unknown-state",
-        "contact",
-        "encrypted-state",
-    ],
-)
-async def test_pair_hidden_without_both_history_and_audience_proofs(server: ThreadLinksMatrix, denied: str) -> None:
-    """Bot membership does not let it expose a private counterpart or its activity."""
-    work, notes = server.rooms
-    await server.message(work, "$planning", "Secret source")
-    await server.message(notes, "$notes", "Secret counterpart")
-    for event in server.fixture["manualHalves"]:
-        await server.ingest(event)
-    assert (await server.tool())["links"]
-    if denied == "requester-left":
-        server.rooms[notes].users.pop(server.context.requester_id)
-    elif denied == "wider-output":
-        server.rooms[work].add_member("@not-in-notes:example.org", "Not in notes", None)
-    elif denied in ("same-room-old", "local-audience-old"):
-        late_user = server.context.requester_id if denied == "same-room-old" else "@late:example.org"
-        if denied == "local-audience-old":
-            for room in server.rooms.values():
-                room.add_member(late_user, "Late in work only", None)
-        state = room_state_from_room(server.rooms[work])
-        member = next(event for event in state.events if event.get("state_key") == late_user)
-        member["origin_server_ts"] = 1000
-        state.events.append(
-            {
-                "type": "m.room.history_visibility",
-                "state_key": "",
-                "origin_server_ts": 0,
-                "content": {"history_visibility": "joined"},
-            },
-        )
-        cast("AsyncMock", server.context.client.room_get_state).side_effect = lambda room_id: (
-            state if room_id == work else room_state_from_room(server.rooms[notes])
-        )
-    elif denied == "contact":
-        record = ContactRecord(
-            id="example-contact",
-            status="active",
-            reason="Example",
-            room_id=notes,
-            requester=ContactParty(kind="remote_agent", id="@remote:example.org", owner=None),
-            target=ContactParty(kind="person", id=server.context.requester_id, owner=server.context.requester_id),
-            requester_side=ContactSide(),
-            target_side=ContactSide(),
-            origin_room_id=None,
-            origin_thread_id=None,
-        )
-        update_contacts(server.context.runtime_paths, lambda book: book.contacts.append(record))
-    elif denied == "encrypted-state":
-        state = room_state_from_room(server.rooms[notes])
-        encryption = {"algorithm": "m.megolm.v1.aes-sha2"}
-        state.events.append({"type": "m.room.encryption", "state_key": "", "content": encryption})
-        cast("AsyncMock", server.context.client.room_get_state).side_effect = lambda room_id: (
-            state if room_id == notes else room_state_from_room(server.rooms[work])
-        )
-    else:
-        cast("AsyncMock", server.context.client.room_get_state).return_value = nio.RoomGetStateError("Unknown")
-        cast("AsyncMock", server.context.client.room_get_state).side_effect = None
-    assert not (await server.tool()).get("links")
-    rejected = await server.tool("link", room_id=notes, thread_id="$notes")
-    assert rejected["status"] == "error"
-    assert "$notes" not in json.dumps(rejected)
-
-
-@pytest.mark.parametrize("late_requester", [False, True])
-@pytest.mark.parametrize("late_in_source", [False, True])
-async def test_encrypted_shared_history_does_not_authorize_pre_join_links(
-    server: ThreadLinksMatrix,
-    *,
-    late_requester: bool,
-    late_in_source: bool,
-) -> None:
-    """Even when the bot can read both halves, a late join does not establish key access."""
-    work, notes = server.rooms
-    for room in server.rooms.values():
-        room.encrypted = True
-    await server.message(work, "$planning")
-    await server.message(notes, "$notes")
-    for half in server.fixture["manualHalves"]:
-        await server.ingest(half)
-    assert (await server.tool())["links"]
-
-    late_user = server.context.requester_id if late_requester else "@late:example.org"
-    if not late_requester:
-        for room in server.rooms.values():
-            room.add_member(late_user, "Participant", None)
-    late_room = work if late_in_source else notes
-
-    def room_state(room_id: str) -> nio.RoomGetStateResponse:
-        state = room_state_from_room(server.rooms[room_id])
-        if room_id == late_room:
-            membership = next(event for event in state.events if event.get("state_key") == late_user)
-            membership["origin_server_ts"] = 1000
-        return state
-
-    cast("AsyncMock", server.context.client.room_get_state).side_effect = room_state
-    assert not (await server.tool()).get("links")
 
 
 async def test_fixture_evidence_edits_redaction_and_original_metadata(server: ThreadLinksMatrix) -> None:

@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 
-__all__ = ["RoomAudience", "authorize_cross_room_fork_access", "read_room_audience", "room_audience_can_read"]
+__all__ = ["RoomAudience", "authorize_cross_room_fork_access", "read_room_audience", "room_audience_has_history"]
 
 _SAFE_OUTPUT_HISTORY_VISIBILITIES = frozenset({"shared", "invited", "joined"})
 _DENIED = CrossRoomForkAuthorization(CrossRoomForkDecision.DENIED)
@@ -241,7 +241,7 @@ def _collect_authorized_destination_audience(
     return audience
 
 
-async def room_audience_can_read(
+async def room_audience_has_history(
     client: nio.AsyncClient,
     config: Config,
     runtime_paths: RuntimePaths,
@@ -251,7 +251,7 @@ async def room_audience_can_read(
     requester_id: str,
     timestamp: int,
 ) -> bool:
-    """Prove an output audience may see source evidence at the given timestamp."""
+    """Check Matrix history policy, not whether devices hold keys for an encrypted event."""
     source_room_id, source_state = source
     output_room_id, output_state = output
     cached = cached_room(client, source_room_id)
@@ -274,7 +274,8 @@ async def room_audience_can_read(
     if groups is None:
         return False
     if encrypted:
-        # Shared event history does not grant old Megolm keys, and aliases do not share keys.
+        # This is a history floor for opaque wire operations, not a decryption proof.
+        # Shared history and account aliases do not grant old Megolm keys.
         accounts = {frozenset({member}) for member in output_state.members | {requester_id}}
         return await _all_joined_before(client, timestamp, source_room_id, source_state.history, accounts)
     if source_state.history.has_initial_visibility and source_state.history.visibility in ("shared", "world_readable"):

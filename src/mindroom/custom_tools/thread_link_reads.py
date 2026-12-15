@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import nio
 
-from mindroom.custom_tools.thread_link_access import LINK_READ_ERRORS, LinkAccess, link_event_source
+from mindroom.custom_tools.thread_link_access import LINK_READ_ERRORS, LinkAccess
 from mindroom.custom_tools.thread_link_markers import LinkRecord, manual_pairs, read_local_markers, room_markers
 from mindroom.matrix.client_room_admin import resolve_room_reference
 from mindroom.matrix.conversation_hydration import ConversationReadError
@@ -205,17 +205,12 @@ def _group(
 
 async def _recent_originals(access: LinkAccess, room_id: str) -> set[str]:
     """Discover newly acknowledged messages without waiting for a sync echo."""
-    room = await access.room(room_id)
-    if room is None:
-        return set()
     try:
         page = await raw_room_messages_page(
             access.context.client,
             room_id,
             start=None,
-            event_types=(*sorted(VISIBLE_MESSAGE_EVENT_TYPES), "m.room.encrypted")
-            if room[0].encrypted
-            else sorted(VISIBLE_MESSAGE_EVENT_TYPES),
+            event_types=sorted(VISIBLE_MESSAGE_EVENT_TYPES),
         )
     except RoomThreadsPageError:
         return set()
@@ -223,7 +218,7 @@ async def _recent_originals(access: LinkAccess, room_id: str) -> set[str]:
     for event in page.chunk[:_MESSAGE_LIMIT]:
         if not isinstance(event, nio.Event):
             continue
-        source = link_event_source(access.context.client, room_id, event)
+        source = access.event_source(room_id, event)
         content = source.get("content") if source is not None else None
         if isinstance(content, dict) and (parse_origin(content) or thread_fork_reference(content)):
             ids.add(event.event_id)

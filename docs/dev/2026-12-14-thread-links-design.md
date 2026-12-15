@@ -33,7 +33,9 @@ Custom events use normal Matrix delivery, with no state power-level requirement 
 Follow `thread_tags` for runtime scope and catalog integration, and the history-window and fork-audience owners for authorization.
 A friendlier error is not worth leaking whether a hidden counterpart exists.
 Read bounded Matrix pages and relations, validate the requester and output audience before returning an endpoint or an anchor, and mark partial results instead of assuming complete room history.
-Encrypted evidence requires current source-room membership predating the evidence for the requester and each output audience account; shared history alone is not proof of key access.
+Shared tool output omits links involving encrypted rooms because neither membership nor the bot's own keys prove decryption access for the requester and audience.
+Opaque Matrix writes still use the normal encrypted transport and require source-room membership predating the evidence; receipts do not report whether an encrypted link already existed.
+Chat discovers encrypted links on devices that can decrypt both sides.
 Scan a bounded batch of rooms per list call, with continuation for additional rooms and targeted verification of requested endpoints.
 Within a turn, prioritize the last successful manual pair as a discovery hint; its evidence still comes from live Matrix reads.
 No second persistent index or private-derived E2EE plaintext store.

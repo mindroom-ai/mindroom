@@ -72,7 +72,7 @@ async def prepare_origin(
         return {}, None
     try:
         async with asyncio.timeout(_ORIGIN_TIMEOUT):
-            access = LinkAccess(context)
+            access = LinkAccess(context, for_wire=True)
             source = Endpoint(context.room_id, root)
             if not await _visible_source(access, source, root, room_id):
                 return {}, None
@@ -114,7 +114,7 @@ async def publish_origin(
         return
     try:
         async with asyncio.timeout(_ORIGIN_TIMEOUT):
-            access = LinkAccess(context)
+            access = LinkAccess(context, for_wire=True)
             source = Endpoint(origin.room_id, origin.thread_id)
             if not await _visible_source(access, source, source.thread_id, room_id) or not await _visible_source(
                 access,

@@ -48,7 +48,7 @@ Restricted search checks up to 10 homeserver pages per call. If the scan cap is 
 `thread_move` also enforces the requester’s room history visibility: it only copies a source thread the requester can read in full.
 It does not copy thread tags to the destination. Tags stay on the source thread, where resolving it ends any active snooze.
 `thread_links` requires a human requester joined to both rooms and verifies the visibility of the evidence and the linked messages.
-Cross-room links are shown only when the output audience can read the evidence. Cross-room marker events contain local event IDs and an opaque pairing ID, never a foreign room ID, message ID, or copy of a conversation. Contact rooms are excluded.
+Link lists omit evidence involving encrypted rooms: the bot’s ability to decrypt an event does not establish that the requester or output audience has the keys. Cross-room links are otherwise shown only when the output audience can read the evidence. Cross-room marker events contain local event IDs and an opaque pairing ID, never a foreign room ID, message ID, or copy of a conversation. Contact rooms are excluded.
 
 ## Protecting the primary from worker code
 
