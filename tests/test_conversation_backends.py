@@ -50,8 +50,9 @@ from mindroom.session_storage.store import ConversationStore, delete_runs_in_tra
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from mindroom.usage import stats_storage
+from mindroom.usage.provider_usage_scan import scan_provider_usage
 from mindroom.usage.settlement import price_run_usage
-from mindroom.usage.stats import collect_admin_daily_usage_with_entities, collect_admin_usage
+from mindroom.usage.stats import collect_admin_usage
 from mindroom.usage.stats_storage import (
     UsageSessionRow,
     UsageStorageDiagnostic,
@@ -733,8 +734,10 @@ def test_postgres_usage_discovery_reports_unavailable_sources(
 
 
 @pytest.mark.parametrize("malformed_split", [False, True], ids=["bounded-residual", "damaged-split"])
-def test_retained_reader_preserves_billable_attempt_evidence(
+@pytest.mark.asyncio
+async def test_retained_reader_preserves_billable_attempt_evidence(
     runtime: tuple[Config, RuntimePaths],
+    monkeypatch: pytest.MonkeyPatch,
     *,
     malformed_split: bool,
 ) -> None:
@@ -783,8 +786,13 @@ def test_retained_reader_preserves_billable_attempt_evidence(
     live, unknown, _ = price_run_usage(metrics, (call,), model_provider=provider, model_id=model, prices=prices)
     assert (live, unknown) == (pytest.approx(0.20 if malformed_split else 0.68), malformed_split)
     assert collect_monthly_spend(config, paths, now, prices).spend_usd == {_ALICE: pytest.approx(live)}
-    (day,), _ = collect_admin_daily_usage_with_entities(config=config, runtime_paths=paths)
+    if storage.postgres is not None:
+        # Saving a different backend must not send the PostgreSQL account scan to a SQLite child.
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", Mock(side_effect=AssertionError("unexpected child")))
+    edited = config.model_copy(update={"session_storage": StoreDatabaseConfig(backend="sqlite")})
+    (day,), by_entity = await scan_provider_usage(config=edited, runtime_paths=paths, since=now.timestamp() - 5)
     assert day.model_breakdown[0].cost_usd == pytest.approx(live)
+    assert by_entity["public"][0].model_breakdown[0].cost_usd == pytest.approx(live)
     report = collect_admin_usage(config=config, runtime_paths=paths, include_requests=True)
     assert tuple(request.totals for request in report.request_breakdown) == (() if malformed_split else (attempt,))
     assert report.request_coverage is not None

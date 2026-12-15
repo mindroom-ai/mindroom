@@ -26,7 +26,6 @@ from mindroom.usage.provider_accounts import AccountSpec, discover_accounts
 from mindroom.usage.provider_analytics import (
     AgentUsage7d,
     DailyAccountUsage,
-    DailyUsageScan,
     ModelUsage7d,
     TokenMix,
     UsageAttribution,
@@ -41,7 +40,7 @@ from mindroom.usage.provider_probes import (
     probe_codex,
     probe_openrouter,
 )
-from mindroom.usage.stats import collect_admin_daily_usage_with_entities
+from mindroom.usage.provider_usage_scan import scan_provider_usage
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine, Mapping
@@ -49,6 +48,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.usage.stats import DailyUsageScan
 
 __all__ = [
     "ProviderLimitAccount",
@@ -326,12 +326,7 @@ def _ensure_usage_refresh(
 ) -> asyncio.Task[DailyUsageScan]:
     async def _run() -> DailyUsageScan:
         try:
-            usage_scan = await asyncio.to_thread(
-                collect_admin_daily_usage_with_entities,
-                config=config,
-                runtime_paths=runtime_paths,
-                since=since,
-            )
+            usage_scan = await scan_provider_usage(config=config, runtime_paths=runtime_paths, since=since)
         except Exception as exc:
             logger.warning("provider_usage_7d_scan_failed", error_type=type(exc).__name__)
             raise
