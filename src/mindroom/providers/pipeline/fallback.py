@@ -369,9 +369,7 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
     )
     history = request.paid_overflow_history if paid_overflow and not pinned else None
     # A success clears only the cooldown this request saw, not one a concurrent request set since.
-    seen = (
-        {} if paid_overflow else {member.cooldown_key: _COOLDOWN_UNTIL.get(member.cooldown_key) for member in members}
-    )
+    seen = {member.cooldown_key: _COOLDOWN_UNTIL.get(member.cooldown_key) for member in members}
     failure: tuple[str, ProviderError] | None = None
     login_required_provider = None
     excluded_by_size = False
@@ -477,8 +475,8 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
                 )
             else:
                 can_fail_over = not pinned and not defer_transient and (rejects_required_input or fails_over(error))
-            if not paid_overflow and can_fail_over:
-                _remember_reset(member.cooldown_key, error, committed=committed)
+                if can_fail_over:
+                    _remember_reset(member.cooldown_key, error, committed=committed)
             if committed or not can_fail_over:
                 raise
             if not paid_overflow and refusal and request.refused_routes is not None:
