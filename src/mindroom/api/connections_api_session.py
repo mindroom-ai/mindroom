@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from urllib.request import parse_http_list
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict
@@ -139,18 +140,14 @@ def _require_bearer(request: Request) -> tuple[ClientSessionStore, ClientSession
 
 async def require_connections_api_user(request: Request) -> SignedMatrixUser:
     """Separate browser login from Connections Bearer, which never falls back on failure."""
-    headers = request.headers.getlist("authorization")
-    if not headers:
-        return await require_connections_user(request)
-    if len(headers) == 1:
-        assertion = headers[0].strip()
-        # A configured upstream may send a raw JWT here, not a scheme or a list of credentials.
-        if len(assertion.split()) == 1 and assertion.lower() != "bearer" and "," not in assertion:
-            paths = config_lifecycle.bind_current_request_snapshot(request).runtime_paths
-            header = paths.env_value("MINDROOM_TRUSTED_UPSTREAM_JWT_HEADER", default="")
-            if header.strip().lower() == "authorization" and paths.env_flag("MINDROOM_TRUSTED_UPSTREAM_AUTH_ENABLED"):
-                return await require_connections_user(request)
-    return require_connections_bearer_user(request)
+    # Detect attempts in every field, including proxy-merged credentials. The verifier rejects ambiguity.
+    if any(
+        credential.lower().split(maxsplit=1)[:1] == ["bearer"]
+        for value in request.headers.getlist("authorization")
+        for credential in parse_http_list(value)
+    ):
+        return require_connections_bearer_user(request)
+    return await require_connections_user(request)
 
 
 def require_connections_bearer_user(request: Request) -> SignedMatrixUser:

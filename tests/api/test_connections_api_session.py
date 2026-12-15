@@ -551,6 +551,20 @@ def test_no_fallback_to_valid_cookie_and_no_stale_user_access(
     assert _exchange(client).status_code == 403
 
 
+@pytest.mark.parametrize("authorization", ["Basic ZXhhbXBsZTp0ZXN0", 'Digest username="demo, Bearer example"'])
+def test_forwarded_non_bearer_preserves_browser_session(signin: dict[str, Any], authorization: str) -> None:
+    """Keep the standalone session probe and its data routes on the same browser login."""
+    client = signin["client"]
+    headers = {"Authorization": authorization}
+    assert client.get(_ME, headers=headers).status_code == 401
+    assert sign_in(client, "alice", headers=headers).status_code == 200
+    assert client.get("/api/connections/session", headers=headers).json()["matrix_user_id"] == "@alice:example.org"
+    me = client.get(_ME, headers=headers)
+    assert me.status_code == 200, me.text
+    assert me.json()["matrix_user_id"] == "@alice:example.org"
+    assert client.post(f"{_DRIVE}/connect", headers={**headers, "Origin": CHAT_ORIGIN}, json={}).status_code == 403
+
+
 def test_raw_authorization_jwt_preserves_upstream_connections_auth(signin: dict[str, Any]) -> None:
     """Keep the configured raw JWT on browser routes without weakening bearer-only dispatch."""
     settings = trusted_upstream_env() | {
@@ -579,8 +593,10 @@ def test_raw_authorization_jwt_preserves_upstream_connections_auth(signin: dict[
 
     assert sign_in(client, "bob").status_code == 200
     assert client.get(_ME).json()["matrix_user_id"] == "@bob:example.org"
-    for authorization in (f"bEaReR {jwt}", "Bearer", f"{jwt}, Bearer invalid"):
-        assert client.get(_ME, headers={"Authorization": authorization}).status_code == 401
+    for authorization in (f"bEaReR {jwt}", "Bearer", f"{jwt}, Bearer invalid", "Basic dGVzdA==, bEaReR\tinvalid"):
+        response = client.get(_ME, headers={"Authorization": authorization})
+        assert response.status_code == 401
+        assert response.headers.get("www-authenticate") == "Bearer"
     duplicate = client.get(_ME, headers=[("Authorization", jwt), ("authorization", "Bearer invalid")])
     assert duplicate.status_code == 401
 
