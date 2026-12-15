@@ -1768,32 +1768,54 @@ async def test_visible_automation_no_reply_excludes_reports_and_non_automation( 
     assert not await turn.pending()
 
 
-@pytest.mark.parametrize("veto", [False, True], ids=["keep", "veto"])
+@pytest.mark.parametrize(
+    ("veto", "replay"),
+    [
+        pytest.param(False, False, id="keep"),
+        pytest.param(True, False, id="veto"),
+        pytest.param(True, True, id="replay-veto"),
+    ],
+)
 async def test_visible_automation_runs_before_response_for_a_tool_only_answer(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     veto: bool,
+    replay: bool,
 ) -> None:
-    """Tool progress is not prior answer text: a before-response veto can still retire the reply."""
-    running, release = asyncio.Event(), asyncio.Event()
+    """Tool progress is not prior answer text, even across a restart: a veto can still retire the reply."""
+    running, release, interrupted = asyncio.Event(), asyncio.Event(), asyncio.Event()
     check = calls(tool_call("calculate", "check", action="multiply", a=6, b=7))
+    script = [check, [_blocks(running, release), *answer("")]]
+    if replay:
+        script[:0] = [
+            calls(tool_call("calculate", "first", action="multiply", a=2, b=3)),
+            [_blocks(interrupted)],
+        ]
     turn = await _turn(
         tmp_path,
         monkeypatch,
         streaming=True,
         tools=["calculator"],
-        scripts={"default": [check, [_blocks(running, release), *answer("")]]},
+        scripts={"default": script},
     )
     turn.hooks.suppress = veto
     request = _auditable_schedule(_plain_request(_target()), visible=True)
-    response = asyncio.create_task(turn.runner.generate_response(request))
     marker = "🔧 `calculate` [1]"
+    original_event_id = None
+    if replay:
+        await _shut_down_after_showing(turn, interrupted, marker, request=request)
+        original_event_id = (await turn.reply()).event_id
+        assert original_event_id is not None
+        await _restart_reply_runtime(turn)
+    response = asyncio.create_task(turn.runner.generate_response(request))
     try:
         await asyncio.wait_for(running.wait(), timeout=10)
-        await _wait_shown(turn, marker)
+        await _wait_shown(turn, _RESTART_INTERRUPTED_RESPONSE_NOTE if replay else marker)
         prior = await turn.reply()
         assert prior.event_id is not None
         assert prior.stop_button_event_id is not None
+        if replay:
+            assert prior.event_id == original_event_id
     finally:
         release.set()
         assert await asyncio.wait_for(response, timeout=10) == Owned()
@@ -1801,7 +1823,8 @@ async def test_visible_automation_runs_before_response_for_a_tool_only_answer(
 
     if veto:
         assert turn.hooks.names == ["before", "cancelled"]
-        assert turn.hooks.payload("before")["text"] == marker
+        if not replay:
+            assert turn.hooks.payload("before")["text"] == marker
         assert "completed" not in turn.homeserver.statuses
     else:
         assert turn.homeserver.bodies[-1] == marker
@@ -1811,7 +1834,11 @@ async def test_visible_automation_runs_before_response_for_a_tool_only_answer(
     redacted = {call.args[1] for call in turn.bot.client.room_redact.await_args_list}
     assert prior.stop_button_event_id in redacted
     assert (prior.event_id in redacted) is veto
-    assert len(turn.models["default"].requests) == 2  # Tool request and post-tool answer, with no empty retry.
+    if replay:
+        assert await turn.final() is None
+        assert reply.owed_write is None
+        assert not reply.redaction_pending
+    assert len(turn.models["default"].requests) == (4 if replay else 2)  # No empty retry.
     assert not turn.homeserver.audits
     assert not await turn.pending()
 

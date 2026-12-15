@@ -255,11 +255,11 @@ def _reply_body(
 def _stream_answer(
     stream: StreamCompletion,
     identity: ResponseIdentity,
-    *,
-    has_base: bool,
+    handle: SpanHandle,
 ) -> tuple[str, bool]:
     """Pick the terminal body and whether it belongs to streamed or whole-answer hooks."""
     span = stream.span
+    has_base = bool(handle.base.segments)
     candidate = stream.canonical_final_body_candidate or ""
     streamed = bool(span.text.strip() or has_base)
     text = span.text if span.text.strip() else candidate
@@ -272,7 +272,7 @@ def _stream_answer(
         # A bare candidate is the raw team no-report decision, not a heading or a stream edit.
         return candidate, bool(prose) and not content_keys.is_standalone_no_reply(candidate)
     if not prose:
-        return candidate or text, has_base and not candidate
+        return candidate or text, has_base and not candidate and not provisional_reply(handle.reply, handle.span)
     return text, not content_keys.is_no_reply_prefix(prose)
 
 
@@ -2205,9 +2205,7 @@ class DeliveryGateway:
             request.identity.silent_schedule,
         )
         text, streamed_answer = (
-            (request.response_text, False)
-            if stream is None
-            else _stream_answer(stream, request.identity, has_base=bool(handle.base.segments))
+            (request.response_text, False) if stream is None else _stream_answer(stream, request.identity, handle)
         )
         if stream is not None and streamed_answer:
             answer = await self._prepare_streamed_answer(request, handle, stream, text=text)
