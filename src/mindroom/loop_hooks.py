@@ -30,7 +30,7 @@ from mindroom.agent_loop.tools import PlannedCall, decline_planned_call, failed_
 from mindroom.ai_policy import refresh_active_ai_policy_scope, restricted_ai_policy_scope
 from mindroom.approval.receipt import approval_receipt_hook
 from mindroom.budgets.run_budget import current_run_cost_budget
-from mindroom.config.models import ModelTable
+from mindroom.config.models import ModelTable, resolve_prompt_cache_keep_warm
 from mindroom.custom_tools.read_tool_output import READ_TOOL_OUTPUT_NAME
 from mindroom.delegation.lifecycle import (
     child_steering_before_request_hook,
@@ -40,14 +40,17 @@ from mindroom.delegation.lifecycle import (
 )
 from mindroom.history.compaction_status import carry_live_compaction_request, settle_compaction_at_loop_end
 from mindroom.history.context_gauge import ChildMeterLimits
+from mindroom.history.idle_policy import same_replay_config
 from mindroom.history.message_content import has_in_turn_fallback, prune_in_turn_tool_images
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.native_compaction_hook import native_compaction_after_turn_hook
 from mindroom.history.run_checkpoint import checkpoint_hooks
 from mindroom.history.tool_pruning import PRUNED_TOOL_OUTPUT_VERSION
 from mindroom.history.types import HistoryScope
+from mindroom.history.warm_frames import remember_answer_frame, warm_frame_key
 from mindroom.hooks.context import ToolBatchCall, ToolBeforeBatchContext
 from mindroom.hooks.execution import emit_tool_before_batch
+from mindroom.hooks.registry import HookRegistryLifetime
 from mindroom.hooks.types import EVENT_TOOL_BEFORE_BATCH
 from mindroom.llm.provider import DeferredTools
 from mindroom.llm.tool_search import resolve_call_tool_calls
@@ -57,7 +60,9 @@ from mindroom.providers import registry as provider_registry
 from mindroom.tool_jobs.consumption import acknowledge_saved_run
 from mindroom.tool_jobs.execution import agent_tool_middleware, job_definitions_hook
 from mindroom.tool_jobs.notices import clear_turn_start_job_notes, job_notice_hook
-from mindroom.tool_system.runtime_context import live_runtime_config
+from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.runtime_context import current_plugins, live_runtime_config
 from mindroom.tool_system.tool_hooks import resolve_tool_batch_hooks
 from mindroom.usage.storage import carry_request_usage
 from mindroom.workflow_runs.peer_delivery import peer_mail_hooks
@@ -294,7 +299,7 @@ def _child_meter_limits(record: AnyRunRecord) -> ChildMeterLimits | None:
     )
 
 
-def _loop_hooks(
+def _loop_hooks(  # noqa: C901 - hook ordering is significant
     turn: HookTurn,
     *,
     model: ModelProvider,
@@ -395,6 +400,34 @@ def _loop_hooks(
         """Do not retry a cut-off wrap-up while a newer message waits."""
         return None if ai_runtime.told_to_pause(messages) else output_limit.retry_empty_output(messages)
 
+    runtime = get_tool_runtime_context()
+    owner = runtime.hooks.registry_state if runtime is not None else None
+    credential_version = model.capabilities.prompt_cache_credential_version
+    keep_warm = (
+        isinstance(owner, HookRegistryLifetime)
+        and credential_version is not None
+        and model.capabilities.prompt_cache_prewarm
+        and history_settings.replays_whole_history
+        and resolve_prompt_cache_keep_warm(turn.config, scope.scope_id).enabled
+        and storage is not None
+        and storage.store is not None
+        and storage.scope == scope
+    )
+    plugins = current_plugins(turn.config, turn.runtime_paths).generation if keep_warm else None
+
+    async def remember_answer(state: LoopState, request: ModelRequest, message: Message) -> None:
+        live = live_runtime_config()
+        if (live is not None and not same_replay_config(turn.config, live)) or (
+            config_plugins(turn.config, turn.runtime_paths).generation is not plugins
+        ):
+            return  # An already-running turn can finish under an older prompt and tool configuration.
+        assert isinstance(owner, HookRegistryLifetime)
+        assert credential_version is not None
+        assert storage is not None
+        assert storage.store is not None
+        key = warm_frame_key(storage.store.identity_key, scope, storage.session.session_id)
+        remember_answer_frame(key, state.record.run_id, request, message, owner, credential_version)
+
     return LoopHooks(
         on_run_start=carry_live_compaction_request,
         before_request=tuple(before_request),
@@ -410,6 +443,7 @@ def _loop_hooks(
                 model=model,
                 session_runs=(lambda: storage.session.runs) if storage is not None else (),
             ),
+            *((remember_answer,) if keep_warm else ()),
         ),
         answer_tool_calls=_answer_tool_calls(output_limit.answer_tool_calls),
         retry_empty_output=retry_empty_output,

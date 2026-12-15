@@ -44,6 +44,7 @@ type IndependentUsageKind = Literal[
     "knowledge_chunk_context",
     "knowledge_graph",
     "listening",
+    "prompt_cache_keep_warm",
     "live_voice",
     "realtime_voice",
     "skill_learning",

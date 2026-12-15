@@ -6,7 +6,7 @@ import asyncio
 import json
 import sys
 import threading
-from contextlib import aclosing, asynccontextmanager, contextmanager
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import replace
 from datetime import date
 from functools import partial
@@ -17,7 +17,6 @@ import pytest
 from pydantic import BaseModel, ConfigDict
 
 from mindroom import _headless_config, agents, headless
-from mindroom.file_locks import advisory_file_lock
 from mindroom.goal_mode import GOAL_INSTRUCTIONS
 from mindroom.headless import (
     HeadlessApprovalDecision,
@@ -64,7 +63,7 @@ from tests.test_headless import _config, _sent
 from tests.test_tool_approval_aliases import _PLUGIN_TOOLS
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+    from collections.abc import AsyncIterator, Callable, Sequence
     from pathlib import Path
     from typing import Any
 
@@ -271,34 +270,27 @@ async def test_cancellation_drains_file_memory_write(
     assert not list(temp_roots.iterdir())
 
 
-@pytest.mark.parametrize("blocked_lock", [1, 2], ids=["commit", "refresh"])
+@pytest.mark.parametrize("write_name", ["_commit", "_touch_completed_hold"], ids=["commit", "refresh"])
 async def test_cancellation_drains_prompt_hold_write(
     temp_roots: Path,
     monkeypatch: pytest.MonkeyPatch,
-    blocked_lock: int,
+    write_name: str,
 ) -> None:
     """Both prompt-hold writes must finish before headless teardown removes their parent directory."""
     loop = asyncio.get_running_loop()
     started, finished = asyncio.Event(), asyncio.Event()
     release = threading.Event()
-    lock_calls = 0
+    write = getattr(prompt_hold, write_name)
 
-    @contextmanager
-    def held_lock(path: Path) -> Iterator[None]:
-        nonlocal lock_calls
-        lock_calls += 1
-        block = lock_calls == blocked_lock
+    def held_write(*args: object) -> object:
+        loop.call_soon_threadsafe(started.set)
         try:
-            if block:
-                loop.call_soon_threadsafe(started.set)
-                assert release.wait(5)
-            with advisory_file_lock(path):
-                yield
+            assert release.wait(5)
+            return write(*args)
         finally:
-            if block:
-                loop.call_soon_threadsafe(finished.set)
+            loop.call_soon_threadsafe(finished.set)
 
-    monkeypatch.setattr(prompt_hold, "advisory_file_lock", held_lock)
+    monkeypatch.setattr(prompt_hold, write_name, held_write)
     model = ScriptedModel([answer("Done")], capabilities=Capabilities(system_updates=lambda _: True))
     provider = WrappedProvider(model, prompt_hold_stream, RequestProjection(held_request))
     install_model_providers(monkeypatch, {"default": provider})

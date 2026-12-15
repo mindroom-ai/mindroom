@@ -181,6 +181,40 @@ An agent or team can override `compaction.idle` with `enabled`, `idle_seconds`, 
 Set `idle_seconds` to a positive whole number, such as `120` for an earlier attempt on an extended cache. An override that leaves too little time before expiry skips idle compaction.
 The default idle threshold is half the foreground trigger. Set either `threshold_tokens` or `threshold_percent` (of the replay window), not both.
 
+### Idle prompt-cache keep-warm
+
+MindRoom can pay the cache-read price to extend a large, already-warm prompt cache without generating a reply or changing conversation history.
+This applies only to unresolved Matrix threads that replay all history on a supported one-hour Claude cache (direct Anthropic or OpenRouter Messages or Chat Completions), and only when idle compaction has not sent a request for that reply.
+Configure both `cache_read` and `cache_write` for the model and its applicable pricing tier; MindRoom does not pay to refresh without explicit rates that show a saving.
+Keep-warm skips API credentials supplied through `*_FILE` environment variables.
+Keep-warm does not reset configured inactivity timers for compaction.
+The [cold-cache model switch](models.md) and turn planner still use the real reply time, before MindRoom can verify the exact replay.
+A model switch can leave a paid refresh unused.
+
+Set `defaults.prompt_cache_keep_warm` globally, or override individual fields on an agent or team:
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `enabled` | bool | `true` | Set `false` to opt out without disabling compaction |
+| `min_tokens` | int, >= 1 | `50000` | Minimum cached input tokens reported by the last reply |
+| `max_pings` | int, >= 0 | `1` | Upper limit on refresh requests after one reply; `0` disables them |
+
+For OpenRouter Chat Completions, use a supported Claude slug such as `anthropic/claude-opus-5.5`.
+On OpenRouter Messages, keep-warm requires the sent Claude model ID to start with `anthropic/` or `~anthropic/`, so ordinary bare IDs such as `claude-opus-5-5` are not eligible.
+For either endpoint, add this Anthropic-only pin to the model configuration:
+
+```yaml
+extra_kwargs:
+  request_params:
+    extra_body:
+      provider:
+        only: [anthropic]
+```
+
+MindRoom never adds the pin itself. `provider.order` alone or an allowlist with multiple upstreams is not enough.
+Opting in routes ordinary requests to Anthropic and gives up OpenRouter failover to other upstreams; foreground routing and compaction otherwise work as before.
+Even with the pin, a cache miss can still be billed.
+
 ### Manual compaction
 
 Add the `compact_context` tool to an agent's `tools` to let it request compaction itself.

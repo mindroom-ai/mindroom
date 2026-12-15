@@ -209,8 +209,22 @@ def sdk_request_body(kwargs: Mapping[str, Any], option_keys: Collection[str]) ->
     return {**body, **(kwargs.get("extra_body") or {})}
 
 
+def force_prewarm_kwargs(kwargs: dict[str, Any]) -> None:
+    """Force a non-streaming, zero-output request, including over SDK extra-body overrides."""
+    extra_body = dict(kwargs.get("extra_body") or {})
+    for key in ("max_tokens", "max_completion_tokens", "stream", "stream_options"):
+        extra_body.pop(key, None)
+        kwargs.pop(key, None)
+    if extra_body:
+        kwargs["extra_body"] = extra_body
+    else:
+        kwargs.pop("extra_body", None)
+    kwargs.update(max_tokens=0, stream=False)
+
+
 __all__ = [
     "SECRET",
+    "force_prewarm_kwargs",
     "reject_unsupported_extra_kwargs",
     "sdk_request_body",
     "settings_from_extra_kwargs",

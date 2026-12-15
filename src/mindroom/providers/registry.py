@@ -8,6 +8,7 @@ limit, the media fallback prompt, and the request log, then through its fallback
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from enum import Enum
 from functools import cache, partial
 from typing import TYPE_CHECKING, Any, Final, TypedDict, cast, get_args
@@ -28,21 +29,20 @@ from mindroom.config.models import (
 from mindroom.llm.errors import AuthenticationFailed
 from mindroom.logging_config import get_logger
 from mindroom.providers.anthropic.settings import ACCEPTED_KEYS as CLAUDE_ACCEPTED_KEYS
-from mindroom.providers.anthropic.settings import ENDPOINT_VARIABLES as CLAUDE_ENDPOINT_VARIABLES
 from mindroom.providers.anthropic.settings import ClaudeRouteKind
 from mindroom.providers.claude_code.settings import ClaudeCodeSettings
 from mindroom.providers.credentials import (
     api_key_env_reference,
     model_with_dashboard_key,
+    prompt_cache_credential_version,
     resolve_api_key_reference,
 )
 from mindroom.providers.extra_kwargs import reject_unsupported_extra_kwargs, settings_from_extra_kwargs, settings_keys
 from mindroom.providers.gemini.settings import GeminiSettings
 from mindroom.providers.github_copilot.settings import GitHubCopilotSettings
 from mindroom.providers.identity import model_identity
-from mindroom.providers.names import provider_route
+from mindroom.providers.names import ENDPOINT_VARIABLES, provider_route
 from mindroom.providers.ollama.settings import OllamaSettings
-from mindroom.providers.openai.build import ENDPOINT_VARIABLES as OPENAI_ENDPOINT_VARIABLES
 from mindroom.providers.openai.build import (
     OPENAI_FAMILY_PROVIDERS,
     ProviderRuntime,
@@ -104,8 +104,6 @@ _COUNTER_FAMILIES = dict.fromkeys(_CLAUDE_PROVIDERS | {"claude_code"}, "claude")
 _DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS = 300.0
 # Local servers can stay silent for minutes while a request queues or a model loads.
 _LOCAL_STREAM_PROVIDERS = frozenset({"ollama", "llama_cpp"})
-# The runtime env variable each route reads its endpoint from when its config sets none, as the builders declare it.
-_ENDPOINT_VARIABLES: dict[str, str] = {**OPENAI_ENDPOINT_VARIABLES, **CLAUDE_ENDPOINT_VARIABLES}
 # The ``extra_kwargs`` keys of each provider whose one settings type takes every key it declares.
 _SETTINGS_KEYS = {
     "claude_code": settings_keys(ClaudeCodeSettings),
@@ -552,6 +550,10 @@ def _build_single_provider(
     with rebind_ai_policy_scope(bound_scope), refresh_active_ai_policy_scope(live):
         if denial := _model_denial(config, model_name, purpose, site="model_provider", live=live):
             raise denial
+    authored = _model_config(config, model_name)
+    credential_version = (
+        prompt_cache_credential_version(model_name, authored, runtime_paths) if purpose == "chat" else None
+    )
     model_config = configured_model(config, runtime_paths, model_name)
     codex_owner = (
         _codex_owner(config, runtime_paths, execution_identity) if is_user_scoped_codex_model(model_config) else None
@@ -563,6 +565,13 @@ def _build_single_provider(
         execution_identity=execution_identity,
         codex_requester_id=codex_owner,
     )
+    caps_override = None
+    if (
+        credential_version is not None
+        and adapter.capabilities.prompt_cache_prewarm
+        and credential_version == prompt_cache_credential_version(model_name, authored, runtime_paths)
+    ):
+        caps_override = replace(adapter.capabilities, prompt_cache_credential_version=credential_version)
     # A reference ``configured_model`` left in place has no value, so it must not be sent as the key.
     if variable := api_key_env_reference(model_config):
         adapter = WrappedProvider(adapter, partial(_unset_key_stage, variable=variable))
@@ -589,7 +598,7 @@ def _build_single_provider(
         media_fallback_prompt=config.get_prompt("INLINE_MEDIA_FALLBACK_PROMPT"),
         request_log=request_log,
     )
-    return WrappedProvider(provider, policy_guard)
+    return WrappedProvider(provider, policy_guard, capabilities_override=caps_override)
 
 
 def model_token_counter(config: Config, runtime_paths: RuntimePaths, model_name: str) -> TokenCounter:
@@ -621,7 +630,7 @@ def _stream_idle_timeout_seconds(model_config: ModelConfig, runtime_paths: Runti
     provider = provider_route(model_config.provider)
     if provider in _LOCAL_STREAM_PROVIDERS or _sets_base_url(model_config.extra_kwargs):
         return None
-    if (variable := _ENDPOINT_VARIABLES.get(provider)) and runtime_paths.first_env_value((variable,)):
+    if (variable := ENDPOINT_VARIABLES.get(provider)) and runtime_paths.first_env_value((variable,)):
         return None
     return _DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS
 

@@ -524,7 +524,11 @@ async def test_agent_placeholder_applies_budget_without_double_logging_and_keeps
         thread_id: str | None,
     ) -> str:
         observed_cold_cache_models.append(runtime_model.model_name)
-        return await original_cold_cache(request, runtime_model=runtime_model, thread_id=thread_id)
+        return await original_cold_cache(
+            request,
+            runtime_model=runtime_model,
+            thread_id=thread_id,
+        )
 
     monkeypatch.setattr(turn.runner, "_cold_cache_model", spy_cold_cache)
 

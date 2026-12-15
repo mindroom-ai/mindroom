@@ -19,12 +19,13 @@ from mindroom.hooks.enrichment import is_transient_context
 from mindroom.providers.claude_wire_blocks import TOOL_SEARCH_TOOL_TYPE, RebuiltBlock, as_dict
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Mapping
 
 __all__ = [
     "MAX_CACHE_MARKERS",
     "MESSAGE_RUNG_COUNT",
     "cache_breakpoints",
+    "contains_cache_marker",
     "has_cache_marker",
     "mark_last_tool",
     "mark_message_cache_rungs",
@@ -79,6 +80,13 @@ def cache_breakpoints(*, messages: object, tools: object = None, system: object 
         for item in messages:
             if (message := as_dict(item)) is not None:
                 yield from _content_breakpoints(message.get("content"))
+
+
+def contains_cache_marker(body: Mapping[str, Any]) -> bool:
+    """Check authored breakpoints in an effective wire body; schemas and tool inputs are opaque."""
+    return has_cache_marker(body) or any(
+        cache_breakpoints(messages=body.get("messages"), tools=body.get("tools"), system=body.get("system")),
+    )
 
 
 def _is_markable_block(block: object) -> bool:

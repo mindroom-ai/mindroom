@@ -61,6 +61,7 @@ __all__ = [
     "ChatTurnParts",
     "ChatWire",
     "chat_body_parts",
+    "chat_completion_parts",
     "chat_request_kwargs",
     "chat_stop_reason",
     "chat_turn_error",
@@ -691,6 +692,36 @@ def _usage_metrics(usage: Mapping[str, Any]) -> MessageMetrics:
     ).with_totals()
     # ``with_totals`` derives the audio total; the token total is the one the provider reports.
     return MessageMetrics(tokens=replace(counts, total_tokens=stream_int(usage.get("total_tokens")) or 0))
+
+
+def chat_completion_parts(reply: Mapping[str, Any]) -> ChatTurnParts:
+    """Read non-streaming usage and all choices, so unexpected output cannot pass as a cache-only reply."""
+    choices = [choice for choice in (reply.get("choices") or ()) if isinstance(choice, Mapping)]
+    choice = choices[0] if choices else {}
+    messages = [message for item in choices if (message := _mapping(item.get("message"))) is not None]
+    provider_data = _reply_metadata(reply)
+    if details := [detail for message in messages for detail in message.get("reasoning_details") or ()]:
+        provider_data["reasoning_details"] = details
+    error = reply.get("error") or any(item.get("error") or item.get("finish_reason") == "error" for item in choices)
+    error = error or any((content := message.get("content")) and not isinstance(content, str) for message in messages)
+    usage = _mapping(reply.get("usage"))
+    return ChatTurnParts(
+        content="".join(text for message in messages if isinstance(text := message.get("content"), str)) or None,
+        reasoning="".join(text for message in messages if isinstance(text := _reasoning_field(message), str)) or None,
+        refused=any(message.get("refusal") for message in messages),
+        tool_calls=_completed_tool_calls(
+            [
+                dict(call)
+                for message in messages
+                for call in (message.get("tool_calls") or ())
+                if isinstance(call, Mapping)
+            ],
+        ),
+        provider_data=provider_data,
+        usage=_usage_metrics(usage) if usage is not None else None,
+        finish_reason="error" if error else choice.get("finish_reason"),
+        native_finish_reason=choice.get("native_finish_reason"),
+    )
 
 
 def _chunk_usage(chunk: _ChatChunk, route: str) -> Mapping[str, Any] | None:

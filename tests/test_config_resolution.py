@@ -18,7 +18,9 @@ from mindroom.config.models import (
     CompactionOverrideConfig,
     DefaultsConfig,
     ModelConfig,
+    PromptCacheKeepWarmConfig,
     ToolConfigEntry,
+    resolve_prompt_cache_keep_warm,
 )
 from mindroom.config.resolution import ResolvedAgent, entity_model_name, memory_search
 from mindroom.constants import ROUTER_AGENT_NAME
@@ -154,6 +156,31 @@ def test_compaction_resolution() -> None:
         )
     for scope in ("overriding_agent", "overriding_team", "inheriting_agent", "inheriting_team", None):
         assert config.resolve_scope(scope).history_settings.has_authored_compaction_config is True
+
+
+def test_keep_warm_overrides_inherit_defaults_after_full_config_roundtrip() -> None:
+    config = Config.model_validate(
+        {
+            "defaults": {"prompt_cache_keep_warm": {"enabled": False, "min_tokens": 60_000, "max_pings": 2}},
+            "agents": {"helper": {"display_name": "Helper", "prompt_cache_keep_warm": {"min_tokens": 70_000}}},
+            "teams": {
+                "team": {
+                    "display_name": "Team",
+                    "role": "Answer together",
+                    "agents": ["helper"],
+                    "prompt_cache_keep_warm": {"enabled": True, "max_pings": 0},
+                },
+            },
+        },
+    )
+    reloaded = Config.model_validate(config.model_dump())
+
+    assert resolve_prompt_cache_keep_warm(reloaded, "helper") == PromptCacheKeepWarmConfig(
+        enabled=False,
+        min_tokens=70_000,
+        max_pings=2,
+    )
+    assert resolve_prompt_cache_keep_warm(reloaded, "team") == PromptCacheKeepWarmConfig(min_tokens=60_000, max_pings=0)
 
 
 def test_memory_resolution() -> None:

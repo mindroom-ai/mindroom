@@ -3446,6 +3446,10 @@ async def test_only_a_surviving_authored_breakpoint_keeps_the_generated_tool_mar
     else:
         assert (body["system"] if extra else body["messages"][0]["content"]) == blocks
         assert body["tools"][0]["cache_control"] == long
+    if authored_in in {"message", "tool-result"}:
+        with pytest.raises(WarmCacheUnavailableError, match="authored_cache_markers"):
+            await claude_turn(provider, replace(request, prewarm=True))
+        assert len(wire.requests) == 1
 
 
 @pytest.mark.asyncio

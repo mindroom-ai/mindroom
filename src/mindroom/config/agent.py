@@ -34,6 +34,7 @@ from mindroom.config.mid_turn import MidTurnConfig  # noqa: TC001
 from mindroom.config.models import (
     CompactionOverrideConfig,
     FileAccess,
+    PromptCacheKeepWarmOverrideConfig,
     ToolConfigEntry,
     split_model_reference,
     validate_unique_tool_entries,
@@ -323,6 +324,10 @@ class AgentConfig(BaseModel):
             "Judgments for messages queued during this agent's response across all rooms; "
             "inherits defaults.mid_turn, or set enabled: false to opt out"
         ),
+    )
+    prompt_cache_keep_warm: PromptCacheKeepWarmOverrideConfig | None = Field(
+        default=None,
+        description="Override defaults.prompt_cache_keep_warm for this agent",
     )
     cold_cache: ColdCacheConfig | None = Field(
         default=None,
@@ -676,6 +681,10 @@ class TeamConfig(BaseModel):
     mode: Literal["coordinate", "collaborate"] = Field(
         default="coordinate",
         description="Team collaboration mode: coordinate or collaborate",
+    )
+    prompt_cache_keep_warm: PromptCacheKeepWarmOverrideConfig | None = Field(
+        default=None,
+        description="Override defaults.prompt_cache_keep_warm for this team",
     )
     compaction: CompactionOverrideConfig | None = Field(
         default=None,

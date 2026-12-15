@@ -6,7 +6,7 @@ import asyncio
 import os
 import sys
 import time
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -68,6 +68,7 @@ __all__ = [
     "expose_inherited_file_lock",
     "file_lock_is_held",
     "release_file_lock",
+    "touch_file_version",
     "try_exclusive_file_lock",
     "wait_for_exclusive_lock",
 ]
@@ -190,6 +191,22 @@ def wait_for_exclusive_lock(descriptor: int, *, timeout_seconds: float) -> bool:
             return False
         time.sleep(_DEFAULT_POLL_SECONDS)
     return True
+
+
+def touch_file_version(path: Path, version: os.stat_result, *, now: float, allow_newer_touch: bool = False) -> None:
+    """Advance a sidecar's version, skipping a lock held for more than a second.
+
+    A foreground request may also advance an mtime another completed request already refreshed on the same inode.
+    """
+    with suppress(OSError), _open_lock_file(path.parent / ".lock") as lock_file:
+        if not wait_for_exclusive_lock(lock_file.fileno(), timeout_seconds=1.0):
+            return
+        current = path.stat()
+        same_version = version.st_mtime_ns == current.st_mtime_ns or (
+            allow_newer_touch and version.st_mtime_ns < current.st_mtime_ns
+        )
+        if current.st_ino == version.st_ino and same_version and current.st_mtime <= now:
+            os.utime(path, (now, now))
 
 
 def file_lock_is_held(lock_path: Path) -> bool:

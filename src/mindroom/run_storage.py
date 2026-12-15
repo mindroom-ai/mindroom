@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
+from mindroom.history.warm_frames import complete_warm_answer, warm_frame_key
 from mindroom.llm.events import RunFinished
 from mindroom.llm.runs import RunStatus, TeamRunRecord
 from mindroom.session_storage.store import persist_to
@@ -135,13 +136,23 @@ def persist_into[R: AnyRunRecord](
     says, which updates the session the run loaded, a team's member rows included; a run without a store stores
     nothing. ``on_saved``, when given, runs after each record whose turn row is written.
     """
+
+    async def observe_saved(record: AnyRunRecord) -> None:
+        if storage is not None and storage.store is not None and storage.scope is not None:
+            complete_warm_answer(
+                warm_frame_key(storage.store.identity_key, storage.scope, storage.session.session_id),
+                record,
+            )
+        if on_saved is not None:
+            await on_saved(record)
+
     store_persist = (
         persist_to(
             storage.store,
             storage.session,
             replays=storage.replays,
             usage_kind=storage.usage_kind,
-            on_saved=on_saved,
+            on_saved=observe_saved,
         )
         if storage is not None and storage.store is not None
         else None

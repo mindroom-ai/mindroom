@@ -11,7 +11,7 @@ from mindroom.llm.message_meta import ModelProvenance
 from mindroom.llm.request_context import has_bound_request_headers
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelIdentity, ModelProvider, ModelRequest
@@ -213,7 +213,10 @@ def _assess_unanchored(
             reason="routing_mismatch" if same_route else "route_mismatch",
             policy=policy,
         )
-    latest = max((window[1] for msg in candidates if (window := prompt_activity_window(msg)) is not None), default=None)
+    latest = max(
+        (window[1] for msg in candidates if (window := prompt_activity_window(msg)) is not None),
+        default=None,
+    )
     idle = assess_idle_prompt_cache(policy, last_touched_at=latest, now=now)
     if idle.is_cold or idle.status is PromptCacheStatus.UNKNOWN:
         return idle
@@ -227,6 +230,7 @@ def assess_request_prompt_cache(
     now: float,
     prefixes: Sequence[str | None] | None = None,
     boundary: int = -1,
+    activity: Callable[[Message], tuple[float, float] | None] = prompt_activity_window,
 ) -> PromptCacheState:
     """Use the newest replayed answer to prove warmth; don't mistake a rewritten prefix for idle expiry."""
     policy = model.capabilities.prompt_cache
@@ -258,7 +262,7 @@ def assess_request_prompt_cache(
         and not meta.attempt_rewritten
         and not answered_audio
     ):
-        earliest, latest = prompt_activity_window(newest) or (None, None)
+        earliest, latest = activity(newest) or (None, None)
         return assess_idle_prompt_cache(policy, last_touched_at=latest, earliest_touched_at=earliest, now=now)
     reason: PromptCacheReason = (
         "prefix_mismatch"

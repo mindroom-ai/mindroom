@@ -38,6 +38,7 @@ from mindroom.history.runtime import (
 from mindroom.history.storage import read_scope_seen_event_ids
 from mindroom.history.tool_pruning import PRUNED_TOOL_OUTPUT_VERSION
 from mindroom.history.types import NO_STORED_HISTORY
+from mindroom.history.warm_frames import warm_frame_key
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest
@@ -1096,7 +1097,14 @@ async def prepare_agent_execution_context(
         tools = offered_definitions(build.tool_jobs, offered) if build.tool_jobs is not None else offered
         request = replace(build.request_template, tools=tools)
     frame = partial(RequestFrame, request, tuple(system_messages))
-    sizer = request_sizer(build.spec.model, config, resolved_runtime_model.model_name)
+    sizer = request_sizer(
+        build.spec.model,
+        config,
+        resolved_runtime_model.model_name,
+        frame_key=warm_frame_key(scope_context.storage.identity_key, scope_context.scope, scope_context.session_id)
+        if scope_context is not None
+        else None,
+    )
     return await _prepare_execution_context_common(
         ctx,
         scope_context=scope_context,
@@ -1167,7 +1175,12 @@ async def prepare_bound_team_run_context(
     if turn_disallows_tools():
         request = request.without_tools()
     frame = partial(RequestFrame, request, tuple(leader_system_messages))
-    sizer = request_sizer(model, config, active_model_name)
+    sizer = request_sizer(
+        model,
+        config,
+        active_model_name,
+        frame_key=warm_frame_key(scope_context.storage.identity_key, scope_context.scope, scope_context.session_id),
+    )
     return await _prepare_execution_context_common(
         ctx,
         scope_context=scope_context,

@@ -18,7 +18,7 @@ from mindroom.config.main import Config
 from mindroom.config.models import CompactionConfig, ModelConfig
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.history.policy import resolve_history_preparation_inputs
-from mindroom.history.summary_fork import compaction_fork_request
+from mindroom.history.warm_replay import compaction_fork_request
 from mindroom.llm.errors import CODEX_INCLUDED_USAGE_BLOCKED, AuthenticationFailed, ProviderError
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message

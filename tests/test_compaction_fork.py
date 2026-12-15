@@ -1456,9 +1456,9 @@ async def test_compact_scope_now_sizes_with_active_model_name_when_compaction_mo
     monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", SummaryCalls(summary="xml"))
     sizer_model_names: list[str] = []
 
-    def spy_sizer(model: Any, cfg: Any, model_name: str) -> RequestSizer:  # noqa: ANN401
+    def spy_sizer(model: Any, cfg: Any, model_name: str, **kwargs: Any) -> RequestSizer:  # noqa: ANN401
         sizer_model_names.append(model_name)
-        return request_sizer(model, cfg, model_name)
+        return request_sizer(model, cfg, model_name, **kwargs)
 
     monkeypatch.setattr("mindroom.history.runtime.request_sizer", spy_sizer)
     seed_session(storage, _session("sess-alias", runs=[_warm_run(active, template, 4_000, run_id="r-alias")]))
