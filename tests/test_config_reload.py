@@ -979,6 +979,46 @@ async def test_plugin_watcher_bounds_deferred_retries(
 
 
 @pytest.mark.asyncio
+async def test_plugin_watcher_preserves_deferred_retries_after_scan_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A failed poll during backoff must not advance the next attempt or replenish the retry budget."""
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_TREE_DEBOUNCE_SECONDS", 2.0)
+    orchestrator, _, _, hooks = _plugin_watcher_race_runtime(tmp_path)
+    expected = [int(tick) for tick in accumulate(WATCH_DEFERRED_RELOAD_BACKOFF_SECONDS, initial=3)]
+    fail_at = {tick + 1 for tick in expected[:-1]}
+    now = 0
+    attempts: list[int] = []
+
+    def on_tick(tick: int) -> None:
+        nonlocal now
+        now = tick
+        if tick == 1:
+            hooks.write_text("VALUE = 2\n", encoding="utf-8")
+
+    async def collect(roots: tuple[Path, ...], snapshots: dict[Path, dict[Path, int]]) -> set[Path]:
+        if now in fail_at:
+            msg = "Transient scan error"
+            raise OSError(msg)
+        return await _collect_plugin_root_changes(roots, snapshots)
+
+    async def defer(**_: object) -> None:
+        attempts.append(now)
+        msg = "Script is still stopping"
+        raise PluginReloadDeferredError(msg)
+
+    monkeypatch.setattr(plugin_watch_module, "_collect_plugin_root_changes", collect)
+    orchestrator.reload_plugins_now = AsyncMock(side_effect=defer)
+    with capture_logs() as logs:
+        await _watch_plugin_ticks(monkeypatch, orchestrator, ticks=expected[-1] + 100, on_tick=on_tick)
+
+    assert attempts == expected
+    scan_error_event = "Exception during plugin watcher callback - continuing to watch"
+    assert sum(log["event"] == scan_error_event for log in logs) == len(fail_at)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("publish_during_attempt", [False, True])
 async def test_plugin_watcher_discards_deferred_reload_on_revision_change(
     monkeypatch: pytest.MonkeyPatch,

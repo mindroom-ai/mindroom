@@ -137,6 +137,9 @@ class _PendingPluginReload:
             else:
                 self._clear()
                 logger.error("Plugin reload retry budget exhausted; waiting for a new edit", error=str(exc))  # noqa: TRY400
+        except Exception:
+            self._clear()
+            raise
         else:
             self._clear()
 
@@ -176,7 +179,6 @@ async def watch_plugins_task(orchestrator: _PluginWatcherRuntime) -> None:
             elif pending.is_due(loop.time()):
                 await pending.reload(orchestrator, loop)
         except Exception:
-            pending.reset_backoff()
             logger.exception("Exception during plugin watcher callback - continuing to watch")
 
 
