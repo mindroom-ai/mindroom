@@ -47,6 +47,7 @@ from mindroom.approval.manager import (
 from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.bot import AgentBot
+from mindroom.budgets.monitor import budget_allows_model_fallback
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig
 from mindroom.config.calls import CallsConfig, RealtimeCallProfile
@@ -141,9 +142,10 @@ from tests.tool_job_helpers import start_job
 
 
 def _mock_cfg(**attributes: object) -> MagicMock:
-    """Keep the storage policy real when the test doubles the rest of the configuration."""
+    """Keep budget and storage policies real when the test doubles the rest of the configuration."""
     defaults = Config()
     return MagicMock(
+        budgets=defaults.budgets,
         memory=defaults.memory,
         database=defaults.database,
         session_storage=defaults.session_storage,
@@ -6996,6 +6998,49 @@ async def test_startup_maintenance_starts_after_first_syncs_and_before_runtime_r
         await _run_orchestrator_start_until_ready(orchestrator, wait_for_startup_maintenance=True)
 
     assert events == ["wait_for_first_syncs", "startup_maintenance_start"]
+
+
+@pytest.mark.asyncio
+async def test_initial_budget_scan_finishes_while_startup_room_setup_is_blocked(tmp_path: Path) -> None:
+    """A capped requester can use a priced paid route before unrelated room setup completes."""
+    paths = orchestrator_runtime_paths(tmp_path, config_path=tmp_path / "config.yaml")
+    config = Config.model_validate(
+        {
+            "models": {"default": {"provider": "openai", "id": "gpt-6.2-sol", "pricing": {"input": 1, "output": 1}}},
+            "budgets": {"fallback_model": "default"},
+        },
+    )
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=paths, config=config)
+    monitor = orchestrator.budgets
+    requester = "@alice:example.org"
+    monitor.caps.set(requester, 10, updated_by=requester, now=monitor.clock())
+    rooms_blocked = asyncio.Event()
+
+    async def block_room_setup(_bots: list[AgentBot]) -> None:
+        rooms_blocked.set()
+        await asyncio.Future()
+
+    assert not budget_allows_model_fallback(config, config, paths, monitor, requester, "default", paid_overflow=True)
+    with (
+        _matrix_free_startup(orchestrator),
+        patch.object(orchestrator._startup_maintenance, "setup_rooms_and_memberships", side_effect=block_room_setup),
+    ):
+        startup = asyncio.create_task(orchestrator.start())
+        try:
+            await asyncio.wait_for(rooms_blocked.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+            await _await_until(lambda: monitor.spend_ready_for(config))
+            assert budget_allows_model_fallback(
+                config,
+                config,
+                paths,
+                monitor,
+                requester,
+                "default",
+                paid_overflow=True,
+            )
+        finally:
+            await orchestrator.stop()
+            await asyncio.wait_for(startup, timeout=SETTLE_TIMEOUT_SECONDS)
 
 
 @pytest.mark.asyncio
