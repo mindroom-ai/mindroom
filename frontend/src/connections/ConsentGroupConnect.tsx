@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { FaGoogle, FaMicrosoft } from "react-icons/fa";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { formatList } from "./accountCopy";
 import { hasExistingConnection } from "./ConnectionServiceRows";
 import { useConnectionsHost } from "./connectionsHost";
 import type { OAuthAuthorization } from "./oauthPopup";
@@ -36,7 +37,7 @@ function GroupLogo({ groupKey }: { groupKey: string }) {
 /** The groups with two or more services this user can connect with one sign-in, in the order they first appear. */
 function connectableGroups(
   agent: AgentConnections,
-  statuses: Readonly<Record<string, ConnectionStatus>>,
+  statuses: Readonly<Partial<Record<string, ConnectionStatus>>>,
 ): ConnectableGroup[] {
   const groups = new Map<string, ConnectableGroup>();
   for (const service of agent.services) {
@@ -62,21 +63,31 @@ function connectableGroups(
 
 function ConsentGroupRow({
   agent,
+  agentLabel,
   group,
   candidates,
   onConnectionChange,
 }: ConnectableGroup & {
   agent: AgentConnections;
+  agentLabel: string;
   onConnectionChange: () => void;
 }) {
-  const { request: requestConnection, connect: authorizeConnect } =
-    useConnectionsHost();
+  const {
+    request: requestConnection,
+    connect: authorizeConnect,
+    embedded,
+  } = useConnectionsHost();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [sharedOpen, setSharedOpen] = useState(false);
   const operation = useRef<AbortController | null>(null);
   useEffect(() => () => operation.current?.abort(), []);
   const agentPath = `/api/connections/agents/${encodeURIComponent(agent.agent_name)}`;
+
+  const serviceName = formatList(
+    candidates.map((service) => service.display_name),
+  );
+  const label = `Connect all ${group.display_name} services`;
 
   /** One abandoned by leaving the page or by Cancel changes nothing; any other end reloads the statuses. */
   const connect = async () => {
@@ -115,6 +126,7 @@ function ConsentGroupRow({
           }
           return false;
         },
+        { agentName: agentLabel, serviceName },
       );
       if (!signal.aborted) onConnectionChange();
     } catch (cause) {
@@ -128,15 +140,35 @@ function ConsentGroupRow({
   };
 
   return (
-    <div className="border-b border-border/60 px-5 py-3 max-sm:px-4">
-      {/* The action lines up with the Actions column of the service rows below. */}
+    <div
+      className={
+        embedded
+          ? "border-t border-border/60 bg-primary/5 px-4 py-3"
+          : "border-b border-border/60 px-5 py-3 max-sm:px-4"
+      }
+    >
       <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="text-sm text-muted-foreground">
-          {`${candidates.length} ${group.display_name} services are not connected.`}
+          {embedded ? (
+            <>
+              <span className="block font-medium text-foreground">
+                One sign-in for {agentLabel}
+              </span>
+              {serviceName}
+            </>
+          ) : (
+            `${candidates.length} ${group.display_name} services are not connected.`
+          )}
         </p>
         <div className="flex flex-wrap items-center gap-2">
           <Button
             size="sm"
+            className={
+              embedded
+                ? "h-auto min-h-11 max-w-full whitespace-normal @2xl:min-h-9"
+                : undefined
+            }
+            aria-label={embedded ? `${label} for ${agentLabel}` : undefined}
             disabled={busy}
             onClick={() =>
               candidates.some((service) => service.is_shared)
@@ -145,9 +177,7 @@ function ConsentGroupRow({
             }
           >
             <GroupLogo groupKey={group.key} />
-            {busy
-              ? "Connecting…"
-              : `Connect all ${group.display_name} services`}
+            {busy ? "Connecting…" : label}
           </Button>
           {busy && (
             <Button
@@ -170,7 +200,7 @@ function ConsentGroupRow({
       )}
       <SharedAccountDialog
         open={sharedOpen}
-        agent={agent.agent_display_name}
+        agent={agentLabel}
         provider={group.display_name}
         onCancel={() => setSharedOpen(false)}
         onContinue={() => {
@@ -188,24 +218,37 @@ function ConsentGroupRow({
  */
 export function ConsentGroupConnect({
   agent,
+  agentLabel = agent.agent_display_name,
+  relevantProviders,
   statuses,
   onConnectionChange,
 }: {
   agent: AgentConnections;
+  agentLabel?: string;
+  relevantProviders?: ReadonlySet<string>;
   /** Each service's loaded status, by provider; a service whose status has not loaded is left out. */
-  statuses: Readonly<Record<string, ConnectionStatus>>;
+  statuses: Readonly<Partial<Record<string, ConnectionStatus>>>;
   onConnectionChange: () => void;
 }) {
   return (
     <>
-      {connectableGroups(agent, statuses).map((entry) => (
-        <ConsentGroupRow
-          key={entry.group.key}
-          agent={agent}
-          onConnectionChange={onConnectionChange}
-          {...entry}
-        />
-      ))}
+      {connectableGroups(agent, statuses)
+        .filter(
+          ({ candidates }) =>
+            !relevantProviders ||
+            candidates.some((service) =>
+              relevantProviders.has(service.provider),
+            ),
+        )
+        .map((entry) => (
+          <ConsentGroupRow
+            key={entry.group.key}
+            agent={agent}
+            agentLabel={agentLabel}
+            onConnectionChange={onConnectionChange}
+            {...entry}
+          />
+        ))}
     </>
   );
 }

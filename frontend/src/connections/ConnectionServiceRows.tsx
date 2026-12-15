@@ -1,13 +1,15 @@
-import { Fragment, useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   disconnectDescription,
+  formatList,
   sharedAccountStatus,
   sharedAgentNote,
 } from "./accountCopy";
+import { ConnectionGrantRow } from "./ConnectionGrantRow";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { servicesUsingAccount } from "./egressRowText";
 import { useConnectionsHost } from "./connectionsHost";
@@ -66,14 +68,20 @@ function connectionStatusLabel(
 /** One account status and operation lifecycle, even when several tools share it. */
 export function ConnectionServiceRows({
   agent,
+  agentLabel,
   service,
+  byService,
+  inspectOnly,
   mcp,
   refreshVersion,
   onConnectionChange,
   onStatus,
 }: {
   agent: AgentConnections;
+  agentLabel: string;
   service: ConnectionService;
+  byService: boolean;
+  inspectOnly: boolean;
   mcp: McpSelectionState;
   refreshVersion: number;
   onConnectionChange: () => void;
@@ -81,7 +89,7 @@ export function ConnectionServiceRows({
   onStatus?: (
     agentName: string,
     provider: string,
-    status: ConnectionStatus,
+    status: ConnectionStatus | null,
   ) => void;
 }) {
   const {
@@ -117,6 +125,7 @@ export function ConnectionServiceRows({
     } catch {
       if (!controller.signal.aborted) {
         setStatus(null);
+        onStatus?.(agent.agent_name, service.provider, null);
         setError("Could not load connection status. Try again.");
       }
     } finally {
@@ -183,6 +192,7 @@ export function ConnectionServiceRows({
                   signal,
                 )
               ).connected,
+        { agentName: agentLabel, serviceName: service.display_name },
       ),
     );
   };
@@ -193,6 +203,8 @@ export function ConnectionServiceRows({
       requestConnection(`${basePath}/disconnect`, signal, "POST"),
     );
   };
+
+  if (inspectOnly) return null;
 
   const tools = agent.tools.filter(
     (tool) => tool.provider === service.provider,
@@ -214,7 +226,7 @@ export function ConnectionServiceRows({
           status,
           service.can_manage,
           sharedConnected,
-          agent.agent_display_name,
+          agentLabel,
         ));
   const connectLabel = status?.issue ? "Reconnect" : "Connect";
   const removeLabel = status?.reset_required
@@ -226,22 +238,20 @@ export function ConnectionServiceRows({
       : status?.connected
         ? "set"
         : "unset";
-  const rowStyle = embedded
-    ? "@max-xl:grid @max-xl:grid-cols-2 @max-xl:items-center @max-xl:gap-2 @max-xl:p-3 @max-xs:grid-cols-1"
-    : `${STACKED.row} max-sm:py-2`;
-  const cellStyle = embedded
-    ? "min-w-0 wrap-anywhere px-3 py-2.5 align-middle @max-xl:p-0"
-    : `px-5 py-3 ${STACKED_CELL} max-sm:px-4 max-sm:py-1`;
   const actionStyle = embedded
-    ? "h-auto min-h-9 max-w-full wrap-anywhere whitespace-normal py-1.5 text-xs @max-xl:min-h-11"
+    ? "h-auto min-h-11 whitespace-normal @2xl:min-h-9"
     : undefined;
+  const actionName = (action: string, verbUsesFor = false) =>
+    embedded
+      ? `${action} ${service.display_name} for ${agentLabel}`
+      : `${action}${verbUsesFor ? " for" : ""} ${service.display_name}`;
   const removeButton = (
     <Button
       size="sm"
       variant="outline"
       className={actionStyle}
       disabled={busy !== null}
-      aria-label={`${removeLabel} for ${service.display_name}`}
+      aria-label={actionName(removeLabel, true)}
       onClick={() => setConfirmOpen(true)}
     >
       {removeLabel}
@@ -252,222 +262,241 @@ export function ConnectionServiceRows({
       users.findIndex((other) => other.toLowerCase() === name.toLowerCase()) ===
       index,
   );
+  const details = (
+    <div className="min-w-0 wrap-anywhere">
+      {loading ? (
+        <span
+          role="status"
+          className="flex items-center gap-2 text-sm text-muted-foreground"
+        >
+          <Loader2
+            className="size-3.5 shrink-0 animate-spin"
+            aria-hidden="true"
+          />
+          Checking connection…
+        </span>
+      ) : (
+        status && (
+          <>
+            {embedded ? (
+              <Badge
+                variant="outline"
+                className={`whitespace-normal ${STATUS_CHIP[tone]}`}
+              >
+                {label}
+              </Badge>
+            ) : (
+              <StatusLabel tone={tone}>{label}</StatusLabel>
+            )}
+            {service.can_manage &&
+              !status.reset_required &&
+              status.issue &&
+              status.issue_detail && (
+                <p className="mt-1 max-w-xs text-xs text-muted-foreground">
+                  {status.issue_detail}
+                </p>
+              )}
+            {status.account_label &&
+              (!sharedConnected || embedded) &&
+              (service.can_manage || status.connected) && (
+                <p className="mt-1 text-xs text-muted-foreground">
+                  {status.account_label}
+                </p>
+              )}
+            {embedded && sharedConnected && (
+              <p className="mt-1 text-xs text-muted-foreground">
+                Shared with everyone using {agentLabel}.
+              </p>
+            )}
+          </>
+        )
+      )}
+      {error && (
+        <Alert variant="destructive" className="mt-2 p-2">
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      )}
+    </div>
+  );
+  const actions =
+    !loading &&
+    (!status ? (
+      <Button
+        variant="outline"
+        className={actionStyle}
+        aria-label={embedded ? actionName("Retry status for") : undefined}
+        onClick={() => void loadStatus()}
+      >
+        Retry status
+      </Button>
+    ) : !service.can_manage ? (
+      <span className="text-xs text-muted-foreground">
+        {!status.connected && (
+          <span className="block">
+            Ask a credential manager to check this connection.
+          </span>
+        )}
+        <span>
+          {embedded
+            ? `Only ${formatList(agent.managers) || "administrators"} can change this shared account.`
+            : sharedAgentNote(
+                false,
+                agent.managers,
+                Array.isArray(agent.egress_services),
+              )}
+        </span>
+      </span>
+    ) : (
+      <div
+        className={`flex flex-wrap items-center gap-2 ${embedded ? "@2xl:justify-end" : "sm:justify-end"}`}
+      >
+        {status.reset_required ? (
+          removeButton
+        ) : (
+          <>
+            {status.issue === "temporarily_unavailable" && (
+              <Button
+                size="sm"
+                variant="outline"
+                className={actionStyle}
+                disabled={busy !== null}
+                aria-label={
+                  embedded ? actionName("Retry check for") : undefined
+                }
+                onClick={() => void loadStatus()}
+              >
+                Retry check
+              </Button>
+            )}
+            {!status.connected &&
+              status.issue !== "temporarily_unavailable" && (
+                <Button
+                  size="sm"
+                  variant={embedded ? "secondary" : "outline"}
+                  className={
+                    embedded
+                      ? `${actionStyle} bg-primary/10 text-primary hover:bg-primary/20`
+                      : undefined
+                  }
+                  disabled={busy !== null || !status.can_connect}
+                  aria-label={actionName(connectLabel)}
+                  onClick={() =>
+                    service.is_shared ? setSharedOpen(true) : connect()
+                  }
+                >
+                  {busy === "connect" ? "Connecting…" : connectLabel}
+                </Button>
+              )}
+            {hasExistingConnection(status) && removeButton}
+          </>
+        )}
+        {busy === "connect" && (
+          <Button
+            size="sm"
+            variant="ghost"
+            className={actionStyle}
+            aria-label={embedded ? actionName("Cancel sign-in for") : undefined}
+            onClick={() => {
+              operation.current?.abort();
+              setBusy(null);
+            }}
+          >
+            Cancel
+          </Button>
+        )}
+        {!status.connected && !status.can_connect && !status.reset_required && (
+          <p className="w-full text-xs text-muted-foreground">
+            {status.service_account
+              ? "This service uses a shared service account, so there is no account to connect here."
+              : "This service needs its OAuth client saved in the MindRoom dashboard before it can connect."}
+          </p>
+        )}
+      </div>
+    ));
+  const dialogs = (
+    <>
+      <SharedAccountDialog
+        open={sharedOpen}
+        agent={agentLabel}
+        provider={service.display_name}
+        onCancel={() => setSharedOpen(false)}
+        onContinue={() => {
+          setSharedOpen(false);
+          connect();
+        }}
+      />
+      <ConfirmDialog
+        open={confirmOpen}
+        title={`${status?.reset_required ? "Reset" : "Disconnect"} ${service.display_name}?`}
+        description={disconnectDescription(
+          service.display_name,
+          agentLabel,
+          dependents,
+        )}
+        confirmLabel={removeLabel}
+        onCancel={() => setConfirmOpen(false)}
+        onConfirm={disconnect}
+      />
+    </>
+  );
+  if (embedded)
+    return (
+      <ConnectionGrantRow
+        agent={agent}
+        agentLabel={agentLabel}
+        byService={byService}
+        service={service}
+        tools={tools}
+        mcp={mcp}
+        details={details}
+        actions={actions}
+      >
+        {dialogs}
+      </ConnectionGrantRow>
+    );
+  const cell = `px-5 py-3 ${STACKED_CELL} max-sm:px-4 max-sm:py-1`;
   return (
     <>
       {tools.map((tool, index) => (
-        <Fragment key={tool.name}>
-          {/* The shared Connection and Actions cells span this service's tools. */}
-          <tr
-            role="row"
-            className={`${index === 0 ? "border-t" : embedded ? "@max-xl:border-t" : "max-sm:border-t"} border-border/60 ${rowStyle}`}
+        <tr
+          key={tool.name}
+          role="row"
+          className={`${index === 0 ? "border-t" : "max-sm:border-t"} border-border/60 ${STACKED.row} max-sm:py-2`}
+        >
+          <th
+            scope="row"
+            role="rowheader"
+            className={`text-start font-normal ${cell}`}
           >
-            <th
-              scope="row"
-              role="rowheader"
-              className={`text-start font-normal ${cellStyle} ${embedded ? "[&_p[title]]:whitespace-normal @max-xl:col-span-full" : ""}`}
+            <ToolName tool={tool} />
+          </th>
+          {index === 0 && (
+            <td
+              role="cell"
+              rowSpan={tools.length}
+              data-label="Connection"
+              className={`${cell} align-top ${STACKED_LABEL}`}
             >
-              <ToolName tool={tool} />
-            </th>
-            {index === 0 && (
-              <td
-                role="cell"
-                rowSpan={tools.length}
-                data-label="Connection"
-                className={`${cellStyle} ${embedded ? "" : `align-top ${STACKED_LABEL}`}`}
-              >
-                {embedded && service.display_name !== tool.display_name && (
-                  <p className="mb-1 text-xs text-muted-foreground">
-                    {service.display_name} account
-                  </p>
-                )}
-                {loading ? (
-                  <span
-                    role="status"
-                    className={`flex items-center gap-2 ${embedded ? "text-xs" : "text-sm"} text-muted-foreground`}
-                  >
-                    <Loader2
-                      className="h-3.5 w-3.5 shrink-0 animate-spin"
-                      aria-hidden="true"
-                    />
-                    Checking connection…
-                  </span>
-                ) : (
-                  status && (
-                    <>
-                      {embedded ? (
-                        <Badge
-                          variant="outline"
-                          className={`whitespace-normal ${STATUS_CHIP[tone]}`}
-                        >
-                          {label}
-                        </Badge>
-                      ) : (
-                        <StatusLabel tone={tone}>{label}</StatusLabel>
-                      )}
-                      {service.can_manage &&
-                        !status.reset_required &&
-                        status.issue &&
-                        status.issue_detail && (
-                          <p className="mt-1 max-w-56 text-xs text-muted-foreground">
-                            {status.issue_detail}
-                          </p>
-                        )}
-                      {status.account_label &&
-                        (!sharedConnected || embedded) &&
-                        (service.can_manage || status.connected) && (
-                          <p className="mt-1 max-w-56 wrap-anywhere text-xs text-muted-foreground">
-                            {status.account_label}
-                          </p>
-                        )}
-                      {embedded && sharedConnected && (
-                        <p className="mt-1 text-xs text-muted-foreground">
-                          Shared with everyone using {agent.agent_display_name}.
-                        </p>
-                      )}
-                    </>
-                  )
-                )}
-                {error && (
-                  <Alert variant="destructive" className="mt-2 p-2">
-                    <AlertDescription>{error}</AlertDescription>
-                  </Alert>
-                )}
-              </td>
-            )}
-            {!embedded && (
-              <td
-                data-label="MCP gateway"
-                className={`px-4 py-3 ${STACKED_CELL} ${STACKED_LABEL} max-sm:py-1`}
-              >
-                <ToolExposure agent={agent} tool={tool} mcp={mcp} />
-              </td>
-            )}
-            {index === 0 && (
-              <td
-                role="cell"
-                rowSpan={tools.length}
-                className={`${cellStyle} text-end ${embedded ? "@max-xs:text-start" : "align-top max-sm:py-2 max-sm:text-start"}`}
-              >
-                {!loading && !status && (
-                  <Button
-                    variant="outline"
-                    className={actionStyle}
-                    onClick={() => void loadStatus()}
-                  >
-                    Retry status
-                  </Button>
-                )}
-                {!loading && status && !service.can_manage && (
-                  <span className="text-xs text-muted-foreground">
-                    {!status.connected && (
-                      <span className="block">
-                        Ask a credential manager to check this connection.
-                      </span>
-                    )}
-                    <span>
-                      {sharedAgentNote(
-                        false,
-                        agent.managers,
-                        Array.isArray(agent.egress_services),
-                      )}
-                    </span>
-                  </span>
-                )}
-                {!loading && status && service.can_manage && (
-                  <div
-                    className={`flex flex-wrap items-center gap-2 ${embedded ? "justify-end @max-xs:justify-start" : "sm:justify-end"}`}
-                  >
-                    {status.reset_required ? (
-                      removeButton
-                    ) : (
-                      <>
-                        {status.issue === "temporarily_unavailable" && (
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            className={actionStyle}
-                            disabled={busy !== null}
-                            onClick={() => void loadStatus()}
-                          >
-                            Retry check
-                          </Button>
-                        )}
-                        {!status.connected &&
-                          status.issue !== "temporarily_unavailable" && (
-                            <Button
-                              size="sm"
-                              variant={embedded ? "secondary" : "outline"}
-                              className={
-                                embedded
-                                  ? `${actionStyle} bg-primary/10 text-primary hover:bg-primary/20`
-                                  : undefined
-                              }
-                              disabled={busy !== null || !status.can_connect}
-                              aria-label={`${connectLabel} ${service.display_name}`}
-                              onClick={() =>
-                                service.is_shared
-                                  ? setSharedOpen(true)
-                                  : connect()
-                              }
-                            >
-                              {busy === "connect"
-                                ? "Connecting…"
-                                : connectLabel}
-                            </Button>
-                          )}
-                        {hasExistingConnection(status) && removeButton}
-                      </>
-                    )}
-                    {busy === "connect" && (
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        className={actionStyle}
-                        onClick={() => {
-                          operation.current?.abort();
-                          setBusy(null);
-                        }}
-                      >
-                        Cancel
-                      </Button>
-                    )}
-                    {!status.connected &&
-                      !status.can_connect &&
-                      !status.reset_required && (
-                        <p className="w-full text-sm text-muted-foreground">
-                          {status.service_account
-                            ? "This service uses a shared service account, so there is no account to connect here."
-                            : "This service needs its OAuth client saved in the MindRoom dashboard before it can connect."}
-                        </p>
-                      )}
-                  </div>
-                )}
-                <SharedAccountDialog
-                  open={sharedOpen}
-                  agent={agent.agent_display_name}
-                  provider={service.display_name}
-                  onCancel={() => setSharedOpen(false)}
-                  onContinue={() => {
-                    setSharedOpen(false);
-                    connect();
-                  }}
-                />
-                <ConfirmDialog
-                  open={confirmOpen}
-                  title={`${status?.reset_required ? "Reset" : "Disconnect"} ${service.display_name}?`}
-                  description={disconnectDescription(
-                    service.display_name,
-                    agent.agent_display_name,
-                    dependents,
-                  )}
-                  confirmLabel={removeLabel}
-                  onCancel={() => setConfirmOpen(false)}
-                  onConfirm={disconnect}
-                />
-              </td>
-            )}
-          </tr>
-        </Fragment>
+              {details}
+            </td>
+          )}
+          <td
+            data-label="MCP gateway"
+            className={`px-4 py-3 ${STACKED_CELL} ${STACKED_LABEL} max-sm:py-1`}
+          >
+            <ToolExposure agent={agent} tool={tool} mcp={mcp} />
+          </td>
+          {index === 0 && (
+            <td
+              role="cell"
+              rowSpan={tools.length}
+              className={`${cell} text-end align-top max-sm:py-2 max-sm:text-start`}
+            >
+              {actions}
+              {dialogs}
+            </td>
+          )}
+        </tr>
       ))}
     </>
   );

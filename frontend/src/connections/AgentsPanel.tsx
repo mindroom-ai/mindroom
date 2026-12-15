@@ -5,7 +5,13 @@ import { AgentTable } from "./AgentTable";
 import { useConnectionsHost, useConnectionsRefresh } from "./connectionsHost";
 import { errorText } from "./request";
 import type { McpSelectionState } from "./useMcpSelection";
-import type { AgentState, ConnectionList, ConnectionStatus } from "./types";
+import type {
+  AgentConnections,
+  AgentState,
+  ConnectionList,
+  ConnectionService,
+  ConnectionStatus,
+} from "./types";
 
 /** How many agents' states load at once. */
 const STATE_REQUESTS = 6;
@@ -19,8 +25,13 @@ interface LoadedState {
 /** Whether a card's own status found its account connected, stamped when it arrived. */
 interface CardStatus {
   connected: boolean;
+  attention: boolean;
   at: number;
+  refreshVersion: number;
 }
+
+const accountKey = (agent: string, provider: string) =>
+  JSON.stringify([agent, provider]);
 
 /**
  * Load every agent's state after the catalog, a few at a time, and merge each
@@ -62,11 +73,26 @@ function useAgentStates(
     return () => controller.abort();
   }, [catalog, refreshVersion, requestConnection]);
   const onAccountStatus = useCallback(
-    (agentName: string, provider: string, status: ConnectionStatus) => {
-      const card = { connected: status.connected, at: (clock.current += 1) };
-      setCards((known) => ({ ...known, [`${agentName}/${provider}`]: card }));
+    (agentName: string, provider: string, status: ConnectionStatus | null) => {
+      const key = accountKey(agentName, provider);
+      if (!status) {
+        setCards((known) => {
+          const previous = known[key];
+          return previous?.attention
+            ? { ...known, [key]: { ...previous, attention: false } }
+            : known;
+        });
+        return;
+      }
+      const card = {
+        connected: status.connected,
+        attention: status.reset_required || Boolean(status.issue),
+        at: (clock.current += 1),
+        refreshVersion,
+      };
+      setCards((known) => ({ ...known, [key]: card }));
     },
-    [],
+    [refreshVersion],
   );
   const agents = useMemo(
     () =>
@@ -78,7 +104,7 @@ function useAgentStates(
         return {
           ...agent,
           services: agent.services.map((service) => {
-            const card = cards[`${agent.agent_name}/${service.provider}`];
+            const card = cards[accountKey(agent.agent_name, service.provider)];
             return {
               ...service,
               connected:
@@ -92,7 +118,15 @@ function useAgentStates(
       }) ?? null,
     [catalog, states, cards],
   );
-  return { agents, onAccountStatus };
+  const hasIssue = (agent: AgentConnections, service: ConnectionService) => {
+    const card = cards[accountKey(agent.agent_name, service.provider)];
+    return (
+      service.can_manage &&
+      card?.refreshVersion === refreshVersion &&
+      card.attention
+    );
+  };
+  return { agents, onAccountStatus, hasIssue };
 }
 
 export function useAgentCatalog(enabled = true) {
@@ -128,10 +162,12 @@ export function AgentsPanel({
   catalog,
   mcp,
   agentName,
+  preferenceScope,
 }: {
   catalog: ReturnType<typeof useAgentCatalog>;
   mcp: McpSelectionState;
   agentName?: string;
+  preferenceScope?: string;
 }) {
   const [refreshVersion, setRefreshVersion] = useState(0);
   const refresh = useCallback(
@@ -139,7 +175,7 @@ export function AgentsPanel({
     [],
   );
   useConnectionsRefresh(refresh);
-  const { agents, onAccountStatus } = useAgentStates(
+  const { agents, onAccountStatus, hasIssue } = useAgentStates(
     catalog.connections,
     refreshVersion,
   );
@@ -157,8 +193,10 @@ export function AgentsPanel({
         )}
       {agents && (
         <AgentTable
-          key={agentName}
+          key={JSON.stringify([preferenceScope, agentName])}
           agentName={agentName}
+          preferenceScope={preferenceScope}
+          hasIssue={hasIssue}
           agents={agents}
           mcp={mcp}
           refreshVersion={refreshVersion}

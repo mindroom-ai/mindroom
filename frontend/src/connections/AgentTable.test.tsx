@@ -3,12 +3,17 @@ import {
   fireEvent,
   render,
   screen,
+  waitFor,
   within,
 } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { AgentTable } from "./AgentTable";
+import { AgentsPanel, useAgentCatalog } from "./AgentsPanel";
 import { ConnectionsHostContext } from "./connectionsHost";
-import type { AgentConnections, ConnectionStatus } from "./types";
+import type {
+  AgentConnections,
+  ConnectionService,
+  ConnectionStatus,
+} from "./types";
 import { useMcpSelection } from "./useMcpSelection";
 
 const agent: AgentConnections = {
@@ -51,56 +56,168 @@ const status: ConnectionStatus = {
   account_label: "Team notebook",
   service_account: false,
 };
-const onAccountStatus = vi.fn();
-const agents = [
-  agent,
-  {
-    ...agent,
-    agent_name: "pilot",
-    agent_display_name: "Pilot",
-    is_shared: false,
-    services: [],
-    tools: [],
-  },
-];
-function renderTable(agentName?: string) {
+const pilot: AgentConnections = {
+  ...agent,
+  agent_name: "pilot",
+  agent_display_name: "Pilot",
+  is_shared: false,
+  services: [],
+  tools: [],
+};
+const preferenceScope = JSON.stringify([
+  "https://gateway.example.test",
+  "@reader:example.test",
+]);
+
+function renderTable({
+  agentName,
+  scope = preferenceScope,
+  agents = [agent, pilot],
+  statuses = { "/scribe/notes": status },
+}: {
+  agentName?: string;
+  scope?: string;
+  agents?: AgentConnections[];
+  statuses?: Record<string, ConnectionStatus>;
+} = {}) {
+  const paths: string[] = [];
+  const starts: string[] = [];
+  const connect = vi.fn(
+    async (
+      _provider: string | null,
+      authorize: () => Promise<unknown>,
+      _signal?: AbortSignal,
+      _confirm?: (provider: string) => Promise<boolean>,
+      _display?: { agentName: string; serviceName: string },
+    ) => {
+      await authorize();
+    },
+  );
   function Table() {
     const mcp = useMcpSelection();
+    const catalog = useAgentCatalog();
     return (
-      <AgentTable
-        agents={agents}
+      <AgentsPanel
         agentName={agentName}
+        preferenceScope={scope}
         mcp={mcp}
-        refreshVersion={0}
-        onConnectionChange={vi.fn()}
-        onAccountStatus={onAccountStatus}
+        catalog={catalog}
       />
     );
   }
-  render(
-    <ConnectionsHostContext.Provider
-      value={{
-        request: async <T,>(path: string) =>
-          (path.endsWith("/status") ? status : { enabled: false }) as T,
-        connect: vi.fn(),
-        embedded: {
-          loadAvatar: async () => null,
-          keysEnabled: false,
-          navigate: vi.fn(),
-        },
-      }}
-    >
-      <Table />
-    </ConnectionsHostContext.Provider>,
-  );
+  return {
+    paths,
+    starts,
+    connect,
+    ...render(
+      <ConnectionsHostContext.Provider
+        value={{
+          request: async <T,>(path: string) => {
+            paths.push(path);
+            if (path === "/api/connections") return { agents } as T;
+            if (path.endsWith("/state")) {
+              const current = agents.find((item) =>
+                path.endsWith(`/${item.agent_name}/state`),
+              )!;
+              return {
+                egress_services: current.egress_services,
+                connected: Object.fromEntries(
+                  current.services.map(({ provider, connected }) => [
+                    provider,
+                    connected,
+                  ]),
+                ),
+              } as T;
+            }
+            if (path.endsWith("/status")) {
+              const key = path.slice(
+                "/api/connections/agents".length,
+                -"/status".length,
+              );
+              if (!statuses[key]) throw new Error("Unexpected status request");
+              return statuses[key] as T;
+            }
+            if (path.endsWith("/connect")) starts.push(path);
+            return { enabled: false } as T;
+          },
+          connect,
+          embedded: {
+            loadAvatar: async () => null,
+            keysEnabled: false,
+            navigate: vi.fn(),
+          },
+        }}
+      >
+        <Table />
+      </ConnectionsHostContext.Provider>,
+    ),
+  };
 }
 
-afterEach(cleanup);
+const grouping = () =>
+  within(screen.getByRole("radiogroup", { name: "Group connections by" }));
+const byService = () => grouping().getByRole("radio", { name: "By service" });
+const byAgent = () => grouping().getByRole("radio", { name: "By agent" });
+const search = (value: string) =>
+  fireEvent.change(screen.getByRole("searchbox"), { target: { value } });
+
+const suite = { key: "office", display_name: "Office" };
+const managedService = (
+  provider: string,
+  display_name: string,
+): ConnectionService => ({
+  ...agent.services[0],
+  provider,
+  display_name,
+  tools: [provider],
+  can_manage: true,
+  is_shared: false,
+  connected: false,
+  consent_group: suite,
+});
+const office = {
+  ...pilot,
+  services: [
+    managedService("notes", "Notes"),
+    managedService("files", "Files"),
+  ],
+  tools: [
+    { ...agent.tools[0], display_name: "Write notes" },
+    {
+      ...agent.tools[0],
+      name: "files",
+      provider: "files",
+      display_name: "Read files",
+    },
+  ],
+};
+const officeStatuses = {
+  "/scribe/notes": status,
+  "/pilot/notes": {
+    ...status,
+    connected: false,
+    can_connect: true,
+    account_label: null,
+  },
+  "/pilot/files": {
+    ...status,
+    provider: "files",
+    connected: false,
+    can_connect: true,
+    account_label: null,
+  },
+};
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  localStorage.clear();
+});
 
 it("filters embedded agents by scope without dropping the current tool search", async () => {
   renderTable();
   const scope = within(
-    screen.getByRole("radiogroup", { name: "Filter agents" }),
+    await screen.findByRole("radiogroup", { name: "Filter agents" }),
   );
   expect(scope.getByRole("radio", { name: "All" })).toBeChecked();
   const shared = scope.getByRole("radio", { name: "Shared" });
@@ -121,19 +238,185 @@ it("filters embedded agents by scope without dropping the current tool search", 
   await screen.findByText("Showing 1 of 2 agents");
 });
 
-it("shows the embedded account summary and preserves shared status and permissions on a deep link", async () => {
-  renderTable("scribe");
-  const summary = within(
-    screen.getByRole("button", { name: "Collapse Scribe" }).closest("tr")!,
-  );
-  expect(summary.getByText("1/1 set")).toBeVisible();
-  expect(summary.getByText("1 of 1 account set")).toBeInTheDocument();
-  const tools = within(screen.getByRole("table", { name: "Scribe tools" }));
-  expect(await tools.findByText("Connected", { exact: true })).toBeVisible();
-  expect(tools.getByText("Team notebook")).toBeVisible();
-  expect(tools.getByText("Shared with everyone using Scribe.")).toBeVisible();
+it("remembers explicit grouping per account and server, but not search or a linked agent's override", async () => {
+  let page = renderTable();
+  await screen.findByRole("searchbox");
+  expect(byAgent()).toBeChecked();
+  fireEvent.click(byService());
+  search("Notes");
+  fireEvent.click(byAgent());
+  expect(screen.getByRole("searchbox")).toHaveValue("Notes");
+  fireEvent.click(byService());
+  page.unmount();
+
+  page = renderTable({ agentName: "scribe" });
+  const linked = await screen.findByRole("button", { name: "Collapse Scribe" });
+  expect(byAgent()).toBeChecked();
+  expect(linked).toHaveTextContent("1 of 1 account set");
+  expect(await screen.findByText("Team notebook")).toBeVisible();
+  expect(screen.getByText("Shared with everyone using Scribe.")).toBeVisible();
+  page.unmount();
+
+  page = renderTable({
+    scope: JSON.stringify([
+      "https://other.example.test",
+      "@reader:example.test",
+    ]),
+  });
+  await screen.findByRole("searchbox");
+  expect(byAgent()).toBeChecked();
+  page.unmount();
+
+  renderTable();
+  await screen.findByRole("searchbox");
+  expect(byService()).toBeChecked();
+  expect(screen.getByRole("searchbox")).toHaveValue("");
+});
+
+it("lets people switch grouping when storage is blocked", async () => {
+  vi.spyOn(window, "localStorage", "get").mockImplementation(() => {
+    throw new DOMException("Blocked", "SecurityError");
+  });
+  renderTable();
+  await screen.findByRole("searchbox");
+  expect(byAgent()).toBeChecked();
+  fireEvent.click(byService());
+  expect(byService()).toBeChecked();
+});
+
+it("filters grants by service and toolkit without retargeting a managed action", async () => {
+  const alternate = {
+    ...agent,
+    agent_name: "reviewer",
+    services: [managedService("journal", "Notes")],
+    tools: [{ ...agent.tools[0], provider: "journal" }],
+  };
+  const tasks = managedService("tasks", "Tasks");
+  const { paths, starts, connect } = renderTable({
+    agents: [
+      {
+        ...agent,
+        services: [...agent.services, tasks],
+        tools: [
+          ...agent.tools,
+          {
+            ...agent.tools[0],
+            name: "tasks",
+            provider: "tasks",
+            display_name: "List tasks",
+          },
+        ],
+      },
+      { ...office, agent_display_name: "Scribe" },
+      alternate,
+    ],
+    statuses: {
+      ...officeStatuses,
+      "/scribe/tasks": { ...officeStatuses["/pilot/files"], provider: "tasks" },
+    },
+  });
+  await screen.findByRole("searchbox");
+  fireEvent.click(byService());
+  expect(paths.filter((path) => path.endsWith("/status"))).toEqual([]);
+  fireEvent.click(screen.getByRole("button", { name: "Expand Notes (notes)" }));
+  expect(await screen.findByText("Team notebook")).toBeVisible();
   expect(
-    tools.queryByRole("button", { name: /Connect|Disconnect/ }),
+    screen.getByText("Only administrators can change this shared account."),
+  ).toBeVisible();
+  expect(
+    screen.queryByRole("button", { name: /Disconnect/ }),
   ).not.toBeInTheDocument();
-  expect(onAccountStatus).toHaveBeenCalledWith("scribe", "notes", status);
+  search("Write notes");
+  expect(screen.queryByText("Team notebook")).not.toBeInTheDocument();
+  const action = await screen.findByRole("button", {
+    name: "Connect Notes for Scribe (pilot)",
+  });
+  expect(byService()).toBeChecked();
+  fireEvent.click(action);
+  expect(starts).toEqual(["/api/connections/agents/pilot/notes/connect"]);
+  expect(connect.mock.calls[0][4]).toEqual({
+    agentName: "Scribe (pilot)",
+    serviceName: "Notes",
+  });
+  await waitFor(() => expect(action).toBeEnabled());
+
+  fireEvent.click(byAgent());
+  search("scribe");
+  fireEvent.click(
+    screen.getByRole("button", { name: "Expand Scribe (scribe)" }),
+  );
+  expect(
+    await screen.findByRole("button", {
+      name: "Connect Tasks for Scribe (scribe)",
+    }),
+  ).toBeEnabled();
+  expect(screen.getByText("Personal account")).toBeVisible();
+  expect(screen.getByText("Shared account")).toBeVisible();
+  expect(
+    screen.queryByRole("button", { name: /Disconnect/ }),
+  ).not.toBeInTheDocument();
+});
+
+it.each(["agent", "service"])(
+  "offers the same grouped sign-in before individual actions by %s",
+  async (view) => {
+    const { starts, connect } = renderTable({
+      agents: [office],
+      statuses: officeStatuses,
+    });
+    await screen.findByRole("searchbox");
+    if (view === "service") fireEvent.click(byService());
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: view === "agent" ? "Expand Pilot" : "Expand Notes",
+      }),
+    );
+    search("Write notes");
+    const group = await screen.findByRole("button", {
+      name: "Connect all Office services for Pilot",
+    });
+    const single = screen.getByRole("button", {
+      name: "Connect Notes for Pilot",
+    });
+    expect(
+      screen.queryByRole("button", { name: "Connect Files for Pilot" }),
+    ).not.toBeInTheDocument();
+    expect(
+      group.compareDocumentPosition(single) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    fireEvent.click(group);
+    expect(starts).toEqual([
+      "/api/connections/agents/pilot/consent-groups/office/connect",
+    ]);
+    expect(connect.mock.calls[0][4]).toEqual({
+      agentName: "Pilot",
+      serviceName: "Notes and Files",
+    });
+    await waitFor(() => expect(group).toBeEnabled());
+  },
+);
+
+it("surfaces only verified issues after changing projection", async () => {
+  renderTable({
+    agents: [office],
+    statuses: {
+      ...officeStatuses,
+      "/pilot/notes": {
+        ...officeStatuses["/pilot/notes"],
+        issue: "reauth_required",
+        has_saved_grant: true,
+      },
+    },
+  });
+  await screen.findByRole("searchbox");
+  expect(screen.queryByText("Needs attention")).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Expand Pilot" }));
+  expect(await screen.findByText("Reconnect required")).toBeVisible();
+  fireEvent.click(byService());
+  expect(
+    within(screen.getByRole("button", { name: "Expand Notes" })).getByText(
+      "Needs attention",
+    ),
+  ).toBeVisible();
+  expect(screen.getAllByText("Needs attention")).toHaveLength(1);
 });
