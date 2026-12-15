@@ -171,8 +171,13 @@ export function useConnectionsConsent(
     });
   };
 
+  const submitting = panel?.kind === "submitting";
+  // Dismissing the dialog cannot undo a code exchange accepted by the server.
   const dialog = (
-    <Dialog open={panel !== null} onOpenChange={(open) => !open && close()}>
+    <Dialog
+      open={panel !== null}
+      onOpenChange={(open) => !open && !submitting && close()}
+    >
       <DialogContent className="max-h-[90dvh] w-[calc(100%_-_1.5rem)] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>
@@ -276,6 +281,7 @@ export function useConnectionsConsent(
               type="button"
               size="lg"
               variant={panel?.kind === "result" ? "default" : "outline"}
+              disabled={submitting}
               onClick={close}
             >
               {panel?.kind === "result" ? "Done" : "Cancel"}

@@ -156,6 +156,36 @@ it.each([
   },
 );
 
+it.each(["Cancel", "Close", "Escape", "outside click"])(
+  "keeps the submitted code exchange running after %s",
+  async (dismiss) => {
+    const user = userEvent.setup();
+    const { complete, accepted, rejected } = setup();
+    let finish!: (value: typeof response) => void;
+    complete.mockReturnValueOnce(
+      new Promise<typeof response>((resolve) => {
+        finish = resolve;
+      }),
+    );
+    start();
+    fireEvent.change(await screen.findByLabelText("Return code"), {
+      target: { value: "example-receipt" },
+    });
+    await user.click(screen.getByRole("button", { name: "Submit code" }));
+    if (dismiss === "Escape") await user.keyboard("{Escape}");
+    else if (dismiss === "outside click") {
+      fireEvent.pointerDown(document.body);
+      fireEvent.click(document.body);
+    } else await user.click(screen.getByRole("button", { name: dismiss }));
+
+    expect(screen.getByRole("status")).toHaveTextContent("Checking return code");
+    await act(async () => finish(response));
+    expect(accepted).toHaveBeenCalledTimes(1);
+    expect(rejected).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  },
+);
+
 it("clears the submitted code and asks for a fresh browser sign-in after expiry", async () => {
   const { authorize, complete, accepted } = setup();
   complete.mockRejectedValueOnce(new Error("That return code has expired."));
