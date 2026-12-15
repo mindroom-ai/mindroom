@@ -155,52 +155,60 @@ class JobStatePublisher:
         ``awaited`` names the jobs a call still waits for; ``waiting_on`` names the reasons jobs wait for people.
         """
         groups, ended = self._group_jobs(jobs, ended_rooms)
-
-        async def publish_room(agent: str, room_id: str, group: list[BackgroundJob]) -> None:
-            pair = (agent, room_id)
-            published = self._published.get(pair)
-            listed = [] if published is None else cast("list[dict[str, object]]", published["jobs"])
-            listed_before = {str(job["job_id"]) for job in listed}
-            content = _jobs_state_content(group, awaited=awaited, listed_before=listed_before, waiting_on=waiting_on)
-            # An earlier process's state can list only jobs it left, which are retained as ended, so a room with none
-            # holds no listing to clear.
-            if published == content or (published is None and content == _EMPTY and pair not in ended):
-                return
-            bot = bots(agent)
-            # A room the bot left can no longer show its jobs, and refuses its writes.
-            if bot is None or bot.client is None or room_id not in bot.client.rooms:
-                return
-            try:
-                response = await bot.client.room_put_state(
-                    room_id=room_id,
-                    event_type=BACKGROUND_JOBS_EVENT_TYPE,
-                    content=content,
-                    state_key=bot.matrix_id.full_id,
-                )
-            except Exception:
-                logger.warning("Publishing background jobs state failed; retrying", room_id=room_id, exc_info=True)
-                return
-            if isinstance(response, nio.RoomPutStateResponse):
-                self._record_published(pair, content)
-                self._refused.discard(pair)
-            elif isinstance(response, nio.RoomPutStateError) and (
-                state_failure(response) is StateFailure.REFUSED
-                or (response.status_code == "M_TOO_LARGE" and response.http_status in (None, 413))
-            ):
-                self._warn_refused(agent, room_id, response.status_code or f"HTTP {response.http_status}")
-                self._record_published(pair, content)
-            else:
-                logger.warning("Background jobs state was refused; retrying", room_id=room_id, response=str(response))
-
         pending = iter(groups.items())
 
         async def publish_rooms() -> None:
             for (agent, room_id), group in pending:
-                await publish_room(agent, room_id, group)
+                pair = (agent, room_id)
+                published = self._published.get(pair)
+                listed = [] if published is None else cast("list[dict[str, object]]", published["jobs"])
+                listed_before = {str(job["job_id"]) for job in listed}
+                content = _jobs_state_content(
+                    group,
+                    awaited=awaited,
+                    listed_before=listed_before,
+                    waiting_on=waiting_on,
+                )
+                # Only rooms with retained ended jobs may have a stale listing from an earlier process.
+                if published == content or (published is None and content == _EMPTY and pair not in ended):
+                    continue
+                await self._publish_room(pair, bots(agent), content)
 
         async with asyncio.TaskGroup() as tasks:
             for _ in range(min(len(groups), _MAX_CONCURRENT_WRITES)):
                 tasks.create_task(publish_rooms())
+
+    async def _publish_room(
+        self,
+        pair: tuple[str, str],
+        bot: _PublishingBot | None,
+        content: dict[str, object],
+    ) -> None:
+        agent, room_id = pair
+        # A room the bot left can no longer show its jobs, and refuses its writes.
+        if bot is None or bot.client is None or room_id not in bot.client.rooms:
+            return
+        try:
+            response = await bot.client.room_put_state(
+                room_id=room_id,
+                event_type=BACKGROUND_JOBS_EVENT_TYPE,
+                content=content,
+                state_key=bot.matrix_id.full_id,
+            )
+        except Exception:
+            logger.warning("Publishing background jobs state failed; retrying", room_id=room_id, exc_info=True)
+            return
+        if isinstance(response, nio.RoomPutStateResponse):
+            self._record_published(pair, content)
+            self._refused.discard(pair)
+        elif isinstance(response, nio.RoomPutStateError) and (
+            state_failure(response) is StateFailure.REFUSED
+            or (response.status_code == "M_TOO_LARGE" and response.http_status in (None, 413))
+        ):
+            self._warn_refused(agent, room_id, response.status_code or f"HTTP {response.http_status}")
+            self._record_published(pair, content)
+        else:
+            logger.warning("Background jobs state was refused; retrying", room_id=room_id, response=str(response))
 
     def _record_published(self, pair: tuple[str, str], content: dict[str, object]) -> None:
         self._published[pair] = content
