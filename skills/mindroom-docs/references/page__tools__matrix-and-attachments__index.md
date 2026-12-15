@@ -115,7 +115,7 @@ The tool uses normal [tool approvals](https://docs.mindroom.chat/tool-approval/)
 - `thread_links(action="list", thread_id=None, room_id=None, room_page=0, result_page=0)` groups evidence by counterpart.
   Each entry in `links` contains `room_id`, `thread_id`, and an `evidence` list.
   Each evidence item has a `kind` (`manual`, `started`, `sent`, `fork`, or `reference`), a `direction` from the current thread (`both`, `out`, or `in`), and the exact `here_event_id` and `there_event_id` jump points.
-  Follow `next_result_page` within a batch, then pass `next_room_page` as `room_page` to scan another batch of rooms.
+  Use `next_result_page` only within the current room batch; when you pass `next_room_page` as `room_page` to start a new batch, reset `result_page` to `0` or omit it.
   Supply a counterpart to check it directly.
 - `thread_links(action="link", thread_id="$otherThread", room_id=None)` adds a two-way manual link.
   It does not add a reply or copy history.
