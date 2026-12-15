@@ -576,7 +576,12 @@ class _TaskRunner:
             ready = await self._delivery_room_ready()
             if ready and waited and await self._runnable_task() != task:
                 return "recheck"
-            if expire_unsent and (datetime.now(UTC) - when).total_seconds() > _MISSED_TASK_MAX_AGE_SECONDS:
+            # This is a room-readiness cutoff, not a new age policy for an already-ready runner.
+            if (
+                expire_unsent
+                and (waited or not ready or delay >= -_MISSED_TASK_MAX_AGE_SECONDS)
+                and (datetime.now(UTC) - when).total_seconds() > _MISSED_TASK_MAX_AGE_SECONDS
+            ):
                 return "expired"
             if ready:
                 return "ready"
