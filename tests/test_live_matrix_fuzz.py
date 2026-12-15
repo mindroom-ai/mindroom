@@ -4369,7 +4369,8 @@ class _WaveRecordingRunner(LiveFuzzRunner):
 
     waves: list[int]
 
-    async def _await_replies(self) -> None:
+    async def _await_replies(self, *, require_terminal: bool = False) -> None:
+        assert not require_terminal
         outstanding = self.oracle.outstanding()
         self.waves.append(len(outstanding))
         for event_id in outstanding:

@@ -5320,7 +5320,7 @@ class ExactReplyOracle:
         window_started = started
         deadline = started + budget.seconds
         self._last_progress_at = started
-        terminal_progress_at = started
+        last_terminal_at = started
         previous = self.outstanding(require_terminal=True) if require_terminal else {}
         extensions = 0
         complete_since: float | None = None
@@ -5331,11 +5331,9 @@ class ExactReplyOracle:
                 liveness()
             outstanding = self.outstanding(require_terminal=require_terminal)
             now = time.monotonic()
-            if require_terminal:
-                # An initial ACK or another partial edit is not a completed turn.
-                if previous.keys() - outstanding.keys():
-                    terminal_progress_at = now
-                previous = outstanding
+            # An initial ACK or another partial edit is not a completed turn.
+            last_terminal_at = now if require_terminal and previous.keys() - outstanding.keys() else last_terminal_at
+            previous = outstanding
             if not outstanding:
                 # Every expected reply is in, so the only open question is
                 # whether a duplicate follows it. That window closes on quiet.
@@ -5351,7 +5349,7 @@ class ExactReplyOracle:
                 )
                 raise AssertionError(msg)
             complete_since = None
-            progress_at = terminal_progress_at if require_terminal else self._last_progress_at
+            progress_at = last_terminal_at if require_terminal else self._last_progress_at
             silent_seconds = now - progress_at
             if silent_seconds >= budget.stall_seconds:
                 raise ExactReplyTimeoutError(
