@@ -27,8 +27,8 @@ from mindroom.history.replay import scope_visible_runs
 from mindroom.history.session_context import load_scope_session, scope_session_storage_identity
 from mindroom.history.storage import remove_history_of_redacted_events
 from mindroom.history.summary_call import SummaryBudgetExceededError
-from mindroom.history.summary_fork import has_fork_frame, warm_frame_key
 from mindroom.history.types import HistoryScope
+from mindroom.history.warm_frames import has_fork_frame, warm_frame_key
 from mindroom.llm.request_context import bind_llm_request_log_context
 from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.providers import registry as provider_registry

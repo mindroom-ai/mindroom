@@ -51,9 +51,9 @@ from mindroom.history.storage import (
     remove_history_of_redacted_events,
     set_pending_idle_compaction,
 )
-from mindroom.history.summary_fork import _clear_fork_frames, remember_fork_frame, warm_frame_key
 from mindroom.history.summary_message import compaction_summary_message
 from mindroom.history.types import HistoryScope
+from mindroom.history.warm_frames import _clear_fork_frames, remember_fork_frame, warm_frame_key
 from mindroom.hooks.context import CompactionHookContext, HookBindings
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry

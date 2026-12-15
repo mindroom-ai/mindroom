@@ -5658,6 +5658,14 @@ visibility = [
     "mindroom.history.mid_turn_compaction",
     "mindroom.history.runtime",
     "mindroom.history.summarizer",
+]
+
+[[modules]]
+path = "mindroom.history.warm_frames"
+depends_on = ["mindroom.llm"]
+visibility = [
+    "mindroom.history.mid_turn_compaction",
+    "mindroom.history.runtime",
     "mindroom.orchestration.idle_compaction_runtime",
 ]
 
@@ -5990,6 +5998,7 @@ depends_on = [
     "mindroom.history.summarizer",
     "mindroom.history.summary_call",
     "mindroom.history.summary_fork",
+    "mindroom.history.warm_frames",
     "mindroom.history.types",
     "mindroom.failure_text",
     "mindroom.background_tasks",
@@ -6215,7 +6224,7 @@ depends_on = [
     "mindroom.history.replay",
     "mindroom.history.session_context",
     "mindroom.history.storage",
-    "mindroom.history.summary_fork",
+    "mindroom.history.warm_frames",
     "mindroom.history.types",
     "mindroom.llm",
     "mindroom.logging_config",
@@ -17738,6 +17747,7 @@ depends_on = [
     "mindroom.history.storage",
     "mindroom.history.summarizer",
     "mindroom.history.summary_fork",
+    "mindroom.history.warm_frames",
     "mindroom.history.summary_message",
     "mindroom.history.types",
     "mindroom.llm",

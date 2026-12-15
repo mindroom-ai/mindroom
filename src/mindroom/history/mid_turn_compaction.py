@@ -39,7 +39,7 @@ from mindroom.history.request_size import request_sizer
 from mindroom.history.runtime import compaction_failure_reason, run_scope_compaction_with_lifecycle, try_tier1_prune
 from mindroom.history.storage import new_scope_session, read_fold_basis, read_scope_state
 from mindroom.history.summarizer import load_summarizer, summarize_runs
-from mindroom.history.summary_fork import SummaryFork, holds_fold_basis, remember_fork_frame, warm_frame_key
+from mindroom.history.summary_fork import SummaryFork, holds_fold_basis
 from mindroom.history.summary_message import (
     compaction_summary_message,
     compaction_summary_text,
@@ -54,6 +54,7 @@ from mindroom.history.tool_pruning import (
     select_mid_turn_tier1_prune_ids,
 )
 from mindroom.history.types import owner_scope
+from mindroom.history.warm_frames import remember_fork_frame, warm_frame_key
 from mindroom.hooks.types import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE
 from mindroom.llm.messages import (
     is_consumable_runtime_event,
