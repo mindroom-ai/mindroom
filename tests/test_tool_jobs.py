@@ -387,6 +387,77 @@ async def test_quiescence_fences_control_but_retains_receipts_and_storage(tmp_pa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_writing", [False, True], ids=["shutdown", "overlapping-cancel"])
+async def test_quiescence_joins_job_cancellation_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    cancel_writing: bool,
+) -> None:
+    """Neither quiesce nor a pending cancellation write can cancel a job again during its cleanup."""
+    runtime = await tool_job_runtime(tmp_path)
+    started: asyncio.Future[asyncio.Task[None]] = asyncio.get_running_loop().create_future()
+    cleanup_started, release_cleanup, cleaned_up = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    writing, release_write = asyncio.Event(), asyncio.Event()
+
+    async def blocked_save(job: dict[str, object], _payload: object) -> None:
+        if job["status"] == "cancel_requested":
+            writing.set()
+            await release_write.wait()
+
+    async def operation() -> BackgroundOutcome:
+        task = asyncio.current_task()
+        assert task is not None
+        started.set_result(task)
+        try:
+            return await asyncio.Future()
+        finally:
+            cleanup_started.set()
+            await release_cleanup.wait()
+            cleaned_up.set()
+
+    intercept_job_saves(monkeypatch, before=blocked_save)
+    try:
+        job = await start_job(
+            runtime,
+            "cleanup",
+            tool_name="tool",
+            depth=0,
+            adapter={},
+            owner=job_owner(),
+            operation=operation,
+        )
+        execution = await asyncio.wait_for(started, JOB_TEST_TIMEOUT)
+        cancelling = asyncio.create_task(runtime.request_cancel(job.job_id)) if cancel_writing else None
+        try:
+            if cancelling is not None:
+                await asyncio.wait_for(writing.wait(), JOB_TEST_TIMEOUT)
+            runtime.begin_shutdown()
+            await asyncio.wait_for(cleanup_started.wait(), JOB_TEST_TIMEOUT)
+        finally:
+            release_write.set()
+            if cancelling is not None:
+                await cancelling
+
+        runtime.changed.clear()
+        quiesce = asyncio.create_task(runtime.quiesce())
+        try:
+            await asyncio.wait_for(runtime.changed.wait(), JOB_TEST_TIMEOUT)
+            # Quiesce signalled the fence; let its scheduled shutdown task reach the join.
+            await asyncio.sleep(0)
+            assert not quiesce.done()
+        finally:
+            release_cleanup.set()
+            await quiesce
+
+        assert (execution.cancelling(), cleaned_up.is_set()) == (1, True)
+        assert (await saved_jobs(tmp_path))[job.job_id].status == ("cancelled" if cancel_writing else "interrupted")
+    finally:
+        release_cleanup.set()
+        await runtime.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_shutdown_fences_an_admission_publishing_its_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """An accepted job whose admission resumes during shutdown is interrupted without running its operation."""
     runtime = await tool_job_runtime(tmp_path)

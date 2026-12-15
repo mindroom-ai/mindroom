@@ -2439,9 +2439,11 @@ class ToolJobRuntime:
 
     @staticmethod
     def _cancel_execution(entry: _Entry) -> None:
+        # Shutdown may already have cancelled the task while the request was being saved.
+        already_cancelled = entry.control.cancelled
         entry.control.cancel()
-        if entry.task is not None and not entry.task.done():
-            entry.task.cancel()
+        if not already_cancelled and (task := entry.task) is not None and not task.done() and not task.cancelling():
+            task.cancel()
 
     def _cancel_drain(self, entry: _Entry) -> asyncio.Task[BackgroundJob]:
         if entry.drain is None:
@@ -2703,6 +2705,7 @@ class ToolJobRuntime:
     def _cancel_active_entries(self) -> list[asyncio.Task[Any]]:
         tasks: list[asyncio.Task[Any]] = []
         for entry in self._entries.values():
+            already_cancelled = entry.control.cancelled
             if entry.job.status not in TERMINAL_STATUSES:
                 # A cancellation requested before shutdown remains a cancellation.
                 entry.control.cancel(shutdown=entry.job.status != "cancel_requested")
@@ -2710,7 +2713,8 @@ class ToolJobRuntime:
                 # The cancellation request already cancelled execution; its drain settles it.
                 tasks.append(entry.drain)
             elif entry.task is not None and not entry.task.done():
-                entry.task.cancel()
+                if not already_cancelled and not entry.task.cancelling():
+                    entry.task.cancel()
                 tasks.append(entry.task)
         return tasks
 

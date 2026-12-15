@@ -6314,6 +6314,43 @@ async def test_worker_shutdown_starts_after_owner_fencing_and_before_runtime_dra
     assert steps[: steps.index("fleet")] == before_fleet_stops
 
 
+@pytest.mark.asyncio
+async def test_tool_job_coordinator_quiescence_joins_worker_cleanup(tmp_path: Path) -> None:
+    """Quiesce joins the worker without interrupting cleanup already started by begin_shutdown."""
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=Config())
+    coordinator = orchestrator._tool_job_runtime
+    started, cleaning, release_cleanup = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    cleaned_up = False
+
+    async def worker() -> None:
+        nonlocal cleaned_up
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release_cleanup.wait()
+            cleaned_up = True
+
+    task = coordinator._task = asyncio.create_task(worker())
+    try:
+        await asyncio.wait_for(started.wait(), SETTLE_TIMEOUT_SECONDS)
+        coordinator.begin_shutdown()
+        await asyncio.wait_for(cleaning.wait(), SETTLE_TIMEOUT_SECONDS)
+        quiesce = asyncio.create_task(coordinator.quiesce())
+        try:
+            await asyncio.sleep(0)
+            assert not quiesce.done()
+        finally:
+            release_cleanup.set()
+            await quiesce
+
+        assert (task.cancelling(), cleaned_up) == (1, True)
+    finally:
+        release_cleanup.set()
+        await coordinator.quiesce()
+
+
 @pytest.fixture
 def blocked_docker_worker(
     tmp_path: Path,

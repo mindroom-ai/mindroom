@@ -643,7 +643,7 @@ class ToolJobRuntimeCoordinator:
 
     def begin_shutdown(self) -> None:
         """Cancel the worker and its executions now; quiesce still joins both."""
-        if self._task is not None and not self._task.done():
+        if self._task is not None and not self._task.done() and not self._task.cancelling():
             self._task.cancel()
         if self._runtime is not None:
             self._runtime.begin_shutdown()
@@ -652,7 +652,8 @@ class ToolJobRuntimeCoordinator:
         """Stop the worker and execution while live response owners finish their receipts."""
         task, self._task = self._task, None
         if task is not None:
-            task.cancel()
+            if not task.done() and not task.cancelling():
+                task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         if (runtime := self._runtime) is not None:
             await runtime.quiesce()
