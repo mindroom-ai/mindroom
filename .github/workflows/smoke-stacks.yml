@@ -6,6 +6,7 @@ on:
   pull_request:
     branches: [main]
     paths:
+      - ".dockerignore"
       - ".github/workflows/smoke-stacks.yml"
       - "cluster/k8s/**"
       - "docs/deployment/**"
