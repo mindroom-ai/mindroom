@@ -249,7 +249,7 @@ def _serve_sliding_membership(session: DurableSync, room_id: str, pos: str, memb
         {
             "pos": pos,
             "rooms": {room_id: {"initial": True, "membership": membership, "required_state": [own_member]}},
-        }
+        },
     ).encode()
 
     async def request(_method: str, path: str, _body: str | None = None, **_kwargs: object) -> bytes:
