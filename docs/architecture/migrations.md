@@ -48,8 +48,9 @@ Router-owned work uses the same retention check to elect an heir.
 Without an eligible heir, the source stays pending for another validated room restore.
 Remove this nomination, delegated admission and `scheduling/legacy_upgrade.py` with the converter, not the joined-room restore.
 Until then, schedule lists, thread workflow and todo-poke suppression read both event types in one snapshot.
-They keep a trusted unresolved source visible as pending without making it executable or writable; a matching verified slot, even if settled, hides the old source.
-At retirement, remove the read-only `include_unresolved_legacy` projection and drop the old event type from ordinary observational filters.
+They keep a trusted unresolved source visible as pending without making it executable or editable; a matching verified slot, even if settled, hides the old source.
+Cancellation can publish a terminal slot for a valid unresolved source without electing an heir or writing to the old key.
+At retirement, remove the cancellation-only legacy fallback and the read-only `include_unresolved_legacy` projection, and drop the old event type from ordinary observational filters.
 Opt-in settled history is independent of that cutoff.
 
 ## Dependency-owned migrations

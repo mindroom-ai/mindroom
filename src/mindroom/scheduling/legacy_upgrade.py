@@ -22,6 +22,7 @@ from mindroom.scheduling.tasks import (
     SCHEDULE_STATE_PROBE_TIMEOUT_SECONDS,
     decode_legacy_pending,
     decode_slot_event,
+    migrated_slot_content,
     put_schedule_state,
     read_schedule_event,
     schedule_state_address_lock,
@@ -193,14 +194,7 @@ async def _publish_legacy_slot(
             if not source_current:
                 return None
             owner = await _slot_owner(task, room, runtime)
-            revision = task.revision
-            content = {
-                **payload,
-                "task_id": slot_id,
-                "legacy_id": old_id,
-                "owner": owner,
-                "revision": revision if revision and revision.strip() else candidate["event_id"],
-            }
+            content = migrated_slot_content(task, payload, slot_id, candidate["event_id"], owner)
             try:
                 with single_attempt_transport(retry_rate_limits=True):
                     await _write(client, room, destination, content, authors, runtime)

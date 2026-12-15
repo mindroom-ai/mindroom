@@ -23,11 +23,6 @@ from mindroom.approval import manager as approval_manager
 from mindroom.entity_resolution import entity_identity_registry, persisted_bot_user_ids
 from mindroom.failure_text import failure_text
 from mindroom.logging_config import bound_log_context, get_logger
-from mindroom.matrix.client_delivery import (
-    MatrixDeliveryFailure,
-    MatrixDeliveryFailureKind,
-    resolve_room_encryption_outcome,
-)
 from mindroom.matrix_content_keys import SCHEDULED_SLOT_EVENT_TYPE, SCHEDULED_TASK_EVENT_TYPES
 from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.message_target import MessageTarget
@@ -549,10 +544,6 @@ class _TaskRunner:
                         return True
                 elif not sliding:
                     return True  # Keep Classic's existing absent-room HTTP delivery path.
-                else:
-                    match await resolve_room_encryption_outcome(client, self.room_id, operation="scheduled_trigger"):
-                        case False | MatrixDeliveryFailure(kind=MatrixDeliveryFailureKind.ENCRYPTION_GUARD):
-                            return True  # Plaintext bypass or a definitive delivery error, not a sync wait.
                 if sliding:
                     await bot.ensure_sliding_room_subscription(self.room_id)
             except (TimeoutError, ClientError, nio.LocalProtocolError):

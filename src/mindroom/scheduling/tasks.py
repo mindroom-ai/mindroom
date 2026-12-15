@@ -94,6 +94,7 @@ __all__ = [
     "get_scheduled_task",
     "get_scheduled_tasks_for_room",
     "list_scheduled_tasks",
+    "migrated_slot_content",
     "pending_schedule_thread_ids_from_state",
     "persist_scheduled_task_state",
     "put_schedule_state",
@@ -838,24 +839,47 @@ def decode_legacy_pending(
     return (task, payload) if task is not None else None
 
 
+def migrated_slot_content(
+    task: ScheduledTaskRecord,
+    payload: dict[str, object],
+    slot_id: str,
+    event_id: object,
+    owner: str | None,
+) -> dict[str, object]:
+    """Build the canonical slot payload for a verified pending legacy source."""
+    return {
+        **payload,
+        "task_id": slot_id,
+        "legacy_id": task.task_id,
+        "owner": owner,
+        "revision": task.revision if task.revision and task.revision.strip() else event_id,
+    }
+
+
 async def _read_scheduled_task_state(
     client: nio.AsyncClient,
     room_id: str,
     task_id: str,
     runtime_paths: RuntimePaths,
     *,
-    report_pending_upgrade: bool = False,
+    legacy_mode: Literal["ignore", "report", "cancel"] = "ignore",
 ) -> tuple[ScheduledTaskRecord, dict[str, object]] | None:
     slot_id = slot_id_for_handle(room_id, task_id)
     event = await read_schedule_event(client, room_id, schedule_address(slot_id))
     authors = persisted_bot_user_ids(runtime_paths)
     record = decode_slot_event(room_id, event, authors) if event is not None else None
     if record is None:
-        if report_pending_upgrade and slot_id != task_id:
+        if legacy_mode != "ignore" and slot_id != task_id:
             legacy = await read_schedule_event(client, room_id, (SCHEDULED_TASK_EVENT_TYPE, task_id))
             if (candidate := _pending_legacy_candidate(room_id, legacy, authors)) is not None:
-                if candidate[2] is None:
+                _, payload, task = candidate
+                if task is None:
                     raise ScheduledTaskInvalidLegacyError(task_id)
+                if legacy_mode == "cancel" and event is None and legacy is not None:
+                    if not isinstance(legacy.get("event_id"), str):
+                        raise ScheduledTaskInvalidLegacyError(task_id)
+                    content = migrated_slot_content(task, payload, slot_id, legacy["event_id"], task.owner_id)
+                    return replace(task, task_id=slot_id, legacy_id=task_id), content
                 raise ScheduledTaskUpgradePendingError(task_id)
         return None
     if record.task_id != slot_id or task_id not in (record.task_id, record.legacy_id):
@@ -932,7 +956,7 @@ async def require_scheduled_task(
     """Read the task to edit, distinguishing a missing handle from a pending upgrade."""
     slot_id = slot_id_for_handle(room_id, task_id)
     async with scheduled_task_state_lock(client, room_id, slot_id):
-        stored = await _read_scheduled_task_state(client, room_id, task_id, runtime_paths, report_pending_upgrade=True)
+        stored = await _read_scheduled_task_state(client, room_id, task_id, runtime_paths, legacy_mode="report")
     if stored is None:
         raise ScheduledTaskNotFoundError(task_id)
     return stored[0]
@@ -1712,7 +1736,7 @@ async def cancel_scheduled_task(
     """
     slot_id = slot_id_for_handle(room_id, task_id)
     async with scheduled_task_state_lock(client, room_id, slot_id):
-        stored = await _read_scheduled_task_state(client, room_id, task_id, runtime_paths, report_pending_upgrade=True)
+        stored = await _read_scheduled_task_state(client, room_id, task_id, runtime_paths, legacy_mode="cancel")
         if stored is None:
             raise ScheduledTaskNotFoundError(task_id)
         record, content = stored
@@ -1769,7 +1793,7 @@ async def cancel_all_scheduled_tasks(
                     room_id,
                     task_id,
                     runtime_paths,
-                    report_pending_upgrade=True,
+                    legacy_mode="cancel",
                 )
                 if current is None or current[0].status != "pending":
                     continue

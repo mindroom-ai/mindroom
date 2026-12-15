@@ -21,6 +21,9 @@ Serialize competing restores with normal mutations.
 Publish the slot before retiring the source: clearing first risks losing a schedule or hiding it when new-type writes are refused.
 Never write to a destination unless it is provably missing.
 After an interrupted move, a matching trusted generation wins over the source, including edits, cancellations and completion.
+An explicit cancellation of a usable unresolved source can publish a cancelled slot when the exact destination is absent, under the same slot lock.
+It preserves the original owner and execution identity, withdraws any bound approval, and writes no pending state or legacy state.
+The cancelled slot masks the source immediately, and a later restore retires the source without starting a runner.
 A different occupant is not free space.
 Never reconstruct pending work over it.
 Publication uses the Matrix client’s configured retries for explicit rate-limit refusals.
@@ -37,12 +40,18 @@ Normal slot restore, including slots with a legacy ID, admits only the restoring
 Rooms outside the configured join pass recover in one serial batch per bot, off the setup path, and only if cleanup positively keeps them from the existing inventory. Reported joins use the same recovery path with their exact journal epoch. A stale or missing membership journal entry is not proof of retention: a successful leave can precede journal admission.
 While the exact legacy source is still current, the bridge can admit the verified slot for a different live owner that is joined and positively retained; otherwise it leaves the slot pending for its owner.
 If the source was retired after the owner's join snapshot, the owner can still recover the matching slot through the normal admission rule.
-A due schedule waits for the sending owner's required room state before approval, hooks, or delivery, on both Classic and Sliding Sync. Only Sliding Sync requests a subscription for missing state. Verified plaintext can still use the uncached delivery path. A selected cron occurrence stays due during that wait unless the pending task changes.
+A due schedule waits for the sending owner's required room state before approval, hooks, or delivery.
+Sliding Sync requests a subscription for missing state and waits for the sender's initial room state even in a plaintext room, so the trigger is not classified as initial history by the sender.
+Classic keeps its existing uncached delivery path.
+A selected cron occurrence stays due during the wait unless the pending task changes.
 Room-state writes prefer the cached steward. Without one, only the exact calling client's running bot may write, subject to Matrix permissions.
 
 Only slots are runnable. The remaining old event during an interrupted handoff must not become a second editable or executable task. Failure to read or write one candidate must not suppress independent jobs. Report blocked upgrades and retry on room recovery. A bot restoring before its writer is ready must not permanently strand a job that another restoring bot can upgrade. Never wait for first sync inside a callback needed to complete first sync. Legacy conversion stays off the join path; process shutdown cancels and joins detached room reads, their settlement work, and legacy source tasks before stopping the approval runtime or the bots.
 
-During the bridge, lists, thread workflow facts and todo-poke suppression use the same single room snapshot of both event types as before the upgrade. A usable trusted source with no verified matching slot is visible as read-only pending work, not as a second runnable task. A matching slot wins even when edited or settled and the source could not be cleared; ordinary lists need only parse settlements that could mask a pending source. When retiring the bridge, remove the `include_unresolved_legacy` projection and return these observational reads to slot-only filters (apart from opt-in history).
+During the bridge, lists, thread workflow facts and todo-poke suppression use the same single room snapshot of both event types as before the upgrade.
+A usable trusted source with no verified matching slot is visible as pending work, not as a second runnable or editable task.
+A matching slot wins even when edited or settled and the source could not be cleared; ordinary lists need only parse settlements that could mask a pending source.
+When retiring the bridge, remove the cancellation-only legacy fallback and the `include_unresolved_legacy` projection, and return observational reads to slot-only filters (apart from opt-in history).
 
 Keep the old-state converter isolated beside scheduling. After deployments have booted the bridge, check for unresolved pending sources and old writers before retiring it. A local storage version alone cannot certify remote rooms. Read-only historical display is independent of this cutoff. Do not roll back to a scheduler that treats a partially moved pair as two live schedules.
 

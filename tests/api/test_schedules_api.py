@@ -22,17 +22,22 @@ from httpx import Response
 
 from mindroom.api import config_lifecycle, main, schedules
 from mindroom.api.schedules import _task_response, _task_response_sort_key
+from mindroom.config.agent import RoomConfig
 from mindroom.config.main import Config
+from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.matrix.state import update_matrix_state
-from mindroom.matrix_content_keys import SCHEDULED_TASK_EVENT_TYPES
+from mindroom.matrix_content_keys import SCHEDULED_TASK_EVENT_TYPE, SCHEDULED_TASK_EVENT_TYPES
 from mindroom.scheduling.runtime import ScheduledTaskRuntime
 from mindroom.scheduling.slots import migrated_slot_id
-from mindroom.scheduling.tasks import CronSchedule, ScheduledTaskRecord, ScheduledWorkflow
-from tests.runtime_fakes import bind_test_embedded_runtime
+from mindroom.scheduling.tasks import SCHEDULE_CANCELLED_REASON, CronSchedule, ScheduledTaskRecord, ScheduledWorkflow
+from tests.api.conftest import make_api_app, publish_api_config
+from tests.runtime_fakes import bind_test_embedded_runtime, ready_runtime
 from tests.runtime_fixture_helpers import make_matrix_client_mock, test_runtime_paths
 from tests.scheduling_helpers import (
     SCHEDULE_WRITER_ID,
+    SharedRoom,
     mixed_schedule_observation_events,
+    persist_schedule_writer,
     schedule_runtime_paths,
     scheduled_task_runtime,
     scheduled_task_state_event,
@@ -775,6 +780,43 @@ def test_cancel_schedule_success(test_client: TestClient) -> None:
     assert response.json()["success"] is True
     assert cancel_mock.await_args.kwargs["task_id"] == "s1_abc1234500000000_14f8f4bb8c0e79a0"
     assert cancel_mock.await_args.kwargs["room_id"] == "test_room"
+
+
+def test_dashboard_cancels_unconverted_router_schedule_without_a_responder(tmp_path: Path) -> None:
+    """Removing the last responder does not take away Dashboard cancellation."""
+    paths = test_runtime_paths(tmp_path)
+    config = Config(rooms={"test_room": RoomConfig()})
+    api_app = make_api_app(paths)
+    api_app.include_router(schedules.router)
+    publish_api_config(api_app, config)
+    persist_schedule_writer(paths)
+    room = SharedRoom({SCHEDULE_WRITER_ID: 100}, room_id="!test_room:localhost")
+    client = room.client(SCHEDULE_WRITER_ID)
+    router = scheduling_bot(client, agent_name=ROUTER_AGENT_NAME)
+    old_id = "old-task"
+    source = SCHEDULED_TASK_EVENT_TYPE, old_id
+    workflow = _task(old_id, execute_at=datetime(2026, 2, 10, 9, 0, tzinfo=UTC)).workflow
+    workflow = workflow.model_copy(update={"room_id": room.room_id, "pre_approved_call": True})
+    payload = {"workflow": workflow.model_dump_json()}
+    room._put(*source, payload, SCHEDULE_WRITER_ID)
+
+    runtime = ready_runtime(config, paths)
+    runtime.fleet.add(ROUTER_AGENT_NAME, router)
+    main.bind_embedded_runtime(api_app, runtime.embedded_runtime())
+    try:
+        with patch("mindroom.scheduling.tasks.withdraw_scheduled_call", new_callable=AsyncMock) as withdraw:
+            response = TestClient(api_app).delete(f"/api/schedules/{old_id}", params={"room_id": room.room_id})
+    finally:
+        asyncio.run(runtime._workflow_runtime.close_store())
+
+    assert response.status_code == 200, response.json()
+    assert response.json()["success"] is True
+    withdraw.assert_awaited_once_with(old_id, reason=SCHEDULE_CANCELLED_REASON)
+    slot = room.task(migrated_slot_id(room.room_id, old_id))["content"]
+    assert (slot["status"], slot["owner"], slot["legacy_id"]) == ("cancelled", SCHEDULE_WRITER_ID, old_id)
+    assert slot["revision"] == room.events[source]["event_id"]
+    assert room.events[source]["content"] == payload
+    client.room_put_state.assert_awaited_once()
 
 
 @pytest.mark.parametrize(

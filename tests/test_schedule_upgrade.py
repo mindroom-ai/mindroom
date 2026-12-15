@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime, timedelta
-from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal
 from unittest.mock import AsyncMock, Mock, patch
@@ -522,36 +521,58 @@ async def test_one_shot_obeys_the_existing_age_limit_while_waiting_for_room_stat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bulk", [False, True])
-@pytest.mark.parametrize("malformed", [False, True])
-async def test_cancellation_reports_a_pending_legacy_upgrade(
+@pytest.mark.parametrize(
+    ("blocked", "error"),
+    [
+        ("malformed source", "invalid .*repair"),
+        ("forged source", "not found"),
+        ("malformed slot", "upgrade"),
+        ("foreign slot", "upgrade"),
+        ("reused slot", "not found"),
+        ("refused", "moderator rights"),
+    ],
+)
+async def test_legacy_cancellation_leaves_blocked_state_untouched(
     sole_owner: _SoleOwner,
-    bulk: bool,
-    malformed: bool,
+    blocked: str,
+    error: str,
 ) -> None:
-    """Before publication, report pending work or the need to repair it, never mutate the source."""
+    """An old handle can neither overwrite occupied state nor bypass trust or Matrix write power."""
     room, _, client, runtime = sole_owner
-    paths = runtime.runtime_paths
-    payload = {"workflow": "invalid JSON" if malformed else make_workflow(due=False).model_dump_json()}
+    payload = {"workflow": make_workflow(due=False).model_dump_json()}
     source = SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID
-    room._put(*source, payload, client.user_id)
+    slot = migrated_slot_id(ROOM_ID, LEGACY_TASK_ID)
+    if blocked == "malformed source":
+        payload["workflow"] = "invalid JSON"
+    room._put(*source, payload, "@other:localhost" if blocked == "forged source" else client.user_id)
+    if blocked.endswith(" slot"):
+        generation = new_slot_task_id(reuse=slot) if blocked == "reused slot" else slot
+        content = slot_content(generation, {**payload, "status": "pending"}, owner=client.user_id)
+        if blocked != "reused slot":
+            content["legacy_id"] = LEGACY_TASK_ID
+        author = "@other:localhost" if blocked == "foreign slot" else client.user_id
+        room._put(*schedule_address(slot), {} if blocked == "malformed slot" else content, author)
+    if blocked == "refused":
+        room.events["m.room.power_levels", ""]["content"]["events"] = {SCHEDULED_SLOT_EVENT_TYPE: 101}
 
-    cancel = cancel_all_scheduled_tasks if bulk else partial(cancel_scheduled_task, task_id=LEGACY_TASK_ID)
-    with pytest.raises(SchedulingError, match="invalid .*repair" if malformed else "upgrade"):
-        await cancel(client, ROOM_ID, runtime_paths=paths, task_runtime=runtime)
-    assert room.events[source]["content"] == payload
-    client.room_put_state.assert_not_awaited()
+    before = dict(room.events)
+    with pytest.raises(SchedulingError, match=error):
+        await cancel_scheduled_task(client, ROOM_ID, LEGACY_TASK_ID, runtime.runtime_paths, runtime)
+    assert room.events == before
+    assert client.room_put_state.await_count == (1 if blocked == "refused" else 0)
 
 
 @pytest.mark.asyncio
 async def test_cancel_all_reports_partial_success_with_a_blocked_upgrade(sole_owner: _SoleOwner) -> None:
-    """Cancel native work, report only trusted unresolved work, and never write to legacy state."""
-    room, _, client, runtime = sole_owner
+    """Settle native and usable old handles, report blocked ones, then retire the legacy source without a runner."""
+    room, bot, client, runtime = sole_owner
     paths = runtime.runtime_paths
     workflow = make_workflow(due=False)
     await save_task(runtime, client, workflow)
     payload = {"workflow": workflow.model_dump_json()}
     room._put(SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID, payload, client.user_id)
+    room._put(SCHEDULED_TASK_EVENT_TYPE, "blocked", payload, client.user_id)
+    room._put(*schedule_address(migrated_slot_id(ROOM_ID, "blocked")), {}, "@other:localhost")
     invalid = {"workflow": "invalid JSON", "status": "pending"}
     room._put(SCHEDULED_TASK_EVENT_TYPE, "malformed", invalid, client.user_id)
     room._put(SCHEDULED_TASK_EVENT_TYPE, "forged", invalid, "@unmanaged:localhost")
@@ -569,7 +590,7 @@ async def test_cancel_all_reports_partial_success_with_a_blocked_upgrade(sole_ow
     result = await cancel_all_scheduled_tasks(client, ROOM_ID, paths)
 
     assert result == (
-        "✅ Cancelled 1 scheduled task(s)\n⚠️ 1 legacy task(s) not cancelled: schedule upgrade pending. Try again later."
+        "✅ Cancelled 2 scheduled task(s)\n⚠️ 1 legacy task(s) not cancelled: schedule upgrade pending. Try again later."
         "\n⚠️ 1 legacy task(s) not cancelled: invalid legacy source; repair required."
     )
     assert room.task()["content"]["status"] == "cancelled"
@@ -577,6 +598,14 @@ async def test_cancel_all_reports_partial_success_with_a_blocked_upgrade(sole_ow
     assert room.events[SCHEDULED_TASK_EVENT_TYPE, "malformed"]["content"] == invalid
     assert room.task(slot)["content"]["status"] == "completed"
     client.room_get_state.assert_awaited_once_with(ROOM_ID)
+    assert [c.kwargs["event_type"] for c in client.room_put_state.await_args_list] == [SCHEDULED_SLOT_EVENT_TYPE] * 3
+    assert [task.task_id for task in await get_scheduled_tasks_for_room(client, ROOM_ID, paths)] == ["blocked"]
+    assert await restore_schedules(runtime, bot, ROOM_ID) == 0
+    assert not runtime._runners
+    assert room.events[SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID]["content"] == {}
+    recovered = await get_scheduled_task(client, ROOM_ID, LEGACY_TASK_ID, paths)
+    assert recovered is not None
+    assert (recovered.status, recovered.execution_id) == ("cancelled", LEGACY_TASK_ID)
 
 
 @pytest.mark.asyncio
@@ -829,6 +858,7 @@ async def test_early_owner_restore_can_finish_through_a_stewards_later_join(tmp_
         ("sliding", True, True, False),
         ("sliding", True, False, True),
         ("classic", False, False, True),
+        ("classic", False, False, False),
     ],
 )
 async def test_upgraded_schedule_waits_for_its_sending_owners_room_state(  # noqa: C901, PLR0915
@@ -838,7 +868,7 @@ async def test_upgraded_schedule_waits_for_its_sending_owners_room_state(  # noq
     recurring: bool,
     partial_cache: bool,
 ) -> None:
-    """The steward's cached state cannot send for the actual owner; proven plaintext still bypasses the cache."""
+    """The sender must have its own baseline in Sliding; Classic still permits an uncached send."""
     config, paths, ids = config_and_ids(tmp_path, "general", "helper")
     config.matrix_sync = MatrixSyncConfig(mode=mode)
     config.scheduler_catch_up_grace_seconds = 0
@@ -853,7 +883,7 @@ async def test_upgraded_schedule_waits_for_its_sending_owners_room_state(  # noq
     owner = scheduling_bot(client, agent_name="general")
     steward = scheduling_bot(steward_client, agent_name="helper")
     owner.retains_joined_room.return_value = True
-    # On the plaintext cache-miss path no other bot can steward either publication or completion.
+    # In an uncached plaintext room no other bot can steward either publication or completion.
     bots = {"general": owner, "helper": steward} if encrypted or partial_cache else {"general": owner}
     restoring = steward if "helper" in bots else owner
     runtime = fleet_runtime(paths, config, bots)
@@ -879,13 +909,15 @@ async def test_upgraded_schedule_waits_for_its_sending_owners_room_state(  # noq
             grace_seconds=0,
         )
     room._put(SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID, {"workflow": workflow.model_dump_json()}, ids["general"])
-    activity, subscribed, settled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    activity, subscribed, waiting_for_baseline, settled = (asyncio.Event() for _ in range(4))
     baseline = False
 
     async def awaiting_room_state(room_id: str) -> bool:
         assert room_id == ROOM_ID
         if mode == "classic":
             activity.set()
+        if not baseline:
+            waiting_for_baseline.set()
         return not baseline
 
     async def subscribe(room_id: str) -> None:
@@ -910,7 +942,7 @@ async def test_upgraded_schedule_waits_for_its_sending_owners_room_state(  # noq
         cached = client.rooms.get(room_id)
         if not cache_bypass and (cached is None or not baseline):
             return None  # nio cannot send before the cached room has its state.
-        assert cache_bypass is (not encrypted and not partial_cache)
+        assert cache_bypass is (mode == "classic" and not partial_cache)
         return nio.RoomSendResponse("$delivered", room_id)
 
     async def checkpoint(occurrence: RecurringOccurrence, cron: str, now: datetime, *, cron_timezone: str) -> None:
@@ -944,22 +976,25 @@ async def test_upgraded_schedule_waits_for_its_sending_owners_room_state(  # noq
             assert await restore_schedules(runtime, restoring, ROOM_ID) == 1
             slot = migrated_slot_id(ROOM_ID, LEGACY_TASK_ID)
             async with asyncio.timeout(4):
-                if encrypted or partial_cache:
-                    await activity.wait()
+                if mode == "sliding" or partial_cache:
+                    await asyncio.wait_for(activity.wait(), timeout=2)
+                    arm.assert_not_awaited()
+                    wire.assert_not_awaited()
                     if mode == "sliding":
                         owner.ensure_sliding_room_subscription.assert_awaited()
                     else:
                         owner.awaiting_room_state.assert_awaited()
                     assert room.task(slot)["content"]["status"] == "pending"
-                    arm.assert_not_awaited()
                     trigger.assert_not_awaited()
-                    wire.assert_not_awaited()
                     advance.assert_not_awaited()
                     if mode == "sliding":
                         await subscribed.wait()
-                    baseline = True
                     client.rooms[ROOM_ID] = nio.MatrixRoom(ROOM_ID, client.user_id, encrypted=encrypted)
-                if not encrypted:
+                    await waiting_for_baseline.wait()
+                    arm.assert_not_awaited()
+                    wire.assert_not_awaited()
+                    baseline = True
+                if mode == "classic":
                     owner.ensure_sliding_room_subscription.assert_not_awaited()
                 if recurring:
                     await settled.wait()
@@ -986,7 +1021,6 @@ async def test_first_successful_schedule_readiness_probe_observes_an_edit(
     room, bot, client, runtime = sole_owner
     config, paths = runtime.config_provider(), runtime.runtime_paths
     config.matrix_sync = MatrixSyncConfig(mode="sliding")
-    client.rooms.clear()
     due = datetime.now(UTC).replace(second=0, microsecond=0)
     clock = Mock(wraps=datetime)
     clock.now.return_value = due
@@ -1009,7 +1043,8 @@ async def test_first_successful_schedule_readiness_probe_observes_an_edit(
     await save_task(runtime, client, workflow)
     probe_started, release, reread = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
-    async def plaintext(*_args: object, **_kwargs: object) -> bool:
+    async def awaiting_room_state(room_id: str) -> bool:
+        assert room_id == ROOM_ID
         probe_started.set()
         await release.wait()
         return False
@@ -1025,9 +1060,9 @@ async def test_first_successful_schedule_readiness_probe_observes_an_edit(
     edited = workflow.model_copy(
         update={"message": "Edited", "execute_at": None if recurring else due + timedelta(hours=1)},
     )
+    bot.awaiting_room_state.side_effect = awaiting_room_state
     with (
         patch.object(scheduling_runtime, "datetime", clock),
-        patch.object(scheduling_runtime, "resolve_room_encryption_outcome", side_effect=plaintext),
         patch.object(scheduling_runtime, "_get_pending_task_record", side_effect=observe_read),
         patch.object(scheduling_executor, "execute_scheduled_workflow", delivered_workflow()) as execute,
     ):

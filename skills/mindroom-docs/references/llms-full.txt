@@ -5769,7 +5769,8 @@ Upgrade Chat to a version that reads both schedule event types first, and do not
 MindRoom automatically moves pending schedules to reusable slots when it restores their rooms, including rooms it joins later; existing task IDs still work for edits and cancellations.
 If a room grants write power separately for `com.mindroom.scheduled.task`, keep that permission for the upgrade and grant it for `com.mindroom.scheduled.slot` too.
 If MindRoom logs a blocked schedule upgrade, check the room permissions and restart after correcting them.
-An unresolved schedule still appears as pending and suppresses todo auto-pokes for its thread, but it cannot run, be edited, or be cancelled until a slot is verified.
+An unresolved schedule still appears as pending and suppresses todo auto-pokes for its thread, but it cannot run or be edited until a slot is verified.
+You can still cancel a valid unresolved schedule before it moves if its destination slot is empty and MindRoom can write there, even if no responder is available to run it.
 
 The dashboard API's `GET /api/schedules?include_cancelled=true` includes completed, cancelled, and failed schedules still available to the room's MindRoom steward in Matrix state or timeline history.
 Retention, redaction, and room history visibility can remove older results; MindRoom keeps no separate archive.
@@ -5781,6 +5782,7 @@ The agent or team that saved a schedule runs it: it posts the trigger when the s
 A schedule that the router ran in an earlier release moves to the first mentioned agent or team that is joined, expected to stay in the room, and allowed to post its trigger.
 If it mentions no eligible responder, it goes to the eligible agent or team with the lowest Matrix ID.
 It stays pending while no such agent or team is available.
+With Sliding Sync, the sender waits for its own initial room state before posting a due trigger, even in an unencrypted room.
 For other pending schedules, the upgrade keeps the stored owner.
 If the owner is still configured but no longer expected to stay in that room, the schedule waits for the owner to restore the room again.
 Every agent restores the schedules it runs in a room when it joins that room, at startup, when it accepts an invitation, or when it joins a [room listed under one of its rooms](https://docs.mindroom.chat/rooms/#rooms-under-a-room), and its own pending configuration previews when `/config` is enabled.
