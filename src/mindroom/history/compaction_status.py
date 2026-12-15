@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from mindroom.history.types import MID_TURN_COMPACTION_QUEUED_TEXT, HistoryScope
+from mindroom.history.unread_tool_results import tool_results_handoff
 from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.llm.messages import COMPACTION_STATUS_KEY, is_compaction_status_message, stable_serialize
 from mindroom.llm.runs import TeamRunRecord
@@ -21,10 +22,12 @@ __all__ = [
     "reconcile_orphaned_compaction_results",
     "report_compaction_status",
     "settle_compaction_at_loop_end",
+    "take_paused_handoff_marker",
 ]
 
 # An owner has one coalesced request in its scope, even if no direct tool result names it.
 _PAUSED_COMPACTION_KEY = "mindroom_pending_compaction"
+_PAUSED_HANDOFF_KEY = "mindroom_paused_after_tool_results_handoff"
 _PAUSE_SKIP = "Mid-turn compaction skipped: the run paused before compaction could run."
 _END_SKIP = "Mid-turn compaction skipped: the run ended before compaction could run."
 _INTERRUPTED_SKIP = "Mid-turn compaction skipped: the run was interrupted before compaction could finish."
@@ -138,6 +141,11 @@ def reconcile_orphaned_compaction_results(
         _append_status(messages, record, trailing, _PAUSE_SKIP, strict=strict)
 
 
+def take_paused_handoff_marker(record: AnyRunRecord) -> bool:
+    """Consume the marker that a paused request's transient prefix cannot be restored."""
+    return (record.metadata or {}).pop(_PAUSED_HANDOFF_KEY, False) is True
+
+
 def settle_compaction_at_loop_end(
     messages: list[Message],
     record: AnyRunRecord,
@@ -147,7 +155,9 @@ def settle_compaction_at_loop_end(
     interrupted: bool,
     results_unsent: bool,
 ) -> None:
-    """Remember a pending fold on a pause, or settle work the owner won't request again."""
+    """Remember a pending fold and lost prefix on a pause, or settle work the owner won't request again."""
+    if paused and tool_results_handoff(messages, consumed=True) is not None:
+        record.metadata = {**(record.metadata or {}), _PAUSED_HANDOFF_KEY: True}
     team = isinstance(record, TeamRunRecord)
     scope = run.history_scope
     if scope is not None and scope.kind == "team" and not team:

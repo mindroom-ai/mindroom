@@ -29,7 +29,11 @@ from mindroom.history.compaction import (
     projected_messages_transcript,
     scope_usage_recorder,
 )
-from mindroom.history.compaction_status import reconcile_orphaned_compaction_results, report_compaction_status
+from mindroom.history.compaction_status import (
+    reconcile_orphaned_compaction_results,
+    report_compaction_status,
+    take_paused_handoff_marker,
+)
 from mindroom.history.context_gauge import ContextMeterTelemetry, context_gauge, should_size_meter
 from mindroom.history.conversation_text import is_own_thread_message
 from mindroom.history.message_content import has_in_turn_fallback
@@ -165,7 +169,7 @@ class _MidTurnCompaction:
         return _Policy(
             inputs=inputs,
             config=config,
-            reloaded=config is not self.config,
+            allow_fork=config is self.config,
             sizer=self._sizer,
         )
 
@@ -409,7 +413,7 @@ class _Policy:
 
     inputs: HistoryPreparationInputs
     config: Config
-    reloaded: bool
+    allow_fork: bool
     # How the requests of the run's loop are sized.
     sizer: RequestSizer
 
@@ -482,6 +486,12 @@ async def _maybe_emit_meter_without_full_size(
         compaction.maybe_emit_gauge(state, request, size, limit=limit)
 
 
+def _has_protected_prefix(model: ModelProvider, request: ModelRequest) -> bool:
+    """Keep the exact prefix when this route checks thinking signatures or a fallback might do so."""
+    strict = model.capabilities.strict_thinking_prefix
+    return (strict is not None and strict(request)) or has_in_turn_fallback(request.messages)
+
+
 async def _admit_dispatch(
     compaction: _MidTurnCompaction,
     state: LoopState,
@@ -496,11 +506,9 @@ async def _admit_dispatch(
     if size.tokens <= limit:
         return request
     # A strict prefix needs a full fold to replace the signed exchange. Admission cannot commit a fold.
-    strict_prefix = capabilities.strict_thinking_prefix
-    if (
-        (packet := tool_results_handoff(request.messages, consumed=True)) is not None
-        and not has_in_turn_fallback(request.messages)
-        and (strict_prefix is None or not strict_prefix(request))
+    if (packet := tool_results_handoff(request.messages, consumed=True)) is not None and not _has_protected_prefix(
+        compaction.model,
+        request,
     ):
         request = replace(request, messages=tuple(without_handoff(request.messages, packet)))
         size = await asyncio.to_thread(compaction._sizer.size, request)
@@ -534,11 +542,16 @@ async def _prepare_request(  # noqa: C901, PLR0912, PLR0915 - fold lifecycle and
 
     messages = state.messages
     live_request = state.request()
+    repair_prefix = take_paused_handoff_marker(state.record) and _has_protected_prefix(compaction.model, live_request)
+    if repair_prefix and policy is not None:
+        # Neither the lead nor its summary fork can replay the old signed exchange without the packet.
+        policy = replace(policy, allow_fork=False)
     scope_fold = compaction.scope_fold
-    if scope_fold is not None:
+    if scope_fold is not None and not repair_prefix:
         store, session = scope_fold
         remember_fork_frame(warm_frame_key(store.identity_key, owner_scope(session), session.session_id), live_request)
     requested = request is not None
+    must_fold = requested or repair_prefix
 
     def take_request() -> MidTurnCompactionRequest | None:
         return requests.pop(compaction.scope, None) if requests is not None else None
@@ -547,11 +560,11 @@ async def _prepare_request(  # noqa: C901, PLR0912, PLR0915 - fold lifecycle and
     meter_without_size = True
     meter = None
     automatic = plan.automatic_compaction and plan.limit_tokens is not None
-    if policy is not None and (requested or (automatic and compaction.stopped_config is not policy.config)):
+    if policy is not None and (must_fold or (automatic and compaction.stopped_config is not policy.config)):
         meter_without_size = requested
         fold = None
         try:
-            trigger = None if requested else _mid_turn_trigger(policy, live_request)
+            trigger = None if must_fold else _mid_turn_trigger(policy, live_request)
             request_size = await _size_request_before_fold(compaction, policy, state, live_request, trigger=trigger)
             if trigger is not None and request_size.tokens <= trigger:
                 meter = request_size, trigger
@@ -625,6 +638,9 @@ async def _prepare_request(  # noqa: C901, PLR0912, PLR0915 - fold lifecycle and
         )
     elif meter_without_size:
         await _maybe_emit_meter_without_full_size(compaction, state, limit=plan.limit_tokens)
+    if repair_prefix:
+        msg = "Cannot resume the signed tool exchange without compacting its missing handoff prefix."
+        raise SummaryBudgetExceededError(msg)
     # Check the request after reporting and any remaining preparation. Keep checking a stopped run even after
     # evicting a consumed packet: the next tool result can exceed the hard limit without triggering another fold.
     if plan.fit_limit_tokens is not None and (
@@ -791,7 +807,7 @@ def _watch_fork_send(live_request: ModelRequest, request: MidTurnCompactionReque
 def _mid_turn_fork(policy: _Policy, live_request: ModelRequest, *, prompt_kept: bool) -> SummaryFork | None:
     plan = policy.inputs.execution_plan
     # A warm fork would send on the turn-start provider, even if the live model has the same identity.
-    if policy.reloaded or plan.compaction_context_window is None:
+    if not policy.allow_fork or plan.compaction_context_window is None:
         return None
     return SummaryFork(
         sizer=policy.sizer,
@@ -988,7 +1004,7 @@ async def _select_scope_fold_fork(
     run_id: str,
 ) -> SummaryFork | None:
     """Return the warm summary fork when the live history still matches ``basis``, else log the fallback."""
-    if policy.reloaded:
+    if not policy.allow_fork:
         return None
     basis_matches = await asyncio.to_thread(
         holds_fold_basis,

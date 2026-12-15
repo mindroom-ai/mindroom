@@ -41,6 +41,8 @@ from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.loop_hooks import HookTurn, agent_loop_hooks
 from mindroom.media_inputs import MediaInputs
 from mindroom.providers import registry
+from mindroom.providers.anthropic.wire import format_claude_messages
+from mindroom.providers.claude_wire_blocks import CLAUDE_BLOCKS_KEY
 from mindroom.response_turn import CompletedApprovalRun, ResponsePausedForApproval
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -67,6 +69,7 @@ from tests.history_helpers import (
     log_of,
     seeded_storage,
     summary_rows_of,
+    unread_tool_results_data,
 )
 from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 from tests.scripted_agent_helpers import registered_toolkit
@@ -166,6 +169,22 @@ class _PausingLoop(ToolLoopModel):
         message = super().respond(number, request)
         if number == 5 and message.tool_calls:
             message.tool_calls[0]["function"]["name"] = "approve_me"
+        return message
+
+
+class _SignedPausingLoop(_PausingLoop):
+    """Sign the response that sees the handoff and waits for an approval."""
+
+    def respond(self, number: int, request: ModelRequest) -> Message:
+        message = super().respond(number, request)
+        if number == 5:
+            [call] = message.tool_calls or ()
+            message.provider_data = {
+                CLAUDE_BLOCKS_KEY: [
+                    {"type": "thinking", "thinking": "Review the sample.", "signature": "signed-paused-prefix"},
+                    {"type": "tool_use", "id": call["id"], "name": "approve_me", "input": {}},
+                ],
+            }
         return message
 
 
@@ -712,6 +731,49 @@ async def test_approval_resume_after_mid_turn_compaction(
     assert not any(message.ephemeral for message in resumed.messages)
     paused_contents = [str(message.content) for message in paused_request.messages if not message.ephemeral]
     assert [str(message.content) for message in resumed.messages][: len(paused_contents)] == paused_contents
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("resume_probe")
+@pytest.mark.parametrize("scoped", [False, True], ids=["run-local-pause", "scoped-pause"])
+async def test_signed_approval_after_a_handoff_resumes_with_a_fresh_fold(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    summary_calls: SummaryCalls,
+    *,
+    scoped: bool,
+) -> None:
+    """A restored approval may not pair its signature with a prefix missing the model-only packet."""
+    model = _SignedPausingLoop(tool_rounds=6)
+    model.capabilities = replace(model.capabilities, strict_thinking_prefix=lambda _request: True)
+    agent = _resumable(tmp_path, monkeypatch, model, replays_history=scoped)
+
+    paused = await _pause(agent)
+    before = len(model.requests)
+    [unread] = unread_tool_results_data(model.requests[-1].messages)["results"]
+    assert unread["tool_name"] == "probe"
+    session = agent.store.load_session("session-1")
+    assert session is not None
+    stored = next(run for run in session.runs if run.run_id == paused.run_id)
+    assert isinstance(stored, RunRecord)
+    assert all(not message.ephemeral for message in stored.messages)
+    [signed] = [message for message in stored.messages if CLAUDE_BLOCKS_KEY in (message.provider_data or {})]
+    [call] = signed.tool_calls or ()
+    result = await _resume(agent, stored)
+
+    assert result.status is RunStatus.completed
+    first = model.requests[before]
+    wire = format_claude_messages(
+        first.messages,
+        append_trailing_user_message=True,
+        earlier_thinking=False,
+        provider="Bedrock Claude",
+    )
+    assert "signed-paused-prefix" not in str(wire.messages)
+    [approval] = unread_tool_results_data(first.messages)["results"]
+    assert approval["tool_call_id"] == call["id"]
+    assert approval["content"] == "approved"
+    assert any("approve_me" in xml for xml in summary_calls.inputs)
 
 
 @pytest.mark.asyncio

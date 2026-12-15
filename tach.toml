@@ -5479,7 +5479,7 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.history.compaction_status"
-depends_on = ["mindroom.history.types", "mindroom.hooks.enrichment", "mindroom.llm"]
+depends_on = ["mindroom.history.types", "mindroom.history.unread_tool_results", "mindroom.hooks.enrichment", "mindroom.llm"]
 visibility = ["mindroom.loop_hooks", "mindroom.history.mid_turn_compaction"]
 
 [[modules]]
@@ -5528,7 +5528,7 @@ visibility = [
 [[modules]]
 path = "mindroom.history.unread_tool_results"
 depends_on = ["mindroom.history.tool_pruning", "mindroom.hooks.enrichment", "mindroom.llm"]
-visibility = ["mindroom.history.mid_turn_compaction"]
+visibility = ["mindroom.history.compaction_status", "mindroom.history.mid_turn_compaction"]
 
 [[modules]]
 path = "mindroom.history.request_messages"

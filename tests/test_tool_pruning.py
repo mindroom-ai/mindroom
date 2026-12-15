@@ -46,6 +46,7 @@ from mindroom.shell.output import (
     ShellOutputBuffer,
     format_auto_background_message,
     format_shell_completion,
+    format_shell_success,
     format_shell_timeout,
 )
 from mindroom.tool_system.output_files import (
@@ -228,9 +229,9 @@ async def test_cli_outcome_keeps_the_path_from_the_live_response_receipt(
         await owner.close()
 
 
-def _overflow_handoff_record(result: Message) -> dict[str, object]:
+def _overflow_handoff_record(result: Message, *, lookup: bool = True) -> dict[str, object]:
     """Run the projection with room for recovery data but not the original tool payload."""
-    unread = UnreadToolResults(((1, result),), (), lookup=lambda: True, keep_verbatim=frozenset())
+    unread = UnreadToolResults(((1, result),), (), lookup=lambda: lookup, keep_verbatim=frozenset())
 
     def size(messages: list[Message]) -> tuple[list[Message], int]:
         return messages, sum(len(message.get_content_string()) for message in messages)
@@ -819,6 +820,39 @@ def test_capture_rejection_is_not_a_recovery_reference(serializer: Callable[[obj
         "status": "original_not_captured",
         "appended_notice": "A sample job finished.",
     }
+
+
+@pytest.mark.parametrize("saved", [True, False], ids=["saved", "rejected"])
+@pytest.mark.parametrize("tail_stdout", [False, True], ids=["stderr-only", "both-streams"])
+def test_tailed_shell_receipt_remains_recoverable(saved: bool, tail_stdout: bool) -> None:
+    """A complete stdout receipt follows the shell's notices for whichever streams were tailed."""
+    envelope = (
+        {"status": "saved_to_file", "path": "outputs/sample.txt", "bytes": 8192, "preview": "sample " * 700}
+        if saved
+        else {"status": "error", "error": "capture rejected: " + "sample " * 700}
+    )
+    stdout, stderr = ShellOutputBuffer(), ShellOutputBuffer()
+    if tail_stdout:
+        stdout.append("older output\n")
+    stdout.append(json.dumps({"outcome": {"mindroom_tool_output": envelope}}) + "\n")
+    stderr.append("first\nsecond\nthird\n")
+    text = "[worker: sampler, started]\n" + format_shell_success(stdout, stderr, tail=1)
+    recovered = _overflow_handoff_record(_result("shell", text))
+    assert recovered["status"] == ("saved_to_file" if saved else "original_not_captured")
+    assert recovered.get("path") == ("outputs/sample.txt" if saved else None)
+    assert "reader" not in recovered
+    assert "shell_timed_out" not in recovered
+
+
+def test_oversized_inline_result_keeps_the_jobs_notice_without_lookup() -> None:
+    """The runtime already delivered this notice; the compact packet must not silently drop it."""
+    notice = "Subagent needs the missing sample report."
+    result = _result("plain", "sample output " * 1_000 + f"\n\n{notice}")
+    result.appended_tool_notice = notice
+    recovered = _overflow_handoff_record(result, lookup=False)
+    assert recovered["status"] == "unavailable"
+    assert recovered["appended_notice"] == notice
+    assert "reader" not in recovered
 
 
 def test_multiline_shell_stderr_is_not_an_appended_job_notice() -> None:

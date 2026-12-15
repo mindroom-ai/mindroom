@@ -95,6 +95,8 @@ class UnreadToolResults:
                     receipt = {"status": "unavailable"}
                     if lookup and is_inline_prunable_tool_output(message, folded=True):
                         receipt = {"status": "available", "reader": "read_tool_output"}
+                if message.appended_tool_notice:
+                    receipt["appended_notice"] = message.appended_tool_notice
                 yield {**record, **receipt}
                 continue
             yield {**record, "content": message.content}

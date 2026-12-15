@@ -50,6 +50,23 @@ _SHELL_RECEIPT_WRAPPER = re.compile(
     r"(?:Exit code (?P<code>-?[1-9][0-9]{0,9})|"
     r"Stopped after [0-9]+(?:\.[0-9]+)?(?:e[+-][0-9]+)?s\.(?: No output file was saved\.)?)\nOutput:\n",
 )
+
+
+def _shell_omission_notice(stream: str) -> re.Pattern[str]:
+    """Match the leading line emitted by ShellOutputBuffer.render_parts, not arbitrary output."""
+    noun = stream or "output"
+    line_kind = f"{stream} lines" if stream else "lines"
+    tail = rf"Showing the last [0-9]+ of [0-9]+ {line_kind}"
+    return re.compile(
+        rf"\A\[(?:{tail}\. Pass a larger tail, or narrow the command\."
+        rf"|(?:{noun.capitalize()}|{tail}; {noun}) truncated to the last "
+        r"(?:[0-9]+ bytes(?: and [0-9]+ lines)?|[0-9]+ lines)\. Redirect command output to a file for complete results\.)\]\n",
+    )
+
+
+_STDOUT_OMISSION = _shell_omission_notice("")
+_STDERR_OMISSION = _shell_omission_notice("stderr")
+
 # LEGACY_COMPAT: Plain-text shell spill receipts (introduced in v2026.11.716).
 # Legacy format: a generated spill name in the leading shell receipt line, after optional worker/status headers.
 # Last legacy release: v2026.11.734; unified spills use the canonical saved_to_file envelope instead.
@@ -208,7 +225,10 @@ def tool_output_recovery_receipt(text: str, *, appended_notice: str | None = Non
         notice = appended_notice
     text = re.sub(rf"\A{_WORKER_HEADER}", "", text, count=1)
     shell = _SHELL_RECEIPT_WRAPPER.match(text)
-    body = text[shell.end() :] if shell is not None else text
+    body = _STDOUT_OMISSION.sub("", text[shell.end() :] if shell is not None else text, count=1)
+    if shell is None:
+        # Successful completions place the stderr notice before stdout, after any stdout notice.
+        body = _STDERR_OMISSION.sub("", body, count=1)
     envelope, notice = _receipt_stdout(body, notice)
     if envelope is None:
         return None
