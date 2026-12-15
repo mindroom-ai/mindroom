@@ -34,6 +34,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "PrimaryWorkerManagerLease",
+    "begin_primary_worker_manager_shutdown",
     "bind_worker_launch_config_source",
     "configured_primary_worker_manager_identity",
     "current_worker_launch_config",
@@ -518,6 +519,17 @@ def _lease_primary_worker_manager(
     return PrimaryWorkerManagerLease(entry)
 
 
+def begin_primary_worker_manager_shutdown() -> None:
+    """Wake pending worker starts without waiting for their leases to drain."""
+    with _PRIMARY_WORKER_MANAGER_CONDITION:
+        entries = (*_RETIRED_PRIMARY_WORKER_MANAGER_ENTRIES, _PRIMARY_WORKER_MANAGER_ENTRY)
+        managers = [entry.manager for entry in entries if entry is not None]
+    for manager in managers:
+        begin_shutdown = getattr(manager, "begin_shutdown", None)
+        if callable(begin_shutdown):
+            begin_shutdown()
+
+
 def shutdown_primary_worker_manager(
     *,
     timeout_seconds: float = _DEFAULT_PRIMARY_WORKER_SHUTDOWN_TIMEOUT_SECONDS,
@@ -533,17 +545,17 @@ def shutdown_primary_worker_manager(
     with _PRIMARY_WORKER_MANAGER_CONDITION:
         _PRIMARY_WORKER_MANAGER_EPOCH += 1
         _PRIMARY_WORKER_MANAGER_ACCEPTING_BUILDS = False
+        if _PRIMARY_WORKER_MANAGER_ENTRY is not None:
+            _PRIMARY_WORKER_MANAGER_ENTRY.shutdown_requested = True
         _PRIMARY_WORKER_MANAGER_CONDITION.notify_all()
 
+    begin_primary_worker_manager_shutdown()
     while True:
         with _PRIMARY_WORKER_MANAGER_CONDITION:
             active_entry = _PRIMARY_WORKER_MANAGER_ENTRY
             if active_entry is not None:
                 _RETIRED_PRIMARY_WORKER_MANAGER_ENTRIES.append(active_entry)
                 _PRIMARY_WORKER_MANAGER_ENTRY = None
-
-            for entry in _RETIRED_PRIMARY_WORKER_MANAGER_ENTRIES:
-                entry.shutdown_requested = True
 
             managers_to_shutdown = _drain_retired_entries_locked()
             if not managers_to_shutdown:

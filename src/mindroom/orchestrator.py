@@ -131,6 +131,7 @@ from mindroom.tool_system.skills import clear_skill_cache, default_skill_roots, 
 from mindroom.tool_system.tool_calls import aclose_tool_call_logs
 from mindroom.turn_restrictions import DENY_ALL
 from mindroom.workers.runtime import (
+    begin_primary_worker_manager_shutdown,
     bind_worker_launch_config_source,
     lease_configured_primary_worker_manager,
     reset_primary_worker_manager,
@@ -2014,6 +2015,7 @@ class _MultiAgentOrchestrator:
         self.config_reload.begin_shutdown()
         self.workflow_engine.begin_shutdown()
         self.agent_cli_registry.begin_shutdown()
+        begin_primary_worker_manager_shutdown()
 
     async def stop(self) -> None:  # noqa: C901, PLR0912, PLR0915 - one ordered shutdown sequence
         """Stop all agent bots."""
@@ -2055,8 +2057,11 @@ class _MultiAgentOrchestrator:
             await run_shutdown_step("tool_job_execution", self._tool_job_runtime.quiesce())
         except Exception:
             logger.exception("Background tool job runtime shutdown failed")
-        else:
-            await run_shutdown_step("workflow_store", self._workflow_runtime.close_store())
+        finally:
+            try:
+                await run_shutdown_step("workflow_store", self._workflow_runtime.close_store())
+            except Exception:
+                logger.exception("Workflow store shutdown failed")
         await run_shutdown_step("approval_runtime", shutdown_approval_runtime())
         await run_shutdown_step("config_reload", self.config_reload.cancel())
         owner = self._mcp_catalog_change_task_owner

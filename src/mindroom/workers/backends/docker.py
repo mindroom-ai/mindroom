@@ -614,6 +614,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
         config.validate_runtime_security(self._runtime_paths)
         self._client, self._docker_errors = _load_docker_client_and_errors(runtime_paths=self._runtime_paths)
         self._worker_locks = WorkerLocks()
+        self._shutdown_event = threading.Event()
         self._network_lock = threading.Lock()
         self._metadata_lock = threading.Lock()
         self._ready_workers: dict[str, _ReadyWorkerCacheEntry] = {}
@@ -633,8 +634,13 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
         self._workers_root.mkdir(parents=True, exist_ok=True)
         _migrate_worker_metadata(self._workers_root, prefix=self.config.name_prefix)
 
+    def begin_shutdown(self) -> None:
+        """Wake in-flight readiness waits before draining leases or worker locks."""
+        self._shutdown_event.set()
+
     def shutdown(self) -> None:
         """Remove backend-owned containers, then their network, before discarding this Docker manager."""
+        self.begin_shutdown()
         with self._ready_workers_lock:
             self._ready_workers.clear()
         failures: list[str] = []
@@ -674,7 +680,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
             metadata.lifecycle = mark_worker_idle(metadata.lifecycle)
             self._save_metadata(paths, metadata)
 
-    def ensure_worker(
+    def ensure_worker(  # noqa: PLR0915 - one locked startup and failure cleanup sequence
         self,
         spec: WorkerSpec,
         *,
@@ -682,10 +688,12 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
         progress_sink: ProgressSink | None = None,
     ) -> WorkerHandle:
         """Resolve or start the worker container for one worker key, from the launch applied once its lock is held."""
+        self._check_not_shutting_down()
         _require_unsandboxed_docker_spec(spec)
         timestamp = time.time() if now is None else now
         # A caller waiting behind another's start of this worker is sent that start's progress.
         with self._progress.subscribed(spec.worker_key, progress_sink), self._worker_locks.for_key(spec.worker_key):
+            self._check_not_shutting_down()
             launch = self._current_launch()
             paths = self._worker_paths(spec.worker_key)
             cached_handle = self._reuse_cached_ready_worker(spec, launch, now=timestamp, paths=paths)
@@ -1330,6 +1338,11 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
             msg = f"Failed to refresh Docker worker state: {exc}"
             raise WorkerBackendError(msg) from exc
 
+    def _check_not_shutting_down(self) -> None:
+        if self._shutdown_event.is_set():
+            msg = "Docker worker backend is shutting down."
+            raise WorkerBackendError(msg)
+
     def _wait_for_ready(
         self,
         container: _DockerContainer,
@@ -1345,6 +1358,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
         deadline = time.time() + self.config.ready_timeout_seconds
         with _open_health_http_client(timeout=min(5.0, self.config.ready_timeout_seconds)) as client:
             while True:
+                self._check_not_shutting_down()
                 self._reload_container(container)
                 if not self._container_is_running(container):
                     msg = "Docker worker stopped before it became ready." + self._container_logs_excerpt(container)
@@ -1364,6 +1378,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
                         raise _WorkerImageIncompatibleError(mismatch)
                     return
 
+                self._check_not_shutting_down()
                 if time.time() >= deadline:
                     msg = (
                         f"Docker worker did not become ready within {self.config.ready_timeout_seconds:.0f}s."
@@ -1372,7 +1387,8 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
                     raise WorkerStartTimeoutError(msg)
                 if on_poll_tick is not None:
                     on_poll_tick()
-                time.sleep(_READY_POLL_INTERVAL_SECONDS)
+                if self._shutdown_event.wait(_READY_POLL_INTERVAL_SECONDS):
+                    self._check_not_shutting_down()
 
     def _record_failure_locked(
         self,

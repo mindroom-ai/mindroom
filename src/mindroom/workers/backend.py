@@ -57,7 +57,7 @@ def filter_and_sort_worker_handles(handles: list[WorkerHandle], include_idle: bo
     return sorted(filtered_handles, key=lambda handle: handle.last_used_at, reverse=True)
 
 
-class WorkerBackendDefaults(Protocol):
+class _NamedWorkerBackendDefaults(Protocol):
     """Shared defaults for backends without named workers."""
 
     # Deployment-wide limit across all agents and requesters; zero disables named workers.
@@ -72,6 +72,13 @@ class WorkerBackendDefaults(Protocol):
         return frozenset()
 
 
+class WorkerBackendDefaults(_NamedWorkerBackendDefaults):
+    """Defaults for backend implementations, including hooks outside the structural contract."""
+
+    def begin_shutdown(self) -> None:
+        """Signal in-flight startup waits to stop cleanly during process shutdown."""
+
+
 @runtime_checkable
 class RetiringWorkerBackend(Protocol):
     """Backend supporting exact worker retirement."""
@@ -82,7 +89,7 @@ class RetiringWorkerBackend(Protocol):
         """Destructively retire one exact worker and its backend-owned state."""
 
 
-class WorkerBackend(WorkerBackendDefaults, Protocol):
+class WorkerBackend(_NamedWorkerBackendDefaults, Protocol):
     """Backend contract for realizing persistent workers."""
 
     backend_name: str

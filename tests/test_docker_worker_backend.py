@@ -64,6 +64,7 @@ from mindroom.tool_system.worker_routing import (
     worker_root_path,
 )
 from mindroom.workers import progress as progress_module
+from mindroom.workers import runtime as workers_runtime_module
 from mindroom.workers.backend import WorkerBackendError, WorkerStartTimeoutError
 from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
 from mindroom.workers.backends import docker as docker_backend_module
@@ -89,7 +90,13 @@ from mindroom.workers.backends.docker_projection import (
 from mindroom.workers.backends.legacy_state_root_mounts import _remove_docker_workers_mounting_state_roots
 from mindroom.workers.backends.local import local_worker_state_paths_for_root
 from mindroom.workers.compatibility import WorkerProtocolMismatch
-from mindroom.workers.models import WorkerLaunchConfig, WorkerReadyProgress, WorkerSpec, WorkerSshEndpoint
+from mindroom.workers.models import (
+    ConfiguredWorkerBackend,
+    WorkerLaunchConfig,
+    WorkerReadyProgress,
+    WorkerSpec,
+    WorkerSshEndpoint,
+)
 from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION
 from mindroom.workers.runtime import _build_worker_launch_config, configured_primary_worker_manager_identity
 from mindroom.workspaces import resolve_agent_workspace_from_scope, validate_local_copy_source_dir
@@ -101,6 +108,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from pydantic import BaseModel
+
+    from mindroom.workers.models import WorkerHandle
 
 _TEST_AUTH_TOKEN = "test-token"  # noqa: S105
 _ROTATED_AUTH_TOKEN = "rotated-token"  # noqa: S105
@@ -4835,6 +4844,62 @@ def test_docker_backend_uses_distinct_container_names_for_different_storage_root
     assert first_client.containers.run_calls[0]["network"] != second_client.containers.run_calls[0]["network"]
 
 
+@pytest.mark.parametrize("shutdown_path", ["backend", "primary-manager", "early-signal"])
+def test_shutdown_interrupts_docker_worker_readiness(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    shutdown_path: str,
+) -> None:
+    """Wake a cold worker's readiness wait, release its real lease, and remove its container exactly once."""
+    backend, fake_client, _sync_calls = _backend(monkeypatch, tmp_path, ready_timeout_seconds=60.0)
+    _use_real_wait_for_ready(monkeypatch, backend)
+    polling, allow_ready = threading.Event(), threading.Event()
+    ready = httpx.Response(200, json={"status": "ok", "worker_protocol": WORKER_PROTOCOL_VERSION})
+    _install_health(monkeypatch, lambda _url: ready if allow_ready.is_set() else httpx.Response(503))
+    monkeypatch.setattr(docker_backend_module, "_READY_POLL_INTERVAL_SECONDS", 4.0)
+    monkeypatch.setattr(
+        backend._progress,
+        "start_reporter",
+        lambda _spec: SimpleNamespace(on_poll_tick=polling.set, finish=lambda _error: None),
+    )
+    spec = _spec(backend, _TEST_UNSCOPED_WORKER_KEY)
+    configured = ConfiguredWorkerBackend(signature=("docker",), cleanup_signature=("docker",), build=lambda _: backend)
+
+    def start_with_lease() -> WorkerHandle:
+        with workers_runtime_module._lease_primary_worker_manager(backend._runtime_paths, configured) as manager:
+            return manager.ensure_worker(spec)
+
+    workers_runtime_module.reset_primary_worker_manager()
+    try:
+        shutdown = (
+            backend.shutdown if shutdown_path == "backend" else workers_runtime_module.shutdown_primary_worker_manager
+        )
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            startup = executor.submit(start_with_lease)
+            try:
+                assert polling.wait(timeout=5.0)
+                if shutdown_path == "early-signal":
+                    workers_runtime_module.begin_primary_worker_manager_shutdown()
+                else:
+                    stopping = executor.submit(shutdown)
+                with pytest.raises(WorkerBackendError, match=r"^Docker worker backend is shutting down\.$"):
+                    startup.result(timeout=2.0)
+                if shutdown_path == "early-signal":
+                    stopping = executor.submit(shutdown)
+                stopping.result(timeout=2.0)
+            finally:
+                # Even a broken implementation must let the executor join instead of waiting the full ready timeout.
+                allow_ready.set()
+        [container] = fake_client.containers.created_containers
+        assert (container.stopped, container.removed) == (1, 1)
+        [handle] = backend.list_workers()
+        assert handle.status == "idle"
+        with pytest.raises(WorkerBackendError, match="Docker worker backend is shutting down"):
+            backend.ensure_worker(spec)
+    finally:
+        workers_runtime_module.reset_primary_worker_manager()
+
+
 def test_docker_backend_shutdown_removes_running_containers_and_keeps_idle_metadata(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -7200,7 +7265,7 @@ def test_docker_backend_ready_cache_invalidates_on_lifecycle_transitions_and_cre
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Failure, idle cleanup, retirement, shutdown, and warm credential errors invalidate the cache; stale failures do not."""
+    """Failure, idle cleanup, retirement, and warm credential errors invalidate the cache; stale failures do not."""
     backend, fake_client, _sync_calls = _backend(monkeypatch, tmp_path, idle_timeout_seconds=60.0)
     spec = _spec(backend, _TEST_UNSCOPED_WORKER_KEY)
     first = backend.ensure_worker(spec, now=10.0)
@@ -7234,13 +7299,6 @@ def test_docker_backend_ready_cache_invalidates_on_lifecycle_transitions_and_cre
     assert after_retire.startup_count == 1
     assert len(fake_client.containers.get_calls) >= 1
 
-    # shutdown invalidates cache.
-    backend.shutdown()
-    fake_client.containers.get_calls.clear()
-    after_shutdown = backend.ensure_worker(spec, now=93.0)
-    assert after_shutdown.startup_count == 2
-    assert len(fake_client.containers.get_calls) >= 1
-
     # Credential mirroring failure on cache hit invalidates cache, records failure, and forces restart next ensure.
     original_sync = sync_shared_credentials_to_worker
     failing = True
@@ -7262,7 +7320,7 @@ def test_docker_backend_ready_cache_invalidates_on_lifecycle_transitions_and_cre
     fake_client.containers.get_calls.clear()
     recovered = backend.ensure_worker(spec, now=95.0)
     assert recovered.status == "ready"
-    assert recovered.startup_count == 3
+    assert recovered.startup_count == after_retire.startup_count + 1
     assert len(fake_client.containers.get_calls) >= 1
 
 
