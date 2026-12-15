@@ -114,7 +114,7 @@ def _send(handler: BaseHTTPRequestHandler, status: int, body: bytes, *, headers:
 def _send_receipt(handler: BaseHTTPRequestHandler, body: bytes, state: str, **details: object) -> None:
     request = json.loads(body)
     digest = digest_arguments(request["arguments"], structured_shell=request.get("structured_shell", False))
-    receipt = {**request, "arguments_digest": digest, "state": state, **details}
+    receipt = {"toolkit_name": "", **request, "arguments_digest": digest, "state": state, **details}
     _send(handler, 202 if state == "pending" else 200, json.dumps(receipt).encode())
 
 
@@ -175,7 +175,7 @@ def test_background_exact_function_validates_the_original_request_on_post_and_ge
         if stage is None and len(seen) == 1:
             _send(handler, 503, b"{}")
             return
-        details: dict[str, object] = {"toolkit_name": "", "result": 8}
+        details: dict[str, object] = {"result": 8}
         if stage == handler.command:
             details.update(mismatch)
         state = "pending" if handler.command == "POST" else "completed"
@@ -206,9 +206,7 @@ def test_background_tool_ignores_cached_keyword_but_accepts_it_in_payload_mappin
     """An inherited inline token does not change background's established cache-keyword handling."""
 
     def respond(handler: BaseHTTPRequestHandler) -> None:
-        body = seen[-1][-1]
-        owner = json.loads(body).get("toolkit_name", "")
-        _send_receipt(handler, body, "completed", toolkit_name=owner, result={"exit_code": 0, "output": "ok"})
+        _send_receipt(handler, seen[-1][-1], "completed", result={"exit_code": 0, "output": "ok"})
 
     with _serve(respond) as (url, seen):
         _configure(monkeypatch, tmp_path, gateway_url=url)

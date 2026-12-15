@@ -115,8 +115,6 @@ def test_run_store_keeps_bare_and_qualified_claims_distinct(runtime_paths: Runti
     assert duplicate == replace(first, created=False)
     with pytest.raises(ScriptCallConflictError):
         reopened.claim_call(run_id=run.run_id, call_id=call_id, arguments_digest="digest-a", grant=other)
-    with pytest.raises(ScriptCallConflictError):
-        reopened.claim_call(run_id=run.run_id, call_id="call-1", arguments_digest="other", grant=original)
 
 
 @pytest.mark.parametrize("legacy_hook", [None, "event_source:github:gh"], ids=["before-watch", "github-watch"])

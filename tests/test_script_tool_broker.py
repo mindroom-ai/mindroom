@@ -385,11 +385,18 @@ def _broker(
     return broker, token
 
 
-def _request(*, call_id: str = "call-1", b: int = 2, run_id: str = "run-1") -> ScriptToolCallRequest:
+def _request(
+    *,
+    call_id: str = "call-1",
+    b: int = 2,
+    run_id: str = "run-1",
+    bare: bool = False,
+    function: str = "calculate",
+) -> ScriptToolCallRequest:
     return ScriptToolCallRequest(
         run_id=run_id,
         call_id=call_id,
-        grant=ScriptToolGrant("calculator", "calculate"),
+        grant=ScriptToolGrant("" if bare else "calculator", function),
         arguments={"action": "add", "a": 1, "b": b},
     )
 
@@ -1127,9 +1134,7 @@ async def test_approved_call_rechecks_durable_authority_before_tool_body(
 async def test_orphaned_pending_receipt_settles_exact_approval(tmp_path: Path, bare: bool) -> None:
     """Restart orphan detection closes the approval paired with its indeterminate receipt."""
     broker, token = _broker(tmp_path, events=[])
-    request = _request(call_id="orphaned-approval")
-    if bare:
-        request = replace(request, grant=ScriptToolGrant("", request.grant.function_name))
+    request = _request(call_id="orphaned-approval", bare=bare)
     _claim_unowned(broker, request)
 
     receipt = await broker.get_authenticated(
@@ -1352,6 +1357,7 @@ async def test_script_broker_offloads_blocking_sync_toolkit_connect(
     ],
     ids=["connect-with-text", "connect-without-text", "connect-rejects", "call-with-text", "call-without-text"],
 )
+@pytest.mark.parametrize("bare", [False, True], ids=["qualified", "bare"])
 async def test_script_broker_reports_why_a_call_failed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1360,6 +1366,7 @@ async def test_script_broker_reports_why_a_call_failed(
     kind: str,
     text: str,
     retryable: bool,
+    bare: bool,
 ) -> None:
     """A call whose toolkit or tool raises fails with the exception's text, or its type name when it has none.
 
@@ -1384,8 +1391,10 @@ async def test_script_broker_reports_why_a_call_failed(
     _replace_calculator_toolkit(monkeypatch, FailingToolkit)
     broker, token = _broker(tmp_path, events=[])
 
-    receipt = await _call_through_gateway(broker, _request(call_id=f"failed-{stage}"), token)
+    request = _request(call_id=f"failed-{stage}", bare=bare)
+    receipt = await _call_through_gateway(broker, request, token)
 
+    assert receipt.grant == request.grant
     assert receipt.state is ScriptCallState.FAILED
     assert receipt.error == {"kind": kind, "message": text, "retryable": retryable}
     assert lifecycle == (["connect", "close"] if stage == "connect" else ["add"])
@@ -1488,9 +1497,7 @@ async def test_cancelled_sync_connect_closes_only_after_connect_returns(
 
     _replace_calculator_toolkit(monkeypatch, BlockingConnectToolkit)
     broker, token = _broker(tmp_path, events=[])
-    request = _request(call_id="cancelled-connect")
-    if bare:
-        request = replace(request, grant=ScriptToolGrant("", request.grant.function_name))
+    request = _request(call_id="cancelled-connect", bare=bare)
     accepted = await broker.accept_authenticated(request, f"Bearer {token}")
     assert accepted.state is ScriptCallState.PENDING
     assert await asyncio.to_thread(connect_started.wait, SETTLE_TIMEOUT_SECONDS)
@@ -2679,7 +2686,7 @@ async def test_exact_script_call_receipt_survives_revocation_without_rebinding(t
     """An exact launch grant executes under its canonical approval, but its receipt is the original request."""
     events: list[str] = []
     broker, token = _broker(tmp_path, events=events, require_approval=True)
-    request = replace(_request(), grant=ScriptToolGrant("", "calculate"))
+    request = _request(bare=True)
     receipt = await _call_through_gateway(broker, request, token)
     assert (receipt.state, receipt.grant) == (ScriptCallState.COMPLETED, request.grant)
     assert events == [
@@ -2700,7 +2707,7 @@ async def test_exact_script_call_receipt_survives_revocation_without_rebinding(t
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("denial", ["missing", "ambiguous", "disabled", "direct_only", "resolution_error"])
+@pytest.mark.parametrize("denial", ["missing", "ambiguous", "disabled", "direct_only", "resolution_error", "authority"])
 async def test_unavailable_exact_script_call_has_a_caller_shaped_receipt(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2717,7 +2724,7 @@ async def test_unavailable_exact_script_call_has_a_caller_shaped_receipt(
             return replace(function, direct_only=True)
 
     events: list[str] = []
-    broker, token = _broker(tmp_path, events=events)
+    broker, token = _broker(tmp_path, events=events, live_local_unsafe=denial != "authority")
     run = broker.store.get_run("run-1")
     other_grant = ScriptToolGrant("other", "calculate")
     grants = (_CALCULATE, other_grant) if denial == "ambiguous" else run.grants
@@ -2737,7 +2744,7 @@ async def test_unavailable_exact_script_call_has_a_caller_shaped_receipt(
     app.include_router(script_gateway_router)
     bind_script_tool_broker(app, broker)
     function = "Calculate" if denial == "missing" else "calculate"
-    request = replace(_request(run_id="denied"), grant=ScriptToolGrant("", function))
+    request = _request(run_id="denied", bare=True, function=function)
     payload = {
         "run_id": request.run_id,
         "call_id": request.call_id,
@@ -2748,9 +2755,12 @@ async def test_unavailable_exact_script_call_has_a_caller_shaped_receipt(
     route = "/api/script-gateway/calls"
     with registered_toolkit("other", _Calculator, function_names=("calculate",)):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://gateway.test") as client:
-            for invalid_toolkit in (None, ""):
-                invalid = await client.post(route, json=payload | {"toolkit_name": invalid_toolkit}, headers=headers)
-                assert invalid.status_code == 422
+            if denial == "missing":
+                for invalid_toolkit in (None, ""):
+                    invalid = await client.post(
+                        route, json=payload | {"toolkit_name": invalid_toolkit}, headers=headers
+                    )
+                    assert invalid.status_code == 422
             admitted = await client.post(route, json=payload, headers=headers)
             assert admitted.status_code == 202, admitted.text
             assert admitted.json()["toolkit_name"] == ""
@@ -2761,7 +2771,7 @@ async def test_unavailable_exact_script_call_has_a_caller_shaped_receipt(
             limited = await client.post(route, json=payload | {"call_id": "call-2"}, headers=headers)
             assert limited.status_code == 429
     assert events == []
-    assert build.call_count == int(denial in {"direct_only", "resolution_error"})
+    assert build.call_count == int(denial in {"direct_only", "resolution_error", "authority"})
 
 
 @pytest.mark.asyncio
@@ -2775,7 +2785,7 @@ async def test_exact_script_build_follows_durable_rate_limit_and_run_lock(
     broker, token = _broker(tmp_path, events=[])
     run = broker.store.get_run("run-1")
     broker.store.create_run(replace(run, run_id="limited", max_tool_calls_per_minute=1))
-    request = replace(_request(run_id="limited"), grant=ScriptToolGrant("", "calculate"))
+    request = _request(run_id="limited", bare=True)
     lock = broker._run_locks.setdefault(request.run_id, asyncio.Lock())
     async with lock:
         accepted = await broker.accept_authenticated(request, f"Bearer {token}")
@@ -2794,27 +2804,41 @@ async def test_exact_bare_claims_are_reserved_for_plain_worker_scripts(tmp_path:
     broker, token = _broker(tmp_path, events=[])
     run = broker.store.get_run("run-1")
     broker.store.create_run(replace(run, run_id="check", grants=(), script_check_rule_uid="rule-1"))
-    request = replace(_request(run_id="check"), grant=ScriptToolGrant("", "calculate"))
+    request = _request(run_id="check", bare=True)
     with pytest.raises((ScriptBrokerAuthenticationError, ScriptCapabilityError), match=r"unavailable|not granted"):
         await broker.accept_authenticated(request, f"Bearer {token}")
     with pytest.raises(ScriptCallNotFoundError):
         broker.store.get_call(request.run_id, request.call_id)
-    with pytest.raises(ScriptBrokerAuthenticationError, match="unavailable"):
+    with pytest.raises(ScriptBrokerAuthenticationError, match=r"^Background script call is unavailable\.$"):
         await broker._execute_trusted_call(replace(request, run_id=run.run_id))
     with pytest.raises(ScriptCallNotFoundError):
         broker.store.get_call(run.run_id, request.call_id)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("service", "rejection"),
+    [
+        (False, None),
+        (True, "service=True requires a managed top-level run_shell_command call"),
+        ("yes", "service must be a boolean or null"),
+    ],
+    ids=["exit", "service-forbidden", "bad-service-type"],
+)
 async def test_exact_script_shell_uses_canonical_structured_exit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    service: object,
+    rejection: str | None,
 ) -> None:
-    """A completed shell command can have a nonzero exit, even when it was selected by name alone."""
+    """A proven bare shell obeys service rejection and structured nonzero exit handling."""
 
     class FakeShell(Toolkit):
         def __init__(self) -> None:
             super().__init__(name="shell", tools=[self.run_shell_command])
+
+        def offered_function(self, function: ToolFunction) -> ToolFunction:
+            return replace(function, offer_service=True)
 
         def run_shell_command(self, args: str) -> ToolOutcome:
             """Return a simulated nonzero shell exit."""
@@ -2826,15 +2850,19 @@ async def test_exact_script_shell_uses_canonical_structured_exit(
         "run-1",
         "shell",
         ScriptToolGrant("", grant.function_name),
-        {"args": "output"},
+        {"args": "output", "service": service},
         structured_shell=True,
     )
     monkeypatch.setattr(toolkit_builder, "build_agent_toolkit", lambda *_args, **_kwargs: FakeShell())
     broker, token = _broker(tmp_path, events=[], grant=grant)
     receipt = await _call_through_gateway(broker, request, token)
-    assert receipt.state is ScriptCallState.COMPLETED, receipt.error
     assert receipt.grant == request.grant
-    assert receipt.result == {"exit_code": 2, "output": "output"}
+    if rejection is not None:
+        assert receipt.state is ScriptCallState.FAILED
+        assert receipt.error == {"kind": "call_rejected", "message": rejection, "retryable": False}
+    else:
+        assert receipt.state is ScriptCallState.COMPLETED, receipt.error
+        assert receipt.result == {"exit_code": 2, "output": "output"}
 
 
 def test_script_broker_refuses_a_call_outside_its_launch_grants(tmp_path: Path) -> None:

@@ -794,6 +794,7 @@ class ScriptToolBroker:
         request: ScriptToolCallRequest,
     ) -> ScriptCallRecord:
         bare = not call.grant.toolkit_name
+        prepared: _PreparedExecution | None = None
         execution_started = False
         metadata: dict[str, object] | None = None
         try:
@@ -850,7 +851,7 @@ class ScriptToolBroker:
                 metadata=metadata,
             )
         except (TypeError, ValueError) as exc:
-            if bare and not execution_started:
+            if bare and prepared is None:
                 return await self._publish_async(call, state=ScriptCallState.FAILED, error=_REVOKED_GRANT_ERROR)
             message = sanitize_failure_text(failure_text(exc))
             authority_mismatch = isinstance(exc, _AuthorityMismatchError)
@@ -876,7 +877,7 @@ class ScriptToolBroker:
                 call,
                 state=ScriptCallState.FAILED,
                 error=_REVOKED_GRANT_ERROR
-                if bare
+                if bare and prepared is None
                 else {
                     "kind": "runtime_failure",
                     "message": sanitize_failure_text(failure_text(exc)),
