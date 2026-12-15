@@ -345,6 +345,30 @@ async def test_html_and_native_permalinks_resolve_replies_but_ignore_quotes(serv
     ]
 
 
+@pytest.mark.parametrize("targeted", [False, True])
+async def test_malformed_html_does_not_hide_references(server: ThreadLinksMatrix, targeted: bool) -> None:
+    """Keep the malformed message's plain-text link and continue scanning to the older link."""
+    work, notes = server.rooms
+    await server.message(work, "$planning")
+    await server.message(notes, "$notes")
+    url = f"https://matrix.to/#/{notes}/$notes"
+    relation = {"m.relates_to": {"rel_type": "m.thread", "event_id": "$planning"}}
+    await server.message(work, "$older", url, **relation)
+    digits = "1" * 5000
+    await server.message(
+        work,
+        "$newer",
+        url,
+        format="org.matrix.custom.html",
+        formatted_body=f'<a href="&#{digits};">Malformed</a>',
+        **relation,
+    )
+
+    result = await server.tool(room_id=notes, thread_id="$notes") if targeted else await server.tool()
+    [link] = result["links"]
+    assert {evidence["here_event_id"] for evidence in link["evidence"]} == {"$older", "$newer"}
+
+
 async def test_a_focused_counterpart_reveals_historical_projected_evidence(server: ThreadLinksMatrix) -> None:
     """An old backlink appears after backfill, even if a busy room's recent page does not reach it."""
     work, notes = server.rooms

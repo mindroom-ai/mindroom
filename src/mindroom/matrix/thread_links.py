@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from contextlib import suppress
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from secrets import token_hex
@@ -203,7 +204,9 @@ def linked_permalinks(content: Mapping[str, object]) -> tuple[tuple[str, str, st
     urls = _URL.findall(_REPLY_PREFIX.sub("", body)) if isinstance(body, str) else []
     if content.get("format") == "org.matrix.custom.html" and isinstance(html := content.get("formatted_body"), str):
         parser = _Anchors()
-        parser.feed(html)
-        urls += parser.urls
+        # Malformed HTML (such as an oversized numeric character reference) must not lose the plain-text links.
+        with suppress(ValueError):
+            parser.feed(html)
+            urls.extend(parser.urls)
     # Bound work and point lookups even for a message full of links.
     return tuple(dict.fromkeys(parsed for url in urls[:32] if (parsed := _permalink(url)) is not None))
