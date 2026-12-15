@@ -291,10 +291,13 @@ The model sees the effective file access and the unconfined tools in its tool ex
 
 This section holds the mechanics behind [opening Connections from MindRoom Chat](https://docs.mindroom.chat/connections-portal/#open-it-from-mindroom-chat).
 The portal asks the window that opened it for a Matrix OpenID token over `postMessage`, waiting up to five seconds; without an answer it signs in through Chat's page below rather than trusting the browser's existing session, which may belong to another account, and while it shows its message instead, an answer that arrives later still signs in.
-That page, also where a signed-out direct visit goes, is the `sign_in_url` that `GET /api/connections/session` names, `/connections` on the first web origin in `MINDROOM_CONNECTIONS_ALLOWED_ORIGINS`, which comes only from configuration; the portal never sends the same tab there twice in a row, and links to it the second time instead.
-It then posts the token and the origin of Chat's message to `POST /api/connections/session`.
-Chat's `/connections` page instead submits the token as a form to `POST /api/connections/session/handoff`, a top-level cross-origin post whose `Origin` header the browser sets, and MindRoom checks that header the same way before redirecting to `/connections/`; the token travels in the form body, never in a URL.
+The `sign_in_url` from `GET /api/connections/session` names the first configured web Chat origin: `/manage-connections/?intent=signin` on a shared origin (where the backend owns `/connections`), or `/connections?intent=signin` on split origins.
+Its `server` hint names only the backend origin; Chat may automatically select it only if it exactly matches an operator-trusted or personally saved origin.
+An unhinted legacy `/connections` that reaches web Chat still supports one unambiguous server, including a discovered origin only with token binding; the portal links to Chat instead of redirecting there twice in a row.
+The opener reply is posted with Chat's origin to `POST /api/connections/session`.
+Chat's browser sign-in page instead submits the token in a top-level form to `POST /api/connections/session/handoff`; MindRoom checks the browser-set `Origin` before redirecting to `/connections/`, and the token never travels in a URL.
 When a [published report that requires sign-in](https://docs.mindroom.chat/connections-portal/#published-reports) sent the browser to Chat, the hand-off redirects to the page of that report the browser asked for, `/reports/public/<slug>` plus the requested path and query, instead, read from the ten-minute `__Host-mindroom_report_return` cookie (`mindroom_report_return` over plain HTTP), which holds only that slug, path, and query, percent-encoded; it is `SameSite=None` over HTTPS because the hand-off is a cross-site post, and a value whose slug is malformed or whose path has a `.` or `..` segment or a backslash, before or after one more percent-decoding, lands on the portal.
+The Chat sign-in URL carries no report slug, path, or query.
 Published report URLs reject `loginToken` and `access_token` query parameters regardless of ASCII case, and a return cookie carrying either parameter sends the hand-off to the portal instead.
 MindRoom checks that origin against `MINDROOM_CONNECTIONS_ALLOWED_ORIGINS`, which defaults to MindRoom's hosted Chat plus, for a portal on a local address, any Chat on a local address; under that default, MindRoom also reads `/_matrix/client/versions` and refuses sign-in unless the homeserver binds tokens.
 It verifies the token at the configured homeserver through `/_matrix/federation/v1/openid/userinfo` and accepts only users of that homeserver.
@@ -303,7 +306,7 @@ MindRoom then sets the `__Host-mindroom_connections_session` cookie.
 The cookie is `Secure`, `HttpOnly`, `SameSite=Lax`, and `Path=/`.
 Browsers refuse `Secure` cookies over plain HTTP, so a portal on a local address served over HTTP names it `mindroom_connections_session` without `Secure`; an HTTPS portal ignores that name, so a sibling host cannot plant a session for it.
 The cookie is browser-wide, so a second sign-in in another tab replaces it.
-To keep a stale tab from acting as the new account, the Connections pages send the Matrix ID they show in the `X-MindRoom-Connections-User` header on every `/api/connections` request.
+To keep a stale tab from acting as the new account, the standalone Connections pages send the Matrix ID they show in the `X-MindRoom-Connections-User` header on every `/api/connections` request.
 MindRoom answers 401 when that header names a different account than the request authenticates as, whether by a session or by trusted upstream.
 Requests without the header, such as OAuth popup navigations, still work.
 At sign-in, MindRoom also records in the signed cookie whether the session may open the dashboard.
@@ -324,6 +327,13 @@ Otherwise a malicious backend the app talks to, such as one an agent published i
 The `redeem` step answers a page that opens the app's URL, rather than a redirect to it, because iOS may drop a cookie set on a redirect to a custom scheme.
 Every step's state is single use and expires after 120 seconds, and a session started this way never opens the dashboard.
 Only `capacitor://localhost`, the app's own origin, may call these routes from a page, without credentials, whatever the dashboard's CORS settings say; the handlers do not check `Origin`, since the app's own bound token is the proof.
+
+### In-app Connections authority
+
+`POST /api/connections/session/token` requires audience-bound Matrix OpenID even with an explicit origin allowlist, then issues a bearer scoped to the exact client origin, deployment origin, and Matrix user.
+The bearer and the mandatory `X-MindRoom-Connections-User` header authenticate only opted-in Connections data routes, which still check eligibility and action permissions; they cannot authenticate the standalone portal, dashboard, reports, or generic client routes.
+Chat omits cookies and refuses redirects; an invalid bearer cannot fall back to a cookie or upstream login, and standalone cookie and upstream mutations keep their same-origin checks.
+Provider consent started in Chat returns a short-lived, one-use code in the browser, not credentials; only the originating flow can redeem it with a bearer for the same user and origins, and MindRoom checks permissions again before storing credentials.
 
 ## Client sessions for plugin routes
 

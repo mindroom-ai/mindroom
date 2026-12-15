@@ -10,9 +10,7 @@ const OPENID_MESSAGE = "mindroom:connections-openid";
 const ANSWER_TIMEOUT_MS = 5000;
 const SENT_TO_CHAT = "mindroom-connections-sent-to-chat";
 const OPEN_FROM_CHAT =
-  "Sign in to MindRoom Chat in your browser, then go to Settings → Agents & servers → Open Connections.";
-const SIGN_IN_TO_CHAT =
-  "Sign in to MindRoom Chat in your browser to use Connections.";
+  "Sign in to MindRoom Chat in your browser, then go to Settings → Agents & servers → Open Connections. If offered, select Open in Browser.";
 const NOT_AVAILABLE = "Connections are not available for this account.";
 const REJECTED = "MindRoom did not accept the sign-in from MindRoom Chat.";
 const RELOAD = "Could not sign in. Reload this page to try again.";
@@ -29,7 +27,7 @@ const blocked = (message: string): Gate => ({ state: "blocked", message });
 // Shown instead of leaving for Chat's page again; a click cannot loop.
 const linkToChat = (url: string): Gate => ({
   state: "blocked",
-  message: SIGN_IN_TO_CHAT,
+  message: OPEN_FROM_CHAT,
   chatUrl: url,
 });
 
