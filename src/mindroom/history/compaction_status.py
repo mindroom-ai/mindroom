@@ -92,7 +92,7 @@ def _append_status(
         if isinstance(last.content, list):
             last.content = [*last.content, {"type": "text", "text": text}]
         else:
-            last.content = f"{last.content}\n\n{text}" if last.content else text
+            last.append_plain_tool_notice(text)
         _sync_tool_executions(record, {call_id: last})
     else:
         messages.append(runtime_enrichment_message(COMPACTION_STATUS_KEY, text, event="notice"))

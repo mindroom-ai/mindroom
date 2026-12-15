@@ -197,8 +197,14 @@ class Message:
     history_content: str | None = field(default=None, repr=False)
     # Only the live batch's hooks need the typed file receipt; the stored message has its presentation text.
     saved_tool_output: dict[str, object] | None = field(default=None, repr=False, compare=False)
-    # Plain notices the live job hook appended, not part of the tool stdout or stderr.
+    # Plain notices the live runtime appended, not part of the tool stdout or stderr.
     appended_tool_notice: str | None = field(default=None, repr=False, compare=False)
+
+    def append_plain_tool_notice(self, text: str) -> None:
+        """Append to a plain tool result and track the runtime suffix for the live handoff."""
+        assert not isinstance(self.content, list)
+        self.appended_tool_notice = f"{self.appended_tool_notice}\n\n{text}" if self.appended_tool_notice else text
+        self.content = f"{self.content}\n\n{text}" if self.content else text
 
     def for_history(self) -> Message:
         """Snapshot the caller's message without its optional model-only augmentation."""

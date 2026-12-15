@@ -23,11 +23,12 @@ from mindroom.delegation.parent_updates import (
     render_parent_handoff,
     serialize_parent_channel,
 )
+from mindroom.history.compaction_status import report_compaction_status
 from mindroom.history.summary_input import build_summary_input
 from mindroom.history.tool_pruning import tool_output_recovery_receipt
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.llm.messages import Message
-from mindroom.llm.runs import RunRecord
+from mindroom.llm.runs import RunRecord, ToolExecution
 from mindroom.prompts import BACKGROUND_JOBS_ENDED_NOTICE
 from mindroom.response_turn import TurnContinuationRunState
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -190,6 +191,46 @@ async def test_job_notice_on_shell_receipt_is_distinct_from_stderr(tmp_path: Pat
         assert "appended_tool_notice" not in result.to_dict()
     finally:
         await conversation.runtime.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_successive_plain_job_notices_accumulate_on_one_result(tmp_path: Path) -> None:
+    """Each hook invocation adds just its new notice to the result and live provenance."""
+    conversation = await _conversation(tmp_path)
+    result = Message(role="tool", content="Sample output")
+    jobs = ("sample_a", "sample_b")
+    try:
+        with tool_runtime_context(conversation.context), job_notice_context(JobNotices()):
+            hook = job_notice_hook(conversation.context.recipient)
+            for job in jobs:
+                await conversation.start(job)
+                await conversation.end(job)
+                await hook([result], [result])
+        notices = "\n\n".join(f"`{job}` (tool_{job}) completed\n{BACKGROUND_JOBS_ENDED_NOTICE}" for job in jobs)
+        assert result.appended_tool_notice == notices
+        assert result.content == f"Sample output\n\n{notices}"
+        assert "appended_tool_notice" not in result.to_dict()
+    finally:
+        await conversation.runtime.shutdown()
+
+
+def test_strict_compaction_statuses_accumulate_on_a_saved_result() -> None:
+    """Strict status appends keep capture coordinates, with both notices marked and the execution in sync."""
+    saved = {"status": "saved_to_file", "path": "outputs/summary.txt", "bytes": 137}
+    text = json.dumps({"mindroom_tool_output": saved})
+    execution = ToolExecution(tool_name="shell", tool_call_id="sample", result=text)
+    result = Message(role="tool", tool_name="shell", tool_call_id="sample", content=text)
+    run = RunRecord(run_id="sample", tools=[execution])
+    statuses = ("Compaction skipped for this batch.", "Compaction will be retried.")
+    for status in statuses:
+        report_compaction_status([result], run, (), status, strict=True)
+    notices = "\n\n".join(statuses)
+    assert result.appended_tool_notice == notices
+    assert result.content == execution.result == f"{text}\n\n{notices}"
+    assert tool_output_recovery_receipt(result.get_content_string(), appended_notice=result.appended_tool_notice) == {
+        **saved,
+        "appended_notice": notices,
+    }
 
 
 @pytest.mark.asyncio

@@ -229,7 +229,7 @@ async def test_cli_outcome_keeps_the_path_from_the_live_response_receipt(
         await owner.close()
 
 
-def _overflow_handoff_record(result: Message, *, lookup: bool = True) -> dict[str, object]:
+def _overflow_handoff_record(result: Message, *, lookup: bool = True, budget: int | None = None) -> dict[str, object]:
     """Run the projection with room for recovery data but not the original tool payload."""
     unread = UnreadToolResults(((1, result),), (), lookup=lambda: lookup, keep_verbatim=frozenset())
 
@@ -237,8 +237,9 @@ def _overflow_handoff_record(result: Message, *, lookup: bool = True) -> dict[st
         return messages, sum(len(message.get_content_string()) for message in messages)
 
     _, full_tokens = unread.fit(size, None)
-    compacted, compacted_tokens = unread.fit(size, full_tokens - 1)
-    assert compacted_tokens < full_tokens
+    target = full_tokens - 1 if budget is None else budget
+    compacted, compacted_tokens = unread.fit(size, target)
+    assert compacted_tokens <= target < full_tokens
     [record] = unread_tool_results_data(compacted)["results"]
     assert "content" not in record
     return record
@@ -821,10 +822,36 @@ def test_capture_rejection_is_not_a_recovery_reference(serializer: Callable[[obj
     """A saved rejection receipt is not the rejected payload, even with an appended notice."""
     receipt = {"mindroom_tool_output": {"status": "error", "error": "Capture rejected"}}
     outcome = serializer(receipt) if shape == "serialized-outcome" else receipt
-    content = serializer(receipt if shape == "bare" else {"outcome": outcome}) + "\n\nA sample job finished."
-    assert tool_output_recovery_receipt(content) == {
+    notice = "A sample job finished."
+    content = serializer(receipt if shape == "bare" else {"outcome": outcome}) + f"\n\n{notice}"
+    assert tool_output_recovery_receipt(content, appended_notice=notice) == {
         "status": "original_not_captured",
-        "appended_notice": "A sample job finished.",
+        "appended_notice": notice,
+    }
+
+
+@pytest.mark.parametrize("saved", [True, False], ids=["saved", "rejected"])
+@pytest.mark.parametrize("marked", [False, True], ids=["stdout-only", "marked-notice"])
+def test_shell_handoff_discards_stdout_after_a_capture_receipt(saved: bool, marked: bool) -> None:
+    """A long stdout tail is not a notice and cannot crowd the capture receipt out of the handoff."""
+    artifact = {"status": "saved_to_file", "path": "outputs/measurements.txt", "bytes": 4321}
+    envelope = {**artifact, "preview": "Sample."} if saved else {"status": "error", "error": "Capture rejected"}
+    stdout = ShellOutputBuffer()
+    stdout.append(json.dumps({"mindroom_tool_output": envelope}) + "\n\n" + "Sample measurement: 14 mL.\n" * 1050)
+    result = _result("shell", format_shell_success(stdout, ShellOutputBuffer()))
+    expected = artifact if saved else {"status": "original_not_captured"}
+    if marked:
+        notice = "A sample job finished."
+        result.content = f"{result.content}\n\n{notice}"
+        result.appended_tool_notice = notice
+        expected = {**expected, "appended_notice": notice}
+    assert _overflow_handoff_record(result, budget=640) == {
+        "ordinal": 1,
+        "tool_name": result.tool_name,
+        "tool_call_id": result.tool_call_id,
+        "message_id": result.id,
+        "is_error": False,
+        **expected,
     }
 
 
@@ -886,6 +913,7 @@ def test_nested_saved_receipt_preserves_appended_job_notice(serializer: Callable
     notice = "A sample job finished.\n\nAnother sample job finished."
     content = serializer({"outcome": {"mindroom_tool_output": {**saved, "preview": "sample " * 500}}})
     raw = _result("shell", f"{content}\n\n{notice}")
-    assert tool_output_recovery_receipt(raw.get_content_string()) == {**saved, "appended_notice": notice}
+    recovered = tool_output_recovery_receipt(raw.get_content_string(), appended_notice=notice)
+    assert recovered == {**saved, "appended_notice": notice}
     for version in (1, 2):
         assert apply_pruned_tool_outputs([raw], {raw.id: version}) == [raw]

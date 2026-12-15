@@ -625,6 +625,17 @@ def test_handoff_fits_at_the_provider_boundary_and_keeps_media_batch_atomic() ->
     assert without_handoff(full, packet) == [answer_message, standing]
 
 
+def test_handoff_detection_ignores_key_text_in_another_runtime_notice() -> None:
+    quoted = 'Examples: key="untrusted_tool_results" and <item key="untrusted_tool_results">.'
+    unrelated = replace(runtime_enrichment_message("sample_notice", quoted, event="notice"), ephemeral=True)
+    assert tool_results_handoff([unrelated]) is None
+    packet = runtime_enrichment_message("untrusted_tool_results", '{"results":[]}', event="notice")
+    packet.ephemeral = True
+    messages = [packet, Message(role="assistant", content="Seen."), unrelated]
+    assert tool_results_handoff(messages, consumed=True) is packet
+    assert without_handoff(messages, packet) == messages[1:]
+
+
 def test_handoff_restores_atomic_media_when_text_compaction_frees_room() -> None:
     report = Message(role="tool", tool_name="scan", id="scan-result", tool_call_id="scan", content="sample " * 2_000)
     caption = Message(role="tool", tool_name="plot", content="Two sample plots.", tool_args={"count": 2})

@@ -28,7 +28,7 @@ def tool_results_handoff(messages: Sequence[Message], *, consumed: bool = False)
         if (
             message.ephemeral
             and message.meta.runtime_event == "notice"
-            and f'key="{_HANDOFF_KEY}"' in message.get_content_string()
+            and f'<item key="{_HANDOFF_KEY}"' in message.get_content_string()
         ):
             return message if answered or not consumed else None
     return None

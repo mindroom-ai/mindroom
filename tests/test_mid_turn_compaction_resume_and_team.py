@@ -30,6 +30,7 @@ from mindroom.event_journal.approval_calls import ApprovalCall, approval_argumen
 from mindroom.history.replay import configured_replay_plan
 from mindroom.history.request_messages import TurnMessages, build_request, replayed_history
 from mindroom.history.storage import new_scope_session
+from mindroom.history.summary_call import SummaryBudgetExceededError
 from mindroom.history.summary_message import is_compaction_summary
 from mindroom.history.types import MID_TURN_COMPACTION_QUEUED_TEXT, CompactionOutcome
 from mindroom.llm.errors import ModelSafeguardRefusal
@@ -736,12 +737,14 @@ async def test_approval_resume_after_mid_turn_compaction(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("resume_probe")
 @pytest.mark.parametrize("scoped", [False, True], ids=["run-local-pause", "scoped-pause"])
-async def test_signed_approval_after_a_handoff_resumes_with_a_fresh_fold(
+@pytest.mark.parametrize("fail_repair", [False, True], ids=["repair-succeeds", "repair-fails"])
+async def test_signed_approval_after_a_handoff_requires_a_fresh_fold(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     summary_calls: SummaryCalls,
     *,
     scoped: bool,
+    fail_repair: bool,
 ) -> None:
     """A restored approval may not pair its signature with a prefix missing the model-only packet."""
     model = _SignedPausingLoop(tool_rounds=6)
@@ -759,6 +762,15 @@ async def test_signed_approval_after_a_handoff_resumes_with_a_fresh_fold(
     assert all(not message.ephemeral for message in stored.messages)
     [signed] = [message for message in stored.messages if CLAUDE_BLOCKS_KEY in (message.provider_data or {})]
     [call] = signed.tool_calls or ()
+    if fail_repair:
+        rows = summary_rows_of(agent.store, TEST_AGENT_SCOPE.key)
+        summary_calls.fail = True
+        with pytest.raises(SummaryBudgetExceededError, match=r"signed tool exchange.*missing handoff prefix"):
+            await _resume(agent, stored)
+        assert len(model.requests) == before
+        assert summary_rows_of(agent.store, TEST_AGENT_SCOPE.key) == rows
+        return
+
     result = await _resume(agent, stored)
 
     assert result.status is RunStatus.completed

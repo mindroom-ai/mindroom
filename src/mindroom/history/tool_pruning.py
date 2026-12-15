@@ -203,16 +203,15 @@ def _tool_output_source(
     return "verbatim" if _AUTO_BACKGROUND.match(text) is not None or _looks_like_saved_output(text) else "inline"
 
 
-def _receipt_stdout(body: str, notice: str) -> tuple[dict[str, object] | None, str]:
-    # A blank line inside stderr cannot delimit a job notice; only the producer can identify that suffix.
-    stdout, stderr_header, _ = body.partition("\nStderr:\n")
+def _receipt_stdout(body: str) -> dict[str, object] | None:
+    stdout, _, _ = body.partition("\nStderr:\n")
     envelope = _output_envelope(stdout, allow_literal=True, serialized_outcome=True)
     if envelope is not None:
-        return envelope, notice
-    head, separator, tail = stdout.lstrip().partition("\n\n")
+        return envelope
+    head, separator, _ = stdout.lstrip().partition("\n\n")
     if separator:
-        envelope = _output_envelope(head, allow_literal=True, serialized_outcome=True)
-    return envelope, notice or ("" if stderr_header else tail)
+        return _output_envelope(head, allow_literal=True, serialized_outcome=True)
+    return None
 
 
 def tool_output_recovery_receipt(text: str, *, appended_notice: str | None = None) -> dict[str, object] | None:
@@ -234,7 +233,7 @@ def tool_output_recovery_receipt(text: str, *, appended_notice: str | None = Non
     if shell is None:
         # Successful completions place the stderr notice before stdout, after any stdout notice.
         body = _STDERR_OMISSION.sub("", body, count=1)
-    envelope, notice = _receipt_stdout(body, notice)
+    envelope = _receipt_stdout(body)
     if envelope is None:
         return None
     notes = {key: envelope[key] for key in ("notices", "handoff") if key in envelope}
