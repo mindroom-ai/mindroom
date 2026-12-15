@@ -16,6 +16,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { safeExternalLink } from "./externalLink";
 import type { connectWithPopup } from "./oauthPopup";
 import { errorText, type requestConnection } from "./request";
 
@@ -38,28 +39,6 @@ const START_FAILED = "Could not start the connection. Try again.";
 const COMPLETE_FAILED = "Could not finish the connection. Try again.";
 const isTextList = (values: unknown) =>
   Array.isArray(values) && values.every((value) => typeof value === "string");
-
-function browserUrl(value: unknown): URL | null {
-  if (typeof value !== "string") return null;
-  try {
-    const url = new URL(value);
-    if (url.username || url.password) return null;
-    if (url.protocol === "https:") return url;
-    const host = url.hostname.replace(/\.$/, "");
-    // Allow plain HTTP only for local development, never a remote sign-in.
-    if (
-      url.protocol === "http:" &&
-      (host === "localhost" ||
-        host.endsWith(".localhost") ||
-        host === "[::1]" ||
-        /^127(?:\.\d+){3}$/.test(host))
-    )
-      return url;
-  } catch {
-    // An invalid URL is not an actionable browser link.
-  }
-  return null;
-}
 
 /** A deliberate browser handoff for Chat; standalone keeps the existing popup. */
 export function useConnectionsConsent(
@@ -121,8 +100,8 @@ export function useConnectionsConsent(
           const data = await authorize();
           if (controller.signal.aborted) return;
           if (!data) throw new Error(START_FAILED);
-          const href = browserUrl(data.auth_url)?.href;
-          const completion = browserUrl(data.completion_origin);
+          const href = safeExternalLink(data.auth_url);
+          const completion = safeExternalLink(data.completion_origin);
           const { provider: issuedProvider, flow_id, completion_secret } = data;
           if (
             typeof issuedProvider !== "string" ||
@@ -134,7 +113,7 @@ export function useConnectionsConsent(
             !completion_secret ||
             !href ||
             !completion ||
-            completion.href !== `${completion.origin}/` ||
+            completion !== `${new URL(completion).origin}/` ||
             href.includes(completion_secret)
           )
             throw new Error(START_FAILED);

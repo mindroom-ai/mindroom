@@ -134,6 +134,8 @@ it.each([
   { provider: "files" },
   { auth_url: "https://name:password@auth.example.test" },
   { auth_url: "http://127.0.0.1.example.test/authorize" },
+  { auth_url: "http://login.localhost/authorize" },
+  { completion_origin: "https://gateway.example.test/return" },
   {
     auth_url: `https://auth.example.test/start?proof=${auth.completion_secret}`,
   },
