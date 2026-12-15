@@ -1121,6 +1121,9 @@ class ScriptToolBroker:
         error: object | None = None,
         metadata: dict[str, object] | None = None,
     ) -> ScriptCallRecord:
+        # Only plain scripts can claim bare calls; do not imply a grant the call never proved.
+        if not call.grant.toolkit_name and error is _REVOKED_GRANT_ERROR:
+            error = _REVOKED_GRANT_ERROR | {"message": "Tool is unavailable"}
         # Finish an entered receipt write before cancellation can scan for orphaned calls.
         return await run_blocking_until_complete(
             partial(self._publish, call, state=state, result=result, error=error, metadata=metadata),

@@ -2702,7 +2702,8 @@ async def test_exact_script_call_receipt_survives_revocation_without_rebinding(t
     resolver.context = replace(resolver.context, tool_function_filter=lambda _function: False)
     assert receipt == await _call_through_gateway(broker, request, token)
     refused = await _call_through_gateway(broker, replace(request, call_id="after-revocation"), token)
-    assert (refused.state, refused.error) == (ScriptCallState.FAILED, broker_module._REVOKED_GRANT_ERROR)
+    assert refused.state is ScriptCallState.FAILED
+    assert refused.error == {"kind": "capability_revoked", "message": "Tool is unavailable", "retryable": False}
     assert events.count("tool:before_call") == 1
 
 
@@ -2766,7 +2767,10 @@ async def test_unavailable_exact_script_call_has_a_caller_shaped_receipt(
             await _call_through_gateway(broker, request, token)
             fetched = await client.get("/api/script-gateway/runs/denied/calls/call-1", headers=headers)
             assert fetched.status_code == 200
-            assert fetched.json() == admitted.json() | {"state": "failed", "error": broker_module._REVOKED_GRANT_ERROR}
+            assert fetched.json() == admitted.json() | {
+                "state": "failed",
+                "error": {"kind": "capability_revoked", "message": "Tool is unavailable", "retryable": False},
+            }
             limited = await client.post(route, json=payload | {"call_id": "call-2"}, headers=headers)
             assert limited.status_code == 429
     assert events == []
