@@ -12,7 +12,7 @@ import pytest
 
 from mindroom import reply_lifecycle as rl
 from mindroom.config.agent import RoomConfig
-from mindroom.constants import MID_TURN_MODE_KEY, VOICE_PREFIX
+from mindroom.constants import MID_TURN_MODE_KEY, SUBMISSION_CONTENT_KEY, VOICE_PREFIX
 from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.hooks.context import ResponseDraft
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
@@ -159,14 +159,16 @@ async def _pause_preparation(
     source_id: str,
     *,
     after_target: bool = False,
-) -> AsyncIterator[None]:
-    preparing, resume = asyncio.Event(), asyncio.Event()
+) -> AsyncIterator[tuple[PreparedTurn, PreparedDispatch | None]]:
+    preparing: asyncio.Future[tuple[PreparedTurn, PreparedDispatch | None]] = asyncio.get_running_loop().create_future()
+    resume = asyncio.Event()
     prepare = bot._turn_dispatcher._prepare_dispatch
 
     async def delay(turn: PreparedTurn) -> PreparedDispatch | None:
         if turn.event.event_id == source_id:
             prepared = await prepare(turn) if after_target else None
-            preparing.set()
+            if not preparing.done():
+                preparing.set_result((turn, prepared))
             await resume.wait()
             return prepared if after_target else await prepare(turn)
         return await prepare(turn)
@@ -174,8 +176,7 @@ async def _pause_preparation(
     monkeypatch.setattr(bot._turn_dispatcher, "_prepare_dispatch", delay)
     bot.release_pending_turn_journal_replay()
     try:
-        await asyncio.wait_for(preparing.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
-        yield
+        yield await asyncio.wait_for(preparing, timeout=SETTLE_TIMEOUT_SECONDS)
     finally:
         resume.set()
 
@@ -457,3 +458,55 @@ async def test_interrupted_voice_replays_its_prepared_turn_before_another_reques
             assert recovered.state is rl.ReplyState.COMPLETED
             assert recovered.event_id == shown.event_id
             await _assert_idle(bot, _ROOT, *sources, _NEXT)
+
+
+@pytest.mark.asyncio
+async def test_replayed_room_submission_owns_the_captions_reply_thread(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A replayed top-level photo and its caption run before Queue text in the caption's thread."""
+    photo = _image_event(event_id="$photo", server_timestamp=_AT + 1)
+    photo.source["content"][SUBMISSION_CONTENT_KEY] = {"id": "inventory", "more": True}
+    caption = _text_event(
+        event_id=_ROOT,
+        body="Count the boxes in the photo",
+        server_timestamp=_AT + 2,
+        submission={"id": "inventory", "more": False},
+    )
+    sources = (photo.event_id, caption.event_id)
+    shown = await _interrupt(tmp_path, caption, photo)
+    assert shown.thread_id == caption.event_id
+    order: list[tuple[str | None, str | None]] = []
+
+    async def stream(ctx: ResponseTurnContext, *_args: object, **_kwargs: object) -> AsyncIterator[str]:
+        order.append((ctx.reply_to_event_id, ctx.thread_id))
+        yield "An answer."
+
+    with patch_response_runner_module(stream_agent_response=stream, typing_indicator=_noop_typing):
+        async with _bot(tmp_path, "$after-", debounce_ms=500) as bot:
+            lifecycle = bot._response_runner.lifecycle_coordinator
+            assert set(lifecycle.continued_replies) == set(sources)
+            assert all(
+                key is not None and key.thread_id == caption.event_id for key in lifecycle.continued_replies.values()
+            )
+            waiting = _observe_thread_wait(bot, monkeypatch)
+            async with _pause_preparation(bot, monkeypatch, caption.event_id, after_target=True) as (turn, prepared):
+                assert turn.coalescing_key.thread_id is None
+                assert turn.handled_turn.source_event_ids == sources
+                assert turn.claims[0].source_event_ids == frozenset(sources)
+                assert prepared is not None
+                assert prepared.target.resolved_thread_id == shown.thread_id
+                assert prepared.target.reply_to_event_id == caption.event_id
+                follow_up = _follow_up("queue", sender=_SECOND_USER)
+                follow_up.source["content"]["m.mentions"] = {"user_ids": [_BOT]}
+                await _admit(bot, follow_up)
+                await _wait_for(lambda: waiting.is_set() or bool(order))
+                assert not order
+            await _settled(bot, *sources, _NEXT)
+            assert order == [(caption.event_id, shown.thread_id), (_NEXT, shown.thread_id)]
+            recovered = await bot.journal_principal().replies.load(shown.reply_id)
+            assert recovered is not None
+            assert recovered.state is rl.ReplyState.COMPLETED
+            assert recovered.event_id == shown.event_id
+            await _assert_idle(bot, shown.thread_id, *sources, _NEXT)

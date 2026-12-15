@@ -1341,7 +1341,7 @@ class TurnDispatcher:
             or event.event_id,
             event_source=context_event.source,
         )
-        if thread_id is None and target.resolved_thread_id is not None and len(handled_turn.source_event_ids) == 1:
+        if thread_id is None and target.resolved_thread_id is not None:
             # A room-lane upload or submission can move during collection; only now is its root fixed.
             conversations = self.deps.response_runner.lifecycle_coordinator
             for claim in turn.claims:
