@@ -186,7 +186,9 @@ function WorkspaceLayout({
     models: models.accounts.length > 0,
     keys: identity.egress_enabled,
     contacts: identity.contacts_enabled,
-    apps: mcp.selection?.enabled === true,
+    apps:
+      mcp.selection?.enabled === true ||
+      mcp.selection?.unavailable_reason === "account_required",
   };
   // Keep a direct link represented in the picker even when its section is unavailable.
   // A failed check also keeps the section reachable so its own error and Retry can be used.

@@ -348,6 +348,47 @@ it("keeps the agent linked from Contacts in view until its scope is cleared", as
   expect(pane.scrollTop).toBe(0);
 });
 
+it.each(["disabled", "account_required"] as const)(
+  "shows the read-only External apps notice only when configured (%s)",
+  async (availability) => {
+    const answer = vi.fn<Answer>((path) => {
+      if (path !== `${api}/mcp/selection`) return baseResponse(path);
+      return json({
+        enabled: false,
+        agents: {},
+        ...(availability === "account_required" && {
+          unavailable_reason: availability,
+        }),
+      });
+    });
+    await act(async () => {
+      render(<RoutedWorkspace props={workspaceProps(answer)} />);
+    });
+    const name = "External apps";
+    if (availability === "disabled") {
+      expect(rail().queryByRole("button", { name })).not.toBeInTheDocument();
+      return;
+    }
+    fireEvent.click(rail().getByRole("button", { name }));
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "MCP access isn't enabled for your account",
+    );
+    expect(
+      screen.queryByRole("region", { name: "Tool access" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("region", { name: "MindRoom MCP gateway" }),
+    ).not.toBeInTheDocument();
+    expect(answer.mock.calls.filter(([path]) => path === api)).toHaveLength(1);
+    expect(
+      answer.mock.calls.some(
+        ([path, init]) =>
+          path === `${api}/mcp/clients` || init.method === "POST",
+      ),
+    ).toBe(false);
+  },
+);
+
 it("discovers external app access, saves the tool selection and revokes a client at the selected server", async () => {
   let selected = {};
   let clients = [
