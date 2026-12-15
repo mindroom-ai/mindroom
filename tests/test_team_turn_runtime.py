@@ -2609,22 +2609,27 @@ async def test_a_team_reply_shows_what_a_member_wrote_before_and_after_its_deleg
 
 
 @pytest.mark.asyncio
-async def test_a_blocking_team_reply_whose_leader_says_nothing_more_shows_what_it_wrote_before_its_member_paused(
+@pytest.mark.parametrize(
+    ("visible_check", "opening"),
+    [
+        pytest.param(False, "Asking the writer.", id="blocking-message"),
+        pytest.param(True, "No", id="visible-check"),
+    ],
+)
+async def test_a_team_reply_whose_leader_says_nothing_more_shows_what_it_wrote_before_its_member_paused(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    visible_check: bool,
+    opening: str,
 ) -> None:
-    """A leader silent after its member's delegation keeps what it wrote before the pause, which the reply shows.
-
-    Nobody wrote anything after the delegation, so the reply's consensus is the text the leader streamed before it
-    delegated, and the leader's content is that text.
-    """
+    """An automatic delegation can end with only the leader's text from before the pause, even a held `No`."""
     team = squad_turn(
         tmp_path,
         monkeypatch,
         leader=[
             calls(
                 tool_call("delegate_task_to_member", "call-team", member_id="writer", task="Research it"),
-                content="Asking the writer.",
+                content=opening,
                 metrics=usage(40, 4),
             ),
             [TurnCompleted(message=Message(role="assistant", content=None), stop_reason="end")],
@@ -2633,12 +2638,13 @@ async def test_a_blocking_team_reply_whose_leader_says_nothing_more_shows_what_i
         helper=[answer("Helper found it.")],
     )
 
-    text = await team.respond(show_tool_calls=False)
+    text = await team.reply(stream=visible_check, show_tool_calls=False, allow_standalone_no_report=visible_check)
 
-    assert text == f"{HEADER}\n**Team Consensus**:\n\nAsking the writer."
+    record, _, state = _delegation_state(team)
+    assert (record.status, record.content) == (RunStatus.completed, opening)
+    assert [child.status for child in state.children] == ["completed"]
+    assert text == f"{HEADER}\n**Team Consensus**:\n\n{opening}"
     assert team.recorder.assistant_text == text
-    record, _, _ = _delegation_state(team)
-    assert record.content == "Asking the writer."
 
 
 @pytest.mark.asyncio

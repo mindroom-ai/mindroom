@@ -80,13 +80,12 @@ class TeamAttempt:
         """Return the text the turn records when this attempt is stopped or fails: its document without tool markers.
 
         A stopped leader that wrote nothing contributes nothing; a failed one contributes the reason its run recorded,
-        credentials redacted. The text ends with the no-consensus note only once the team run completed, so it matches
-        the message a stopped reply shows.
+        credentials redacted. Include decided handovers even if they did not stream, but never held text.
+        Only a completed team run gets the no-consensus note.
         """
         record = self.records.record
-        status = record.status if record is not None else None
-        shown = self.presentation.document(progress=status is not RunStatus.error)
-        return shown.text_without_tool_markers(finished=status is RunStatus.completed)
+        shown = self.presentation.document(progress=False)
+        return shown.text_without_tool_markers(finished=record is not None and record.status is RunStatus.completed)
 
     def pause_document(self) -> TeamStreamPresentation:
         """Settle held prose at the durable paragraph break, before the pending calls are added."""
@@ -122,7 +121,7 @@ class TeamAttempt:
             self._run_text[run_id] = True
         return delta
 
-    def _finish_run(self, slot: str | None, run: AnyRunRecord) -> None:
+    def _finish_run(self, slot: str | None, run: AnyRunRecord, baseline: tuple[AnyRunRecord, ...]) -> None:
         if run.status is RunStatus.paused:
             return
         state = self._run_text.pop(run.run_id, None)
@@ -130,7 +129,11 @@ class TeamAttempt:
         if not failed and (state is True or (not self.hold_no_reply and self.prepared_history is not None)):
             return
         part = state if isinstance(state, DeferredTeamText) else None
-        handover = run.new_handover_content
+        if part is not None and run.status is RunStatus.completed:
+            carried = next((row.content for row in baseline if row.run_id == run.run_id), None)
+            handover = run.handover_after(carried)
+        else:
+            handover = run.new_handover_content
         marker = self.hold_no_reply and state is not False and not failed and is_standalone_no_reply(handover or "")
         if part is not None and (failed or marker or not handover):
             self.presentation.resolve_prefix(slot, part, discard=True)
@@ -145,15 +148,15 @@ class TeamAttempt:
         part = part or self.presentation.reserve_text(slot)
         part.text, part.visibility = handover, "decided"
 
-    def apply(self, event: TeamRunEvent) -> bool:
-        """Reduce text and finish events in stream order, passing through tool events immediately."""
+    def apply(self, event: TeamRunEvent, *, baseline: tuple[AnyRunRecord, ...] = ()) -> bool:
+        """Reduce events in order; ``baseline`` is the durable approval's runs, not later automatic pauses."""
         member = event if isinstance(event, MemberEvent) else None
         inner = member.event if member is not None else event
         run_id = member.run_id if member is not None else self.run_id
         slot = self.presentation.resolve_member_id(member.member_id, member.member_name) if member is not None else None
         if isinstance(inner, RunFinished):
             self.records.collect(event)
-            self._finish_run(slot, inner.record)
+            self._finish_run(slot, inner.record, baseline)
             return False
         if isinstance(inner, TextDelta):
             delta = self._project_delta(slot, run_id, inner)

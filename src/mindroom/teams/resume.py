@@ -569,12 +569,13 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
             approval_calls=driver_calls,
         )
         events = with_resumed_turn_log_context(events, entity_name=entity_name)
+        baseline = (persisted, *persisted.member_responses)
         with helper_usage_context(scope), receiving_subagent_cost(subagent_cost):
             if progress is not None:
                 await progress(attempt.chunk(finished=False))
             async with closing_async_stream(events):
                 async for event in events:
-                    if attempt.apply(event) and progress is not None:
+                    if attempt.apply(event, baseline=baseline) and progress is not None:
                         await progress(attempt.chunk(finished=False))
         continued = attempt.terminal_record()
         paused = paused_attempt_from_response(continued, toolkit_owners=built.spec.tool_owners())
