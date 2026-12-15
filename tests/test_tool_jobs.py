@@ -7,7 +7,7 @@ import gc
 import json
 import re
 import sqlite3
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager, closing, nullcontext
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Literal
@@ -35,7 +35,7 @@ from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_jobs import runtime as runtime_module
 from mindroom.tool_jobs.consumption import ConsumptionOwner
-from mindroom.tool_jobs.control import job_checkpoint, pending_human_messages_context
+from mindroom.tool_jobs.control import job_checkpoint, job_stopped_by_shutdown, pending_human_messages_context
 from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_background_tool_jobs
 from mindroom.tool_jobs.notices import _job_notice_text
@@ -386,24 +386,46 @@ async def test_quiescence_fences_control_but_retains_receipts_and_storage(tmp_pa
         await restored.shutdown()
 
 
+@asynccontextmanager
+async def _pause_cancel_write(
+    runtime: ToolJobRuntime,
+    job_id: str,
+    writing: asyncio.Event,
+    release_write: asyncio.Event,
+    *,
+    fails: bool,
+) -> AsyncIterator[None]:
+    cancelling = asyncio.create_task(runtime.request_cancel(job_id))
+    try:
+        await asyncio.wait_for(writing.wait(), JOB_TEST_TIMEOUT)
+        yield
+    finally:
+        release_write.set()
+        with pytest.raises(OSError, match="cancel request save failed") if fails else nullcontext():
+            await cancelling
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cancel_writing", [False, True], ids=["shutdown", "overlapping-cancel"])
+@pytest.mark.parametrize("cancel_write", ["none", "succeeds", "fails"])
 async def test_quiescence_joins_job_cancellation_cleanup(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    cancel_writing: bool,
+    cancel_write: Literal["none", "succeeds", "fails"],
 ) -> None:
-    """Neither quiesce nor a pending cancellation write can cancel a job again during its cleanup."""
+    """Shutdown joins cleanup once, letting a pending cancel write decide why it begins."""
     runtime = await tool_job_runtime(tmp_path)
     started: asyncio.Future[asyncio.Task[None]] = asyncio.get_running_loop().create_future()
-    cleanup_started, release_cleanup, cleaned_up = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    cleanup_started: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+    release_cleanup, cleaned_up = asyncio.Event(), asyncio.Event()
     writing, release_write = asyncio.Event(), asyncio.Event()
 
     async def blocked_save(job: dict[str, object], _payload: object) -> None:
         if job["status"] == "cancel_requested":
             writing.set()
             await release_write.wait()
+            if cancel_write == "fails":
+                msg = "cancel request save failed"
+                raise OSError(msg)
 
     async def operation() -> BackgroundOutcome:
         task = asyncio.current_task()
@@ -412,7 +434,7 @@ async def test_quiescence_joins_job_cancellation_cleanup(
         try:
             return await asyncio.Future()
         finally:
-            cleanup_started.set()
+            cleanup_started.set_result(job_stopped_by_shutdown())
             await release_cleanup.wait()
             cleaned_up.set()
 
@@ -428,21 +450,20 @@ async def test_quiescence_joins_job_cancellation_cleanup(
             operation=operation,
         )
         execution = await asyncio.wait_for(started, JOB_TEST_TIMEOUT)
-        cancelling = asyncio.create_task(runtime.request_cancel(job.job_id)) if cancel_writing else None
-        try:
-            if cancelling is not None:
-                await asyncio.wait_for(writing.wait(), JOB_TEST_TIMEOUT)
+        if cancel_write == "none":
             runtime.begin_shutdown()
-            await asyncio.wait_for(cleanup_started.wait(), JOB_TEST_TIMEOUT)
-        finally:
-            release_write.set()
-            if cancelling is not None:
-                await cancelling
+        else:
+            async with _pause_cancel_write(runtime, job.job_id, writing, release_write, fails=cancel_write == "fails"):
+                runtime.begin_shutdown()
+                assert execution.cancelling() == 0
 
         runtime.changed.clear()
         quiesce = asyncio.create_task(runtime.quiesce())
         try:
             await asyncio.wait_for(runtime.changed.wait(), JOB_TEST_TIMEOUT)
+            assert await asyncio.wait_for(asyncio.shield(cleanup_started), JOB_TEST_TIMEOUT) is (
+                cancel_write != "succeeds"
+            )
             # Quiesce signalled the fence; let its scheduled shutdown task reach the join.
             await asyncio.sleep(0)
             assert not quiesce.done()
@@ -451,7 +472,9 @@ async def test_quiescence_joins_job_cancellation_cleanup(
             await quiesce
 
         assert (execution.cancelling(), cleaned_up.is_set()) == (1, True)
-        assert (await saved_jobs(tmp_path))[job.job_id].status == ("cancelled" if cancel_writing else "interrupted")
+        assert (await saved_jobs(tmp_path))[job.job_id].status == (
+            "cancelled" if cancel_write == "succeeds" else "interrupted"
+        )
     finally:
         release_cleanup.set()
         await runtime.shutdown()

@@ -47,7 +47,7 @@ from mindroom.agent_cli.shell_contract import (
     current_agent_cli_shell_env,
 )
 from mindroom.api.agent_cli import bind_agent_cli_registry, router
-from mindroom.cancellation import request_task_cancel
+from mindroom.cancellation import current_task_is_process_shutdown, request_task_cancel
 from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.custom_tools.sleep import SleepTools
 from mindroom.history.storage import remove_history_of_redacted_events
@@ -2920,12 +2920,15 @@ async def test_tool_submission_waits_for_terminal_receipt_without_resubmitting(t
 async def test_shutdown_wakes_receipt_polls_without_interrupting_cancel_confirmation(tmp_path: Path) -> None:
     """Return a retryable response for a live poll without revoking the grant or skipping first-cancel settlement."""
     started, cancelling, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    process_shutdown: bool | None = None
 
     async def query() -> None:
+        nonlocal process_shutdown
         started.set()
         try:
             await asyncio.Event().wait()
         finally:
+            process_shutdown = current_task_is_process_shutdown()
             cancelling.set()
             await release.wait()
 
@@ -2949,24 +2952,29 @@ async def test_shutdown_wakes_receipt_polls_without_interrupting_cancel_confirma
             ) as client,
             asyncio.timeout(4),
         ):
-            (await client.post("/api/agent-cli/operations", json=request)).raise_for_status()
-            await started.wait()
-            async with asyncio.TaskGroup() as requests:
-                poll = requests.create_task(client.get(path, params={"wait": 25}))
-                await asyncio.sleep(0)  # The in-process request runs up to its receipt wait.
-                assert owner._long_poll_waiters == 1
-                registry.begin_shutdown()
-                assert (await poll).status_code == 503
-                assert (await client.get(path)).json()["status"] == "running"
+            try:
+                (await client.post("/api/agent-cli/operations", json=request)).raise_for_status()
+                await started.wait()
+                async with asyncio.TaskGroup() as requests:
+                    poll = requests.create_task(client.get(path, params={"wait": 25}))
+                    await asyncio.sleep(0)  # The in-process request runs up to its receipt wait.
+                    assert owner._long_poll_waiters == 1
+                    registry.begin_shutdown()
+                    assert (await poll).status_code == 503
+                    assert (await client.get(path)).json()["status"] == "running"
 
-                cancel = requests.create_task(client.post(f"{path}/cancel"))
-                try:
-                    await cancelling.wait()
-                    assert not cancel.done()
-                finally:
-                    release.set()
-                assert (await cancel).json()["status"] == "cancelled"
-            assert (await client.get(path, params={"wait": 25})).json()["status"] == "cancelled"
+                    cancel = requests.create_task(client.post(f"{path}/cancel"))
+                    try:
+                        await cancelling.wait()
+                        assert not cancel.done()
+                    finally:
+                        release.set()
+                    assert (await cancel).json()["status"] == "cancelled"
+                assert (await client.get(path, params={"wait": 25})).json()["status"] == "cancelled"
+                assert process_shutdown is False
+            finally:
+                release.set()
+                owner._cancel_window(window)
     finally:
         await owner.close()
 

@@ -6511,6 +6511,36 @@ def test_shutdown_during_cold_image_pull_starts_no_container(monkeypatch: pytest
     assert fake_client.containers.created_containers == []
 
 
+@pytest.mark.parametrize("restart", [False, True], ids=["create", "restart"])
+def test_shutdown_during_mount_prep_starts_no_container(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    restart: bool,
+) -> None:
+    """Check for shutdown again after preparing binds for a new or stopped worker."""
+    backend, fake_client, _ = _backend(monkeypatch, tmp_path)
+    spec = _spec(backend, _TEST_UNSCOPED_WORKER_KEY)
+    container = None
+    if restart:
+        handle = backend.ensure_worker(spec, now=10.0)
+        container = fake_client.containers.by_name[handle.worker_id]
+        container.stop()
+
+    _use_real_wait_for_ready(monkeypatch, backend)
+    monkeypatch.setattr(
+        backend,
+        "_prepare_nested_storage_mount_targets",
+        lambda _paths, _mounts: backend.begin_shutdown(),
+    )
+    with pytest.raises(WorkerBackendShuttingDownError, match="shutting down"):
+        backend.ensure_worker(spec, now=20.0)
+
+    assert len(fake_client.containers.run_calls) == int(restart)
+    if container is not None:
+        assert container.started == 0
+
+
 def test_docker_backend_reuses_container_after_first_run_pulls_missing_image(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

@@ -1257,6 +1257,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
             # Docker resolves every bind destination again on start, through whatever worker code left in its root.
             self._prepare_nested_storage_mount_targets(paths, (mount[1] for mount in state.mounts))
             try:
+                self._check_not_shutting_down()
                 container.start()
             except self._docker_errors.DockerException as exc:
                 msg = f"Failed to start Docker worker '{worker_log_id(spec.worker_key)}': {exc}"
@@ -1287,6 +1288,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
             startup_manifest_hash=startup_manifest_hash,
             ssh=self._ssh_marked(spec, launch),
         )
+        self._check_not_shutting_down()
         container = self._client.containers.run(rendered.image, **rendered.arguments)
         return self._published_container(container, worker_key=spec.worker_key)
 

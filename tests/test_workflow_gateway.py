@@ -345,6 +345,26 @@ async def test_shutdown_wakes_pending_receipts_but_keeps_terminal_reads(
 
 
 @pytest.mark.asyncio
+async def test_shutdown_allows_nonblocking_receipt_without_waking_sleep(
+    stack: WorkflowStack,
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A draining listener can read a live timer but cannot wait on it or settle it."""
+    submitted = await client.post("nodes", json={"key": "@0", "kind": "sleep", "args": {"seconds": 3600}})
+    submitted.raise_for_status()
+    assert submitted.json()["state"] == "waiting"
+    path = f"nodes/{submitted.json()['id']}"
+    stack.engine.begin_shutdown()
+    monkeypatch.setattr(nodes_module, "sleep_remaining", lambda _node: 0)
+
+    immediate = await client.get(path, params={"wait": 0})
+    assert immediate.status_code == 200
+    assert immediate.json() == submitted.json()
+    assert (await client.get(path, params={"wait": 20})).status_code == 503
+
+
+@pytest.mark.asyncio
 async def test_routes_without_a_bound_engine_are_503() -> None:
     """Before the runtime lends its engine, and after it withdrew it, the routes fail closed."""
     app = FastAPI()

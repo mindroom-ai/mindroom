@@ -299,8 +299,7 @@ class LiveTurnTools(TurnToolBridge):
 
     def _is_shutdown(self) -> bool:
         return (
-            self._shutting_down
-            or self.close_for_shutdown
+            self.close_for_shutdown
             or task_is_process_shutdown(self._response_task)
             or current_task_is_process_shutdown()
         )

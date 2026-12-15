@@ -706,6 +706,7 @@ class _Entry:
     # The claim of the call that started the job and returned its outcome inline, until its reply is saved.
     inline_claim: JobClaim | None = None
     cancel: _Cleanup | None = None
+    cancel_in_flight: bool = False
     # False only while memory retains an outcome of work that already ran but could not be saved.
     saved: bool = True
     # That unsaved outcome's payload, kept only until a retried save lands it.
@@ -2429,7 +2430,15 @@ class ToolJobRuntime:
 
         async def request() -> asyncio.Task[BackgroundJob]:
             if entry.job.status in _RUNNING_STATUSES:
-                await self._publish(entry, _updated(entry.job, status="cancel_requested"), adapter_patch=adapter_patch)
+                entry.cancel_in_flight = True
+                try:
+                    await self._publish(
+                        entry,
+                        _updated(entry.job, status="cancel_requested"),
+                        adapter_patch=adapter_patch,
+                    )
+                finally:
+                    entry.cancel_in_flight = False
                 self._cancel_execution(entry)
             return self._cancel_drain(entry)
 
@@ -2438,7 +2447,7 @@ class ToolJobRuntime:
 
     @staticmethod
     def _cancel_execution(entry: _Entry) -> None:
-        # Shutdown may already have cancelled the task while the request was being saved.
+        # An explicit cancel may follow shutdown, but must not cancel the task a second time.
         already_cancelled = entry.control.cancelled
         entry.control.cancel()
         if not already_cancelled and (task := entry.task) is not None and not task.done() and not task.cancelling():
@@ -2704,6 +2713,9 @@ class ToolJobRuntime:
     def _cancel_active_entries(self) -> list[asyncio.Task[Any]]:
         tasks: list[asyncio.Task[Any]] = []
         for entry in self._entries.values():
+            if entry.cancel_in_flight:
+                # Let the explicit request decide the stop reason; locked quiescence handles failed writes.
+                continue
             already_cancelled = entry.control.cancelled
             if entry.job.status not in TERMINAL_STATUSES:
                 # A cancellation requested before shutdown remains a cancellation.
