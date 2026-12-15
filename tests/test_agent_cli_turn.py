@@ -2508,36 +2508,71 @@ def _deferred_toolkit(
     return DeferredAgentToolkit(name, name, factory, functions)
 
 
+_DIGEST_MISS = "No toolkit 'read_digest'; did you mean 'read_digests'?"
+_DIGEST_AMBIGUITY = "Toolkit 'read_digest' has multiple functions: index, refresh; specify TOOLKIT.FUNCTION"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("error", "status", "detail"),
+    ("named", "failure", "status", "detail"),
     [
-        pytest.param(OSError("private settings"), 422, "No toolkit 'read_digest'", id="io"),
-        pytest.param(LookupError("private provider metadata"), 422, "No toolkit 'read_digest'", id="provider"),
-        pytest.param(PermissionError("private policy"), 422, "No toolkit 'read_digest'", id="denied"),
-        pytest.param(CliAuthenticationError("private authority"), 401, "Agent CLI authority is unavailable", id="auth"),
-        pytest.param(CliCatalogReloadedError("Configuration reloaded"), 422, "Configuration reloaded", id="reload"),
-        pytest.param(None, 422, "Invalid Agent CLI operation", id="stale"),
+        pytest.param(False, "absent", 422, _DIGEST_MISS, id="absent"),
+        pytest.param(False, "duplicate", 422, _DIGEST_MISS, id="duplicate"),
+        pytest.param(False, OSError("private settings"), 422, _DIGEST_MISS, id="io"),
+        pytest.param(False, LookupError("private provider metadata"), 422, _DIGEST_MISS, id="provider"),
+        pytest.param(False, PermissionError("private policy"), 422, _DIGEST_MISS, id="denied"),
+        pytest.param(
+            False,
+            CliAuthenticationError("private authority"),
+            401,
+            "Agent CLI authority is unavailable",
+            id="auth",
+        ),
+        pytest.param(
+            False,
+            CliCatalogReloadedError("Configuration reloaded"),
+            422,
+            "Configuration reloaded",
+            id="reload",
+        ),
+        pytest.param(False, None, 422, "Invalid Agent CLI operation", id="stale"),
+        pytest.param(True, "absent", 422, _DIGEST_AMBIGUITY, id="named-absent"),
+        pytest.param(True, TypeError("private factory error"), 422, _DIGEST_AMBIGUITY, id="named-type-error"),
+        pytest.param(True, "duplicate", 422, "Tool is unavailable", id="named-duplicate"),
     ],
 )
 async def test_inferred_describe_does_not_expose_setup_errors_or_mask_control_flow(
     tmp_path: Path,
-    error: Exception | None,
+    *,
+    named: bool,
+    failure: Exception | str | None,
     status: int,
     detail: str,
 ) -> None:
-    catalog = await _catalog(tmp_path, [_toolkit("read_digests", _named_tool("index"))])
+    toolkit = (
+        _toolkit("read_digest", _named_tool("index"), _named_tool("refresh"))
+        if named
+        else _toolkit("read_digests", _named_tool("index"))
+    )
+    catalog = await _catalog(tmp_path, [toolkit])
+    builds = 0
 
     async def materialize():
-        if error is not None:
-            raise error
+        nonlocal builds
+        builds += 1
+        if isinstance(failure, Exception):
+            raise failure
         owner.end_run_for_reload()
         return _toolkit("gazette", _named_tool("read_digest"))
 
     async def suggest(bindings, name):
-        return "read_digests"
+        assert not named, "a named toolkit's ambiguity needs no typo search"
+        return next((binding.key.toolkit for binding in bindings if binding.key.toolkit == "read_digests"), None)
 
-    catalog.add_deferred(DeferredAgentToolkit("gazette", "Gazette", materialize, frozenset({"read_digest"})))
+    if failure != "absent":
+        catalog.add_deferred(DeferredAgentToolkit("gazette", "Gazette", materialize, frozenset({"read_digest"})))
+    if failure == "duplicate":
+        catalog.add_deferred(DeferredAgentToolkit("periodical", "Periodical", materialize, frozenset({"read_digest"})))
     owner = live_turn_tools_for_test(
         CliTurnOwner(catalog.runtime_context.execution_identity, "turn", "run"),
         catalog=catalog,
@@ -2564,11 +2599,13 @@ async def test_inferred_describe_does_not_expose_setup_errors_or_mask_control_fl
             response = await client.post("/api/agent-cli/operations", json=request)
             assert response.status_code == status
             assert response.json() == {"detail": detail}
-            if type(error) is OSError:
-                named = ToolDescribeOperation(operation="tools.describe", toolkit="gazette", require_single=True)
+            assert builds == (0 if isinstance(failure, str) else 1)
+            if type(failure) is OSError:
+                explicit = ToolDescribeOperation(operation="tools.describe", toolkit="gazette", require_single=True)
                 with pytest.raises(OSError, match="private settings"):
-                    await owner.operation(window=window, operation=named)
+                    await owner.operation(window=window, operation=explicit)
             assert not catalog.prepared_keys("gazette")
+            assert not catalog.prepared_keys("periodical")
     finally:
         await owner.close()
 

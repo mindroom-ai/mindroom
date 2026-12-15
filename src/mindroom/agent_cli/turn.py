@@ -1118,14 +1118,27 @@ class LiveTurnTools(TurnToolBridge):
             raise CliOperationError(msg)
         return {"toolkit": toolkit, "functions": functions}
 
+    async def _describe_inferred(self, name: str, *, resolved: tuple[ToolKey, ...] = ()) -> dict[str, object] | None:
+        if (key := self.catalog.exact_key(name, resolved=resolved)) is None:
+            return None
+        try:
+            return await self._describe_function(key)
+        except (CliAuthenticationError, CliOperationError, _StaleAttemptError):
+            raise
+        except Exception:
+            # A refused or failed inferred bind must not reveal the candidate or its diagnostics.
+            return None
+
     async def _describe_named_call(self, toolkit: str, name: str) -> dict[str, object]:
         # This is an explicitly named namespace: let its authorized binding decide cardinality first.
         try:
             described = await self._describe_toolkit(toolkit, require_single=True)
         except AmbiguousToolkitError as exc:
-            if (key := self.catalog.exact_key(name, resolved=exc.keys)) is not None:
-                return await self._describe_function(key)
+            if (described := await self._describe_inferred(name, resolved=exc.keys)) is not None:
+                return described
             raise
+        except UnknownToolkitError:
+            raise PermissionError from None
         # An opaque deferred namespace cannot displace established shorthand, but a concrete owner can.
         if (key := self.catalog.exact_key(name, known_only=True)) is not None and key.toolkit != toolkit:
             raise PermissionError
@@ -1133,28 +1146,15 @@ class LiveTurnTools(TurnToolBridge):
 
     async def _describe_unqualified(self, operation: ToolDescribeOperation, toolkit: str) -> dict[str, object]:
         self._check_dispatch()
-        named = bool(self.catalog.prepared_keys(toolkit)) or self.catalog.has_deferred_toolkit(toolkit)
-        if named and not operation.require_single:
-            return await self._describe_toolkit(toolkit, require_single=False)
-        key, deferred = None, False
-        try:
-            if named:
+        if self.catalog.prepared_keys(toolkit) or self.catalog.has_deferred_toolkit(toolkit):
+            if operation.require_single:
                 return await self._describe_named_call(toolkit, operation.toolkit)
-            if (key := self.catalog.exact_key(operation.toolkit)) is not None:
-                deferred = self.catalog.has_deferred_toolkit(key.toolkit)
-                return await self._describe_function(key)
-        except (AmbiguousToolkitError, CliAuthenticationError, CliOperationError, _StaleAttemptError):
-            raise
-        except Exception as exc:
-            if not named and (key is None or deferred):
-                raise UnknownToolkitError(toolkit) from None
-            if not isinstance(exc, (PermissionError, ValueError, RuntimeError)):
-                raise
-            if named:
-                raise PermissionError from None
-        candidates = tuple(
-            binding for binding in self.catalog.bindings() if key is None or binding.key.toolkit != key.toolkit
-        )
+            return await self._describe_toolkit(toolkit, require_single=False)
+        # A miss may suggest only independently authorized bindings that predated inference.
+        candidates = self.catalog.bindings() if self._suggest_toolkit else ()
+        with suppress(UnknownToolError):  # For an unnamed selector, a collision is indistinguishable from a miss.
+            if (described := await self._describe_inferred(operation.toolkit)) is not None:
+                return described
         suggestion = await self._suggest_toolkit(candidates, toolkit) if self._suggest_toolkit else None
         raise UnknownToolkitError(toolkit, suggestion=suggestion)
 

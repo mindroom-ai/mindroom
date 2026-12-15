@@ -627,7 +627,7 @@ async def test_toolkit_typo_suggestions_follow_live_membership(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api", "enforce_turn_authorization")
-@pytest.mark.parametrize("failure", ["filter", "membership", "absent"])
+@pytest.mark.parametrize("failure", ["filter", "membership", "absent", "stale"])
 async def test_bare_denied_lazy_function_does_not_suggest_its_just_bound_owner(
     tmp_path: Path,
     room_member_runtime: ToolRuntimeContext,
@@ -650,12 +650,11 @@ async def test_bare_denied_lazy_function_does_not_suggest_its_just_bound_owner(
     async def materialize() -> AdaptedToolkit:
         nonlocal factory_calls
         factory_calls += 1
-        tools = [read_index] if failure == "absent" else [gazette, read_index]
+        tools = [read_index] if failure in {"absent", "stale"} else [gazette, read_index]
         return adapt_toolkit(Toolkit(name="mcp_gazette", tools=tools), key="mcp_gazette")
 
-    catalog.add_deferred(
-        DeferredAgentToolkit("mcp_gazette", "Gazette", materialize, frozenset({"gazette", "read_index"})),
-    )
+    functions = frozenset({"read_index"} if failure == "absent" else {"gazette", "read_index"})
+    catalog.add_deferred(DeferredAgentToolkit("mcp_gazette", "Gazette", materialize, functions))
     async with response_cli_lifetime() as lifetime:
         owner = _bound_owner(catalog, lifetime, tmp_path)
         async with owner._window("bash") as window:
@@ -685,9 +684,11 @@ async def test_bare_denied_lazy_function_does_not_suggest_its_just_bound_owner(
                 )
             qualified = describe.model_copy(update={"toolkit": "mcp_gazette", "function": "read_index"})
             assert (await owner.operation(window=window, operation=qualified))["function"] == "read_index"
-            if failure == "filter":
-                with pytest.raises(CliOperationError, match=r"^No toolkit 'gazette'$"):
+            if failure != "membership":
+                published = [await owner.operation(window=window, operation=op) for op in discovery]
+                with pytest.raises(CliOperationError, match=r"^No toolkit 'gazette'; did you mean 'mcp_gazette'\?$"):
                     await owner.operation(window=window, operation=describe)
+                assert [await owner.operation(window=window, operation=op) for op in discovery] == published
     assert factory_calls == 1
 
 
