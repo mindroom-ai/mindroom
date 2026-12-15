@@ -1,5 +1,7 @@
 # Reusable Matrix schedule slots
 
+> The [startup schedule bridge](2026-12-15-schedule-upgrade-design.md) supersedes the legacy in-place write and dual operational read described below.
+
 ## Decision
 
 A completed task must not cost every new client a permanent room-state entry.

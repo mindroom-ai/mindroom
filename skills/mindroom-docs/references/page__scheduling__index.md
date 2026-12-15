@@ -215,9 +215,10 @@ In a room MindRoom did not create, a room admin may need to raise one MindRoom a
 MindRoom only acts on schedule state written by its own owner, agent, or team accounts; schedule state written by any other account, including a room admin, is ignored and logged.
 The homeserver must support `GET /_matrix/client/v3/rooms/{roomId}/state/{eventType}/{stateKey}?format=event` (Matrix spec v1.16), as Synapse, Tuwunel, and Dendrite do; otherwise reading tasks fails.
 
-Upgrade Chat to a version that reads both schedule event types before upgrading the scheduler, and do not downgrade to a scheduler that cannot read pending slots.
-If a room grants write power separately for the legacy `com.mindroom.scheduled.task` type, grant it for `com.mindroom.scheduled.slot` too.
-Existing schedules do not need to be migrated.
+Upgrade Chat to a version that reads both schedule event types first, and do not downgrade the scheduler after it starts upgrading rooms.
+MindRoom automatically moves pending schedules to reusable slots when it restores their rooms, including rooms it joins later; existing task IDs still work for edits and cancellations.
+If a room grants write power separately for `com.mindroom.scheduled.task`, keep that permission for the upgrade and grant it for `com.mindroom.scheduled.slot` too.
+If MindRoom logs a blocked schedule upgrade, check the room permissions and restart after correcting them.
 
 The dashboard API's `GET /api/schedules?include_cancelled=true` includes completed, cancelled, and failed schedules still available to the room's MindRoom steward in Matrix state or timeline history.
 Retention, redaction, and room history visibility can remove older results; MindRoom keeps no separate archive.

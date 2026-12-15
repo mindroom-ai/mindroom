@@ -81,6 +81,7 @@ def _legacy_tags(thread_id: str, tags: dict[str, object]) -> dict[str, Any]:
 
 def _task(task_id: str, *, thread_id: str, status: str = "pending", **workflow: Any) -> dict[str, Any]:  # noqa: ANN401
     workflow.setdefault("schedule_type", "once")
+    workflow.setdefault("room_id", "!test:server")
     scheduled = ScheduledWorkflow(
         message="m",
         description="d",
@@ -126,10 +127,15 @@ def test_room_thread_facts_reads_tags_tasks_and_jobs(tmp_path: Path) -> None:
         _member(SCHEDULE_WRITER_ID),
         _tag("$resolved", "resolved"),
         _tag("$snoozed", "snoozed", _tag_record({"until": "2999-01-01T00:00:00+00:00"})),
-        _task("t1", thread_id="$later", execute_at=datetime(2999, 1, 1, tzinfo=UTC)),
-        _task("t2", thread_id="$later", schedule_type="cron", cron_schedule=CronSchedule(minute="0")),
-        _task("t3", thread_id="$soon", execute_at=datetime(2999, 1, 1, tzinfo=UTC)),
-        _task("t4", thread_id="$soon", execute_at=datetime(2998, 1, 1, tzinfo=UTC)),
+        _task("s1_t100000000000000_628b49d96dcde97a", thread_id="$later", execute_at=datetime(2999, 1, 1, tzinfo=UTC)),
+        _task(
+            "s1_t200000000000000_c44474038d459e40",
+            thread_id="$later",
+            schedule_type="cron",
+            cron_schedule=CronSchedule(minute="0"),
+        ),
+        _task("s1_t300000000000000_cece8a9cecfb6c7e", thread_id="$soon", execute_at=datetime(2999, 1, 1, tzinfo=UTC)),
+        _task("s1_t400000000000000_a2f1a68a3cf7bab1", thread_id="$soon", execute_at=datetime(2998, 1, 1, tzinfo=UTC)),
         _jobs([_job("j1", "$job"), _job("j2", "$approval", "awaiting_approval"), _job("j3", None)]),
     ]
     assert _facts(tmp_path, events) == {
@@ -212,12 +218,17 @@ def test_room_thread_facts_ignores_state_it_cannot_trust(tmp_path: Path) -> None
         _tag("$empty", "resolved", {}),
         _tag("$soon", "snoozed", _tag_record({"until": "soon"})),
         {**_tag("$listkey", "resolved"), "state_key": ["$listkey", "resolved"]},
-        _task("t1", thread_id="$past", execute_at=datetime(2000, 1, 1, tzinfo=UTC)),
-        _task("t2", thread_id="$new", new_thread=True),
-        _task("t3", thread_id="$cancelled", status="cancelled"),
-        {**_task("t4", thread_id="$foreign"), "sender": "@mallory:server"},
-        scheduled_task_state_event("t5", {"workflow": "[1, 2]", "status": "pending"}),
-        _task("t6", thread_id="$healthy", schedule_type="cron", cron_schedule=CronSchedule(minute="0")),
+        _task("s1_t100000000000000_628b49d96dcde97a", thread_id="$past", execute_at=datetime(2000, 1, 1, tzinfo=UTC)),
+        _task("s1_t200000000000000_c44474038d459e40", thread_id="$new", new_thread=True),
+        _task("s1_t300000000000000_cece8a9cecfb6c7e", thread_id="$cancelled", status="cancelled"),
+        {**_task("s1_t400000000000000_a2f1a68a3cf7bab1", thread_id="$foreign"), "sender": "@mallory:server"},
+        scheduled_task_state_event("s1_t500000000000000_f413e43d74f81787", {"workflow": "[1, 2]", "status": "pending"}),
+        _task(
+            "s1_t600000000000000_8a37b83c96f1aa17",
+            thread_id="$healthy",
+            schedule_type="cron",
+            cron_schedule=CronSchedule(minute="0"),
+        ),
         _jobs([_job("j1", "$mallory")], sender="@mallory:server"),
         _jobs([_job("j2", "$other")], state_key="@user:server"),
         _jobs([_job("j3", "$gone")], sender="@mindroom_gone:server"),

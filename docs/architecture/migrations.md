@@ -36,6 +36,13 @@ Chroma conversion is scheduled from existing publications for configured shared 
 The bridge hop also applies when restoring a backup older than the floor. See [Storage format and upgrade hops](../deployment/upgrades.md#storage-format-and-upgrade-hops).
 Immutable Matrix events, unrecoverable compaction provenance, and multi-GB historical turn blobs stay untouched where rewriting is impossible or impractical. Configuration security guards stay in place and reject unsafe input rather than rewriting it.
 
+## Matrix room state
+
+Pending schedules converge when a joined room is restored, not when the local storage stamp changes.
+The [schedule bridge](../dev/2026-12-15-schedule-upgrade-design.md) publishes a reusable slot before retiring its old state, because the homeserver cannot atomically replace two keys.
+Retire this converter only after deployments have booted the bridge and a room-state check finds no unresolved pending sources or old writers; an installation's local format stamp cannot prove either.
+Opt-in settled history is independent of that cutoff.
+
 ## Dependency-owned migrations
 
 - Nio owns its crypto store schema and preserves crypto and trust records; `matrix/legacy_crypto_upgrade.py` isolates only the pre-durable cutoff.

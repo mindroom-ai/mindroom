@@ -1,30 +1,42 @@
-"""Physical addresses for legacy tasks and generation-qualified schedule slots."""
+"""Physical addresses for generation-qualified schedule slots."""
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
+from base64 import urlsafe_b64encode
 from secrets import token_urlsafe
 
-from mindroom.matrix_content_keys import SCHEDULED_SLOT_EVENT_TYPE, SCHEDULED_TASK_EVENT_TYPE
+from mindroom.matrix_content_keys import SCHEDULED_SLOT_EVENT_TYPE
 
-__all__ = ["SETTLED_SCHEDULE_STATUSES", "new_slot_task_id", "schedule_address"]
+__all__ = ["SETTLED_SCHEDULE_STATUSES", "is_slot_task_id", "migrated_slot_id", "new_slot_task_id", "schedule_address"]
 
 SETTLED_SCHEDULE_STATUSES = frozenset({"completed", "cancelled", "failed"})
 # Tokens can contain underscores, so this must not be parsed by splitting on them.
 _SLOT_ID = re.compile(r"s1_([A-Za-z0-9_-]{16})_[A-Za-z0-9_-]{16}")
 
 
+def is_slot_task_id(task_id: str) -> bool:
+    """Recognize a full slot generation, not a bare physical key."""
+    return _SLOT_ID.fullmatch(task_id) is not None
+
+
 def schedule_address(task_id: str) -> tuple[str, str]:
-    """Return the Matrix state type and key for a logical task ID, never for a bare slot key."""
+    """Return the physical address of a full slot generation."""
     match = _SLOT_ID.fullmatch(task_id)
-    if match is not None:
-        return SCHEDULED_SLOT_EVENT_TYPE, f"v1:{match[1]}"
-    # LEGACY_COMPAT: One dedicated state event per task.
-    # Legacy format: The task ID is the entire state key of com.mindroom.scheduled.task.
-    # Last legacy release: v2026.12.448 at the slot change's base; the replacement uses generation IDs for new tasks.
-    # Handling: Keep reading and writing the original address, including recurring jobs that may never settle.
-    # Coverage: tests/test_scheduling.py::test_restore_starts_overdue_and_recurring_runners_without_firing.
-    return SCHEDULED_TASK_EVENT_TYPE, task_id
+    if match is None:
+        msg = f"Not a schedule slot generation: {task_id!r}"
+        raise ValueError(msg)
+    return SCHEDULED_SLOT_EVENT_TYPE, f"v1:{match[1]}"
+
+
+def migrated_slot_id(room_id: str, old_id: str) -> str:
+    """Derive both tokens of the sole generation an old handle can name."""
+    key = json.dumps(["mindroom.schedule.upgrade.v1", room_id, old_id]).encode()
+    digest = hashlib.sha256(key).digest()
+    slot, generation = (urlsafe_b64encode(part).decode() for part in (digest[:12], digest[12:24]))
+    return f"s1_{slot}_{generation}"
 
 
 def new_slot_task_id(*, reuse: str | None = None) -> str:

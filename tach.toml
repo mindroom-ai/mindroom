@@ -10080,8 +10080,29 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.scheduling.legacy_state"
+depends_on = ["mindroom.matrix_content_keys", "mindroom.scheduling.slots"]
+visibility = ["mindroom.scheduling.tasks", "mindroom.scheduling.legacy_upgrade"]
+
+[[modules]]
+path = "mindroom.scheduling.legacy_upgrade"
+depends_on = [
+    "mindroom.entity_resolution",
+    "mindroom.logging_config",
+    "mindroom.matrix.mentions",
+    "mindroom.matrix_content_keys",
+    "mindroom.scheduling.errors",
+    "mindroom.scheduling.executor",
+    "mindroom.scheduling.legacy_state",
+    "mindroom.scheduling.slots",
+    "mindroom.scheduling.tasks",
+]
+visibility = ["mindroom.scheduling.runtime"]
+
+[[modules]]
 path = "mindroom.scheduling.tasks"
 depends_on = [
+    "mindroom.scheduling.legacy_state",
     "mindroom.scheduling.slots",
     "mindroom.matrix.client_visible_messages",
     "mindroom.config.models",
@@ -10106,12 +10127,11 @@ depends_on = [
 [[modules]]
 path = "mindroom.scheduling.runtime"
 depends_on = [
-    "mindroom.scheduling.slots",
+    "mindroom.scheduling.legacy_upgrade",
     "mindroom.approval.manager",
     "mindroom.matrix_content_keys",
     "mindroom.entity_resolution",
     "mindroom.failure_text",
-    "mindroom.matrix.mentions",
     "mindroom.room_steward",
     "mindroom.scheduling.executor",
     "mindroom.scheduling.ownership",
@@ -10127,7 +10147,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.scheduling.ownership"
-depends_on = ["mindroom.scheduling.executor"]
+depends_on = []
 visibility = ["mindroom.scheduling.runtime"]
 
 [[modules]]

@@ -22,7 +22,7 @@ from mindroom.scheduling.slots import schedule_address
 from tests.matrix_state_helpers import save_matrix_state
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Mapping
     from pathlib import Path
 
     from mindroom.config.main import Config
@@ -60,6 +60,11 @@ def schedule_runtime_paths(tmp_path: Path, writer_id: str = SCHEDULE_WRITER_ID) 
     return runtime_paths
 
 
+def slot_content(task_id: str, content: dict[str, Any], owner: str = SCHEDULE_WRITER_ID) -> dict[str, Any]:
+    """Build a normal slot payload with the envelope fields required by every slot reader."""
+    return {"task_id": task_id, "owner": owner, "revision": "fixture-revision", **content}
+
+
 def scheduled_task_state_event(
     task_id: str,
     content: dict[str, Any],
@@ -72,7 +77,7 @@ def scheduled_task_state_event(
     return {
         "type": event_type,
         "state_key": state_key,
-        "content": content,
+        "content": slot_content(task_id, content),
         "sender": sender,
         "event_id": f"$state_{task_id}",
         "origin_server_ts": 1234567890,
@@ -130,7 +135,7 @@ def serve_stored_task(client: Any, room_id: str, task_id: str, content: dict[str
     client.room_get_state_event = AsyncMock(
         return_value=nio.RoomGetStateEventError(message="not found", status_code="M_NOT_FOUND")
         if content is None
-        else nio.RoomGetStateEventResponse(content, *schedule_address(task_id), room_id),
+        else nio.RoomGetStateEventResponse(slot_content(task_id, content), *schedule_address(task_id), room_id),
     )
     serve_task_state_events(client)
 
@@ -144,12 +149,13 @@ def joined_member_state(room_id: str, event_type: str, state_key: str = "") -> n
 def serve_task_state_events(
     client: Any,  # noqa: ANN401
     *,
-    sender: str | Callable[[str], str] = SCHEDULE_WRITER_ID,
+    sender: str = SCHEDULE_WRITER_ID,
+    events: Mapping[tuple[str, str], dict[str, Any]] | None = None,
 ) -> AsyncMock:
     """Answer the scheduler's ``format=event`` task reads from the client's ``room_get_state_event`` mock.
 
     Homeservers return the whole state event for ``format=event``.
-    This wraps each mocked state content in that envelope with ``sender``, or what it returns for the task ID, so the existing
+    Use the supplied event store when available; otherwise wrap the mocked content with ``sender``, so the existing
     ``room_get_state_event`` mock stays the single source of room state and its call count
     still measures state-event requests.
     The scheduler's check of the room's create event is answered as a homeserver honouring ``format=event``.
@@ -172,9 +178,18 @@ def serve_task_state_events(
         response = await client.room_get_state_event(room_id=room_id, event_type=event_type, state_key=state_key)
         if not isinstance(response, nio.RoomGetStateEventResponse):
             return response
-        writer = sender if isinstance(sender, str) else sender(state_key)
-        event = scheduled_task_state_event(state_key, response.content, room_id=room_id, sender=writer)
-        event.update(type=event_type, state_key=state_key)
+        event = (
+            events[event_type, state_key]
+            if events is not None
+            else {
+                "type": event_type,
+                "state_key": state_key,
+                "content": response.content,
+                "room_id": room_id,
+                "sender": sender,
+                "event_id": f"$state_{response.content.get('task_id', state_key)}",
+            }
+        )
         return nio.RoomGetStateEventResponse(event, event_type, state_key, room_id)
 
     client._send = AsyncMock(side_effect=send)

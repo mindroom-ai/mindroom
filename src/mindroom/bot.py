@@ -1775,8 +1775,13 @@ class AgentBot:
 
     async def ensure_rooms(self) -> None:
         """Join the rooms this entity belongs in and leave the ones it no longer does."""
-        await self._room_lifecycle.join_configured_rooms()
+        remaining = await self._room_lifecycle.join_configured_rooms()
         await self._room_lifecycle.leave_unconfigured_rooms()
+        # Manual DMs and rooms the owner administers can stay joined without a configured/replayed join.
+        if remaining:
+            still_joined = await self.current_joined_room_ids()
+            for room_id in sorted(remaining & (still_joined or frozenset())):
+                await self.orchestrator.scheduled_tasks.restore_room(self, room_id)
         if self._ingestion_session is not None:
             await subscribe_sliding_rooms(self._ingestion_session, self.config, self.rooms)
 

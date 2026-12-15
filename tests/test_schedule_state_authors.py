@@ -35,10 +35,13 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
 ROOM_ID = "!test:server"
-TASK_ID = "task1"
+TASK_ID = "s1_authors000000000_authors000000000"
+TASK_ADDRESS = ("com.mindroom.scheduled.slot", "v1:authors000000000")
 HUMAN_ID = "@mallory:server"
 RETIRED_AGENT_ID = "@mindroom_retired:server"
-TASK_STATE_PATH = "/_matrix/client/v3/rooms/%21test%3Aserver/state/com.mindroom.scheduled.task/task1?format=event"
+TASK_STATE_PATH = (
+    "/_matrix/client/v3/rooms/%21test%3Aserver/state/com.mindroom.scheduled.slot/v1%3Aauthors000000000?format=event"
+)
 CREATE_STATE_PATH = "/_matrix/client/v3/rooms/%21test%3Aserver/state/m.room.create"
 
 
@@ -59,6 +62,8 @@ def _pending_content(workflow: scheduling.ScheduledWorkflow) -> dict[str, Any]:
         "workflow": workflow.model_dump_json(),
         "status": "pending",
         "created_at": "2026-09-01T00:00:00+00:00",
+        "owner": SCHEDULE_WRITER_ID,
+        "revision": "r",
     }
 
 
@@ -70,7 +75,7 @@ def _room_with_task(content: dict[str, Any], *, sender: str) -> AsyncMock:
     async def read_state_event(room_id: str, event_type: str, state_key: str = "") -> nio.RoomGetStateEventResponse:
         if event_type == "m.room.member":
             return nio.RoomGetStateEventResponse({"membership": "join"}, event_type, state_key, room_id)
-        assert (room_id, event_type, state_key) == (ROOM_ID, "com.mindroom.scheduled.task", TASK_ID)
+        assert (room_id, event_type, state_key) == (ROOM_ID, *TASK_ADDRESS)
         return nio.RoomGetStateEventResponse(dict(content), event_type, state_key, room_id)
 
     client.room_get_state_event.side_effect = read_state_event
@@ -146,9 +151,14 @@ async def test_creatorless_task_written_by_human_is_ignored_without_cancellation
     workflow = _workflow(created_by=None)
     client = _room_with_task(_pending_content(workflow), sender=HUMAN_ID)
 
-    second_task_id = "task2"
+    second_task_id = "s1_task200000000000_8f0bb9074424c864"
     client.room_get_state.return_value.events.append(
-        scheduled_task_state_event(second_task_id, _pending_content(workflow), room_id=ROOM_ID, sender=HUMAN_ID),
+        scheduled_task_state_event(
+            second_task_id,
+            {**_pending_content(workflow), "task_id": second_task_id},
+            room_id=ROOM_ID,
+            sender=HUMAN_ID,
+        ),
     )
     bot = scheduling_bot(client)
     runtime = scheduled_task_runtime(runtime_paths, bot, config=Config())
@@ -266,8 +276,7 @@ async def test_task_polls_read_one_state_event_and_never_full_room_state(tmp_pat
         (
             nio.RoomGetStateEventResponse(
                 _pending_content(_workflow(created_by="@alice:server")),
-                "com.mindroom.scheduled.task",
-                TASK_ID,
+                *TASK_ADDRESS,
                 ROOM_ID,
             ),
             "was not returned as a full state event",
@@ -336,7 +345,7 @@ async def test_superseded_bot_task_named_by_state_content_never_fires(tmp_path: 
     async def ignore_format_event(_response_class: type, _method: str, path: str, **_kwargs: object) -> object:
         if path.startswith(CREATE_STATE_PATH):
             return nio.RoomGetStateEventResponse(dict(create_content), "m.room.create", "", ROOM_ID)
-        return nio.RoomGetStateEventResponse(dict(current_content), "com.mindroom.scheduled.task", TASK_ID, ROOM_ID)
+        return nio.RoomGetStateEventResponse(dict(current_content), *TASK_ADDRESS, ROOM_ID)
 
     client._send.side_effect = ignore_format_event
     client.room_get_state_event.side_effect = None

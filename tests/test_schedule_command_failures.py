@@ -42,7 +42,7 @@ if TYPE_CHECKING:
 ROOM_ID = "!test:server"
 THREAD_ID = "$thread"
 USER_ID = "@user:server"
-TASK_ID = "task123"
+TASK_ID = "s1_commands00000000_commands00000000"
 _STATE_ERROR = nio.RoomGetStateError.from_dict({"errcode": "M_FORBIDDEN", "error": "Not authorized"}, room_id=ROOM_ID)
 _STATE_WRITE_REFUSED = nio.RoomPutStateError(message="denied", status_code="M_FORBIDDEN")
 _TASK_READ_LIMITED = nio.RoomGetStateEventError(message="rate limited", status_code="M_LIMIT_EXCEEDED")
@@ -145,7 +145,10 @@ async def test_cancel_whose_task_cannot_be_read(
 
     reply = await _reply(tmp_path, f"!cancel_schedule {TASK_ID}", client=client)
 
-    assert reply == f"❌ Failed to get scheduled task `{TASK_ID}` from room `{ROOM_ID}`: {reason}"
+    assert (
+        reply
+        == f"❌ Failed to get scheduled task at `com.mindroom.scheduled.slot/v1:commands00000000` from room `{ROOM_ID}`: {reason}"
+    )
     client.room_put_state.assert_not_awaited()
 
 
@@ -195,7 +198,7 @@ async def test_state_write_timeout_gives_no_moderator_advice(tmp_path: Path) -> 
     reply = await _reply(tmp_path, f"!cancel_schedule {TASK_ID}", client=client)
 
     assert reply == (
-        f"❌ Failed to cancel task `{TASK_ID}`: Failed to persist scheduled task state for task `{TASK_ID}`: "
+        f"❌ Failed to cancel task `{TASK_ID}`: Failed to persist schedule state at `com.mindroom.scheduled.slot/v1:commands00000000`: "
         "TimeoutError: slow."
     )
 
@@ -262,7 +265,7 @@ def _serve_pending_tasks(client: AsyncMock, *task_ids: str) -> None:
 async def test_cancel_all_reports_what_failed(tmp_path: Path, write: AsyncMock, expected: str) -> None:
     """Cancelling every schedule counts the failures, unless none was cancelled and power is all that is missing."""
     client = make_matrix_client_mock()
-    _serve_pending_tasks(client, "first", "second")
+    _serve_pending_tasks(client, "s1_first00000000000_commands00000000", "s1_second0000000000_commands00000000")
     client.room_put_state = write
 
     reply = await _reply(tmp_path, "!cancel_schedule all", client=client)

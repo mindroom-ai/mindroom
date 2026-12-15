@@ -727,7 +727,7 @@ async def test_one_room_snapshot_suppresses_schedules_and_lifecycle_tags(tmp_pat
     filtered_state.assert_awaited_once_with(
         joined_client,
         room_id,
-        ("com.mindroom.scheduled.task", "com.mindroom.scheduled.slot", THREAD_TAGS_EVENT_TYPE),
+        ("com.mindroom.scheduled.slot", THREAD_TAGS_EVENT_TYPE),
     )
     joined_client.room_get_state.assert_not_awaited()
     unjoined_client.room_get_state.assert_not_awaited()

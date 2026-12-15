@@ -670,8 +670,10 @@ class TestIntegrationWithScheduling:
         client.room_put_state = AsyncMock(return_value=nio.RoomPutStateResponse("$scheduled-state", "!room:server"))
         config, room = _research_room_config()
 
+        task_id = "s1_history000000000_history000000000"
+        sender = entity_identity_registry(config, runtime_paths_for(config)).current_id("router").full_id
         existing_task = ScheduledTaskRecord(
-            task_id="task123",
+            task_id=task_id,
             room_id="!room:server",
             status="pending",
             created_at=datetime.now(UTC) - timedelta(hours=1),
@@ -691,17 +693,17 @@ class TestIntegrationWithScheduling:
         client.room_get_state_event.return_value = nio.RoomGetStateEventResponse(
             content={
                 "status": "pending",
+                "task_id": task_id,
+                "owner": sender,
+                "revision": "r",
                 "workflow": existing_task.workflow.model_dump_json(),
                 "created_at": existing_task.created_at.isoformat(),
             },
-            event_type="com.mindroom.scheduled.task",
-            state_key="task123",
+            event_type="com.mindroom.scheduled.slot",
+            state_key="v1:history000000000",
             room_id="!room:server",
         )
-        serve_task_state_events(
-            client,
-            sender=entity_identity_registry(config, runtime_paths_for(config)).current_id("router").full_id,
-        )
+        serve_task_state_events(client, sender=sender)
 
         message = await edit_scheduled_task(
             make_test_tool_runtime_context(
@@ -715,12 +717,12 @@ class TestIntegrationWithScheduling:
                 relations=make_relation_lookup(),
                 room=room,
             ),
-            task_id="task123",
+            task_id=task_id,
             delay_seconds=6 * 3600,
             clear_history_limit=clear_history_limit,
         )
 
-        assert "**Task ID:** `task123`" in message
+        assert f"**Task ID:** `{task_id}`" in message
         assert f"**Will post:** {original_message}" in message
         stored_content = client.room_put_state.await_args.kwargs["content"]
         stored_workflow = ScheduledWorkflow(**json.loads(stored_content["workflow"]))

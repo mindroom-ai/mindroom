@@ -18,7 +18,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
-from mindroom.matrix_content_keys import SCHEDULED_TASK_EVENT_TYPE
+from mindroom.matrix_content_keys import SCHEDULED_SLOT_EVENT_TYPE
 from mindroom.message_target import MessageTarget
 from mindroom.scheduling import runtime as scheduling_runtime
 from mindroom.scheduling import tasks as scheduling
@@ -26,6 +26,7 @@ from mindroom.scheduling.errors import ScheduledTaskStateReadError, ScheduledTas
 from mindroom.scheduling.executor import ScheduledWorkflowOutcome
 from mindroom.scheduling.recurring_schedule import RecurringOccurrence, _RecurringCheckpoint
 from mindroom.scheduling.runtime import ScheduledTaskRuntime, _TaskRunner
+from mindroom.scheduling.slots import schedule_address
 from mindroom.scheduling.tasks import (
     CronSchedule,
     ScheduledTaskRecord,
@@ -68,6 +69,7 @@ from tests.scheduling_helpers import (
     serve_room_schedule_state,
     serve_stored_task,
     serve_task_state_events,
+    slot_content,
 )
 
 if TYPE_CHECKING:
@@ -98,7 +100,9 @@ def test_silent_confirmation_describes_actual_visible_placement(new_thread: bool
         silent=True,
     )
 
-    response = scheduling._scheduled_task_response_text(workflow, task_id="task1234", config=Config())
+    response = scheduling._scheduled_task_response_text(
+        workflow, task_id="s1_task123400000000_1f711f38dbc63dfb", config=Config()
+    )
 
     assert "**Mode:** Silent (hidden trigger; no-report final omitted)" in response
     assert f"**Delivery:** {delivery}\n" in response
@@ -117,7 +121,7 @@ def test_recurring_confirmation_names_the_tasks_timezone() -> None:
 
     response = scheduling._scheduled_task_response_text(
         workflow,
-        task_id="task1234",
+        task_id="s1_task123400000000_1f711f38dbc63dfb",
         config=Config(timezone="UTC"),
     )
 
@@ -197,7 +201,7 @@ def _recording_state_writer(room_state: dict[str, dict[str, Any]]) -> tuple[Sche
         content: dict[str, Any],
         state_key: str,
     ) -> nio.RoomPutStateResponse:
-        room_state[state_key] = {
+        room_state[content["task_id"]] = {
             "type": event_type,
             "state_key": state_key,
             "content": dict(content),
@@ -220,9 +224,10 @@ def _serve_task_reads(client: AsyncMock, room_state: dict[str, dict[str, Any]]) 
     """Answer each task's own state read from the shared ``room_state`` store."""
 
     async def read(room_id: str, event_type: str, state_key: str) -> nio.Response:
-        if state_key not in room_state:
-            return nio.RoomGetStateEventError("missing", "M_NOT_FOUND")
-        return nio.RoomGetStateEventResponse(room_state[state_key]["content"], event_type, state_key, room_id)
+        for event in room_state.values():
+            if (event["type"], event["state_key"]) == (event_type, state_key):
+                return nio.RoomGetStateEventResponse(event["content"], event_type, state_key, room_id)
+        return nio.RoomGetStateEventError("missing", "M_NOT_FOUND")
 
     client.room_get_state_event = AsyncMock(side_effect=read)
 
@@ -367,9 +372,9 @@ async def test_restore_starts_overdue_and_recurring_runners_without_firing(
         client,
         "!test:server",
         [
-            {**scheduled_task_state_event("malformed_content", {}), "content": "not a dict"},
-            scheduled_task_state_event("old_cancelled", {"status": "cancelled"}),
-            scheduled_task_state_event("task_overdue", content),
+            {**scheduled_task_state_event("s1_malformed_conten_32efae1917613f09", {}), "content": "not a dict"},
+            scheduled_task_state_event("s1_old_cancelled000_ee6a45b5a5f87375", {"status": "cancelled"}),
+            scheduled_task_state_event("s1_task_overdue0000_67075461869ad216", content),
             scheduled_task_state_event(_NEW_TASK_ID, {**content, "task_id": _NEW_TASK_ID, "revision": "r"}),
         ],
     )
@@ -382,7 +387,7 @@ async def test_restore_starts_overdue_and_recurring_runners_without_firing(
 
     assert restored == 2
     assert [call.args for call in start.call_args_list] == [
-        ("general", "task_overdue", workflow),
+        ("general", "s1_task_overdue0000_67075461869ad216", workflow),
         ("general", _NEW_TASK_ID, workflow),
     ]
     execute.assert_not_called()
@@ -499,11 +504,11 @@ async def test_list_scheduled_tasks_real_implementation(tmp_path: Path) -> None:
     )
 
     pending_workflows = {
-        "task1": workflow1,
-        "task2": workflow2,
-        "task3": workflow3,
-        "task4": workflow4,
-        "task5": workflow5,
+        "s1_task100000000000_943be81e20336c53": workflow1,
+        "s1_task200000000000_8f0bb9074424c864": workflow2,
+        "s1_task300000000000_8e959441330190e3": workflow3,
+        "s1_task400000000000_5a5f490886bb10e0": workflow4,
+        "s1_task500000000000_738ac35498fd05a9": workflow5,
     }
     serve_full_room_state(
         client,
@@ -514,7 +519,7 @@ async def test_list_scheduled_tasks_real_implementation(tmp_path: Path) -> None:
                 for task_id, workflow in pending_workflows.items()
             ),
             # This one is completed, should not appear
-            scheduled_task_state_event("task6", {"status": "completed"}),
+            scheduled_task_state_event("s1_task600000000000_d44fb53a70ef3828", {"status": "completed"}),
         ],
     )
 
@@ -531,18 +536,18 @@ async def test_list_scheduled_tasks_real_implementation(tmp_path: Path) -> None:
 
     # Should show thread123 tasks plus room-level current-scope tasks, but not new_thread tasks in the main section.
     assert "**Scheduled Tasks:**" in result
-    assert "task1" in current_section
+    assert "s1_task100000000000_943be81e20336c53" in current_section
     assert "Test task 1" in current_section
     assert "Test message 1" in current_section
-    assert "task3" in current_section
+    assert "s1_task300000000000_8e959441330190e3" in current_section
     assert "Test task 3" in current_section
     assert "Test message 3" in current_section
-    assert "task4" in current_section
+    assert "s1_task400000000000_5a5f490886bb10e0" in current_section
     assert "Room-level task" in current_section
-    assert "task2" not in current_section  # Different thread
-    assert "task5" not in current_section  # New-thread task is listed separately
-    assert "task6" not in result  # Completed
-    assert "task5" in new_thread_section
+    assert "s1_task200000000000_8f0bb9074424c864" not in current_section  # Different thread
+    assert "s1_task500000000000_738ac35498fd05a9" not in current_section  # New-thread task is listed separately
+    assert "s1_task600000000000_d44fb53a70ef3828" not in result  # Completed
+    assert "s1_task500000000000_738ac35498fd05a9" in new_thread_section
     assert "New thread task" in new_thread_section
     assert "1 task(s) scheduled in other threads" in result
 
@@ -557,13 +562,13 @@ async def test_list_scheduled_tasks_real_implementation(tmp_path: Path) -> None:
     current_section2, _, new_thread_section2 = result2.partition("**New Room-Level Thread Roots:**")
 
     assert "**Scheduled Tasks:**" in result2
-    assert "task2" in current_section2
+    assert "s1_task200000000000_8f0bb9074424c864" in current_section2
     assert "Test task 2" in current_section2
     assert "Test message 2" in current_section2
-    assert "task4" in current_section2
-    assert "task1" not in current_section2
-    assert "task3" not in current_section2
-    assert "task5" in new_thread_section2
+    assert "s1_task400000000000_5a5f490886bb10e0" in current_section2
+    assert "s1_task100000000000_943be81e20336c53" not in current_section2
+    assert "s1_task300000000000_8e959441330190e3" not in current_section2
+    assert "s1_task500000000000_738ac35498fd05a9" in new_thread_section2
 
 
 @pytest.mark.asyncio
@@ -603,7 +608,9 @@ async def test_list_scheduled_tasks_tasks_in_other_threads(tmp_path: Path) -> No
 
     # Tasks only in other threads
     content = {"workflow": workflow.model_dump_json(), "status": "pending"}
-    serve_full_room_state(client, "!test:server", [scheduled_task_state_event("task1", content)])
+    serve_full_room_state(
+        client, "!test:server", [scheduled_task_state_event("s1_task100000000000_943be81e20336c53", content)]
+    )
 
     result = await list_scheduled_tasks(
         client=client,
@@ -639,11 +646,20 @@ async def test_list_scheduled_tasks_invalid_task_data(tmp_path: Path) -> None:
         client,
         "!test:server",
         [
-            scheduled_task_state_event("task1", {"status": "pending"}),  # Missing workflow
-            scheduled_task_state_event("task2", {"workflow": "invalid-json", "status": "pending"}),
+            scheduled_task_state_event(
+                "s1_task100000000000_943be81e20336c53", {"status": "pending"}
+            ),  # Missing workflow
+            scheduled_task_state_event(
+                "s1_task200000000000_8f0bb9074424c864", {"workflow": "invalid-json", "status": "pending"}
+            ),
             # A workflow object, not its JSON text
-            scheduled_task_state_event("task4", {"workflow": {"schedule_type": "once"}, "status": "pending"}),
-            scheduled_task_state_event("task3", {"workflow": valid_workflow.model_dump_json(), "status": "pending"}),
+            scheduled_task_state_event(
+                "s1_task400000000000_5a5f490886bb10e0", {"workflow": {"schedule_type": "once"}, "status": "pending"}
+            ),
+            scheduled_task_state_event(
+                "s1_task300000000000_8e959441330190e3",
+                {"workflow": valid_workflow.model_dump_json(), "status": "pending"},
+            ),
         ],
     )
 
@@ -657,11 +673,11 @@ async def test_list_scheduled_tasks_invalid_task_data(tmp_path: Path) -> None:
 
     # Should only show the valid task
     assert "**Scheduled Tasks:**" in result
-    assert "task3" in result
+    assert "s1_task300000000000_8e959441330190e3" in result
     assert "Valid task" in result
-    assert "task1" not in result  # Missing workflow
-    assert "task2" not in result  # Invalid workflow JSON
-    assert "task4" not in result  # Workflow object instead of JSON text
+    assert "s1_task100000000000_943be81e20336c53" not in result  # Missing workflow
+    assert "s1_task200000000000_8f0bb9074424c864" not in result  # Invalid workflow JSON
+    assert "s1_task400000000000_5a5f490886bb10e0" not in result  # Workflow object instead of JSON text
 
 
 @pytest.mark.asyncio
@@ -680,8 +696,8 @@ async def test_run_once_task_stops_when_cancelled_via_matrix_state() -> None:
         thread_id="$thread123",
     )
 
-    pending_record = _record("task_once_cancelled", workflow)
-    cancelled_record = _record("task_once_cancelled", workflow, status="cancelled")
+    pending_record = _record("s1_task_once_cancel_10876a447f430a93", workflow)
+    cancelled_record = _record("s1_task_once_cancel_10876a447f430a93", workflow, status="cancelled")
     fetch_count = 0
 
     async def _fetch_task(*_args: object, **_kwargs: object) -> ScheduledTaskRecord:
@@ -699,7 +715,7 @@ async def test_run_once_task_stops_when_cancelled_via_matrix_state() -> None:
     ):
         await run_once_task(
             client,
-            "task_once_cancelled",
+            "s1_task_once_cancel_10876a447f430a93",
             workflow,
             config,
             _runtime_paths(),
@@ -735,7 +751,7 @@ async def test_run_once_task_executes_latest_state_workflow_and_marks_it_complet
         thread_id="$thread123",
     )
 
-    record = _record("task_once_updated", updated_workflow)
+    record = _record("s1_task_once_update_807131ebc7dc0460", updated_workflow)
 
     with (
         patch("mindroom.scheduling.runtime.get_scheduled_task", new=AsyncMock(side_effect=[record, record])),
@@ -746,7 +762,7 @@ async def test_run_once_task_executes_latest_state_workflow_and_marks_it_complet
     ):
         await run_once_task(
             client,
-            "task_once_updated",
+            "s1_task_once_update_807131ebc7dc0460",
             initial_workflow,
             config,
             _runtime_paths(),
@@ -760,8 +776,8 @@ async def test_run_once_task_executes_latest_state_workflow_and_marks_it_complet
     client.room_put_state.assert_awaited_once()
     put_kwargs = client.room_put_state.await_args.kwargs
     assert put_kwargs["room_id"] == "!test:server"
-    assert put_kwargs["event_type"] == SCHEDULED_TASK_EVENT_TYPE
-    assert put_kwargs["state_key"] == "task_once_updated"
+    assert put_kwargs["event_type"] == SCHEDULED_SLOT_EVENT_TYPE
+    assert put_kwargs["state_key"] == schedule_address("s1_task_once_update_807131ebc7dc0460")[1]
     assert put_kwargs["content"]["status"] == "completed"
     assert put_kwargs["content"]["workflow"] == updated_workflow.model_dump_json()
     assert put_kwargs["content"]["created_at"] == record.created_at.isoformat()
@@ -784,12 +800,14 @@ async def test_run_once_task_retries_transient_state_read_failure(tmp_path: Path
     )
     state_response = nio.RoomGetStateEventResponse(
         content={
-            "task_id": "task_once_retry",
+            "task_id": "s1_task_once_retry0_aef4b9d0bfa9b4e2",
             "workflow": workflow.model_dump_json(),
             "status": "pending",
+            "owner": SCHEDULE_WRITER_ID,
+            "revision": "r",
         },
-        event_type=SCHEDULED_TASK_EVENT_TYPE,
-        state_key="task_once_retry",
+        event_type=SCHEDULED_SLOT_EVENT_TYPE,
+        state_key=schedule_address("s1_task_once_retry0_aef4b9d0bfa9b4e2")[1],
         room_id="!test:server",
     )
     task_reads = iter(
@@ -825,7 +843,7 @@ async def test_run_once_task_retries_transient_state_read_failure(tmp_path: Path
     ):
         await run_once_task(
             client,
-            "task_once_retry",
+            "s1_task_once_retry0_aef4b9d0bfa9b4e2",
             workflow,
             config,
             schedule_runtime_paths(tmp_path),
@@ -833,7 +851,7 @@ async def test_run_once_task_retries_transient_state_read_failure(tmp_path: Path
         )
 
     sleep.assert_awaited_once()
-    assert sum(SCHEDULED_TASK_EVENT_TYPE in call.args[2] for call in client._send.await_args_list) == 3
+    assert sum(SCHEDULED_SLOT_EVENT_TYPE in call.args[2] for call in client._send.await_args_list) == 3
     execute.assert_awaited_once()
     failure_notice.assert_not_awaited()
     assert client.room_put_state.await_args.kwargs["content"]["status"] == "completed"
@@ -855,7 +873,7 @@ async def test_run_once_task_marks_failed_after_execution_failure() -> None:
         room_id="!test:server",
         thread_id="$thread123",
     )
-    pending_record = _record("task_once_failed", workflow)
+    pending_record = _record("s1_task_once_failed_9ace4ed63c1f83e9", workflow)
 
     with (
         patch(
@@ -869,7 +887,7 @@ async def test_run_once_task_marks_failed_after_execution_failure() -> None:
     ):
         await run_once_task(
             client,
-            "task_once_failed",
+            "s1_task_once_failed_9ace4ed63c1f83e9",
             workflow,
             config,
             _runtime_paths(),
@@ -879,7 +897,7 @@ async def test_run_once_task_marks_failed_after_execution_failure() -> None:
     execute_mock.assert_awaited_once()
     client.room_put_state.assert_awaited_once()
     put_kwargs = client.room_put_state.await_args.kwargs
-    assert put_kwargs["state_key"] == "task_once_failed"
+    assert put_kwargs["state_key"] == schedule_address("s1_task_once_failed_9ace4ed63c1f83e9")[1]
     assert put_kwargs["content"]["status"] == "failed"
     assert put_kwargs["content"]["workflow"] == workflow.model_dump_json()
 
@@ -918,7 +936,7 @@ async def test_run_cron_task_executes_latest_state_workflow(tmp_path: Path) -> N
     )
     admin = object()
 
-    record = _record("task_cron_updated", updated_workflow)
+    record = _record("s1_task_cron_update_1dbfabce7f679503", updated_workflow)
 
     with (
         patch("mindroom.scheduling.runtime.get_scheduled_task", new=AsyncMock(side_effect=[record, record])),
@@ -930,7 +948,7 @@ async def test_run_cron_task_executes_latest_state_workflow(tmp_path: Path) -> N
     ):
         await run_cron_task(
             client,
-            "task_cron_updated",
+            "s1_task_cron_update_1dbfabce7f679503",
             initial_workflow,
             config,
             schedule_runtime_paths(tmp_path),
@@ -1022,7 +1040,7 @@ async def test_run_cron_task_stops_when_cancelled_via_matrix_state() -> None:
     )
 
     async def _fetch_task(*_args: object, **_kwargs: object) -> ScheduledTaskRecord:
-        return _record("task_cron_cancelled", workflow, status="cancelled")
+        return _record("s1_task_cron_cancel_771d66cc1df34a5d", workflow, status="cancelled")
 
     with (
         patch("mindroom.scheduling.runtime.get_scheduled_task", side_effect=_fetch_task),
@@ -1033,7 +1051,7 @@ async def test_run_cron_task_stops_when_cancelled_via_matrix_state() -> None:
     ):
         await run_cron_task(
             client,
-            "task_cron_cancelled",
+            "s1_task_cron_cancel_771d66cc1df34a5d",
             workflow,
             config,
             _runtime_paths(),
@@ -1047,7 +1065,10 @@ async def test_run_cron_task_stops_when_cancelled_via_matrix_state() -> None:
 @pytest.mark.parametrize(
     ("cancel", "expected"),
     [
-        (partial(cancel_scheduled_task, task_id="task1"), "✅ Cancelled task `task1`"),
+        (
+            partial(cancel_scheduled_task, task_id="s1_task100000000000_943be81e20336c53"),
+            "✅ Cancelled task `s1_task100000000000_943be81e20336c53`",
+        ),
         (cancel_all_scheduled_tasks, "✅ Cancelled 1 scheduled task(s)"),
     ],
     ids=["single", "all"],
@@ -1071,8 +1092,14 @@ async def test_scheduled_task_cancellation_persists_through_the_room_steward(
         room_id="!test:server",
         thread_id="$thread",
     )
-    content = {"task_id": "task1", "workflow": workflow.model_dump_json(), "status": "pending"}
-    serve_room_schedule_state(client, "!test:server", [scheduled_task_state_event("task1", content)])
+    content = {
+        "task_id": "s1_task100000000000_943be81e20336c53",
+        "workflow": workflow.model_dump_json(),
+        "status": "pending",
+    }
+    serve_room_schedule_state(
+        client, "!test:server", [scheduled_task_state_event("s1_task100000000000_943be81e20336c53", content)]
+    )
 
     with patch.object(state_writers, "cancel_runner") as cancel_runner:
         result = await cancel(
@@ -1083,11 +1110,11 @@ async def test_scheduled_task_cancellation_persists_through_the_room_steward(
         )
 
     assert result == expected
-    cancel_runner.assert_called_once_with("task1")
+    cancel_runner.assert_called_once_with("s1_task100000000000_943be81e20336c53")
     client.room_put_state.assert_not_awaited()
     router.room_put_state.assert_awaited_once()
-    assert room_state["task1"]["content"]["status"] == "cancelled"
-    assert room_state["task1"]["content"]["workflow"] == workflow.model_dump_json()
+    assert room_state["s1_task100000000000_943be81e20336c53"]["content"]["status"] == "cancelled"
+    assert room_state["s1_task100000000000_943be81e20336c53"]["content"]["workflow"] == workflow.model_dump_json()
 
 
 @pytest.mark.asyncio
@@ -1104,7 +1131,7 @@ async def test_cancel_scheduled_task_keeps_transient_state_read_retryable(tmp_pa
         await cancel_scheduled_task(
             client=client,
             room_id="!test:server",
-            task_id="taskcancel",
+            task_id="s1_taskcancel000000_281bee8032cb9b71",
             runtime_paths=schedule_runtime_paths(tmp_path),
         )
 
@@ -1152,9 +1179,9 @@ async def test_cancel_all_scheduled_tasks(tmp_path: Path) -> None:
                 },
             )
             for task_id, workflow, status in [
-                ("task1", workflow1, "pending"),
-                ("task2", workflow2, "pending"),
-                ("task3", workflow1, "cancelled"),  # Already cancelled
+                ("s1_task100000000000_943be81e20336c53", workflow1, "pending"),
+                ("s1_task200000000000_8f0bb9074424c864", workflow2, "pending"),
+                ("s1_task300000000000_8e959441330190e3", workflow1, "cancelled"),  # Already cancelled
             ]
         ],
     )
@@ -1177,29 +1204,34 @@ async def test_cancel_all_scheduled_tasks(tmp_path: Path) -> None:
     # Verify the calls were made with correct parameters
     calls = client.room_put_state.call_args_list
     expected_workflows = {
-        "task1": workflow1.model_dump_json(),
-        "task2": workflow2.model_dump_json(),
+        "s1_task100000000000_943be81e20336c53": workflow1.model_dump_json(),
+        "s1_task200000000000_8f0bb9074424c864": workflow2.model_dump_json(),
     }
     for call in calls:
-        state_key = call.kwargs["state_key"]
+        task_id = call.kwargs["content"]["task_id"]
+        assert call.kwargs["state_key"] == schedule_address(task_id)[1]
         assert call.kwargs["room_id"] == "!test:server"
-        assert call.kwargs["event_type"] == "com.mindroom.scheduled.task"
-        assert state_key in ["task1", "task2"]
+        assert call.kwargs["event_type"] == SCHEDULED_SLOT_EVENT_TYPE
+        assert task_id in ["s1_task100000000000_943be81e20336c53", "s1_task200000000000_8f0bb9074424c864"]
         assert call.kwargs["content"]["status"] == "cancelled"
-        assert call.kwargs["content"]["task_id"] == state_key
-        assert call.kwargs["content"]["workflow"] == expected_workflows[state_key]
+        assert call.kwargs["content"]["workflow"] == expected_workflows[task_id]
         assert "created_at" in call.kwargs["content"]
 
 
 @pytest.mark.asyncio
-async def test_a_task_stored_without_a_status_is_pending_to_listing_and_cancel_all(tmp_path: Path) -> None:
-    """Listing and cancelling all read one pending rule, so cancelling all ends every task that listing shows."""
+async def test_slot_without_status_is_ignored_by_listing_and_cancel_all(tmp_path: Path) -> None:
+    """A slot does not inherit the historical default for missing status."""
     client = AsyncMock()
     workflow = _pending_once_workflow()
     serve_room_schedule_state(
         client,
         "!test:server",
-        [scheduled_task_state_event("statusless", {"task_id": "statusless", "workflow": workflow.model_dump_json()})],
+        [
+            scheduled_task_state_event(
+                "s1_statusless000000_a88e6957a29abca3",
+                {"task_id": "s1_statusless000000_a88e6957a29abca3", "workflow": workflow.model_dump_json()},
+            )
+        ],
     )
     client.room_put_state = AsyncMock(
         return_value=nio.RoomPutStateResponse.from_dict({"event_id": "$event123"}, room_id="!test:server"),
@@ -1209,9 +1241,9 @@ async def test_a_task_stored_without_a_status_is_pending_to_listing_and_cancel_a
     listed = await get_scheduled_tasks_for_room(client, "!test:server", runtime_paths)
     result = await cancel_all_scheduled_tasks(client=client, room_id="!test:server", runtime_paths=runtime_paths)
 
-    assert [task.task_id for task in listed] == ["statusless"]
-    assert result == "✅ Cancelled 1 scheduled task(s)"
-    assert client.room_put_state.await_args.kwargs["content"]["status"] == "cancelled"
+    assert not listed
+    assert result == "No scheduled tasks to cancel."
+    client.room_put_state.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1235,13 +1267,18 @@ async def test_cancel_all_scheduled_tasks_rereads_each_task_before_cancelling(
         room_id="!test:server",
         thread_id="$thread",
     )
-    content = {"task_id": "task1", "workflow": workflow.model_dump_json(), "status": "pending"}
-    serve_full_room_state(client, "!test:server", [scheduled_task_state_event("task1", content)])
+    content = {
+        "task_id": "s1_task100000000000_943be81e20336c53",
+        "workflow": workflow.model_dump_json(),
+        "status": "pending",
+    }
+    serve_full_room_state(
+        client, "!test:server", [scheduled_task_state_event("s1_task100000000000_943be81e20336c53", content)]
+    )
     client.room_get_state_event = AsyncMock(
         return_value=nio.RoomGetStateEventResponse(
-            {**content, "status": status},
-            SCHEDULED_TASK_EVENT_TYPE,
-            "task1",
+            slot_content("s1_task100000000000_943be81e20336c53", {**content, "status": status}),
+            *schedule_address("s1_task100000000000_943be81e20336c53"),
             "!test:server",
         ),
     )
@@ -1274,10 +1311,17 @@ async def test_cancel_all_scheduled_tasks_cancels_only_scheduled_task_state(tmp_
         thread_id="$thread",
     )
     task = scheduled_task_state_event(
-        "task1",
-        {"task_id": "task1", "workflow": workflow.model_dump_json(), "status": "pending"},
+        "s1_task100000000000_943be81e20336c53",
+        {
+            "task_id": "s1_task100000000000_943be81e20336c53",
+            "workflow": workflow.model_dump_json(),
+            "status": "pending",
+        },
     )
-    other = {**scheduled_task_state_event("other1", {"status": "pending"}), "type": "com.mindroom.other"}
+    other = {
+        **scheduled_task_state_event("s1_other10000000000_0ef821e6aa54508c", {"status": "pending"}),
+        "type": "com.mindroom.other",
+    }
     serve_room_schedule_state(client, "!test:server", [task, other])
 
     result = await cancel_all_scheduled_tasks(
@@ -1287,14 +1331,17 @@ async def test_cancel_all_scheduled_tasks_cancels_only_scheduled_task_state(tmp_
     )
 
     assert result == "✅ Cancelled 1 scheduled task(s)"
-    assert client.room_put_state.await_args.kwargs["state_key"] == "task1"
+    assert (
+        client.room_put_state.await_args.kwargs["state_key"]
+        == schedule_address("s1_task100000000000_943be81e20336c53")[1]
+    )
 
 
 @pytest.mark.asyncio
 async def test_get_scheduled_tasks_for_room_skips_cancelled_without_workflow(tmp_path: Path) -> None:
     """Cancelled tasks must carry the same workflow payload as active tasks."""
     client = AsyncMock()
-    event = scheduled_task_state_event("old_cancelled", {"status": "cancelled"})
+    event = scheduled_task_state_event("s1_old_cancelled000_ee6a45b5a5f87375", {"status": "cancelled"})
     serve_full_room_state(client, "!test:server", [event])
 
     tasks = await get_scheduled_tasks_for_room(
@@ -1316,10 +1363,10 @@ async def test_pending_task_reads_never_parse_finished_tasks(tmp_path: Path) -> 
         client,
         "!test:server",
         [
-            scheduled_task_state_event("done", {**stored, "status": "completed"}),
-            scheduled_task_state_event("broken", {**stored, "status": "failed"}),
-            scheduled_task_state_event("stopped", {**stored, "status": "cancelled"}),
-            scheduled_task_state_event("next", {**stored, "status": "pending"}),
+            scheduled_task_state_event("s1_done000000000000_a4c3ed04a95a3da1", {**stored, "status": "completed"}),
+            scheduled_task_state_event("s1_broken0000000000_f526795c95399cea", {**stored, "status": "failed"}),
+            scheduled_task_state_event("s1_stopped000000000_8322e87d24582952", {**stored, "status": "cancelled"}),
+            scheduled_task_state_event("s1_next000000000000_c6c1c9a9c8543f1e", {**stored, "status": "pending"}),
         ],
     )
 
@@ -1334,8 +1381,8 @@ async def test_pending_task_reads_never_parse_finished_tasks(tmp_path: Path) -> 
             runtime_paths=schedule_runtime_paths(tmp_path),
         )
 
-    assert [task.task_id for task in tasks] == ["next"]
-    assert [call.args[1] for call in parse.call_args_list] == ["next"]
+    assert [task.task_id for task in tasks] == ["s1_next000000000000_c6c1c9a9c8543f1e"]
+    assert [call.args[1] for call in parse.call_args_list] == ["s1_next000000000000_c6c1c9a9c8543f1e"]
 
 
 def test_pending_schedule_thread_ids_excludes_new_threads_and_non_pending(tmp_path: Path) -> None:
@@ -1355,10 +1402,14 @@ def test_pending_schedule_thread_ids_excludes_new_threads_and_non_pending(tmp_pa
     }
     state = nio.RoomGetStateResponse(
         [
-            event("thread", ScheduledWorkflow(**workflow_fields, thread_id="$thread")),
-            event("main", ScheduledWorkflow(**workflow_fields, thread_id="main")),
-            event("new", ScheduledWorkflow(**workflow_fields, new_thread=True)),
-            event("cancelled", ScheduledWorkflow(**workflow_fields, thread_id="$cancelled"), status="cancelled"),
+            event("s1_thread0000000000_39200d1e8a8dbbb6", ScheduledWorkflow(**workflow_fields, thread_id="$thread")),
+            event("s1_main000000000000_0d6e4079e36703eb", ScheduledWorkflow(**workflow_fields, thread_id="main")),
+            event("s1_new0000000000000_11507a0e2f5e69d5", ScheduledWorkflow(**workflow_fields, new_thread=True)),
+            event(
+                "s1_cancelled0000000_8b47045eb7b8ca42",
+                ScheduledWorkflow(**workflow_fields, thread_id="$cancelled"),
+                status="cancelled",
+            ),
         ],
         room_id="!test:server",
     )
@@ -1394,7 +1445,9 @@ async def test_get_scheduled_task_raises_on_transient_matrix_error(tmp_path: Pat
     serve_task_state_events(client)
 
     with pytest.raises(ScheduledTaskStateReadError, match="M_LIMIT_EXCEEDED Slow down"):
-        await get_scheduled_task(client, "!test:server", "task123", schedule_runtime_paths(tmp_path))
+        await get_scheduled_task(
+            client, "!test:server", "s1_task123000000000_e2a1849abd734128", schedule_runtime_paths(tmp_path)
+        )
 
 
 @pytest.mark.asyncio
@@ -1454,9 +1507,9 @@ async def test_threaded_schedule_edit_preserves_persisted_placement(
     )
     await persist_scheduled_task_state(
         client=client,
-        owner_id=None,
+        owner_id=SCHEDULE_WRITER_ID,
         room_id="!test:server",
-        task_id="task123",
+        task_id="s1_task123000000000_e2a1849abd734128",
         workflow=workflow,
         writers=state_writers,
         config=Config(),
@@ -1474,12 +1527,12 @@ async def test_threaded_schedule_edit_preserves_persisted_placement(
                 scheduled_by="@alice:server",
                 task_runtime=state_writers,
             ),
-            task_id="task123",
+            task_id="s1_task123000000000_e2a1849abd734128",
             description="Updated description",
         )
 
     assert "Updated task" in result
-    saved = await get_scheduled_task(client, "!test:server", "task123", runtime_paths)
+    saved = await get_scheduled_task(client, "!test:server", "s1_task123000000000_e2a1849abd734128", runtime_paths)
     assert saved is not None
     assert saved.workflow.description == "Updated description"
     assert saved.workflow.execute_at == workflow.execute_at
@@ -1514,14 +1567,15 @@ async def test_edit_scheduled_task_persists_through_the_room_steward_and_preserv
     client.room_get_state_event = AsyncMock(
         return_value=nio.RoomGetStateEventResponse(
             content={
-                "task_id": "taskedit",
+                "task_id": "s1_taskedit00000000_5d3fa95965d743f1",
                 "workflow": existing_workflow.model_dump_json(),
                 "status": "pending",
                 "owner": "@mindroom_assistant:server",
+                "revision": "original",
                 "created_at": datetime(2026, 1, 1, 12, 0, tzinfo=UTC).isoformat(),
             },
-            event_type=SCHEDULED_TASK_EVENT_TYPE,
-            state_key="taskedit",
+            event_type=SCHEDULED_SLOT_EVENT_TYPE,
+            state_key=schedule_address("s1_taskedit00000000_5d3fa95965d743f1")[1],
             room_id="!test:server",
         ),
     )
@@ -1539,16 +1593,16 @@ async def test_edit_scheduled_task_persists_through_the_room_steward_and_preserv
                 scheduled_by="@bob:server",
                 task_runtime=state_writers,
             ),
-            task_id="taskedit",
+            task_id="s1_taskedit00000000_5d3fa95965d743f1",
             message="updated message",
             description="updated task",
             delay_seconds=600,
         )
 
-    assert "✅ Updated task `taskedit`." in result
+    assert "✅ Updated task `s1_taskedit00000000_5d3fa95965d743f1`." in result
     router.room_put_state.assert_awaited_once()
     tasks = await get_scheduled_tasks_for_room(client=client, room_id="!test:server", runtime_paths=runtime_paths)
-    assert [task.task_id for task in tasks] == ["taskedit"]
+    assert [task.task_id for task in tasks] == ["s1_taskedit00000000_5d3fa95965d743f1"]
     assert tasks[0].workflow.message == "updated message"
     assert tasks[0].workflow.silent is True
     assert tasks[0].workflow.created_by == "@bob:server"
@@ -1578,8 +1632,8 @@ async def test_an_explicit_argument_alone_makes_an_edit(tmp_path: Path, argument
     serve_stored_task(
         client,
         "!test:server",
-        "taskedit",
-        {"task_id": "taskedit", "status": "pending", "workflow": stored.model_dump_json()},
+        "s1_taskedit00000000_5d3fa95965d743f1",
+        {"task_id": "s1_taskedit00000000_5d3fa95965d743f1", "status": "pending", "workflow": stored.model_dump_json()},
     )
 
     with patch(
@@ -1595,7 +1649,7 @@ async def test_an_explicit_argument_alone_makes_an_edit(tmp_path: Path, argument
                     room=_matrix_room("!test:server"),
                     scheduled_by="@bob:server",
                 ),
-                task_id="taskedit",
+                task_id="s1_taskedit00000000_5d3fa95965d743f1",
             )
         client.room_put_state.assert_not_awaited()
 
@@ -1607,11 +1661,11 @@ async def test_an_explicit_argument_alone_makes_an_edit(tmp_path: Path, argument
                 room=_matrix_room("!test:server"),
                 scheduled_by="@alice:server",
             ),
-            task_id="taskedit",
+            task_id="s1_taskedit00000000_5d3fa95965d743f1",
             **{argument: value},
         )
 
-    assert "✅ Updated task `taskedit`." in result
+    assert "✅ Updated task `s1_taskedit00000000_5d3fa95965d743f1`." in result
     assert json.loads(client.room_put_state.await_args.kwargs["content"]["workflow"])[argument] == value
 
 
@@ -1644,11 +1698,12 @@ async def test_save_edited_scheduled_task_preserves_created_at(tmp_path: Path) -
         room_id="!test:server",
     )
     existing_task = ScheduledTaskRecord(
-        task_id="task123",
+        task_id="s1_task123000000000_e2a1849abd734128",
         room_id="!test:server",
         status="pending",
         created_at=created_at,
         workflow=existing_workflow,
+        revision="original",
         owner_id=SCHEDULE_WRITER_ID,
     )
 
@@ -1657,9 +1712,12 @@ async def test_save_edited_scheduled_task_preserves_created_at(tmp_path: Path) -
             "status": "pending",
             "workflow": existing_task.workflow.model_dump_json(),
             "created_at": created_at.isoformat(),
+            "task_id": existing_task.task_id,
+            "revision": existing_task.revision,
+            "owner": SCHEDULE_WRITER_ID,
         },
-        event_type=SCHEDULED_TASK_EVENT_TYPE,
-        state_key="task123",
+        event_type=SCHEDULED_SLOT_EVENT_TYPE,
+        state_key=schedule_address("s1_task123000000000_e2a1849abd734128")[1],
         room_id="!test:server",
     )
     updated_task = await save_edited_scheduled_task(
@@ -1682,7 +1740,7 @@ async def test_save_edited_scheduled_task_rejects_schedule_type_change(tmp_path:
     client = AsyncMock()
     serve_task_state_events(client)
     existing_task = ScheduledTaskRecord(
-        task_id="task123",
+        task_id="s1_task123000000000_e2a1849abd734128",
         room_id="!test:server",
         status="pending",
         created_at=datetime(2026, 1, 1, 12, 0, tzinfo=UTC),
@@ -1758,9 +1816,9 @@ async def test_persist_scheduled_task_state_raises_on_matrix_error() -> None:
     with pytest.raises(SchedulingError, match=r"^I need moderator rights in this room to save schedules\.$"):
         await persist_scheduled_task_state(
             client=client,
-            owner_id=None,
+            owner_id=SCHEDULE_WRITER_ID,
             room_id="!test:server",
-            task_id="task1234",
+            task_id="s1_task123400000000_1f711f38dbc63dfb",
             workflow=workflow,
             config=Config(),
         )
@@ -1784,7 +1842,9 @@ async def test_a_status_write_describes_a_task_without_a_timezone_in_the_current
     )
     writers = scheduled_task_runtime(_runtime_paths(), scheduling_bot(client), config=Config(timezone="Asia/Tokyo"))
 
-    await scheduling_runtime._save_task_status(client, _record("taskcron", workflow), "failed", writers=writers)
+    await scheduling_runtime._save_task_status(
+        client, _record("s1_taskcron00000000_1ea24eb6a3e1ca3c", workflow), "failed", writers=writers
+    )
 
     content = client.room_put_state.await_args.kwargs["content"]
     assert (content["status"], content["cron_description"]) == ("failed", "At 09:00, only in January (Asia/Tokyo)")
@@ -1825,7 +1885,7 @@ async def test_task_state_is_written_by_the_room_steward_or_refused_for_lack_of_
         scheduling_bot(agent_client, agent_name="general"),
         config=Config(),
     )
-    record = _record("taskdone", _pending_once_workflow())
+    record = _record("s1_taskdone00000000_d6245cc35dedd8bf", _pending_once_workflow())
 
     async def save() -> None:
         await scheduling_runtime._save_task_status(
@@ -1837,7 +1897,10 @@ async def test_task_state_is_written_by_the_room_steward_or_refused_for_lack_of_
 
     if agent_writes:
         await save()
-        assert agent_client.room_put_state.await_args.kwargs["state_key"] == "taskdone"
+        assert (
+            agent_client.room_put_state.await_args.kwargs["state_key"]
+            == schedule_address("s1_taskdone00000000_d6245cc35dedd8bf")[1]
+        )
         assert agent_client.room_put_state.await_args.kwargs["content"]["status"] == "completed"
         router_client.room_put_state.assert_not_awaited()
     else:
@@ -1871,9 +1934,9 @@ async def test_persist_scheduled_task_state_includes_cron_description(task_timez
 
     await persist_scheduled_task_state(
         client=client,
-        owner_id=None,
+        owner_id=SCHEDULE_WRITER_ID,
         room_id="!test:server",
-        task_id="task1234",
+        task_id="s1_task123400000000_1f711f38dbc63dfb",
         workflow=workflow,
         config=Config(timezone="Asia/Tokyo"),
     )
@@ -1901,9 +1964,9 @@ async def test_persist_scheduled_task_state_omits_cron_description_for_one_time_
 
     await persist_scheduled_task_state(
         client=client,
-        owner_id=None,
+        owner_id=SCHEDULE_WRITER_ID,
         room_id="!test:server",
-        task_id="task1234",
+        task_id="s1_task123400000000_1f711f38dbc63dfb",
         workflow=workflow,
         config=Config(),
     )
@@ -2090,10 +2153,10 @@ async def test_steward_write_failure_that_is_not_about_power_gives_no_moderator_
     writers = scheduled_task_runtime(_runtime_paths(), scheduling_bot(writer, agent_name="general"), config=Config())
 
     with pytest.raises(SchedulingError, match="Failed to persist") as exc_info:
-        await scheduling._put_scheduled_task_state_content(
+        await scheduling.put_schedule_state(
             client=client,
             room_id="!test:server",
-            task_id="taskfail",
+            address=schedule_address("s1_taskfail00000000_9275ceb352e369a8"),
             content={},
             writers=writers,
         )
@@ -2140,7 +2203,7 @@ async def test_schedule_task_fails_when_active_write_returns_unexpected_response
 
     message = str(exc_info.value)
     assert message.startswith("Failed to schedule: ")
-    assert "Failed to persist scheduled task state" in message
+    assert "Failed to persist schedule state" in message
     start_task.assert_not_called()
 
 
@@ -2476,8 +2539,16 @@ async def test_a_stored_task_without_a_timezone_keeps_the_global_timezone(tmp_pa
         thread_id="$thread",
         room_id="!test:server",
     ).model_dump(mode="json", exclude={"timezone"})
-    content = {"task_id": "task1234", "status": "pending", "workflow": json.dumps(stored_workflow)}
-    room_state: dict[str, dict[str, Any]] = {"task1234": scheduled_task_state_event("task1234", content)}
+    content = {
+        "task_id": "s1_task123400000000_1f711f38dbc63dfb",
+        "status": "pending",
+        "workflow": json.dumps(stored_workflow),
+    }
+    room_state: dict[str, dict[str, Any]] = {
+        "s1_task123400000000_1f711f38dbc63dfb": scheduled_task_state_event(
+            "s1_task123400000000_1f711f38dbc63dfb", content
+        )
+    }
     client.room_get_state = AsyncMock(side_effect=lambda room_id: _room_state_response(room_id, room_state))
     _serve_task_reads(client, room_state)
     [legacy_task] = await get_scheduled_tasks_for_room(
@@ -2515,7 +2586,7 @@ async def test_a_stored_task_without_a_timezone_keeps_the_global_timezone(tmp_pa
                 task_runtime=_recording_state_writer(room_state)[0],
                 agent_name="atlas",
             ),
-            task_id="task1234",
+            task_id="s1_task123400000000_1f711f38dbc63dfb",
             description="Standup at 9",
         )
 
@@ -2568,7 +2639,11 @@ async def test_recurring_task_listing_names_each_tasks_timezone(tmp_path: Path) 
         "!test:server",
         [
             scheduled_task_state_event(task_id, {"workflow": workflow.model_dump_json(), "status": "pending"})
-            for task_id, workflow in [("kolkata", kolkata_task), ("global", global_task), ("local_la", local_task)]
+            for task_id, workflow in [
+                ("s1_kolkata000000000_6689106ca7922c30", kolkata_task),
+                ("s1_global0000000000_8001c27439650c5c", global_task),
+                ("s1_local_la00000000_de3a443e0adc8b5c", local_task),
+            ]
         ],
     )
 
@@ -2579,9 +2654,9 @@ async def test_recurring_task_listing_names_each_tasks_timezone(tmp_path: Path) 
         config=Config(timezone="Asia/Tokyo"),
     )
 
-    assert "• `kolkata` - At 09:00 (Asia/Kolkata)\n" in listed
-    assert "• `global` - At 09:00 (Asia/Tokyo)\n" in listed
-    assert "• `local_la` - At 09:00 (America/Los_Angeles)\n" in listed
+    assert "• `s1_kolkata000000000_6689106ca7922c30` - At 09:00 (Asia/Kolkata)\n" in listed
+    assert "• `s1_global0000000000_8001c27439650c5c` - At 09:00 (Asia/Tokyo)\n" in listed
+    assert "• `s1_local_la00000000_de3a443e0adc8b5c` - At 09:00 (America/Los_Angeles)\n" in listed
 
 
 @pytest.mark.asyncio
@@ -2830,10 +2905,13 @@ async def test_edit_scheduled_task_enforces_cron_timezone_type_and_history_invar
         timezone="UTC",
         history_limit=3,
     )
-    for task_id, wf in [("legacy1", legacy_cron), ("once1", once_task)]:
+    for task_id, wf in [
+        ("s1_legacy1000000000_b54c8da7ba366af8", legacy_cron),
+        ("s1_once100000000000_e129b7ef636b25a5", once_task),
+    ]:
         await persist_scheduled_task_state(
             client=client,
-            owner_id=None,
+            owner_id=SCHEDULE_WRITER_ID,
             room_id="!test:server",
             task_id=task_id,
             workflow=wf,
@@ -2849,7 +2927,7 @@ async def test_edit_scheduled_task_enforces_cron_timezone_type_and_history_invar
         with pytest.raises(SchedulingError, match="Cannot set both history_limit and clear_history_limit"):
             await edit_scheduled_task(
                 ctx,
-                task_id="once1",
+                task_id="s1_once100000000000_e129b7ef636b25a5",
                 history_limit=5,
                 clear_history_limit=True,
             )
@@ -2858,19 +2936,19 @@ async def test_edit_scheduled_task_enforces_cron_timezone_type_and_history_invar
         with pytest.raises(SchedulingError, match="cron_expression is only valid for cron schedules"):
             await edit_scheduled_task(
                 ctx,
-                task_id="once1",
+                task_id="s1_once100000000000_e129b7ef636b25a5",
                 cron="0 9 * * *",
             )
         with pytest.raises(SchedulingError, match="Cannot set execute_at or delay_seconds on a cron schedule"):
             await edit_scheduled_task(
                 ctx,
-                task_id="legacy1",
+                task_id="s1_legacy1000000000_b54c8da7ba366af8",
                 delay_seconds=60,
             )
         with pytest.raises(SchedulingError, match="Provide at most one"):
             await edit_scheduled_task(
                 ctx,
-                task_id="once1",
+                task_id="s1_once100000000000_e129b7ef636b25a5",
                 execute_at="2027-06-02T12:00:00Z",
                 delay_seconds=60,
             )
@@ -2879,17 +2957,19 @@ async def test_edit_scheduled_task_enforces_cron_timezone_type_and_history_invar
         with pytest.raises(SchedulingError, match="legacy UTC cron schedule without also passing `cron`"):
             await edit_scheduled_task(
                 ctx,
-                task_id="legacy1",
+                task_id="s1_legacy1000000000_b54c8da7ba366af8",
                 timezone="Europe/Berlin",
             )
 
         # 4. Passing cron upgrades legacy UTC cron to local-time cron in task timezone
         await edit_scheduled_task(
             ctx,
-            task_id="legacy1",
+            task_id="s1_legacy1000000000_b54c8da7ba366af8",
             cron="0 9 * * *",
         )
-        upgraded = await get_scheduled_task(client, "!test:server", "legacy1", runtime_paths)
+        upgraded = await get_scheduled_task(
+            client, "!test:server", "s1_legacy1000000000_b54c8da7ba366af8", runtime_paths
+        )
         assert upgraded is not None
         assert upgraded.workflow.timezone == "America/Los_Angeles"
         assert upgraded.workflow.cron_timezone == "America/Los_Angeles"
@@ -2897,10 +2977,10 @@ async def test_edit_scheduled_task_enforces_cron_timezone_type_and_history_invar
         # 5. Once local-time, updating timezone alone updates both timezone and cron_timezone
         await edit_scheduled_task(
             ctx,
-            task_id="legacy1",
+            task_id="s1_legacy1000000000_b54c8da7ba366af8",
             timezone="Europe/Berlin",
         )
-        moved = await get_scheduled_task(client, "!test:server", "legacy1", runtime_paths)
+        moved = await get_scheduled_task(client, "!test:server", "s1_legacy1000000000_b54c8da7ba366af8", runtime_paths)
         assert moved is not None
         assert moved.workflow.timezone == "Europe/Berlin"
         assert moved.workflow.cron_timezone == "Europe/Berlin"
@@ -2918,19 +2998,21 @@ async def test_edit_scheduled_task_enforces_cron_timezone_type_and_history_invar
         )
         await persist_scheduled_task_state(
             client=client,
-            owner_id=None,
+            owner_id=SCHEDULE_WRITER_ID,
             room_id="!test:server",
-            task_id="api_tz1",
+            task_id="s1_api_tz1000000000_631815d76e450c12",
             workflow=split_tz_cron,
             writers=state_writers,
             config=config,
         )
         await edit_scheduled_task(
             ctx,
-            task_id="api_tz1",
+            task_id="s1_api_tz1000000000_631815d76e450c12",
             cron="0 10 * * *",
         )
-        after_tool_edit = await get_scheduled_task(client, "!test:server", "api_tz1", runtime_paths)
+        after_tool_edit = await get_scheduled_task(
+            client, "!test:server", "s1_api_tz1000000000_631815d76e450c12", runtime_paths
+        )
         assert after_tool_edit is not None
         assert after_tool_edit.workflow.cron_timezone == "Europe/Berlin"
         assert after_tool_edit.workflow.timezone == "America/Los_Angeles"
@@ -2940,6 +3022,6 @@ async def test_edit_scheduled_task_enforces_cron_timezone_type_and_history_invar
         with pytest.raises(SchedulingError, match="not available in this room"):
             await edit_scheduled_task(
                 ctx,
-                task_id="once1",
+                task_id="s1_once100000000000_e129b7ef636b25a5",
                 message="@other do this",
             )

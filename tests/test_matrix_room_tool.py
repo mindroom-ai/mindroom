@@ -38,7 +38,7 @@ from mindroom.matrix.client_visible_messages import RawRoomEventResponse, Resolv
 from mindroom.matrix.event_types import BACKGROUND_JOBS_EVENT_TYPE
 from mindroom.matrix.room_thread_pages import RoomThreadsPageError
 from mindroom.matrix.state import MatrixState
-from mindroom.matrix_content_keys import ROOM_THREAD_MODE_EVENT_TYPE, SCHEDULED_TASK_EVENT_TYPES
+from mindroom.matrix_content_keys import ROOM_THREAD_MODE_EVENT_TYPE, SCHEDULED_SLOT_EVENT_TYPE
 from mindroom.matrix_filtered_state import AUTHORIZATION_STATE_TYPES
 from mindroom.message_target import MessageTarget
 from mindroom.reactive_triggers.store import ReactiveTriggerStore
@@ -2025,7 +2025,7 @@ async def test_threads_requests_only_state_the_listing_uses(workflow: str | None
             "m.room.pinned_events",
             THREAD_TAGS_EVENT_TYPE,
             BACKGROUND_JOBS_EVENT_TYPE,
-            *SCHEDULED_TASK_EVENT_TYPES,
+            SCHEDULED_SLOT_EVENT_TYPE,
         )
         assert payload["threads"][0]["workflow"] == "done"
     else:

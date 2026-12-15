@@ -435,8 +435,8 @@ class BotRoomLifecycle:
         if event_id is None:
             self._logger().warning("Managed room notice delivery failed", room_id=room.room_id)
 
-    async def join_configured_rooms(self) -> None:
-        """Join all rooms this bot should preserve across restarts."""
+    async def join_configured_rooms(self) -> set[str]:
+        """Join rooms this bot should preserve, returning existing rooms outside this recovery pass."""
         invited_rooms = await self._invited_room_ids_after_joined_invites()
         client = self._client()
         joined_rooms = await get_joined_rooms(client)
@@ -498,6 +498,7 @@ class BotRoomLifecycle:
             self.deps.agent_name,
             self.deps.get_agent_bot,
         )
+        return current_rooms - configured_and_retained - invited_only
 
     async def _forget_unreachable_invited_room(self, room_id: str, error: HttpError) -> bool:
         """Remove a stale saved room, without dropping its pending invite or racing a new join."""

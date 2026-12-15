@@ -104,3 +104,20 @@ async def test_router_restores_tasks_without_rejoining_existing_room(tmp_path: P
     mock_join.assert_not_awaited()
     restore_room.assert_awaited_once_with(bot, "lobby")
     mock_welcome.assert_awaited_once_with("lobby")
+
+
+@pytest.mark.asyncio
+async def test_setup_also_restores_a_still_joined_unconfigured_room_once(tmp_path: Path) -> None:
+    """A retained manual room has no configured join callback; a configured room must not be scanned twice."""
+    config = _bind_runtime(Config(models={"default": {"provider": "openai", "id": "test-model"}}), tmp_path)
+    room_id = "!manual-dm:localhost"
+    bot, restore_room = _bot_with_scheduled_task_runtime(ROUTER_AGENT_NAME, config, ("lobby", room_id))
+    with (
+        patch("mindroom.bot_room_lifecycle.get_joined_rooms", new=AsyncMock(return_value=["lobby", room_id])),
+        patch("mindroom.bot.get_joined_rooms", new=AsyncMock(return_value=["lobby", room_id])),
+        patch("mindroom.matrix.client_room_admin.join_room", new=AsyncMock(return_value=RoomJoinOutcome.JOINED)),
+        patch("mindroom.bot_room_lifecycle.BotRoomLifecycle.send_welcome_message_if_empty", new=AsyncMock()),
+    ):
+        await bot.ensure_rooms()
+
+    assert [call.args for call in restore_room.await_args_list] == [(bot, "lobby"), (bot, room_id)]

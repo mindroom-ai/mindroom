@@ -55,7 +55,7 @@ if TYPE_CHECKING:
 
 
 _SCHEDULE_WRITER = "@router:server"
-_TASK_ID = "owner123"
+_TASK_ID = "s1_owner00000000000_owner00000000000"
 _SLOT_ID = "s1_abc_defghijklmno_ABC_DEFGHIJKLMNO"
 
 
@@ -91,6 +91,7 @@ def _owner_schedule(
         "status": "pending",
         "created_at": "2026-09-01T00:00:00+00:00",
         "owner": writer,
+        "revision": "r",
     }
 
     async def read_state(room_id: str, event_type: str, state_key: str = "") -> object:
@@ -203,8 +204,7 @@ async def test_creatorless_schedule_is_invalid_and_left_untouched(owner_membersh
     """A schedule without a recorded creator has no requester to run as, so it is invalid state that is never rewritten."""
     client, _, state = _owner_schedule([{"membership": "join"}], created_by=None)
 
-    with pytest.raises(SchedulingError, match="has invalid stored state"):
-        await _runnable(client, owner_membership_runtime_paths)
+    assert await _runnable(client, owner_membership_runtime_paths) is None
 
     assert state["status"] == "pending"
     client.room_put_state.assert_not_awaited()
@@ -888,20 +888,11 @@ def _owner_room_state(members: dict[str, int]) -> list[dict[str, Any]]:
     ]
 
 
-def _owner_workflow() -> scheduling.ScheduledWorkflow:
-    return scheduling.ScheduledWorkflow(
-        schedule_type="once",
-        execute_at=datetime.now(UTC) + timedelta(hours=1),
-        message="Check the queue",
-        description="Queue check",
-        room_id=_OWNER_ROOM,
-        created_by="@alice:server",
-    )
-
-
 def test_owner_room_view_parses_only_matrix_state() -> None:
     """The room view never parses MindRoom's own state, of which a busy room holds thousands of events."""
-    finished = [scheduled_task_state_event(f"done{index}", {"status": "completed"}) for index in range(3)]
+    finished = [
+        scheduled_task_state_event(f"s1_test000000000000_{index:016d}", {"status": "completed"}) for index in range(3)
+    ]
     state = _owner_room_state({_ROUTER_ID: 100, _ALPHA: 0})
 
     with patch.object(nio.Event, "parse_event", wraps=nio.Event.parse_event) as parse:
@@ -909,38 +900,3 @@ def test_owner_room_view_parses_only_matrix_state() -> None:
 
     assert [call.args[0]["type"] for call in parse.call_args_list] == [event["type"] for event in state]
     assert set(room.users) == {_ROUTER_ID, _ALPHA}
-
-
-@pytest.mark.parametrize(
-    ("members", "reader", "candidates"),
-    [
-        # The message mentions an agent that left, then one that is joined; every agent follows by Matrix ID.
-        ({_ROUTER_ID: 100, _ALPHA: 0, _BETA: 0}, _ALPHA, [_ZETA, _BETA, _ALPHA, _BETA, _ZETA]),
-        ({_ROUTER_ID: 100, _BETA: 0, _ZETA: 0}, _BETA, [_ALPHA, _BETA, _ZETA]),
-    ],
-    ids=["first-mentioned-joined", "lowest-joined"],
-)
-def test_router_owned_task_goes_to_an_eligible_joined_agent(
-    members: dict[str, int],
-    reader: str,
-    candidates: list[str],
-) -> None:
-    """A legacy task goes to the first joined mention, or the lowest joined agent ID without a mention."""
-    room = ownership.room_from_state(_OWNER_ROOM, reader, _owner_room_state(members))
-
-    owner = ownership.legacy_router_task_owner(room, _owner_workflow(), agent_ids=candidates)
-
-    assert owner == _BETA
-
-
-def test_router_owned_task_with_no_agent_is_skipped() -> None:
-    """A task the router owned has no owner in a room that only the router, or an agent that may not post, is in."""
-    workflow = _owner_workflow()
-    candidates = [_ALPHA, _BETA]
-    router_only = ownership.room_from_state(_OWNER_ROOM, _ROUTER_ID, _owner_room_state({_ROUTER_ID: 100}))
-    muted_state = _owner_room_state({_ROUTER_ID: 100, _ALPHA: 0})
-    muted_state[0]["content"]["events_default"] = 50
-    muted = ownership.room_from_state(_OWNER_ROOM, _ROUTER_ID, muted_state)
-
-    assert ownership.legacy_router_task_owner(router_only, workflow, agent_ids=candidates) is None
-    assert ownership.legacy_router_task_owner(muted, workflow, agent_ids=candidates) is None

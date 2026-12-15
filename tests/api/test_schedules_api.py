@@ -278,7 +278,6 @@ def test_list_schedules_reports_an_unreadable_room_beside_the_readable_ones(
 ) -> None:
     """A room whose state cannot be read is reported with the reason instead of looking empty or failing the list."""
     _configure_agent_rooms(temp_config_file, ["!readable:localhost", "!unreadable:localhost"])
-    stored = _stored()
 
     async def room_get_state(room_id: str) -> object:
         if room_id == "!unreadable:localhost":
@@ -286,7 +285,13 @@ def test_list_schedules_reports_an_unreadable_room_beside_the_readable_ones(
                 raise failure
             return failure
         return nio.RoomGetStateResponse.from_dict(
-            [scheduled_task_state_event("abc12345", stored, room_id=room_id)],
+            [
+                scheduled_task_state_event(
+                    "s1_abc1234500000000_14f8f4bb8c0e79a0",
+                    _stored(room_id=room_id),
+                    room_id=room_id,
+                ),
+            ],
             room_id=room_id,
         )
 
@@ -296,7 +301,9 @@ def test_list_schedules_reports_an_unreadable_room_beside_the_readable_ones(
 
     assert response.status_code == 200
     data = response.json()
-    assert [(task["task_id"], task["room_id"]) for task in data["tasks"]] == [("abc12345", "!readable:localhost")]
+    assert [(task["task_id"], task["room_id"]) for task in data["tasks"]] == [
+        ("s1_abc1234500000000_14f8f4bb8c0e79a0", "!readable:localhost"),
+    ]
     assert data["unreadable_rooms"] == [
         {
             "room_id": "!unreadable:localhost",
@@ -323,7 +330,13 @@ def test_list_schedules_reads_a_room_configured_by_alias_under_its_room_id(
     )
     client.room_get_state = AsyncMock(
         return_value=nio.RoomGetStateResponse.from_dict(
-            [scheduled_task_state_event("abc12345", _stored(), room_id="!test_room:localhost")],
+            [
+                scheduled_task_state_event(
+                    "s1_abc1234500000000_14f8f4bb8c0e79a0",
+                    _stored(room_id="!test_room:localhost"),
+                    room_id="!test_room:localhost",
+                ),
+            ],
             room_id="!test_room:localhost",
         ),
     )
@@ -333,7 +346,9 @@ def test_list_schedules_reads_a_room_configured_by_alias_under_its_room_id(
     data = response.json()
     client.room_resolve_alias.assert_awaited_once_with("#gone:localhost")
     client.room_get_state.assert_awaited_once_with("!test_room:localhost")
-    assert [(task["task_id"], task["room_id"]) for task in data["tasks"]] == [("abc12345", "!test_room:localhost")]
+    assert [(task["task_id"], task["room_id"]) for task in data["tasks"]] == [
+        ("s1_abc1234500000000_14f8f4bb8c0e79a0", "!test_room:localhost"),
+    ]
     assert data["unreadable_rooms"] == [
         {
             "room_id": "#gone:localhost",
@@ -370,7 +385,13 @@ def test_list_schedules_reports_an_alias_whose_lookup_broke_off_beside_the_reada
     )
     client.room_get_state = AsyncMock(
         return_value=nio.RoomGetStateResponse.from_dict(
-            [scheduled_task_state_event("abc12345", _stored(), room_id="!readable:localhost")],
+            [
+                scheduled_task_state_event(
+                    "s1_abc1234500000000_14f8f4bb8c0e79a0",
+                    _stored(room_id="!readable:localhost"),
+                    room_id="!readable:localhost",
+                ),
+            ],
             room_id="!readable:localhost",
         ),
     )
@@ -378,7 +399,9 @@ def test_list_schedules_reports_an_alias_whose_lookup_broke_off_beside_the_reada
 
     assert response.status_code == 200
     data = response.json()
-    assert [(task["task_id"], task["room_id"]) for task in data["tasks"]] == [("abc12345", "!readable:localhost")]
+    assert [(task["task_id"], task["room_id"]) for task in data["tasks"]] == [
+        ("s1_abc1234500000000_14f8f4bb8c0e79a0", "!readable:localhost"),
+    ]
     assert data["unreadable_rooms"] == [
         {
             "room_id": "#flaky:localhost",
@@ -413,7 +436,13 @@ def test_list_reads_room_through_joined_agent_without_owner_account(test_client:
     member = make_matrix_client_mock(user_id="@mindroom_member:localhost")
     member.room_get_state = AsyncMock(
         return_value=nio.RoomGetStateResponse.from_dict(
-            [scheduled_task_state_event("abc12345", _stored(), room_id="!test_room:localhost")],
+            [
+                scheduled_task_state_event(
+                    "s1_abc1234500000000_14f8f4bb8c0e79a0",
+                    _stored(room_id="!test_room:localhost"),
+                    room_id="!test_room:localhost",
+                ),
+            ],
             room_id="!test_room:localhost",
         ),
     )
@@ -424,7 +453,9 @@ def test_list_reads_room_through_joined_agent_without_owner_account(test_client:
 
     assert response.status_code == 200
     data = response.json()
-    assert [(task["task_id"], task["room_id"]) for task in data["tasks"]] == [("abc12345", "!test_room:localhost")]
+    assert [(task["task_id"], task["room_id"]) for task in data["tasks"]] == [
+        ("s1_abc1234500000000_14f8f4bb8c0e79a0", "!test_room:localhost"),
+    ]
     assert data["unreadable_rooms"] == []
     outsider.room_get_state.assert_not_awaited()
 
@@ -435,7 +466,13 @@ async def test_a_stopping_bot_waits_for_the_read_it_is_lent_for_and_is_not_lent_
     """A bot's stop waits for the listing that reads through its client, and the next listing reads through another."""
     _record_test_room()
     state = nio.RoomGetStateResponse.from_dict(
-        [scheduled_task_state_event("abc12345", _stored(), room_id="!test_room:localhost")],
+        [
+            scheduled_task_state_event(
+                "s1_abc1234500000000_14f8f4bb8c0e79a0",
+                _stored(room_id="!test_room:localhost"),
+                room_id="!test_room:localhost",
+            ),
+        ],
         room_id="!test_room:localhost",
     )
     reading, finish = asyncio.Event(), asyncio.Event()
@@ -468,8 +505,8 @@ async def test_a_stopping_bot_waits_for_the_read_it_is_lent_for_and_is_not_lent_
 
     assert stop_waited
     assert [[task["task_id"] for task in response.json()["tasks"]] for response in (first, second)] == [
-        ["abc12345"],
-        ["abc12345"],
+        ["s1_abc1234500000000_14f8f4bb8c0e79a0"],
+        ["s1_abc1234500000000_14f8f4bb8c0e79a0"],
     ]
     steward.room_get_state.assert_awaited_once()
     other.room_get_state.assert_awaited_once()
@@ -484,8 +521,11 @@ def test_room_with_no_joined_bot_is_unreadable(test_client: TestClient) -> None:
     reason = "Unable to retrieve scheduled tasks: no agent that joined room `!test_room:localhost` is running right now"
 
     listing = test_client.get("/api/schedules")
-    edit = test_client.put("/api/schedules/abc12345", json={"room_id": "test_room", "message": "updated"})
-    cancel = test_client.delete("/api/schedules/abc12345", params={"room_id": "test_room"})
+    edit = test_client.put(
+        "/api/schedules/s1_abc1234500000000_14f8f4bb8c0e79a0",
+        json={"room_id": "test_room", "message": "updated"},
+    )
+    cancel = test_client.delete("/api/schedules/s1_abc1234500000000_14f8f4bb8c0e79a0", params={"room_id": "test_room"})
 
     assert listing.status_code == 200
     assert listing.json()["tasks"] == []
@@ -592,7 +632,7 @@ def test_list_schedules_describes_each_task_in_its_own_timezone(test_client: Tes
 def test_update_schedule_once_success(test_client: TestClient) -> None:
     """Update endpoint should persist prompt and once schedule changes."""
     existing_task = _task(
-        "abc12345",
+        "s1_abc1234500000000_14f8f4bb8c0e79a0",
         execute_at=datetime(2026, 2, 10, 9, 0, tzinfo=UTC),
         description="Original description",
         message="@mindroom_test_agent original",
@@ -611,7 +651,7 @@ def test_update_schedule_once_success(test_client: TestClient) -> None:
         silent=True,
     )
     updated_task = ScheduledTaskRecord(
-        task_id="abc12345",
+        task_id="s1_abc1234500000000_14f8f4bb8c0e79a0",
         room_id="test_room",
         status="pending",
         created_at=existing_task.created_at,
@@ -625,7 +665,7 @@ def test_update_schedule_once_success(test_client: TestClient) -> None:
         patch("mindroom.api.schedules.save_edited_scheduled_task", save_mock),
     ):
         response = test_client.put(
-            "/api/schedules/abc12345",
+            "/api/schedules/s1_abc1234500000000_14f8f4bb8c0e79a0",
             json={
                 "room_id": "test_room",
                 "schedule_type": "once",
@@ -638,7 +678,7 @@ def test_update_schedule_once_success(test_client: TestClient) -> None:
 
     assert response.status_code == 200
     data = response.json()
-    assert data["task_id"] == "abc12345"
+    assert data["task_id"] == "s1_abc1234500000000_14f8f4bb8c0e79a0"
     assert data["schedule_type"] == "once"
     assert data["message"] == "@mindroom_test_agent updated"
     assert data["description"] == "Updated description"
@@ -681,16 +721,16 @@ def test_update_schedule_invalid_cron_expression(test_client: TestClient) -> Non
 
 def test_cancel_schedule_success(test_client: TestClient) -> None:
     """Cancel endpoint should return success wrapper."""
-    cancel_mock = AsyncMock(return_value="✅ Cancelled task `abc12345`")
+    cancel_mock = AsyncMock(return_value="✅ Cancelled task `s1_abc1234500000000_14f8f4bb8c0e79a0`")
     with (
         _served_by(AsyncMock()),
         patch("mindroom.api.schedules.cancel_scheduled_task", cancel_mock),
     ):
-        response = test_client.delete("/api/schedules/abc12345?room_id=test_room")
+        response = test_client.delete("/api/schedules/s1_abc1234500000000_14f8f4bb8c0e79a0?room_id=test_room")
 
     assert response.status_code == 200
     assert response.json()["success"] is True
-    assert cancel_mock.await_args.kwargs["task_id"] == "abc12345"
+    assert cancel_mock.await_args.kwargs["task_id"] == "s1_abc1234500000000_14f8f4bb8c0e79a0"
     assert cancel_mock.await_args.kwargs["room_id"] == "test_room"
 
 
@@ -786,7 +826,7 @@ def _matrix_client_storing(content: dict[str, object] | None, *, put_error: bool
     """Return a Matrix client whose room stores one bot-written task with ``content``, or none."""
     client = make_matrix_client_mock()
     client.homeserver = "http://localhost:8008"
-    serve_stored_task(client, "test_room", "abc12345", content)
+    serve_stored_task(client, "test_room", "s1_abc1234500000000_14f8f4bb8c0e79a0", content)
     if put_error:
         client.room_put_state = AsyncMock(
             return_value=nio.RoomPutStateError(message="denied", status_code="M_FORBIDDEN"),
@@ -796,16 +836,23 @@ def _matrix_client_storing(content: dict[str, object] | None, *, put_error: bool
     return client
 
 
-def _stored(status: str = "pending") -> dict[str, object]:
-    workflow = _task("abc12345", execute_at=datetime(2026, 2, 10, 9, 0, tzinfo=UTC)).workflow
-    return {"task_id": "abc12345", "status": status, "workflow": workflow.model_dump_json()}
+def _stored(status: str = "pending", *, room_id: str = "test_room") -> dict[str, object]:
+    workflow = _task(
+        "s1_abc1234500000000_14f8f4bb8c0e79a0",
+        execute_at=datetime(2026, 2, 10, 9, 0, tzinfo=UTC),
+    ).workflow
+    return {
+        "task_id": "s1_abc1234500000000_14f8f4bb8c0e79a0",
+        "status": status,
+        "workflow": workflow.model_copy(update={"room_id": room_id}).model_dump_json(),
+    }
 
 
 def _send_with(
     test_client: TestClient,
     client: AsyncMock,
     method: str,
-    path: str = "/api/schedules/abc12345",
+    path: str = "/api/schedules/s1_abc1234500000000_14f8f4bb8c0e79a0",
     **kwargs: object,
 ) -> Response:
     with (
@@ -820,7 +867,7 @@ def test_cancel_of_a_missing_task_is_not_found(test_client: TestClient) -> None:
     response = _send_with(test_client, _matrix_client_storing(None), "DELETE", params={"room_id": "test_room"})
 
     assert response.status_code == 404
-    assert response.json()["detail"] == "Task `abc12345` not found."
+    assert response.json()["detail"] == "Task `s1_abc1234500000000_14f8f4bb8c0e79a0` not found."
 
 
 def test_cancel_whose_state_write_is_refused_is_a_server_error(test_client: TestClient) -> None:
@@ -831,21 +878,22 @@ def test_cancel_whose_state_write_is_refused_is_a_server_error(test_client: Test
 
     assert response.status_code == 500
     assert response.json()["detail"] == (
-        "Failed to cancel task `abc12345`: I need moderator rights in this room to save schedules."
+        "Failed to cancel task `s1_abc1234500000000_14f8f4bb8c0e79a0`: I need moderator rights in this room to save schedules."
     )
 
 
 def test_cancel_of_a_task_whose_workflow_no_longer_parses(test_client: TestClient) -> None:
-    """The dashboard cancels a stored task even when its workflow no longer parses, as chat cancellation does."""
-    client = _matrix_client_storing({"task_id": "abc12345", "status": "pending", "workflow": "{not json"})
+    """An invalid slot is not a cancellable occupant."""
+    client = _matrix_client_storing(
+        {"task_id": "s1_abc1234500000000_14f8f4bb8c0e79a0", "status": "pending", "workflow": "{not json"},
+    )
 
     with patch("mindroom.scheduling.tasks.withdraw_scheduled_call", new=AsyncMock()) as withdraw:
         response = _send_with(test_client, client, "DELETE", params={"room_id": "test_room"})
 
-    assert response.status_code == 200
-    assert response.json() == {"success": True, "message": "Cancelled task `abc12345`"}
-    withdraw.assert_awaited_once()
-    assert client.room_put_state.await_args.kwargs["content"]["status"] == "cancelled"
+    assert response.status_code == 404
+    withdraw.assert_not_awaited()
+    client.room_put_state.assert_not_awaited()
 
 
 def test_cancel_of_a_task_that_already_ended_is_a_bad_request(test_client: TestClient) -> None:
@@ -855,7 +903,10 @@ def test_cancel_of_a_task_that_already_ended_is_a_bad_request(test_client: TestC
     response = _send_with(test_client, client, "DELETE", params={"room_id": "test_room"})
 
     assert response.status_code == 400
-    assert response.json()["detail"] == "Task `abc12345` cannot be cancelled because it is `completed`."
+    assert (
+        response.json()["detail"]
+        == "Task `s1_abc1234500000000_14f8f4bb8c0e79a0` cannot be cancelled because it is `completed`."
+    )
     client.room_put_state.assert_not_awaited()
 
 
@@ -879,18 +930,23 @@ def test_edit_or_cancel_whose_task_cannot_be_read_is_a_server_error(
     response = _send_with(test_client, client, method, **kwargs)
 
     assert response.status_code == 500
-    assert response.json()["detail"] == f"Failed to get scheduled task `abc12345` from room `test_room`: {read_error}"
+    assert (
+        response.json()["detail"]
+        == f"Failed to get scheduled task at `com.mindroom.scheduled.slot/v1:abc1234500000000` from room `test_room`: {read_error}"
+    )
     client.room_put_state.assert_not_awaited()
 
 
-def test_edit_of_a_task_whose_state_no_longer_parses_is_a_bad_request(test_client: TestClient) -> None:
-    """Editing a task whose stored state cannot be understood answers 400 with how to replace it."""
-    client = _matrix_client_storing({"task_id": "abc12345", "status": "pending", "workflow": "{not json"})
+def test_edit_of_a_task_whose_state_no_longer_parses_is_not_found(test_client: TestClient) -> None:
+    """An invalid slot cannot be edited into runnable work."""
+    client = _matrix_client_storing(
+        {"task_id": "s1_abc1234500000000_14f8f4bb8c0e79a0", "status": "pending", "workflow": "{not json"},
+    )
 
     response = _send_with(test_client, client, "PUT", json={"room_id": "test_room", "message": "updated"})
 
-    assert response.status_code == 400
-    assert response.json()["detail"] == "Task `abc12345` has invalid stored state; cancel it and schedule it again."
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Task `s1_abc1234500000000_14f8f4bb8c0e79a0` not found."
     client.room_put_state.assert_not_awaited()
 
 
@@ -904,7 +960,7 @@ def test_edit_of_a_missing_task_is_not_found(test_client: TestClient) -> None:
     )
 
     assert response.status_code == 404
-    assert response.json()["detail"] == "Task `abc12345` not found."
+    assert response.json()["detail"] == "Task `s1_abc1234500000000_14f8f4bb8c0e79a0` not found."
 
 
 def test_edit_of_a_cancelled_task_is_a_bad_request(test_client: TestClient) -> None:
@@ -917,7 +973,10 @@ def test_edit_of_a_cancelled_task_is_a_bad_request(test_client: TestClient) -> N
     )
 
     assert response.status_code == 400
-    assert response.json()["detail"] == "Task `abc12345` cannot be edited because it is `cancelled`."
+    assert (
+        response.json()["detail"]
+        == "Task `s1_abc1234500000000_14f8f4bb8c0e79a0` cannot be edited because it is `cancelled`."
+    )
 
 
 def test_edit_whose_state_write_is_refused_is_a_server_error(test_client: TestClient) -> None:
