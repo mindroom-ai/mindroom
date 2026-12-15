@@ -32,6 +32,7 @@ __all__ = [
     "bm25_corpus_stats",
     "bm25_query_groups",
     "bm25_term_score",
+    "exact_function_key",
     "search_tool_metadata",
     "tokenize_search_text",
     "tool_definition",
@@ -80,7 +81,7 @@ class InvalidToolArgumentsError(ValueError):
 
 
 class UnknownToolError(ValueError):
-    """A toolkit or function the catalog lacks; the message names what it does contain."""
+    """A requested toolkit or function could not be resolved in the offered catalog."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +90,12 @@ class ToolKey:
 
     toolkit: str
     function: str
+
+
+def exact_function_key(name: str, keys: Iterable[ToolKey | None]) -> ToolKey | None:
+    """Match one exposed name only when no other candidate could own it (None denotes an opaque candidate)."""
+    matches = {key for key in keys if key is None or key.function == name}
+    return next(iter(matches)) if len(matches) == 1 else None
 
 
 def tool_definition(tool: ToolSpec) -> dict[str, object]:

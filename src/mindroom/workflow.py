@@ -1069,9 +1069,9 @@ def tool(
     cached: bool = True,
     **arguments: object,
 ) -> object:
-    """Call an owner's tool by `tool("kit.fn", ...)` or `tool("kit", "fn", ...)` and return its JSON result.
+    """Call an owner's tool by `tool("fn", ...)`, `tool("kit.fn", ...)`, or `tool("kit", "fn", ...)`.
 
-    Inline Python also accepts a bare toolkit name when it has only one function.
+    Inline Python accepts a single-function toolkit name only when it does not also name a different function.
     Keyword `cached` controls durable replay and is ignored inline and in background scripts.
     Use the optional third positional mapping for a tool argument named `cached` in any mode.
     Other keys cannot be repeated in both the mapping and tool keywords.
@@ -1084,26 +1084,30 @@ def tool(
         arguments = {**tool_arguments, **arguments}
     if mode == "inline":
         return _inline_backend().tool(toolkit, function, arguments)
+    if not isinstance(toolkit, str):
+        msg = "tool() toolkit must be a string"
+        raise TypeError(msg)
+    owner: str | None = toolkit
     if function is None:
         kit, dot, fn = toolkit.rpartition(".")
-        if not (dot and kit and fn):
-            msg = 'tool() requires "toolkit.function" or separate toolkit and function arguments outside inline Python'
+        if not fn or (dot and not kit):
+            msg = "tool() requires a nonempty function name or valid qualification outside inline Python"
             raise TypeError(msg)
-        toolkit, function = kit, fn
+        owner, function = kit or None, fn
     if mode == "durable":
-        return _tool_call(toolkit, function, arguments, cached=cached)
+        return _tool_call(owner, function, arguments, cached=cached)
     try:
         client = MindRoomTools(structured_shell=True)
     except RuntimeError as exc:
         raise ToolError(str(exc), kind="unavailable") from exc
     try:
-        return client.call(toolkit, function, **arguments)
+        return client.call(owner, function, **arguments)
     except MindRoomToolCallError as exc:
         raise ToolError(str(exc), kind=_script_tool_error_kind(exc)) from exc
 
 
 def _tool_call(
-    toolkit: str,
+    toolkit: str | None,
     function: str,
     arguments: dict[str, object],
     *,
@@ -1111,7 +1115,9 @@ def _tool_call(
     label: str | None = None,
     name: str | None = None,
 ) -> object:
-    request: dict[str, object] = {"toolkit": toolkit, "function": function, "arguments": arguments}
+    # Keep the tool identity ahead of arguments in bounded request previews.
+    request: dict[str, object] = {} if toolkit is None else {"toolkit": toolkit}
+    request.update(function=function, arguments=arguments)
     return _call("tool", request, cached=cached, label=label, name=name)
 
 
@@ -1162,7 +1168,8 @@ def search_tools(query: str, *, toolkit: str | None = None, limit: int = 20) -> 
 def describe_tool(toolkit: str, function: str | None = None) -> dict[str, object] | list[dict[str, object]]:
     """Read one tool's description and schema, or all descriptors for a multi-function toolkit.
 
-    Pass TOOLKIT.FUNCTION or TOOLKIT with a separate function for one descriptor; a single-function TOOLKIT can stand alone.
+    Pass an exact function name, TOOLKIT.FUNCTION, or TOOLKIT with a separate function for one descriptor.
+    A bare toolkit name takes precedence over a matching function name.
     """
     return _inline_backend(discovery=True).describe_tool(toolkit, function)
 

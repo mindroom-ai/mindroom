@@ -557,6 +557,18 @@ class Config(BaseModel):
         return fallback if fallback is not None else f"Unknown {label}: {model!r}"
 
     @model_validator(mode="after")
+    def validate_codex_allowance_guards(self) -> Config:
+        """Prevent bypassing the included usage guard by selecting another model on the same login."""
+        guarded: dict[str, bool] = {}
+        for model in self.models.values():
+            if (slot := model.codex_connection) is None:
+                continue
+            if guarded.setdefault(slot, model.requires_included_usage) != model.requires_included_usage:
+                msg = f"Models on Codex connection {slot!r} must agree on require_included_usage"
+                raise ValueError(msg)
+        return self
+
+    @model_validator(mode="after")
     def validate_model_fallbacks(self) -> Config:
         """Require each model's ``fallbacks`` to name other configured models, once each, without a cycle."""
         for name, model in self.models.items():
@@ -615,7 +627,10 @@ class Config(BaseModel):
             and model_identity(model) in priced
             for model in self.models.values()
         ):
-            msg = "budgets.fallback_model and its fallbacks cannot switch Codex connections"
+            msg = (
+                "budgets.fallback_model and its fallbacks cannot switch Codex connections "
+                "or substitute for models that require included Codex usage"
+            )
             raise ValueError(msg)
         return self
 

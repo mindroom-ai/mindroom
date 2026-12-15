@@ -392,11 +392,15 @@ class _RunRecordCommon:
         The reply a resume continues already shows that text, so it adds only this: what the model wrote since the
         resume, or why the run failed or was stopped. A run that was not resumed hands over all of it.
         """
+        return self.handover_after(self.carried_content)
+
+    def handover_after(self, baseline: str | None) -> str | None:
+        """Return the handover beyond the text the caller has already accounted for."""
         handover = self.handover_content
-        carried = (self.carried_content or "").strip()
+        carried = (baseline or "").strip()
         if self.error is not None or not carried or handover is None:
             return handover
-        if handover == self.carried_content:
+        if handover == baseline:
             return None
         return handover.removeprefix(carried + _TEXT_SEPARATOR)
 

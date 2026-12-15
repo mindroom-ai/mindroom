@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -38,6 +39,7 @@ _POSTGRES_STARTUP_TIMEOUT_SECONDS = 30
 # locale sorts like C, so a missing `COLLATE "C"` looks correct there and
 # breaks against a glibc server. The journal's server is therefore glibc.
 _POSTGRES_JOURNAL_RUN_ID_STASH_KEY = pytest.StashKey[str]()
+_POSTGRES_OWNER_FD_STASH_KEY = pytest.StashKey[int]()
 _POSTGRES_JOURNAL_CONTAINER_PREFIX = "mindroom-postgres-journal-test-"
 _POSTGRES_JOURNAL_IMAGE = "postgres:16"
 _POSTGRES_JOURNAL_LOCALE = "en_US.utf8"
@@ -77,8 +79,8 @@ _POSTGRES_JOURNAL_TMPFS_SIZE = "4g"
 # picks a different run to kill. Every one of those needs a guess about whether
 # an owner is alive, and a wrong guess kills someone's suite.
 #
-# So the container watches its owner instead, and no guess is needed. The owner
-# holds the write end of a FIFO open for the whole session and never sends
+# With same-kernel Docker the container watches its owner. The owner holds
+# the write end of a FIFO open for the whole session and never sends
 # anything through it. The kernel closes that end when the owning process dies,
 # however it dies, and the container's read then returns EOF. The container
 # shuts itself down, which is also the only exit path `--rm` collects, so a
@@ -90,6 +92,8 @@ _POSTGRES_JOURNAL_TMPFS_SIZE = "4g"
 # opens with O_NONBLOCK, which on a FIFO succeeds whether or not a writer is
 # present, and only then reads blocking: an owner that died during container
 # startup reports EOF immediately instead of blocking the open forever.
+# With VM-backed Docker even a shared FIFO path cannot share kernel state;
+# in that case a detached watcher reads the same FIFO on the host instead.
 _POSTGRES_OWNER_MOUNT_DIR = "/mindroom-run-owner"
 _POSTGRES_OWNER_PIPE_NAME = "alive"
 # A watcher that cannot open the pipe exits without signalling anything, so its
@@ -321,45 +325,77 @@ def _owner_pipe_dir(run_id: str) -> Path:
     return _OWNER_PIPE_ROOT / f"mindroom-pytest-owner-{run_id}"
 
 
-def _hold_owner_pipe(run_id: str) -> None:
-    """Open this run's owner pipe for writing, for as long as this process lives.
+def _hold_owner_pipe(run_id: str) -> int:
+    """Return the FIFO writer held by this run until teardown or process death.
 
-    The descriptor is deliberately never closed. The kernel closing it when this
-    process dies -- including under the SIGKILL that leaves no teardown to run,
-    which is the whole case being fixed -- is the signal the container waits on,
-    so an explicit close would only add a way to send it early.
-
-    Opening read-write is what keeps this from blocking: opening a FIFO
-    write-only waits for a reader, and the reader is a container that cannot be
-    started until this returns.
+    Opening read-write avoids waiting for a reader that has not started yet.
+    The watcher sees EOF when the kernel closes the final writer, even under
+    SIGKILL, or when ordinary teardown closes it explicitly.
     """
     directory = _owner_pipe_dir(run_id)
     directory.mkdir(parents=True, exist_ok=True)
     pipe = directory / _POSTGRES_OWNER_PIPE_NAME
     os.mkfifo(pipe)
-    os.open(pipe, os.O_RDWR)
+    return os.open(pipe, os.O_RDWR)
 
 
-def _postgres_run_command(docker: str, container_name: str, run_id: str, image: str) -> list[str]:
+def _docker_shares_host_kernel(docker: str) -> bool | None:
+    result = subprocess.run(
+        [docker, "info", "--format", "{{.OSType}}\t{{.KernelVersion}}\t{{.Name}}"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode:
+        return None
+    docker_host = os.environ.get("DOCKER_HOST", "")
+    fields = result.stdout.strip().split("\t")
+    if len(fields) != 3:
+        return False
+    os_type, kernel, name = fields
+    if sys.platform != "linux" or os.environ.get("DOCKER_CONTEXT", "") not in {"", "default"}:
+        return False
+    host = os.uname()
+    return (
+        (not docker_host or docker_host.startswith("unix://"))
+        and os_type.lower() == "linux"
+        and (kernel, name) == (host.release, host.nodename)
+        and name.lower() != "docker-desktop"
+    )
+
+
+def _postgres_run_command(
+    docker: str,
+    container_name: str,
+    run_id: str,
+    image: str,
+    *,
+    use_container_owner_watch: bool = True,
+) -> list[str]:
     """Return the argv that starts one disposable Postgres journal server."""
+    # The same-kernel watcher only needs read access to the host FIFO.
+    owner_mount = (
+        ["-v", f"{_owner_pipe_dir(run_id)}:{_POSTGRES_OWNER_MOUNT_DIR}:ro"] if use_container_owner_watch else []
+    )
+    entrypoint = (
+        ["--entrypoint", "bash", image, "-c", _POSTGRES_JOURNAL_ENTRYPOINT_SCRIPT]
+        if use_container_owner_watch
+        else [image, "postgres", "-c", f"max_connections={_POSTGRES_JOURNAL_MAX_CONNECTIONS}"]
+    )
     return [
         docker, "run", "--rm", "-d",
         "--name", container_name,
         "--label", f"mindroom.pytest.run={run_id}",
         # Keeps the image's declared anonymous volume from ever existing.
         "--tmpfs", f"{_POSTGRES_JOURNAL_DATA_DIR}:size={_POSTGRES_JOURNAL_TMPFS_SIZE}",
-        # Read-only: the container only ever reads the owner pipe, and the run
-        # that owns it is the only thing allowed to say when it ends.
-        "-v", f"{_owner_pipe_dir(run_id)}:{_POSTGRES_OWNER_MOUNT_DIR}:ro",
+        *owner_mount,
         "-e", "POSTGRES_USER=cache",
         "-e", "POSTGRES_PASSWORD=test",
         "-e", "POSTGRES_DB=mindroom",
         "-e", f"LANG={_POSTGRES_JOURNAL_LOCALE}",
         "-e", f"POSTGRES_INITDB_ARGS=--locale={_POSTGRES_JOURNAL_LOCALE}",
         "-p", "127.0.0.1::5432",
-        "--entrypoint", "bash",
-        image,
-        "-c", _POSTGRES_JOURNAL_ENTRYPOINT_SCRIPT,
+        *entrypoint,
     ]  # fmt: skip
 
 
@@ -395,37 +431,80 @@ def configure_postgres_worker(node: WorkerController) -> None:
     if _POSTGRES_JOURNAL_RUN_ID_STASH_KEY in node.config.stash:
         return
     run_id = node.workerinput["testrunuid"]
+    node.config.stash[_POSTGRES_OWNER_FD_STASH_KEY] = _hold_owner_pipe(run_id)
     node.config.stash[_POSTGRES_JOURNAL_RUN_ID_STASH_KEY] = run_id
-    _hold_owner_pipe(run_id)
 
 
 def finish_postgres_session(session: pytest.Session) -> None:
     """Release the shared Postgres server once every xdist worker has finished."""
     if hasattr(session.config, "workerinput"):
         return
-    run_id = session.config.stash.get(_POSTGRES_JOURNAL_RUN_ID_STASH_KEY, None)
+    stash = session.config.stash
+    run_id = stash.get(_POSTGRES_JOURNAL_RUN_ID_STASH_KEY, None)
     if run_id is None:
         return
-    shutil.rmtree(_owner_pipe_dir(run_id), ignore_errors=True)
-    docker = shutil.which("docker")
-    if docker is None:
-        return
-    if subprocess.run([docker, "info"], check=False, capture_output=True).returncode != 0:
-        # The fixture skipped on this same condition, so nothing was ever created.
-        return
+    owner_fd = stash[_POSTGRES_OWNER_FD_STASH_KEY]
+    del stash[_POSTGRES_JOURNAL_RUN_ID_STASH_KEY]
+    del stash[_POSTGRES_OWNER_FD_STASH_KEY]
+    remove_dir = False
     try:
-        _remove_postgres_container(
-            docker,
-            _postgres_container_name(run_id, _POSTGRES_JOURNAL_CONTAINER_PREFIX),
-        )
+        docker = shutil.which("docker")
+        if docker is not None and subprocess.run([docker, "info"], check=False, capture_output=True).returncode == 0:
+            _remove_postgres_container(docker, _postgres_container_name(run_id, _POSTGRES_JOURNAL_CONTAINER_PREFIX))
+        remove_dir = True
     except RuntimeError as exc:
         warnings.warn(pytest.PytestWarning(str(exc)), stacklevel=1)
         session.exitstatus = pytest.ExitCode.TESTS_FAILED
+    finally:
+        _release_owner_pipe(run_id, owner_fd, remove_dir=remove_dir)
+
+
+def _release_owner_pipe(run_id: str, owner_fd: int, *, remove_dir: bool = True) -> None:
+    try:
+        # An unresolved Docker operation can leave a watcher that still
+        # needs to open this path to observe EOF from the closed writer.
+        if remove_dir:
+            shutil.rmtree(_owner_pipe_dir(run_id), ignore_errors=True)
+    finally:
+        os.close(owner_fd)
 
 
 def _ignore_tia_harness_spawns() -> AbstractContextManager[None]:
     probe = sys.modules.get("scripts.testing.pytest_probe")
     return nullcontext() if probe is None else probe.ignore_harness_spawns()
+
+
+def _run_with_host_owner_watch(command: list[str], run_id: str) -> subprocess.CompletedProcess[str]:
+    from tests.support import postgres_owner_watch  # noqa: PLC0415
+
+    pipe = _owner_pipe_dir(run_id) / _POSTGRES_OWNER_PIPE_NAME
+    result_r, result_w = os.pipe()
+    with os.fdopen(result_r, encoding="utf-8") as reader, os.fdopen(result_w, "wb") as writer:
+        watcher_argv = [
+            sys.executable, "-I", postgres_owner_watch.__file__, str(pipe), str(result_w),
+            str(_POSTGRES_STARTUP_TIMEOUT_SECONDS), *command,
+        ]  # fmt: skip
+        # The launcher forks and exits immediately, leaving only the detached
+        # watcher running, with no inherited FIFO writer from the test owner.
+        with subprocess.Popen(
+            watcher_argv,
+            start_new_session=True,
+            close_fds=True,
+            pass_fds=(result_w,),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ):
+            writer.close()
+        msg = "Postgres test owner watcher did not report a valid Docker launch result"
+        try:
+            result = json.load(reader)
+        except ValueError as exc:
+            raise RuntimeError(msg) from exc
+        match result:
+            case {"returncode": int(code), "stdout": str(stdout), "stderr": str(stderr)}:
+                return subprocess.CompletedProcess(command, code, stdout, stderr)
+        raise RuntimeError(msg)
 
 
 def postgres_journal_server(worker_id: str, testrun_uid: str) -> Iterator[str]:
@@ -440,35 +519,43 @@ def postgres_journal_server(worker_id: str, testrun_uid: str) -> Iterator[str]:
     if docker is None:
         pytest.skip("Docker is required for Postgres event-journal parity tests")
     with _ignore_tia_harness_spawns():
-        if subprocess.run([docker, "info"], check=False, capture_output=True).returncode != 0:
+        use_container_owner_watch = _docker_shares_host_kernel(docker)
+        if use_container_owner_watch is None:
             pytest.skip("Docker daemon is unavailable for Postgres event-journal parity tests")
         image = ensure_docker_library_image(docker, _POSTGRES_JOURNAL_IMAGE)
 
     shared_across_workers = worker_id != "master"
     run_id = testrun_uid if shared_across_workers else uuid.uuid4().hex
     container_name = _postgres_container_name(run_id, _POSTGRES_JOURNAL_CONTAINER_PREFIX)
-    if not shared_across_workers:
-        # This process is the whole run, so it is its own owner. Under xdist the
-        # controller has already done this, before any worker got to run.
-        _hold_owner_pipe(run_id)
-    with _ignore_tia_harness_spawns():
-        run_result = subprocess.run(
-            _postgres_run_command(docker, container_name, run_id, image=image),
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        created_container = run_result.returncode == 0
-        if not created_container:
-            if "is already in use by container" not in run_result.stderr:
-                msg = f"Could not start Postgres journal container: {run_result.stderr.strip()}"
-                raise RuntimeError(msg)
-            status = _wait_for_conflicting_postgres_container(docker, container_name)
-            if status in {"dead", "exited"}:
-                msg = f"Shared Postgres journal container is {status}"
-                raise RuntimeError(msg)
-
+    # Under xdist the controller already owns the FIFO before workers start.
+    owner_fd = None if shared_across_workers else _hold_owner_pipe(run_id)
+    launch_resolved = False
+    created_container = False
     try:
+        with _ignore_tia_harness_spawns():
+            command = _postgres_run_command(
+                docker,
+                container_name,
+                run_id,
+                image,
+                use_container_owner_watch=use_container_owner_watch,
+            )
+            run_result = (
+                subprocess.run(command, check=False, capture_output=True, text=True)
+                if use_container_owner_watch
+                else _run_with_host_owner_watch(command, run_id)
+            )
+            created_container = run_result.returncode == 0
+            launch_resolved = True
+            if not created_container:
+                if "is already in use by container" not in run_result.stderr:
+                    msg = f"Could not start Postgres journal container: {run_result.stderr.strip()}"
+                    raise RuntimeError(msg)
+                status = _wait_for_conflicting_postgres_container(docker, container_name)
+                if status in {"dead", "exited"}:
+                    msg = f"Shared Postgres journal container is {status}"
+                    raise RuntimeError(msg)
+
         with _ignore_tia_harness_spawns():
             database_url = _wait_for_postgres_container_port(docker, container_name)
         _wait_for_postgres_container(database_url)
@@ -476,12 +563,16 @@ def postgres_journal_server(worker_id: str, testrun_uid: str) -> Iterator[str]:
             database_url = _create_postgres_worker_database(database_url, worker_id)
         yield database_url
     finally:
-        if not shared_across_workers:
-            # Only the run that created the container may destroy it.
-            if created_container:
-                with _ignore_tia_harness_spawns():
-                    _remove_postgres_container(docker, container_name)
-            shutil.rmtree(_owner_pipe_dir(run_id), ignore_errors=True)
+        if owner_fd is not None:
+            remove_dir = launch_resolved and not created_container
+            try:
+                # Only the run that created the container may destroy it.
+                if created_container:
+                    with _ignore_tia_harness_spawns():
+                        _remove_postgres_container(docker, container_name)
+                    remove_dir = True
+            finally:
+                _release_owner_pipe(run_id, owner_fd, remove_dir=remove_dir)
 
 
 @dataclass(frozen=True, slots=True)

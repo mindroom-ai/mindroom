@@ -21,6 +21,7 @@ from mindroom.llm.errors import AuthenticationFailed
 from mindroom.model_defaults import OPENROUTER_BASE_URL_DEFAULT
 from mindroom.providers.claude_code import launcher as claude_launcher
 from mindroom.providers.openai.codex_auth import CodexAuthError, borrow_codex_key, borrow_managed_codex_login
+from mindroom.providers.openai.codex_usage import fetch_codex_usage, fetch_usage_json
 from mindroom.usage.limit_store import (
     PassiveWindow,
     WindowKind,
@@ -48,8 +49,6 @@ __all__ = [
 UnavailableReason = Literal["unsupported", "not_signed_in", "probe_failed"]
 
 _CLAUDE_PROBE_TIMEOUT_SECONDS = 10.0
-_HTTP_PROBE_TIMEOUT_SECONDS = 10.0
-_CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 _OPENROUTER_KEY_URL = f"{OPENROUTER_BASE_URL_DEFAULT}/key"
 
 _CLAUDE_PLAN_RE = re.compile(r"Claude (Pro|Team|Enterprise|Max( \d+x)?)")
@@ -104,23 +103,6 @@ class ProbeResult:
 
 def _as_mapping(value: object) -> Mapping[str, Any] | None:
     return value if isinstance(value, Mapping) else None
-
-
-async def _fetch_json_or_error(url: str, headers: dict[str, str]) -> dict[str, Any] | UnavailableReason:
-    try:
-        async with httpx.AsyncClient(timeout=_HTTP_PROBE_TIMEOUT_SECONDS, follow_redirects=False) as client:
-            response = await client.get(url, headers=headers)
-    except Exception:
-        return "probe_failed"
-    if response.status_code in {401, 403}:
-        return "not_signed_in"
-    if response.status_code != 200:
-        return "probe_failed"
-    try:
-        data = response.json()
-    except ValueError:
-        return "probe_failed"
-    return data if isinstance(data, dict) else "probe_failed"
 
 
 def _parse_codex_payload(data: Mapping[str, Any], now: datetime) -> ProbeResult:
@@ -192,10 +174,7 @@ async def probe_codex(
         return ProbeResult(unavailable_reason=reason)
     except Exception:
         return ProbeResult(unavailable_reason="probe_failed")
-    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
-    if account_id:
-        headers["ChatGPT-Account-Id"] = account_id
-    fetched = await _fetch_json_or_error(_CODEX_USAGE_URL, headers)
+    fetched = await fetch_codex_usage(token, account_id)
     if isinstance(fetched, str):
         return ProbeResult(unavailable_reason=fetched)
     return _parse_codex_payload(fetched, now)
@@ -205,7 +184,7 @@ async def probe_openrouter(api_key: str | None, now: datetime) -> ProbeResult:
     """Probe OpenRouter key credit cap via ``_OPENROUTER_KEY_URL``."""
     if not api_key:
         return ProbeResult(unavailable_reason="not_signed_in")
-    fetched = await _fetch_json_or_error(
+    fetched = await fetch_usage_json(
         _OPENROUTER_KEY_URL,
         {"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
     )

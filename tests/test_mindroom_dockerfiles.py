@@ -62,13 +62,14 @@ def test_mindroom_runtime_images_run_under_tini() -> None:
 
 def test_mindroom_runtime_images_opt_into_dashboard_asset_build() -> None:
     """The runtime image should ship dashboard assets without runtime Bun."""
-    for dockerfile in _MINDROOM_DOCKERFILES:
+    project_installs = ("uv pip install", "uv sync --locked --no-dev")
+    for dockerfile, install in zip(_MINDROOM_DOCKERFILES, project_installs, strict=True):
         text = dockerfile.read_text(encoding="utf-8")
         frontend_copy_index = text.index("COPY frontend /app/frontend")
         final_stage_index = text.index(" AS final")
         builder_after_frontend = text[frontend_copy_index:final_stage_index]
         frontend_build_env_index = builder_after_frontend.index("ENV MINDROOM_BUILD_FRONTEND=1")
-        project_install_index = builder_after_frontend.index("uv sync --locked --no-dev")
+        project_install_index = builder_after_frontend.index(install)
 
         assert frontend_build_env_index < project_install_index
         assert "MINDROOM_BUILD_FRONTEND=1" in builder_after_frontend
@@ -76,6 +77,25 @@ def test_mindroom_runtime_images_opt_into_dashboard_asset_build() -> None:
         assert "--reinstall-package mindroom" in builder_after_frontend
         assert "rm -rf frontend/node_modules" in builder_after_frontend
         assert "bun install --frozen-lockfile" not in text
+
+
+def test_full_image_exports_locked_dependencies_separately_from_runtime_source() -> None:
+    """A source-only change should not invalidate the full image's large dependency layer."""
+    text = _MINDROOM_DOCKERFILES[0].read_text(encoding="utf-8")
+    dependencies, final = text.split(" AS final", maxsplit=1)
+    assert (
+        "uv sync --locked --no-install-project --no-dev --all-extras --no-extra sentence_transformers" in dependencies
+    )
+    assert "COPY --link --from=dependencies --chown=1000:1000 /app/.venv /app/.venv" in final
+    assert "--python /app/.venv/bin/python --prefix /project-install --no-deps --editable ." in dependencies
+    assert "type=bind,from=dependencies,source=/app/.venv,target=/app/.venv" in dependencies
+    assert "COPY --from=builder --chown=1000:1000 /project-install /app/.venv" in final
+
+
+def test_runtime_docker_context_excludes_wheel_build_outputs() -> None:
+    """Wheels and local dashboards must not seed the image build with stale Bun packages or generated assets."""
+    ignore = (_REPO_ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+    assert {"frontend/node_modules", "frontend/dist", ".frontend-build", "dist"} <= set(ignore)
 
 
 def test_full_mindroom_runtime_image_bundles_browser_runtime_packages() -> None:

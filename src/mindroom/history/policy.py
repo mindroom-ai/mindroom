@@ -261,7 +261,9 @@ def _same_compaction_connection(config: Config, primary: str, active_config: Con
     bound = active_config.models.get(active) or config.models.get(active)
     summary_slot = summary.codex_connection if summary is not None else None
     active_slot = bound.codex_connection if bound is not None else None
-    return summary_slot == active_slot
+    summary_guarded = summary is not None and summary.requires_included_usage
+    active_guarded = bound is not None and bound.requires_included_usage
+    return summary_slot == active_slot and summary_guarded == active_guarded
 
 
 def static_compaction_fallbacks(
@@ -293,8 +295,10 @@ def _resolve_compaction_fallbacks(
     *,
     allow_active_connection: bool,
 ) -> tuple[CompactionFallbackCandidate, ...]:
+    if (summary := config.models.get(primary)) is not None and summary.requires_included_usage:
+        return ()
     pinned = active_config.models.get(active)
-    refs = config.fallback_references(primary) if primary in config.models else []
+    refs = config.fallback_references(primary) if summary is not None else []
     active_reference = active_config.effective_model_reference(active)
     bound_name: str | None = active
     for name in (primary, *refs):

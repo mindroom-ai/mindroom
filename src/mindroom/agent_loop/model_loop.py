@@ -431,6 +431,7 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
         no_tools=no_tools,
         request_template=replace(
             request_template,
+            rejected_inline_files={},
             provider_call_sink=ProviderCallSink(
                 record=record.provider_calls.append,
                 run_id=record.run_id,

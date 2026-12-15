@@ -101,8 +101,12 @@ mindroom-agent workers run NAME -- COMMAND
 ```
 
 Tool names are qualified by toolkit, and `TOOLKIT.FUNCTION` works anywhere `TOOLKIT FUNCTION` does.
+`tools describe` accepts an exact function name or a toolkit name; when they overlap, it describes the toolkit.
 `tools describe TOOLKIT` returns one descriptor for a single-function toolkit or a `functions` list for a toolkit with multiple functions.
-`tools call` can omit `FUNCTION` only for single-function toolkits; background scripts always require `TOOLKIT FUNCTION` or `TOOLKIT.FUNCTION`.
+`tools call` accepts the exact function name alone when unambiguous, including in background scripts.
+In minimal mode, qualify functions of toolkits that have not been opened yet.
+If an unopened toolkit could also own a prepared function name, qualify the call even if that function is already listed.
+Outside background scripts, an unambiguous single-function toolkit name also works.
 A toolkit keeps its own tool name when a preset or another tool brings it in, so with `matrix_message` or `openclaw_compat` configured, attachments are listed with `attachments.attachment` (`{"action": "list"}`).
 Discovery and calls use the current agent's permissions and requester context.
 Use command-specific `--help` for arguments and options.
@@ -248,6 +252,18 @@ Such an agent is already fully trusted, as described in [the security posture](.
 ### Shell in a worker
 
 When the agent's shell runs in a worker, Bash runs in that same worker, which must use an image from the same MindRoom release.
+Worker shells also provide `apply_patch`, a separate command from `mindroom-agent` that accepts one Codex-format patch argument or reads the patch from standard input.
+Use the `*** Begin Patch` and `*** End Patch` format below, not a unified diff.
+
+```bash
+apply_patch <<'PATCH'
+*** Begin Patch
+*** Add File: notes.txt
++Remember to update the examples.
+*** End Patch
+PATCH
+```
+
 Worker shells can reach MindRoom's API, so the API must be locked down:
 
 - Set `MINDROOM_API_KEY`; `mindroom run` adds a generated key to `.env` when Docker or Kubernetes workers are configured and the dashboard has no credential, while an explicitly empty `MINDROOM_API_KEY=` in `.env` keeps open access and leaves minimal mode unavailable.

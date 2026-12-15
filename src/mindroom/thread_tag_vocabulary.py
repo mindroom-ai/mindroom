@@ -54,6 +54,7 @@ _VOCABULARY_DIRECTORY = "thread_tag_vocabulary"
 _SNAPSHOT_VERSION = 2
 _REBUILD_FAILURE_RETRY_DELAY = timedelta(minutes=5)
 _MAX_TRACKED_ROOM_SCOPES = 2048
+_VOCABULARY_STATE_TYPES = (*AUTHORIZATION_STATE_TYPES, THREAD_TAGS_EVENT_TYPE)
 
 type _VocabularyScopeKey = tuple[Path, str]
 
@@ -237,13 +238,50 @@ def _release_rebuild_claim(scope_key: _VocabularyScopeKey, boundary: datetime) -
         _reserved_rebuild_boundaries.pop(scope_key, None)
 
 
-async def _public_room_state(client: nio.AsyncClient, room_id: str) -> nio.RoomGetStateResponse | None:
-    """Read the state needed to publish a room-wide vocabulary, failing closed on transport errors."""
+def _public_room_policy(response: nio.RoomGetStateResponse) -> tuple[str | None, int | None] | None:
+    """Read the policy identity and cutoff, or deny room-wide vocabulary for this snapshot."""
     try:
-        response = await read_filtered_room_state(client, room_id, (*AUTHORIZATION_STATE_TYPES, THREAD_TAGS_EVENT_TYPE))
-    except Exception:
+        state = RoomHistoryState.from_response(response)
+    except ValueError:
         return None
-    return response if isinstance(response, nio.RoomGetStateResponse) else None
+    if state.visibility not in {"shared", "world_readable"}:
+        return None
+    event = state.visibility_event
+    if event is None:
+        return (None, None) if state.has_initial_visibility else None
+    event_id, timestamp = event.get("event_id"), event.get("origin_server_ts")
+    if not isinstance(event_id, str) or not is_valid_history_timestamp(timestamp):
+        return None
+    return event_id, timestamp
+
+
+async def _read_public_room_state(
+    client: nio.AsyncClient,
+    room_id: str,
+    runtime_paths: RuntimePaths,
+    event_types: tuple[str, ...],
+    *,
+    now: datetime,
+    boundary: datetime,
+) -> tuple[nio.RoomGetStateResponse, str | None, int | None] | None:
+    """Read and authorize one snapshot, recording the appropriate cache outcome on failure."""
+    scope_key = _scope_key(runtime_paths, room_id)
+    try:
+        response = await read_filtered_room_state(client, room_id, event_types)
+    except Exception:
+        response = None
+    if not isinstance(response, nio.RoomGetStateResponse):
+        # Do not offer a cached snapshot without live verification, but keep it for recovery.
+        _remember_boundary(_rebuild_retry_not_before, scope_key, now + _REBUILD_FAILURE_RETRY_DELAY)
+        return None
+    policy = _public_room_policy(response)
+    if policy is None:
+        _snapshot_path(runtime_paths, room_id).unlink(missing_ok=True)
+        _remember_boundary(_last_confirmed_fresh_boundaries, scope_key, boundary)
+        _rebuild_retry_not_before.pop(scope_key, None)
+        return None
+    policy_event_id, visibility_ts = policy
+    return response, policy_event_id, visibility_ts
 
 
 async def _count_tag_usage(
@@ -329,35 +367,24 @@ async def maybe_rebuild_tag_vocabulary(
             if not return_verified and (confirmed_today or cooling_down):
                 return None
 
-            response = await _public_room_state(client, room_id)
-            if response is None:
-                # Do not offer a cached snapshot without live verification, but keep it for recovery.
-                _remember_boundary(_rebuild_retry_not_before, scope_key, now + _REBUILD_FAILURE_RETRY_DELAY)
-                return None
-            try:
-                state = RoomHistoryState.from_response(response)
-            except ValueError:
-                state = None
-            visibility_event = state.visibility_event if state is not None else None
-            timestamp = visibility_event.get("origin_server_ts") if visibility_event is not None else None
-            visibility_ts = timestamp if is_valid_history_timestamp(timestamp) else None
-            policy_event_id = visibility_event.get("event_id") if visibility_event is not None else None
-            if (
-                state is None
-                or state.visibility not in {"shared", "world_readable"}
-                or (visibility_event is not None and (visibility_ts is None or not isinstance(policy_event_id, str)))
-                or (visibility_event is None and not state.has_initial_visibility)
-            ):
-                _snapshot_path(runtime_paths, room_id).unlink(missing_ok=True)
-                _remember_boundary(_last_confirmed_fresh_boundaries, scope_key, boundary)
-                _rebuild_retry_not_before.pop(scope_key, None)
-                return None
-
             snapshot = _load_tag_vocabulary_snapshot(runtime_paths, room_id)
+            if _snapshot_is_stale(snapshot, now=now, timezone_name=config.timezone):
+                snapshot = None
+            event_types = AUTHORIZATION_STATE_TYPES if snapshot is not None else _VOCABULARY_STATE_TYPES
+            public_state = await _read_public_room_state(
+                client,
+                room_id,
+                runtime_paths,
+                event_types,
+                now=now,
+                boundary=boundary,
+            )
+            if public_state is None:
+                return None
+            response, policy_event_id, visibility_ts = public_state
             if (
                 snapshot is not None
                 and snapshot.policy_event_id == policy_event_id
-                and not _snapshot_is_stale(snapshot, now=now, timezone_name=config.timezone)
                 and (visibility_ts is None or snapshot.built_at.timestamp() * 1000 >= visibility_ts)
             ):
                 _remember_boundary(_last_confirmed_fresh_boundaries, scope_key, boundary)
@@ -368,6 +395,23 @@ async def maybe_rebuild_tag_vocabulary(
             _snapshot_path(runtime_paths, room_id).unlink(missing_ok=True)
             if cooling_down:
                 return None
+
+            # A full-state fallback already includes both tags and their governing policy.
+            if (
+                event_types == AUTHORIZATION_STATE_TYPES
+                and getattr(response, "is_strict_filtered_state", False) is True
+            ):
+                public_state = await _read_public_room_state(
+                    client,
+                    room_id,
+                    runtime_paths,
+                    _VOCABULARY_STATE_TYPES,
+                    now=now,
+                    boundary=boundary,
+                )
+                if public_state is None:
+                    return None
+                response, policy_event_id, visibility_ts = public_state
 
             usage = await _count_tag_usage(
                 client,

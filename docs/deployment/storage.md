@@ -49,11 +49,52 @@ See [Bot Runtime Architecture](../architecture/bot-runtime.md#durable-dispatch-b
 If an upgraded MindRoom release requires session columns that an agent's or team's session database lacks, MindRoom moves that `sessions/` directory aside to `sessions.incompatible-<id>/` and starts a fresh conversation history.
 The archive is kept intact for inspection or manual recovery; back it up and delete it when you no longer need it.
 
+## PostgreSQL for sessions and workflows
+
+Install the `postgres` extra and set a PostgreSQL connection URL in `MINDROOM_DATABASE_URL` in the runtime environment or in the `.env` next to `config.yaml`.
+Selecting `postgres` without a usable URL prevents MindRoom from starting.
+Set `database.database_url_env` (string, default `MINDROOM_DATABASE_URL`) to use a different variable for both stores, or set `session_storage.database_url_env` or `workflow_runs.database_url_env` to override it for one store (both default to `null`, which inherits the shared setting).
+Use an uppercase variable name that is `DATABASE_URL` or ends in `_DATABASE_URL`.
+
+```yaml
+session_storage:
+  backend: postgres
+workflow_runs:
+  backend: postgres
+  database_url_env: WORKFLOWS_DATABASE_URL
+```
+
+This example reads the session URL from `MINDROOM_DATABASE_URL` and the workflow URL from `WORKFLOWS_DATABASE_URL`.
+Restart MindRoom to apply changes to either store's effective database settings, including settings inherited from `database`.
+The [event journal](#event-journal) has its own database settings and URL.
+
+### Connection pools
+
+Set `database.pool` for shared pool settings.
+Without a per-store pool block, the store inherits `database.pool`.
+A `session_storage.pool` or `workflow_runs.pool` block replaces the shared block: omitted fields use built-in defaults, not the values in `database.pool`.
+For example, leaving out `max_size` in a valid replacement block allows up to eight connections per pool, not eight across the installation.
+The session and workflow stores share a pool only when their connection URLs and effective pool settings match, even if their schemas differ.
+These settings do not configure the event journal.
+
+| Field | Default | Valid values and effect |
+| --- | --- | --- |
+| `min_size` | `0` | Integer from `0` to `max_size`; minimum number of connections to keep open |
+| `max_size` | `8` | Integer of at least `1`; maximum connections in this pool |
+| `connect_timeout_seconds` | `10` | Positive finite number; time limit for establishing a connection, rounded up to whole seconds |
+| `acquire_timeout_seconds` | `15` | Positive finite number; time limit for waiting for a pooled connection |
+| `max_idle_seconds` | `300` | Positive finite number; how long surplus connections may remain idle |
+| `max_lifetime_seconds` | `3600` | Positive finite number; how long a pooled connection may live before replacement |
+| `statement_timeout_ms` | `30000` | Nonnegative integer; time limit per statement, with `0` leaving the server default in effect |
+| `prepared_statements` | `true` | Boolean; disable for poolers that do not support automatic prepared statements |
+
+For PgBouncer in transaction mode, set `statement_timeout_ms: 0` and configure the timeout on the PostgreSQL role.
+
 ## Conversation history and usage
 
 Conversation history and its usage ledger use SQLite by default.
-With the `postgres` extra installed, `session_storage.backend: postgres` selects a separate PostgreSQL store for agent and team history and for agent, team, and system usage.
-Restart MindRoom to switch backends. This does not import existing SQLite history or usage, or merge PostgreSQL records back into SQLite if you switch back.
+`session_storage.backend: postgres` selects PostgreSQL for agent and team history and for agent, team, and system usage.
+Switching backends does not import existing SQLite history or usage, or merge PostgreSQL records back into SQLite if you switch back.
 Keep the old SQLite files if you need to return to that ledger.
 Memory auto-flush, knowledge graph ingestion, and exploration track their progress separately for each ledger, so switching back resumes the previous ledger's progress.
 
@@ -63,13 +104,22 @@ To prevent an accidental switch to another ledger, set `session_storage.expected
 Startup then refuses a missing or mismatched generation without initializing the target.
 
 Back up the entire PostgreSQL schema, including `ss_schema`, along with the local storage directory and any separate state volumes.
-Restore the schema with its generation intact. The generation check identifies the ledger; it does not tell you how recent a backup is.
+Restore the schema with its generation intact.
+The generation check identifies the ledger; it does not tell you how recent a backup is.
 
 ## Workflow runs
 
-Workflow runs use SQLite by default. With `workflow_runs.backend: postgres`, use a separate workflow schema for each orchestrator's event journal.
+Workflow runs use SQLite by default.
+With `workflow_runs.backend: postgres`, set `workflow_runs.postgres_schema` to a separate workflow schema for each orchestrator's event journal.
+The schema setting is a lowercase identifier of up to 63 characters, matching `[a-z_][a-z0-9_]*` and excluding `pg_*` and `information_schema`.
+It defaults to `null`, which uses `database.postgres_schema` or, if that is unset, the connection's current schema.
+To pin the store, set `workflow_runs.expected_generation` to the UUID in that schema's `workflow_schema` singleton row.
+Startup refuses a missing or different generation without initializing the target; the default `null` does not pin the store.
+
 On startup the first orchestrator binds the schema to its journal, which owns the jobs and replies that drive workflow recovery.
-An orchestrator with a different journal cannot start against that schema. Keep the event journal, control-state volume, and workflow database together when moving or restoring an installation.
+An orchestrator with a different journal cannot start against that schema.
+Keep the event journal, control-state volume, and workflow database together when moving or restoring an installation.
+Restore the schema with its generation intact; a matching UUID does not tell you how recent a backup is.
 
 Headless workflows still keep their ownership locks under `control_state/workflow_runs/locks/` with PostgreSQL.
 If a headless pod is replaced without its control-state volume, the new pod cannot safely reclaim the old pod's abandoned runs: they remain live in the database and can count against the workflow quota.

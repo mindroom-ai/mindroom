@@ -1660,7 +1660,8 @@ class _CoalescingDrainCoordinator:
         return [
             gate.drain_task
             for gate in self.gate._owned_gates()
-            if gate.drain_task is not None and not gate.drain_task.done()
+            if gate.drain_task is not None
+            and (not gate.drain_task.done() or gate.drain_task in self.gate._root_dispatches)
         ]
 
     async def _abandon_gate_work_for_bounded_shutdown(self) -> None:
@@ -1710,10 +1711,14 @@ class _CoalescingDrainCoordinator:
             return False, False
         if not self.gate._is_bounded_drain(self.context):
             await asyncio.gather(*tasks_to_await, return_exceptions=True)
-            return False, False
-        done, pending = await asyncio.wait(tasks_to_await, timeout=self.context.remaining_seconds())
-        if done:
-            await asyncio.gather(*done, return_exceptions=True)
+            pending: set[asyncio.Task[None]] = set()
+        else:
+            done, pending = await asyncio.wait(tasks_to_await, timeout=self.context.remaining_seconds())
+            if done:
+                await asyncio.gather(*done, return_exceptions=True)
+        if any(task.done() for task in self.gate._root_dispatches):
+            # A terminal root's done callback may still own its claimed admissions.
+            await asyncio.sleep(0)
         if not pending:
             return False, False
         if not any(

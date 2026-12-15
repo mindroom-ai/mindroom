@@ -2579,7 +2579,7 @@ def _change_retained_model_during_reservation(monkeypatch: pytest.MonkeyPatch) -
         owner: ToolExecutionIdentity,
         runtime_paths: RuntimePaths,
     ) -> None:
-        lifecycle.note_child_run_id(replace(child), child.run_id, runtime_paths, model_name="default")
+        await lifecycle.note_child_run_id(replace(child), child.run_id, runtime_paths, model_name="default")
         await reserve(child, owner=owner, runtime_paths=runtime_paths)
 
     monkeypatch.setattr(execution, "reserve_child_turn", switch_and_reserve)

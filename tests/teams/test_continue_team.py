@@ -17,7 +17,7 @@ from mindroom.agent_loop.tools import _NO_OUTPUT_TEXT
 from mindroom.history.request_messages import build_resume_request
 from mindroom.history.types import HistoryScope
 from mindroom.llm.errors import ProviderError
-from mindroom.llm.events import ToolCompleted, ToolStarted
+from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import TextDelta, TurnCompleted
 from mindroom.llm.runs import RunStatus, TeamRunRecord, ToolExecution
@@ -145,6 +145,8 @@ async def test_an_approved_member_call_resumes_the_member_and_then_the_leader() 
         "ToolStarted",
         "ToolCompleted",
     ]
+    assert isinstance(checker_events[-1], RunFinished)
+    assert checker_events[-1].record is member
     [checker_request] = checker.requests
     assert [message.role for message in checker_request.messages] == ["system", "user", "assistant", "tool"]
     assert checker_request.messages[-1].content == '{"operation": "multiplication", "result": 42.0}'

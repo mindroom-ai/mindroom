@@ -129,6 +129,7 @@ class SpanHandle:
 
     silent_schedule: dict[str, str] | None = None
     goal_effect: Callable[[TurnEnding], rl.SettleGoal | None] | None = None
+    replayed_approval: bool = False
 
     def __post_init__(self) -> None:
         """Know from the start whether the claimed reply already shows an event."""
@@ -195,9 +196,26 @@ class SpanHandle:
             # A durable write recorded the last progress edit's confirmation.
             self.unconfirmed_progress = None
 
-    def stopped_work(self) -> Segment | None:
-        """Return the visible stopped work a replay continues below."""
-        return self.base.segments[0] if self.span.kind is rl.SpanKind.REPLAY and self.base.segments else None
+    def can_retire_progress(self, reply: rl.Reply | None = None) -> bool:
+        """Whether this span can retire the recorded display without removing an answer or approval."""
+        reply = self.reply if reply is None else reply
+        if (
+            self.replayed_approval
+            or reply.approval_id is not None
+            or self.span.kind not in {rl.SpanKind.TURN, rl.SpanKind.REPLAY}
+        ):
+            return False
+        canonical = decode_presentation(reply.presentation)
+        shown = decode_presentation(reply.possibly_shown) if reply.possibly_shown is not None else canonical
+        if canonical.trailing_note is not None or shown.trailing_note is not None:
+            return False
+        return all(segment.kind == "progress" or segment.note is rl.NoteKind.RESTART for segment in shown.segments)
+
+    def stopped_work(self) -> tuple[Segment, ...]:
+        """Return the retained answers a replay continues below, not its restart notes."""
+        if self.span.kind is not rl.SpanKind.REPLAY:
+            return ()
+        return tuple(segment for segment in self.base.segments if segment.kind != "note")
 
     def presentation(
         self,
@@ -676,7 +694,12 @@ class ReplyRuntime:
         spans = await self.store.replies.spans(claimed.reply_id) if claimed.kind is rl.SpanKind.REPLAY else ()
         stopped = [span.bot_generation for span in spans if span.span_id != claimed.span_id]
         config_change = bool(stopped) and replaced_for_config_change(stopped[-1])
-        return _handle_for(self, transition.reply, claimed, empty, config_change=config_change)
+        handle = _handle_for(self, transition.reply, claimed, empty, config_change=config_change)
+        # Approval history outlives the continuation that held this reply, including in-place resumes.
+        handle.replayed_approval = any(
+            span.outcome is rl.SpanOutcome.PAUSED or span.approval_id is not None for span in spans
+        )
+        return handle
 
     async def _new_request(
         self,
@@ -941,10 +964,22 @@ def terminal_source_decision(*, source_deleted: bool) -> Decide:
     return lambda reply, span: rl.sources_settled_without_reply(reply, span, now_ns=time.time_ns())
 
 
-def suppress_decision(handle: SpanHandle, *, reason: Literal["suppressed", "hook_failed"] = "suppressed") -> Decide:
+def suppress_decision(
+    handle: SpanHandle,
+    *,
+    reason: Literal["suppressed", "hook_failed"] = "suppressed",
+    retire_progress: bool = False,
+) -> Decide:
     """Return the rule that ends a span whose answer must not be shown."""
     confirms = handle.unconfirmed_progress
-    return lambda reply, span: rl.suppress(reply, span, reason=reason, confirms=confirms, now_ns=time.time_ns())
+    return lambda reply, span: rl.suppress(
+        reply,
+        span,
+        reason=reason,
+        confirms=confirms,
+        now_ns=time.time_ns(),
+        retire_progress=retire_progress and handle.can_retire_progress(reply),
+    )
 
 
 def pause_write(

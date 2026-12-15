@@ -45,7 +45,6 @@ __all__ = [
     "subagent_liveness",
     "subagent_recovery_lock",
     "update_subagent_turn",
-    "update_subagent_turn_sync",
 ]
 
 _UNAVAILABLE = "Subagent ID is not available in this conversation."
@@ -341,10 +340,10 @@ async def update_subagent_turn(
     paused_tools: PausedChildTools | None = None,
 ) -> None:
     """Publish a turn snapshot before propagating cancellation."""
-    await run_blocking_until_complete(update_subagent_turn_sync, child, runtime_paths, paused_tools)
+    await run_blocking_until_complete(_update_subagent_turn_sync, child, runtime_paths, paused_tools)
 
 
-def update_subagent_turn_sync(
+def _update_subagent_turn_sync(
     child: DelegationChild,
     runtime_paths: RuntimePaths,
     paused_tools: PausedChildTools | None = None,

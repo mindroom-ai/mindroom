@@ -618,7 +618,7 @@ class MatrixDeliveryView(_MembershipEpochView):
         delivery_id: str,
         payload: Mapping[str, object],
     ) -> tuple[AppliedTransition, bool]:
-        """Settle a suppressed reply and atomically enqueue its audit if it showed nothing."""
+        """Settle a suppressed reply and atomically enqueue its audit if it showed no report."""
         return await self._write(
             matrix_delivery_rows.settle_silent_run,
             reply_id=reply_id,

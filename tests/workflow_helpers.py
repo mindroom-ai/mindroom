@@ -68,6 +68,7 @@ from mindroom.tool_jobs.runtime import register_background_runtime, workflow_job
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.construction import ToolConstruction
 from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.tool_calls import aclose_tool_call_logs
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.workflow_runs import nodes as nodes_module
@@ -296,9 +297,10 @@ _SETTLED_STATES = frozenset({"completed", "failed", "cancelled", "indeterminate"
 _CALL_RETURNED: ContextVar[asyncio.Event | None] = ContextVar("workflow_call_returned", default=None)
 
 
-def tool_args(toolkit: str, function: str, **arguments: object) -> dict[str, object]:
+def tool_args(toolkit: str | None, function: str, **arguments: object) -> dict[str, object]:
     """Return the arguments of a `tool` node, as the SDK's `tool()` sends them."""
-    return {"toolkit": toolkit, "function": function, "arguments": arguments}
+    request = {"function": function, "arguments": arguments}
+    return request if toolkit is None else {"toolkit": toolkit} | request
 
 
 class NodeFailed(Exception):  # noqa: N818 - named as the plan's tests name it.
@@ -1176,6 +1178,8 @@ class WorkflowStack:
         for path in durable:
             _copy_saved(path, saved / path.name)
         await self._stop_runtimes(kill=True)
+        # Cancelled tools can enqueue log writes after the snapshot.
+        await aclose_tool_call_logs(self.context.runtime_paths.storage_root)
         for path in durable:
             shutil.rmtree(path)
             (saved / path.name).rename(path)
@@ -1279,7 +1283,11 @@ def workflow_stack(
 ) -> Iterator[WorkflowStack]:
     """Build the engine harness with its `counter` toolkit registered for the block."""
     counting_tool = CountingTool(tmp_path / "counter.txt")
-    with registered_toolkit("counter", counting_tool.toolkit()):
+    with registered_toolkit(
+        "counter",
+        counting_tool.toolkit(),
+        function_names=("append", "fail", "fail_once", "text", "count", "answer"),
+    ):
         stack = stack_type(tmp_path, counting_tool, **owner_options)
         try:
             yield stack

@@ -24,6 +24,7 @@ from mindroom.reply_presentation import (
     encode_presentation,
     format_error_note,
     note_segment,
+    project_answer,
     render,
     render_body,
     with_answer,
@@ -72,11 +73,36 @@ def test_codec_round_trips_every_field() -> None:
         show_tool_calls=False,
     )
 
-    restored = decode_presentation(encode_presentation(presentation))
+    wire = json.loads(encode_presentation(presentation))
+    assert wire["version"] == 1
+    assert [(part["kind"], "subtype" in part) for part in wire["segments"]] == [
+        ("answer", False),
+        ("note", False),
+        ("answer", False),
+    ]
+    assert "subtype" not in wire["trailing_note"]
+    restored = decode_presentation(json.dumps(wire))
 
     assert restored == presentation
     assert restored.segments[0].tool_trace[0].tool_call_id == "call-1"
     assert restored.segments[0].tool_trace[0].member_id == "member"
+
+
+def test_progress_kind_survives_checkpoint_and_restart() -> None:
+    """Keep the v1 wire readable on rollback while the subtype distinguishes progress on replay."""
+    marker = "🔧 `search` [1]"
+    held = project_answer(_answer(f"No\n\n{marker}", _trace("search")), hold_no_reply="prefix")
+    assert (held.kind, held.text) == ("progress", marker)
+    assert project_answer(_answer(marker), hold_no_reply="prefix").kind == "answer"
+    current = encode_presentation(Presentation(segments=(held,)))
+    wire = json.loads(current)
+    assert wire["version"] == 1
+    [part] = wire["segments"]
+    assert (part["kind"], part.pop("subtype"), part["text"]) == ("answer", "progress", marker)
+    assert decode_presentation(json.dumps(wire)).segments == (_answer(marker, _trace("search")),)
+    replay = after_restart(decode_presentation(current))
+    assert replay.segments[0] == held
+    assert replay.segments[1].note is NoteKind.RESTART
 
 
 def test_codec_rejects_unknown_versions_and_malformed_segments() -> None:
@@ -159,6 +185,13 @@ def test_restart_of_a_placeholder_replaces_it() -> None:
     """A reply that showed only its placeholder is replaced, not annotated."""
     assert after_restart(Presentation()) == Presentation()
     assert after_restart(Presentation(segments=(_answer(AGENT_PLACEHOLDER),))).segments == ()
+
+
+def test_restart_retains_an_emoji_only_finding() -> None:
+    """A shown finding survives the checkpoint even when it contains no letters or digits."""
+    shown = Presentation(segments=(project_answer(_answer("✅")),))
+    recovered = after_restart(decode_presentation(encode_presentation(shown)))
+    assert render_body(recovered)[0] == f"✅\n\n{_RESTART_INTERRUPTED_RESPONSE_NOTE}"
 
 
 def test_approval_wait_note_shows_only_without_an_answer() -> None:

@@ -47,11 +47,13 @@ from mindroom.agent_cli.session import (
     CliCallConflictError,
     CliCatalogReloadedError,
     CliOperationError,
+    CliShuttingDownError,
     TurnToolBridge,
 )
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION, bound_agent_cli_shell_env
 from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.cancellation import current_task_is_process_shutdown, request_task_cancel, task_is_process_shutdown
+from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.llm.events import ReportedCall, ToolCallOrigin, ToolCompleted, ToolStarted
 from mindroom.response_turn import PausedAttempt
 from mindroom.tool_jobs.resources import defer_execution_cleanup
@@ -61,6 +63,7 @@ from mindroom.tool_system.agent_tool_calls import (
     AgentToolCallStep,
     AgentToolCallWaiting,
     AmbiguousToolkitError,
+    UnknownToolkitError,
     execute_agent_shell_call,
     execute_agent_tool_call,
     structured_result_preview,
@@ -280,6 +283,7 @@ class LiveTurnTools(TurnToolBridge):
         self.control_calls: list[ReportedCall] = []
         self._close_task: asyncio.Task[None] | None = None
         self.close_for_shutdown = False
+        self._shutting_down = False
         self._response_task: asyncio.Task | None = None
 
     @property
@@ -301,6 +305,14 @@ class LiveTurnTools(TurnToolBridge):
             or task_is_process_shutdown(self._response_task)
             or current_task_is_process_shutdown()
         )
+
+    def begin_shutdown(self) -> None:
+        """Wake receipt polls without revoking authority or ending admitted calls."""
+        if self._shutting_down:
+            return
+        self._shutting_down = True
+        for call in self._calls.values():
+            call.notify()
 
     def revoke(self) -> None:
         """Revoke bearer authority and wake any long-polling receipt readers."""
@@ -480,8 +492,10 @@ class LiveTurnTools(TurnToolBridge):
         progress_revision: int | None = None,
     ) -> dict[str, object]:
         def pending() -> bool:
-            return call.receipt.status not in _TERMINAL_STATUSES and (
-                progress_revision is None or call.receipt.progress_revision == progress_revision
+            return (
+                not self._shutting_down
+                and call.receipt.status not in _TERMINAL_STATUSES
+                and (progress_revision is None or call.receipt.progress_revision == progress_revision)
             )
 
         if wait_seconds > 0 and pending() and self._long_poll_waiters < _MAX_LONG_POLL_WAITERS:
@@ -492,6 +506,9 @@ class LiveTurnTools(TurnToolBridge):
                 self._long_poll_waiters -= 1
             self._check_live()
             self._check_result_window(call, window)
+        if wait_seconds > 0 and self._shutting_down and call.receipt.status not in _TERMINAL_STATUSES:
+            msg = "The MindRoom process is shutting down."
+            raise CliShuttingDownError(msg)
         return call.receipt.model_dump(mode="json")
 
     def _check_result_window(self, call: _Call, window: str | None) -> None:
@@ -776,9 +793,15 @@ class LiveTurnTools(TurnToolBridge):
                 await self.checkpoint.persist(call_id, refresh=True)
             return outcome
         finally:
-            self._active_bash -= 1
-            if not self._active_bash:
-                self._bash_idle.set()
+            self._finish_bash()
+
+    def _finish_bash(self) -> None:
+        """Release a closing turn's batch only once all its Bash calls and their CLI windows have settled."""
+        self._active_bash -= 1
+        if not self._active_bash:
+            if self._close_task is not None:
+                self.checkpoint.release_batch()
+            self._bash_idle.set()
 
     async def execute_shell(
         self,
@@ -1092,19 +1115,52 @@ class LiveTurnTools(TurnToolBridge):
             result["returns"] = function.returns
         return result
 
-    async def _describe_toolkit(self, toolkit: str, *, require_single: bool) -> dict[str, object]:
-        self._check_dispatch()
+    async def _describe_toolkit(  # noqa: C901, PLR0912 - selector precedence stays in one place
+        self,
+        name: str,
+        *,
+        require_single: bool,
+    ) -> dict[str, object]:
+        toolkit = canonical_tool_name(name)
         keys = self.catalog.prepared_keys(toolkit)
-        if not keys:
-            try:
-                # A deferred toolkit has no exact keys to authorize until it materializes.
-                return await self._describe_function(toolkit)
-            except AmbiguousToolkitError as exc:
-                keys = exc.keys
+        unbound = not keys and self.catalog.knows_toolkit(toolkit)
+        if (
+            require_single
+            and (len(keys) == 1 or unbound)
+            and self.catalog.has_competing_function(
+                name,
+                exclude_toolkit=toolkit,
+            )
+        ):
+            raise PermissionError
+        single = None
         if len(keys) == 1:
-            return await self._describe_function(keys[0])
-        if require_single:
-            raise AmbiguousToolkitError(toolkit, keys)
+            single = await self._describe_function(keys[0])
+        elif unbound:
+            try:
+                single = await self._describe_function(toolkit)
+            except AmbiguousToolkitError as exc:
+                if require_single:
+                    raise
+                keys = exc.keys
+            except UnknownToolkitError:
+                # An explicitly named deferred namespace that yielded no functions cannot redirect.
+                raise PermissionError from None
+        if single is not None:
+            if require_single and self.catalog.has_competing_function(name, exclude_toolkit=toolkit):
+                raise PermissionError
+            return single
+        if not keys or require_single:
+            try:
+                if (key := self.catalog.exact_key(name)) is not None:
+                    return await self._describe_function(key)
+            except (CliAuthenticationError, CliOperationError, _StaleAttemptError):
+                raise
+            except Exception:  # noqa: S110
+                pass  # A failed inference is a miss, not a diagnostic about its candidate.
+            if keys:
+                raise AmbiguousToolkitError(toolkit, keys)
+            return await self._describe_function(toolkit)  # Ordinary miss, with authorized suggestions.
         functions = []
         for key in sorted(keys, key=lambda key: key.function):
             with suppress(PermissionError):
@@ -1115,15 +1171,17 @@ class LiveTurnTools(TurnToolBridge):
         return {"toolkit": toolkit, "functions": functions}
 
     async def _describe_selector(self, operation: ToolDescribeOperation) -> dict[str, object]:
+        self._check_dispatch()
         toolkit = operation.toolkit
         result = (
             await self._describe_toolkit(toolkit, require_single=operation.require_single)
             if operation.function is None
-            else await self._describe_function(ToolKey(toolkit, operation.function))
+            else await self._describe_function(ToolKey(canonical_tool_name(toolkit), operation.function))
         )
         document = schema_context_document(result)
         if len(document.encode()) > 32 * 1024:
             function = result.get("function")
+            toolkit = cast("str", result["toolkit"])
             schema_key = ToolKey(toolkit, function) if isinstance(function, str) else toolkit
             result = {"toolkit": toolkit}
             if isinstance(function, str):
@@ -1334,6 +1392,7 @@ class LiveTurnTools(TurnToolBridge):
         if (reader := self.catalog.run.tool_output_reader) is not None:
             reader.clear_run_local()
         await self._bash_idle.wait()
+        self.checkpoint.release_batch()
         if defer_execution_cleanup(self.catalog.close, resource=self.catalog):
             return
         if self._windows:
@@ -1365,6 +1424,10 @@ class LiveTurnTools(TurnToolBridge):
         """Revoke first, preserve cancellation reason, then settle all owned work."""
         if self._close_task is None:
             self.revoke()
+            # A running Bash may still need its batch while close cancels and drains its admitted CLI work.
+            # Let the last Bash drop it rather than waiting on Bash here.
+            if not self._active_bash:
+                self.checkpoint.release_batch()
             self.close_for_shutdown = self._is_shutdown()
             self._close_task = asyncio.create_task(self._close(), name="agent-cli-turn-close")
         await wait_for_future_until_complete(self._close_task)
