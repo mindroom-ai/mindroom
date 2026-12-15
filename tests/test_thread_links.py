@@ -323,7 +323,16 @@ async def test_invalid_origin_markers_are_not_evidence(server: ThreadLinksMatrix
     assert (await server.tool())["links"] == []
 
 
-async def test_html_and_native_permalinks_resolve_replies_but_ignore_quotes(server: ThreadLinksMatrix) -> None:
+@pytest.mark.parametrize(
+    "href",
+    [
+        "https://chat.mindroom.chat/home/%21notes%3Aexample.org/%24legacy?threadId=%24notes",
+        "https://chat.mindroom.chat/room/%21notes%3Aexample.org/%24legacy?threadId=%24notes",
+        "https://matrix.to/#/!notes:example.org/$legacy?via=example.org",
+    ],
+    ids=["home-route", "room-route", "matrix-to"],
+)
+async def test_html_permalinks_resolve_replies_but_ignore_quotes(server: ThreadLinksMatrix, href: str) -> None:
     """Both supported host formats resolve to one exact jump, without detecting fallback quotations."""
     work, notes = server.rooms
     await server.message(work, "$planning")
@@ -339,8 +348,7 @@ async def test_html_and_native_permalinks_resolve_replies_but_ignore_quotes(serv
             "m.relates_to": {"rel_type": "m.thread", "event_id": "$planning"},
             "format": "org.matrix.custom.html",
             "formatted_body": '<mx-reply><a href="https://matrix.to/#/!notes:example.org/$quoted">Quoted</a></mx-reply>'
-            '<a href="https://chat.mindroom.chat/home/%21notes%3Aexample.org/%24legacy?threadId=%24notes">Look there</a>'
-            '<a href="https://matrix.to/#/!notes:example.org/$legacy?via=example.org">Same anchor</a>',
+            f'<a href="{href}">Look there</a>',
         },
     )
     assert (await server.tool())["links"] == [
@@ -405,6 +413,31 @@ async def test_visible_html_references_use_links_not_hidden_fallback(server: Thr
         **{"m.relates_to": {"rel_type": "m.thread", "event_id": "$planning"}},
     )
     assert [row["thread_id"] for row in (await server.tool())["links"]] == ["$notes"]
+
+
+async def test_closed_details_only_exposes_first_direct_summary_references(server: ThreadLinksMatrix) -> None:
+    """Only the first direct summary is visible, and its own spoiler rules still apply."""
+    work, notes = server.rooms
+    await server.message(work, "$planning")
+    for root in ("$closed", "$open", "$hidden"):
+        await server.message(notes, root)
+    hidden = f"https://matrix.to/#/{notes}/$hidden"
+    await server.message(
+        work,
+        "$citation",
+        "Details",
+        format="org.matrix.custom.html",
+        formatted_body=(
+            f"<details><div><summary>{hidden}</summary></div>"
+            f'<summary><b><a href="https://matrix.to/#/{notes}/$closed">Visible</a></b>'
+            f"<span data-mx-spoiler>{hidden}</span></summary>"
+            f"<summary>{hidden}</summary><details><summary>{hidden}</summary></details><p>{hidden}</details>"
+            f"<details><summary data-mx-spoiler>{hidden}</summary><summary>{hidden}</summary></details>"
+            f"<details open><summary>Heading</summary><p>https://matrix.to/#/{notes}/$open</p></details>"
+        ),
+        **{"m.relates_to": {"rel_type": "m.thread", "event_id": "$planning"}},
+    )
+    assert {row["thread_id"] for row in (await server.tool())["links"]} == {"$closed", "$open"}
 
 
 async def test_matrix_uri_in_plain_text_is_reference(server: ThreadLinksMatrix) -> None:

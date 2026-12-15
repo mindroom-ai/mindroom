@@ -35,7 +35,7 @@ ORIGIN_KEY = "io.mindroom.origin"
 _ID = re.compile("[0-9a-f]{64}")
 _URL = re.compile(r"(?:(?<![\w@/])https://|(?<![^\s(<])matrix:(?:roomid|r)/)[^\s<>\[\]()\"']+")
 _REPLY_PREFIX = re.compile(r"\A(?:>[^\n]*\n)+\n")
-_CHAT_SECTIONS = frozenset({"home", "direct", "activity", "threads"})
+_CHAT_SECTIONS = frozenset({"home", "direct", "room", "activity", "threads"})
 _HIDDEN_HTML = frozenset(
     ["code", "pre", "mx-reply", "style", "script", "textarea", "option", "noscript", "iframe", "template"],
 )
@@ -156,7 +156,8 @@ class _Anchors(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.urls: list[str] = []
-        self._hidden: list[str] = []
+        # Track subtree boundaries only inside hidden content or a closed disclosure.
+        self._scopes: list[tuple[str, bool, bool]] = []  # tag, hidden, awaiting first direct summary
         self._href: str | None = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
@@ -164,29 +165,46 @@ class _Anchors(HTMLParser):
         spoiled = "data-mx-spoiler" in attributes
         if spoiled and self._href is not None:
             self._href = ""  # Chat also hides the target of an anchor with a spoiled label.
-        if (
-            spoiled
+        hidden = self._scopes[-1][1] if self._scopes else False
+        if tag == "summary" and self._scopes and self._scopes[-1][2]:
+            self._scopes[-1] = ("details", True, False)
+            hidden = False
+        hidden = (
+            hidden
+            or spoiled
             or tag in _HIDDEN_HTML
-            or (self._hidden and tag == self._hidden[-1])
-            or (tag == "details" and "open" not in attributes)
             or (tag in ("div", "span") and "data-mx-maths" in attributes)
-        ):
-            if tag not in _VOID_HTML:
-                self._hidden.append(tag)
-        elif not self._hidden and tag == "a" and (href := attributes.get("href")):
+        )
+        closed = tag == "details" and "open" not in attributes
+        if tag not in _VOID_HTML and (self._scopes or hidden or closed):
+            self._scopes.append((tag, hidden or closed, closed and not hidden))
+        if not hidden and tag == "a" and (href := attributes.get("href")):
             self._href = href.strip()
 
     def handle_endtag(self, tag: str) -> None:
-        if self._hidden:
-            if tag == self._hidden[-1]:
-                self._hidden.pop()
-        elif tag == "a":
+        if self._scopes:
+            if tag in ("details", "summary"):
+                # A disclosure can close unclosed inner tags. Stray closes cannot open hidden content.
+                while self._scopes and self._scopes[-1][0] != tag:
+                    owner, hidden, _ = self._scopes.pop()
+                    if owner == "a" and not hidden:
+                        self._href = None
+                if not self._scopes:
+                    self._scopes.append(("", True, False))
+                    return
+            owner, hidden, _ = self._scopes[-1]
+            if owner != tag:
+                return
+            self._scopes.pop()
+            if hidden:
+                return
+        if tag == "a":
             if self._href:
                 self.urls.append(self._href)
             self._href = None
 
     def handle_data(self, data: str) -> None:
-        if not self._hidden and self._href is None:
+        if (not self._scopes or not self._scopes[-1][1]) and self._href is None:
             self.urls.extend(_URL.findall(data))
 
 
