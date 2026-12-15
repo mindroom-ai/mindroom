@@ -182,6 +182,7 @@ _NO_OUTPUT_REDIRECT_TOOLKITS = frozenset(
         "sleep",
         "stop_reply",
         "temporary_secrets",
+        "thread_links",
         "thread_model",
         "thread_move",
         "thread_resolution",
