@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from unittest.mock import AsyncMock, Mock
 
 import httpx
@@ -316,16 +316,54 @@ async def test_transient_usage_failure_rechecks_same_login_before_one_send(
 
 
 @pytest.mark.asyncio
-async def test_cancellation_during_usage_check_does_not_retry(traffic: _Traffic) -> None:
+@pytest.mark.parametrize(
+    ("idle_seconds", "first_stalls", "checks"),
+    [(0.6, True, 2), (0.2, False, 2), (0.2, True, 1)],
+    ids=["two-stalled-reads", "fast-503-then-stall", "first-stalled-read"],
+)
+async def test_model_idle_deadline_does_not_restart_allowance_check(
+    tmp_path: Path,
+    traffic: _Traffic,
+    monkeypatch: pytest.MonkeyPatch,
+    idle_seconds: float,
+    first_stalls: bool,
+    checks: int,
+) -> None:
+    monkeypatch.setattr(codex_usage, "_USAGE_TIMEOUT_SECONDS", 0.4)
+    paths = _encrypted_paths(tmp_path)
+    _login(paths, "work")
+    identity = build_requester_execution_identity(agent_name="agent", runtime_paths=paths, requester_id=_ALICE)
+    model = _model(_EXTRA, stream_idle_timeout_seconds=idle_seconds)
+    provider = registry.build_model_provider(Config(models={"default": model}), paths, execution_identity=identity)
+    for _ in range(2):  # Expose an unintended restart instead of falling off the transport script.
+        traffic.usage.extend((asyncio.Event() if first_stalls else httpx.Response(503), asyncio.Event()))
+
+    with pytest.raises(ProviderError) as error:
+        await complete(provider, _REQUEST)
+
+    assert (len(traffic.checks), len(traffic.sends), error.value.code) == (checks, 0, CODEX_INCLUDED_USAGE_BLOCKED)
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_usage_check_does_not_retry(tmp_path: Path, traffic: _Traffic) -> None:
+    paths = _encrypted_paths(tmp_path)
+    _login(paths, "work")
+    identity = build_requester_execution_identity(agent_name="agent", runtime_paths=paths, requester_id=_ALICE)
+    provider = registry.build_model_provider(
+        Config(models={"default": _model(_EXTRA)}),
+        paths,
+        execution_identity=identity,
+    )
     started = asyncio.Event()
     traffic.usage.extend((started, httpx.Response(200, json=_PAYLOAD)))
     async with asyncio.TaskGroup() as tasks:
-        checking = tasks.create_task(codex_usage.require_included_usage("token", "acct-work", provider="codex"))
+        checking = tasks.create_task(complete(provider, _REQUEST))
         await asyncio.wait_for(started.wait(), timeout=2)
         checking.cancel()
         with pytest.raises(asyncio.CancelledError):
             await checking
     assert len(traffic.checks) == 1
+    assert traffic.sends == []
 
 
 @pytest.mark.asyncio
@@ -405,12 +443,12 @@ async def test_selected_connection_checks_every_send_and_recovers(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", [401, 503])
+@pytest.mark.parametrize("status", [401, 503, "stall"])
 async def test_provider_retries_need_fresh_permission(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     traffic: _Traffic,
-    status: int,
+    status: int | Literal["stall"],
 ) -> None:
     paths = _encrypted_paths(tmp_path)
     old = _login(paths, "work")
@@ -418,12 +456,20 @@ async def test_provider_retries_need_fresh_permission(
     refresh = Mock(return_value=httpx.Response(200, json={"access_token": fresh, "account_id": "acct-refreshed"}))
     monkeypatch.setattr(httpx, "post", refresh)
     identity = build_requester_execution_identity(agent_name="agent", runtime_paths=paths, requester_id=_ALICE)
+    model = _model(_EXTRA, stream_idle_timeout_seconds=0.4 if status == "stall" else None)
     provider = registry.build_model_provider(
-        Config(models={"default": _model(_EXTRA)}),
+        Config(models={"default": model}),
         paths,
         execution_identity=identity,
     )
-    error = httpx.Response(status, headers={"Retry-After": "0.001"}, json={"error": {"message": "Retry"}})
+    if status == "stall":
+        error = httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            stream=PacedBytes((b"data: {}\n\n",), pause_seconds=2),
+        )
+    else:
+        error = httpx.Response(status, headers={"Retry-After": "0.001"}, json={"error": {"message": "Retry"}})
     traffic.replies.append(error)
     expected_account = "acct-refreshed" if status == 401 else "acct-work"
     traffic.usage.extend(

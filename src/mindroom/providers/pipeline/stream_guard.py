@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Literal
 
 from mindroom.llm.errors import STREAM_DEGENERATE, STREAM_STALLED, ProviderUnavailable
 from mindroom.llm.provider import ReasoningDelta, StreamProgress, TextDelta, ToolCallReady
+from mindroom.llm.request_context import capture_idle_timeout_error
 from mindroom.logging_config import get_logger
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 
@@ -83,14 +84,17 @@ async def _next_event(
     if idle_timeout_seconds is None:
         return await anext(stream, None)
     deadline = asyncio.timeout(idle_timeout_seconds)
-    try:
-        async with deadline:
-            return await anext(stream, None)
-    except TimeoutError:
-        if not deadline.expired():
-            raise
-        msg = f"Model stream stalled: no provider event for {idle_timeout_seconds:g}s"
-        raise ProviderUnavailable(msg, provider=provider, status_code=504, code=STREAM_STALLED) from None
+    with capture_idle_timeout_error() as read:
+        try:
+            async with deadline:
+                return await anext(stream, None)
+        except TimeoutError:
+            if not deadline.expired():
+                raise
+            if read.error is not None:
+                raise read.error from None
+            msg = f"Model stream stalled: no provider event for {idle_timeout_seconds:g}s"
+            raise ProviderUnavailable(msg, provider=provider, status_code=504, code=STREAM_STALLED) from None
 
 
 async def stream_guard_stream(
