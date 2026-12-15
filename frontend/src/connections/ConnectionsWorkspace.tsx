@@ -2,6 +2,7 @@ import { useLayoutEffect, useMemo, useRef, type ReactNode } from "react";
 import {
   ArrowLeft,
   Bot,
+  ChevronDown,
   ContactRound,
   KeyRound,
   Plug,
@@ -10,6 +11,13 @@ import {
 } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { AgentsPanel, useAgentCatalog } from "./AgentsPanel";
 import {
   ConnectionsHostContext,
@@ -149,6 +157,7 @@ function WorkspaceLayout({
   dialog: ReactNode;
 }) {
   const heading = useRef<HTMLHeadingElement>(null);
+  const pickerNavigated = useRef(false);
   const pane = useRef<HTMLElement>(null);
   const active = view === "overview" ? "agents" : view;
   const mcp = useMcpSelection();
@@ -189,12 +198,16 @@ function WorkspaceLayout({
       (item === "apps" && mcp.error),
   );
   const pickSection = (next: Section) => {
-    if (next !== active || agentName)
-      navigate(next === "agents" ? "overview" : next);
+    if (next === active && !agentName) return false;
+    navigate(next === "agents" ? "overview" : next);
+    return true;
   };
   const backToOverview = active !== "agents" || Boolean(scopedAgentName);
   const [initial] = identity.display_name.trim();
   const section = sections[active];
+  const SectionIcon = section.icon;
+  const direction =
+    globalThis.document?.documentElement.dir === "rtl" ? "rtl" : "ltr";
   return (
     <div className="@container/connections-workspace h-full min-h-0 min-w-0 bg-background text-foreground">
       <div className="grid h-full min-h-0 grid-rows-[fit-content(50%)_minmax(0,1fr)]">
@@ -226,23 +239,55 @@ function WorkspaceLayout({
                   Back
                 </Button>
               )}
-              <select
-                aria-label={sectionPickerLabel}
-                className="glass-control min-h-11 min-w-0 flex-1 truncate px-2.5 text-sm font-semibold focus-visible:ring-2 focus-visible:ring-ring connections-wide:hidden"
-                value={active}
-                onChange={(event) => {
-                  const next = visible.find(
-                    (item) => item === event.currentTarget.value,
-                  );
-                  if (next) pickSection(next);
-                }}
-              >
-                {visible.map((item) => (
-                  <option key={item} value={item}>
-                    {sections[item].label}
-                  </option>
-                ))}
-              </select>
+              <DropdownMenu dir={direction} modal={false}>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    variant="outline"
+                    aria-label={sectionPickerLabel}
+                    aria-description={section.label}
+                    className="h-auto min-h-11 min-w-0 flex-1 justify-start gap-2 px-2.5 text-start font-semibold whitespace-normal data-[state=open]:bg-primary/10 connections-wide:hidden"
+                  >
+                    <SectionIcon
+                      aria-hidden="true"
+                      className="size-4 shrink-0 text-primary"
+                    />
+                    <span className="min-w-0 wrap-anywhere">
+                      {section.label}
+                    </span>
+                    <ChevronDown
+                      aria-hidden="true"
+                      className="ms-auto size-4 shrink-0 text-muted-foreground"
+                    />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent
+                  align="end"
+                  collisionPadding={8}
+                  hideWhenDetached
+                  className="max-h-(--radix-dropdown-menu-content-available-height) min-w-[min(12rem,var(--radix-dropdown-menu-content-available-width))] max-w-(--radix-dropdown-menu-content-available-width) overflow-y-auto overscroll-contain"
+                  onCloseAutoFocus={(event) => {
+                    if (!pickerNavigated.current) return;
+                    pickerNavigated.current = false;
+                    event.preventDefault();
+                    heading.current?.focus({ preventScroll: true });
+                  }}
+                >
+                  <DropdownMenuRadioGroup value={active}>
+                    {visible.map((item) => (
+                      <DropdownMenuRadioItem
+                        key={item}
+                        value={item}
+                        onSelect={() => {
+                          pickerNavigated.current = pickSection(item);
+                        }}
+                        className="min-h-11 rounded-md pe-3 font-medium wrap-anywhere data-[state=checked]:bg-primary/10 data-[state=checked]:text-primary rtl:pr-8 rtl:pl-3 rtl:[&>span:first-child]:right-2 rtl:[&>span:first-child]:left-auto"
+                      >
+                        {sections[item].label}
+                      </DropdownMenuRadioItem>
+                    ))}
+                  </DropdownMenuRadioGroup>
+                </DropdownMenuContent>
+              </DropdownMenu>
             </div>
             <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-2">
               <div className="flex min-w-0 grow items-center gap-2">

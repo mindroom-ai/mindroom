@@ -5,15 +5,17 @@ import {
   fireEvent,
   render,
   screen,
+  waitFor,
   within,
 } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import {
   ConnectionsWorkspace,
   type ConnectionsIdentity,
   type ConnectionsView,
   type ConnectionsWorkspaceProps,
-} from "./ConnectionsWorkspace";
+} from "./library";
 import {
   credentialService,
   oauthStatus,
@@ -121,8 +123,22 @@ function RoutedWorkspace({ props }: { props: ConnectionsWorkspaceProps }) {
 const rail = () =>
   within(screen.getByRole("navigation", { name: "Connections sections" }));
 
+function phoneSectionPicker() {
+  const picker = screen.getByRole("button", { name: "Connections sections" });
+  // jsdom supplies no viewport or anchor rect, so Popper would hide a detached menu.
+  vi.spyOn(document.documentElement, "clientWidth", "get").mockReturnValue(500);
+  vi.spyOn(document.documentElement, "clientHeight", "get").mockReturnValue(
+    660,
+  );
+  vi.spyOn(picker, "getBoundingClientRect").mockReturnValue(
+    new DOMRect(132, 8, 356, 44),
+  );
+  return picker;
+}
+
 afterEach(() => {
   cleanup();
+  document.documentElement.removeAttribute("dir");
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -151,8 +167,10 @@ it("opens the real agent search by default in a wide Connections pane", async ()
   expect(screen.getByText("No agents match your search.")).toBeVisible();
 });
 
-it("opens the agent directory immediately and lets a phone choose a section", async () => {
+it("opens the agent directory immediately and lets an RTL phone choose a section by keyboard", async () => {
   resizeWorkspace(500);
+  document.documentElement.dir = "rtl";
+  const user = userEvent.setup();
   const answer = (path: string) =>
     path === `${api}/mcp/selection`
       ? json({ enabled: true, agents: {} })
@@ -182,15 +200,24 @@ it("opens the agent directory immediately and lets a phone choose a section", as
     within(server).getByRole("option", { name: "Other gateway" }),
   ).toBeEnabled();
 
-  const picker = screen.getByRole("combobox", { name: "Connections sections" });
-  expect(picker).toHaveDisplayValue("Agents & tools");
-  expect(
-    within(picker).getByRole("option", { name: "External apps" }),
-  ).toBeEnabled();
+  const picker = phoneSectionPicker();
+  expect(picker).toHaveTextContent("Agents & tools");
   picker.focus();
-  fireEvent.change(picker, { target: { value: "apps" } });
+  await user.keyboard("{ArrowDown}");
+  const menu = screen.getByRole("menu", { name: "Connections sections" });
+  expect(menu).toHaveAttribute("dir", "rtl");
+  expect(menu.closest("[data-connections-overlays]")).not.toBeNull();
+  expect(
+    within(menu).getByRole("menuitemradio", { name: "Agents & tools" }),
+  ).toBeChecked();
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(picker).toHaveFocus());
+  expect(menu).not.toBeInTheDocument();
+
+  await user.keyboard("{ArrowDown}{End}{Enter}");
+  expect(picker).toHaveAttribute("aria-expanded", "false");
   expect(screen.getByRole("heading", { name: "External apps" })).toHaveFocus();
-  expect(picker).toHaveDisplayValue("External apps");
+  expect(picker).toHaveTextContent("External apps");
   const back = screen.getByRole("button", { name: "Back to Connections" });
   fireEvent.click(back);
   expect(screen.getByRole("heading", { name: "Agents & tools" })).toHaveFocus();
@@ -201,6 +228,7 @@ it("opens the agent directory immediately and lets a phone choose a section", as
 
 it("keeps an unavailable phone deep link readable and lets the user leave it", async () => {
   resizeWorkspace(500);
+  const user = userEvent.setup();
   render(
     <RoutedWorkspace
       props={{ ...workspaceProps(baseResponse), view: "keys" }}
@@ -210,13 +238,20 @@ it("keeps an unavailable phone deep link readable and lets the user leave it", a
   expect(screen.getByRole("alert")).toHaveTextContent(
     "This section is not available for your account on this server.",
   );
-  const picker = screen.getByRole("combobox", { name: "Connections sections" });
-  expect(picker).toHaveDisplayValue("Agent Keys");
-  fireEvent.change(picker, { target: { value: "agents" } });
+  const picker = phoneSectionPicker();
+  expect(picker).toHaveTextContent("Agent Keys");
+  const menu = () =>
+    within(screen.getByRole("menu", { name: "Connections sections" }));
+  await user.click(picker);
+  await user.click(
+    menu().getByRole("menuitemradio", { name: "Agents & tools" }),
+  );
   expect(screen.getByRole("heading", { name: "Agents & tools" })).toHaveFocus();
+  await user.click(picker);
   expect(
-    within(picker).queryByRole("option", { name: "Agent Keys" }),
-  ).not.toBeInTheDocument();
+    menu().queryByRole("menuitemradio", { name: "Agent Keys" }),
+  ).toBeNull();
+  await user.keyboard("{Escape}");
   expect(await screen.findByRole("searchbox")).toBeVisible();
 });
 
@@ -608,7 +643,7 @@ it("completes the original grouped consent after resizing the default Agents pan
   );
   fireEvent.click(
     await screen.findByRole("button", {
-      name: "Connect all Example docs services",
+      name: "Connect all Example docs services for Reader agent",
     }),
   );
   const dialog = within(await screen.findByRole("dialog"));
@@ -620,16 +655,25 @@ it("completes the original grouped consent after resizing the default Agents pan
   input.focus();
   resizeWorkspace(500);
   expect(input).toHaveFocus();
-  resizeWorkspace(1100);
   expect(screen.getByRole("textbox", { name: "Return code" })).toBe(input);
-  expect(input).toHaveValue("sample-return");
-  fireEvent.click(dialog.getByRole("button", { name: "Submit code" }));
-  expect(await dialog.findByText("files: Access not granted")).toBeVisible();
-  fireEvent.click(dialog.getByRole("button", { name: "Done" }));
+  fireEvent.click(dialog.getByRole("button", { name: "Hide for now" }));
+  resizeWorkspace(1100);
+  fireEvent.click(screen.getByRole("button", { name: "Resume sign-in" }));
+  const resumed = within(await screen.findByRole("dialog"));
+  expect(resumed.getByRole("textbox", { name: "Return code" })).toHaveValue(
+    "sample-return",
+  );
+  fireEvent.click(resumed.getByRole("button", { name: "Submit code" }));
+  expect(await resumed.findByText("files: Access not granted")).toBeVisible();
+  fireEvent.click(resumed.getByRole("button", { name: "Done" }));
   expect(
-    await screen.findByRole("button", { name: "Disconnect for notes" }),
+    await screen.findByRole("button", {
+      name: "Disconnect notes for Reader agent",
+    }),
   ).toBeVisible();
-  expect(screen.getByRole("button", { name: "Connect files" })).toBeVisible();
+  expect(
+    screen.getByRole("button", { name: "Connect files for Reader agent" }),
+  ).toBeVisible();
 });
 
 it.each([
