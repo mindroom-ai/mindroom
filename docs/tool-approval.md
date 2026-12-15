@@ -84,6 +84,9 @@ The MCP gateway cannot pause for approval, so it still hides or rejects function
 
 ## Approving and Denying
 
+In MindRoom Chat, open **Activity → Needs you** and choose **Approve** or **Deny** on the pending request, if offered.
+You can also answer the card where the request was posted:
+
 - React to the approval card with `✅` to approve the tool call.
 - Reply to the card to deny the call; the start of the reply is recorded as the denial reason.
 - Only the original human requester can approve or deny their pending call.

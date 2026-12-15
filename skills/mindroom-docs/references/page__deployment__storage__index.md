@@ -45,11 +45,36 @@ See [Bot Runtime Architecture](https://docs.mindroom.chat/architecture/bot-runti
 If an upgraded MindRoom release requires session columns that an agent's or team's session database lacks, MindRoom moves that `sessions/` directory aside to `sessions.incompatible-<id>/` and starts a fresh conversation history.
 The archive is kept intact for inspection or manual recovery; back it up and delete it when you no longer need it.
 
+## PostgreSQL for sessions and workflows
+
+Install the `postgres` extra and set a PostgreSQL connection URL in `MINDROOM_DATABASE_URL` in the runtime environment or in the `.env` next to `config.yaml`.
+Selecting `postgres` without a usable URL prevents MindRoom from starting.
+Set `database.database_url_env` (string, default `MINDROOM_DATABASE_URL`) to use a different variable for both stores, or set `session_storage.database_url_env` or `workflow_runs.database_url_env` to override it for one store (both default to `null`, which inherits the shared setting).
+Use an uppercase variable name that is `DATABASE_URL` or ends in `_DATABASE_URL`.
+
+```yaml
+session_storage:
+  backend: postgres
+workflow_runs:
+  backend: postgres
+  database_url_env: WORKFLOWS_DATABASE_URL
+```
+
+This example reads the session URL from `MINDROOM_DATABASE_URL` and the workflow URL from `WORKFLOWS_DATABASE_URL`.
+Restart MindRoom to apply changes to either store's effective database settings, including settings inherited from `database`.
+The [event journal](#event-journal) has its own database settings and URL.
+
+### Connection pools
+
+Set `database.pool` for shared pool settings.
+A `session_storage.pool` or `workflow_runs.pool` block replaces the shared block: omitted fields use built-in defaults, not the values in `database.pool`.
+The session and workflow stores share a pool only when their connection URLs and effective pool settings match, even if their schemas differ.
+
 ## Conversation history and usage
 
 Conversation history and its usage ledger use SQLite by default.
-With the `postgres` extra installed, `session_storage.backend: postgres` selects a separate PostgreSQL store for agent and team history and for agent, team, and system usage.
-Restart MindRoom to switch backends. This does not import existing SQLite history or usage, or merge PostgreSQL records back into SQLite if you switch back.
+`session_storage.backend: postgres` selects PostgreSQL for agent and team history and for agent, team, and system usage.
+Switching backends does not import existing SQLite history or usage, or merge PostgreSQL records back into SQLite if you switch back.
 Keep the old SQLite files if you need to return to that ledger.
 Memory auto-flush, knowledge graph ingestion, and exploration track their progress separately for each ledger, so switching back resumes the previous ledger's progress.
 
