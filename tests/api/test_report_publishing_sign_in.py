@@ -19,6 +19,7 @@ from tests.api.test_connections_signin import (
     _DASHBOARD_ROUTE,
     CHAT_ORIGIN,
     PORTAL_ORIGIN,
+    SIGN_IN_PAGE,
     _serve,
     _serve_with_trusted_upstream,
     hand_off,
@@ -30,7 +31,6 @@ from tests.api.test_report_publishing_api import _publish_public_report, _publis
 if TYPE_CHECKING:
     from httpx import Response
 
-SIGN_IN_PAGE = f"{CHAT_ORIGIN}/connections?intent=signin"
 RETURN_COOKIE = "__Host-mindroom_report_return"
 UNKNOWN_SLUG = "pub_" + "0" * 32
 _SIGNED_IN = {"MINDROOM_PUBLISHED_REPORTS_ACCESS": "signed_in"}
@@ -111,14 +111,26 @@ def test_signed_out_request_learns_nothing_of_a_report(
     assert answers["live"] == answers["revoked"] == answers["unknown"]
 
 
-def test_signed_out_browser_is_sent_to_sign_in_and_lands_on_the_report(signin: dict[str, Any]) -> None:
-    """A signed-out visit goes to Chat's sign-in page, and Chat's hand-off comes back to the report."""
-    client = _signed_in_mode(signin)
+@pytest.mark.parametrize(
+    ("portal_origin", "sign_in_url"),
+    [
+        (PORTAL_ORIGIN, SIGN_IN_PAGE),
+        (CHAT_ORIGIN, f"{CHAT_ORIGIN}/manage-connections/?intent=signin&server=https%3A%2F%2Fchat.example.org"),
+    ],
+)
+def test_signed_out_browser_is_sent_to_sign_in_and_lands_on_the_report(
+    signin: dict[str, Any],
+    portal_origin: str,
+    sign_in_url: str,
+) -> None:
+    """Chat signs the browser into the report's origin, even when Chat shares that origin with the portal."""
+    _signed_in_mode(signin, MINDROOM_PUBLIC_URL=portal_origin)
+    client = TestClient(main.app, base_url=portal_origin)
     slug, _ = _publish_static_site(client)
 
     bounce = client.get(f"/reports/public/{slug}/", follow_redirects=False)
     assert bounce.status_code == 303
-    assert bounce.headers["location"] == SIGN_IN_PAGE
+    assert bounce.headers["location"] == sign_in_url
     assert bounce.headers["cache-control"] == "no-store"
     assert bounce.headers["referrer-policy"] == "no-referrer"
     assert client.cookies[RETURN_COOKIE] == slug

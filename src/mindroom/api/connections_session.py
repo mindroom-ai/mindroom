@@ -237,7 +237,7 @@ async def current_session(request: Request, response: Response) -> _SignedIn | J
     that Chat opened but that got no answer from Chat signs in there rather than trusting an existing session.
     """
     paths = config_lifecycle.bind_current_request_snapshot(request).runtime_paths
-    sign_in_url = connections_sign_in_page(paths)
+    sign_in_url = connections_sign_in_page(paths, str(request.base_url))
     try:
         auth_user = await require_connections_user(request)
     except HTTPException as error:

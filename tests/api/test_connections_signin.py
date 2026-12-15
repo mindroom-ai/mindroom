@@ -60,6 +60,7 @@ PORTAL_ORIGIN = "https://portal.example.org"
 # Any route the dashboard login guards; this one reads the in-memory config the sign-in fixture publishes.
 _DASHBOARD_ROUTE = "/api/config/personal-agents"
 CHAT_ORIGIN = "https://chat.example.org"
+SIGN_IN_PAGE = f"{CHAT_ORIGIN}/connections?intent=signin&server=https%3A%2F%2Fportal.example.org"
 CONNECTIONS_SESSION_COOKIE = connections_session_cookie(PORTAL_ORIGIN)
 
 
@@ -414,7 +415,7 @@ def test_session_reads_catalog_as_matrix_user(signin: dict[str, Any]) -> None:
     assert anonymous.status_code == 401
     assert anonymous.json() == {
         "detail": "Connections sign-in required",
-        "sign_in_url": f"{CHAT_ORIGIN}/connections?intent=signin",
+        "sign_in_url": SIGN_IN_PAGE,
     }
     assert "no-store" in anonymous.headers["cache-control"]
     assert anonymous.headers["referrer-policy"] == "no-referrer"
@@ -428,21 +429,37 @@ def test_session_reads_catalog_as_matrix_user(signin: dict[str, Any]) -> None:
     # Named when signed in too: a portal Chat opened but that never got Chat's answer signs in through that page.
     assert session.json() == {
         "matrix_user_id": "@alice:example.org",
-        "sign_in_url": f"{CHAT_ORIGIN}/connections?intent=signin",
+        "sign_in_url": SIGN_IN_PAGE,
     }
     assert "no-store" in session.headers["cache-control"]
     assert session.headers["referrer-policy"] == "no-referrer"
 
 
-def test_signed_out_probe_names_the_first_listed_web_chat(signin: dict[str, Any]) -> None:
-    """The portal sends signed-out visitors to /connections on the first web MindRoom Chat the operator lists."""
+@pytest.mark.parametrize(
+    ("public_url", "sign_in_url"),
+    [
+        ("", SIGN_IN_PAGE),
+        (
+            "https://CHAT.example.org:443/private?value=ignored",
+            f"{CHAT_ORIGIN}/manage-connections/?intent=signin&server=https%3A%2F%2Fchat.example.org",
+        ),
+        ("not an origin", f"{CHAT_ORIGIN}/connections?intent=signin"),
+    ],
+)
+def test_signed_out_probe_names_the_first_listed_web_chat(
+    signin: dict[str, Any],
+    public_url: str,
+    sign_in_url: str,
+) -> None:
+    """Send visitors to the first listed web Chat with only the canonical portal origin, if available."""
     _serve(
         signin,
         MINDROOM_CONNECTIONS_ALLOWED_ORIGINS=f'["capacitor://localhost", "{CHAT_ORIGIN}", "https://other-chat.example.org"]',
+        MINDROOM_PUBLIC_URL=public_url,
     )
     anonymous = signin["client"].get("/api/connections/session")
     assert anonymous.status_code == 401
-    assert anonymous.json()["sign_in_url"] == f"{CHAT_ORIGIN}/connections?intent=signin"
+    assert anonymous.json()["sign_in_url"] == sign_in_url
     assert "no-store" in anonymous.headers["cache-control"]
 
 

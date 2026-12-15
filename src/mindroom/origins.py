@@ -8,7 +8,7 @@ from contextlib import suppress
 from dataclasses import replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 from mindroom.runtime_env_policy import CONNECTIONS_ALLOWED_ORIGINS_ENV
 
@@ -184,13 +184,18 @@ def connections_chat_origin(paths: RuntimePaths, signed_in_from: str | None = No
     return web_origins[0] if web_origins else None
 
 
-def connections_sign_in_page(paths: RuntimePaths) -> str | None:
-    """Return MindRoom Chat's Connections page on the first web origin the operator lists, or `None` without one.
-
-    That page signs the browser in to the portal, so the portal sends signed-out visitors there.
-    """
+def connections_sign_in_page(paths: RuntimePaths, request_base_url: str) -> str | None:
+    """Return the first listed web Chat's sign-in page with a portal origin hint, or `None` without a web Chat."""
     chat_origin = connections_chat_origin(paths)
-    return f"{chat_origin}/connections?intent=signin" if chat_origin else None
+    if chat_origin is None:
+        return None
+    server_origin = deployment_origin(paths.env_value("MINDROOM_PUBLIC_URL"), request_base_url)
+    # On a shared origin, the proxy sends /connections to the standalone portal, not to Chat.
+    page = "/manage-connections/" if server_origin == chat_origin else "/connections"
+    query = {"intent": "signin"}
+    if server_origin is not None:
+        query["server"] = server_origin
+    return f"{chat_origin}{page}?{urlencode(query)}"
 
 
 def connections_sign_in_enabled(paths: RuntimePaths) -> bool:
