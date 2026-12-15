@@ -253,7 +253,7 @@ def _pause_display(
     paused: PausedAttempt,
     *,
     waiting_text: str | None,
-    hold_no_reply: bool,
+    hold_no_reply: Literal["prefix", "marker"] | None,
 ) -> _PauseDisplay:
     """Render the whole pause once, preserving an acknowledged wire body verbatim."""
     # The resume restores this answer and trace even when the pause's Matrix payload hides them.
@@ -263,7 +263,7 @@ def _pause_display(
         team_state=paused.response_presentation_state or None,
         trailing_note=None if waiting_text is None else note_segment(NoteKind.APPROVAL_WAIT, waiting_text),
     )
-    shown = project_active_answer(canonical, handle.span_id) if hold_no_reply else canonical
+    shown = project_active_answer(canonical, handle.span_id, hold_no_reply=hold_no_reply)
     raw_body, trace = render_body(shown)
     body = paused.acknowledged_response_text
     if body is None:
@@ -467,7 +467,9 @@ class ApprovalContinuationRunner:
             shown = await self._show_pause(
                 paused,
                 waiting_text=plan.waiting_text,
-                hold_no_reply=request.silent_schedule is not None,
+                hold_no_reply=("marker" if request.response_envelope.origin.silent else "prefix")
+                if request.silent_schedule is not None
+                else None,
                 target=target,
                 stream_status=stream_status,
             )
@@ -600,7 +602,7 @@ class ApprovalContinuationRunner:
         paused: PausedAttempt,
         *,
         waiting_text: str | None,
-        hold_no_reply: bool,
+        hold_no_reply: Literal["prefix", "marker"] | None,
         target: MessageTarget,
         stream_status: str,
     ) -> _ShownPause:
@@ -848,7 +850,9 @@ class ApprovalContinuationRunner:
             handle,
             paused,
             waiting_text=plan.waiting_text,
-            hold_no_reply=current.silent_schedule is not None,
+            hold_no_reply=("marker" if current.origin.silent else "prefix")
+            if current.silent_schedule is not None
+            else None,
         )
         stream_status = STREAM_STATUS_APPROVAL_PENDING if approval_pending else STREAM_STATUS_PENDING
         advance = ApprovalAdvance(

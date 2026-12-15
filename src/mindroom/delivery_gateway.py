@@ -2180,9 +2180,7 @@ class DeliveryGateway:
         )
         terminal = stream.answer() if stream is not None else None
         text = request.response_text if terminal is None else terminal.text or ""
-        streamed_answer = terminal is not None and (
-            terminal.scope == "streamed" or (terminal.scope == "retained" and not handle.can_retire_progress())
-        )
+        streamed_answer = terminal is not None and terminal.transforms_stream(handle.can_retire_progress)
         if stream is not None and streamed_answer:
             answer = await self._prepare_streamed_answer(request, handle, stream, text=text)
         elif (

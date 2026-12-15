@@ -26,6 +26,7 @@ from mindroom.matrix_content_keys import (
     STREAM_VISIBLE_BODY_KEY,
     TOOL_TRACE_CONTENT_KEY,
     is_no_reply_prefix,
+    is_standalone_no_reply,
 )
 from mindroom.redaction import REDACTION_FAILED, redact_sensitive_data, redact_sensitive_text
 from mindroom.tool_jobs.wait_note import strip_work_job_wait_note
@@ -1399,7 +1400,7 @@ def project_reply_text(
     text: str,
     tool_trace: Sequence[ToolTraceEntry],
     *,
-    hold_no_reply: bool = False,
+    hold_no_reply: Literal["prefix", "marker"] | None = None,
 ) -> tuple[str, Literal["answer", "held", "progress"]]:
     """Separate prose from trace-backed progress, optionally holding an ambiguous model prefix."""
     if not text.strip():
@@ -1407,7 +1408,8 @@ def project_reply_text(
     prose = strip_matching_visible_tool_markers(text, tool_trace) if _TOOL_REF_ICON in text else text
     if not prose.strip():
         return ("\n\n".join(_trace_marker_lines(tool_trace)) if hold_no_reply else text), "progress"
-    if hold_no_reply and is_no_reply_prefix(prose):
+    matches = is_no_reply_prefix if hold_no_reply == "prefix" else is_standalone_no_reply
+    if hold_no_reply is not None and matches(prose):
         markers = "\n\n".join(_trace_marker_lines(tool_trace)) if prose != text else ""
         return markers, "held"
     return text, "answer"

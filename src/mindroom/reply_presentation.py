@@ -134,7 +134,7 @@ class ProgressPermission(Enum):
     REFUSE = "refuse"
 
 
-_PRESENTATION_VERSION = 2
+_PRESENTATION_VERSION = 1
 AGENT_PLACEHOLDER = PROGRESS_PLACEHOLDER
 TEAM_PLACEHOLDER = TEAM_PROGRESS_PLACEHOLDER
 _DELIVERY_FAILED_NOTE = "Response delivery failed. Please retry."
@@ -381,16 +381,21 @@ def current_answer(presentation: Presentation, span_id: str | None) -> Segment |
     return None
 
 
-def project_answer(answer: Segment, *, hold_no_reply: bool = False) -> Segment:
+def project_answer(answer: Segment, *, hold_no_reply: Literal["prefix", "marker"] | None = None) -> Segment:
     """Give a visible segment its kind before delivery or checkpointing."""
     text, kind = project_reply_text(answer.text, answer.tool_trace, hold_no_reply=hold_no_reply)
     return replace(answer, text=text, kind="answer" if kind == "answer" else "progress")
 
 
-def project_active_answer(presentation: Presentation, span_id: str) -> Presentation:
-    """Hold a possible no-report prefix in the current answer, leaving earlier segments intact."""
-    answer = current_answer(presentation, span_id)
-    if answer is None or (shown := project_answer(answer, hold_no_reply=True)) == answer:
+def project_active_answer(
+    presentation: Presentation,
+    span_id: str,
+    *,
+    hold_no_reply: Literal["prefix", "marker"] | None = "prefix",
+) -> Presentation:
+    """Hold no-report text only in the current answer, leaving earlier segments intact."""
+    answer = current_answer(presentation, span_id) if hold_no_reply is not None else None
+    if answer is None or (shown := project_answer(answer, hold_no_reply=hold_no_reply)) == answer:
         return presentation
     return replace(presentation, segments=(*presentation.segments[:-1], shown))
 
@@ -413,6 +418,9 @@ def continued_by(presentation: Presentation, span_id: str) -> Presentation:
 
 def _encode_segment(segment: Segment) -> dict[str, object]:
     encoded: dict[str, object] = {"kind": segment.kind, "text": segment.text}
+    if segment.kind == "progress":
+        # v1 readers ignore the subtype and render the same text and trace as an answer.
+        encoded.update(kind="answer", subtype="progress")
     if segment.span_id is not None:
         encoded["span_id"] = segment.span_id
     if segment.tool_trace:
@@ -436,7 +444,7 @@ def _decode_segment(raw: object) -> Segment:
     team_state = item.get("team_state")
     note = item.get("note")
     if (
-        kind not in {"answer", "progress", "note"}
+        kind not in {"answer", "note"}
         or not isinstance(text, str)
         or (span_id is not None and not isinstance(span_id, str))
         or not isinstance(trace, list)
@@ -446,7 +454,9 @@ def _decode_segment(raw: object) -> Segment:
         msg = "Stored reply segment is malformed"
         raise TypeError(msg)
     return Segment(
-        kind=cast("Literal['answer', 'progress', 'note']", kind),
+        kind="progress"
+        if kind == "answer" and item.get("subtype") == "progress"
+        else cast("Literal['answer', 'note']", kind),
         text=text,
         span_id=span_id,
         tool_trace=tuple(deserialize_tool_trace(cast("list[Mapping[str, object]]", trace))),
@@ -481,8 +491,7 @@ def decode_presentation(stored: str) -> Presentation:
         msg = "Stored reply presentation is not an object"
         raise TypeError(msg)
     data = cast("dict[str, object]", raw)
-    version = data.get("version")
-    if version not in (1, _PRESENTATION_VERSION):
+    if data.get("version") != _PRESENTATION_VERSION:
         msg = f"Unsupported reply presentation version {data.get('version')!r}"
         raise ValueError(msg)
     segments = data.get("segments")
@@ -501,14 +510,8 @@ def decode_presentation(stored: str) -> Presentation:
     ):
         msg = "Stored reply presentation is malformed"
         raise TypeError(msg)
-    work = tuple(_decode_segment(segment) for segment in segments)
-    if version == 1:
-        # LEGACY_COMPAT: v1 typed checkpoints used the same kind for tool progress and reports.
-        # Last v1 writer: e988e42657; classify that format here, without changing its stored body.
-        # Coverage: tests/test_reply_presentation.py::test_progress_kind_survives_checkpoint_and_restart.
-        work = tuple(project_answer(segment) if segment.kind == "answer" else segment for segment in work)
     return Presentation(
-        segments=work,
+        segments=tuple(_decode_segment(segment) for segment in segments),
         trailing_note=_decode_segment(trailing) if trailing is not None else None,
         placeholder=placeholder,
         show_tool_calls=show_tool_calls,

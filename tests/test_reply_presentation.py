@@ -73,7 +73,15 @@ def test_codec_round_trips_every_field() -> None:
         show_tool_calls=False,
     )
 
-    restored = decode_presentation(encode_presentation(presentation))
+    wire = json.loads(encode_presentation(presentation))
+    assert wire["version"] == 1
+    assert [(part["kind"], "subtype" in part) for part in wire["segments"]] == [
+        ("answer", False),
+        ("note", False),
+        ("answer", False),
+    ]
+    assert "subtype" not in wire["trailing_note"]
+    restored = decode_presentation(json.dumps(wire))
 
     assert restored == presentation
     assert restored.segments[0].tool_trace[0].tool_call_id == "call-1"
@@ -81,19 +89,20 @@ def test_codec_round_trips_every_field() -> None:
 
 
 def test_progress_kind_survives_checkpoint_and_restart() -> None:
-    """Keep trace-backed progress distinct from literal prose through both checkpoint formats."""
+    """Keep the v1 wire readable on rollback while the subtype distinguishes progress on replay."""
     marker = "🔧 `search` [1]"
-    held = project_answer(_answer(f"No\n\n{marker}", _trace("search")), hold_no_reply=True)
+    held = project_answer(_answer(f"No\n\n{marker}", _trace("search")), hold_no_reply="prefix")
     assert (held.kind, held.text) == ("progress", marker)
-    assert project_answer(_answer(marker), hold_no_reply=True).kind == "answer"
+    assert project_answer(_answer(marker), hold_no_reply="prefix").kind == "answer"
     current = encode_presentation(Presentation(segments=(held,)))
-    legacy = json.loads(current)
-    legacy["version"] = 1
-    legacy["segments"][0]["kind"] = "answer"
-    for stored in (current, json.dumps(legacy)):
-        replay = after_restart(decode_presentation(stored))
-        assert replay.segments[0] == held
-        assert replay.segments[1].note is NoteKind.RESTART
+    wire = json.loads(current)
+    assert wire["version"] == 1
+    [part] = wire["segments"]
+    assert (part["kind"], part.pop("subtype"), part["text"]) == ("answer", "progress", marker)
+    assert decode_presentation(json.dumps(wire)).segments == (_answer(marker, _trace("search")),)
+    replay = after_restart(decode_presentation(current))
+    assert replay.segments[0] == held
+    assert replay.segments[1].note is NoteKind.RESTART
 
 
 def test_codec_rejects_unknown_versions_and_malformed_segments() -> None:

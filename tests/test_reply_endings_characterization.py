@@ -3360,19 +3360,17 @@ async def test_a_visible_team_keeps_only_real_findings_around_tools(
 
 @pytest.mark.usefixtures("echo_tool")
 @pytest.mark.parametrize(
-    ("report", "visible"),
+    "report",
     [
-        pytest.param("Disk full.", True, id="finding"),
-        pytest.param("NO_REPLY is not appropriate here: disk full.", True, id="literal-prefix"),
-        pytest.param("NO_REPLY", True, id="mixed-marker"),
-        pytest.param("Disk full.", False, id="quiet-finding"),
+        pytest.param("Disk full.", id="finding"),
+        pytest.param("NO_REPLY is not appropriate here: disk full.", id="literal-prefix"),
+        pytest.param("NO_REPLY", id="mixed-marker"),
     ],
 )
 async def test_visible_automation_approval_preserves_a_withheld_prefix_in_a_report(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     report: str,
-    visible: bool,
 ) -> None:
     """A prefix hidden at a pause is still part of the answer if approval leads to a report."""
     turn = await _turn(
@@ -3384,13 +3382,47 @@ async def test_visible_automation_approval_preserves_a_withheld_prefix_in_a_repo
         scripts={"default": [calls(tool_call("echo", "first", text="sample"), content="No"), answer(report)]},
     )
 
-    await _respond_auto_approved(turn, _auditable_schedule(_plain_request(_target()), visible=visible))
+    await _respond_auto_approved(turn, _auditable_schedule(_plain_request(_target()), visible=True))
 
     assert turn.hooks.payload("before")["text"].split() == ["No", *report.split()]
     assert "No" not in turn.homeserver.bodies[:-1]
     assert turn.homeserver.bodies[-1].startswith("No")
     assert turn.homeserver.bodies[-1].endswith(report)
     assert (await turn.reply()).state is rl.ReplyState.COMPLETED
+    assert not await turn.pending()
+
+
+@pytest.mark.usefixtures("echo_tool")
+@pytest.mark.parametrize("visible", [False, True], ids=["quiet", "visible"])
+@pytest.mark.parametrize("chained", [False, True], ids=["first-pause", "chained-pause"])
+@pytest.mark.parametrize("prefix", ["No", "NO_REPLY"], ids=["narration", "whole-marker"])
+async def test_automation_approval_pause_narration(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    visible: bool,
+    chained: bool,
+    prefix: str,
+) -> None:
+    """Quiet approvals show short prose; visible checks hold it, and neither shows a whole marker."""
+    pause = calls(tool_call("echo", "narrated", text="sample"), content=prefix)
+    pauses = [calls(tool_call("echo", "first", text="start")), pause] if chained else [pause]
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        show_tool_calls=False,
+        tools=[_ECHO_TOOL],
+        scripts={"default": [*pauses, answer("Disk full.")]},
+    )
+
+    await _respond_auto_approved(turn, _auditable_schedule(_plain_request(_target()), visible=visible))
+
+    pending = turn.homeserver.pending_bodies
+    assert pending[-1] == ("No" if not visible and prefix == "No" else AGENT_PLACEHOLDER)
+    assert pending[:-1] == [AGENT_PLACEHOLDER] * int(visible or chained)
+    assert (turn.homeserver.statuses[-1], turn.homeserver.bodies[-1]) == ("completed", f"{prefix}\n\nDisk full.")
+    assert (await turn.reply()).state is rl.ReplyState.COMPLETED
+    assert not turn.homeserver.audits
     assert not await turn.pending()
 
 

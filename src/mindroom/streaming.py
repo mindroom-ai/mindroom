@@ -116,6 +116,10 @@ class TerminalStreamAnswer:
     text: str | None
     scope: Literal["whole", "streamed", "retained"] = "whole"
 
+    def transforms_stream(self, can_retire_progress: Callable[[], bool]) -> bool:
+        """Resolve hook scope, consulting the durable display only for a retained answer."""
+        return self.scope == "streamed" or (self.scope == "retained" and not can_retire_progress())
+
 
 @dataclass(frozen=True, slots=True)
 class StreamCompletion:
@@ -588,7 +592,10 @@ class _StreamingResponse:
         )
 
     def _visible_span(self, span: Segment) -> Segment:
-        return project_answer(span, hold_no_reply=self.hold_no_reply and self._failed_reply is None)
+        return project_answer(
+            span,
+            hold_no_reply="prefix" if self.hold_no_reply and self._failed_reply is None else None,
+        )
 
     def _terminal_answer(self, span: Segment) -> TerminalStreamAnswer | None:
         """Use the projection before formatting: an unfinished interactive block still streams its transform."""
@@ -606,7 +613,7 @@ class _StreamingResponse:
             if has_base:
                 return TerminalStreamAnswer(text, "streamed")
             return TerminalStreamAnswer(candidate) if not span.text.strip() and candidate is not None else None
-        _, kind = project_reply_text(span.text, span.tool_trace, hold_no_reply=True)
+        _, kind = project_reply_text(span.text, span.tool_trace, hold_no_reply="prefix")
         if kind == "answer":
             return None  # The unheld span already owns the terminal answer.
         if kind == "held":
