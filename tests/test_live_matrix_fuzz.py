@@ -32,6 +32,7 @@ from mindroom.event_journal.schema import SQLITE_DIALECT, schema_statements
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.matrix.conversation_hydration import ConversationHydrator
 from mindroom.matrix.durable_ingestion import _validate_ingestion_batch
+from mindroom.matrix_content_keys import STREAM_STATUS_KEY
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from scripts.testing import fuzz_live_matrix
 from scripts.testing.fuzz_live_matrix import (
@@ -3270,7 +3271,8 @@ class _RestartOrderStack(ManagedTuwunelStack):
 class _RestartOrderRunner(LiveFuzzRunner):
     """Satisfy every outstanding reply so the batch loop can complete."""
 
-    async def _await_replies(self) -> None:
+    async def _await_replies(self, *, require_terminal: bool = False) -> None:
+        assert require_terminal
         stack = cast("_RestartOrderStack", self.stack)
         outstanding = self.oracle.outstanding()
         stack.order.append(f"await:{len(outstanding)}")
@@ -6071,6 +6073,77 @@ async def test_exact_reply_oracle_drops_a_reply_its_redaction_removed() -> None:
         assert oracle.canonical_events["$placeholder"]["unsigned"]["redacted_because"]["event_id"] == "$removal"
     finally:
         await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finishes", [True, False], ids=["late-terminal-edit", "never-terminal"])
+async def test_fuzz_batch_requires_terminal_direct_reply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    finishes: bool,
+) -> None:
+    """A quiet placeholder or a full but still-pending body must not release the next batch."""
+    clock = _FakeClock()
+    monkeypatch.setattr(fuzz_live_matrix, "time", clock)
+    stack = ManagedTuwunelStack(state_root=tmp_path)
+    stack.agent_id = "@agent:example"
+    client = LiveMatrixClient("http://matrix.invalid", "!room:example")
+    batches = (
+        (
+            LiveOperation(1, LiveOperationKind.THREAD_MESSAGE, 0, "root:0"),
+            LiveOperation(2, LiveOperationKind.THREAD_MESSAGE, 1, "root:1"),
+        ),
+    )
+    runner = LiveFuzzRunner(stack, (client,), LiveFuzzScenario(2, batches), reply_timeout=2.5, settle_seconds=0.5)
+    runner.event_ids.update({"root:0": "$root", "root:1": "$other-root"})
+    client.send_event = AsyncMock(
+        side_effect=lambda _event_type, txn_id, _content, **_kwargs: (
+            "$source" if txn_id == "live-fuzz-op-1" else "$other-source"
+        ),
+    )
+
+    body = _ModelHandler.response_text_for(7)
+    pending = _agent_edit_event("$reply", "$pending", body, ts=300)
+    pending["content"]["m.new_content"][STREAM_STATUS_KEY] = "pending"
+    stale = _agent_edit_event("$reply", "$stale", body, ts=200)
+    stale["content"]["m.new_content"][STREAM_STATUS_KEY] = "completed"
+    terminal = _agent_edit_event("$reply", "$terminal", body, ts=400)
+    terminal["content"]["m.new_content"][STREAM_STATUS_KEY] = "completed"
+    other_terminal = _agent_edit_event("$other-reply", "$other-terminal", body, ts=400)
+    other_terminal["content"]["m.new_content"][STREAM_STATUS_KEY] = "completed"
+    deliveries = {
+        0.25: [
+            _agent_reply_event("$source", "$reply", "Thinking..."),
+            _agent_reply_event("$other-source", "$other-reply", "Thinking..."),
+        ],
+        1.0: [pending, stale],
+        1.5: [terminal] if finishes else [],
+        3.25: [other_terminal] if finishes else [],
+    }
+
+    async def sync(_since: str | None, *, timeout_ms: int) -> dict[str, Any]:
+        assert timeout_ms == 250
+        clock.now += 0.25
+        room = {"timeline": {"limited": False, "events": deliveries.get(clock.now, [])}}
+        return {"next_batch": f"s{clock.now}", "rooms": {"join": {client.room_id: room}}}
+
+    client.sync = sync  # type: ignore[method-assign]
+    try:
+        if finishes:
+            await runner._run_batches(batches)
+
+            assert runner.executed_batches == 1
+            assert runner.slow_wait_extensions == 1  # The first terminal edit bought time for the second.
+            assert clock.now == 3.75  # Quiet for 0.5s after the last edit, not after the original.
+        else:
+            with pytest.raises(AssertionError, match=r"op:1 \(\$source\): observed but incomplete: \$reply"):
+                await runner._run_batches(batches)
+
+            assert runner.executed_batches == 0
+            assert clock.now == 2.5  # Pending writes did not push out the adaptive stall guard.
+    finally:
+        await client.close()
+        stack.close()
 
 
 @pytest.mark.asyncio

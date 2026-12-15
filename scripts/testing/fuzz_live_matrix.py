@@ -5249,13 +5249,37 @@ class ExactReplyOracle:
         msg = f"timed out waiting for exact agent replies: {missing}"
         raise AssertionError(msg)
 
-    def outstanding(self) -> dict[str, str]:
-        """Return the expected sources that still owe exactly one reply."""
+    def outstanding(self, *, require_terminal: bool = False) -> dict[str, str]:
+        """Return sources still owing one direct reply, requiring completion at fuzz batch boundaries."""
         return {
             event_id: logical_ref
             for event_id, logical_ref in self.expected_sources.items()
-            if len(self.response_ids[event_id]) != 1
+            if len(replies := self.response_ids[event_id]) != 1
+            or (require_terminal and not self._direct_reply_terminal(event_id, next(iter(replies))))
         }
+
+    def _direct_reply_terminal(self, source_event_id: str, reply_event_id: str) -> bool:
+        latest = self.latest_reply_bodies.get(reply_event_id)
+        if latest is None:
+            return False
+        order, body = latest
+        # Inspect status on the same winning event as the body, not the original
+        # or an older edit. The last streamed chunk can already be the full text.
+        content = self.canonical_events[order[2]]["content"]
+        payload = content["m.new_content"] if order[0] else content
+        if body.endswith((INTERRUPTED_RESPONSE_NOTE, _RESTART_INTERRUPTED_RESPONSE_NOTE)):
+            if payload.get(STREAM_STATUS_KEY) != "error":
+                return False
+            self.refresh_ledger_attributions()
+            proof = self.supersession_proofs.get(source_event_id)
+            return reply_event_id in self.dropped_regenerations or (
+                proof is not None and proof.interrupted_response_event_id == reply_event_id
+            )
+        return _response_payload_completed(payload) and self._reply_body_complete(
+            reply_event_id,
+            body,
+            source_event_id=source_event_id,
+        )
 
     async def wait_until_exact(
         self,
@@ -5281,12 +5305,13 @@ class ExactReplyOracle:
             started = time.monotonic()
             await self.wait_until_settled(deadline_seconds=deadline_seconds, settle_seconds=settle_seconds)
             return time.monotonic() - started
-        return await self._wait_with_budget(budget, on_slow=on_slow, liveness=liveness)
+        return await self.wait_with_budget(budget, on_slow=on_slow, liveness=liveness)
 
-    async def _wait_with_budget(
+    async def wait_with_budget(
         self,
         budget: WaitBudget,
         *,
+        require_terminal: bool = False,
         on_slow: Callable[[SlowWaitNotice], None] | None = None,
         liveness: Callable[[], None] | None = None,
     ) -> float:
@@ -5295,6 +5320,8 @@ class ExactReplyOracle:
         window_started = started
         deadline = started + budget.seconds
         self._last_progress_at = started
+        terminal_progress_at = started
+        previous = self.outstanding(require_terminal=True) if require_terminal else {}
         extensions = 0
         complete_since: float | None = None
         while True:
@@ -5302,12 +5329,18 @@ class ExactReplyOracle:
             self._assert_no_wrong_replies()
             if liveness is not None:
                 liveness()
+            outstanding = self.outstanding(require_terminal=require_terminal)
             now = time.monotonic()
-            outstanding = self.outstanding()
+            if require_terminal:
+                # An initial ACK or another partial edit is not a completed turn.
+                if previous.keys() - outstanding.keys():
+                    terminal_progress_at = now
+                previous = outstanding
             if not outstanding:
                 # Every expected reply is in, so the only open question is
                 # whether a duplicate follows it. That window closes on quiet.
-                if now - self._last_response_at >= budget.settle_seconds:
+                activity_at = self._last_response_activity_at if require_terminal else self._last_response_at
+                if now - activity_at >= budget.settle_seconds:
                     return now - started
                 complete_since = now if complete_since is None else complete_since
                 if now - complete_since < budget.stall_seconds:
@@ -5318,7 +5351,8 @@ class ExactReplyOracle:
                 )
                 raise AssertionError(msg)
             complete_since = None
-            silent_seconds = now - self._last_progress_at
+            progress_at = terminal_progress_at if require_terminal else self._last_progress_at
+            silent_seconds = now - progress_at
             if silent_seconds >= budget.stall_seconds:
                 raise ExactReplyTimeoutError(
                     outstanding,
@@ -5332,7 +5366,7 @@ class ExactReplyOracle:
             # An extension is only defensible while the lane is still draining.
             # A window that produced no reply at all is a wedge whatever the
             # arithmetic says, so it must never buy itself more time.
-            drained_this_window = self._last_progress_at > window_started
+            drained_this_window = progress_at > window_started
             if drained_this_window and extensions < _MAX_BUDGET_EXTENSIONS:
                 extensions += 1
                 window_started = now
@@ -5479,7 +5513,11 @@ class ExactReplyOracle:
                 f"{reply} by {redaction}" + (f" ({sender})" if sender else "")
                 for reply, redaction, sender in self.removed_replies.get(source, ())
             )
-            detail = f"observed then removed: {removed}" if removed else "observer saw no exact reply"
+            present = self.response_ids.get(source)
+            if present:
+                detail = f"observed but incomplete: {', '.join(sorted(present))}"
+            else:
+                detail = f"observed then removed: {removed}" if removed else "observer saw no exact reply"
             lines.append(f"  {ref} ({source}): {detail}")
         return "\n".join(lines)
 
@@ -8398,7 +8436,7 @@ class LiveFuzzRunner:
             else:
                 await self._apply_batch_in_completion_order(batch, on_complete=self._record_batch_results)
             try:
-                await self._await_replies()
+                await self._await_replies(require_terminal=self.scenario.profile == "fuzz")
             except AssertionError as exc:
                 msg = f"{exc}\nfailure occurred after live batch {batch_index}"
                 raise AssertionError(msg) from exc
@@ -8885,7 +8923,7 @@ class LiveFuzzRunner:
         self.slow_wait_extensions += 1
         print(notice.render(), file=sys.stderr, flush=True)
 
-    async def _await_replies(self) -> None:
+    async def _await_replies(self, *, require_terminal: bool = False) -> None:
         """Wait out every outstanding reply under a work-derived budget.
 
         A failure here is reported with the durable position of each missing
@@ -8893,14 +8931,15 @@ class LiveFuzzRunner:
         reader needs a cause.
         """
         budget = WaitBudget(
-            turns=len(self.oracle.outstanding()),
+            turns=len(self.oracle.outstanding(require_terminal=require_terminal)),
             per_turn_seconds=self.latency.per_turn_seconds,
             settle_seconds=self.settle_seconds,
             floor_seconds=self.reply_timeout,
         )
         try:
-            elapsed = await self.oracle.wait_until_exact(
+            elapsed = await self.oracle.wait_with_budget(
                 budget,
+                require_terminal=require_terminal,
                 on_slow=self._report_slow_wait,
                 liveness=self.stack.require_runtime_alive,
             )
