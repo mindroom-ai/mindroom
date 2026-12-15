@@ -1031,6 +1031,40 @@ async def test_minimal_bare_call_needs_a_unique_owner_without_opening_opaque_plu
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
+async def test_minimal_refuses_a_malformed_inferred_deferred_function(tmp_path: Path, mocker) -> None:
+    runtime = _runtime_context(tmp_path, cli_registry=TurnToolRegistry())
+    runtime.config.agents["helper"].tools = ["shell", {"duckduckgo": {"defer": True}}]
+    get_runtime_credentials_manager(runtime.runtime_paths).save_credentials("duckduckgo", {"include_tools": [None]})
+    builds = mocker.spy(toolkit_builder, "build_agent_toolkit")
+    build = agents.create_agent(
+        "helper",
+        runtime.config,
+        runtime.runtime_paths,
+        runtime.execution_identity,
+        agent_mode="minimal",
+        knowledge=None,
+        model=turn_model(runtime.config, runtime.runtime_paths, "helper"),
+        plugins=config_plugins(runtime.config, runtime.runtime_paths),
+    )
+    with tool_runtime_context(runtime):
+        async with response_cli_lifetime() as lifetime:
+            await _attempt(build, runtime, _session(runtime))
+            owner = lifetime.owner
+            assert owner is not None
+            async with owner._window("bash") as window:
+                selector = ToolDescribeOperation(
+                    operation="tools.describe",
+                    toolkit="duckduckgo_search",
+                    require_single=True,
+                )
+                with pytest.raises(CliOperationError, match=r"^No toolkit 'duckduckgo_search'$"):
+                    await owner.operation(window=window, operation=selector)
+                assert any(attempt.args[0] == "duckduckgo" for attempt in builds.call_args_list)
+                assert not owner.catalog.prepared_keys("duckduckgo")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api")
 @pytest.mark.parametrize("switch_model", [False, True])
 @pytest.mark.parametrize("defer", [True, "code_mode"], ids=["deferred", "code-mode-only"])
 async def test_real_response_requests_only_bash_after_deferred_call_and_history(

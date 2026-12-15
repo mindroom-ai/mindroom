@@ -36,6 +36,7 @@ from mindroom.agent_cli.session import (
     CliAuthenticationError,
     CliBashWindowRequiredError,
     CliCallConflictError,
+    CliCatalogReloadedError,
     CliOperationError,
     CliTurnOwner,
     TurnToolRegistry,
@@ -2253,10 +2254,12 @@ async def test_nested_shell_submits_child_after_outer_shell_returns(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("before_start", [False, True])
+@pytest.mark.parametrize("inferred", [False, True], ids=["qualified", "inferred"])
 async def test_admitted_describe_waiter_settles_when_its_task_is_cancelled(
     tmp_path: Path,
     *,
     before_start: bool,
+    inferred: bool,
 ) -> None:
 
     factory_entered = asyncio.Event()
@@ -2267,7 +2270,7 @@ async def test_admitted_describe_waiter_settles_when_its_task_is_cancelled(
         await asyncio.Event().wait()
         pytest.fail("cancelled factory must not finish")
 
-    catalog.add_deferred(DeferredAgentToolkit("deferred", "Deferred tools", factory))
+    catalog.add_deferred(DeferredAgentToolkit("deferred", "Deferred tools", factory, frozenset({"selected"})))
 
     async def authorize(key, arguments):
         return None
@@ -2285,8 +2288,8 @@ async def test_admitted_describe_waiter_settles_when_its_task_is_cancelled(
                     window=window,
                     operation=ToolDescribeOperation(
                         operation="tools.describe",
-                        toolkit="deferred",
-                        function="selected",
+                        toolkit="selected" if inferred else "deferred",
+                        function=None if inferred else "selected",
                     ),
                 ),
             )
@@ -2503,6 +2506,71 @@ def _deferred_toolkit(
         return adapt_toolkit(Toolkit(name=name, tools=tools))
 
     return DeferredAgentToolkit(name, name, factory, functions)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "status", "detail"),
+    [
+        pytest.param(OSError("private settings"), 422, "No toolkit 'read_digest'", id="io"),
+        pytest.param(LookupError("private provider metadata"), 422, "No toolkit 'read_digest'", id="provider"),
+        pytest.param(PermissionError("private policy"), 422, "No toolkit 'read_digest'", id="denied"),
+        pytest.param(CliAuthenticationError("private authority"), 401, "Agent CLI authority is unavailable", id="auth"),
+        pytest.param(CliCatalogReloadedError("Configuration reloaded"), 422, "Configuration reloaded", id="reload"),
+        pytest.param(None, 422, "Invalid Agent CLI operation", id="stale"),
+    ],
+)
+async def test_inferred_describe_does_not_expose_setup_errors_or_mask_control_flow(
+    tmp_path: Path,
+    error: Exception | None,
+    status: int,
+    detail: str,
+) -> None:
+    catalog = await _catalog(tmp_path, [_toolkit("read_digests", _named_tool("index"))])
+
+    async def materialize():
+        if error is not None:
+            raise error
+        owner.end_run_for_reload()
+        return _toolkit("gazette", _named_tool("read_digest"))
+
+    async def suggest(bindings, name):
+        return "read_digests"
+
+    catalog.add_deferred(DeferredAgentToolkit("gazette", "Gazette", materialize, frozenset({"read_digest"})))
+    owner = live_turn_tools_for_test(
+        CliTurnOwner(catalog.runtime_context.execution_identity, "turn", "run"),
+        catalog=catalog,
+        authorize=_allow,
+        suggest_toolkit=suggest,
+        output_file_policy=ToolOutputFilePolicy(tmp_path / "workspace"),
+    )
+    registry = TurnToolRegistry()
+    registry.register(owner)
+    grant = owner.issue(now_ns=time.time_ns(), expires_at_ns=time.time_ns() + 10**12)
+    app = FastAPI()
+    app.include_router(router)
+    bind_agent_cli_registry(app, registry)
+    try:
+        async with (
+            owner._window("bash") as window,
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+                base_url="http://test",
+                headers={"Authorization": f"Bearer {grant.raw_token}", AGENT_CLI_WINDOW_HEADER: window},
+            ) as client,
+        ):
+            request = {"operation": "tools.describe", "toolkit": "read_digest", "require_single": True}
+            response = await client.post("/api/agent-cli/operations", json=request)
+            assert response.status_code == status
+            assert response.json() == {"detail": detail}
+            if type(error) is OSError:
+                named = ToolDescribeOperation(operation="tools.describe", toolkit="gazette", require_single=True)
+                with pytest.raises(OSError, match="private settings"):
+                    await owner.operation(window=window, operation=named)
+            assert not catalog.prepared_keys("gazette")
+    finally:
+        await owner.close()
 
 
 @pytest.mark.asyncio

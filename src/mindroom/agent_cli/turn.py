@@ -1136,15 +1136,20 @@ class LiveTurnTools(TurnToolBridge):
         named = bool(self.catalog.prepared_keys(toolkit)) or self.catalog.has_deferred_toolkit(toolkit)
         if named and not operation.require_single:
             return await self._describe_toolkit(toolkit, require_single=False)
-        key = None
+        key, deferred = None, False
         try:
             if named:
                 return await self._describe_named_call(toolkit, operation.toolkit)
             if (key := self.catalog.exact_key(operation.toolkit)) is not None:
+                deferred = self.catalog.has_deferred_toolkit(key.toolkit)
                 return await self._describe_function(key)
-        except (AmbiguousToolkitError, CliOperationError, _StaleAttemptError):
+        except (AmbiguousToolkitError, CliAuthenticationError, CliOperationError, _StaleAttemptError):
             raise
-        except (PermissionError, ValueError, RuntimeError):
+        except Exception as exc:
+            if not named and (key is None or deferred):
+                raise UnknownToolkitError(toolkit) from None
+            if not isinstance(exc, (PermissionError, ValueError, RuntimeError)):
+                raise
             if named:
                 raise PermissionError from None
         candidates = tuple(
