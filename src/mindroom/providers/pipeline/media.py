@@ -12,7 +12,7 @@ Item-specific rejections (``ProviderError.rejected_media``) remove only those it
 an error naming media kinds removes only those kinds present. Untyped rejections and failed narrowed retries
 use the all-media-free backstop. Explicitly named unsupported kinds are remembered for the route only after a
 successful retry sends no items of those kinds, and WebP incompatibility is remembered only after a transcoded
-retry succeeds without stripping images. A Codex MIME rejection traced to rendered inline files remembers just
+retry succeeds without stripping images. A MIME rejection traced to rendered inline files remembers just
 their IDs in the current model loop after a successful targeted retry on the same route. Input size/type errors never
 teach route media-kind capabilities, nor do failed, cancelled, or partially visible attempts.
 """
@@ -483,7 +483,8 @@ async def media_fallback_stream(
                 messages = _without_media(state.base, removed, ids | rejected, fallback_prompt)
                 state.removed_kinds = remaining - _media_kinds(messages)
                 state.stripped_image |= "image" in removed or any(sent[mid] == "image" for mid in rejected)
-                return Retry(replace(request, messages=messages))
+                stamp = bool(rejected) and isinstance(error, InvalidRequest) and error.rejected_inline_route is not None
+                return Retry(replace(request, messages=messages, stamp_inline_retry_route=stamp))
         state.sent_broad = True
         state.removed_kinds = remaining
         state.stripped_image = state.stripped_image or "image" in remaining

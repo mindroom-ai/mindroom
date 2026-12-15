@@ -46,7 +46,13 @@ from mindroom.providers.openai.codex_auth import (
     without_codex_auth_headers,
 )
 from mindroom.providers.openai.codex_usage import require_included_usage
-from mindroom.providers.openai.errors import provider_error, rejected_inline_files, rejected_media, sdk_failures
+from mindroom.providers.openai.errors import (
+    attribute_openrouter_file_rejection,
+    provider_error,
+    rejected_inline_files,
+    rejected_media,
+    sdk_failures,
+)
 from mindroom.providers.openai.replay_estimate import (
     responses_body_parts,
     responses_visual_patch_version,
@@ -442,7 +448,9 @@ class ResponsesAdapter:
         auth: CodexClientAuth | None = None,
     ) -> tuple[dict[str, Any], ResponsesReplay]:
         replay = request_replay(self.wire, request, cache_route_key=route, encrypted_owner=encrypted_owner)
-        if self.wire.route == "codex" and request.rejected_inline_files is not None:
+        if request.rejected_inline_files is not None and (
+            self.wire.route == "codex" or self.wire.reset_scope is not None
+        ):
             replay = replace(replay, inline_file_ids={})
         return self._request_kwargs(request, replay, auth=auth), replay
 
@@ -454,8 +462,17 @@ class ResponsesAdapter:
         replay: ResponsesReplay,
         dispatched: str,
     ) -> None:
+        if self.wire.reset_scope is not None and attribute_openrouter_file_rejection(
+            failure,
+            sdk_request_body(kwargs, SDK_OPTION_KEYS),
+            replay.inline_file_ids,
+            identity=self.identity,
+            dispatched=dispatched,
+        ):
+            return
         if (
-            isinstance(failure, InvalidRequest)
+            self.wire.route == "codex"
+            and isinstance(failure, InvalidRequest)
             and replay.inline_file_ids
             and (
                 ids := rejected_inline_files(
@@ -597,8 +614,8 @@ class ResponsesAdapter:
                 dispatched,
                 warm_only=request.overrides.warm_cache_only,
             )
-            # The Codex login can change during a stream, so keep its actual route even if unchanged.
-            if self.wire.route == "codex":
+            # Keep the actual route of a Codex login or an inline-file retry even when it matches the configured one.
+            if self.wire.route == "codex" or request.stamp_inline_retry_route:
                 cache_routing = dispatched
             kwargs, replay = await asyncio.to_thread(
                 self._request_args,
