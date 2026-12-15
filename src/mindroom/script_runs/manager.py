@@ -81,7 +81,7 @@ from mindroom.tool_system.worker_routing import (
     durable_conversation_scope,
     serialize_tool_execution_identity,
 )
-from mindroom.workers.backend import RetiringWorkerBackend, WorkerBackendError
+from mindroom.workers.backend import RetiringWorkerBackend, WorkerBackendError, worker_readiness_cancellation
 from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
 from mindroom.workers.backends.static_runner import StaticSandboxRunnerBackend
 from mindroom.workers.models import ScriptResourceProfileName, ScriptResourceProfiles, WorkerHandle, WorkerSpec
@@ -836,8 +836,12 @@ class ScriptRunManager:
         if backend is None:
             msg = "Background script worker backend is unavailable."
             raise ScriptRunManagerError(msg)
-        # The run must not release launch admission while the worker can still be created.
-        worker = await run_blocking_until_complete(backend.ensure_worker, worker_spec)
+        # Interrupt readiness on cancellation, but join allocation before handing off its durable worker key.
+        with worker_readiness_cancellation() as stop_readiness:
+            worker = await run_coroutine_until_complete(
+                asyncio.to_thread(backend.ensure_worker, worker_spec),
+                on_cancelled=stop_readiness,
+            )
         await asyncio.to_thread(
             self.store.transition_run,
             run.run_id,

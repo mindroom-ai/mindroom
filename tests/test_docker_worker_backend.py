@@ -64,7 +64,12 @@ from mindroom.tool_system.worker_routing import (
     worker_root_path,
 )
 from mindroom.workers import progress as progress_module
-from mindroom.workers.backend import WorkerBackendError, WorkerStartTimeoutError
+from mindroom.workers.backend import (
+    WorkerBackendError,
+    WorkerReadinessCancelledError,
+    WorkerStartTimeoutError,
+    worker_readiness_cancellation,
+)
 from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
 from mindroom.workers.backends import docker as docker_backend_module
 from mindroom.workers.backends import docker_projection as docker_projection_module
@@ -2366,6 +2371,29 @@ def test_docker_worker_that_never_answers_fails_with_a_start_timeout(
 
     with pytest.raises(WorkerStartTimeoutError, match="did not become ready"):
         _DockerWorkerBackend._wait_for_ready(backend, container)
+
+
+def test_docker_worker_cancels_readiness_without_stopping_the_owned_container(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """An interrupted probe leaves the container with its caller rather than recording a startup failure."""
+    backend, fake_client, _ = _backend(monkeypatch, tmp_path)
+    _use_real_wait_for_ready(monkeypatch, backend)
+    monkeypatch.setattr(docker_backend_module, "_READY_POLL_INTERVAL_SECONDS", 0.0)
+
+    with worker_readiness_cancellation() as stop:
+
+        def not_ready(_url: str) -> httpx.Response:
+            stop()
+            return httpx.Response(503)
+
+        _install_health(monkeypatch, not_ready)
+        with pytest.raises(WorkerReadinessCancelledError):
+            backend.ensure_worker(_spec(backend, _TEST_UNSCOPED_WORKER_KEY))
+
+    [container] = fake_client.containers.created_containers
+    assert container.status == "running"
 
 
 def test_docker_backend_reports_no_progress_when_a_running_worker_fails_its_health_check(

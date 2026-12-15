@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import math
+from contextlib import contextmanager
+from contextvars import ContextVar
+from threading import Event
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from mindroom.workers.models import WorkerMaintenanceResult
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+
     from mindroom.workers.models import ProgressSink, WorkerHandle, WorkerLaunchConfig, WorkerSpec, WorkerStatus
 
 __all__ = [
@@ -15,11 +20,14 @@ __all__ = [
     "WorkerBackend",
     "WorkerBackendDefaults",
     "WorkerBackendError",
+    "WorkerReadinessCancelledError",
     "WorkerStartTimeoutError",
+    "check_worker_readiness_cancelled",
     "effective_idle_status",
     "filter_and_sort_worker_handles",
     "maintain_workers",
     "mirrored_credential_services",
+    "worker_readiness_cancellation",
     "worker_startup_timeout_seconds",
 ]
 
@@ -30,6 +38,31 @@ class WorkerBackendError(RuntimeError):
 
 class WorkerStartTimeoutError(WorkerBackendError):
     """Raised when a starting worker does not become ready within its backend's ready timeout."""
+
+
+class WorkerReadinessCancelledError(WorkerBackendError):
+    """A launch owner cancelled readiness and still owns retirement of the allocated worker."""
+
+
+_readiness_cancel: ContextVar[Event | None] = ContextVar("worker_readiness_cancel", default=None)
+
+
+@contextmanager
+def worker_readiness_cancellation() -> Iterator[Callable[[], None]]:
+    """Yield a cancellation signal for readiness polling in this launch's worker thread."""
+    stop = Event()
+    token = _readiness_cancel.set(stop)
+    try:
+        yield stop.set
+    finally:
+        _readiness_cancel.reset(token)
+
+
+def check_worker_readiness_cancelled() -> None:
+    """Stop retrying worker readiness without retiring resources the caller owns."""
+    if (stop := _readiness_cancel.get()) is not None and stop.is_set():
+        msg = "Worker readiness was cancelled."
+        raise WorkerReadinessCancelledError(msg)
 
 
 def mirrored_credential_services(spec: WorkerSpec, launch: WorkerLaunchConfig) -> frozenset[str]:

@@ -23,6 +23,7 @@ from mindroom.tool_system.worker_routing import (
 )
 from mindroom.workers.backend import (
     WorkerBackendError,
+    WorkerReadinessCancelledError,
     effective_idle_status,
     filter_and_sort_worker_handles,
     mirrored_credential_services,
@@ -464,6 +465,8 @@ class _KubernetesWorkerBackend:
             failure_reason = str(exc)
             if reporter is not None:
                 reporter.finish(exc)
+            if isinstance(exc, WorkerReadinessCancelledError):
+                raise
             self._record_startup_failure_or_cleanup_secret(
                 worker_key=worker_key,
                 worker_id=worker_id,

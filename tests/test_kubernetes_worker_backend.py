@@ -67,7 +67,12 @@ from mindroom.tool_system.worker_routing import (
 )
 from mindroom.workers import progress as progress_module
 from mindroom.workers import worker_retirement as worker_retirement_module
-from mindroom.workers.backend import WorkerBackendError, WorkerStartTimeoutError
+from mindroom.workers.backend import (
+    WorkerBackendError,
+    WorkerReadinessCancelledError,
+    WorkerStartTimeoutError,
+    worker_readiness_cancellation,
+)
 from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
 from mindroom.workers.backends import kubernetes as kubernetes_backend_module
 from mindroom.workers.backends import kubernetes_config as kubernetes_config_module
@@ -6492,7 +6497,12 @@ def test_kubernetes_worker_health_read_waits_for_a_successful_answer(monkeypatch
     assert urls == ["http://mindroom-worker-abc.chat.svc.cluster.local:8766/healthz"] * 3
 
 
-def test_kubernetes_worker_health_read_times_out(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("cancelled", [False, True], ids=["timeout", "cancelled"])
+def test_kubernetes_worker_health_read_times_out_or_is_cancelled(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    cancelled: bool,
+) -> None:
     """A worker that never answers its health check fails the read instead of handing out its endpoint."""
     backend, _apps_api, _core_api = _backend()
 
@@ -6507,18 +6517,39 @@ def test_kubernetes_worker_health_read_times_out(monkeypatch: pytest.MonkeyPatch
             return None
 
         def get(self, _url: str, *, timeout: httpx.Timeout) -> httpx.Response:  # noqa: ARG002
+            if cancelled:
+                stop()
             message = "connection refused"
             raise httpx.ConnectError(message)
 
     monkeypatch.setattr(httpx, "Client", _UnreachableClient)
-    monkeypatch.setattr(kubernetes_resources_module, "_READY_POLL_INTERVAL_SECONDS", 0.0)
-
-    with pytest.raises(WorkerStartTimeoutError, match="did not answer its health check"):
+    monkeypatch.setattr(kubernetes_resources_module, "_HEALTHZ_RETRY_INTERVAL_SECONDS", 0.0)
+    expected = WorkerReadinessCancelledError if cancelled else WorkerStartTimeoutError
+    with worker_readiness_cancellation() as stop, pytest.raises(expected):
         kubernetes_resources_module.KubernetesResourceManager.read_worker_health(
             backend._resources,
             "mindroom-worker-abc",
-            timeout_seconds=0.01,
+            timeout_seconds=1.0 if cancelled else 0.01,
         )
+
+
+def test_kubernetes_worker_deployment_wait_can_be_cancelled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Do not wait for another deployment status probe after the launch owner cancels."""
+    backend, _apps_api, _core_api = _backend()
+    monkeypatch.setattr(kubernetes_resources_module, "_READY_POLL_INTERVAL_SECONDS", 0.0)
+    read_deployment = MagicMock(return_value=object())
+    monkeypatch.setattr(kubernetes_resources_module.KubernetesResourceManager, "read_deployment", read_deployment)
+
+    with worker_readiness_cancellation() as stop:
+
+        def not_ready(_deployment: object) -> bool:
+            stop()
+            return False
+
+        with pytest.raises(WorkerReadinessCancelledError):
+            backend._resources.wait_for_ready("mindroom-worker-abc", timeout_seconds=1.0, deployment_ready_fn=not_ready)
+
+    read_deployment.assert_called_once_with("mindroom-worker-abc")
 
 
 def test_kubernetes_worker_health_read_allows_a_slower_handshake_on_each_retry(

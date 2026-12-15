@@ -21,6 +21,7 @@ from fastapi.testclient import TestClient
 
 from mindroom.api import sandbox_runner as sandbox_runner_module
 from mindroom.api.sandbox_runner_scripts import router as sandbox_runner_scripts_router
+from mindroom.cancellation import request_task_cancel
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig
@@ -39,7 +40,7 @@ from mindroom.script_runs.manager import (
     ScriptRuntimeNotReadyError,
 )
 from mindroom.script_runs.models import TERMINAL_SCRIPT_RUN_STATES, ScriptRunRecord, ScriptRunState, ScriptToolGrant
-from mindroom.script_runs.reasons import PROCESS_EXIT_OBSERVED, SUPERVISOR_UNAVAILABLE
+from mindroom.script_runs.reasons import PROCESS_EXIT_OBSERVED, RUNTIME_SHUTDOWN, SUPERVISOR_UNAVAILABLE
 from mindroom.script_runs.recovery import script_recovery_signature
 from mindroom.script_runs.store import MAX_RUN_ERROR_BYTES, ScriptRunStore
 from mindroom.script_runs.wire import (
@@ -55,7 +56,7 @@ from mindroom.shell.supervisor import ShellSupervisorStartupError
 from mindroom.tool_system.runtime_context import ToolRuntimeContext
 from mindroom.tool_system.sandbox_proxy import runner_config_snapshot
 from mindroom.tool_system.worker_routing import agent_workspace_root_path, worker_root_path
-from mindroom.workers.backend import WorkerBackendError
+from mindroom.workers.backend import WorkerBackendError, check_worker_readiness_cancelled
 from mindroom.workers.backends.local import _LocalWorkerBackend
 from mindroom.workers.backends.static_runner import StaticSandboxRunnerBackend
 from mindroom.workers.models import (
@@ -860,6 +861,49 @@ async def test_shutdown_fence_drains_admitted_launch_and_rejects_racing_launch(
     with pytest.raises(ScriptRunManagerError, match="runtime is shutting down"):
         await manager.run(_context(tmp_path, mode=mode), source="print('still blocked')\n")
     assert len(manager.store.list_runs()) == 1
+
+
+@pytest.mark.asyncio
+async def test_shutdown_interrupts_script_check_worker_readiness_and_retires_by_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An allocated worker that never becomes ready must not hold script launch admission."""
+    manager, backend, client = _manager(tmp_path, mode=None, backend="docker")
+    context = _context(tmp_path, mode=None, backend="docker")
+    waiting, release = threading.Event(), threading.Event()
+    ensure_worker = backend.ensure_worker
+
+    def await_readiness(spec: WorkerSpec) -> WorkerHandle:
+        worker = ensure_worker(spec)
+        waiting.set()
+        while not release.wait(0.01):
+            check_worker_readiness_cancelled()
+        return worker
+
+    monkeypatch.setattr(backend, "ensure_worker", await_readiness)
+    launch = asyncio.create_task(manager.run(context, source="print('ok')\n", script_check_rule_uid="test-check"))
+    try:
+        assert await asyncio.to_thread(waiting.wait, SETTLE_TIMEOUT_SECONDS)
+        request_task_cancel(launch, process_shutdown=True)
+        await asyncio.wait_for(manager.begin_shutdown(), timeout=2.0)
+        with pytest.raises(asyncio.CancelledError):
+            await launch
+
+        [pending] = manager.store.list_runs(include_finished=False)
+        assert pending.cancellation_reason == RUNTIME_SHUTDOWN
+        assert pending.cancel_requested_at is not None
+        assert pending.worker_id is None
+        assert list(backend.handles) == [pending.worker_key]
+        assert client.launched_run_ids == []
+
+        finished = await manager.reconcile_durable(run_id=pending.run_id)
+        assert finished.state is ScriptRunState.INTERRUPTED
+        assert backend.retired_worker_keys == [pending.worker_key]
+        assert backend.handles == {}
+    finally:
+        release.set()
+        await asyncio.gather(launch, return_exceptions=True)
 
 
 @pytest.mark.asyncio

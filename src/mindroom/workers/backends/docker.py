@@ -44,7 +44,9 @@ from mindroom.tool_system.worker_routing import (
 from mindroom.workers.backend import (
     WorkerBackendDefaults,
     WorkerBackendError,
+    WorkerReadinessCancelledError,
     WorkerStartTimeoutError,
+    check_worker_readiness_cancelled,
     filter_and_sort_worker_handles,
     mirrored_credential_services,
 )
@@ -674,7 +676,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
             metadata.lifecycle = mark_worker_idle(metadata.lifecycle)
             self._save_metadata(paths, metadata)
 
-    def ensure_worker(
+    def ensure_worker(  # noqa: C901, PLR0915 - one startup attempt and its recovery under the worker lock
         self,
         spec: WorkerSpec,
         *,
@@ -746,6 +748,8 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
                 failure_reason = str(exc)
                 if reporter is not None:
                     reporter.finish(exc)
+                if isinstance(exc, WorkerReadinessCancelledError):
+                    raise
                 self._record_failure_locked(paths, metadata, failure_reason, now=timestamp)
                 if isinstance(exc, WorkerBackendError):
                     raise
@@ -1345,6 +1349,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
         deadline = time.time() + self.config.ready_timeout_seconds
         with _open_health_http_client(timeout=min(5.0, self.config.ready_timeout_seconds)) as client:
             while True:
+                check_worker_readiness_cancelled()
                 self._reload_container(container)
                 if not self._container_is_running(container):
                     msg = "Docker worker stopped before it became ready." + self._container_logs_excerpt(container)

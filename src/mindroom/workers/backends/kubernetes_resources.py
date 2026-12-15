@@ -49,7 +49,7 @@ from mindroom.tool_system.worker_routing import (
     worker_log_id,
     written_by_other_workers,
 )
-from mindroom.workers.backend import WorkerBackendError, WorkerStartTimeoutError
+from mindroom.workers.backend import WorkerBackendError, WorkerStartTimeoutError, check_worker_readiness_cancelled
 from mindroom.workers.backends._dedicated_worker_common import (
     ScopedWorkspaceMount,
     SharedDirectoryMount,
@@ -1113,6 +1113,7 @@ class KubernetesResourceManager:
         """Poll a worker Deployment until it becomes ready or times out."""
         deadline = time.time() + timeout_seconds
         while True:
+            check_worker_readiness_cancelled()
             deployment = self.read_deployment(deployment_name)
             if deployment is None:
                 msg = f"Kubernetes worker deployment '{deployment_name}' disappeared during startup."
@@ -1136,6 +1137,7 @@ class KubernetesResourceManager:
         with httpx.Client(timeout=_HEALTHZ_TIMEOUT_SECONDS) as client:
             # The clock decides after each try whether there is another, and no try gets more than the time left.
             while (remaining := deadline - time.time()) > 0:
+                check_worker_readiness_cancelled()
                 answer_timeout = min(_HEALTHZ_TIMEOUT_SECONDS, remaining)
                 timeout = httpx.Timeout(answer_timeout, connect=min(connect_timeout, answer_timeout))
                 try:
