@@ -40,7 +40,9 @@ export function EgressServiceTable({
   const { embedded } = useConnectionsHost();
   return (
     <div
-      className={embedded ? "@container/agent-keys" : "@container overflow-x-auto"}
+      className={
+        embedded ? "@container/agent-keys" : "@container overflow-x-auto"
+      }
     >
       <table
         aria-label={label}

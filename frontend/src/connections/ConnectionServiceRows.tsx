@@ -26,7 +26,8 @@ import type { McpSelectionState } from "./useMcpSelection";
 
 const STATUS_CHIP = {
   set: "border-transparent bg-emerald-500/12 text-emerald-800 dark:text-emerald-300",
-  attention: "border-transparent bg-amber-500/12 text-amber-800 dark:text-amber-300",
+  attention:
+    "border-transparent bg-amber-500/12 text-amber-800 dark:text-amber-300",
   unset: "bg-muted text-muted-foreground",
 } as const;
 
@@ -205,9 +206,16 @@ export function ConnectionServiceRows({
   // Everyone who uses a shared agent acts as its connected account, so everyone is told.
   const sharedConnected =
     service.is_shared && status?.connected === true && !status.reset_required;
-  const label = status && (embedded && sharedConnected
-    ? "Connected"
-    : connectionStatusLabel(status, service.can_manage, sharedConnected, agent.agent_display_name));
+  const label =
+    status &&
+    (embedded && sharedConnected
+      ? "Connected"
+      : connectionStatusLabel(
+          status,
+          service.can_manage,
+          sharedConnected,
+          agent.agent_display_name,
+        ));
   const connectLabel = status?.issue ? "Reconnect" : "Connect";
   const removeLabel = status?.reset_required
     ? "Reset connection"
@@ -366,7 +374,9 @@ export function ConnectionServiceRows({
                   </span>
                 )}
                 {!loading && status && service.can_manage && (
-                  <div className={`flex flex-wrap items-center gap-2 ${embedded ? "justify-end @max-xs:justify-start" : "sm:justify-end"}`}>
+                  <div
+                    className={`flex flex-wrap items-center gap-2 ${embedded ? "justify-end @max-xs:justify-start" : "sm:justify-end"}`}
+                  >
                     {status.reset_required ? (
                       removeButton
                     ) : (
@@ -387,7 +397,11 @@ export function ConnectionServiceRows({
                             <Button
                               size="sm"
                               variant={embedded ? "secondary" : "outline"}
-                              className={embedded ? `${actionStyle} bg-primary/10 text-primary hover:bg-primary/20` : undefined}
+                              className={
+                                embedded
+                                  ? `${actionStyle} bg-primary/10 text-primary hover:bg-primary/20`
+                                  : undefined
+                              }
                               disabled={busy !== null || !status.can_connect}
                               aria-label={`${connectLabel} ${service.display_name}`}
                               onClick={() =>

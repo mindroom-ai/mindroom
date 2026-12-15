@@ -38,7 +38,8 @@ export function AgentAvatar({
       : undefined
     : path;
   const fallback = <Icon className="h-4 w-4" aria-hidden="true" />;
-  const personalTone = embedded && !agent.is_shared ? "bg-primary/10 text-primary" : undefined;
+  const personalTone =
+    embedded && !agent.is_shared ? "bg-primary/10 text-primary" : undefined;
   return src ? (
     <AvatarImage src={src} fallback={fallback} className={personalTone} />
   ) : (

@@ -140,11 +140,17 @@ const portalColumns: ColumnDef<typeof features, AgentTableRow>[] = [
               <Badge
                 variant="secondary"
                 title={summary}
-                className={set === total
-                  ? "bg-emerald-500/12 text-emerald-800 dark:text-emerald-300"
-                  : set > 0 ? "bg-primary/10 text-primary" : "text-muted-foreground"}
+                className={
+                  set === total
+                    ? "bg-emerald-500/12 text-emerald-800 dark:text-emerald-300"
+                    : set > 0
+                      ? "bg-primary/10 text-primary"
+                      : "text-muted-foreground"
+                }
               >
-                <span aria-hidden="true">{set}/{total} set</span>
+                <span aria-hidden="true">
+                  {set}/{total} set
+                </span>
                 <span className="sr-only">{summary}</span>
               </Badge>
             )}
@@ -152,7 +158,11 @@ const portalColumns: ColumnDef<typeof features, AgentTableRow>[] = [
         );
       return (
         <span className="text-muted-foreground tabular-nums">
-          {pending ? `${tools} / ${pendingLabel}` : total === 0 ? tools : `${tools} / ${summary}`}
+          {pending
+            ? `${tools} / ${pendingLabel}`
+            : total === 0
+              ? tools
+              : `${tools} / ${summary}`}
         </span>
       );
     },
@@ -220,9 +230,16 @@ export function AgentTable({
   const { embedded } = useConnectionsHost();
   const columns = embedded ? embeddedColumns : portalColumns;
   const stacked = embedded
-    ? { table: "@max-xs:block", head: "@max-lg:sr-only", body: "@max-xs:block", row: "@max-xs:block" }
+    ? {
+        table: "@max-xs:block",
+        head: "@max-lg:sr-only",
+        body: "@max-xs:block",
+        row: "@max-xs:block",
+      }
     : STACKED;
-  const cellStyle = embedded ? "@max-xs:block @max-xs:py-1.5" : `${STACKED_CELL} max-sm:py-1.5`;
+  const cellStyle = embedded
+    ? "@max-xs:block @max-xs:py-1.5"
+    : `${STACKED_CELL} max-sm:py-1.5`;
   const [expanded, setExpanded] = useState<ExpandedState>(() =>
     agentName ? { [`connection:${agentName}`]: true } : {},
   );
@@ -297,7 +314,11 @@ export function AgentTable({
             <ToggleGroup
               type="single"
               aria-label="Filter agents"
-              dir={globalThis.document?.documentElement.dir === "rtl" ? "rtl" : "ltr"}
+              dir={
+                globalThis.document?.documentElement.dir === "rtl"
+                  ? "rtl"
+                  : "ltr"
+              }
               value={scope}
               onValueChange={(next) => {
                 if (next) setScope(next);

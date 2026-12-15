@@ -30,8 +30,8 @@ export function McpSelectionFeedback({
         <Alert>
           <AlertDescription>
             MCP access isn't enabled for your account. You can still manage your
-            MindRoom connections. Ask an administrator to enable access
-            from external apps.
+            MindRoom connections. Ask an administrator to enable access from
+            external apps.
           </AlertDescription>
         </Alert>
       )}

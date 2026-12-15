@@ -181,28 +181,67 @@ it("loads the narrow index without agent data and focuses the heading on drill-i
 
 it("keeps the cached agent in view after Connect it from Contacts", async () => {
   vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(1100);
-  const you = { kind: "agent" as const, id: "reader", owner: identity.matrix_user_id, display_name: "Reader agent" };
+  const you = {
+    kind: "agent" as const,
+    id: "reader",
+    owner: identity.matrix_user_id,
+    display_name: "Reader agent",
+  };
   const contacts: ContactsPage = {
-    agents: [{ agent_name: you.id, configured_rules: [], judged: false, tool_choices: [
-      { name: "notes", display_name: "Notes", provider: "notes", shared_account: false, reach: "none" },
-    ] }],
-    contacts: [{
-      id: "contact", status: "active", side: "target", you,
-      other: { kind: "remote_agent", id: "@neighbor:example.test", owner: null, display_name: "Neighbor" },
-      reason: "Find notes", room_id: "!notes:example.test", rules: null,
-      effective_tools: ["notes"], requested_at: null, decided_at: null,
-    }],
+    agents: [
+      {
+        agent_name: you.id,
+        configured_rules: [],
+        judged: false,
+        tool_choices: [
+          {
+            name: "notes",
+            display_name: "Notes",
+            provider: "notes",
+            shared_account: false,
+            reach: "none",
+          },
+        ],
+      },
+    ],
+    contacts: [
+      {
+        id: "contact",
+        status: "active",
+        side: "target",
+        you,
+        other: {
+          kind: "remote_agent",
+          id: "@neighbor:example.test",
+          owner: null,
+          display_name: "Neighbor",
+        },
+        reason: "Find notes",
+        room_id: "!notes:example.test",
+        rules: null,
+        effective_tools: ["notes"],
+        requested_at: null,
+        decided_at: null,
+      },
+    ],
   };
   const props = workspaceProps((path) => {
     if (path === `${api}/contacts`) return json(contacts);
-    if (path.endsWith("/state")) return json({ connected: { notes: false }, egress_services: null });
+    if (path.endsWith("/state"))
+      return json({ connected: { notes: false }, egress_services: null });
     return baseResponse(path);
   });
-  render(<RoutedWorkspace props={{ ...props, identity: { ...identity, contacts_enabled: true } }} />);
+  render(
+    <RoutedWorkspace
+      props={{ ...props, identity: { ...identity, contacts_enabled: true } }}
+    />,
+  );
   await screen.findByRole("button", { name: "Expand Reader agent" });
   const pane = screen.getByRole("main");
   // jsdom has no layout. Simulate the scroll of the offscreen target row.
-  vi.spyOn(Element.prototype, "scrollIntoView").mockImplementation(function (this: HTMLElement) {
+  vi.spyOn(Element.prototype, "scrollIntoView").mockImplementation(function (
+    this: HTMLElement,
+  ) {
     if (within(this).queryByRole("button", { name: "Collapse Reader agent" }))
       pane.scrollTop = 480;
   });
@@ -210,8 +249,12 @@ it("keeps the cached agent in view after Connect it from Contacts", async () => 
   fireEvent.click(rail().getByRole("button", { name: "Contacts" }));
   expect(pane.scrollTop).toBe(0);
   const connect = await screen.findByRole("button", { name: "Connect it" });
-  await act(async () => { fireEvent.click(connect); });
-  expect(screen.getByRole("button", { name: "Collapse Reader agent" })).toBeVisible();
+  await act(async () => {
+    fireEvent.click(connect);
+  });
+  expect(
+    screen.getByRole("button", { name: "Collapse Reader agent" }),
+  ).toBeVisible();
   expect(screen.getByRole("heading", { name: "Agents & tools" })).toHaveFocus();
   expect(pane.scrollTop).toBe(480);
 });
@@ -497,14 +540,14 @@ it("completes the original grouped consent after resizing the default Agents pan
   fireEvent.click(browser);
   resize(500);
   expect(screen.queryByRole("textbox", { name: "Return code" })).toBe(input);
-  expect(screen.getByRole("heading", { level: 1, hidden: true })).toHaveTextContent(
-    "Agents & tools",
-  );
+  expect(
+    screen.getByRole("heading", { level: 1, hidden: true }),
+  ).toHaveTextContent("Agents & tools");
   resize(1100);
   expect(screen.getByRole("textbox", { name: "Return code" })).toBe(input);
-  expect(screen.getByRole("heading", { level: 1, hidden: true })).toHaveTextContent(
-    "Connections",
-  );
+  expect(
+    screen.getByRole("heading", { level: 1, hidden: true }),
+  ).toHaveTextContent("Connections");
   fireEvent.change(input, { target: { value: "sample-return" } });
   fireEvent.click(dialog.getByRole("button", { name: "Submit code" }));
   expect(await dialog.findByText("files: Access not granted")).toBeVisible();

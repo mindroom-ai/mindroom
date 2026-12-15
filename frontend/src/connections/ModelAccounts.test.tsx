@@ -717,7 +717,10 @@ it("expires each reported allowance locally without refreshing accounts or usage
   const twentyFivePercent = new Intl.NumberFormat(undefined, {
     style: "percent",
   }).format(0.25);
-  expect(shortWindow).toHaveAttribute("aria-valuetext", `${twentyFivePercent} used`);
+  expect(shortWindow).toHaveAttribute(
+    "aria-valuetext",
+    `${twentyFivePercent} used`,
+  );
   expect(
     screen.getByRole("progressbar", { name: "Weekly window" }),
   ).toHaveProperty("value", 60);

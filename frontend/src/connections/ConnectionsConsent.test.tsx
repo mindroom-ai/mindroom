@@ -178,7 +178,9 @@ it.each(["Cancel", "Close", "Escape", "outside click"])(
       fireEvent.click(document.body);
     } else await user.click(screen.getByRole("button", { name: dismiss }));
 
-    expect(screen.getByRole("status")).toHaveTextContent("Checking return code");
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Checking return code",
+    );
     await act(async () => finish(response));
     expect(accepted).toHaveBeenCalledTimes(1);
     expect(rejected).not.toHaveBeenCalled();

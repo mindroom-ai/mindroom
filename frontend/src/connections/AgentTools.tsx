@@ -28,7 +28,12 @@ export function AgentTools({
 }) {
   const { embedded } = useConnectionsHost();
   const stacked = embedded
-    ? { table: "@max-xl:block", head: "@max-xl:sr-only", body: "@max-xl:block", row: "@max-xl:block" }
+    ? {
+        table: "@max-xl:block",
+        head: "@max-xl:sr-only",
+        body: "@max-xl:block",
+        row: "@max-xl:block",
+      }
     : STACKED;
   const cell = embedded ? "@max-xl:block" : STACKED_CELL;
   const [otherOpen, setOtherOpen] = useState(false);
@@ -51,7 +56,13 @@ export function AgentTools({
       </p>
     );
   return (
-    <div className={embedded ? "min-w-0 [&>div_button]:max-w-full [&>div_button]:wrap-anywhere [&>div_button]:whitespace-normal" : "overflow-x-auto"}>
+    <div
+      className={
+        embedded
+          ? "min-w-0 [&>div_button]:max-w-full [&>div_button]:wrap-anywhere [&>div_button]:whitespace-normal"
+          : "overflow-x-auto"
+      }
+    >
       <ConsentGroupConnect
         agent={agent}
         statuses={statuses}
@@ -67,11 +78,19 @@ export function AgentTools({
           className={`text-start text-xs text-muted-foreground ${stacked.head}`}
         >
           <tr role="row">
-            <th scope="col" role="columnheader" className={`w-[44%] py-3 font-medium ${embedded ? "px-3" : "px-5"}`}>
+            <th
+              scope="col"
+              role="columnheader"
+              className={`w-[44%] py-3 font-medium ${embedded ? "px-3" : "px-5"}`}
+            >
               Tool
             </th>
             {/* Inset like the agent table's cells, so Connection lines up with Tools & connections above it. */}
-            <th scope="col" role="columnheader" className={`py-3 font-medium ${embedded ? "w-[30%] px-3" : "w-[25%] px-5"}`}>
+            <th
+              scope="col"
+              role="columnheader"
+              className={`py-3 font-medium ${embedded ? "w-[30%] px-3" : "w-[25%] px-5"}`}
+            >
               Connection
             </th>
             {!embedded && (
@@ -79,7 +98,11 @@ export function AgentTools({
                 MCP gateway
               </th>
             )}
-            <th scope="col" role="columnheader" className={`py-3 text-end font-medium ${embedded ? "px-3" : "px-5"}`}>
+            <th
+              scope="col"
+              role="columnheader"
+              className={`py-3 text-end font-medium ${embedded ? "px-3" : "px-5"}`}
+            >
               Actions
             </th>
           </tr>
@@ -98,7 +121,10 @@ export function AgentTools({
           ))}
           {otherTools.length > 0 && (
             <>
-              <tr role="row" className={`border-t border-border/60 ${stacked.row}`}>
+              <tr
+                role="row"
+                className={`border-t border-border/60 ${stacked.row}`}
+              >
                 <td role="cell" colSpan={embedded ? 3 : 4} className={cell}>
                   <button
                     type="button"
@@ -110,7 +136,10 @@ export function AgentTools({
                     {otherOpen ? (
                       <ChevronDown className="h-4 w-4" aria-hidden="true" />
                     ) : (
-                      <ChevronRight className="h-4 w-4 rtl:rotate-180" aria-hidden="true" />
+                      <ChevronRight
+                        className="h-4 w-4 rtl:rotate-180"
+                        aria-hidden="true"
+                      />
                     )}
                     <span className="font-medium">Other tools</span>
                     <span className="rounded-md bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">
@@ -151,7 +180,9 @@ export function AgentTools({
                         <ToolExposure agent={agent} tool={tool} mcp={mcp} />
                       </td>
                     )}
-                    <td className={embedded ? "@max-xl:hidden" : "max-sm:hidden"} />
+                    <td
+                      className={embedded ? "@max-xl:hidden" : "max-sm:hidden"}
+                    />
                   </tr>
                 ))}
             </>
