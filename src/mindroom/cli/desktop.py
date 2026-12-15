@@ -602,7 +602,7 @@ def desktop_setup(
     _console.print("After confirming in chat, run `mindroom desktop run` to start this connection.")
     _console.print(
         "To set up a separate connection in MindRoom Chat for Mac on Apple silicon, "
-        "choose Give Mac Access or send `/desktop` in the agent's room."
+        "choose Give Mac Access or send `/desktop` in the agent's room.",
     )
 
 

@@ -709,7 +709,8 @@ def test_desktop_run_refuses_a_saved_browser_without_apps_folders_or_shell(
 
     assert result.exit_code == (0 if shell_enabled else 1), result.output
     assert bridge.await_count == int(shell_enabled)
-    assert ("Choose and save apps, folders, or shell access" in result.output) is not shell_enabled
+    assert ("MindRoom Chat for Mac on Apple silicon" in result.output) is not shell_enabled
+    assert ("mindroom desktop access --shell" in result.output) is not shell_enabled
 
 
 def test_desktop_run_restores_saved_cloudflare_access_mode(
