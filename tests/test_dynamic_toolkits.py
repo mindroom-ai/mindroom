@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import weakref
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -42,6 +43,7 @@ from tests.agent_tool_helpers import call_entrypoint, offered_function, source_t
 from tests.desktop_roster_helpers import disconnect_test_computer, seed_desktop_document
 from tests.identity_helpers import persist_entity_accounts
 from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.common import gc_paused
 from tests.support.plugins import register_test_tool
 from tests.test_generated_agents import _created, _load, _personal, _with_template
 from tests.turn_model_helpers import turn_model
@@ -51,6 +53,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.agent_loop.build import AgentBuild
+    from mindroom.agent_modes import AgentMode
     from mindroom.config.models import ToolDeferMode
     from mindroom.tool_system.tool_function import AdaptedToolkit
 
@@ -1035,6 +1038,40 @@ def test_code_mode_only_catalog_normalizes_metadata_descriptions(
         "- calculator [calculate]\n"
         "- mcp_demo [demo_connection_status, demo_list_tools, demo_call_tool] - Search and read notes."
     ) in _build_prompt(agent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("agent_mode", ["standard", "minimal"])
+async def test_deferred_discovery_releases_its_turn_graph(tmp_path: Path, agent_mode: AgentMode) -> None:
+    """Portable search and lazy CLI materialization work after assembly without retaining its graph."""
+    raw = _base_config_data()
+    raw["agents"]["code"]["tools"] = [{"calculator": {"defer": True}}]  # type: ignore[index]
+    config = _validated_config(tmp_path, raw)
+    paths = _runtime_paths(tmp_path)
+
+    with gc_paused():
+        build = create_agent(
+            "code",
+            config,
+            paths,
+            execution_identity=None,
+            knowledge=None,
+            model=turn_model(config, paths, "code"),
+            plugins=config_plugins(config, paths),
+            agent_mode=agent_mode,
+        )
+        if agent_mode == "standard":
+            # Observe the turn's adapted callable, not the toolkit's own cycle of bound methods.
+            released = weakref.ref(offered_function(build, "tool_search").entrypoint)
+            assert [match["name"] for match in (await _search(build, "calculate"))["matches"]] == ["calculate"]
+        else:
+            [deferred] = build.surface.deferred
+            released = weakref.ref(deferred.materialize)
+            assert "calculate" not in build.spec.functions
+            assert [fn.name for fn in (await deferred.materialize()).functions] == ["calculate"]
+            del deferred
+        del build
+        assert released() is None
 
 
 @pytest.mark.asyncio
