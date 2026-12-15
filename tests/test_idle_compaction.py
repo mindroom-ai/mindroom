@@ -27,8 +27,9 @@ from mindroom.ai_policy import AIPolicyError
 from mindroom.bot import AgentBot
 from mindroom.budgets.monitor import BudgetMonitor
 from mindroom.coalescing.gate import CoalescingGate
-from mindroom.config.agent import AgentConfig, TeamConfig
+from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
 from mindroom.config.ai_policy import AIPolicyConfig
+from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.database import StoreDatabaseConfig
 from mindroom.config.main import Config
 from mindroom.config.models import (
@@ -55,7 +56,11 @@ from mindroom.history.idle_policy import _idle_compaction_window
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.reply_compactions import ReplyCompactionLifecycle, ReplyCompactions
 from mindroom.history.request_size import request_sizer
-from mindroom.history.session_context import create_scope_session_storage, load_scope_session
+from mindroom.history.session_context import (
+    create_scope_session_storage,
+    load_scope_session,
+    scope_session_storage_identity,
+)
 from mindroom.history.storage import (
     append_compaction_chunk,
     latest_summary_row_id,
@@ -91,7 +96,7 @@ from mindroom.llm.prompt_cache import (
 )
 from mindroom.llm.provider import Capabilities, ModelRequest, NativeCompactionReplay, TurnCompleted, UsageReported
 from mindroom.llm.request_context import bind_llm_request_log_context, current_llm_request_log_context
-from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.logging_config import bound_log_context
 from mindroom.matrix.event_types import ACTIVE_RUNS_EVENT_TYPE
 from mindroom.matrix.users import AgentMatrixUser
@@ -103,6 +108,7 @@ from mindroom.native_compaction import (
     after_checkpoint_state,
     replay_basis,
 )
+from mindroom.orchestration import idle_compaction_runtime
 from mindroom.orchestration.config_updates import ConfigUpdatePlan
 from mindroom.orchestration.idle_compaction_runtime import IdleCompactionService
 from mindroom.orchestrator import _MultiAgentOrchestrator
@@ -117,6 +123,7 @@ from mindroom.response_admission import ResponseAdmissionGate
 from mindroom.response_lifecycle import ResponseLifecycleCoordinator
 from mindroom.response_sources import Owned
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY, MATRIX_EVENT_ID_METADATA_KEY
+from mindroom.session_storage.postgres_backend import PostgresSession
 from mindroom.session_storage.schema import quote_identifier
 from mindroom.session_storage.types import ConversationSession
 from mindroom.thread_models import set_thread_model_override
@@ -132,6 +139,7 @@ from mindroom.turns.interactive_selection import (
     InteractiveSelectionsDeps,
 )
 from tests.authorization_helpers import make_test_tool_runtime_context
+from tests.budget_helpers import budget_monitor_with_spend
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, usage
 from tests.fakes.summary_model import summary_model, summary_steps, summary_turn
 from tests.history_helpers import (
@@ -175,6 +183,7 @@ _ROOM = "!room:example.org"
 _THREAD = "$thread:example.org"
 _SESSION = f"{_ROOM}:{_THREAD}"
 _REQUESTER = "@example:example.org"
+_FIXED_REPLY_REQUESTER = "@fixed:example.org"
 _TARGET = MessageTarget.resolve(_ROOM, _THREAD, None)
 _T0 = 1_760_000_000
 _CREDENTIAL_VERSION = ("default", ((), (), ()))
@@ -457,6 +466,22 @@ def _stored(store: ConversationStore, session_id: str = _SESSION) -> Conversatio
     return session
 
 
+def _usage_snapshots(store: ConversationStore) -> list[dict[str, Any]]:
+    usage_table = store.names.usage
+    with store.transaction(write=False) as connection:
+        if isinstance(connection, PostgresSession):
+            rows = connection.execute(
+                f"SELECT usage_data FROM {connection.table(usage_table)} WHERE store_id = ? AND session_id = ?",  # noqa: S608
+                (connection.store_id, _SESSION),
+            ).fetchall()
+        else:
+            rows = connection.execute(
+                f"SELECT usage_data FROM {quote_identifier(usage_table)} WHERE session_id = ?",  # noqa: S608
+                (_SESSION,),
+            ).fetchall()
+    return [json.loads(raw) for (raw,) in rows]
+
+
 async def _pending(principal: PrincipalStore, *, thread_id: str | None = _THREAD) -> None:
     await principal.admit(
         InboundEvent(
@@ -624,10 +649,10 @@ def test_quiet_time_uses_turn_end_and_storage_touch_without_moving_cache_expiry(
         ),
         "extended",
     )
-    anchor = idle_compaction.latest_idle_anchor([run, late])
+    anchor = idle_compaction.latest_idle_answer([run, late])
     assert anchor is not None
-    assert anchor[1] is reply
-    window = partial(_idle_compaction_window, answer=anchor[1], policy=policy, now=_T0 + 1000)
+    assert anchor[2] is reply
+    window = partial(_idle_compaction_window, answer=anchor[2], policy=policy, now=_T0 + 1000)
     assert window(_T0 + 1000, idle_seconds_override=120) == (_T0 + 1120, _T0 + 3490)
     assert window(_T0 + 1000, idle_seconds_override=2480) is None
 
@@ -693,13 +718,56 @@ async def test_turn_coalesces_and_worker_sleeps_to_the_warm_deadline(idle_compac
         await case.service.stop()
 
 
+def _configure_idle_budget(case: _Environment, case_kind: str) -> None:
+    pricing = ModelPricing(input=1, output=1)
+    case.config.models["default"].pricing = pricing
+    cold_route = case_kind in {"fallback", "per-user-fallback", "no-caps"}
+    if cold_route:
+        case.config.models["cold"] = ModelConfig(provider="openai", id="cold", pricing=pricing)
+        case.config.agents["agent"].model = "cold"
+    case.config.budgets = BudgetsConfig(
+        fallback_model="default" if cold_route else "summary",
+        monthly_limit_usd=None if case_kind in {"per-user-fallback", "no-caps"} else 1,
+    )
+    spender = _REQUESTER if cold_route or case_kind == "over-cap" else _FIXED_REPLY_REQUESTER
+    spend = {} if case_kind in {"private", "private-mismatch"} else {spender: 2}
+    monitor = budget_monitor_with_spend(case.paths, spend)
+    if case_kind == "per-user-fallback":
+        monitor.caps.set(_REQUESTER, 1, updated_by="test", now=monitor.clock())
+    case.service.budget_monitor = monitor
+
+
+def _script_idle_budget_summary(case: _Environment, *, check_requester: bool) -> None:
+    async def check_execution_identity() -> None:
+        assert require_tool_runtime_context().execution_identity.requester_id == _REQUESTER
+
+    reply = summary_turn("Short summary", usage=usage(input_tokens=2500, output_tokens=15, cache_read_tokens=2400))
+    steps = summary_steps(reply)
+    case.model.turns[:] = [[Await(check_execution_identity), *steps] if check_requester else steps]
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case_kind",
+    [
+        "under-cap",
+        "over-cap",
+        "unattributed",
+        "fallback",
+        "per-user-fallback",
+        "no-caps",
+        "team",
+        "private",
+        "private-mismatch",
+    ],
+)
 async def test_idle_worker_compacts_a_frame_from_reply_preparation(
     idle_compaction_env: _Environment,
     conversation_database: ResolvedStoreDatabase,
     monkeypatch: pytest.MonkeyPatch,
+    case_kind: str,
 ) -> None:
-    """The worker finds the frame that reply preparation cached for the active backend."""
+    """A fixed reply requeues the stored answer's frame, but no store is probed when no budget can make it eligible."""
     case = idle_compaction_env
     if conversation_database.backend == "postgres":
         assert conversation_database.database_url is not None
@@ -712,30 +780,62 @@ async def test_idle_worker_compacts_a_frame_from_reply_preparation(
             database_url_env="TEST_DATABASE_URL",
             postgres_schema=conversation_database.postgres_schema,
         )
+    scope = HistoryScope("agent", "agent")
+    identity = None
+    if case_kind == "team":
+        case.config.teams["team"] = TeamConfig(display_name="Team", role="Help", model="default", agents=["agent"])
+        scope = HistoryScope("team", "team")
+    elif case_kind in {"private", "private-mismatch"}:
+        case.config.agents["agent"].private = AgentPrivateConfig(per="user")
+        identity = case.bot.build_execution_identity(target=_TARGET, user_id=_REQUESTER)
+    _configure_idle_budget(case, case_kind)
     monkeypatch.setattr("mindroom.session_storage.store.time", lambda: _T0)
     await prepare_history_for_run_for_test(
-        agent_name="agent",
+        agent_name=scope.scope_id,
+        scope=scope,
+        active_model_name="default",
         full_prompt=_LARGE,
         session_id=_SESSION,
         runtime_paths=case.paths,
         config=case.config,
-        execution_identity=None,
+        execution_identity=identity,
         model=case.model,
     )
-    context = load_scope_session(HistoryScope("agent", "agent"), _SESSION, case.paths, case.config, None)
+    context = load_scope_session(scope, _SESSION, case.paths, case.config, identity)
     run = _run("warm", at=_T0)
+    if case_kind == "unattributed":
+        run.user_id = None
+    elif case_kind == "private-mismatch":
+        run.user_id = _FIXED_REPLY_REQUESTER
     run.model, run.model_provider = case.model.identity.id, case.model.identity.provider
     run.messages[-1].metrics = usage(input_tokens=2500, output_tokens=10)
     stamp_request_identity(run.messages[-1], case.model, ModelRequest(messages=tuple(run.messages[:1])))
-    assert context.storage.save_run(context.first_session(), run, record_usage=False) == "written"
+    stored_run = TeamRunRecord.from_dict({**run.to_dict(), "team_id": scope.scope_id}) if scope.kind == "team" else run
+    assert context.storage.save_run(context.first_session(), stored_run, record_usage=False) == "written"
 
-    case.note()
+    _script_idle_budget_summary(case, check_requester=case_kind == "under-cap")
+    probe = Mock(wraps=scope_session_storage_identity)
+    load = Mock(wraps=load_scope_session)
+    monkeypatch.setattr(idle_compaction_runtime, "scope_session_storage_identity", probe)
+    monkeypatch.setattr(idle_compaction_runtime, "load_scope_session", load)
+    case.service.note_turn_finished(scope.scope_id, _TARGET, _REQUESTER)
+    case.service.note_turn_finished(scope.scope_id, _TARGET, _FIXED_REPLY_REQUESTER)
     case.now += 204
     await case.due()
 
-    assert len(case.model.requests) == 1
-    assert _stored(context.storage).summary is not None
+    if case_kind == "no-caps":
+        assert (probe.call_count, load.call_count) == (0, 0)
+    eligible = case_kind not in {"over-cap", "no-caps", "private-mismatch"}
+    assert len(case.model.requests) == int(eligible)
+    assert (_stored(context.storage).summary is not None) is eligible
     assert not case.xml.requests
+    snapshots = _usage_snapshots(context.storage)
+    if eligible:
+        (snapshot,) = snapshots
+        assert snapshot["user_id"] == run.user_id
+        assert snapshot["model"] == case.model.identity.id
+    else:
+        assert not snapshots
 
 
 @pytest.mark.asyncio
@@ -1101,7 +1201,7 @@ async def test_ineligible_snapshot_never_sends(
         cfg.idle.idle_seconds = 225
     load = Mock(wraps=load_scope_session)
     build = AsyncMock(wraps=provider_registry.abuild_model_provider)
-    monkeypatch.setattr(idle_compaction, "load_scope_session", load)
+    monkeypatch.setattr(idle_compaction_runtime, "load_scope_session", load)
     monkeypatch.setattr(provider_registry, "abuild_model_provider", build)
     case.note()
     if reason == "opt-out":
@@ -1238,12 +1338,16 @@ async def test_fork_failure_never_tries_a_cold_model(
         answer = _LARGE * 5 if failure == "oversized" else summary_turn(None, stop_reason="output_limit")
         case.model.turns[:] = [summary_steps(answer)]
     case.note()
+    case.service.note_turn_finished("agent", _TARGET, _FIXED_REPLY_REQUESTER)
     case.now += 204
-    with capture_logs() as logs:
+    with capture_logs(processors=[merge_contextvars]) as logs:
         await case.due()
+    (event,) = [log for log in logs if log["event"] in {"Idle compaction skipped", "Idle compaction failed"}]
+    assert (event["log_level"], event["requester_id"]) == ("warning", _REQUESTER)
     if failure in {"oversized", "output-limit"}:
-        (event,) = [log for log in logs if log["event"] == "Idle compaction skipped"]
-        assert (event["log_level"], event["kind"], event["reason"]) == ("warning", "idle", "summary_budget_exceeded")
+        assert (event["kind"], event["reason"]) == ("idle", "summary_budget_exceeded")
+    else:
+        assert event["event"] == "Idle compaction failed"
     assert len(case.model.requests) == 1
     assert not fallback.requests
     assert not case.xml.requests
@@ -1826,7 +1930,7 @@ async def test_elastic_route_requires_explicit_idle_seconds(
     assert settings.idle is not None
     settings.idle.idle_seconds = idle_seconds
     load = Mock(wraps=load_scope_session)
-    monkeypatch.setattr(idle_compaction, "load_scope_session", load)
+    monkeypatch.setattr(idle_compaction_runtime, "load_scope_session", load)
     case.note()
     if idle_seconds is not None:
         case.now += idle_seconds - 1
@@ -1857,6 +1961,46 @@ async def test_idle_redaction_scrub_removes_the_warm_turn_before_spending(idle_c
     assert not case.model.requests
     assert not case.xml.requests
     assert not _stored(store).runs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["replaced", "redacted", "missing-id"])
+async def test_idle_does_not_dispatch_for_a_different_warm_answer(
+    idle_compaction_env: _Environment,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """Neither a replaced answer nor an older answer uncovered by redaction inherits the attempt."""
+    case = idle_compaction_env
+    store = case.seed()
+    session = _stored(store)
+    if change == "redacted":
+        monkeypatch.setattr("mindroom.session_storage.store.time", lambda: _T0)
+        newer = _run("newer", at=_T0)
+        newer.model, newer.model_provider = case.model.identity.id, case.model.identity.provider
+        newer.user_id = _FIXED_REPLY_REQUESTER
+        assert store.save_run(session, newer, record_usage=False) == "written"
+        case.bot.redactions["$event-newer"] = None
+    else:
+        read_tag = case.bot.client.room_get_state_event
+
+        async def replace_answer(*_args: str) -> nio.RoomGetStateEventError:
+            (run,) = session.runs
+            if change == "missing-id":
+                run.messages[-1].id = ""
+            else:
+                run.messages[-1].content = "The answer was replaced."
+            assert store.save_interrupted_record(session, run) == "written"
+            return read_tag.return_value
+
+        read_tag.side_effect = replace_answer
+    case.note()
+    case.now += 204
+    await case.due()
+
+    assert not case.model.requests
+    assert not case.xml.requests
+    assert [run.run_id for run in _stored(store).runs] == ["warm"]
 
 
 def _enable_keep_warm(

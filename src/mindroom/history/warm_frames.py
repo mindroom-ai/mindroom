@@ -103,7 +103,7 @@ def remember_fork_frame(
     *,
     lease: WarmCacheLease | None = None,
 ) -> None:
-    """Store a message-free request template and leading system messages for live ``/compact``.
+    """Store a message-free request template and leading system messages for manual and idle compaction.
 
     When ``system_messages`` is omitted, extracts leading ``role == "system"`` messages from ``request.messages``.
     """

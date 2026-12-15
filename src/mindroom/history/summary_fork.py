@@ -1,4 +1,4 @@
-"""Cache-warm fork compaction eligibility, prompt construction, basis verification, and frame memoization."""
+"""Cache-warm fork compaction eligibility, prompt construction, and basis verification."""
 
 from __future__ import annotations
 

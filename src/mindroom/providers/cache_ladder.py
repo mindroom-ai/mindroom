@@ -13,15 +13,18 @@ The Claude adapter (``providers/anthropic/prompt_cache.py``) and the OpenRouter 
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from mindroom.hooks.enrichment import is_transient_context
 from mindroom.providers.claude_wire_blocks import TOOL_SEARCH_TOOL_TYPE, RebuiltBlock, as_dict
 
+if TYPE_CHECKING:
+    from collections.abc import Iterator, Mapping
+
 __all__ = [
     "MAX_CACHE_MARKERS",
     "MESSAGE_RUNG_COUNT",
+    "cache_breakpoints",
     "contains_cache_marker",
     "has_cache_marker",
     "mark_last_tool",
@@ -44,37 +47,46 @@ def prompt_cache_control(*, extended_cache_time: bool) -> dict[str, str]:
     return cache_control
 
 
-def contains_cache_marker(body: object) -> bool:
-    """Check only wire positions that accept a cache marker, not tool arguments or input schemas."""
-    if not isinstance(body, Mapping):
-        return False
-
-    def marked_blocks(blocks: object) -> bool:
-        return isinstance(blocks, (list, tuple)) and any(
-            has_cache_marker(block) or (isinstance(block, Mapping) and marked_blocks(block.get("content")))
-            for block in blocks
-        )
-
-    messages = body.get("messages")
-    return (
-        body.get("cache_control") is not None
-        or marked_blocks(body.get("system"))
-        or marked_blocks(body.get("tools"))
-        or (
-            isinstance(messages, (list, tuple))
-            and any(
-                "cache_control" in message or marked_blocks(message.get("content"))
-                for message in messages
-                if isinstance(message, Mapping)
-            )
-        )
-    )
-
-
 def has_cache_marker(block: object) -> bool:
     """Return whether a wire-format block or tool already carries a ``cache_control`` marker."""
     block_dict = as_dict(block)
     return block_dict is not None and block_dict.get("cache_control") is not None
+
+
+def _content_breakpoints(content: object) -> Iterator[dict[str, Any]]:
+    if not isinstance(content, (list, tuple)):
+        return
+    for item in content:
+        if (block := as_dict(item)) is None:
+            continue
+        if has_cache_marker(block):
+            yield block
+        # Only follow wire-format containers; tool inputs and other structured data are opaque.
+        match block.get("type"):
+            case "tool_result" | "search_result" | "mcp_tool_result":
+                yield from _content_breakpoints(block.get("content"))
+            case "document" if (source := as_dict(block.get("source"))) is not None and source.get("type") == "content":
+                yield from _content_breakpoints(source.get("content"))
+
+
+def cache_breakpoints(*, messages: object, tools: object = None, system: object = None) -> Iterator[dict[str, Any]]:
+    """Yield marked wire tools and content blocks, not keys in tool schemas, inputs or other data."""
+    if isinstance(tools, (list, tuple)):
+        for tool in tools:
+            if (definition := as_dict(tool)) is not None and has_cache_marker(definition):
+                yield definition
+    yield from _content_breakpoints(system)
+    if isinstance(messages, (list, tuple)):
+        for item in messages:
+            if (message := as_dict(item)) is not None:
+                yield from _content_breakpoints(message.get("content"))
+
+
+def contains_cache_marker(body: Mapping[str, Any]) -> bool:
+    """Check authored breakpoints in an effective wire body; schemas and tool inputs are opaque."""
+    return has_cache_marker(body) or any(
+        cache_breakpoints(messages=body.get("messages"), tools=body.get("tools"), system=body.get("system")),
+    )
 
 
 def _is_markable_block(block: object) -> bool:

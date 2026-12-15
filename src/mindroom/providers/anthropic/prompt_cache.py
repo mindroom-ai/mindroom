@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from mindroom.llm.errors import WarmCacheUnavailableError
 from mindroom.model_defaults import ANTHROPIC_OPENROUTER_BASE_URL
 from mindroom.providers.anthropic.repairs import (
     BEDROCK_MAX_INLINE_MEDIA_BYTES,
@@ -24,6 +25,7 @@ from mindroom.providers.anthropic.stored_turns import replayed_blocks
 from mindroom.providers.cache_ladder import (
     MAX_CACHE_MARKERS,
     MESSAGE_RUNG_COUNT,
+    cache_breakpoints,
     has_cache_marker,
     mark_last_tool,
     mark_message_cache_rungs,
@@ -35,11 +37,13 @@ from mindroom.providers.claude_wire_blocks import (
     TOOL_SEARCH_TOOL_TYPE,
     as_dict,
 )
+from mindroom.providers.extra_kwargs import sdk_request_body
 from mindroom.providers.model_families import parse_claude_model
 from mindroom.providers.tool_policy import disable_tool_selection
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from typing import Literal
 
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ToolChoice
@@ -85,12 +89,11 @@ def claude_loaded_tool_names(messages: Sequence[Message]) -> frozenset[str]:
     return frozenset(names)
 
 
-def _count_cache_markers(body: dict[str, Any]) -> int:
-    """Count the ``cache_control`` markers the body already carries."""
-    count = sum(1 for block in body.get("system") or [] if has_cache_marker(block))
-    count += sum(1 for tool in body.get("tools") or [] if has_cache_marker(tool))
-    count += sum(1 for message in body["messages"] for block in message["content"] if has_cache_marker(block))
-    return count
+def _count_cache_markers(wire: dict[str, Any]) -> int:
+    """Count explicit breakpoints in the effective SDK body."""
+    return sum(
+        1 for _ in cache_breakpoints(messages=wire.get("messages"), tools=wire.get("tools"), system=wire.get("system"))
+    )
 
 
 def _with_prompt_cache_ladder(
@@ -98,9 +101,9 @@ def _with_prompt_cache_ladder(
     cache_control: dict[str, str],
     *,
     max_markers: int,
+    marker_budget: int,
 ) -> dict[str, Any]:
-    """Add the message rungs, then the tools marker, within the API's marker budget."""
-    marker_budget = max_markers - _count_cache_markers(body)
+    """Add the message rungs, then the tools marker, within the API's remaining marker budget."""
     if marker_budget <= 0:
         return body
     prepared = dict(body)
@@ -109,32 +112,14 @@ def _with_prompt_cache_ladder(
         cache_control,
         min(MESSAGE_RUNG_COUNT, marker_budget),
     )
-    if _count_cache_markers(prepared) < max_markers:
-        marked_tools, tools_marked = mark_last_tool(prepared.get("tools"), cache_control)
-        if tools_marked:
-            prepared["tools"] = marked_tools
+    tools = body.get("tools") if "tools" not in (body.get("extra_body") or {}) else None
+    marked_tools, tools_marked = mark_last_tool(tools, cache_control)
+    if tools_marked and (
+        marker_budget > MESSAGE_RUNG_COUNT
+        or _count_cache_markers(sdk_request_body(prepared, ("extra_body",))) < max_markers
+    ):
+        prepared["tools"] = marked_tools
     return prepared
-
-
-def _with_system_prompt(
-    body: dict[str, Any],
-    system: Sequence[str],
-    cache_control: dict[str, str] | None,
-) -> dict[str, Any]:
-    """Send each of the conversation's system texts as its own block, the first marked when the model caches its prompt.
-
-    The first system text is the stable prefix (``agent_loop.prompt``), so the turn's context that follows can change
-    without invalidating it. Without system text, a ``system`` the raw request overrides set goes as authored.
-    """
-    if not system:
-        return body
-    marker = {} if cache_control is None else {"cache_control": dict(cache_control)}
-    return {
-        **body,
-        "system": [
-            {"text": text, "type": "text", **(marker if index == 0 else {})} for index, text in enumerate(system)
-        ],
-    }
 
 
 def _with_deferred_tool_search(body: dict[str, Any], deferred_tool_names: frozenset[str]) -> dict[str, Any]:
@@ -175,6 +160,8 @@ def prepare_request_body(
     cache_system_prompt: bool,
     endpoint: str | None = None,
     automatic_breakpoint: bool = False,
+    prompt_cache_ttl: Literal["1h", "5m"] | None = None,
+    prewarm: bool = False,
 ) -> dict[str, Any]:
     """Return the request body as it goes on the wire.
 
@@ -200,12 +187,35 @@ def prepare_request_body(
         disabled_choice={"type": "none"},
         tool_fields=("tools", "mcp_servers"),
     )
-    cache_control = prompt_cache_control(extended_cache_time=extended_cache_time) if cache_system_prompt else None
-    prepared = _with_system_prompt(prepared, system, cache_control)
-    if cache_control is not None:
-        prepared = _with_prompt_cache_ladder(
-            prepared,
-            cache_control,
-            max_markers=MAX_CACHE_MARKERS - int(automatic_breakpoint),
-        )
-    return prepared
+    system_blocks = [{"text": text, "type": "text"} for text in system]
+    if system_blocks:
+        prepared = {**prepared, "system": system_blocks}
+    if not (cache_system_prompt or prewarm):
+        return prepared
+
+    wire = sdk_request_body(prepared, ("extra_body",))
+    marker_count = _count_cache_markers(wire)
+    messages = wire.get("messages")
+    # Raw message-level controls are not counted as breakpoints, but are not safe for a paid replay either.
+    if prewarm and (
+        marker_count
+        or has_cache_marker(wire)
+        or (isinstance(messages, (list, tuple)) and any(has_cache_marker(message) for message in messages))
+    ):
+        reason = "authored_cache_markers"
+        raise WarmCacheUnavailableError(reason)
+    if not cache_system_prompt:
+        return prepared
+    max_markers = MAX_CACHE_MARKERS - int(automatic_breakpoint)
+    marker_budget = max_markers - marker_count
+    if marker_budget <= 0:
+        return prepared
+    # A requested 5m marker must not precede a surviving authored 1h marker.
+    if prompt_cache_ttl is not None and not automatic_breakpoint and not marker_count:
+        extended_cache_time = prompt_cache_ttl == "1h"
+    cache_control = prompt_cache_control(extended_cache_time=extended_cache_time)
+    if system_blocks and "system" not in (prepared.get("extra_body") or {}):
+        first, *rest = system_blocks  # Mark the stable prompt separately from the turn context.
+        prepared = {**prepared, "system": [{**first, "cache_control": dict(cache_control)}, *rest]}
+        marker_budget -= 1
+    return _with_prompt_cache_ladder(prepared, cache_control, max_markers=max_markers, marker_budget=marker_budget)

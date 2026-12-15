@@ -28,6 +28,7 @@ from tests.runtime_fixture_helpers import (
     runtime_paths_for,
     test_runtime_paths,
 )
+from tests.scheduling_helpers import serve_empty_schedule_slots, serve_full_room_state
 
 if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
@@ -54,6 +55,9 @@ def _test_room(config: Config, *agent_names: str) -> nio.MatrixRoom:
 
 
 def _allow_schedule_state_persistence(client: AsyncMock, room_id: str) -> None:
+    client.user_id = "@bot:localhost"
+    serve_full_room_state(client, room_id)
+    serve_empty_schedule_slots(client)
     client.room_put_state = AsyncMock(return_value=nio.RoomPutStateResponse("$scheduled-state", room_id))
 
 

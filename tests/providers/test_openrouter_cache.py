@@ -241,6 +241,20 @@ async def test_an_authored_tool_marker_turns_the_automatic_markers_off(
 
 
 @pytest.mark.asyncio
+async def test_a_schema_property_named_cache_control_does_not_disable_the_ladder(tmp_path: Path) -> None:
+    """The tool schema and cache marker are independent fields of the actual Chat request."""
+    properties = {"cache_control": {"type": "string"}}
+    tool = replace(_TOOLS[0], parameters={"type": "object", "properties": properties})
+
+    body, _ = await _send(tmp_path, _conversation(), tools=[tool])
+
+    assert body["tools"][0]["function"]["parameters"]["properties"] == properties
+    assert body["tools"][0]["cache_control"] == _ONE_HOUR
+    assert body["messages"][0]["content"][0]["cache_control"] == _ONE_HOUR
+    assert body["messages"][-1]["content"][0]["cache_control"] == _ONE_HOUR
+
+
+@pytest.mark.asyncio
 async def test_requests_send_markers_and_a_request_can_opt_out(tmp_path: Path) -> None:
     """Requests get the ladder, and a request without prompt caching sends none."""
     marked, _ = await _send(tmp_path, _conversation(), tools=_TOOLS)

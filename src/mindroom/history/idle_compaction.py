@@ -9,8 +9,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from mindroom.background_tasks import run_blocking_until_complete
-from mindroom.history.compaction import compact_scope_history, scope_usage_recorder
+from mindroom.history.compaction import compact_scope_history
 from mindroom.history.native_checkpoint import (
     compact_native_scope,
     native_prefix_overhead,
@@ -18,12 +17,11 @@ from mindroom.history.native_checkpoint import (
 )
 from mindroom.history.replay import estimate_prompt_visible_history_tokens, estimate_summary_tokens, scope_visible_runs
 from mindroom.history.runtime import history_budget_for_runs, scope_fork_from_warm_frame
-from mindroom.history.session_context import load_scope_session, scope_session_storage_identity
-from mindroom.history.storage import read_scope_state, set_pending_idle_compaction
+from mindroom.history.storage import read_scope_state, record_summary_usage, set_pending_idle_compaction
 from mindroom.history.summarizer import Summarizer, SummaryModel
 from mindroom.history.tool_pruning import tier1_min_headroom
 from mindroom.history.types import PendingIdleCompaction, owner_scope
-from mindroom.history.warm_frames import has_fork_frame, warm_activity_window, warm_frame_key
+from mindroom.history.warm_frames import warm_activity_window, warm_frame_key
 from mindroom.llm.prompt_cache import prompt_activity_window
 from mindroom.llm.provider import answering_identity
 from mindroom.llm.runs import RunStatus
@@ -40,13 +38,11 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.config.models import IdleCompactionConfig, ModelConfig
-    from mindroom.constants import RuntimePaths
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.history.summary_fork import SummaryFork
     from mindroom.history.types import (
         CompactionOutcome,
         HistoryPreparationInputs,
-        HistoryScope,
         ResolvedHistoryExecutionPlan,
     )
     from mindroom.history.warm_frames import WarmFrameKey
@@ -57,16 +53,13 @@ if TYPE_CHECKING:
     from mindroom.llm.usage import MessageMetrics, ProviderCall
     from mindroom.session_storage.store import ConversationStore
     from mindroom.session_storage.types import ConversationSession
-    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = [
     "IDLE_PROVIDER_MAX_TIMEOUT_SECONDS",
     "compact_idle_scope",
     "fast_below_idle_threshold",
     "idle_session_blocked",
-    "latest_idle_anchor",
-    "load_framed_idle_session",
-    "reload_anchored_idle_session",
+    "latest_idle_answer",
     "resolve_idle_compaction_threshold",
     "resolve_idle_prompt_cache_policy",
 ]
@@ -106,11 +99,11 @@ def resolve_idle_prompt_cache_policy(config: Config, model_name: str) -> PromptC
     return configured_prompt_cache_policy(model_config) if model_config is not None else None
 
 
-def latest_idle_anchor(visible_runs: Sequence[AnyRunRecord]) -> tuple[AnyRunRecord, Message] | None:
-    """Find the newest assistant answer and its owning run, not a replayed copy."""
+def latest_idle_answer(visible_runs: Sequence[AnyRunRecord]) -> tuple[str, str | None, Message] | None:
+    """Return the newest stored assistant answer with its run ID and owning user."""
     return next(
         (
-            (run, message)
+            (run.run_id, run.user_id, message)
             for run in reversed(visible_runs)
             for message in reversed(run.messages)
             if message.role == "assistant" and not message.from_history
@@ -119,53 +112,19 @@ def latest_idle_anchor(visible_runs: Sequence[AnyRunRecord]) -> tuple[AnyRunReco
     )
 
 
-def load_framed_idle_session(
-    scope: HistoryScope,
-    session_id: str,
-    runtime_paths: RuntimePaths,
-    config: Config,
-    identity: ToolExecutionIdentity,
-) -> ScopeSessionContext | None:
-    """Open history only when the exact store and scope still have an in-memory replay frame."""
-    storage = scope_session_storage_identity(
-        scope=scope,
-        config=config,
-        runtime_paths=runtime_paths,
-        execution_identity=identity,
-    )
-    if storage is None or not has_fork_frame(warm_frame_key(storage, scope, session_id)):
-        return None
-    return load_scope_session(scope, session_id, runtime_paths, config, identity)
-
-
-async def reload_anchored_idle_session(
-    context: ScopeSessionContext,
-    anchor_ids: tuple[str, str],
-) -> tuple[ScopeSessionContext, list[AnyRunRecord], AnyRunRecord] | None:
-    """Reload under the conversation lock; a different anchor must never spend for the old requester."""
-    session = await run_blocking_until_complete(context.storage.load_session, context.session_id)
-    if session is None or idle_session_blocked(session):
-        return None
-    runs = scope_visible_runs(session)
-    latest = latest_idle_anchor(runs)
-    if latest is None or (latest[0].run_id, latest[1].id) != anchor_ids:
-        return None
-    return replace(context, session=session), runs, latest[0]
-
-
 def _idle_timing(
     updated_at: float,
-    visible_runs: Sequence[AnyRunRecord],
+    answer: Message,
     now: float,
     key: WarmFrameKey,
     model: ModelProvider,
 ) -> tuple[float | None, float | None]:
-    if (anchor := latest_idle_anchor(visible_runs)) is None or (activity := prompt_activity_window(anchor[1])) is None:
+    if (activity := prompt_activity_window(answer)) is None:
         return None, None
     cache_start, _ = (
         warm_activity_window(
             key,
-            anchor[1],
+            answer,
             credential_version=model.capabilities.prompt_cache_credential_version,
         )
         or activity
@@ -329,11 +288,15 @@ async def compact_idle_scope(  # noqa: C901 - share completion for native checkp
 ) -> CompactionOutcome | None:
     """Compact one eligible snapshot through the warm conversation model, never an XML summary provider."""
     storage, session, plan = context.storage, context.session, inputs.execution_plan
-    if session is None or idle_session_blocked(session) or not (runs := scope_visible_runs(session)):
+    if session is None or idle_session_blocked(session):
         return None
+    runs = scope_visible_runs(session)
+    if (anchor := latest_idle_answer(runs)) is None:
+        return None
+    _, requester_id, answer = anchor
     started_wall, started_mono = clock(), time.monotonic()
     key = warm_frame_key(storage.identity_key, context.scope, context.session_id)
-    timing = _idle_timing(session.updated_at, runs, started_wall, key, model)
+    timing = _idle_timing(session.updated_at, answer, started_wall, key, model)
     idle_elapsed_s, cache_age_s = timing
     fork = await scope_fork_from_warm_frame(context, inputs, model=model, config=config, runs=runs, fork_only=True)
     if fork is None:
@@ -352,7 +315,6 @@ async def compact_idle_scope(  # noqa: C901 - share completion for native checkp
         return None
     before, cap, request_tokens, static_tokens, history_budget = budget
     fork = _observe_idle_dispatch(fork, before_request, on_dispatch)
-    record_usage = scope_usage_recorder(storage, session.session_id)
     last_usage: MessageMetrics | None = None
 
     async def on_usage(
@@ -365,7 +327,14 @@ async def compact_idle_scope(  # noqa: C901 - share completion for native checkp
         nonlocal last_usage
         if usage.reported:
             last_usage = usage
-        await record_usage(identity, usage, provider_calls=provider_calls)
+        await record_summary_usage(
+            identity,
+            usage,
+            storage=storage,
+            session_id=session.session_id,
+            requester_id=requester_id,
+            provider_calls=provider_calls,
+        )
 
     async def persist_pending_marker(outcome: CompactionOutcome) -> CompactionOutcome:
         checkpoint = outcome.native_checkpoint_anchor

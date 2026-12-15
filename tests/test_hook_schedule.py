@@ -67,14 +67,21 @@ def _schedule_hooks(*callbacks: object) -> HookRegistryState:
 
 @pytest.mark.asyncio
 async def test_schedule_hook_rewrites_message_text(tmp_path: Path) -> None:
-    """schedule:fired hooks should be able to rewrite the synthetic message body."""
+    """schedule:fired hooks can rewrite the synthetic message without changing the workflow."""
+    workflow = _workflow("Prepare for meeting")
+    observed_messages: list[str] = []
 
     @hook(EVENT_SCHEDULE_FIRED)
     async def rewrite(ctx: ScheduleFiredContext) -> None:
+        ctx.workflow.message = "Changed by hook"
         ctx.message_text = f"{ctx.message_text} with agenda"
 
+    @hook(EVENT_SCHEDULE_FIRED)
+    async def observe(ctx: ScheduleFiredContext) -> None:
+        observed_messages.append(ctx.workflow.message)
+
     config = _config(tmp_path)
-    hook_registry_state = _schedule_hooks(rewrite)
+    hook_registry_state = _schedule_hooks(rewrite, observe)
     conversation_reader = _conversation_reader(latest_thread_event_id="$latest")
 
     with patch(
@@ -83,7 +90,7 @@ async def test_schedule_hook_rewrites_message_text(tmp_path: Path) -> None:
     ) as mock_send:
         await execute_scheduled_workflow(
             AsyncMock(),
-            _workflow("Prepare for meeting"),
+            workflow,
             config,
             runtime_paths_for(config),
             conversation_reader,
@@ -92,6 +99,8 @@ async def test_schedule_hook_rewrites_message_text(tmp_path: Path) -> None:
 
     content = mock_send.await_args.args[2]
     assert "Prepare for meeting with agenda" in content["body"]
+    assert workflow.message == "Prepare for meeting"
+    assert observed_messages == ["Prepare for meeting"]
 
 
 @pytest.mark.asyncio

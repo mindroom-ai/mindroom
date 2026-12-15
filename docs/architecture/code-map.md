@@ -427,6 +427,8 @@ Matrix sync callback
 | `oauth/atlassian_sites.py` | Atlassian Cloud site discovery, destination selection, and OAuth access checks |
 | `tool_system/atlassian_connections.py` | Additional Atlassian Cloud connection providers and prefixed tool registration |
 | `scheduling/tasks.py` | Cron and natural-language task scheduling |
+| `scheduling/slots.py` | Generation-qualified schedule IDs and their physical Matrix room-state addresses |
+| `scheduling/history.py` | Retained Matrix schedule settlements for the opt-in dashboard history list |
 | `scheduling/runtime.py` | The one owner of scheduled-task runners and of when each runner may use its task's owner bot |
 | `scheduling/recurring_schedule.py` | Durable checkpoints for recurring task timers and their pending Matrix trigger |
 | `scheduling/ownership.py` | Which agent or team takes over a stored scheduled task the router owned, read from the room's full state |
@@ -516,7 +518,7 @@ Matrix sync callback
 | `history/tool_output_lookup.py` | Binds retrieval of visible pruned inline results to the run's stored conversation and scope |
 | `history/idle_keep_warm.py` | Keeps large, proven warm cache prefixes alive on eligible idle threads without writing conversation history |
 | `history/idle_policy.py` | Pure choice of when to compact, refresh, or stop against the quiet clock and the cache clock |
-| `history/warm_frames.py` | Bounded manual-compaction frames and completed-answer refresh evidence |
+| `history/warm_frames.py` | Bounded replay frames for manual and idle compaction, and completed-answer refresh evidence, keyed by store, scope, and session |
 | `history/warm_replay.py` | Rebuilds and verifies exact live cache replay, prepares warm fork requests, and pins the cached reply at send time |
 | `history/summary_fork.py` | Cache-warm fork compaction eligibility, prompt construction, and fold-basis verification |
 | `history/summary_message.py` | The compaction summary as a user message: its text, its scope or run-local marker, and the marker that replays the scope's summary after a mid-turn compacted prompt |

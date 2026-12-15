@@ -8,7 +8,6 @@ import gc
 import hashlib
 import json
 import runpy
-import socket
 import sqlite3
 import sys
 import time
@@ -30,7 +29,8 @@ from pydantic import TypeAdapter
 from structlog.testing import capture_logs
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
-from mindroom.api.script_gateway import bind_script_tool_broker, serve_script_gateway_listener
+from mindroom.api.listener import serve_listener
+from mindroom.api.script_gateway import bind_script_tool_broker
 from mindroom.api.script_gateway import router as script_gateway_router
 from mindroom.approval.tool_approval import BackgroundScriptToolOrigin, ToolApprovalDecision
 from mindroom.config.main import Config
@@ -340,17 +340,12 @@ async def _live_harness(
     script_store, resolver = ScriptRunStore(ctx.runtime_paths), _SimpleResolver(ctx)
     broker = ScriptToolBroker(store=script_store, runtime_resolver=resolver)
     broker.open_call_admission()
-    port = None
-    if runtime == "worker":
-        with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as probe:
-            probe.bind(("127.0.0.1", 0))
-            port = int(probe.getsockname()[1])
     manager = ScriptRunManager(
         store=script_store,
         broker=broker,
         worker_client=ScriptWorkerClient(),
         worker_backend=None,
-        gateway_url=None if port is None else f"http://127.0.0.1:{port}/api/script-gateway",
+        gateway_url="",
     )
     trig_store = ReactiveTriggerStore(ctx.runtime_paths)
     runner = build_script_check_tick_runner(
@@ -380,17 +375,12 @@ async def _live_harness(
         runner=runner,
         service=service,
     )
-    if port is None:
+    if runtime == "monty":
         try:
             yield harness
         finally:
             await service.stop()
         return
-    listener_paths = resolve_primary_runtime_paths(
-        config_path=ctx.runtime_paths.config_path,
-        storage_path=ctx.runtime_paths.storage_root,
-        process_env={**ctx.runtime_paths.process_env, "MINDROOM_SCRIPT_GATEWAY_PORT": str(port)},
-    )
     supervisor = _ShellSupervisorManager()
     socket_path = supervisor.ensure()
     try:
@@ -398,14 +388,19 @@ async def _live_harness(
             patch("mindroom.script_runs.manager.ensure_shell_supervisor", return_value=socket_path),
             patch("mindroom.script_runs.manager.background_script_supervision_supported", return_value=True),
         ):
-            async with serve_script_gateway_listener(
-                listener_paths,
+            app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
+            app.include_router(script_gateway_router)
+            bind_script_tool_broker(app, broker)
+            async with serve_listener(
+                app,
+                name="script_gateway_listener",
                 host="127.0.0.1",
-                broker=broker,
+                port=0,
                 log_level="WARNING",
-                agent_cli_registry=None,
-                workflow_engine=None,
-            ):
+                ws="none",
+                access_log=True,
+            ) as port:
+                manager.gateway_url = f"http://127.0.0.1:{port}/api/script-gateway"
                 yield harness
     finally:
         await service.stop()

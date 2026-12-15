@@ -667,16 +667,6 @@ class ClaudeProvider:
         body: dict[str, Any] = {"model": self.identity.id, "messages": conversation.messages, **params}
         if tools:
             body["tools"] = tools
-        cache_system_prompt = settings.cache_system_prompt and overrides.prompt_cache
-        ttl_override = overrides.prompt_cache_ttl if cache_system_prompt else None
-        if (request.prewarm or ttl_override is not None) and contains_cache_marker(
-            sdk_request_body(body, _SDK_OPTION_KEYS),
-        ):
-            if request.prewarm:
-                reason = "authored_cache_markers"
-                raise WarmCacheUnavailableError(reason)
-            # Keep the configured ladder so a generated 5m marker cannot precede an authored 1h marker.
-            ttl_override = None
         body = prepare_request_body(
             body,
             system=conversation.system,
@@ -684,9 +674,11 @@ class ClaudeProvider:
             endpoint=self.identity.endpoint,
             deferred_tool_names=request.deferred_tools.names,
             tool_choice=request.tool_choice,
-            extended_cache_time=(ttl_override or settings.effective_cache_ttl()) == "1h",
-            cache_system_prompt=cache_system_prompt,
+            extended_cache_time=settings.effective_cache_ttl() == "1h",
+            cache_system_prompt=settings.cache_system_prompt and overrides.prompt_cache,
             automatic_breakpoint=settings.effective_cache_control() is not None,
+            prompt_cache_ttl=overrides.prompt_cache_ttl,
+            prewarm=request.prewarm,
         )
         if overrides.plain_text:
             _drop_output_format(body)

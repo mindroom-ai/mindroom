@@ -1676,7 +1676,7 @@ depends_on = ["mindroom.providers.extra_kwargs", "mindroom.providers.wire_option
 
 [[modules]]
 path = "mindroom.providers.openai.openrouter_cache"
-depends_on = ["mindroom.providers.cache_ladder", "mindroom.providers.names"]
+depends_on = ["mindroom.providers.cache_ladder", "mindroom.providers.names", "mindroom.providers.wire_options"]
 
 [[modules]]
 path = "mindroom.providers.identity"
@@ -4797,6 +4797,7 @@ expose = ["WorkflowPeerTools"]
 [[modules]]
 path = "mindroom.api.schedules"
 depends_on = [
+    "mindroom.scheduling.history",
     "mindroom.api.config_lifecycle",
     "mindroom.matrix.client_room_admin",
     "mindroom.matrix.state",
@@ -5655,8 +5656,6 @@ visibility = ["mindroom.orchestration.idle_compaction_runtime"]
 [[modules]]
 path = "mindroom.history.idle_compaction"
 depends_on = [
-    "mindroom.background_tasks",
-    "mindroom.history.session_context",
     "mindroom.history.native_checkpoint",
     "mindroom.run_metadata_keys",
     "mindroom.history.compaction",
@@ -5868,6 +5867,8 @@ visibility = [
 [[modules]]
 path = "mindroom.providers.anthropic.prompt_cache"
 depends_on = [
+    "mindroom.llm",
+    "mindroom.providers.extra_kwargs",
     "mindroom.providers.model_families",
     "mindroom.providers.anthropic.repairs",
     "mindroom.providers.anthropic.stored_turns",
@@ -6044,6 +6045,7 @@ depends_on = [
     "mindroom.history.summarizer",
     "mindroom.history.summary_call",
     "mindroom.history.summary_fork",
+    "mindroom.history.warm_frames",
     "mindroom.history.types",
     "mindroom.failure_text",
     "mindroom.background_tasks",
@@ -6267,11 +6269,14 @@ depends_on = [
     "mindroom.session_ids",
     "mindroom.ai_policy",
     "mindroom.background_tasks",
+    "mindroom.budgets.monitor",
     "mindroom.history.compaction",
     "mindroom.history.idle_compaction",
     "mindroom.history.policy",
     "mindroom.history.replay",
+    "mindroom.history.session_context",
     "mindroom.history.storage",
+    "mindroom.history.warm_frames",
     "mindroom.history.types",
     "mindroom.llm",
     "mindroom.logging_config",
@@ -6280,7 +6285,7 @@ depends_on = [
     "mindroom.thread_tags",
     "mindroom.tool_system.runtime_context",
     "mindroom.turn_model",
-    "mindroom.history.summary_call", "mindroom.providers.identity", "mindroom.history.idle_policy", "mindroom.history.warm_frames",
+    "mindroom.history.summary_call", "mindroom.providers.identity", "mindroom.history.idle_policy",
 ]
 visibility = ["mindroom.orchestrator"]
 
@@ -8785,6 +8790,7 @@ depends_on = [
     "mindroom.tool_system.events",
 ]
 visibility = [
+    "mindroom.scheduling.tasks",
     "mindroom.custom_tools.poll_snapshot",
     "mindroom.response_payload_preparation",
     "mindroom.api.openai_request_parsing",
@@ -8872,6 +8878,7 @@ depends_on = [
     "mindroom.matrix_identifiers",
 ]
 visibility = [
+    "mindroom.scheduling.history",
     "mindroom.custom_tools.matrix_api",
     "mindroom.matrix.room_history_reads",
     "mindroom.matrix.room_thread_reads",
@@ -10115,8 +10122,24 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.scheduling.slots"
+depends_on = ["mindroom.matrix_content_keys"]
+
+[[modules]]
+path = "mindroom.scheduling.history"
+depends_on = [
+    "mindroom.matrix.room_thread_pages",
+    "mindroom.matrix_content_keys",
+    "mindroom.scheduling.errors",
+    "mindroom.scheduling.slots",
+    "mindroom.scheduling.tasks",
+]
+
+[[modules]]
 path = "mindroom.scheduling.tasks"
 depends_on = [
+    "mindroom.scheduling.slots",
+    "mindroom.matrix.client_visible_messages",
     "mindroom.config.models",
     "mindroom.matrix_content_keys",
     "mindroom.entity_resolution",
@@ -10139,6 +10162,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.scheduling.runtime"
 depends_on = [
+    "mindroom.scheduling.slots",
     "mindroom.approval.manager",
     "mindroom.matrix_content_keys",
     "mindroom.entity_resolution",
@@ -14502,7 +14526,7 @@ depends_on = [
 ]
 visibility = [
     "mindroom.headless",
-    "mindroom.history.idle_compaction",
+    "mindroom.orchestration.idle_compaction_runtime",
     "mindroom.approval.continuation_runner",
     "mindroom.response_runner",
     "mindroom.ai",
@@ -17779,6 +17803,7 @@ depends_on = [
     "mindroom.history.storage",
     "mindroom.history.summarizer",
     "mindroom.history.summary_fork",
+    "mindroom.history.warm_frames",
     "mindroom.history.summary_message",
     "mindroom.history.types",
     "mindroom.llm",

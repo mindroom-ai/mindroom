@@ -676,25 +676,21 @@ async def test_a_route_that_may_reach_another_endpoint_or_model_is_sent_the_curr
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("authored", [None, "message", "tool-schema"])
-async def test_a_request_whose_own_content_turns_the_hour_cache_off_is_sent_the_current_prompt(
+@pytest.mark.parametrize("location", [None, "message", "schema"])
+async def test_only_a_wire_breakpoint_disables_the_hour_hold(
     tmp_path: Path,
-    authored: str | None,
+    location: str | None,
 ) -> None:
-    """A wire marker in a message disables the hold; a schema property named ``cache_control`` does not."""
+    """Only an authored wire marker bypasses the hold; a tool schema property still sends a cached update."""
     wire = Wire(_answer())
     extra = {"api_key": "test-key", "cache_system_prompt": True, "extended_cache_time": True}
     model = pipeline_provider(
         openai_family_adapter({"provider": "openrouter", "id": _OPUS, "extra_kwargs": extra}, tmp_path, wire.respond),
     )
     expired = {"type": "text", "text": "First question", "cache_control": {"type": "ephemeral", "ttl": "5m"}}
-    question = Message(role="user", content=[expired] if authored == "message" else "First question")
+    question = Message(role="user", content=[expired] if location == "message" else "First question")
     schema = {"type": "object", "properties": {"cache_control": {"type": "string"}}}
-    tools = (
-        (ToolSpec(name="lookup", description=None, parameters=schema, strict=None),)
-        if authored == "tool-schema"
-        else ()
-    )
+    tools = (ToolSpec(name="lookup", description=None, parameters=schema, strict=None),) if location == "schema" else ()
     hold = prompt_hold.prompt_hold_path(tmp_path / "sessions" / "agent.db", "session-1")
 
     def request(rules: str, *messages: Message) -> ModelRequest:
@@ -705,8 +701,11 @@ async def test_a_request_whose_own_content_turns_the_hour_cache_off_is_sent_the_
     later = (question, Message(role="assistant", content="ok"), Message(role="user", content="Second question"))
     await complete(model, request(_VIOLET, *later))
     edited = wire.body()
-    if authored != "message":
-        assert len(_updates(edited)) == 1
+    if location != "message":
+        ((_, update),) = _updates(edited)
+        assert _VIOLET in update
+        assert _AMBER in json.dumps(edited["messages"][0])
+        assert edited["messages"][0]["content"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
         assert hold.exists()
         return
     assert _HEADER not in json.dumps(edited)
