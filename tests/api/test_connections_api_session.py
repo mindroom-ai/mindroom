@@ -233,7 +233,11 @@ def _completion(browser: Response, start: dict[str, str]) -> dict[str, str]:
     assert browser.headers["referrer-policy"] == "no-referrer"
     assert "postMessage" not in browser.text
     assert "BroadcastChannel" not in browser.text
-    match = re.search(r'id="oauth-receipt"[^>]*value="([A-Za-z0-9_-]+)"', browser.text)
+    assert '<label for="oauth-receipt">Return code</label>' in browser.text
+    match = re.search(
+        r'<textarea id="oauth-receipt" readonly rows="2"[^>]*>([A-Za-z0-9_-]{43})</textarea>',
+        browser.text,
+    )
     assert match is not None
     return {key: start[key] for key in ("provider", "flow_id", "completion_secret")} | {"receipt": match[1]}
 

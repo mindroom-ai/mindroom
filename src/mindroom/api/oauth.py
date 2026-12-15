@@ -820,7 +820,14 @@ _OAUTH_PAGE_STYLE = """
         cursor: pointer;
       }
       button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-      #oauth-receipt { box-sizing: border-box; max-width: 100%; padding: 0.35rem; }
+      #oauth-receipt {
+        box-sizing: border-box;
+        width: 100%;
+        padding: 0.35rem;
+        font: 0.875rem/1.45 ui-monospace, monospace;
+        word-break: break-all;
+        resize: vertical;
+      }
       @media (prefers-color-scheme: dark) {
         body { background: #14171a; color: #e8eaed; }
         main { border-color: #333a42; background: #1e2227; box-shadow: none; }
@@ -844,7 +851,8 @@ def _oauth_browser_page(
     if receipt is not None:
         return_code = f"""
       <p><label for="oauth-receipt">Return code</label><br>
-      <input id="oauth-receipt" readonly value="{escape(receipt)}" size="30" spellcheck="false" autocomplete="off"></p>
+      <textarea id="oauth-receipt" readonly rows="2" wrap="soft"
+        spellcheck="false" autocomplete="off">{escape(receipt)}</textarea></p>
       <button type="button" id="copy-code">Copy code</button>"""
         headers = {
             **headers,
