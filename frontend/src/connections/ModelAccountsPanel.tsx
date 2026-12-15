@@ -26,7 +26,15 @@ type UpdateAccount = (
   update: (account: Account) => Account | null,
 ) => void;
 
-function DeviceCode({ challenge }: { challenge: ModelAccountChallenge }) {
+function DeviceCode({
+  challenge,
+  onCancel,
+  disabled,
+}: {
+  challenge: ModelAccountChallenge;
+  onCancel: () => void;
+  disabled: boolean;
+}) {
   const [feedback, setFeedback] = useState("");
   const copy = async () => {
     try {
@@ -37,22 +45,47 @@ function DeviceCode({ challenge }: { challenge: ModelAccountChallenge }) {
     }
   };
   return (
-    <div className="flex flex-wrap items-center gap-2 border-t pt-3">
-      <code className="select-all rounded-md bg-muted/60 px-3 py-2 font-mono text-xl font-semibold">
-        {challenge.user_code}
-      </code>
-      <Button variant="outline" size="sm" onClick={() => void copy()}>
-        <Copy className="mr-2 size-4" aria-hidden="true" /> Copy code
-      </Button>
-      <Button asChild variant="outline" size="sm">
+    <div className="space-y-2 border-t pt-3">
+      <p className="text-sm text-muted-foreground">
+        Copy the code, then enter it on the OpenAI sign-in page.
+      </p>
+      <div className="flex flex-wrap items-center gap-2 rounded-xl border bg-muted/50 py-1 ps-3 pe-1">
+        <code
+          dir="ltr"
+          className="min-w-0 flex-[1_1_6rem] select-all font-mono text-lg font-semibold wrap-anywhere"
+        >
+          {challenge.user_code}
+        </code>
+        <Button
+          variant="outline"
+          className="h-auto min-h-11 max-w-full gap-2 whitespace-normal"
+          onClick={() => void copy()}
+        >
+          <Copy className="size-4 shrink-0" aria-hidden="true" /> Copy code
+        </Button>
+      </div>
+      <Button
+        asChild
+        className="h-auto min-h-11 w-full gap-2 rounded-xl bg-primary px-3 whitespace-normal text-primary-foreground hover:bg-primary/90"
+      >
         <ConnectionsExternalLink url={challenge.verification_url}>
           Open OpenAI sign-in{" "}
-          <ExternalLink className="ml-2 size-4" aria-hidden="true" />
+          <ExternalLink className="size-4 shrink-0" aria-hidden="true" />
         </ConnectionsExternalLink>
       </Button>
-      <p role="status" className="w-full text-sm text-muted-foreground">
-        Waiting for sign-in… {feedback}
-      </p>
+      <div className="flex flex-wrap items-center justify-between gap-x-2">
+        <p role="status" className="text-sm text-muted-foreground">
+          Waiting for sign-in… {feedback}
+        </p>
+        <Button
+          variant="ghost"
+          className="min-h-11"
+          disabled={disabled}
+          onClick={onCancel}
+        >
+          Cancel
+        </Button>
+      </div>
     </div>
   );
 }
@@ -133,6 +166,7 @@ export function ModelAccountsPanel({
     setUsage(null);
   }, []);
 
+  // This read scans retained session reports, so only fetch them on demand.
   async function showUsage() {
     usageRequest.current?.abort();
     const controller = new AbortController();
@@ -176,34 +210,39 @@ export function ModelAccountsPanel({
           : "No personal model accounts are available on this server."}
       </p>
     ) : null;
+  const showUsageButton = canShowUsage && (embedded || !Array.isArray(usage));
   return (
     <section
       id={sectionId}
-      className="space-y-4"
-      aria-labelledby={`${sectionId}-heading`}
+      className="@container min-w-0 space-y-4"
+      aria-labelledby={embedded ? undefined : `${sectionId}-heading`}
     >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2
-          id={`${sectionId}-heading`}
-          className="text-lg font-semibold tracking-tight"
-        >
-          {shared ? "Shared Model Connections" : "Model accounts"}
-        </h2>
-        {canShowUsage && (embedded || !Array.isArray(usage)) && (
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={usage === "loading"}
-            onClick={() => void showUsage()}
-          >
-            {usage === "loading"
-              ? "Loading usage…"
-              : Array.isArray(usage)
-                ? "Refresh usage"
-                : "Show usage"}
-          </Button>
-        )}
-      </div>
+      {(!embedded || showUsageButton) && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          {!embedded && (
+            <h2
+              id={`${sectionId}-heading`}
+              className="text-lg font-semibold tracking-tight"
+            >
+              {shared ? "Shared Model Connections" : "Model accounts"}
+            </h2>
+          )}
+          {showUsageButton && (
+            <Button
+              variant="outline"
+              className="ms-auto min-h-11"
+              disabled={usage === "loading"}
+              onClick={() => void showUsage()}
+            >
+              {usage === "loading"
+                ? "Loading usage…"
+                : Array.isArray(usage)
+                  ? "Refresh usage"
+                  : "Show usage"}
+            </Button>
+          )}
+        </div>
+      )}
       {canShowUsage && usage === "error" && (
         <p role="alert" className="text-sm text-muted-foreground">
           Could not load usage.
@@ -220,26 +259,34 @@ export function ModelAccountsPanel({
           </AlertDescription>
         </Alert>
       )}
-      {accounts.map((account) => (
-        <ModelAccountRow
-          key={account.connection ?? "default"}
-          account={account}
-          named={named}
-          path={path}
-          shared={shared}
-          send={send}
-          usage={
-            account.models.length > 0 && Array.isArray(usage)
-              ? usage.find(
-                  (reading) =>
-                    reading.connection === (account.connection ?? null),
-                )
-              : undefined
-          }
-          updateAccount={updateAccount}
-          onInvalidateUsage={clearUsage}
-        />
-      ))}
+      <div
+        className={
+          accounts.length > 1
+            ? "grid items-start gap-4 @2xl:grid-cols-2"
+            : undefined
+        }
+      >
+        {accounts.map((account) => (
+          <ModelAccountRow
+            key={account.connection ?? "default"}
+            account={account}
+            named={named}
+            path={path}
+            shared={shared}
+            send={send}
+            usage={
+              account.models.length > 0 && Array.isArray(usage)
+                ? usage.find(
+                    (reading) =>
+                      reading.connection === (account.connection ?? null),
+                  )
+                : undefined
+            }
+            updateAccount={updateAccount}
+            onInvalidateUsage={clearUsage}
+          />
+        ))}
+      </div>
     </section>
   );
 }
@@ -388,6 +435,7 @@ function ModelAccountRow({
   const buttonProps = {
     variant: "outline" as const,
     size: "sm" as const,
+    className: "h-auto min-h-11 whitespace-normal",
     disabled: busy !== null || refresh,
   };
   const alert = message && (
@@ -396,7 +444,7 @@ function ModelAccountRow({
       {retryStatus && (
         <Button
           {...buttonProps}
-          className="mt-3"
+          className={`mt-3 ${buttonProps.className}`}
           onClick={() => {
             setError(null);
             setRefresh(true);
@@ -440,59 +488,37 @@ function ModelAccountRow({
       : canDisconnect
         ? "Reconnect"
         : "Connect Codex";
+  const canConnect = !pending && (configured || shared);
+  const showActions = embedded || canConnect || canDisconnect;
+  const Heading = embedded ? "h2" : "h3";
   return (
-    <div role="group" aria-labelledby={headingId} className="space-y-3">
-      {alert}
-      <Card>
-        <CardContent className="space-y-3 pt-6">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex min-w-0 items-center gap-3">
-              <ConnectionIcon names={[display_name]} iconName="TbBrandOpenai" />
-              <div className="min-w-0">
-                <h3 id={headingId} className="break-words font-medium">
-                  {displayName}
-                </h3>
-                <p className="break-words text-sm text-muted-foreground">
-                  {configured
-                    ? `Models: ${models.join(", ")}`
-                    : shared
-                      ? "No configured models use this shared connection yet."
-                      : "No models currently configured"}
-                </p>
-                <StatusLabel tone={connected || usingHost ? "set" : "unset"}>
-                  {status}
-                  {plan ? ` · ${plan}` : ""}
-                </StatusLabel>
-              </div>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              {embedded && (
-                <Button
-                  {...buttonProps}
-                  onClick={() => {
-                    setError(null);
-                    setRefresh(true);
-                  }}
-                >
-                  {refresh ? "Refreshing…" : "Refresh status"}
-                </Button>
-              )}
-              {(pending || configured || shared) && (
-                <Button
-                  {...buttonProps}
-                  variant={pending ? "ghost" : "outline"}
-                  onClick={() => void run(pending ? "cancel" : "connect")}
-                >
-                  {pending ? "Cancel" : connectLabel}
-                </Button>
-              )}
-              {canDisconnect && (
-                <Button {...buttonProps} onClick={() => setConfirm(true)}>
-                  Disconnect
-                </Button>
-              )}
+    <>
+      <Card
+        role="group"
+        aria-labelledby={headingId}
+        className={`min-w-0 rounded-2xl ${pending ? "ring-1 ring-inset ring-primary/25" : ""}`}
+      >
+        <CardContent className="space-y-3 pt-4 wrap-anywhere">
+          <div className="flex items-start gap-3">
+            <ConnectionIcon names={[display_name]} iconName="TbBrandOpenai" />
+            <div className="min-w-0">
+              <Heading id={headingId} className="font-semibold leading-snug">
+                {displayName}
+              </Heading>
+              <p className="text-sm text-muted-foreground">
+                {configured
+                  ? `Models: ${models.join(", ")}`
+                  : shared
+                    ? "No configured models use this shared connection yet."
+                    : "No models currently configured"}
+              </p>
             </div>
           </div>
+          <StatusLabel tone={connected || usingHost ? "set" : "unset"}>
+            {status}
+            {plan ? ` · ${plan}` : ""}
+          </StatusLabel>
+          {alert}
           {sharedUnusable && (
             <Alert variant="destructive">
               <AlertDescription>
@@ -509,8 +535,40 @@ function ModelAccountRow({
               login.
             </p>
           )}
+          {pending && (
+            <DeviceCode
+              key={pending.login_id}
+              challenge={pending}
+              disabled={buttonProps.disabled}
+              onCancel={() => void run("cancel")}
+            />
+          )}
           {usage && <ConnectionUsage usage={usage} connected={connected} />}
-          {pending && <DeviceCode key={pending.login_id} challenge={pending} />}
+          {showActions && (
+            <div className="flex flex-wrap items-center gap-2 border-t pt-3">
+              {canConnect && (
+                <Button {...buttonProps} onClick={() => void run("connect")}>
+                  {connectLabel}
+                </Button>
+              )}
+              {embedded && (
+                <Button
+                  {...buttonProps}
+                  onClick={() => {
+                    setError(null);
+                    setRefresh(true);
+                  }}
+                >
+                  {refresh ? "Refreshing…" : "Refresh status"}
+                </Button>
+              )}
+              {canDisconnect && (
+                <Button {...buttonProps} onClick={() => setConfirm(true)}>
+                  Disconnect
+                </Button>
+              )}
+            </div>
+          )}
         </CardContent>
       </Card>
       <ConfirmDialog
@@ -528,6 +586,6 @@ function ModelAccountRow({
           void run("disconnect");
         }}
       />
-    </div>
+    </>
   );
 }

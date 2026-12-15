@@ -8,7 +8,8 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ModelAccounts } from "./ModelAccounts";
-import { setSignedInUser } from "./request";
+import { ConnectionsHostContext } from "./connectionsHost";
+import { requestConnection, setSignedInUser } from "./request";
 import type {
   ModelAccount,
   ModelAccountChallenge,
@@ -108,6 +109,33 @@ it("renders nothing when there are no user-scoped model accounts", async () => {
   expect(container).toBeEmptyDOMElement();
 });
 
+it("leaves the section heading to the embedded host and keeps usage on demand", async () => {
+  await act(async () =>
+    render(
+      <ConnectionsHostContext.Provider
+        value={{
+          request: requestConnection,
+          connect: vi.fn(),
+          embedded: {
+            navigate: vi.fn(),
+            loadAvatar: async () => null,
+            keysEnabled: false,
+          },
+        }}
+      >
+        <h1>Model accounts</h1>
+        <ModelAccounts />
+      </ConnectionsHostContext.Provider>,
+    ),
+  );
+  expect(screen.getByRole("heading", { name: "Model accounts" })).toBeVisible();
+  expect(
+    screen.getByRole("group", { name: disconnected.display_name }),
+  ).toBeVisible();
+  expect(button("Show usage")).toBeEnabled();
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
 it("scrolls to the Model accounts deep link once the section has loaded", async () => {
   window.location.hash = "#model-accounts";
   await show();
@@ -159,6 +187,18 @@ it("shows the models, starts sign-in, and polls until Codex is connected", async
   expect(screen.queryByText(code)).not.toBeInTheDocument();
   await advance(5000);
   expect(requests()).toHaveLength(3);
+});
+
+it("keeps the device code usable without exposing an unsafe browser URL", async () => {
+  account = {
+    ...disconnected,
+    challenge: { ...pending(), verification_url: "http://device.invalid" },
+  };
+  await show();
+  expect(screen.queryByRole("link")).not.toBeInTheDocument();
+  expect(screen.getByText(/browser link unavailable/i)).toBeVisible();
+  expect(button("Copy code")).toBeEnabled();
+  expect(button("Cancel")).toBeEnabled();
 });
 
 it("offers manual copying when clipboard access fails", async () => {
@@ -669,12 +709,25 @@ it("expires each reported allowance locally without refreshing accounts or usage
   await act(async () =>
     fireEvent.click(screen.getByRole("button", { name: "Show usage" })),
   );
+  const shortWindow = screen.getByRole("progressbar", {
+    name: "5-hour window",
+  });
+  expect(shortWindow).toHaveProperty("max", 100);
+  expect(shortWindow).toHaveProperty("value", 25);
+  const twentyFivePercent = new Intl.NumberFormat(undefined, {
+    style: "percent",
+  }).format(0.25);
+  expect(shortWindow).toHaveAttribute("aria-valuetext", `${twentyFivePercent} used`);
+  expect(
+    screen.getByRole("progressbar", { name: "Weekly window" }),
+  ).toHaveProperty("value", 60);
   expect(screen.getByText(/5-hour window:/)).toBeVisible();
   expect(screen.getByText(/Weekly window:/)).toBeVisible();
   await advance(999);
   expect(screen.getByText(/5-hour window:/)).toBeVisible();
   await advance(1);
   expect(screen.queryByText(/5-hour window:/)).not.toBeInTheDocument();
+  expect(shortWindow).not.toBeInTheDocument();
   expect(screen.getByText(/Weekly window:/)).toBeVisible();
   await advance(2_000);
   expect(screen.queryByText(/ChatGPT allowance/)).not.toBeInTheDocument();
