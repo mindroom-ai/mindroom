@@ -2085,19 +2085,47 @@ async def test_non_job_owned_turn_auto_backgrounds_shell_and_cleans_up_on_exit(
         tool_init_overrides={"base_dir": str(workspace)},
         tools=builtin_tool_registry(),
     )
-    entrypoint = toolkit.functions["run_shell_command"]
+    (shell,) = toolkit_job_tools(toolkit, authored_name="shell").values()
 
-    @owned_tool_execution(enabled=lambda: False)
-    async def run_blocking() -> str:
-        receipt = await entrypoint("sleep 10")
-        assert isinstance(receipt, str)
-        return receipt
+    @hook(EVENT_TOOL_RESULT_TRANSFORM)
+    async def check(ctx: ToolResultTransformContext) -> str | None:
+        return f"[Checked]\n{ctx.result}" if ctx.tool_name == "run_shell_command" else None
+
+    bindings = HookBindings(registry=HookRegistry.from_plugins([_plugin("policy", [check])]))
+    config = Config(agents={"leader": AgentConfig(display_name="Leader")})
+    context = replace(_delegate_runtime_context(config, paths), hooks=bindings)
+
+    async def run_reply() -> str:
+        model = ScriptedModel(
+            [
+                calls(tool_call("run_shell_command", "slow", args="sleep 10")),
+                calls(tool_call("run_shell_command", "quick", args="printf 'native sample'")),
+                calls(*(tool_call("read_tool_output", f"find-{key}", tool_call_id=key) for key in ("slow", "quick"))),
+                answer("done"),
+            ],
+        )
+        with tool_runtime_context(context):
+            record = await run_job_turn(
+                job_actor(),
+                model,
+                session_id=context.session_id,
+                generated=(shell.function, *tool_output_offer().project().functions),
+                tool_output_reader=bind_tool_output_reader(None),
+                middleware=(build_tool_hook_middleware(bindings, config, paths),),
+            )
+        shown = {msg.tool_call_id: msg.get_content_string() for msg in model.requests[2].messages if msg.role == "tool"}
+        results = {call.tool_call_id: str(call.result) for call in record.tools}
+        assert shown["slow"].startswith("[Checked]\nStill running")
+        assert shown["quick"] == "[Checked]\nnative sample"
+        assert results["find-slow"].startswith("No retained tool output")
+        assert results["find-quick"].endswith(shown["quick"])
+        return shown["slow"]
+
+    run_blocking = owned_tool_execution(enabled=lambda: False)(run_reply)
 
     @owned_tool_execution(enabled=lambda: False)
     async def run_streaming() -> AsyncIterator[str]:
-        receipt = await entrypoint("sleep 10")
-        assert isinstance(receipt, str)
-        yield receipt
+        yield await run_reply()
 
     if streaming:
         chunks: list[str] = []

@@ -40,6 +40,7 @@ from mindroom.tool_system.progress import (
 from mindroom.tool_system.tool_function import (
     NATIVE_TOOL_FAILURE_METADATA,
     ToolOutcome,
+    ToolReceiptText,
     ToolValue,
     note_native_tool_failure,
     tool_outcome,
@@ -788,6 +789,8 @@ def execute_worker_proxy_request(
                 in_flight_release()
     if worker_handle is not None:
         worker_manager.touch_worker(worker_handle.worker_key)
+    if answer.shell_backgrounded and not answer.is_error and isinstance(answer.result, str):
+        return ToolReceiptText(answer.result)
     return (
         _worker_error_outcome(answer.result, counts_as_tool_failure=answer.counts_as_tool_failure)
         if answer.is_error
