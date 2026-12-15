@@ -3389,7 +3389,29 @@ async def test_request_cache_ttl_only_changes_the_automatic_ladder(tmp_path: Pat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("authored_in", ["extra_body", "message"])
+@pytest.mark.parametrize("location", ["schema", "tool-input"])
+async def test_tool_data_named_cache_control_does_not_override_the_write_ttl(tmp_path: Path, location: str) -> None:
+    """Neither an SDK-supplied schema property nor a replayed tool argument is a breakpoint."""
+    wire = Wire(sse_reply([{"type": "text", "text": "Hello."}]))
+    tool = {"name": "look", "input_schema": {"type": "object", "properties": {"cache_control": {"type": "string"}}}}
+    settings = {"request_params": {"extra_body": {"tools": [tool]}}} if location == "schema" else {}
+    provider = route_provider("anthropic", tmp_path, wire, extra_kwargs=settings)
+    messages = [Message(role="system", content="Shared instructions."), *_two_turns_with_a_tool_loop()]
+    if location == "tool-input":
+        assert messages[-2].provider_data is not None
+        messages[-2].provider_data["claude_blocks"][-1]["input"] = {"cache_control": "tool data"}
+    await claude_turn(provider, ModelRequest(messages=messages, overrides=RequestOverrides(prompt_cache_ttl="5m")))
+
+    body = wire.body()
+    if location == "schema":
+        assert body["tools"] == [tool]
+    else:
+        assert body["messages"][-2]["content"][-1]["input"] == {"cache_control": "tool data"}
+    assert body["system"][0]["cache_control"] == {"type": "ephemeral"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("authored_in", ["extra_body", "message", "tool-result"])
 async def test_an_authored_block_breakpoint_keeps_the_generated_tool_marker_at_one_hour(
     tmp_path: Path,
     authored_in: str,
@@ -3400,15 +3422,24 @@ async def test_an_authored_block_breakpoint_keeps_the_generated_tool_marker_at_o
     wire = Wire(sse_reply([{"type": "text", "text": "Hello."}]))
     extra = {"request_params": {"extra_body": {"system": blocks}}} if authored_in == "extra_body" else {}
     provider = route_provider("anthropic", tmp_path, wire, extra_kwargs=extra)
+    messages = _user() if extra else [Message(role="user", content=blocks)]
+    if authored_in == "tool-result":
+        messages = [Message(role="system", content="Shared instructions."), *_two_turns_with_a_tool_loop()]
+        messages[-1].content = blocks
     request = ModelRequest(
-        messages=_user() if extra else (Message(role="user", content=blocks),),
+        messages=messages,
         tools=(ToolSpec(name="lookup", description=None, parameters={"type": "object"}, strict=None),),
         overrides=RequestOverrides(prompt_cache_ttl="5m"),
     )
     await claude_turn(provider, request)
     body = wire.body()
-    assert (body["system"] if extra else body["messages"][0]["content"]) == blocks
-    assert body["tools"][0]["cache_control"] == long
+    if authored_in == "tool-result":
+        assert body["messages"][-1]["content"][0]["content"] == blocks
+        assert body["system"][0]["cache_control"] == long
+        assert len(_markers(body)) <= 4
+    else:
+        assert (body["system"] if extra else body["messages"][0]["content"]) == blocks
+        assert body["tools"][0]["cache_control"] == long
 
 
 @pytest.mark.asyncio

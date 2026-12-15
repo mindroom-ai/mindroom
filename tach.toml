@@ -1673,7 +1673,7 @@ depends_on = ["mindroom.providers.extra_kwargs", "mindroom.providers.wire_option
 
 [[modules]]
 path = "mindroom.providers.openai.openrouter_cache"
-depends_on = ["mindroom.providers.cache_ladder", "mindroom.providers.names"]
+depends_on = ["mindroom.providers.cache_ladder", "mindroom.providers.names", "mindroom.providers.wire_options"]
 
 [[modules]]
 path = "mindroom.providers.identity"

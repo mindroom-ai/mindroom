@@ -24,7 +24,7 @@ from mindroom.providers.anthropic.stored_turns import replayed_blocks
 from mindroom.providers.cache_ladder import (
     MAX_CACHE_MARKERS,
     MESSAGE_RUNG_COUNT,
-    has_cache_marker,
+    cache_breakpoints,
     mark_last_tool,
     mark_message_cache_rungs,
     prompt_cache_control,
@@ -87,10 +87,9 @@ def claude_loaded_tool_names(messages: Sequence[Message]) -> frozenset[str]:
 
 def _count_cache_markers(body: dict[str, Any]) -> int:
     """Count the ``cache_control`` markers the body already carries."""
-    count = sum(1 for block in body.get("system") or [] if has_cache_marker(block))
-    count += sum(1 for tool in body.get("tools") or [] if has_cache_marker(tool))
-    count += sum(1 for message in body["messages"] for block in message["content"] if has_cache_marker(block))
-    return count
+    return sum(
+        1 for _ in cache_breakpoints(messages=body["messages"], tools=body.get("tools"), system=body.get("system"))
+    )
 
 
 def _with_prompt_cache_ladder(
