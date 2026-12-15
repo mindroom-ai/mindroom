@@ -1529,7 +1529,7 @@ class ToolJobRuntime:
             adapter=_canonical_job_adapter(job, source, job_turn_restrictions(entry.job)),
         )
         if self._shutting_down:
-            entry.control.cancel(shutdown=entry.job.status != "cancel_requested")
+            entry.control.cancel(shutdown=True)
         elif self._grant(entry.job) == "allowed":
             entry.cancel = spec.cancel
             entry.task = asyncio.create_task(self._run(entry, spec.operation), name=f"tool-job:{entry.job.job_id}")
@@ -1849,7 +1849,6 @@ class ToolJobRuntime:
             # Event-loop teardown also cancels the job task directly, without going through JobControl.
             if cancelled and (
                 entry.control.cancelled
-                or self._closed
                 or self._shutting_down
                 or (entry.task is not None and entry.task.cancelling() > 0)
             ):
@@ -2417,7 +2416,7 @@ class ToolJobRuntime:
             entry.control.reply_stopped = True
         async with self._lock:
             for entry in stopped:
-                if entry.job.status == "awaiting_approval" and not self._closed and not self._shutting_down:
+                if entry.job.status == "awaiting_approval" and not self._shutting_down:
                     await self._request_cancel(entry)
 
     async def _request_cancel(
@@ -2611,7 +2610,7 @@ class ToolJobRuntime:
         """
         deleted: list[BackgroundJob] = []
         async with self._lock:
-            if self._closed or self._shutting_down:
+            if self._shutting_down:
                 return deleted
             candidates = [
                 await self._snapshot(entry) for entry in self._entries.values() if self._expirable(entry, now)
@@ -2629,7 +2628,7 @@ class ToolJobRuntime:
                 if not await source_finished(job):
                     continue
                 async with self._lock:
-                    if self._closed or self._shutting_down:
+                    if self._shutting_down:
                         return deleted
                     if not await self._is_still_expirable(job, now):
                         continue
@@ -2662,7 +2661,7 @@ class ToolJobRuntime:
         """Refresh the cached cold ended-room index without masking an active exception or expiry result."""
         try:
             async with self._lock:
-                if not self._closed and not self._shutting_down:
+                if not self._shutting_down:
                     self._cold_ended_rooms = await self._store.load_ended_rooms()
         except Exception:
             logger.warning("Failed to refresh cold ended rooms after expiry", exc_info=True)

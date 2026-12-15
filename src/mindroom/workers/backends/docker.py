@@ -1275,6 +1275,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
         self._ensure_worker_network()
         if image_id is None:
             image_id = self._pull_configured_image()
+            self._check_not_shutting_down()
         startup_manifest_hash = self._write_startup_manifest(paths, spec=spec, launch=launch)
         mounts = self._worker_mounts(paths, spec=spec, launch=launch, materialize_projection=True)
         assert mounts is not None, "a materialized config projection is ready"
@@ -1394,8 +1395,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
                     raise WorkerStartTimeoutError(msg)
                 if on_poll_tick is not None:
                     on_poll_tick()
-                if self._shutdown_event.wait(_READY_POLL_INTERVAL_SECONDS):
-                    self._check_not_shutting_down()
+                self._shutdown_event.wait(_READY_POLL_INTERVAL_SECONDS)
 
     def _record_failure_locked(
         self,

@@ -11,6 +11,7 @@ import uuid
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 from weakref import WeakValueDictionary
@@ -599,8 +600,8 @@ class ScriptRunManager:
                 if _launch_cleanup_handed_off(run):
                     # Keep the run nonterminal until bounded runtime reconciliation confirms exit and cleanup.
                     with suppress(ScriptRunNotFoundError):
-                        await run_coroutine_until_complete(
-                            asyncio.to_thread(self.request_revocation, run.run_id, reason=RUNTIME_SHUTDOWN),
+                        await run_blocking_until_complete(
+                            partial(self.request_revocation, run.run_id, reason=RUNTIME_SHUTDOWN),
                         )
                 else:
                     await run_coroutine_until_complete(self._finalize_failed_launch(run, exc))
@@ -1266,15 +1267,8 @@ class ScriptRunManager:
         """Record the cleanup locator and finish writing the snapshot before reconciliation can take ownership."""
         locator = _snapshot_locator(self.store.storage_root, workspace, run.run_id)
         await asyncio.to_thread(self.store.record_snapshot_locator, run.run_id, locator)
-        return await run_coroutine_until_complete(
-            asyncio.to_thread(
-                _write_snapshot,
-                workspace,
-                run.run_id,
-                source=source,
-                token=token,
-                fresh_attempt=fresh_attempt,
-            ),
+        return await run_blocking_until_complete(
+            partial(_write_snapshot, workspace, run.run_id, source=source, token=token, fresh_attempt=fresh_attempt),
         )
 
     async def _cleanup_owned_resources(self, run: ScriptRunRecord) -> None:

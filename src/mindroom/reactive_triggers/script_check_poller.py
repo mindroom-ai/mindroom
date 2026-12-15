@@ -112,7 +112,7 @@ class ScriptCheckPoller:
             await asyncio.gather(*tasks, return_exceptions=True)
         stop_fn = getattr(self._tick_runner, "stop", None)
         if callable(stop_fn):
-            result = stop_fn() if drain_cleanup else stop_fn(drain_cleanup=False)
+            result = stop_fn(drain_cleanup=drain_cleanup)
             if inspect.isawaitable(result):
                 await result
 

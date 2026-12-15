@@ -281,14 +281,16 @@ class ConfigReloadLifecycle:
             published = await asyncio.to_thread(self.load_config)
         # A dashboard save or runtime swap committed during the load may have
         # superseded this read. Let the watcher queue the reload of the newer edit.
-        return None if self.shutting_down or published.superseded else published
+        if self.shutting_down or published.superseded:
+            return None
+        self.record_load_sources(published.source_files, loaded=published.config is not None)
+        return published
 
     async def _update_config(self) -> bool | None:
         """Reload config, returning whether agents changed or ``None`` when superseded."""
         published = await self._load_reload_snapshot()
         if published is None:
             return None
-        self.record_load_sources(published.source_files, loaded=published.config is not None)
         if published.error is not None:
             self.status = ConfigReloadStatus(status="failed", fingerprint=published.failure_receipt_fingerprint)
         new_config = published.loaded_config()
@@ -356,7 +358,7 @@ class ConfigReloadLifecycle:
         fully_applied_config: Config,
         requested_config: Config,
         repair_config: Config | None,
-        requested_plan: ConfigUpdatePlan | None = None,
+        requested_plan: ConfigUpdatePlan | None,
     ) -> bool:
         """Restore the last-good state when needed, then apply the requested config."""
         updated = False
@@ -366,17 +368,15 @@ class ConfigReloadLifecycle:
             try:
                 if repair_config is not None:
                     self._incomplete_config = repair_config
-                    updated = await self._apply_config_transition(repair_config, fully_applied_config)
+                    repair_plan = self._plan_config_transition(repair_config, fully_applied_config)
+                    updated = await self.apply_update_plan(repair_config, repair_plan)
                     self._incomplete_config = None
                 if self.shutting_down:
                     return updated
                 if fully_applied_config.effective_reload_state() != requested_config.effective_reload_state():
                     self._incomplete_config = requested_config
-                    requested_updated = await self._apply_config_transition(
-                        fully_applied_config,
-                        requested_config,
-                        requested_plan,
-                    )
+                    plan = requested_plan or self._plan_config_transition(fully_applied_config, requested_config)
+                    requested_updated = await self.apply_update_plan(fully_applied_config, plan)
                     updated = updated or requested_updated
                     self._incomplete_config = None
                 self._fully_applied_config = requested_config
@@ -388,18 +388,6 @@ class ConfigReloadLifecycle:
         if not self.shutting_down:
             self._record_applied(requested_config)
         return updated
-
-    async def _apply_config_transition(
-        self,
-        current_config: Config,
-        new_config: Config,
-        plan: ConfigUpdatePlan | None = None,
-    ) -> bool:
-        """Apply one normal config transition, planning it now unless already planned."""
-        return await self.apply_update_plan(
-            current_config,
-            plan or self._plan_config_transition(current_config, new_config),
-        )
 
     def _plan_config_transition(self, current_config: Config, new_config: Config) -> ConfigUpdatePlan:
         """Build one config transition plan against the current bot inventory."""
@@ -625,12 +613,7 @@ class ConfigReloadLifecycle:
                 # Startup applies the kept request once it publishes, but the
                 # dashboard loads the edit now, so a dashboard save made while
                 # MindRoom starts cannot write over it.
-                published = await self._load_reload_snapshot()
-                if published is not None:
-                    self.record_load_sources(
-                        published.source_files,
-                        loaded=published.config is not None,
-                    )
+                await self._load_reload_snapshot()
                 if self._requested_at == requested_at:
                     return
         finally:

@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_agent_reply_in_room
-from mindroom.background_tasks import run_coroutine_until_complete
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.cancellation import current_task_is_process_shutdown, request_task_cancel
 from mindroom.logging_config import get_logger
 from mindroom.reactive_triggers.models import ReactiveTriggerRecord, ScriptCheckCheckpoint, ScriptCheckSourceSpec
@@ -390,7 +390,7 @@ class _ScriptCheckRunner:
         if hashlib.sha256(slot.source.encode("utf-8")).hexdigest() != run.source_digest:
             return _failed_tick("script_error", "script_check source digest mismatch.", run_id=run_id)
         try:
-            await run_coroutine_until_complete(asyncio.to_thread(manager.store.create_run, run))
+            await run_blocking_until_complete(manager.store.create_run, run)
             try:
                 output = await run_monty_script_check(run, slot.source, slot.initial_state, self.broker)
             except MontyScriptCheckUnavailableError as exc:

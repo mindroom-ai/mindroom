@@ -6491,6 +6491,26 @@ def test_docker_backend_disambiguates_colliding_projected_knowledge_base_ids(
     assert (projected_knowledge_root / colliding_dir / "b.txt").read_text(encoding="utf-8") == "second\n"
 
 
+def test_shutdown_during_cold_image_pull_starts_no_container(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A missing image pulled during shutdown must not start a new worker."""
+    backend, fake_client, _ = _backend(monkeypatch, tmp_path)
+    _use_real_wait_for_ready(monkeypatch, backend)
+    del fake_client.images.by_name[backend.config.image]
+    fake_client.images.pull_image_id = "sha256:pulled-image"
+    pull = fake_client.images.pull
+
+    def pull_during_shutdown(name: str) -> _FakeImage:
+        backend.begin_shutdown()
+        return pull(name)
+
+    monkeypatch.setattr(fake_client.images, "pull", pull_during_shutdown)
+    with pytest.raises(WorkerBackendShuttingDownError, match="shutting down"):
+        backend.ensure_worker(_spec(backend, _TEST_UNSCOPED_WORKER_KEY), now=0.0)
+
+    assert fake_client.images.pulls == [backend.config.image]
+    assert fake_client.containers.created_containers == []
+
+
 def test_docker_backend_reuses_container_after_first_run_pulls_missing_image(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

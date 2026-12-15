@@ -102,8 +102,8 @@ __all__ = ["ToolJobRuntimeCoordinator"]
 
 logger = get_logger(__name__)
 # How long the worker sleeps between passes without a change, which also sets how soon a running job past its grace is listed.
-_SHUTDOWN_PUBLICATION_TIMEOUT_SECONDS = 2.0
 _RETRY_SECONDS = 5.0
+_SHUTDOWN_PUBLICATION_TIMEOUT_SECONDS = 2.0
 # How long a stopped subagent job waits for its requester's access to resolve once its bot has synced.
 _ACCESS_WAIT_SECONDS = 600.0
 _REFUSED_NOT_AUTHORIZED = "Tool execution is no longer authorized for this caller."
