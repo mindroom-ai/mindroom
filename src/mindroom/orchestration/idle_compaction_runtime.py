@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, NamedTuple
@@ -167,9 +167,9 @@ class IdleCompactionService:
     async def _process_candidate(self, key: _CandidateKey, candidate: _PendingCandidate) -> None:
         correlation_id = f"idle-compact:{uuid4().hex}"
         log_context = _idle_log_context(key, candidate, correlation_id)
-        with bound_log_context(**log_context), bind_llm_request_log_context(**log_context):
+        with bound_log_context(**log_context), bind_llm_request_log_context(**log_context), ExitStack() as owner_logs:
             try:
-                await self._attempt(key, candidate, correlation_id)
+                await self._attempt(key, candidate, correlation_id, owner_logs)
             except ConversationChangedError:
                 logger.debug("Idle compaction no longer eligible", entity=key.entity_name)
             except SummaryBudgetExceededError as exc:
@@ -186,7 +186,13 @@ class IdleCompactionService:
                 if self._pending.get(key) is candidate:
                     del self._pending[key]
 
-    async def _attempt(self, key: _CandidateKey, candidate: _PendingCandidate, correlation_id: str) -> None:  # noqa: C901, PLR0911, PLR0912, PLR0915
+    async def _attempt(  # noqa: C901, PLR0911, PLR0912, PLR0915
+        self,
+        key: _CandidateKey,
+        candidate: _PendingCandidate,
+        correlation_id: str,
+        owner_logs: ExitStack,
+    ) -> None:
         entity, session_id = key.entity_name, key.session_id
         target, requester_id = candidate.target, candidate.requester_id
         room, thread = target.room_id, target.resolved_thread_id
@@ -243,6 +249,10 @@ class IdleCompactionService:
         if anchor is None or (private and anchor[1] != requester_id):
             return  # Never bind a private store to another user's execution identity.
         _, owner, _ = anchor
+        # Keep the stored owner bound through the caller's failure logs.
+        if owner is not None:
+            owner_logs.enter_context(bound_log_context(requester_id=owner))
+            owner_logs.enter_context(bind_llm_request_log_context(requester_id=owner))
         if not private:
             model_name = budget_model(config, paths, self.budget_monitor, owner, requested, log_fallback=False)
             policy = resolve_idle_prompt_cache_policy(config, model_name)
@@ -325,12 +335,7 @@ class IdleCompactionService:
         )
         redactions = partial(bot.redacted_history_events_for_room, room)
 
-        owner_context = {"requester_id": owner} if owner is not None else {}
-        with (
-            bound_log_context(**owner_context),
-            bind_llm_request_log_context(**owner_context),
-            entity_ai_policy_scope(config, entity),
-        ):
+        with entity_ai_policy_scope(config, entity):
             model = await provider_registry.abuild_model_provider(
                 config,
                 paths,

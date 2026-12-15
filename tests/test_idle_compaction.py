@@ -1251,12 +1251,16 @@ async def test_fork_failure_never_tries_a_cold_model(
         answer = _LARGE * 5 if failure == "oversized" else summary_turn(None, stop_reason="output_limit")
         case.model.turns[:] = [summary_steps(answer)]
     case.note()
+    case.service.note_turn_finished("agent", _TARGET, _FIXED_REPLY_REQUESTER)
     case.now += 204
-    with capture_logs() as logs:
+    with capture_logs(processors=[merge_contextvars]) as logs:
         await case.due()
+    (event,) = [log for log in logs if log["event"] in {"Idle compaction skipped", "Idle compaction failed"}]
+    assert (event["log_level"], event["requester_id"]) == ("warning", _REQUESTER)
     if failure in {"oversized", "output-limit"}:
-        (event,) = [log for log in logs if log["event"] == "Idle compaction skipped"]
-        assert (event["log_level"], event["kind"], event["reason"]) == ("warning", "idle", "summary_budget_exceeded")
+        assert (event["kind"], event["reason"]) == ("idle", "summary_budget_exceeded")
+    else:
+        assert event["event"] == "Idle compaction failed"
     assert len(case.model.requests) == 1
     assert not fallback.requests
     assert not case.xml.requests
