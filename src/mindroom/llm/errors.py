@@ -111,6 +111,8 @@ class ContextWindowExceeded(ProviderError):  # noqa: N818
 class InvalidRequest(ProviderError):  # noqa: N818
     """The provider rejected the request body; retrying the same body cannot succeed."""
 
+    rejected_inline_files: frozenset[str] = frozenset()  # IDs traced to the rejected MIME type on the wire.
+
 
 class ToolFreeRequestUnsupported(ProviderError):  # noqa: N818
     """A route cannot safely disable tools; a different route may still answer."""

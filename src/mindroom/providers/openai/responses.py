@@ -46,7 +46,7 @@ from mindroom.providers.openai.codex_auth import (
     without_codex_auth_headers,
 )
 from mindroom.providers.openai.codex_usage import require_included_usage
-from mindroom.providers.openai.errors import provider_error, rejected_media, sdk_failures
+from mindroom.providers.openai.errors import provider_error, rejected_inline_files, rejected_media, sdk_failures
 from mindroom.providers.openai.replay_estimate import (
     responses_body_parts,
     responses_visual_patch_version,
@@ -442,7 +442,39 @@ class ResponsesAdapter:
         auth: CodexClientAuth | None = None,
     ) -> tuple[dict[str, Any], ResponsesReplay]:
         replay = request_replay(self.wire, request, cache_route_key=route, encrypted_owner=encrypted_owner)
+        if self.wire.route == "codex" and request.rejected_inline_files is not None:
+            replay = replace(replay, inline_file_ids={})
         return self._request_kwargs(request, replay, auth=auth), replay
+
+    def _attribute_rejected_media(
+        self,
+        failure: ProviderError,
+        error: Exception,
+        kwargs: Mapping[str, Any],
+        replay: ResponsesReplay,
+    ) -> None:
+        if (
+            isinstance(failure, InvalidRequest)
+            and replay.inline_file_ids
+            and (
+                ids := rejected_inline_files(
+                    error,
+                    failure,
+                    sdk_request_body(kwargs, SDK_OPTION_KEYS),
+                    replay.inline_file_ids,
+                )
+            )
+        ):
+            failure.rejected_inline_files = failure.rejected_media = ids
+        else:
+            failure.rejected_media = rejected_media(
+                error,
+                kwargs,
+                replay.history[replay.sent_from :],
+                chat=False,
+                provider=self.identity.provider,
+                endpoint=self.identity.endpoint,
+            )
 
     def _request_kwargs(
         self,
@@ -606,14 +638,7 @@ class ResponsesAdapter:
                 )
             self._marked(failure, dashboard=managed and not personal)
             if replay is not None:
-                failure.rejected_media = rejected_media(
-                    error,
-                    kwargs,
-                    replay.history[replay.sent_from :],
-                    chat=False,
-                    provider=self.identity.provider,
-                    endpoint=self.identity.endpoint,
-                )
+                self._attribute_rejected_media(failure, error, kwargs, replay)
             raise failure from (None if managed else error)
         except ProviderError as failure:
             # ResponsesStream has already normalized the failure and identified any rejected media.

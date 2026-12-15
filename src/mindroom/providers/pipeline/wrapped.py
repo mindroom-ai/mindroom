@@ -68,7 +68,7 @@ class RequestProjection:
     """
 
     rewrite: Callable[[ModelProvider, ModelRequest], ModelRequest]
-    inputs: Callable[[ModelProvider], object] | None = None
+    inputs: Callable[[ModelProvider, ModelRequest], object] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,7 +128,7 @@ class WrappedProvider:
             return None
         pieces: list[object] = [inner_key]
         if self.projection is not None and self.projection.inputs is not None:
-            pieces.append(self.projection.inputs(self.inner))
+            pieces.append(self.projection.inputs(self.inner, request))
         if len(projected.messages) != len(request.messages):
             own = {id(message) for message in request.messages}
             added = [[at, message.content] for at, message in enumerate(projected.messages) if id(message) not in own]

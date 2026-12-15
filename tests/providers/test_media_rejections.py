@@ -47,12 +47,16 @@ from mindroom.providers.openai.responses_wire import conversation_digest
 from mindroom.providers.pipeline import retry as retry_stage
 from mindroom.providers.pipeline import webp as webp_stage
 from mindroom.providers.pipeline.media import _FALLBACK_MARKER
+from mindroom.tool_system.tool_function import ToolValue
+from tests.agent_loop.helpers import run_loop, toolkit
+from tests.agent_loop.helpers import spec as agent_spec
 from tests.providers.family_support import CLAUDE_DEPRECATION_FILTER, FAMILIES, prompt_text, sends, user_parts
 from tests.providers.golden_support import (
     Wire,
     hide_provider_environment,
     pipeline_provider,
     sse_response,
+    streamed_reply,
 )
 from tests.providers.openai_family_support import provider_runtime, unsigned_jwt
 
@@ -61,6 +65,7 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
     from mindroom.llm.provider import ModelProvider
+    from tests.providers.golden_support import SentRequest
 
 pytestmark = pytest.mark.filterwarnings(CLAUDE_DEPRECATION_FILTER)
 
@@ -996,6 +1001,96 @@ async def test_responses_rejecting_a_file_part_retries_without_the_files_sent_as
     assert prompt_text(retry) == _named("data.bin (att_blob)")
     assert [part["type"] for part in user_parts(retry)] == ["input_text", "input_image", "input_file"]
     assert sends(retry, b"%PDF-1.4 report")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_sibling", [False, True], ids=["sole-file", "selective"])
+async def test_codex_does_not_replay_rejected_inline_file_in_the_same_loop(
+    shared_codex_runtime: RuntimePaths,
+    with_sibling: bool,
+) -> None:
+    """A new tool step sends the supported same-name file but not the rejected file; a fresh loop tries it again."""
+    blob = File(id="att_blob", content=b"binary data!", filename="data.bin", mime_type="application/octet-stream")
+    sibling = replace(_REPORT, filename="data.bin")
+    message = Message(role="user", content=_PROMPT, files=[blob, sibling] if with_sibling else [blob])
+    accepted: list[str] = []
+
+    def inspect_files() -> ToolValue:
+        """Produce a supported file when there was none in the initial request."""
+        return ToolValue(content="tool ran", files=() if with_sibling else (sibling,))
+
+    def respond(request: SentRequest) -> httpx.Response:
+        for at, item in enumerate(json.loads(request.content)["input"]):
+            content = item.get("content")
+            if not isinstance(content, list):
+                continue
+            for index, part in enumerate(content):
+                if part.get("file_data", "").startswith("data:application/octet-stream;"):
+                    return _rejected({**_RESPONSES_BINARY_FILE, "param": f"input[{at}].content[{index}].file_data"})
+        accepted.append(request.content.decode())
+        if len(accepted) != 1:
+            return FAMILIES["openai_responses"].reply()
+        return streamed_reply(
+            {
+                "id": "resp_tool",
+                "object": "response",
+                "model": "gpt-6.2-sol",
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "function_call",
+                        "id": "fc_probe",
+                        "call_id": "call_probe",
+                        "status": "completed",
+                        "name": "inspect_files",
+                        "arguments": "{}",
+                    },
+                ],
+            },
+        )
+
+    wire = Wire(respond)
+    provider = pipeline_provider(_dashboard_codex(shared_codex_runtime, wire))
+    agent = agent_spec(provider, toolkit(inspect_files))
+    messages = [message]
+    _, record = await run_loop(agent, messages)
+
+    assert record.content == "ok"
+    assert record.model_calls == 2
+    assert len(wire.requests) == 3  # rejected, successful retry, then the next step succeeds on its first try
+    assert wire.body(1)["input"][0] == wire.body(2)["input"][0]
+    assert "data.bin (att_blob)" in accepted[0]
+    assert ("data:application/pdf;" in accepted[0]) is with_sibling
+    assert "data:application/pdf;" in accepted[1]
+    assert "data.bin (att_report)" not in accepted[1]
+    assert message.files == ([blob, sibling] if with_sibling else [blob])
+    assert messages[1].meta.attempt_rewritten
+    assert not messages[-1].meta.attempt_rewritten
+
+    await run_loop(agent, [message])
+    assert b"data:application/octet-stream;" in wire.requests[3].content
+    assert len(wire.requests) == 5
+
+
+@pytest.mark.asyncio
+async def test_codex_broad_retry_does_not_remember_files(shared_codex_runtime: RuntimePaths) -> None:
+    """A failed targeted retry followed by an accepted media-free request proves no individual file was at fault."""
+    blob = File(id="att_blob", content=b"binary data!", filename="data.bin", mime_type="application/octet-stream")
+    error = {**_RESPONSES_BINARY_FILE, "param": "input[0].content[1].file_data"}
+    reply = FAMILIES["openai_responses"].reply
+    wire = Wire(_rejected(error), _rejected(_RESPONSES_SVG_FILE), reply(), reply())
+    provider = pipeline_provider(_dashboard_codex(shared_codex_runtime, wire))
+    request = ModelRequest(
+        messages=[Message(role="user", content=_PROMPT, files=[blob, _REPORT])],
+        rejected_inline_files={},
+    )
+
+    assert (await complete(provider, request)).content == "ok"
+    assert len(wire.requests) == 3
+    assert sends(wire.body(1), b"%PDF-1.4 report")
+    assert not sends(wire.body(2), b"%PDF-1.4 report")
+    assert (await complete(provider, request)).content == "ok"
+    assert sends(wire.body(3), b"binary data!")
 
 
 @pytest.mark.asyncio

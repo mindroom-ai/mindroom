@@ -12,8 +12,9 @@ Item-specific rejections (``ProviderError.rejected_media``) remove only those it
 an error naming media kinds removes only those kinds present. Untyped rejections and failed narrowed retries
 use the all-media-free backstop. Explicitly named unsupported kinds are remembered for the route only after a
 successful retry sends no items of those kinds, and WebP incompatibility is remembered only after a transcoded
-retry succeeds without stripping images. Input size/type errors never teach route media-kind capabilities, nor
-do failed, cancelled, or partially visible attempts.
+retry succeeds without stripping images. A Codex MIME rejection traced to rendered inline files remembers just
+their IDs in the current model loop after a successful targeted retry. Input size/type errors never teach route
+media-kind capabilities, nor do failed, cancelled, or partially visible attempts.
 """
 
 from __future__ import annotations
@@ -104,8 +105,8 @@ _CAPABILITY_GAP_ERRORS = re.compile(
 _LEARNED_UNSUPPORTED: dict[webp.MediaRoute, set[MediaKind]] = {}
 
 
-def _media_kinds(messages: Sequence[Message]) -> frozenset[MediaKind]:
-    return frozenset(kind for message in messages for kind, _item in media_items(message))
+def _media_kinds(messages: Sequence[Message], omitted: frozenset[str] = frozenset()) -> frozenset[MediaKind]:
+    return frozenset(kind for message in messages for kind, item in media_items(message) if item.id not in omitted)
 
 
 def _label(kind: MediaKind, item: _Media) -> str:
@@ -155,12 +156,19 @@ def _without_answered_audio(messages: Sequence[Message]) -> list[Message]:
 def _prepared_messages(
     inner: ModelProvider,
     messages: Sequence[Message],
+    ids: frozenset[str],
 ) -> tuple[Sequence[Message], frozenset[MediaKind], frozenset[MediaKind]]:
-    """Return ``(base, present, known)`` after dropping answered audio on audio-capable routes."""
+    """Return ``(base, present, known)`` after dropping answered audio and excluding previously rejected files."""
     unsupported = _unsupported_kinds(inner)
     base = messages if "audio" in unsupported else _without_answered_audio(messages)
-    present = _media_kinds(base)
+    present = _media_kinds(base, ids)
     return base, present, unsupported & present
+
+
+def _known_rejected_files(inner: ModelProvider, request: ModelRequest) -> frozenset[str]:
+    if request.rejected_inline_files:
+        return request.rejected_inline_files.get(inner.cache_route_key, frozenset())
+    return frozenset()
 
 
 def _kept[T: (Image, Audio, Video, File)](
@@ -290,16 +298,22 @@ def _unsupported_kinds(inner: ModelProvider) -> frozenset[MediaKind]:
 
 def _first_attempt(inner: ModelProvider, request: ModelRequest, *, fallback_prompt: str) -> ModelRequest:
     """Return the first attempt the media fallback sends ``inner``: answered audio and unsupported media replaced."""
-    base, _present, known = _prepared_messages(inner, request.messages)
-    return replace(request, messages=_without_media(base, known, frozenset(), fallback_prompt))
+    ids = _known_rejected_files(inner, request)
+    base, _present, known = _prepared_messages(inner, request.messages, ids)
+    return replace(request, messages=_without_media(base, known, ids, fallback_prompt))
 
 
-def _first_attempt_inputs(inner: ModelProvider, *, fallback_prompt: str) -> object:
-    """Return what ``_first_attempt`` reads beside the request: unsupported kinds, WebP policy, and the note."""
+def _first_attempt_inputs(inner: ModelProvider, request: ModelRequest, *, fallback_prompt: str) -> object:
+    """Include route media policy and loop-local omissions in the context fingerprint."""
+    ids = _known_rejected_files(inner, request)
+    omitted = (
+        {file.id for message in request.messages for file in message.files or () if file.id in ids} if ids else set()
+    )
     return [
         sorted(_unsupported_kinds(inner)),
         webp.media_route(inner) in webp.LEARNED_WEBP_UNSUPPORTED,
         fallback_prompt,
+        *([sorted(omitted)] if omitted else []),
     ]
 
 
@@ -363,6 +377,25 @@ class _FallbackState:
     sent_broad: bool = False
     stripped_image: bool = False
     removed_kinds: frozenset[MediaKind] = frozenset()
+    rejected_files: frozenset[str] = frozenset()
+
+
+def _remember_successful_omissions(state: _FallbackState, inner: ModelProvider, request: ModelRequest) -> None:
+    if state.rejected_files and request.rejected_inline_files is not None:
+        key = inner.cache_route_key
+        known = request.rejected_inline_files.get(key, frozenset())
+        request.rejected_inline_files[key] = known | state.rejected_files
+    route = webp.media_route(inner)
+    if (
+        state.transcoded_webp
+        and not state.stripped_image
+        and state.webp_trigger is not None
+        and webp.should_learn_webp_unsupported(state.webp_trigger)
+    ):
+        webp.LEARNED_WEBP_UNSUPPORTED.add(route)
+    # Successful removal of a whole named kind can teach the route; partial item removal cannot.
+    if state.failure is not None and (learned := _names_capability_gap(state.failure, state.removed_kinds)):
+        _LEARNED_UNSUPPORTED.setdefault(route, set()).update(learned)
 
 
 async def media_fallback_stream(
@@ -374,12 +407,13 @@ async def media_fallback_stream(
     """Stream ``request`` with unsupported media replaced, transcoding WebP on format rejection, then stripping."""
     identity = inner.identity
     route = webp.media_route(inner)
-    base, present, known = _prepared_messages(inner, request.messages)
+    ids = _known_rejected_files(inner, request)
+    base, present, known = _prepared_messages(inner, request.messages, ids)
     remaining = present - known
     checked_webp = route in webp.LEARNED_WEBP_UNSUPPORTED and "image" in remaining
     base, transcoded_webp = await webp.transcode_webp_if(checked_webp, base)
     state = _FallbackState(base=base, checked_webp=checked_webp, transcoded_webp=transcoded_webp)
-    first = replace(request, messages=_without_media(state.base, known, frozenset(), fallback_prompt))
+    first = replace(request, messages=_without_media(state.base, known, ids, fallback_prompt))
     sent = _sent_media(first.messages)
     local_images = webp.local_image_ids(first.messages)
 
@@ -418,13 +452,23 @@ async def media_fallback_stream(
             if state.transcoded_webp:
                 state.webp_trigger = error
                 log("Retrying model request after transcoding WebP images")
-                return Retry(replace(request, messages=_without_media(state.base, known, frozenset(), fallback_prompt)))
+                return Retry(replace(request, messages=_without_media(state.base, known, ids, fallback_prompt)))
         if state.failure is None:
             state.failure = error
+            if isinstance(error, InvalidRequest) and (rejected := error.rejected_inline_files & sent.keys()):
+                state.rejected_files = rejected
+                state.sent_broad = rejected == sent.keys()  # A broader retry would remove nothing else.
+                log(
+                    "Retrying model request without inline files of the rejected MIME type",
+                    rejected_media=len(rejected),
+                )
+                return Retry(
+                    replace(request, messages=_without_media(state.base, known, ids | rejected, fallback_prompt)),
+                )
             if (
                 narrowed := _narrowed_removal(
                     error,
-                    state.base,
+                    _without_media(state.base, frozenset(), ids, fallback_prompt),
                     sent,
                     known,
                     remaining,
@@ -437,22 +481,14 @@ async def media_fallback_stream(
                 state.stripped_image = state.stripped_image or narrowed_stripped
                 return Retry(replace(request, messages=messages))
         state.sent_broad = True
+        state.rejected_files = frozenset()
         state.removed_kinds = remaining
         state.stripped_image = state.stripped_image or "image" in remaining
         log("Retrying model request without inline media")
-        return Retry(replace(request, messages=_without_media(state.base, present, frozenset(), fallback_prompt)))
+        return Retry(replace(request, messages=_without_media(state.base, present, ids, fallback_prompt)))
 
     events = attempts(inner, first, without_rejected_media)
     async with closing_async_stream(events):
         async for event in events:
             yield event
-    if (
-        state.transcoded_webp
-        and not state.stripped_image
-        and state.webp_trigger is not None
-        and webp.should_learn_webp_unsupported(state.webp_trigger)
-    ):
-        webp.LEARNED_WEBP_UNSUPPORTED.add(route)
-    # Successful removal of a whole named kind can teach the route; partial item removal cannot.
-    if state.failure is not None and (learned := _names_capability_gap(state.failure, state.removed_kinds)):
-        _LEARNED_UNSUPPORTED.setdefault(route, set()).update(learned)
+    _remember_successful_omissions(state, inner, request)
