@@ -237,7 +237,8 @@ it("keeps the agent linked from Contacts in view until its scope is cleared", as
     />,
   );
   await screen.findByRole("button", { name: "Expand Reader agent" });
-  const pane = screen.getByRole("main");
+  expect(screen.queryByRole("main")).not.toBeInTheDocument();
+  const pane = screen.getByRole("region", { name: "Connections" });
   // jsdom has no layout. Simulate the scroll of the offscreen target row.
   vi.spyOn(Element.prototype, "scrollIntoView").mockImplementation(function (
     this: HTMLElement,

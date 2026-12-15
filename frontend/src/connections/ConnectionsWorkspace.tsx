@@ -313,7 +313,11 @@ function WorkspaceLayout({
           {navigation}
         </aside>
       )}
-      <main ref={pane} className="min-h-0 min-w-0 overflow-y-auto">
+      <section
+        ref={pane}
+        aria-label="Connections"
+        className="min-h-0 min-w-0 overflow-y-auto"
+      >
         <div
           className={`mx-auto max-w-6xl space-y-4 ${wide ? "px-7 py-6" : "px-4 pt-2 pb-6 sm:px-6"}`}
         >
@@ -400,7 +404,7 @@ function WorkspaceLayout({
             </Alert>
           )}
         </div>
-      </main>
+      </section>
     </div>
   );
 }
