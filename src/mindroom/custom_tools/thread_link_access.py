@@ -9,14 +9,15 @@ from typing import TYPE_CHECKING, Any
 import nio
 from aiohttp import ClientError
 
-from mindroom.contacts.store import is_contact_room
+from mindroom.contacts.store import is_contact_room, read_contacts
 from mindroom.custom_tools.attachment_helpers import room_access_allowed
 from mindroom.custom_tools.room_read_history import RoomReadHistoryWindow
-from mindroom.matrix.client_visible_messages import RawRoomEventResponse, room_timeline_event_source
+from mindroom.matrix.client_visible_messages import room_timeline_event_source
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.event_types import VISIBLE_MESSAGE_EVENT_TYPES
 from mindroom.matrix.history_visibility import is_valid_history_timestamp
-from mindroom.matrix.room_thread_pages import RoomThreadsPageError, raw_room_messages_page
+from mindroom.matrix.room_membership import cached_joined_member_ids
+from mindroom.matrix.room_thread_pages import RoomThreadsPageError, raw_room_event, raw_room_messages_page
 from mindroom.matrix.thread_fork_access import RoomAudience, read_room_audience, room_audience_has_history
 from mindroom.matrix.thread_links import Endpoint, is_event_id, is_room_id
 from mindroom.matrix.thread_membership import (
@@ -26,7 +27,7 @@ from mindroom.matrix.thread_membership import (
     resolve_event_thread_membership,
 )
 from mindroom.matrix_content_keys import THREAD_SUMMARY_CONTENT_KEY
-from mindroom.requester_identity import equivalent_requester_ids, is_human_requester_id
+from mindroom.requester_identity import equivalent_requester_ids, is_human_requester_id, is_persisted_managed_entity_id
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -46,6 +47,30 @@ class LinkAccess:
     _rooms: dict[str, tuple[RoomAudience, RoomReadHistoryWindow] | None] = field(default_factory=dict)
     _events: dict[tuple[str, str], dict[str, Any] | None] = field(default_factory=dict)
     _audience: dict[tuple[str, str, int], bool] = field(default_factory=dict)
+
+    async def discovery_rooms(self) -> list[str]:
+        """Prefilter partial discovery; selected rooms and evidence still need live authorization."""
+        ctx = self.context
+        output = await self.room(ctx.room_id)
+        if output is None or output[0].history.visibility == "world_readable":
+            return []
+        config, paths = ctx.current_config, ctx.runtime_paths
+        audience = {ctx.requester_id}
+        audience.update(
+            member for member in output[0].members if not is_persisted_managed_entity_id(member, config, paths)
+        )
+        required = [equivalent_requester_ids(member, config, paths) for member in audience]
+        excluded = {ctx.room_id, *ctx.client.encrypted_rooms}
+        excluded.update(record.room_id for record in read_contacts(paths).contacts if record.room_id is not None)
+        return sorted(
+            room_id
+            for room_id, room in ctx.client.rooms.items()
+            if room_id not in excluded
+            and not room.encrypted
+            and is_room_id(room_id)
+            and (joined := cached_joined_member_ids(room))
+            and all(not joined.isdisjoint(ids) for ids in required)
+        )
 
     async def room(self, room_id: str) -> tuple[RoomAudience, RoomReadHistoryWindow] | None:
         """Require a proven clear room, tool read scope, and current requester membership."""
@@ -139,15 +164,13 @@ class LinkAccess:
     async def _read_event(self, room_id: str, event_id: str) -> dict[str, Any] | None:
         if not is_event_id(event_id) or (room := await self.room(room_id)) is None:
             return None
-        client = self.context.client
-        method, path = nio.Api.room_get_event(client.access_token, room_id, event_id)
         try:
-            response = await client._send(RawRoomEventResponse, method, path, response_data=(room_id,))
-        except LINK_READ_ERRORS:
+            event = await raw_room_event(self.context.client, room_id, event_id)
+        except (RoomThreadsPageError, *LINK_READ_ERRORS):
             return None
-        if not isinstance(response, RawRoomEventResponse) or not isinstance(response.event, nio.Event):
+        if not isinstance(event, nio.Event):
             return None
-        source = self.event_source(room_id, response.event)
+        source = self.event_source(room_id, event)
         if (
             source is None
             or source.get("event_id") != event_id

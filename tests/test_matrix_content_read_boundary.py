@@ -20,7 +20,6 @@ _RAW_READERS = {
     "custom_tools/chat_ui.py": "reads a canvas's metadata and the state a person's Chat shared",
     "custom_tools/matrix_conversation_operations.py": "hands its page to resolve_latest_visible_messages",
     "custom_tools/room_read_history.py": "reads the original fork marker to authorize derived titles",
-    "custom_tools/thread_link_access.py": "checks wire relations and summary markers without reading message text",
     "matrix/client_delivery.py": "the write boundary: its request sends content and answers with an event ID",
     "matrix/client_visible_messages.py": "hands one point read to resolve_latest_visible_messages",
     "matrix/history_visibility.py": "walks membership events",

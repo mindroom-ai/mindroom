@@ -46,6 +46,23 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("enforce_turn_authori
 
 
 @pytest.mark.parametrize(
+    "failure",
+    [nio.RoomGetEventError("Unavailable", code) for code in ("M_NOT_FOUND", "M_SENDER_IGNORED", "M_FORBIDDEN")]
+    + [TimeoutError("Point read timed out"), nio.LocalProtocolError("Client not ready")],
+)
+async def test_unavailable_point_read_is_not_link_evidence(
+    server: ThreadLinksMatrix,
+    failure: nio.RoomGetEventError | TimeoutError | nio.LocalProtocolError,
+) -> None:
+    """Ignore missing or unreadable originals even when the journal has them."""
+    ctx = server.context
+    await server.message(ctx.room_id, "$planning")
+    assert await LinkAccess(ctx).event(ctx.room_id, "$planning") is not None
+    cast("AsyncMock", ctx.client._send).side_effect = [failure]
+    assert await LinkAccess(ctx).event(ctx.room_id, "$planning") is None
+
+
+@pytest.mark.parametrize(
     "denied",
     [
         "requester-left",
@@ -68,7 +85,11 @@ async def test_pair_hidden_without_both_history_and_audience_proofs(server: Thre
         await server.ingest(event)
     assert (await server.tool())["links"]
     if denied == "requester-left":
-        server.rooms[notes].users.pop(server.context.requester_id)
+        state = room_state_from_room(server.rooms[notes])
+        state.events = [event for event in state.events if event.get("state_key") != server.context.requester_id]
+        cast("AsyncMock", server.context.client.room_get_state).side_effect = lambda room_id: (
+            state if room_id == notes else room_state_from_room(server.rooms[work])
+        )
     elif denied == "wider-output":
         server.rooms[work].add_member("@not-in-notes:example.org", "Not in notes", None)
     elif denied in ("same-room-old", "local-audience-old"):

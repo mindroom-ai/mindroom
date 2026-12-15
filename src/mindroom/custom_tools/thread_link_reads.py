@@ -131,7 +131,9 @@ async def _revision_visible(access: LinkAccess, message: VisibleMessage, origina
 
 
 async def _has_anchor(access: LinkAccess, endpoint: Endpoint, event_id: str) -> bool:
-    return bool(await access.anchor(endpoint, endpoint.thread_id) and await access.anchor(endpoint, event_id))
+    return await access.anchor(endpoint, endpoint.thread_id) is not None and (
+        event_id == endpoint.thread_id or await access.anchor(endpoint, event_id) is not None
+    )
 
 
 async def _reference_edges(
@@ -274,7 +276,7 @@ async def collect_thread_links(
     endpoints = (focus,) if selected is None else (focus, selected)
     always = tuple(dict.fromkeys(ep.room_id for ep in endpoints))
     offset = room_page * _ROOM_LIMIT
-    candidates = [] if other is not None else sorted(ctx.client.rooms.keys() - {focus.room_id})
+    candidates = [] if other is not None else await access.discovery_rooms()
     rooms = tuple(dict.fromkeys((*always, *candidates[offset : offset + _ROOM_LIMIT])))
     next_page = room_page + 1 if len(candidates) > offset + _ROOM_LIMIT else None
     records: set[LinkRecord] = set()

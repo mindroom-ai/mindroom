@@ -11,6 +11,7 @@ import nio
 import pytest
 from nio.crypto.attachments import decrypt_attachment
 
+from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.matrix.thread_links import ORIGIN_KEY
 from mindroom.matrix_content_keys import SUPPRESS_PUSH_KEY
@@ -18,6 +19,7 @@ from mindroom.message_target import MessageTarget
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
+from tests.matrix_state_helpers import room_state_from_room
 from tests.support.thread_links import server as server  # noqa: PLC0414
 from tests.test_matrix_agent_discovery import context as context  # noqa: PLC0414
 
@@ -379,6 +381,51 @@ async def test_a_focused_counterpart_reveals_historical_projected_evidence(serve
     ]
 
 
+@pytest.mark.parametrize(
+    "unrelated",
+    ["requester-not-joined", "encrypted-room", "encrypted-id", "contact", "wider-output"],
+)
+async def test_unrelated_rooms_do_not_create_discovery_pages(server: ThreadLinksMatrix, unrelated: str) -> None:
+    """Rooms ruled out by discovery must not count towards the page budget."""
+    ctx = server.context
+    await server.message(ctx.room_id, "$planning")
+    room_ids = [f"!unrelated-{i}:example.org" for i in range(9)]
+    for room_id in room_ids:
+        room = server.add_room(room_id)
+        if unrelated == "requester-not-joined":
+            room.users.pop(ctx.requester_id)
+        elif unrelated == "encrypted-room":
+            room.encrypted = True
+        elif unrelated == "encrypted-id":
+            ctx.client.encrypted_rooms.add(room_id)
+    if unrelated == "contact":
+        records = [
+            ContactRecord(
+                id=f"contact-{i}",
+                status="active",
+                reason="Example",
+                room_id=room_id,
+                requester=ContactParty(kind="remote_agent", id="@remote:example.org", owner=None),
+                target=ContactParty(kind="person", id=ctx.requester_id, owner=ctx.requester_id),
+                requester_side=ContactSide(),
+                target_side=ContactSide(),
+                origin_room_id=None,
+                origin_thread_id=None,
+            )
+            for i, room_id in enumerate(room_ids)
+        ]
+        update_contacts(ctx.runtime_paths, lambda book: book.contacts.extend(records))
+    elif unrelated == "wider-output":
+        server.rooms[ctx.room_id].add_member("@output-only:example.org", "Output only", None)
+
+    result = await server.tool()
+    assert result["status"] == "ok"
+    assert result["links"] == []
+    assert result["next_room_page"] is None
+    state_reads = {call.args[0] for call in cast("AsyncMock", ctx.client.room_get_state).await_args_list}
+    assert state_reads.isdisjoint(room_ids)
+
+
 async def test_manual_discovery_pages_rooms_and_prioritizes_the_just_linked_pair(server: ThreadLinksMatrix) -> None:
     """A fresh link is visible now and can be found from a room page after losing the turn hint."""
     work = server.context.room_id
@@ -395,6 +442,27 @@ async def test_manual_discovery_pages_rooms_and_prioritizes_the_just_linked_pair
     assert first["links"] == []
     second = await server.tool(room_page=first["next_room_page"])
     assert [row["thread_id"] for row in second["links"]] == ["$far"]
+
+
+async def test_target_and_turn_hint_bypass_partial_discovery(server: ThreadLinksMatrix) -> None:
+    """Live access can prove a counterpart when its sync roster is incomplete."""
+    work, notes = server.rooms
+    await server.message(work, "$planning")
+    await server.message(notes, "$notes")
+    member = "@other:example.org"
+    for room in server.rooms.values():
+        room.add_member(member, "Other", None)
+    state = room_state_from_room(server.rooms[notes])
+    server.rooms[notes].users.pop(member)
+    cast("AsyncMock", server.context.client.room_get_state).side_effect = lambda room_id: (
+        state if room_id == notes else room_state_from_room(server.rooms[work])
+    )
+    target = {"room_id": notes, "thread_id": "$notes"}
+    assert (await server.tool("link", **target))["changed"]
+    assert (await server.tool())["links"]
+    server.context = replace(server.context, _recent_thread_link=[])
+    assert (await server.tool())["links"] == []
+    assert (await server.tool(**target))["links"]
 
 
 async def test_busy_relation_threads_can_link_list_and_unlink(server: ThreadLinksMatrix) -> None:
