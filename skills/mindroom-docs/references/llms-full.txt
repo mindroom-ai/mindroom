@@ -8777,12 +8777,15 @@ Revoking the human's access to the agent, or disabling `personal_rooms`, cancels
 
 | Log message | What blocked onboarding and what to check |
 | --- | --- |
-| `Personal-room validation failed for an onboarding trigger` | An existing room failed ownership or membership checks; resolve any alias collision and give the agent enough room power to remove unauthorized guests. |
+| `Personal-room validation failed for an onboarding trigger` | An existing room failed ownership or membership checks; resolve any alias collision, restore the agent's room admin power if it was demoted, or handle a guest the agent cannot remove as described below. |
 | `Personal-room imported roster has unattested members` | The log names unlisted members of an adopted room; remove them or correct the [adoption record](#adopting-an-existing-room) for participants meant to have access before MindRoom sends the invite, admin grant, or welcome. |
 | `Personal-room validation failed for an owner membership event` | An owner join or profile change found a room that fails those checks; fix the room's ownership or membership even though the agent keeps answering there. |
 | `Personal-room onboarding trigger failed` | Check the logged cause, such as an invite refused by the human's homeserver, and fix it before retrying. |
 | `Personal-room reconciliation failed` | An automatic retry failed; the log shows the attempt number and how long until the next try. |
 | `Personal-room reconciliation recovered` | Reconciliation succeeded after earlier failures; `failed_attempts` says how many. |
+
+If a guest's room power level is equal to or higher than the agent's, ask the guest to leave or lower their own power below the agent's.
+A room administrator with higher power than the guest can also remove the guest or lower their power below the agent's.
 
 MindRoom leaves an adopted room unchanged while it fails the roster check.
 
