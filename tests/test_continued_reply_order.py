@@ -50,7 +50,10 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
     from mindroom.coalescing.batch import PreparedTurn
+    from mindroom.conversation_resolver import MessageContext
     from mindroom.delivery_gateway import ResponseIdentity
+    from mindroom.dispatch_handoff import DispatchEvent, DispatchPayloadMetadata
+    from mindroom.matrix.media import MatrixMediaEvent
     from mindroom.response_turn import ResponseTurnContext
     from mindroom.runtime_shutdown import RuntimeShutdownIntent
     from mindroom.turn_policy import PreparedDispatch
@@ -633,3 +636,102 @@ async def test_interrupted_approval_releases_to_replay_before_queue(
                 await _assert_idle(bot, _ROOT, source.event_id, _NEXT)
     finally:
         await shutdown_approval_runtime()
+
+
+@pytest.mark.asyncio
+async def test_promoted_replayed_upload_prepares_before_queue(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A new caption promotes the old standalone upload to its existing reply thread."""
+    upload = _image_event(event_id=_ROOT, server_timestamp=_AT + 1)
+    caption = _text_event(event_id="$caption", body="Count the boxes", thread_id=_ROOT, server_timestamp=_AT + 2)
+    caption.source["content"]["m.mentions"] = {"user_ids": [_BOT]}
+    shown = await _interrupt(tmp_path, upload)
+    assert shown.thread_id == _ROOT
+    order: list[str | None] = []
+
+    async def stream(ctx: ResponseTurnContext, *_args: object, **_kwargs: object) -> AsyncIterator[str]:
+        order.append(ctx.reply_to_event_id)
+        yield "An answer."
+
+    with patch_response_runner_module(stream_agent_response=stream, typing_indicator=_noop_typing):
+        async with _bot(tmp_path, "$after-", debounce_ms=500) as bot:
+            assert set(bot._response_runner.lifecycle_coordinator.continued_replies) == {_ROOT}
+            resolver = bot._conversation_resolver
+            extract = resolver.extract_dispatch_context
+            loading, resume = asyncio.Event(), asyncio.Event()
+
+            async def pause(
+                room: nio.MatrixRoom,
+                event: DispatchEvent | MatrixMediaEvent,
+                *,
+                thread_id: str | None,
+                payload_metadata: DispatchPayloadMetadata | None = None,
+                requester_id: str | None = None,
+            ) -> MessageContext:
+                if event.event_id == caption.event_id:
+                    assert thread_id == _ROOT
+                    loading.set()
+                    await resume.wait()
+                return await extract(
+                    room,
+                    event,
+                    thread_id=thread_id,
+                    payload_metadata=payload_metadata,
+                    requester_id=requester_id,
+                )
+
+            monkeypatch.setattr(resolver, "extract_dispatch_context", pause)
+            waiting = _observe_thread_wait(bot, monkeypatch)
+            await _admit(bot, caption)
+            bot.release_pending_turn_journal_replay()
+            try:
+                await asyncio.wait_for(loading.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+                follow_up = _follow_up("queue", sender=_SECOND_USER)
+                follow_up.source["content"]["m.mentions"] = {"user_ids": [_BOT]}
+                await _admit(bot, follow_up)
+                await _wait_for(lambda: waiting.is_set() or bool(order))
+                assert not order
+            finally:
+                resume.set()
+            await _settled(bot, _ROOT, caption.event_id, _NEXT)
+            record = await bot._turn_store.get_turn_record(caption.event_id)
+            assert record is not None
+            assert record.source_event_ids == (_ROOT, caption.event_id)
+            assert order == [caption.event_id, _NEXT]
+            recovered = await bot.journal_principal().replies.load(shown.reply_id)
+            assert recovered is not None
+            assert recovered.state is rl.ReplyState.COMPLETED
+            assert recovered.event_id == shown.event_id
+            await _assert_idle(bot, _ROOT, _ROOT, caption.event_id, _NEXT)
+
+
+@pytest.mark.asyncio
+async def test_managed_chatter_does_not_join_addressed_replay_follow_up(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A later mention cannot carry an unmentioned managed message into a replay follow-up."""
+    source = _text_event(event_id=_ROOT, body="Inventory", server_timestamp=_AT + 1)
+    await _interrupt(tmp_path, source)
+    router = "@mindroom_router:localhost"
+    chatter = _text_event(event_id="$chatter", body="Nothing to do.", sender=router, thread_id=_ROOT)
+    follow_up = _follow_up("queue", sender=router)
+    follow_up.source["content"]["m.mentions"] = {"user_ids": [_BOT]}
+    order: list[str | None] = []
+
+    async def stream(ctx: ResponseTurnContext, *_args: object, **_kwargs: object) -> AsyncIterator[str]:
+        order.append(ctx.reply_to_event_id)
+        yield "An answer."
+
+    with patch_response_runner_module(stream_agent_response=stream, typing_indicator=_noop_typing):
+        async with _bot(tmp_path, "$after-") as bot:
+            with_responder_access(bot.config, bot.agent_name, users=(_USER, router))
+            waiting = _observe_thread_wait(bot, monkeypatch)
+            async with _pause_preparation(bot, monkeypatch, _ROOT):
+                await _admit(bot, chatter, follow_up)
+                await asyncio.wait_for(waiting.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+            await _settled(bot, _ROOT, chatter.event_id, _NEXT)
+            record = await bot._turn_store.get_turn_record(_NEXT)
+            assert record is not None
+            assert record.source_event_ids == (_NEXT,)
+            assert order == [_ROOT, _NEXT]
+            await _assert_idle(bot, _ROOT, _ROOT, chatter.event_id, _NEXT)

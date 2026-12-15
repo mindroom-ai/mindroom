@@ -1341,8 +1341,8 @@ class TurnDispatcher:
             or event.event_id,
             event_source=context_event.source,
         )
-        if thread_id is None and target.resolved_thread_id is not None:
-            # A room-lane upload or submission can move during collection; only now is its root fixed.
+        if target.resolved_thread_id is not None:
+            # Collection can move uploads across lanes; reserve for the fixed target before loading context.
             conversations = self.deps.response_runner.lifecycle_coordinator
             for claim in turn.claims:
                 conversations.hold_interrupted_replay(claim, room.room_id, target.resolved_thread_id)

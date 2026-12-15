@@ -970,8 +970,7 @@ class CoalescingGate:
         ):
             return key
         if (
-            not preparing
-            and pending_event.facts.origin.blocks_unmentioned_managed_sender
+            pending_event.facts.origin.blocks_unmentioned_managed_sender
             and event.raw_event is None
             and event.for_another_participant is not False
             and not any(queued.event.sender == event.sender for queued in self._queued_pending_events(follow_up_key))
