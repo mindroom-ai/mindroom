@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from dataclasses import replace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi.testclient import TestClient
+from httpx import ASGITransport, AsyncClient
 
 from mindroom.agent_reply_membership import (
     AgentReplyMembershipIndex,
@@ -15,9 +18,10 @@ from mindroom.agent_reply_membership import (
     _AgentReplyMembershipSnapshot,
     _GrantRoomMembership,
 )
-from mindroom.api import main
+from mindroom.api import client_agents, main
 from mindroom.api.client_sessions import client_session_store
 from mindroom.api.config_lifecycle import require_api_state
+from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig
 from mindroom.config.generated_agents import GeneratedAgentInfo
 from mindroom.config.main import Config
@@ -26,6 +30,7 @@ from mindroom.config.personal_agents import (
     GeneratedAgentEdits,
     PersonalAgentRoster,
     PersonalAgentRosterEntry,
+    live_generated_agent_owners,
 )
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import ROUTER_AGENT_NAME, resolve_runtime_paths
@@ -169,7 +174,7 @@ def test_discovery_requires_an_access_checked_caller_and_config(paths: RuntimePa
     assert _get(current_entity_id(ROUTER_AGENT_NAME, paths).full_id, olm=olm).status_code == 403
 
 
-def test_generated_agents_never_discovered_by_non_owners(paths: RuntimePaths) -> None:
+def test_generated_agents_never_discovered_by_non_owners(paths: RuntimePaths, monkeypatch: pytest.MonkeyPatch) -> None:
     """Permissive reply and invite policies cannot expose generated agents to guests or even admins."""
     open_room = {"current_room_members": True}
     permissive = {
@@ -232,7 +237,10 @@ def test_generated_agents_never_discovered_by_non_owners(paths: RuntimePaths) ->
     persist_offline_entity_accounts(config, paths)
     publish_api_config(main.app, config)
 
+    read_owners = Mock(wraps=live_generated_agent_owners)
+    monkeypatch.setattr(client_agents, "live_generated_agent_owners", read_owners)
     assert _get(_ALICE).json() == {"agents": []}
+    read_owners.assert_not_called()
     created = {"user_id": "@mindroom_created:localhost", "kind": "agent"}
     assert _get(_CAROL).json() == {"agents": [created]}
     assert _get(_ALIAS).json() == {
@@ -242,6 +250,7 @@ def test_generated_agents_never_discovered_by_non_owners(paths: RuntimePaths) ->
             {"user_id": "@mindroom_personal:localhost", "kind": "agent"},
         ],
     }
+    assert read_owners.call_count == 2
 
 
 def test_generated_agent_discovery_honors_live_co_owner_revocation(paths: RuntimePaths) -> None:
@@ -270,6 +279,112 @@ def test_generated_agent_discovery_honors_live_co_owner_revocation(paths: Runtim
 
     assert _get(_CAROL).json() == {"agents": []}
     assert _get(_BOB).json() == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("publication", "expected_agents", "expected_reads"),
+    [
+        ("unchanged", ("a_shared", "created"), 1),
+        ("same-policy", None, 2),
+        ("new-policy", ("b_shared",), 2),
+        ("unavailable", None, 1),
+    ],
+    ids=["unchanged", "same-policy", "new-policy", "unavailable"],
+)
+async def test_discovery_rechecks_state_after_nonblocking_roster_read(
+    paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+    publication: str,
+    expected_agents: tuple[str, ...] | None,
+    expected_reads: int,
+) -> None:
+    """The loop can publish changes while a read is blocked; stale results cannot authorize discovery."""
+    config = Config.model_validate(
+        {
+            "rooms": {"lobby": {}, "office": {}},
+            "agents": {
+                "a_shared": {"display_name": "Old room agent", "access": {"members_of_rooms": ["lobby"]}},
+                "b_shared": {"display_name": "New room agent"},
+                "created": {"display_name": "Created", "access": {"users": [_ALICE]}},
+            },
+        },
+    )
+    config.record_generated_agents(
+        {"created": GeneratedAgentInfo(created=True, allowed_tools=(), owners=(_ALICE,))},
+        added_agents_section=False,
+    )
+    persist_offline_entity_accounts(config, paths)
+    publish_api_config(main.app, config)
+    state = require_api_state(main.app)
+    memberships = AgentReplyMembershipIndex()
+    memberships.invalidate(config, reason="initial policy")
+
+    async def publish_membership() -> None:
+        pending = memberships.snapshot
+        (room,) = pending.rooms
+        memberships._publish(
+            replace(
+                pending,
+                rooms=(replace(room, room_id=_ROOM, ready=True, raw_joined_user_ids=frozenset({_ALICE})),),
+                possible_joined_room_ids=frozenset({_ROOM}),
+                refresh_required=False,
+            ),
+        )
+
+    refresh = AsyncMock(side_effect=publish_membership)
+    bind_test_embedded_runtime(
+        main.app,
+        agent_reply_memberships=memberships,
+        refresh_agent_reply_memberships_when_needed=refresh,
+    )
+
+    loop = asyncio.get_running_loop()
+    started, release = asyncio.Event(), threading.Event()
+    reads = 0
+
+    def read_owners(_paths: RuntimePaths) -> dict[str, list[str]]:
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(timeout=5), "Roster read blocked the event loop"
+            return {"created": [_ALICE]}
+        return {}
+
+    async def progress_during_read() -> None:
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            refresh.assert_awaited_once_with()
+            if publication == "unavailable":
+                state.snapshot = replace(state.snapshot, runtime_config=None)
+            elif publication != "unchanged":
+                updated = config.model_copy(deep=True)
+                if publication == "new-policy":
+                    del updated.agents["a_shared"]
+                    updated.agents["b_shared"].access = ResponderAccessConfig(members_of_rooms=["office"])
+                memberships.invalidate(updated, reason="reload during roster read")
+                state.snapshot = replace(state.snapshot, runtime_config=updated)
+        finally:
+            release.set()
+
+    monkeypatch.setattr(client_agents, "live_generated_agent_owners", read_owners)
+    token = client_session_store(main.app).create(_ALICE).token
+    async with AsyncClient(transport=ASGITransport(app=main.app), base_url="https://mindroom.example.org") as client:
+        response, _ = await asyncio.gather(
+            client.get(_PATH, headers={"Origin": _ORIGIN, "Authorization": f"Bearer {token}"}),
+            progress_during_read(),
+        )
+
+    assert response.status_code == (503 if expected_agents is None else 200), response.json()
+    if expected_agents is not None:
+        assert response.json() == {
+            "agents": [{"user_id": f"@mindroom_{name}:localhost", "kind": "agent"} for name in expected_agents],
+        }
+    elif publication == "unavailable":
+        assert response.json() == {"detail": "Agent discovery is not available."}
+    assert refresh.await_count == (2 if publication == "new-policy" else 1)
+    assert reads == expected_reads
 
 
 def test_private_workspace_uses_one_shared_identity(paths: RuntimePaths) -> None:

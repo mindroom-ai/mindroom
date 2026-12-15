@@ -53,7 +53,6 @@ from mindroom.delegation.sessions import (
     load_paused_child_tools,
     reserve_subagent_turn,
     update_subagent_turn,
-    update_subagent_turn_sync,
 )
 from mindroom.delegation.state import (
     RESTART_INTERRUPTION_REASON,
@@ -413,7 +412,7 @@ async def reserve_child_turn(
         child.adopt_retained_attempt(retained)
 
 
-def note_child_run_id(
+async def note_child_run_id(
     child: DelegationChild,
     run_id: str,
     runtime_paths: RuntimePaths,
@@ -432,7 +431,7 @@ def note_child_run_id(
     if model_changed:
         child.model_name = model_name
         _publish(child.delegation_id, lambda feed: feed.model(model_name))
-    update_subagent_turn_sync(child, runtime_paths)
+    await update_subagent_turn(child, runtime_paths)
 
 
 async def start_child_turn(

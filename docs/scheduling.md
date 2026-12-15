@@ -128,7 +128,9 @@ With `new_thread=True`, a silent schedule posts any finding or failure as a new 
 Pass `silent=True` or `silent=False` to `scheduler(action="edit", ...)` or toggle silent delivery in the dashboard to change the mode.
 
 Outside contact rooms, a silent run with no visible reply records a room-readable `io.mindroom.scheduled.run` audit event when it has nothing to report or a hook suppresses its reply.
-The event can include bounded tool previews even when `show_tool_calls` is off; the task text and the audit travel through Matrix and are subject to homeserver retention.
+For eligible visible wakes, `show_tool_calls: false` hides tool details in the no-report audit.
+Genuinely silent runs can still include bounded tool previews in the audit with `show_tool_calls: false`.
+The task text and the audit travel through Matrix and are subject to homeserver retention.
 
 Each silent run writes a JSON receipt to `<agent-workspace>/.mindroom/scheduled_runs/`, so you can check what a silent run did.
 A receipt records the prompt, room, thread, `status` (`started` or `completed`), `result` (`reported`, `no_report`, or `suppressed`), the final response text, and UTC start and completion times.

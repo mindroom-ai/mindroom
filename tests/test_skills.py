@@ -137,6 +137,12 @@ def test_bundled_mindroom_docs_skill_is_discoverable(tmp_path: Path, monkeypatch
     assert "references/reference-index.md" in instructions["files"]
     index = _call(skills, "skill", "mindroom-docs", "references/reference-index.md")
     assert "page__deployment__hosted-matrix__index.md" in index["content"]
+    cli_map = _call(skills, "skill", "mindroom-docs", "references/page__cli__index.md")
+    assert "`#config-init`" in cli_map["content"]
+    assert "`page__cli__config.md`" in cli_map["content"]
+    config = _call(skills, "skill", "mindroom-docs", "references/page__cli__config.md")
+    assert "### config init" in config["content"]
+    assert "## doctor" not in config["content"]
 
 
 @pytest.mark.parametrize("skill_name", ["open-knowledge-format", "agent-conversations", "overleaf"])
@@ -677,7 +683,7 @@ def test_bundled_large_support_file_is_auto_saved(tmp_path: Path) -> None:
     )
     assert skills is not None
     [tool] = adapt_toolkit(skills).functions
-    path = "references/page__cli__index.md"
+    path = "references/page__tools__execution-and-coding__index.md"
     receipt = tool.entrypoint("mindroom-docs", path)["mindroom_tool_output"]
     assert receipt["status"] == "saved_to_file"
     assert receipt["auto_saved"]
