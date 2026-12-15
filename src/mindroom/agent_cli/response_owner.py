@@ -5,7 +5,6 @@ from __future__ import annotations
 import time
 from dataclasses import replace
 from difflib import get_close_matches
-from functools import partial
 from typing import TYPE_CHECKING, TypedDict
 
 from mindroom.agent_cli.session import (
@@ -22,7 +21,7 @@ from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog, Unkn
 from mindroom.tool_system.runtime_context import DetachedToolRuntime
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable, Mapping
+    from collections.abc import Awaitable, Callable, Mapping
 
     from mindroom.agent_cli.lifetime import CliTurnLifetime
     from mindroom.agent_cli.turn import ContextDocument
@@ -80,13 +79,13 @@ def tool_catalog(
 
 
 async def _toolkit_suggestion(
-    bindings: Iterable[PreparedAgentToolBinding],
+    catalog: PreparedAgentToolCatalog,
     name: str,
     expected_target: ResolvedWorkerTarget,
 ) -> str | None:
     # Only a prepared function can be checked live. A typo must never materialize a deferred toolkit.
     authorized: set[str] = set()
-    for binding in bindings:
+    for binding in catalog.bindings():
         if binding.key.toolkit in authorized:
             continue
         try:
@@ -104,12 +103,14 @@ def _build_cli_authorizer(
     *,
     reload_ends_run: bool,
 ) -> Callable[[LiveTurnTools, ToolKey | str, dict[str, object]], Awaitable[None]]:
+    bindings: dict[tuple[int, ToolKey], PreparedAgentToolBinding] = {}
+
     async def authorize(owner: LiveTurnTools, key: ToolKey | str, _arguments: dict[str, object]) -> None:
         current = owner.catalog
 
         def check_authority(target: ToolKey | str) -> None:
             # An unknown bare toolkit cannot build anything; only deferred materialization needs the broad check.
-            if isinstance(target, str) and not current.has_deferred_toolkit(target):
+            if isinstance(target, str) and not current.is_deferred(target):
                 return
             try:
                 check_prepared_catalog_authority(current, key=target)
@@ -118,21 +119,20 @@ def _build_cli_authorizer(
                     owner.end_run_for_reload()
                 raise CliCatalogReloadedError(_RELOADED) from exc
 
-        async def authorize_binding(binding: PreparedAgentToolBinding) -> None:
-            check_authority(binding.key)
-            await authorize_prepared_tool_call(binding, expected_worker_target=expected_target)
-
+        # Before binding, so a refused catalog builds no deferred toolkit.
         check_authority(key)
-        deferred_shorthand = isinstance(key, str) and current.has_deferred_toolkit(key)
-        try:
-            await current.bind(key, check_current=lambda: check_authority(key), authorize=authorize_binding)
-        except UnknownToolkitError as exc:
-            # An empty materialization isn't a typo; don't look at other owners to resolve it.
-            if not deferred_shorthand and (
-                suggestion := await _toolkit_suggestion(current.bindings(), exc.toolkit, expected_target)
-            ):
-                raise UnknownToolkitError(exc.toolkit, suggestion=suggestion) from None
-            raise
+        binding = None if isinstance(key, str) else bindings.get((id(current), key))
+        if binding is None:
+            try:
+                binding = await current.bind(key, check_current=lambda: check_authority(key))
+            except UnknownToolkitError as exc:
+                if suggestion := await _toolkit_suggestion(current, exc.toolkit, expected_target):
+                    raise UnknownToolkitError(exc.toolkit, suggestion=suggestion) from None
+                raise
+            bindings[(id(current), binding.key)] = binding
+        # Again after the bind's awaits, so the same check in the call below, which runs first, never refuses.
+        check_authority(binding.key)
+        await authorize_prepared_tool_call(binding, expected_worker_target=expected_target)
 
     return authorize
 
@@ -199,7 +199,6 @@ def bind_response_owner(
         ),
         catalog=catalog,
         authorize=authorize,
-        suggest_toolkit=partial(_toolkit_suggestion, expected_target=expected_target),
         context=context_documents,
         output_file_policy=output_file_policy,
         delegation_depth=delegation_depth,

@@ -15,11 +15,12 @@ from mindroom.mcp.config import validate_mcp_agent_overrides
 from mindroom.mcp.errors import MCPTimeoutError
 from mindroom.mcp.manager import MCPServerManager
 from mindroom.mcp.registry import (
+    cached_mcp_function_names,
     mcp_tool_entries,
     mcp_tool_name,
     with_catalog_function_names,
 )
-from mindroom.mcp.toolkit import MindRoomMCPToolkit, bind_mcp_server_manager
+from mindroom.mcp.toolkit import bind_mcp_server_manager
 from mindroom.mcp.types import MCPDiscoveredTool, MCPServerCatalog, MCPServerState
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.declarations import SetupType, ToolManagedInitArg, ToolStatus
@@ -370,10 +371,7 @@ def test_mcp_tool_registry_returns_empty_toolkit_without_bound_manager(tmp_path:
     assert toolkit.instructions is None
 
 
-def test_registry_built_toolkit_does_not_trust_remote_instructions(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_registry_built_toolkit_does_not_trust_remote_instructions(tmp_path: Path) -> None:
     """Remote guidance must not become trusted prompt instructions or a registry summary."""
     runtime_paths = _runtime_paths(tmp_path)
     config = _config(tmp_path)
@@ -396,15 +394,10 @@ def test_registry_built_toolkit_does_not_trust_remote_instructions(
     assert toolkit.instructions is None
     assert with_catalog_function_names(registry.entries)["mcp_demo"].description == "Tools provided by this MCP server"
 
-    def fail_if_constructed(*_args: object, **_kwargs: object) -> None:
-        pytest.fail("MCP name preview must not construct a toolkit")
-
-    # A deferred CLI or workflow lookup can use the published name without building a toolkit.
-    monkeypatch.setattr(MindRoomMCPToolkit, "__init__", fail_if_constructed)
-    tools = resolve_agent_tools(config, "code", registry)
-    (entry,) = (item for item in tools.candidates() if item.name == "mcp_demo")
-    assert tools.functions_for(entry, runtime_paths, None)[0] is None
-    assert tools.function_name_bound(entry, runtime_paths, None)[0] == frozenset({"demo_list_projects"})
+    metadata = registry.entries["mcp_demo"]
+    assert cached_mcp_function_names(metadata) == ("demo_list_projects",)
+    manager._states["demo"].catalog = None
+    assert cached_mcp_function_names(metadata) is None
 
 
 def test_non_oauth_mcp_toolkit_builds_for_private_per_user_worker_target(tmp_path: Path) -> None:

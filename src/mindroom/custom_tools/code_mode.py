@@ -686,14 +686,10 @@ class _ScriptCalls:
             await self._authorize(binding)
             return self._single_definition(binding)
         toolkit = canonical_tool_name(selector)
-        if not self.catalog.prepared_keys(toolkit):
-            try:
-                if (key := self.catalog.exact_key(selector)) is not None:
-                    binding = await self.catalog.bind(key)
-                    if await self._available(binding):
-                        return self._single_definition(binding)
-            except UnknownToolError:
-                pass  # No exposed exact descriptor, just as for a missing selector.
+        if not self.catalog.knows_toolkit(toolkit) and (key := self.catalog.exact_key(selector)) is not None:
+            binding = await self.catalog.bind(key)
+            if await self._available(binding):
+                return self._single_definition(binding)
         definitions = []
         emitted_instructions = False
         for binding in await self._available_bindings(toolkit):

@@ -68,6 +68,7 @@ from mindroom.llm.provider import (
     RequestOverrides,
 )
 from mindroom.logging_config import get_logger
+from mindroom.mcp.registry import cached_mcp_function_names
 from mindroom.mcp.toolkit import MindRoomMCPToolkit
 from mindroom.path_confinement import read_regular_file_within_root
 from mindroom.preload_cap import cap_preload_text
@@ -1757,21 +1758,14 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
             return adapted
 
         name = deferred_entry.name
-        metadata = agent_tools.tools.entries[name]
-        functions, excluded = agent_tools.function_name_bound(
-            deferred_entry,
-            runtime_paths,
-            agent_runtime.execution.worker_target,
-        )
-
-        def eligible(function: str, toolkit: str = name, exclusions: frozenset[str] = excluded) -> bool:
-            return (
-                function not in reserved
-                and function not in exclusions
-                and (room_tools or offered_without_room(toolkit, function))
-            )
-
-        cli_deferred.append(DeferredAgentToolkit(name, metadata.description, materialize, functions, eligible))
+        metadata = agent_tools.tools.get(name)
+        declared = metadata.function_names or None if metadata and name not in {"apify", "composio"} else None
+        if metadata is not None and metadata.mcp_server_id is not None:
+            declared = cached_mcp_function_names(metadata, worker_target=agent_runtime.execution.worker_target)
+        if config.is_tool_preset(name):
+            declared = ()
+        names = None if declared is None else frozenset(declared)
+        cli_deferred.append(DeferredAgentToolkit(name, metadata.description if metadata else "", materialize, names))
     prompt_tools = (
         _PromptToolCapabilities()
         if sandboxed

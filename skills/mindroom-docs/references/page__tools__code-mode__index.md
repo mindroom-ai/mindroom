@@ -157,6 +157,7 @@ Background scripts and durable workflows import the shared helpers they use expl
 
 Use `tool("function", **arguments)` with an unambiguous exact function name, or qualify it as `tool("toolkit.function", **arguments)` or `tool(toolkit, function, **arguments)` in any mode.
 In CLI Code Mode only, a bare toolkit name is shorthand when it has a single function and the name is unambiguous.
+See the [Agent CLI](https://docs.mindroom.chat/tools/agent-cli/#discover-and-call-tools) and [workflow helper reference](https://docs.mindroom.chat/tools/workflows/#what-the-script-can-call) for when a function name needs qualification.
 The `cached=` keyword controls durable replay; pass a literal tool parameter named `cached` in a third positional mapping, as in `tool(toolkit, function, {"cached": False})`.
 For inline tool errors, `ToolError.call_id` and `ToolError.status` identify the call and its execution status when known, not whether the result was delivered.
 `shell()` returns a command's final nonzero exit code without raising for that exit, but can raise `ToolError` if the shell call fails or does not report a final exit status.

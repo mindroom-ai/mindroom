@@ -90,14 +90,12 @@ class DeferredAgentToolkit:
     """Metadata and the owning turn's normal factory; listing never calls it.
 
     Factory includes normal configuration, filtering, approval policy, and adaptation to the tools the loop runs.
-    Functions bound the toolkit's possible names; None means its names cannot be bounded without building it.
     """
 
     name: str
     description: str
     materialize: Callable[[], Awaitable[AdaptedToolkit]]
-    functions: frozenset[str] | None = None
-    eligible: Callable[[str], bool] = lambda _: True
+    declared_names: frozenset[str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,7 +193,7 @@ class PreparedAgentToolCatalog:
     _ai_policy_scope: AIPolicyScope | None = field(default_factory=current_ai_policy_scope, init=False)
     _bindings: dict[ToolKey, PreparedAgentToolBinding] = field(default_factory=dict, init=False)
     _deferred: dict[str, DeferredAgentToolkit] = field(default_factory=dict, init=False)
-    _unpublished: dict[str, dict[ToolKey, PreparedAgentToolBinding]] = field(default_factory=dict, init=False)
+    _empty_toolkits: set[str] = field(default_factory=set, init=False)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
     _call_count: int = field(default=0, init=False)
     _active_calls: int = field(default=0, init=False)
@@ -346,11 +344,9 @@ class PreparedAgentToolCatalog:
         async with self._lock:
             self._check_open()
             for toolkit in toolkits:
-                self._bindings.update(
-                    self._prepare_bindings(
-                        toolkit,
-                        [function for function in toolkit.functions if include is None or include(function)],
-                    ),
+                self._prepare(
+                    toolkit,
+                    [function for function in toolkit.functions if include is None or include(function)],
                 )
 
     async def connect(self, toolkits: Sequence[AdaptedToolkit]) -> None:
@@ -362,12 +358,12 @@ class PreparedAgentToolCatalog:
             self._check_open()
             await connect_toolkits(toolkits, self._closes)
 
-    def _prepare_bindings(
+    def _prepare(
         self,
         toolkit: AdaptedToolkit,
         functions: Sequence[ToolFunction],
         namespace: str | None = None,
-    ) -> dict[ToolKey, PreparedAgentToolBinding]:
+    ) -> None:
         """Bind ``functions`` of ``toolkit`` under ``namespace``, or each under its registered tool, ``agent`` for none."""
         bindings: dict[ToolKey, PreparedAgentToolBinding] = {}
         instructions = (toolkit.guidance,) if toolkit.guidance else ()
@@ -382,7 +378,8 @@ class PreparedAgentToolCatalog:
                 msg = f"Duplicate qualified tool: {key.toolkit}.{key.function}"
                 raise ValueError(msg)
             bindings[key] = PreparedAgentToolBinding(key, function, self, instructions)
-        return bindings
+        # Nothing is recorded until every function is bound, so a refused toolkit leaves the catalog unchanged.
+        self._bindings.update(bindings)
 
     def bindings(self) -> tuple[PreparedAgentToolBinding, ...]:
         """Return the bindings prepared so far, for a check over the whole prepared surface."""
@@ -404,104 +401,79 @@ class PreparedAgentToolCatalog:
         )
         return records
 
-    def exact_key(
-        self,
-        name: str,
-        *,
-        known_only: bool = False,
-        resolved: tuple[ToolKey, ...] = (),
-    ) -> ToolKey | None:
-        """Find an exact function without building toolkits; deferred hits still need binding and authorization."""
+    def exact_key(self, name: str) -> ToolKey | None:
+        """Match a prepared name only when no unbuilt toolkit could also own it."""
         self._check_open()
-        # A named lookup may use the keys it just inspected instead of that namespace's conservative declaration.
-        resolved_toolkit = resolved[0].toolkit if resolved else None
-        deferred = (
-            None if item.functions is None else ToolKey(item.name, name)
-            for item in self._deferred.values()
-            if item.name != resolved_toolkit
-            and (not known_only if item.functions is None else name in item.functions)
-            and item.eligible(name)
-        )
-        return exact_function_key(name, (*self._bindings, *resolved, *deferred))
+        if any(item.declared_names is None or name in item.declared_names for item in self._deferred.values()):
+            return None
+        return exact_function_key(name, self._bindings)
 
     def prepared_keys(self, toolkit: str) -> tuple[ToolKey, ...]:
         """Return the already-prepared function keys for this toolkit without loading it."""
         self._check_open()
         return tuple(key for key in self._bindings if key.toolkit == toolkit)
 
-    def has_deferred_toolkit(self, toolkit: str) -> bool:
-        """Check whether this namespace is declared but has not published bindings."""
+    def knows_toolkit(self, toolkit: str) -> bool:
+        """Check for a toolkit namespace, even if its deferred factory produced no functions."""
+        return self.is_deferred(toolkit) or toolkit in self._empty_toolkits or bool(self.prepared_keys(toolkit))
+
+    def is_deferred(self, toolkit: str) -> bool:
+        """Check whether a toolkit still needs materialization."""
         self._check_open()
         return toolkit in self._deferred
 
-    @staticmethod
-    def _lookup_binding(
-        key: ToolKey | str,
-        bindings: Mapping[ToolKey, PreparedAgentToolBinding],
-    ) -> PreparedAgentToolBinding:
+    def _lookup_binding(self, key: ToolKey | str) -> PreparedAgentToolBinding:
         if isinstance(key, str):
-            matches = tuple(known for known in bindings if known.toolkit == key)
+            matches = self.prepared_keys(key)
             if len(matches) == 1:
-                return bindings[matches[0]]
+                return self._bindings[matches[0]]
             if not matches:
                 raise UnknownToolkitError(key)
             raise AmbiguousToolkitError(key, matches)
-        binding = bindings.get(key)
+        binding = self._bindings.get(key)
         if binding is None:
-            functions = sorted(known.function for known in bindings if known.toolkit == key.toolkit)
+            functions = sorted(known.function for known in self._bindings if known.toolkit == key.toolkit)
             if not functions:
                 raise UnknownToolkitError(key.toolkit)
             msg = f"Toolkit {key.toolkit!r} has no function {key.function!r}; its functions: {', '.join(functions)}"
             raise UnknownToolError(msg)
         return binding
 
-    async def _materialize(self, deferred: DeferredAgentToolkit) -> dict[ToolKey, PreparedAgentToolBinding]:
-        if (bindings := self._unpublished.get(deferred.name)) is None:
-            with self.tool_scope():
-                toolkit = await deferred.materialize()
-            bindings = self._prepare_bindings(toolkit, toolkit.functions, deferred.name)
-            with rebind_ai_policy_scope(self._ai_policy_scope):
-                await connect_toolkits((toolkit,), self._closes)
-            self._unpublished[deferred.name] = bindings
-        return bindings
-
     async def bind(
         self,
         key: ToolKey | str,
         *,
-        check_current: Callable[[], None] = lambda: None,
-        authorize: Callable[[PreparedAgentToolBinding], Awaitable[None]] | None = None,
+        check_current: Callable[[], None] | None = None,
     ) -> PreparedAgentToolBinding:
-        """Materialize once under the turn's context; publish only after resolving and authorizing the binding.
-
-        The authorization callback must not reacquire the catalog lock.
-        """
+        """Materialize one deferred toolkit once, under the owning turn's context."""
         self._check_open()
-        check_current()
+        if check_current is not None:
+            check_current()
         toolkit_name = key if isinstance(key, str) else key.toolkit
-        # Already-prepared toolkits don't need the execution lock (dispatch can already hold it).
+        # Already-prepared toolkits do not need the execution lock; a deferred toolkit stays in ``_deferred`` across
+        # its materialization awaits and is deleted synchronously right after ``_prepare`` populates ``_bindings``.
         if toolkit_name not in self._deferred:
-            binding = self._lookup_binding(key, self._bindings)
-            if authorize is not None:
-                await authorize(binding)
-            return binding
+            return self._lookup_binding(key)
         async with self._lock:
             self._check_open()
-            check_current()
-            deferred = self._deferred.get(toolkit_name)
-            bindings = self._bindings if deferred is None else await self._materialize(deferred)
-            # Recheck before revealing any binding or cardinality, including when the factory returned no keys.
-            self._check_open()
-            check_current()
-            binding = self._lookup_binding(key, bindings)
-            if authorize is not None:
-                await authorize(binding)
-            if deferred is not None:
-                self._check_open()
+            if check_current is not None:
                 check_current()
-                self._bindings.update(self._unpublished.pop(toolkit_name))
+            deferred = self._deferred.get(toolkit_name)
+            if deferred is not None:
+                with self.tool_scope():
+                    toolkit = await deferred.materialize()
+                with rebind_ai_policy_scope(self._ai_policy_scope):
+                    await connect_toolkits((toolkit,), self._closes)
+                self._check_open()
+                if check_current is not None:
+                    check_current()
+                # A deferred toolkit's functions are reached under the name it was listed under, which an agent's
+                # build gives as the registered tool they come from.
+                self._prepare(toolkit, toolkit.functions, deferred.name)
+                if not self.prepared_keys(toolkit_name):
+                    self._empty_toolkits.add(toolkit_name)
                 del self._deferred[toolkit_name]
-            return binding
+            return self._lookup_binding(key)
 
     def approved_binding(self, toolkit: str, function: str) -> PreparedAgentToolBinding:
         """Return the binding of ``function`` whose calls an approval naming ``toolkit`` approves.
@@ -531,7 +503,6 @@ class PreparedAgentToolCatalog:
             # Each binding refers back to the catalog, so a closed catalog lets go of them, before a toolkit's close can
             # fail: refcounting then frees the turn's functions once the catalog is dropped.
             self._bindings.clear()
-            self._unpublished.clear()
             await close_toolkits(self._closes)
 
 

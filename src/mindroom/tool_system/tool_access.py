@@ -95,10 +95,7 @@ class ToolKey:
 def exact_function_key(name: str, keys: Iterable[ToolKey | None]) -> ToolKey | None:
     """Match one exposed name only when no other candidate could own it (None denotes an opaque candidate)."""
     matches = {key for key in keys if key is None or key.function == name}
-    if len(matches) > 1:
-        msg = "Tool is unavailable"
-        raise UnknownToolError(msg)
-    return next(iter(matches), None)
+    return next(iter(matches)) if len(matches) == 1 else None
 
 
 def tool_definition(tool: ToolSpec) -> dict[str, object]:

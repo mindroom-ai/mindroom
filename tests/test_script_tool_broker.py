@@ -2873,7 +2873,7 @@ def test_script_broker_refuses_a_call_outside_its_launch_grants(tmp_path: Path) 
     broker, _token = _broker(tmp_path, events=[])
     call = _claim_unowned(broker, _request()).call
     run = broker.store.get_run(call.run_id)
-    forged = replace(call, grant=ScriptToolGrant("calculator", "other"))
+    forged = ScriptToolGrant("calculator", "other")
 
     with pytest.raises(broker_module._CurrentGrantRevokedError):
         broker._prepare_execution(run, forged, "background-script:forged")

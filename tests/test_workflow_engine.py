@@ -477,11 +477,11 @@ def _offline_apify(
 
 
 @pytest.mark.asyncio
-async def test_fresh_workflow_resolves_configured_actor_beside_composio(
+async def test_fresh_workflow_requires_qualification_for_dynamic_providers(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A cold workflow can select an actor or a local tool without opening configured Composio."""
+    """Configured dynamic providers are opaque until built; qualification builds only the named toolkit."""
 
     def forbid_composio() -> None:
         pytest.fail("unrelated Composio toolkit opened")
@@ -495,12 +495,16 @@ async def test_fresh_workflow_resolves_configured_actor_beside_composio(
         ]
         await stack.start()
         try:
-            assert await stack.result("@0", "tool", tool_args(None, "append", line="a")) == "appended"
+            for index, request in enumerate(
+                (tool_args(None, "append", line="a"), tool_args(None, "apify_actor_Demo_Sample_job")),
+            ):
+                with pytest.raises(NodeFailed, match=r"^Tool is unavailable$"):
+                    await stack.result(f"@{index}", "tool", request)
+            assert builds == effects == []
             qualified = tool_args("apify", "apify_actor_Demo_Sample_job", query="same")
-            bare = tool_args(None, "apify_actor_Demo_Sample_job", query="same")
-            assert await stack.result("@1", "tool", bare) == await stack.result("@2", "tool", qualified)
-            assert builds == ["Demo/Sample.job"] * 2
-            assert effects == [("Demo/Sample.job", {"query": "same"})] * 2
+            await stack.result("@2", "tool", qualified)
+            assert builds == ["Demo/Sample.job"]
+            assert effects == [("Demo/Sample.job", {"query": "same"})]
         finally:
             await stack.engine.close()
 
@@ -616,7 +620,7 @@ async def test_fresh_workflow_requires_qualification_when_an_opaque_toolkit_can_
     stack: WorkflowStack,
     visibility: str,
 ) -> None:
-    """An opaque plugin competes without being built unless a filter rules it out."""
+    """An opaque plugin competes without being built unless the persona ceiling rules it out."""
     built: list[str] = []
     effects: list[str] = []
 
@@ -639,16 +643,19 @@ async def test_fresh_workflow_requires_qualification_when_an_opaque_toolkit_can_
         if visibility == "outside-persona":
             await stack.finish_attempt()
             await stack.start(persona={"tools": ["counter.append"]})
-        if visibility != "competing":
+        if visibility == "outside-persona":
             assert await stack.result("@1", "tool", bare) == "appended"
         else:
             with pytest.raises(NodeFailed, match=r"^Tool is unavailable$"):
                 await stack.result("@1", "tool", bare)
             assert built == effects == stack.counting_tool.lines == []
-            assert await stack.result("@2", "tool", tool_args("scribe", "append", line="draft")) == "copied"
+            if visibility == "competing":
+                assert await stack.result("@2", "tool", tool_args("scribe", "append", line="draft")) == "copied"
         assert await stack.result("@3", "tool", _APPEND) == "appended"
     assert (built, effects, stack.counting_tool.lines) == (
-        (["scribe"], ["draft"], ["a"]) if visibility == "competing" else ([], [], ["draft", "a"])
+        (["scribe"], ["draft"], ["a"])
+        if visibility == "competing"
+        else ([], [], ["draft", "a"] if visibility == "outside-persona" else ["a"])
     )
 
 
@@ -818,6 +825,8 @@ async def test_script_and_workflow_bind_published_mcp_function_through_remote_na
     manager = MCPServerManager(paths)
     await manager.sync_servers(config, discover=False)
     state = manager._states["almanac"]
+    with mcp_server_manager_scope(manager), pytest.raises(NodeFailed, match=r"^Tool is unavailable$"):
+        await stack.result("@4", "tool", tool_args(None, "almanac_look_up"))
     if oauth:
         provider_id = state.oauth_provider_id
         assert provider_id is not None

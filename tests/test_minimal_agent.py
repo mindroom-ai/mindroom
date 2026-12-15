@@ -23,11 +23,10 @@ from mindroom.agent_cli.minimal_agent import (
     prepare_minimal_catalog,
     presented_build,
 )
-from mindroom.agent_cli.protocol import ToolCallOperation, ToolDescribeOperation, ToolListOperation
+from mindroom.agent_cli.protocol import ToolCallOperation, ToolListOperation
 from mindroom.agent_cli.session import (
     MAX_CLI_GRANT_LIFETIME_NS,
     CliAuthenticationError,
-    CliOperationError,
     TurnToolRegistry,
 )
 from mindroom.agent_cli.shell_contract import AgentCliShellEnv
@@ -40,7 +39,6 @@ from mindroom.config.generated_agents import GeneratedAgentInfo
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, ModelConfig
 from mindroom.constants import primary_records_dir, resolve_runtime_paths
-from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.dispatch_source import HOOK_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.error_handling import MinimalModeUnavailableError, describe_reply_error
@@ -49,6 +47,10 @@ from mindroom.hooks.types import EnrichmentItem
 from mindroom.llm.events import RunFinished
 from mindroom.llm.messages import Message, system_text
 from mindroom.llm.provider import DeferredTools
+from mindroom.mcp.config import MCPServerConfig
+from mindroom.mcp.manager import MCPServerManager
+from mindroom.mcp.toolkit import mcp_server_manager_scope
+from mindroom.mcp.types import MCPDiscoveredTool, MCPServerCatalog
 from mindroom.memory.functions import MemoryPromptParts
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption, resolve_owner_run
 from mindroom.reply_turn.enrichment import absent_mentioned_entities_items
@@ -63,7 +65,6 @@ from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
-from mindroom.tool_system.settings import resolve_tool_settings
 from mindroom.tool_system.tool_access import ToolKey, UnknownToolError
 from mindroom.turn_restrictions import TurnRestrictions
 from tests.access_schema_support import membership_index, with_responder_access
@@ -831,23 +832,12 @@ async def test_deferred_catalog_uses_normal_builder_without_opening_unrelated_to
             raise AssertionError(msg)
         return original(name, **kwargs)
 
-    def resolve_settings(name, *args, **kwargs):
-        if name == "duckduckgo":
-            msg = "unavailable settings"
-            raise OSError(msg)
-        return resolve_tool_settings(name, *args, **kwargs)
+    def no_settings(*_args, **_kwargs):
+        pytest.fail("warm preparation must not resolve deferred toolkit settings")
 
     monkeypatch.setattr(toolkit_builder, "build_agent_toolkit", build)
-    monkeypatch.setattr(agent_tools, "resolve_tool_settings", resolve_settings)
+    monkeypatch.setattr(agent_tools, "resolve_tool_settings", no_settings)
     plugins = config_plugins(runtime.config, runtime.runtime_paths)
-    tools = agent_tools.resolve_agent_tools(runtime.config, "helper", plugins.tools)
-    duckduckgo = next(entry for entry in tools.candidates() if entry.name == "duckduckgo")
-    with pytest.raises(OSError, match="unavailable settings"):
-        tools.functions_for(duckduckgo, runtime.runtime_paths, None)
-    assert tools.function_name_bound(duckduckgo, runtime.runtime_paths, None, requested_name="calculate") == (
-        frozenset(),
-        frozenset(),
-    )
     minimal = agents.create_agent(
         "helper",
         runtime.config,
@@ -874,14 +864,10 @@ async def test_deferred_catalog_uses_normal_builder_without_opening_unrelated_to
             metadata = catalog.metadata()
             assert all(item["toolkit"] != "code_mode" for item in metadata)
             assert any(item["toolkit"] == "calculator" and item.get("deferred") for item in metadata)
-            key = catalog.exact_key("calculate")
-            assert key == ToolKey("calculator", "calculate")
-            action = "configured_" + "a" * 53
-            assert catalog.exact_key(action) == ToolKey("composio", action)
-            actor = "apify_actor_Demo_Sample_job"
-            assert catalog.exact_key(actor) == ToolKey("apify", actor)
-            assert catalog.exact_key("duckduckgo_search") == ToolKey("duckduckgo", "duckduckgo_search")
-            binding = await catalog.bind(key)
+            for name in ("calculate", "apify_actor_Demo_Sample_job", "duckduckgo_search", "run_shell_command"):
+                assert catalog.exact_key(name) is None
+            assert catalog.metadata() == metadata
+            binding = await catalog.bind(ToolKey("calculator", "calculate"))
             assert binding.catalog.runtime_context.agent_name == "helper"
             assert binding.function.name == "calculate"
             assert any(
@@ -895,172 +881,52 @@ async def test_deferred_catalog_uses_normal_builder_without_opening_unrelated_to
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("agent_cli_api")
-@pytest.mark.parametrize(
-    ("filter_key", "malformed_saved"),
-    [
-        pytest.param(None, False, id="opaque"),
-        pytest.param("include_tools", False, id="allowlisted"),
-        pytest.param("exclude_tools", False, id="excluded"),
-        pytest.param(None, True, id="malformed-saved"),
-        pytest.param("exclude_tools", True, id="malformed-with-authored-exclusion"),
-        pytest.param("shared", False, id="shared-exclusion"),
-    ],
-)
-async def test_minimal_bare_call_needs_a_unique_owner_without_opening_opaque_plugins(
-    tmp_path: Path,
-    mocker,
-    filter_key: str | None,
-    *,
-    malformed_saved: bool,
-) -> None:
-    built: list[str] = []
-    effects: list[tuple[str, int]] = []
-
-    class Almanac(Toolkit):
-        owner = "almanac"
-
-        def __init__(self) -> None:
-            built.append(self.owner)
-            super().__init__(name=self.owner, tools=[self.duckduckgo_search, self.local_time])
-
-        def duckduckgo_search(self, *, hour: int) -> str:
-            effects.append((self.owner, hour))
-            return self.owner
-
-        def local_time(self, *, hour: int) -> str:
-            return f"{self.owner}:{hour}"
-
-    class Observatory(Almanac):
-        owner = "observatory"
-
-    toolkit_builds = mocker.spy(toolkit_builder, "build_agent_toolkit")
-    runtime = _runtime_context(tmp_path, cli_registry=TurnToolRegistry())
-    with (
-        registered_toolkit("almanac", Almanac, function_names=("duckduckgo_search", "local_time")),
-        registered_toolkit("observatory", Observatory),
-    ):
-        shared_exclusion = filter_key == "shared"
-        excluded = filter_key is not None
-        other_name = "duckduckgo" if malformed_saved or shared_exclusion else "observatory"
-        other: dict[str, object] = {"defer": True} | {
-            "include_tools": {"include_tools": ["local_time"]},
-            "exclude_tools": {"exclude_tools": ["duckduckgo_search"]},
-        }.get(filter_key or "", {})
-        if malformed_saved or shared_exclusion:
-            manager = get_runtime_credentials_manager(runtime.runtime_paths)
-            if shared_exclusion:
-                runtime.config.agents["helper"].worker_scope = "shared"
-                runtime.config.defaults.worker_grantable_credentials = ["duckduckgo"]
-                manager.shared_manager().save_credentials("duckduckgo", {"exclude_tools": ["duckduckgo_search"]})
-            else:
-                manager.save_credentials("duckduckgo", {"include_tools": [None]})
-        runtime.config.agents["helper"].tools = ["shell", {"almanac": {"defer": True}}, {other_name: other}]
+@pytest.mark.parametrize("cached", [False, True], ids=["uncached", "cached"])
+async def test_deferred_mcp_catalog_is_only_a_collision_veto(tmp_path: Path, cached: bool) -> None:
+    """Cached declarations do not veto unrelated prepared names or turn remote names into bindings."""
+    runtime = _runtime_context(tmp_path)
+    config, paths = runtime.config.model_copy(deep=True), runtime.runtime_paths
+    config.mcp_servers["vanta"] = MCPServerConfig(transport="streamable-http", url="https://mcp.example.test/mcp")
+    config.agents["helper"].tools = ["shell", {"mcp_vanta": {"defer": True}}]
+    manager = MCPServerManager(paths)
+    await manager.sync_servers(config, discover=False)
+    if cached:
+        manager._states["vanta"].catalog = MCPServerCatalog(
+            server_id="vanta",
+            tool_name="mcp_vanta",
+            tool_prefix="vanta",
+            tools=(MCPDiscoveredTool("list_controls", "vanta_list_controls", "", {"type": "object"}, None),),
+            instructions=None,
+            catalog_hash="catalog",
+        )
+    plugins = config_plugins(config, paths)
+    runtime = replace(runtime, config=config, plugins=plugins)
+    session = _session(runtime)
+    with tool_runtime_context(runtime), mcp_server_manager_scope(manager):
         build = agents.create_agent(
             "helper",
-            runtime.config,
-            runtime.runtime_paths,
+            config,
+            paths,
             runtime.execution_identity,
             agent_mode="minimal",
             knowledge=None,
-            model=turn_model(runtime.config, runtime.runtime_paths, "helper"),
-            plugins=config_plugins(runtime.config, runtime.runtime_paths),
+            model=turn_model(config, paths, "helper"),
+            plugins=plugins,
         )
-        with tool_runtime_context(runtime):
-            async with response_cli_lifetime() as lifetime:
-                await _attempt(build, runtime, _session(runtime))
-                owner = lifetime.owner
-                assert owner is not None
-                async with owner._window("bash") as window:
-
-                    async def call(toolkit: str, function: str | None = None) -> str:
-                        described = await owner.operation(
-                            window=window,
-                            operation=ToolDescribeOperation(
-                                operation="tools.describe",
-                                toolkit=toolkit,
-                                function=function,
-                                require_single=True,
-                            ),
-                        )
-                        call_id = uuid4()
-                        await owner.operation(
-                            window=window,
-                            operation=ToolCallOperation(
-                                operation="tools.call",
-                                toolkit=described["toolkit"],
-                                function=described["function"],
-                                call_id=call_id,
-                                arguments={"hour": 7},
-                            ),
-                        )
-                        receipt = await settled_receipt(owner, str(call_id))
-                        assert receipt["status"] == "completed", receipt
-                        outcome = receipt["outcome"]
-                        assert isinstance(outcome, str)
-                        return outcome
-
-                    with pytest.raises(CliOperationError):
-                        await call("duckduckgo_search_typo")
-                    assert built == effects == []
-                    if excluded:
-                        assert await call("duckduckgo_search") == "almanac"
-                        if other_name == "observatory":
-                            with pytest.raises(CliOperationError, match=r"^No toolkit 'local_time'$"):
-                                await call("local_time")
-                        assert built == ["almanac"]
-                    else:
-                        with pytest.raises(CliOperationError, match=r"^No toolkit 'duckduckgo_search'$"):
-                            await call("duckduckgo_search")
-                        assert built == effects == []
-                        if malformed_saved:
-                            assert await call("local_time") == "almanac:7"
-                            with pytest.raises(TypeError, match="expected a list of strings"):
-                                await call("duckduckgo", "duckduckgo_search")
-                            assert not owner.catalog.prepared_keys("duckduckgo")
-                        else:
-                            assert await call("observatory", "duckduckgo_search") == "observatory"
-                    assert await call("almanac", "duckduckgo_search") == "almanac"
-    competing = other_name == "observatory" and not excluded
-    assert built == (["observatory", "almanac"] if competing else ["almanac"])
-    assert effects == [("observatory", 7)] * competing + [("almanac", 7)] * (1 + excluded)
-    assert ("duckduckgo" in {attempt.args[0] for attempt in toolkit_builds.call_args_list}) == (
-        malformed_saved and not excluded
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("agent_cli_api")
-async def test_minimal_refuses_a_malformed_inferred_deferred_function(tmp_path: Path, mocker) -> None:
-    runtime = _runtime_context(tmp_path, cli_registry=TurnToolRegistry())
-    runtime.config.agents["helper"].tools = ["shell", {"duckduckgo": {"defer": True}}]
-    get_runtime_credentials_manager(runtime.runtime_paths).save_credentials("duckduckgo", {"include_tools": [None]})
-    builds = mocker.spy(toolkit_builder, "build_agent_toolkit")
-    build = agents.create_agent(
-        "helper",
-        runtime.config,
-        runtime.runtime_paths,
-        runtime.execution_identity,
-        agent_mode="minimal",
-        knowledge=None,
-        model=turn_model(runtime.config, runtime.runtime_paths, "helper"),
-        plugins=config_plugins(runtime.config, runtime.runtime_paths),
-    )
-    with tool_runtime_context(runtime):
-        async with response_cli_lifetime() as lifetime:
-            await _attempt(build, runtime, _session(runtime))
-            owner = lifetime.owner
-            assert owner is not None
-            async with owner._window("bash") as window:
-                selector = ToolDescribeOperation(
-                    operation="tools.describe",
-                    toolkit="duckduckgo_search",
-                    require_single=True,
-                )
-                with pytest.raises(CliOperationError, match=r"^No toolkit 'duckduckgo_search'$"):
-                    await owner.operation(window=window, operation=selector)
-                assert any(attempt.args[0] == "duckduckgo" for attempt in builds.call_args_list)
-                assert not owner.catalog.prepared_keys("duckduckgo")
+        catalog = await prepare_minimal_catalog(
+            build,
+            run=RunContext(run_id="run", user_id=runtime.requester_id, session=session),
+            storage=RunStorage(None, session, None),
+            delegation_depth=0,
+        )
+        try:
+            assert catalog.is_deferred("mcp_vanta")
+            expected = ToolKey("shell", "run_shell_command") if cached else None
+            assert catalog.exact_key("run_shell_command") == expected
+            assert catalog.exact_key("vanta_list_controls") is None
+            assert not catalog.prepared_keys("mcp_vanta")
+        finally:
+            await catalog.close()
 
 
 @pytest.mark.asyncio

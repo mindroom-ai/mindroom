@@ -242,7 +242,6 @@ class LiveTurnTools(TurnToolBridge):
         refresh_scheduler: KnowledgeRefreshScheduler | None,
         sandbox_only: bool = False,
         run_child: ChildResponseRunner | None = None,
-        suggest_toolkit: Callable[[tuple[PreparedAgentToolBinding, ...], str], Awaitable[str | None]] | None = None,
     ) -> None:
         if owner.execution_identity != catalog.effective_execution_identity:
             msg = "CLI catalog execution identity does not match its turn owner"
@@ -256,7 +255,6 @@ class LiveTurnTools(TurnToolBridge):
         # Called with this owner, so it holds no reference back to it: that would be a reference cycle, which keeps
         # the turn's whole tool catalog until the cyclic garbage collector runs.
         self._authorize = authorize
-        self._suggest_toolkit = suggest_toolkit
         self._context = dict(context)
         self._output_file_policy = output_file_policy
         # Media from admitted calls, kept per owning Bash window until that window's result is built.
@@ -1102,19 +1100,42 @@ class LiveTurnTools(TurnToolBridge):
             result["returns"] = function.returns
         return result
 
-    async def _describe_toolkit(self, toolkit: str, *, require_single: bool) -> dict[str, object]:
-        self._check_dispatch()
+    async def _describe_toolkit(  # noqa: C901, PLR0912 - selector precedence stays in one place
+        self,
+        name: str,
+        *,
+        require_single: bool,
+    ) -> dict[str, object]:
+        toolkit = canonical_tool_name(name)
         keys = self.catalog.prepared_keys(toolkit)
-        if not keys:
+        single = None
+        if len(keys) == 1:
+            single = await self._describe_function(keys[0])
+        elif not keys and self.catalog.knows_toolkit(toolkit):
             try:
-                # A deferred toolkit has no exact keys to authorize until it materializes.
-                return await self._describe_function(toolkit)
+                single = await self._describe_function(toolkit)
             except AmbiguousToolkitError as exc:
                 keys = exc.keys
-        if len(keys) == 1:
-            return await self._describe_function(keys[0])
-        if require_single:
-            raise AmbiguousToolkitError(toolkit, keys)
+            except UnknownToolkitError:
+                # An explicitly named deferred namespace that yielded no functions cannot redirect.
+                raise PermissionError from None
+        if single is not None:
+            if require_single and any(
+                binding.key.function == name and binding.key.toolkit != toolkit for binding in self.catalog.bindings()
+            ):
+                raise PermissionError
+            return single
+        if not keys or require_single:
+            try:
+                if (key := self.catalog.exact_key(name)) is not None:
+                    return await self._describe_function(key)
+            except (CliAuthenticationError, CliOperationError, _StaleAttemptError):
+                raise
+            except Exception:  # noqa: S110
+                pass  # A failed inference is a miss, not a diagnostic about its candidate.
+            if keys:
+                raise AmbiguousToolkitError(toolkit, keys)
+            return await self._describe_function(toolkit)  # Ordinary miss, with authorized suggestions.
         functions = []
         for key in sorted(keys, key=lambda key: key.function):
             with suppress(PermissionError):
@@ -1124,51 +1145,14 @@ class LiveTurnTools(TurnToolBridge):
             raise CliOperationError(msg)
         return {"toolkit": toolkit, "functions": functions}
 
-    async def _describe_inferred(self, name: str, *, resolved: tuple[ToolKey, ...] = ()) -> dict[str, object] | None:
-        try:
-            if (key := self.catalog.exact_key(name, resolved=resolved)) is None:
-                return None
-            return await self._describe_function(key)
-        except (CliAuthenticationError, CliOperationError, _StaleAttemptError):
-            raise
-        except Exception:
-            # A failed inference must not reveal the candidate or its diagnostics.
-            return None
-
-    async def _describe_named_call(self, toolkit: str, name: str) -> dict[str, object]:
-        # This is an explicitly named namespace: let its authorized binding decide cardinality first.
-        try:
-            described = await self._describe_toolkit(toolkit, require_single=True)
-        except AmbiguousToolkitError as exc:
-            if (described := await self._describe_inferred(name, resolved=exc.keys)) is not None:
-                return described
-            raise
-        except UnknownToolkitError:
-            raise PermissionError from None
-        # An opaque deferred namespace cannot displace established shorthand, but a concrete owner can.
-        if (key := self.catalog.exact_key(name, known_only=True)) is not None and key.toolkit != toolkit:
-            raise PermissionError
-        return described
-
-    async def _describe_unqualified(self, operation: ToolDescribeOperation, toolkit: str) -> dict[str, object]:
-        self._check_dispatch()
-        if self.catalog.prepared_keys(toolkit) or self.catalog.has_deferred_toolkit(toolkit):
-            if operation.require_single:
-                return await self._describe_named_call(toolkit, operation.toolkit)
-            return await self._describe_toolkit(toolkit, require_single=False)
-        # A miss may suggest only independently authorized bindings that predated inference.
-        candidates = self.catalog.bindings() if self._suggest_toolkit else ()
-        if (described := await self._describe_inferred(operation.toolkit)) is not None:
-            return described
-        suggestion = await self._suggest_toolkit(candidates, toolkit) if self._suggest_toolkit else None
-        raise UnknownToolkitError(toolkit, suggestion=suggestion)
-
     async def _describe_selector(self, operation: ToolDescribeOperation) -> dict[str, object]:
-        toolkit = canonical_tool_name(operation.toolkit)
-        if operation.function is not None:
-            result = await self._describe_function(ToolKey(toolkit, operation.function))
-        else:
-            result = await self._describe_unqualified(operation, toolkit)
+        self._check_dispatch()
+        toolkit = operation.toolkit
+        result = (
+            await self._describe_toolkit(toolkit, require_single=operation.require_single)
+            if operation.function is None
+            else await self._describe_function(ToolKey(canonical_tool_name(toolkit), operation.function))
+        )
         document = schema_context_document(result)
         if len(document.encode()) > 32 * 1024:
             function = result.get("function")

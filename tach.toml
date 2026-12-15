@@ -482,6 +482,7 @@ expose = [
 [[modules]]
 path = "mindroom.agent_cli.turn"
 depends_on = [
+    "mindroom.config.tool_aliases",
     "mindroom.tool_system.runtime_context",
     "mindroom.agent_cli.approval",
     "mindroom.agent_cli.delegation",
@@ -505,7 +506,6 @@ depends_on = [
     "mindroom.tool_system.progress",
     "mindroom.tool_system.worker_proxy_client",
     "mindroom.background_tasks",
-    "mindroom.config.tool_aliases",
 ]
 visibility = [
     "mindroom.agent_cli.response_owner",
@@ -1173,6 +1173,7 @@ visibility = [
 [[modules]]
 path = "mindroom.agents"
 depends_on = [
+    "mindroom.mcp.registry",
     "mindroom.goal_mode",
     "mindroom.tool_system.owner_tools",
     "mindroom.ai_policy",
@@ -4271,7 +4272,6 @@ expose = [
     "Outcome",
     "RUN_ENDED",
     "TIMED_PREFIX",
-    "TOOL_UNAVAILABLE",
     "call_outcome",
     "calling_node",
     "changed",
@@ -4543,6 +4543,7 @@ expose = [
 [[modules]]
 path = "mindroom.workflow_runs.nodes"
 depends_on = [
+    "mindroom.script_runs.policy",
     "mindroom.background_tasks",
     "mindroom.delegation.state",
     "mindroom.tool_jobs.resources",
@@ -4563,9 +4564,6 @@ depends_on = [
     "mindroom.script_runs.models",
     "mindroom.script_runs.store",
     "mindroom.script_runs.broker",
-    "mindroom.delegation.personas",
-    "mindroom.script_runs.policy",
-    "mindroom.tool_system.tool_access",
 ]
 
 [[interfaces]]
@@ -10350,10 +10348,7 @@ visibility = [
     "mindroom.mcp.manager",
     "mindroom.mcp.toolkit",
     "mindroom.tool_jobs.authorization",
-    "mindroom.tool_system.agent_tools",
     "mindroom.tool_system.settings",
-    "mindroom.tools.apify",
-    "mindroom.tools.composio",
 ]
 
 [[modules]]
@@ -10365,9 +10360,9 @@ from = ["mindroom.tool_system.tool_access"]
 expose = [
     "InvalidToolArgumentsError",
     "ToolKey",
-    "exact_function_key",
     "UnknownToolError",
     "bm25_corpus_stats",
+    "exact_function_key",
     "bm25_query_groups",
     "bm25_term_score",
     "search_tool_metadata",
@@ -11188,8 +11183,6 @@ depends_on = [
     "mindroom.credentials.manager",
     "mindroom.tool_system.settings",
     "mindroom.tool_system.toolkits",
-    "mindroom.mcp.registry",
-    "mindroom.tool_system.filters",
 ]
 
 [[modules]]
@@ -13551,7 +13544,6 @@ from = ["mindroom.tool_system.dynamic_toolkits"]
 expose = [
     "MindRoomMCPToolkit",
     "bind_mcp_server_manager",
-    "filtered_catalog_tools",
     "mcp_server_manager_scope",
     "require_mcp_server_manager",
 ]
@@ -18666,7 +18658,6 @@ path = "mindroom.tools.apify"
 depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
-    "mindroom.tool_system.filters",
     "mindroom.tool_system.registration",
     "mindroom.tool_system.tool_function",
     "mindroom.logging_config",
@@ -18860,7 +18851,6 @@ path = "mindroom.tools.composio"
 depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
-    "mindroom.tool_system.filters",
     "mindroom.tool_system.registration",
     "mindroom.tools.native_helpers",
     "mindroom.vendor_telemetry",
@@ -21959,13 +21949,16 @@ depends_on = [
 [[modules]]
 path = "mindroom.script_runs.policy"
 depends_on = [
+    "mindroom.delegation.personas",
+    "mindroom.delegation.state",
+    "mindroom.mcp.registry",
+    "mindroom.tool_system.tool_access",
     "mindroom.runtime_resolution",
     "mindroom.script_runs.models",
     "mindroom.tool_system.agent_tools",
     "mindroom.tool_system.placement",
     "mindroom.tool_system.toolkit_builder",
     "mindroom.tool_system.toolkits",
-    "mindroom.tool_system.tool_access",
 ]
 
 [[modules]]

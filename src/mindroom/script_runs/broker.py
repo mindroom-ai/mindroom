@@ -66,12 +66,7 @@ from mindroom.tool_system.invocation import (
 )
 from mindroom.tool_system.progress import structured_tool_result
 from mindroom.tool_system.runtime_context import DetachedToolRuntime, tool_execution_scope
-from mindroom.tool_system.tool_access import (
-    InvalidToolArgumentsError,
-    ToolKey,
-    exact_function_key,
-    validate_tool_arguments,
-)
+from mindroom.tool_system.tool_access import InvalidToolArgumentsError, validate_tool_arguments
 from mindroom.tool_system.tool_calls import sanitize_failure_text
 from mindroom.tool_system.tool_function import (
     OUTPUT_PATH_ARGUMENT,
@@ -101,7 +96,6 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
 
     from mindroom.config.main import Config
-    from mindroom.script_runs.policy import CurrentScriptTool
     from mindroom.tool_system.authoring import Toolkit
     from mindroom.tool_system.runtime_context import ToolExecutionContext, ToolRuntimeContext
     from mindroom.tool_system.tool_function import ToolFunction
@@ -316,19 +310,6 @@ def _background_origin(run: ScriptRunRecord, call: ScriptCallRecord) -> Backgrou
         toolkit_name=call.grant.toolkit_name,
         function_name=call.grant.function_name,
     )
-
-
-def _bind_launch_call(run: ScriptRunRecord, call: ScriptCallRecord) -> ScriptCallRecord:
-    if call.grant.toolkit_name:
-        return call
-    key = exact_function_key(
-        call.grant.function_name,
-        (ToolKey(grant.toolkit_name, grant.function_name) for grant in run.grants),
-    )
-    if key is None:
-        raise _CurrentGrantRevokedError
-    # Canonical only for execution; the durable claim and its receipt keep the submitted spelling.
-    return replace(call, grant=ScriptToolGrant(key.toolkit, key.function))
 
 
 @dataclass(slots=True)
@@ -589,11 +570,10 @@ class ScriptToolBroker:
             if run.run_kind != "workflow":
                 return None
             # The built-in shell has no connection to retain. The broker builds and checks it again at execution.
-            context, _, _ = self._resolve_execution_grant(run, _SHELL_COMMAND, f"background-script:{run_id}:{call_id}")
+            return self._prepare_execution(run, _SHELL_COMMAND, f"background-script:{run_id}:{call_id}").context
         except Exception:
             # A failed proof must not reveal its candidate or worker authority.
             return None
-        return context
 
     async def execute_for_workflow(
         self,
@@ -804,7 +784,7 @@ class ScriptToolBroker:
             if resource_ref is not None:
                 await run_coroutine_until_complete(resource_ref.release())
 
-    async def _execute_claimed_call_serialized(  # noqa: PLR0911
+    async def _execute_claimed_call_serialized(  # noqa: C901, PLR0911 - exceptions map to classified receipts
         self,
         run: ScriptRunRecord,
         call: ScriptCallRecord,
@@ -816,16 +796,19 @@ class ScriptToolBroker:
         execution_started = False
         metadata: dict[str, object] | None = None
         try:
-            execution_call = _bind_launch_call(run, call)
+            execution_call = call
+            if not call.grant.toolkit_name:
+                function = call.grant.function_name
+                owners = _launch_function_owners(run).get(function, ())
+                if len(owners) != 1:
+                    raise _CurrentGrantRevokedError  # noqa: TRY301 - shared durable refusal
+                # Only execution is canonical; the durable claim and receipt keep the submitted spelling.
+                execution_call = replace(call, grant=ScriptToolGrant(next(iter(owners)), function))
             origin = _background_origin(run, execution_call)
             workflow = run.run_kind == "workflow"
-            structured_shell = (
-                request.structured_shell
-                and run.run_kind in {"script", "script_check"}
-                and execution_call.grant == _SHELL_COMMAND
-            )
+            structured_shell = request.structured_shell and not workflow and execution_call.grant == _SHELL_COMMAND
             correlation_id = f"background-script:{run.run_id}:{call.call_id}"
-            prepared = await asyncio.to_thread(self._prepare_execution, run, execution_call, correlation_id)
+            prepared = await asyncio.to_thread(self._prepare_execution, run, execution_call.grant, correlation_id)
             # The broker runs calls inline, and authored approval can happen before run_tool_call.
             read_service(prepared.function, request.arguments, allow=False)
             with agent_ai_policy_scope(prepared.context.current_config, run.agent_name):
@@ -1068,25 +1051,9 @@ class ScriptToolBroker:
     def _prepare_execution(
         self,
         run: ScriptRunRecord,
-        call: ScriptCallRecord,
-        correlation_id: str,
-    ) -> _PreparedExecution:
-        context, source_config, resolved = self._resolve_execution_grant(run, call.grant, correlation_id)
-        return _PreparedExecution(
-            context=context,
-            correlation_id=correlation_id,
-            source_config=source_config,
-            toolkit=resolved.toolkit,
-            function=resolved.function,
-            approval_config=_background_approval_config(context, run),
-        )
-
-    def _resolve_execution_grant(
-        self,
-        run: ScriptRunRecord,
         grant: ScriptToolGrant,
         correlation_id: str,
-    ) -> tuple[ToolExecutionContext, Config, CurrentScriptTool]:
+    ) -> _PreparedExecution:
         context = self.runtime_resolver.resolve(run, correlation_id=correlation_id)
         source_config = context.current_config
         if not self._live_authorization(run, config=source_config) or not run.launch_allows(grant):
@@ -1105,7 +1072,14 @@ class ScriptToolBroker:
             _validate_resolved_authority(run, context, worker_authority)
         except ValueError as exc:
             raise _AuthorityMismatchError(str(exc)) from exc
-        return context, source_config, resolved
+        return _PreparedExecution(
+            context=context,
+            correlation_id=correlation_id,
+            source_config=source_config,
+            toolkit=resolved.toolkit,
+            function=resolved.function,
+            approval_config=_background_approval_config(context, run),
+        )
 
     def _close_rejected_toolkit(self, toolkit: Toolkit) -> None:
         """Finish a rejected toolkit's lifecycle from the preparation worker thread."""
@@ -1121,8 +1095,8 @@ class ScriptToolBroker:
         error: object | None = None,
         metadata: dict[str, object] | None = None,
     ) -> ScriptCallRecord:
-        # Only plain scripts can claim bare calls; do not imply a grant the call never proved.
-        if not call.grant.toolkit_name and error is _REVOKED_GRANT_ERROR:
+        workflow = _WORKFLOW_CALL.get()
+        if error is _REVOKED_GRANT_ERROR and (not call.grant.toolkit_name or (workflow is not None and workflow.bare)):
             error = _REVOKED_GRANT_ERROR | {"message": "Tool is unavailable"}
         # Finish an entered receipt write before cancellation can scan for orphaned calls.
         return await run_blocking_until_complete(

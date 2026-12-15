@@ -20,8 +20,6 @@ from mindroom.agent_cli.protocol import (
     ToolCallOperation,
     ToolCallReceipt,
     ToolDescribeOperation,
-    ToolListOperation,
-    ToolSearchOperation,
     parse_operation,
 )
 from mindroom.agent_cli.response_owner import bind_response_owner
@@ -626,76 +624,9 @@ async def test_toolkit_typo_suggestions_follow_live_membership(
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("agent_cli_api", "enforce_turn_authorization")
-@pytest.mark.parametrize("failure", ["filter", "membership", "absent", "stale"])
-async def test_bare_denied_lazy_function_does_not_suggest_its_just_bound_owner(
-    tmp_path: Path,
-    room_member_runtime: ToolRuntimeContext,
-    failure: str,
-) -> None:
-    runtime = replace(
-        room_member_runtime,
-        tool_function_filter=lambda function: failure != "filter" or function.name != "gazette",
-    )
-    memberships = runtime.require_agent_reply_memberships()
-    catalog = _catalog(runtime)
-    factory_calls = 0
-
-    def gazette() -> str:
-        pytest.fail("a denied tool must never run")
-
-    def read_index() -> str:
-        return "index"
-
-    async def materialize() -> AdaptedToolkit:
-        nonlocal factory_calls
-        factory_calls += 1
-        tools = [read_index] if failure in {"absent", "stale"} else [gazette, read_index]
-        return adapt_toolkit(Toolkit(name="mcp_gazette", tools=tools), key="mcp_gazette")
-
-    functions = frozenset({"read_index"} if failure == "absent" else {"gazette", "read_index"})
-    catalog.add_deferred(DeferredAgentToolkit("mcp_gazette", "Gazette", materialize, functions))
-    async with response_cli_lifetime() as lifetime:
-        owner = _bound_owner(catalog, lifetime, tmp_path)
-        async with owner._window("bash") as window:
-            discovery = (
-                ToolListOperation(operation="tools.list"),
-                ToolSearchOperation(operation="tools.search", query="gazette"),
-            )
-            before = [await owner.operation(window=window, operation=op) for op in discovery]
-            if failure == "membership":
-                assert memberships.apply_member_event(
-                    runtime.config,
-                    runtime.room_id,
-                    member_event(runtime.requester_id, "leave", previous="join"),
-                    control_user_id=OBSERVER_USER_ID,
-                )
-            describe = ToolDescribeOperation(operation="tools.describe", toolkit="gazette", require_single=True)
-            for _ in range(2):
-                with pytest.raises(CliOperationError, match=r"^No toolkit 'gazette'$"):
-                    await owner.operation(window=window, operation=describe)
-            assert [await owner.operation(window=window, operation=op) for op in discovery] == before
-            if failure == "membership":
-                assert memberships.apply_member_event(
-                    runtime.config,
-                    runtime.room_id,
-                    member_event(runtime.requester_id, "join", previous="leave"),
-                    control_user_id=OBSERVER_USER_ID,
-                )
-            qualified = describe.model_copy(update={"toolkit": "mcp_gazette", "function": "read_index"})
-            assert (await owner.operation(window=window, operation=qualified))["function"] == "read_index"
-            if failure != "membership":
-                published = [await owner.operation(window=window, operation=op) for op in discovery]
-                with pytest.raises(CliOperationError, match=r"^No toolkit 'gazette'; did you mean 'mcp_gazette'\?$"):
-                    await owner.operation(window=window, operation=describe)
-                assert [await owner.operation(window=window, operation=op) for op in discovery] == published
-    assert factory_calls == 1
-
-
-@pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
 @pytest.mark.parametrize("failure", ["denied", "empty", "duplicate", "reload"])
-async def test_exact_function_collision_cannot_skip_authorized_deferred_binding(tmp_path: Path, failure: str) -> None:
+async def test_named_deferred_refusal_cannot_redirect_to_a_prepared_owner(tmp_path: Path, failure: str) -> None:
     """A refused same-named toolkit must not redirect a bare selector to a different owner."""
     loaded = 0
     checked: list[str] = []
@@ -757,11 +688,8 @@ async def test_exact_function_collision_cannot_skip_authorized_deferred_binding(
             for _ in range(2 if failure == "empty" else 1):
                 with pytest.raises(error, match=pattern):
                     await owner.operation(window=window, operation=selector)
-            assert failure != "duplicate" or not catalog.prepared_keys("mcp_almanac")
-            if failure == "empty":
-                assert not checked
-                assert (await owner.operation(window=window, operation=qualified))["function"] == "mcp_almanac"
-    assert checked == {"denied": ["read_index"], "empty": ["mcp_almanac"]}.get(failure, [])
+    if failure == "reload":
+        assert not checked  # Reload was detected before any keys were offered.
     assert loaded == 1
 
 

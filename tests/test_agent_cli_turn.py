@@ -2293,18 +2293,20 @@ async def test_admitted_describe_waiter_settles_when_its_task_is_cancelled(
     inferred: bool,
 ) -> None:
 
-    factory_entered = asyncio.Event()
-    catalog = await _catalog(tmp_path, [])
+    entered = asyncio.Event()
+    catalog = await _catalog(tmp_path, [_toolkit("prepared", _named_tool("selected"))] if inferred else [])
 
-    async def factory():
-        factory_entered.set()
+    async def block():
+        entered.set()
         await asyncio.Event().wait()
-        pytest.fail("cancelled factory must not finish")
+        pytest.fail("cancelled description must not finish")
 
-    catalog.add_deferred(DeferredAgentToolkit("deferred", "Deferred tools", factory, frozenset({"selected"})))
+    if not inferred:
+        catalog.add_deferred(DeferredAgentToolkit("deferred", "Deferred tools", block))
 
-    async def authorize(key, arguments):
-        return None
+    async def authorize(_key, _arguments):
+        if inferred:
+            await block()
 
     owner = live_turn_tools_for_test(
         CliTurnOwner(catalog.runtime_context.execution_identity, "turn", "run"),
@@ -2331,9 +2333,9 @@ async def test_admitted_describe_waiter_settles_when_its_task_is_cancelled(
                 for task in owner._active:
                     task.cancel()
             else:
-                await factory_entered.wait()
+                await entered.wait()
             await owner.close()
-        assert factory_entered.is_set() is not before_start
+        assert entered.is_set() is not before_start
         assert describe.done(), "owner teardown abandoned its admitted describe HTTP waiter"
         with pytest.raises(CliAuthenticationError):
             await describe
@@ -2539,78 +2541,35 @@ def _deferred_toolkit(
     return DeferredAgentToolkit(name, name, factory, functions)
 
 
-_DIGEST_MISS = "No toolkit 'read_digest'; did you mean 'read_digests'?"
-_DIGEST_AMBIGUITY = "Toolkit 'read_digest' has multiple functions: index, refresh; specify TOOLKIT.FUNCTION"
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("named", "failure", "status", "detail"),
+    ("failure", "status", "detail"),
     [
-        pytest.param(False, "absent", 422, _DIGEST_MISS, id="absent"),
-        pytest.param(False, "duplicate", 422, _DIGEST_MISS, id="duplicate"),
-        pytest.param(False, OSError("private settings"), 422, _DIGEST_MISS, id="io"),
-        pytest.param(False, LookupError("private provider metadata"), 422, _DIGEST_MISS, id="provider"),
-        pytest.param(False, PermissionError("private policy"), 422, _DIGEST_MISS, id="denied"),
-        pytest.param(
-            False,
-            CliAuthenticationError("private authority"),
-            401,
-            "Agent CLI authority is unavailable",
-            id="auth",
-        ),
-        pytest.param(
-            False,
-            CliCatalogReloadedError("Configuration reloaded"),
-            422,
-            "Configuration reloaded",
-            id="reload",
-        ),
-        pytest.param(False, None, 422, "Invalid Agent CLI operation", id="stale"),
-        pytest.param(True, "absent", 422, _DIGEST_AMBIGUITY, id="named-absent"),
-        pytest.param(True, TypeError("private factory error"), 422, _DIGEST_AMBIGUITY, id="named-type-error"),
-        pytest.param(True, "duplicate", 422, _DIGEST_AMBIGUITY, id="named-duplicate"),
-        pytest.param(True, "opaque", 422, _DIGEST_AMBIGUITY, id="named-opaque"),
+        pytest.param(OSError("private settings"), 422, "No toolkit 'read_digest'", id="io"),
+        pytest.param(PermissionError("private policy"), 422, "No toolkit 'read_digest'", id="denied"),
+        pytest.param(CliAuthenticationError("private authority"), 401, "Agent CLI authority is unavailable", id="auth"),
+        pytest.param(CliCatalogReloadedError("Configuration reloaded"), 422, "Configuration reloaded", id="reload"),
+        pytest.param(None, 422, "Invalid Agent CLI operation", id="stale"),
     ],
 )
 async def test_inferred_describe_does_not_expose_setup_errors_or_mask_control_flow(
     tmp_path: Path,
-    *,
-    named: bool,
-    failure: Exception | str | None,
+    failure: Exception | None,
     status: int,
     detail: str,
 ) -> None:
-    toolkit = (
-        _toolkit("read_digest", _named_tool("index"), _named_tool("refresh"))
-        if named
-        else _toolkit("read_digests", _named_tool("index"))
-    )
-    catalog = await _catalog(tmp_path, [toolkit])
-    builds = 0
+    catalog = await _catalog(tmp_path, [_toolkit("gazette", _named_tool("read_digest"))])
 
-    async def materialize():
-        nonlocal builds
-        builds += 1
-        if isinstance(failure, Exception):
-            raise failure
-        owner.end_run_for_reload()
-        return _toolkit("gazette", _named_tool("read_digest"))
+    async def authorize(key, _arguments):
+        if key == ToolKey("gazette", "read_digest"):
+            if failure is not None:
+                raise failure
+            owner.end_run_for_reload()
 
-    async def suggest(bindings, name):
-        assert not named, "a named toolkit's ambiguity needs no typo search"
-        return next((binding.key.toolkit for binding in bindings if binding.key.toolkit == "read_digests"), None)
-
-    if failure != "absent":
-        catalog.add_deferred(DeferredAgentToolkit("gazette", "Gazette", materialize, frozenset({"read_digest"})))
-    if failure in {"duplicate", "opaque"}:
-        functions = frozenset({"read_digest"}) if failure == "duplicate" else None
-        catalog.add_deferred(DeferredAgentToolkit("periodical", "Periodical", materialize, functions))
     owner = live_turn_tools_for_test(
         CliTurnOwner(catalog.runtime_context.execution_identity, "turn", "run"),
         catalog=catalog,
-        authorize=_allow,
-        suggest_toolkit=suggest,
+        authorize=authorize,
         output_file_policy=ToolOutputFilePolicy(tmp_path / "workspace"),
     )
     registry = TurnToolRegistry()
@@ -2620,6 +2579,7 @@ async def test_inferred_describe_does_not_expose_setup_errors_or_mask_control_fl
     app.include_router(router)
     bind_agent_cli_registry(app, registry)
     try:
+        metadata = catalog.metadata()
         async with (
             owner._window("bash") as window,
             httpx.AsyncClient(
@@ -2632,13 +2592,7 @@ async def test_inferred_describe_does_not_expose_setup_errors_or_mask_control_fl
             response = await client.post("/api/agent-cli/operations", json=request)
             assert response.status_code == status
             assert response.json() == {"detail": detail}
-            assert builds == (0 if isinstance(failure, str) else 1)
-            if type(failure) is OSError:
-                explicit = ToolDescribeOperation(operation="tools.describe", toolkit="gazette", require_single=True)
-                with pytest.raises(OSError, match="private settings"):
-                    await owner.operation(window=window, operation=explicit)
-            assert not catalog.prepared_keys("gazette")
-            assert not catalog.prepared_keys("periodical")
+            assert catalog.metadata() == metadata
     finally:
         await owner.close()
 
@@ -2859,8 +2813,8 @@ async def test_single_function_resolution_rejects_ambiguous_missing_and_empty_to
                 ("file", r"^Tool is unavailable$"),
                 ("press_copy", r"^No toolkit 'press_copy'$"),
                 ("missing", r"^No toolkit 'missing'$"),
-                ("empty", r"^No toolkit 'empty'$"),
-                ("empty", r"^No toolkit 'empty'$"),
+                ("empty", r"^Tool is unavailable$"),
+                ("empty", r"^Tool is unavailable$"),
             ):
                 with pytest.raises(CliOperationError, match=pattern):
                     await owner.operation(
@@ -2930,7 +2884,10 @@ async def test_cli_and_python_discover_multi_function_toolkits(
             assert listing["next_cursor"] is None
             assert loaded == []
 
-            assert await asyncio.to_thread(cli_main, ["tools", "call", "polish", '{"function":"first"}']) == 0
+            assert await asyncio.to_thread(cli_main, ["tools", "call", "polish", '{"function":"first"}']) != 0
+            assert "No toolkit 'polish'" in capsys.readouterr().err
+            assert loaded == []
+            assert await asyncio.to_thread(cli_main, ["tools", "call", "desktop.polish", '{"function":"first"}']) == 0
             receipt = json.loads(capsys.readouterr().out)
             assert (receipt["toolkit"], receipt["function"], receipt["outcome"]) == ("desktop", "polish", "first")
             code = "[tool('polish', function='second'), tool('desktop.polish', function='second'), tool('desktop')]"
