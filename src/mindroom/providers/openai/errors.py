@@ -228,13 +228,14 @@ def rejected_inline_files(
     body: Mapping[str, Any],
     inline_file_ids: Mapping[int, str],
 ) -> frozenset[str]:
-    """Trace a Codex MIME rejection to the inline files sent under that type, without matching by filename."""
+    """Trace a Codex 400 to its wire file; group by wire MIME only when the error explicitly rejects that type."""
     import openai  # noqa: PLC0415 - keep the SDK out of module import time
 
+    text = str(failure).casefold()
+    rejects_mime = "unsupported mime type" in text
     if (
         not isinstance(error, openai.BadRequestError)
-        or failure.provider_code != "invalid_value"
-        or "unsupported mime type" not in str(failure).casefold()
+        or not (rejects_mime or re.match(r"invalid file data\b", text))
         or not isinstance(error.param, str)
         or not re.fullmatch(r"input\[\d+\]\.content\[\d+\]\.file_data", error.param)
     ):
@@ -242,6 +243,8 @@ def rejected_inline_files(
     part = part_at(body, path_tokens(error.param))
     if part is None or id(part) not in inline_file_ids or not (mime := _data_url_type(part.get("file_data"))):
         return frozenset()
+    if not rejects_mime:
+        return frozenset({inline_file_ids[id(part)]})
     return frozenset(
         inline_file_ids[id(sent)]
         for sent in _sent_file_parts(body)

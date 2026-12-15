@@ -12,9 +12,9 @@ Item-specific rejections (``ProviderError.rejected_media``) remove only those it
 an error naming media kinds removes only those kinds present. Untyped rejections and failed narrowed retries
 use the all-media-free backstop. Explicitly named unsupported kinds are remembered for the route only after a
 successful retry sends no items of those kinds, and WebP incompatibility is remembered only after a transcoded
-retry succeeds without stripping images. A Codex MIME rejection traced to rendered inline files remembers just
-their IDs in the current model loop after a successful targeted retry. Input size/type errors never teach route
-media-kind capabilities, nor do failed, cancelled, or partially visible attempts.
+retry succeeds without stripping images. A Codex file-data rejection traced to rendered inline files remembers just
+their IDs in the current model loop after a successful targeted retry on the same route. Input size/type errors never
+teach route media-kind capabilities, nor do failed, cancelled, or partially visible attempts.
 """
 
 from __future__ import annotations
@@ -41,6 +41,8 @@ from mindroom.llm.errors import (
 )
 from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, File, rendered_label
 from mindroom.llm.messages import media_items
+from mindroom.llm.provider import TurnCompleted
+from mindroom.llm.request_context import has_bound_request_headers
 from mindroom.logging_config import get_logger
 from mindroom.providers.pipeline import webp
 from mindroom.providers.pipeline.wrapped import RequestProjection, Retry, attempts
@@ -166,7 +168,8 @@ def _prepared_messages(
 
 
 def _known_rejected_files(inner: ModelProvider, request: ModelRequest) -> frozenset[str]:
-    if request.rejected_inline_files:
+    # Bound headers can change the route at every send; the configured key cannot identify it.
+    if request.rejected_inline_files and not has_bound_request_headers():
         return request.rejected_inline_files.get(inner.cache_route_key, frozenset())
     return frozenset()
 
@@ -331,31 +334,29 @@ def _sent_media(messages: Sequence[Message]) -> dict[str, MediaKind]:
 
 def _narrowed_removal(
     error: ProviderError,
-    base: Sequence[Message],
     sent: dict[str, MediaKind],
     known: frozenset[MediaKind],
     remaining: frozenset[MediaKind],
-    fallback_prompt: str,
     log: Callable[..., Any],
     *,
     transcoded_webp: bool,
-) -> tuple[list[Message], frozenset[MediaKind], bool] | None:
+) -> tuple[frozenset[MediaKind], frozenset[str]] | None:
     named = error.rejected_media if isinstance(error, InvalidRequest) else frozenset()
     if isinstance(error, InvalidRequest):
         # Only a rejected request body can name its parts; a request too large for the window shrinks as a whole.
-        if (selective := _selective_removal(named, sent, known)) is not None:
+        # An exact file attribution can also give the media-free retry a stable, named note.
+        exact = error.rejected_inline_files & sent.keys()
+        if (selective := (known, exact) if exact else _selective_removal(named, sent, known)) is not None:
             removed, ids = selective
             log("Retrying model request without the inline media its failure names", rejected_media=len(ids))
-            messages = _without_media(base, removed, ids, fallback_prompt)
-            stripped = "image" in removed or any(sent.get(mid) == "image" for mid in ids)
-            return messages, remaining - _media_kinds(messages), stripped
+            return removed, ids
         kinds = _named_media_kinds(error) & remaining
         if kinds and kinds != remaining and not (named & sent.keys()):
             log(
                 "Retrying model request without the inline media kinds its failure names",
                 media_kinds=sorted(kinds),
             )
-            return _without_media(base, known | kinds, frozenset(), fallback_prompt), kinds, "image" in kinds
+            return known | kinds, frozenset()
     if (
         transcoded_webp
         and error.status_code == webp.PAYLOAD_TOO_LARGE_STATUS
@@ -363,7 +364,7 @@ def _narrowed_removal(
         and not (named & sent.keys())
     ):
         log("Retrying model request without images after transcoded payload exceeded size limit")
-        return _without_media(base, known | _IMAGES, frozenset(), fallback_prompt), _IMAGES, True
+        return known | _IMAGES, frozenset()
     return None
 
 
@@ -377,15 +378,25 @@ class _FallbackState:
     sent_broad: bool = False
     stripped_image: bool = False
     removed_kinds: frozenset[MediaKind] = frozenset()
-    rejected_files: frozenset[str] = frozenset()
 
 
-def _remember_successful_omissions(state: _FallbackState, inner: ModelProvider, request: ModelRequest) -> None:
-    if state.rejected_files and request.rejected_inline_files is not None:
-        key = inner.cache_route_key
-        known = request.rejected_inline_files.get(key, frozenset())
-        request.rejected_inline_files[key] = known | state.rejected_files
-    route = webp.media_route(inner)
+def _remember_successful_omissions(
+    state: _FallbackState,
+    route: webp.MediaRoute,
+    request: ModelRequest,
+    answered_route: str | None,
+) -> None:
+    failure = state.failure
+    # The login may have changed between the rejection and retry. Only the actual dispatch stamps can prove a match.
+    if (
+        not state.sent_broad
+        and isinstance(failure, InvalidRequest)
+        and answered_route is not None
+        and failure.rejected_inline_route == answered_route
+        and (files := request.rejected_inline_files) is not None
+        and not has_bound_request_headers()
+    ):
+        files[answered_route] = files.get(answered_route, frozenset()) | failure.rejected_inline_files
     if (
         state.transcoded_webp
         and not state.stripped_image
@@ -394,7 +405,7 @@ def _remember_successful_omissions(state: _FallbackState, inner: ModelProvider, 
     ):
         webp.LEARNED_WEBP_UNSUPPORTED.add(route)
     # Successful removal of a whole named kind can teach the route; partial item removal cannot.
-    if state.failure is not None and (learned := _names_capability_gap(state.failure, state.removed_kinds)):
+    if failure is not None and (learned := _names_capability_gap(failure, state.removed_kinds)):
         _LEARNED_UNSUPPORTED.setdefault(route, set()).update(learned)
 
 
@@ -422,6 +433,7 @@ async def media_fallback_stream(
             request.overrides.transient_retries != "pipeline"
             or state.sent_broad
             or not remaining
+            or state.removed_kinds == remaining
             or isinstance(error, AuthenticationFailed | ToolFreeRequestUnsupported)
             or error.retryable
             or error.already_retried
@@ -455,40 +467,32 @@ async def media_fallback_stream(
                 return Retry(replace(request, messages=_without_media(state.base, known, ids, fallback_prompt)))
         if state.failure is None:
             state.failure = error
-            if isinstance(error, InvalidRequest) and (rejected := error.rejected_inline_files & sent.keys()):
-                state.rejected_files = rejected
-                state.sent_broad = rejected == sent.keys()  # A broader retry would remove nothing else.
-                log(
-                    "Retrying model request without inline files of the rejected MIME type",
-                    rejected_media=len(rejected),
-                )
-                return Retry(
-                    replace(request, messages=_without_media(state.base, known, ids | rejected, fallback_prompt)),
-                )
             if (
                 narrowed := _narrowed_removal(
                     error,
-                    _without_media(state.base, frozenset(), ids, fallback_prompt),
                     sent,
                     known,
                     remaining,
-                    fallback_prompt,
                     log,
                     transcoded_webp=state.transcoded_webp,
                 )
             ) is not None:
-                messages, state.removed_kinds, narrowed_stripped = narrowed
-                state.stripped_image = state.stripped_image or narrowed_stripped
+                removed, rejected = narrowed
+                messages = _without_media(state.base, removed, ids | rejected, fallback_prompt)
+                state.removed_kinds = remaining - _media_kinds(messages)
+                state.stripped_image |= "image" in removed or any(sent[mid] == "image" for mid in rejected)
                 return Retry(replace(request, messages=messages))
         state.sent_broad = True
-        state.rejected_files = frozenset()
         state.removed_kinds = remaining
         state.stripped_image = state.stripped_image or "image" in remaining
         log("Retrying model request without inline media")
         return Retry(replace(request, messages=_without_media(state.base, present, ids, fallback_prompt)))
 
     events = attempts(inner, first, without_rejected_media)
+    answered_route = None
     async with closing_async_stream(events):
         async for event in events:
+            if isinstance(event, TurnCompleted):
+                answered_route = event.message.meta.cache_routing
             yield event
-    _remember_successful_omissions(state, inner, request)
+    _remember_successful_omissions(state, route, request, answered_route)

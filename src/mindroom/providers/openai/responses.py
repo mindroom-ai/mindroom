@@ -452,6 +452,7 @@ class ResponsesAdapter:
         error: Exception,
         kwargs: Mapping[str, Any],
         replay: ResponsesReplay,
+        dispatched: str,
     ) -> None:
         if (
             isinstance(failure, InvalidRequest)
@@ -466,6 +467,7 @@ class ResponsesAdapter:
             )
         ):
             failure.rejected_inline_files = failure.rejected_media = ids
+            failure.rejected_inline_route = dispatched
         else:
             failure.rejected_media = rejected_media(
                 error,
@@ -638,7 +640,7 @@ class ResponsesAdapter:
                 )
             self._marked(failure, dashboard=managed and not personal)
             if replay is not None:
-                self._attribute_rejected_media(failure, error, kwargs, replay)
+                self._attribute_rejected_media(failure, error, kwargs, replay, dispatched)
             raise failure from (None if managed else error)
         except ProviderError as failure:
             # ResponsesStream has already normalized the failure and identified any rejected media.
