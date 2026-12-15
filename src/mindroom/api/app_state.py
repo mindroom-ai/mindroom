@@ -133,6 +133,7 @@ class _MindroomAppState:
     # The tailnet SSH gateway's last report, held while its listener serves; None while tailnet SSH is off.
     tailnet_ssh_status: GatewayStatus | None = None
     client_sessions: ClientSessionStore | None = None
+    connections_sessions: ClientSessionStore | None = None
     # Bound while `mindroom run` serves this app; plugin routes read live room membership through it, each joined
     # user with their display name in the room, and read a room's state, whether it is a direct message, and where a
     # member's view of its history begins, None once that member is not joined.

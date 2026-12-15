@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
 __all__ = [
+    "BUNDLED_CONNECTIONS_ORIGIN",
     "allowed_client_origins",
     "configured_public_url",
     "connections_chat_origin",
@@ -39,6 +40,7 @@ _DEFAULT_PORTS = {"http": 80, "https": 443}
 _PRIVATE_NETWORKS = tuple(
     ipaddress.ip_network(network) for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")
 )
+BUNDLED_CONNECTIONS_ORIGIN = "capacitor://localhost"
 _HOSTED_CHAT_ORIGIN = "https://chat.mindroom.chat"
 _PUBLISHED_REPORTS_ACCESS_ENV = "MINDROOM_PUBLISHED_REPORTS_ACCESS"
 
@@ -145,7 +147,7 @@ def allowed_client_origins(paths: RuntimePaths, env_name: str) -> tuple[str, ...
         # The bundled iOS app has a fixed custom-scheme origin. Accept only
         # this literal, never arbitrary capacitor origins or opaque "null".
         return tuple(
-            origin if origin == "capacitor://localhost" else parse_browser_origin(origin) for origin in origins
+            origin if origin == BUNDLED_CONNECTIONS_ORIGIN else parse_browser_origin(origin) for origin in origins
         )
     except ValueError:
         return ()
@@ -175,7 +177,7 @@ def connections_chat_origin(paths: RuntimePaths, signed_in_from: str | None = No
     web_origins = [
         origin
         for origin in allowed_client_origins(paths, CONNECTIONS_ALLOWED_ORIGINS_ENV)
-        if origin != "capacitor://localhost"
+        if origin != BUNDLED_CONNECTIONS_ORIGIN
     ]
     if signed_in_from in web_origins:
         return signed_in_from
@@ -188,7 +190,7 @@ def connections_sign_in_page(paths: RuntimePaths) -> str | None:
     That page signs the browser in to the portal, so the portal sends signed-out visitors there.
     """
     chat_origin = connections_chat_origin(paths)
-    return f"{chat_origin}/connections" if chat_origin else None
+    return f"{chat_origin}/connections?intent=signin" if chat_origin else None
 
 
 def connections_sign_in_enabled(paths: RuntimePaths) -> bool:

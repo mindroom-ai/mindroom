@@ -412,7 +412,10 @@ def test_session_reads_catalog_as_matrix_user(signin: dict[str, Any]) -> None:
     assert client.get("/api/connections").status_code == 401
     anonymous = client.get("/api/connections/session")
     assert anonymous.status_code == 401
-    assert anonymous.json() == {"detail": "Connections sign-in required", "sign_in_url": f"{CHAT_ORIGIN}/connections"}
+    assert anonymous.json() == {
+        "detail": "Connections sign-in required",
+        "sign_in_url": f"{CHAT_ORIGIN}/connections?intent=signin",
+    }
     assert "no-store" in anonymous.headers["cache-control"]
     assert anonymous.headers["referrer-policy"] == "no-referrer"
 
@@ -423,7 +426,10 @@ def test_session_reads_catalog_as_matrix_user(signin: dict[str, Any]) -> None:
     session = client.get("/api/connections/session")
     assert session.status_code == 200
     # Named when signed in too: a portal Chat opened but that never got Chat's answer signs in through that page.
-    assert session.json() == {"matrix_user_id": "@alice:example.org", "sign_in_url": f"{CHAT_ORIGIN}/connections"}
+    assert session.json() == {
+        "matrix_user_id": "@alice:example.org",
+        "sign_in_url": f"{CHAT_ORIGIN}/connections?intent=signin",
+    }
     assert "no-store" in session.headers["cache-control"]
     assert session.headers["referrer-policy"] == "no-referrer"
 
@@ -436,7 +442,7 @@ def test_signed_out_probe_names_the_first_listed_web_chat(signin: dict[str, Any]
     )
     anonymous = signin["client"].get("/api/connections/session")
     assert anonymous.status_code == 401
-    assert anonymous.json()["sign_in_url"] == f"{CHAT_ORIGIN}/connections"
+    assert anonymous.json()["sign_in_url"] == f"{CHAT_ORIGIN}/connections?intent=signin"
     assert "no-store" in anonymous.headers["cache-control"]
 
 
@@ -1140,6 +1146,7 @@ def binding_homeserver(signin: dict[str, Any], monkeypatch: pytest.MonkeyPatch) 
     peer = ComputerPeer()
     upstream = web.Application()
     upstream.router.add_get("/_matrix/federation/v1/openid/userinfo", peer.openid)
+    upstream.router.add_get("/_matrix/client/versions", peer.versions)
     runner = web.AppRunner(upstream, access_log=None)
     loop = asyncio.new_event_loop()
     thread = threading.Thread(target=loop.run_forever, daemon=True)

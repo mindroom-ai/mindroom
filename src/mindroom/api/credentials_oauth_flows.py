@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, cast
 from fastapi import HTTPException, Request
 
 from mindroom.api import config_lifecycle
-from mindroom.api.auth_user import require_request_auth_user
+from mindroom.api.auth_user import AuthSource, require_request_auth_user
 from mindroom.api.dashboard_credential_scope import resolve_dashboard_execution_scope_override
 from mindroom.oauth.providers import OAuthProviderError
 from mindroom.oauth.state import consume_opaque_oauth_state, issue_opaque_oauth_state, read_opaque_oauth_state
@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import WorkerScope
 
 __all__ = [
+    "CONNECTIONS_PENDING_OAUTH_STATE_KIND",
     "consume_pending_oauth_request",
     "issue_pending_oauth_state",
     "pending_oauth_opener_notice",
@@ -31,6 +32,7 @@ __all__ = [
 
 _PENDING_OAUTH_STATE_TTL_SECONDS = 600
 _PENDING_OAUTH_STATE_KIND = "dashboard_oauth_state"
+CONNECTIONS_PENDING_OAUTH_STATE_KIND = "connections_api_oauth_state"
 
 
 @dataclass(frozen=True)
@@ -85,9 +87,16 @@ def issue_pending_oauth_state(
         auth_user = None
         execution_scope_override_provided, execution_scope_override = False, None
     runtime_paths = config_lifecycle.bind_current_request_snapshot(request).runtime_paths
+    # The browser callback only reads standalone state. Chat's continuation must consume its own state under
+    # bearer authority; a browser login (even for the same user) must not finish a Chat-started flow.
+    kind = (
+        CONNECTIONS_PENDING_OAUTH_STATE_KIND
+        if auth_user is not None and auth_user.source is AuthSource.CONNECTIONS_BEARER
+        else _PENDING_OAUTH_STATE_KIND
+    )
     return issue_opaque_oauth_state(
         runtime_paths,
-        kind=_PENDING_OAUTH_STATE_KIND,
+        kind=kind,
         ttl_seconds=_PENDING_OAUTH_STATE_TTL_SECONDS,
         data={
             "service": service,

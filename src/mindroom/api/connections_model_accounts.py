@@ -11,8 +11,8 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
 from mindroom.api import config_lifecycle
-from mindroom.api.auth import require_connections_user
-from mindroom.api.connection_agents import CONNECTIONS_HEADERS, EmptyMutation, require_connections_same_origin
+from mindroom.api.connection_agents import CONNECTIONS_HEADERS, EmptyMutation
+from mindroom.api.connections_api_session import require_connections_api_mutation, require_connections_api_user
 from mindroom.config.models import valid_codex_connection
 from mindroom.providers.openai.codex_auth import is_user_scoped_codex_model
 from mindroom.providers.openai.codex_login import CODEX_LOGINS, CodexLoginChallenge, CodexLoginUnavailableError
@@ -77,7 +77,7 @@ def _models(config: Config) -> dict[str | None, list[str]]:
 async def _owner(request: Request, response: Response) -> _Owner:
     response.headers.update(CONNECTIONS_HEADERS)
     try:
-        auth_user = await require_connections_user(request)
+        auth_user = await require_connections_api_user(request)
     except HTTPException as error:
         headers = {**(error.headers or {}), **CONNECTIONS_HEADERS}
         raise HTTPException(error.status_code, error.detail, headers=headers) from None
@@ -138,8 +138,8 @@ def _configured(request: Request, owner: _Owner, connection: str | None) -> bool
     )
 
 
-def _check_slot(request: Request, owner: _Owner, connection: str | None) -> None:
-    require_connections_same_origin(request, owner.paths)
+def _check_slot(request: Request, connection: str | None) -> None:
+    require_connections_api_mutation(request)
     if connection is not None and not valid_codex_connection(connection):
         raise HTTPException(404, "Unknown Codex connection", headers=CONNECTIONS_HEADERS)
 
@@ -153,7 +153,7 @@ async def connect(
     connection: str | None = None,
 ) -> CodexLoginChallenge:
     """Start or reuse the owner's device sign-in, without changing their saved login yet."""
-    _check_slot(request, owner, connection)
+    _check_slot(request, connection)
     can_publish = partial(_configured, request, owner, connection)
     if not can_publish():
         raise HTTPException(404, "No user-scoped Codex models are configured", headers=CONNECTIONS_HEADERS)
@@ -177,7 +177,7 @@ async def cancel(
     connection: str | None = None,
 ) -> Response:
     """Cancel this user's in-flight login, leaving previously saved credentials alone."""
-    _check_slot(request, owner, connection)
+    _check_slot(request, connection)
     await CODEX_LOGINS.cancel_login(owner.paths, owner.user_id, connection)
     return Response(status_code=204, headers=CONNECTIONS_HEADERS)
 
@@ -191,7 +191,7 @@ async def disconnect(
     connection: str | None = None,
 ) -> Response:
     """Forget the signed-in account and allow a new disconnected notice on the next eligible turn."""
-    _check_slot(request, owner, connection)
+    _check_slot(request, connection)
     try:
         await CODEX_LOGINS.disconnect(owner.paths, owner.user_id, connection)
     except OSError:

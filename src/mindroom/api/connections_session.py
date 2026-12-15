@@ -49,6 +49,7 @@ __all__ = [
     "SignInRoute",
     "current_session",
     "hand_off",
+    "require_visible_connections_user",
     "router",
     "set_portal_cookie",
     "sign_in",
@@ -137,13 +138,17 @@ async def verified_connections_user(openid_token: MatrixOpenIDToken, request: Re
         matrix_user_id = await verify_matrix_openid(openid_token, paths, request_origin=str(request.base_url))
     except MatrixOpenIDError as error:
         raise HTTPException(error.status_code, error.detail, headers=CONNECTIONS_HEADERS) from error
-    # Any homeserver user can obtain a valid token, so only users with portal access get a session.
+    require_visible_connections_user(request, matrix_user_id)
+    return matrix_user_id
+
+
+def require_visible_connections_user(request: Request, matrix_user_id: str) -> None:
+    """Require access to at least one visible agent in the current Connections policy."""
     app_state = get_app_state(request.app)
     snapshot = config_lifecycle.bind_current_request_snapshot(request)
     user = resolve_connection_user(snapshot, matrix_user_id, membership_index=app_state.runtime.agent_reply_memberships)
     if not user.visible_agent_names:
         raise HTTPException(403, "No connections are available for this account", headers=CONNECTIONS_HEADERS)
-    return matrix_user_id
 
 
 def set_portal_cookie(response: Response, name: str, value: str, *, max_age: int) -> None:

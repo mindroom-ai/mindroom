@@ -63,6 +63,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "CONNECTIONS_SIGN_IN_REQUIRED",
+    "CONNECTIONS_USER_HEADER",
     "ApiAuthState",
     "allow_connections_session_for_oauth_flow",
     "authenticate_user",
@@ -131,7 +132,7 @@ _STANDALONE_SESSION_SIGNING_KEY = secrets.token_bytes(32)
 # Set only by server code; ASGI scope keys cannot come from the client.
 _CONNECTIONS_SESSION_FLOW_SCOPE_KEY = "mindroom.connections_session_flow"
 # Each Connections page names the account it shows, so a stale tab cannot act as the browser's new account.
-_CONNECTIONS_USER_HEADER = "X-MindRoom-Connections-User"
+CONNECTIONS_USER_HEADER = "X-MindRoom-Connections-User"
 CONNECTIONS_SIGN_IN_REQUIRED = "Connections sign-in required"
 _TRUSTED_UPSTREAM_JWKS_CACHE_SECONDS = 60
 _TRUSTED_UPSTREAM_JWKS_TIMEOUT_SECONDS = 5
@@ -1091,7 +1092,7 @@ async def require_connections_user(request: Request) -> SignedMatrixUser:
             # Without a signed upstream identity, only a portal session can authenticate, so ask the page to sign in.
             raise HTTPException(status_code=401, detail=CONNECTIONS_SIGN_IN_REQUIRED)
         auth_user = await _require_signed_matrix_user(request, label="Connections")
-    page_user = request.headers.get(_CONNECTIONS_USER_HEADER)
+    page_user = request.headers.get(CONNECTIONS_USER_HEADER)
     if page_user is not None and page_user != auth_user.matrix_user_id:
         # Sessions and upstream identities are browser-wide, so a page showing another account must reload.
         raise HTTPException(status_code=401, detail="This page shows another account. Reload this page.")

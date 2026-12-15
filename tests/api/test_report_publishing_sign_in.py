@@ -30,7 +30,7 @@ from tests.api.test_report_publishing_api import _publish_public_report, _publis
 if TYPE_CHECKING:
     from httpx import Response
 
-SIGN_IN_PAGE = f"{CHAT_ORIGIN}/connections"
+SIGN_IN_PAGE = f"{CHAT_ORIGIN}/connections?intent=signin"
 RETURN_COOKIE = "__Host-mindroom_report_return"
 UNKNOWN_SLUG = "pub_" + "0" * 32
 _SIGNED_IN = {"MINDROOM_PUBLISHED_REPORTS_ACCESS": "signed_in"}

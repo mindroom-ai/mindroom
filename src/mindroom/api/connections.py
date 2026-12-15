@@ -13,17 +13,17 @@ from pydantic import BaseModel
 
 from mindroom.api import config_lifecycle, oauth
 from mindroom.api.app_state import app_state
-from mindroom.api.auth import dashboard_link, is_administrator, require_connections_user
+from mindroom.api.auth import dashboard_link, is_administrator
 from mindroom.api.config_lifecycle import snapshot_oauth_providers
 from mindroom.api.connection_agents import (
     CONNECTIONS_HEADERS,
     ConnectionUserContext,
     EmptyMutation,
     masked_oauth_call,
-    require_connections_same_origin,
     resolve_connection_agent,
     resolve_connection_user,
 )
+from mindroom.api.connections_api_session import require_connections_api_mutation, require_connections_api_user
 from mindroom.api.egress_credentials import EgressCredentialService, egress_services_for_agent
 from mindroom.contacts.parties import owner_contact_agents
 from mindroom.credentials.manager import get_runtime_credentials_manager
@@ -191,7 +191,7 @@ class _Connections:
 
 async def _connection_user(request: Request, response: Response) -> ConnectionUserContext:
     response.headers.update(CONNECTIONS_HEADERS)
-    auth_user = await require_connections_user(request)
+    auth_user = await require_connections_api_user(request)
     snapshot = config_lifecycle.bind_current_request_snapshot(request)
     if request.query_params:
         raise HTTPException(400, "Connection target overrides are not accepted", headers=CONNECTIONS_HEADERS)
@@ -426,7 +426,7 @@ async def me(request: Request, response: Response) -> ConnectionsIdentity:
     to administrators, link the Agent Keys page while the broker is on, and link the Contacts page to contact owners.
     """
     response.headers.update(CONNECTIONS_HEADERS)
-    auth_user = await require_connections_user(request)
+    auth_user = await require_connections_api_user(request)
     if request.query_params:
         raise HTTPException(400, "Query parameters are not accepted", headers=CONNECTIONS_HEADERS)
     snapshot = config_lifecycle.bind_current_request_snapshot(request)
@@ -546,7 +546,7 @@ async def connect(
     _body: EmptyMutation,
 ) -> oauth.OAuthConnectResponse:
     """Start existing OAuth state handling with an authorized agent target."""
-    require_connections_same_origin(request, context.user.runtime_paths)
+    require_connections_api_mutation(request)
     provider = _require_management(context, agent_name, provider_id)
     if oauth_provider_service_account_configured(provider, context.user.runtime_paths):
         raise HTTPException(
@@ -628,7 +628,7 @@ async def connect_consent_group(
 
     The response names the first of those services, whose callback finishes the sign-in, as a per-service connect does.
     """
-    require_connections_same_origin(request, context.user.runtime_paths)
+    require_connections_api_mutation(request)
     agent = _agent(context, agent_name)
     members = await masked_oauth_call(
         _consent_group_members(request, context, agent, group),
@@ -651,7 +651,7 @@ async def disconnect(
     _body: EmptyMutation,
 ) -> dict[str, str]:
     """Reset the authorized agent's scoped provider credentials."""
-    require_connections_same_origin(request, context.user.runtime_paths)
+    require_connections_api_mutation(request)
     _require_management(context, agent_name, provider_id)
     return await masked_oauth_call(
         oauth.reset_connection(request, provider_id, agent_name=agent_name),

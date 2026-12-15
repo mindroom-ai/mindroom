@@ -18,15 +18,14 @@ from pydantic import BaseModel, ValidationError
 
 from mindroom.api import config_lifecycle, oauth
 from mindroom.api.app_state import app_state
-from mindroom.api.auth import require_connections_user
 from mindroom.api.config_lifecycle import snapshot_oauth_providers
 from mindroom.api.connection_agents import (
     CONNECTIONS_HEADERS,
     EmptyMutation,
     build_connection_agent_target,
     masked_oauth_call,
-    require_connections_same_origin,
 )
+from mindroom.api.connections_api_session import require_connections_api_mutation, require_connections_api_user
 from mindroom.api.egress_status import (
     ADMIN_KEY_REFUSAL,
     AgentKeysScope,
@@ -131,7 +130,7 @@ def _egress_user_accepting(*query_names: str) -> Callable[[Request, Response], A
 
     async def dependency(request: Request, response: Response) -> str:
         response.headers.update(CONNECTIONS_HEADERS)
-        auth_user = await require_connections_user(request)
+        auth_user = await require_connections_api_user(request)
         if set(request.query_params) - set(query_names):
             detail = (
                 f"Only the query parameters {', '.join(query_names)} are accepted"
@@ -152,13 +151,9 @@ def _unprocessable(detail: str) -> HTTPException:
     return HTTPException(422, detail, headers=CONNECTIONS_HEADERS)
 
 
-def _require_egress_same_origin(request: Request) -> None:
-    """Reject a mutation from another origin before any authorization lookup."""
-    require_connections_same_origin(
-        request,
-        config_lifecycle.bind_current_request_snapshot(request).runtime_paths,
-        detail="Egress credential changes require a same-origin request",
-    )
+def _require_egress_mutation(request: Request) -> None:
+    """Require an authenticated bearer or a same-origin browser request before checking the target."""
+    require_connections_api_mutation(request, detail="Egress credential changes require a same-origin request")
 
 
 def _check_agent_eligibility(
@@ -517,7 +512,7 @@ def put_egress_secret(
 
     An `admin_key` service's key is a 403 here for everyone (`key_save_refusal`).
     """
-    _require_egress_same_origin(request)
+    _require_egress_mutation(request)
 
     agent, egress_service = _resolve_agent_and_service(request, requester_id, agent_name, service)
     if (refusal := key_save_refusal(egress_service)) is not None:
@@ -538,7 +533,7 @@ def delete_egress_secret(
     requester_id: _EgressUser,
 ) -> None:
     """Delete an egress service secret for one agent; an `admin_key` service's key is a 403 (`_refuse_admin_key`)."""
-    _require_egress_same_origin(request)
+    _require_egress_mutation(request)
 
     agent, egress_service = _resolve_agent_and_service(request, requester_id, agent_name, service)
     _refuse_admin_key(egress_service)
@@ -629,7 +624,7 @@ def put_user_service(
     requester-scoped provider (GitHub, built-in Atlassian), or rules on hosts that `unmatched_hosts: deny` keeps closed.
     An Add of a name the scope already has is a 412, so it never takes over that service's key.
     """
-    _require_egress_same_origin(request)
+    _require_egress_mutation(request)
     agent = _resolve_service_editor(request, requester_id, agent_name)
     operator = agent.config.egress_broker
     if name in operator.services:
@@ -690,7 +685,7 @@ def delete_user_service_route(
     has since taken keeps the key, which the config service uses, and one that no longer validates takes its key
     with it.
     """
-    _require_egress_same_origin(request)
+    _require_egress_mutation(request)
     agent = _resolve_service_editor(request, requester_id, agent_name)
     operator = agent.config.egress_broker
     own = None if name in operator.services else load_user_services(agent.manager, agent.target).get(name)
@@ -716,7 +711,7 @@ async def _account_provider(
     connecting: bool,
 ) -> tuple[AgentKeysScope, EgressService, OAuthProvider]:
     """Run the account gates in order: same origin, agent and service access, then the provider."""
-    _require_egress_same_origin(request)
+    _require_egress_mutation(request)
     agent, egress_service = await asyncio.to_thread(
         _resolve_agent_and_service,
         request,
