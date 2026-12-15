@@ -52,6 +52,7 @@ from tests.runtime_fixture_helpers import (
     runtime_paths_for,
     test_runtime_paths,
 )
+from tests.scheduling_helpers import serve_empty_schedule_slots
 from tests.support.turn_mocks import install_model_providers
 from tests.test_agent_cli_shell_access import running_api  # noqa: F401 - pytest fixture
 from tests.test_agent_cli_standard_mode import _call_and_wait, _helper_runtime, _respond, _tool_outputs
@@ -72,6 +73,8 @@ def _general_config() -> Config:
 
 
 def _make_context(config: Config, *, matrix_admin: object | None = None) -> ToolRuntimeContext:
+    client = make_matrix_client_mock()
+    serve_empty_schedule_slots(client)
     return make_test_tool_runtime_context(
         agent_name="general",
         target=MessageTarget.resolve(
@@ -80,7 +83,7 @@ def _make_context(config: Config, *, matrix_admin: object | None = None) -> Tool
             reply_to_event_id=None,
         ),
         requester_id="@user:localhost",
-        client=make_matrix_client_mock(),
+        client=client,
         config=config,
         runtime_paths=runtime_paths_for(config),
         relations=make_relation_lookup(),
@@ -293,6 +296,7 @@ async def test_scheduler_tool_uses_current_config_for_authorization() -> None:
     room.add_member(general_id.full_id, "Current Agent", None)
     room.members_synced = True
     client = make_matrix_client_mock(user_id=general_id.full_id)
+    serve_empty_schedule_slots(client)
     client.room_put_state = AsyncMock(return_value=nio.RoomPutStateResponse("$state", "!room:localhost"))
     context = replace(
         _make_context(old_config),

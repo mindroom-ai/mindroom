@@ -4789,6 +4789,7 @@ expose = ["WorkflowPeerTools"]
 [[modules]]
 path = "mindroom.api.schedules"
 depends_on = [
+    "mindroom.scheduling.history",
     "mindroom.api.config_lifecycle",
     "mindroom.matrix.client_room_admin",
     "mindroom.matrix.state",
@@ -8727,6 +8728,7 @@ depends_on = [
     "mindroom.tool_system.events",
 ]
 visibility = [
+    "mindroom.scheduling.tasks",
     "mindroom.custom_tools.poll_snapshot",
     "mindroom.response_payload_preparation",
     "mindroom.api.openai_request_parsing",
@@ -8814,6 +8816,7 @@ depends_on = [
     "mindroom.matrix_identifiers",
 ]
 visibility = [
+    "mindroom.scheduling.history",
     "mindroom.custom_tools.matrix_api",
     "mindroom.matrix.room_history_reads",
     "mindroom.matrix.room_thread_reads",
@@ -10057,8 +10060,24 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.scheduling.slots"
+depends_on = ["mindroom.matrix_content_keys"]
+
+[[modules]]
+path = "mindroom.scheduling.history"
+depends_on = [
+    "mindroom.matrix.room_thread_pages",
+    "mindroom.matrix_content_keys",
+    "mindroom.scheduling.errors",
+    "mindroom.scheduling.slots",
+    "mindroom.scheduling.tasks",
+]
+
+[[modules]]
 path = "mindroom.scheduling.tasks"
 depends_on = [
+    "mindroom.scheduling.slots",
+    "mindroom.matrix.client_visible_messages",
     "mindroom.config.models",
     "mindroom.matrix_content_keys",
     "mindroom.entity_resolution",
@@ -10081,6 +10100,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.scheduling.runtime"
 depends_on = [
+    "mindroom.scheduling.slots",
     "mindroom.approval.manager",
     "mindroom.matrix_content_keys",
     "mindroom.entity_resolution",
