@@ -11,8 +11,8 @@ likewise has the hook that publishes a delegated child's usage, which does nothi
 (``mindroom.delegation.lifecycle.child_usage_hook``).
 
 The loop lets a hook's exception fail the run, so a mistake in a hook the run depends on surfaces. A hook whose
-work a reply can do without catches and logs that work's failures itself: mid-turn compaction can send a request that
-fits uncompacted if its summary or storage fails, and the queued-message and job notices carry on without a judgment,
+work a reply can do without catches and logs that work's failures itself: mid-turn compaction sends the request
+uncompacted when its summary or storage fails, and the queued-message and job notices carry on without a judgment,
 a Matrix reaction, or a job acknowledgement that failed.
 """
 

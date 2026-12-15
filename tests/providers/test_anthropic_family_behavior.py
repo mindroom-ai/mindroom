@@ -2832,9 +2832,7 @@ async def test_anthropic_and_vertex_fallbacks_keep_managed_compaction(tmp_path: 
         id="claude-sonnet-4-6",
         extra_kwargs={"request_params": {"fallbacks": fallbacks}},
     )
-    request = ModelRequest(messages=_user(), native_compaction=native_settings(provider))
-    assert provider.capabilities.compacts_reply_automatically(request) is (route == "vertexai_claude")
-    await claude_turn(provider, request)
+    await claude_turn(provider, ModelRequest(messages=_user(), native_compaction=native_settings(provider)))
     assert wire.body()["fallbacks"] == fallbacks
     if route == "anthropic":
         assert "context_management" not in wire.body()
@@ -2854,17 +2852,12 @@ async def test_authored_compaction_edits_keep_their_policy_and_cannot_pause(tmp_
     replay = native_settings(provider, allow_authored=True)
     assert replay is not None
     assert replay.threshold is None
-    for native in (replay, None):
-        request = ModelRequest(messages=_user(), native_compaction=native)
-        await claude_turn(provider, request)
-        assert wire.body()["context_management"] == authored
-        assert wire.requests[-1].headers["anthropic-beta"] == f"compact-2026-01-12,{_THINKING_BINDING_BETA}"
-        assert provider.capabilities.compacts_reply_automatically(request)
-        assert not provider.capabilities.compacts_reply_automatically(replace(request, compact_on_demand=True))
+    await claude_turn(provider, ModelRequest(messages=_user(), native_compaction=replay))
+    assert wire.body()["context_management"] == authored
+    assert wire.requests[0].headers["anthropic-beta"] == f"compact-2026-01-12,{_THINKING_BINDING_BETA}"
 
     paused = {"edits": [{"type": "compact_20260112", "pause_after_compaction": True}]}
     pausing = route_provider("anthropic", tmp_path, wire, extra_kwargs={"context_management": paused})
-    assert not pausing.capabilities.compacts_reply_automatically(ModelRequest(messages=_user()))
     with pytest.raises(ValueError, match="pause_after_compaction"):
         await claude_turn(pausing, ModelRequest(messages=_user()))
 
@@ -2881,7 +2874,6 @@ def test_bedrock_replays_no_native_checkpoints_even_with_an_authored_compaction_
     assert provider.capabilities.native_compaction is False
     assert native_settings(provider, allow_authored=True) is None
     assert native_settings(provider, threshold=None, allow_authored=True) is None
-    assert not provider.capabilities.compacts_reply_automatically(ModelRequest(messages=_user()))
 
 
 @pytest.mark.asyncio

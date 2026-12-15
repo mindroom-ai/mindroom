@@ -3019,10 +3019,7 @@ async def test_native_compaction_replays_without_storage_and_records_its_route(t
     built = _Built(tmp_path, _OPENAI_RESPONSES, _responses_reply(*_text_events("Pack"), _completed(output)))
     native = NativeCompactionReplay(route="route-1", threshold=50_000)
 
-    request = ModelRequest(messages=[_user()], native_compaction=native)
-    assert built.adapter.capabilities.compacts_reply_automatically(request)
-    assert not built.adapter.capabilities.compacts_reply_automatically(replace(request, compact_on_demand=True))
-    turn = await _turn(built, request)
+    turn = await _turn(built, ModelRequest(messages=[_user()], native_compaction=native))
 
     body = built.body()
     assert body["store"] is False
@@ -3135,35 +3132,6 @@ def test_responses_native_compaction_settings_match_the_claude_contract(tmp_path
     ).adapter
     assert isinstance(proxied, ResponsesAdapter)
     assert proxied.native_compaction_settings(threshold=60_000, history_generation="", allow_authored=False) is None
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("variant", ["extra-body", "request-params", "overridden", "proxy", "replay-only"])
-async def test_responses_authored_automatic_compaction_matches_the_wire(tmp_path: Path, variant: str) -> None:
-    edits = [{"type": "compaction", "compact_threshold": 50_000}]
-    options: dict[str, Any] = {"extra_body": {"context_management": edits}}
-    if variant in {"request-params", "overridden"}:
-        options["request_params"] = {"context_management": edits}
-    if variant == "request-params":
-        options.pop("extra_body")
-    if variant == "overridden":
-        options["extra_body"] = {"context_management": []}
-    if variant == "proxy":
-        options["base_url"] = "https://proxy.example/v1"
-    if variant == "replay-only":
-        options = {"extra_body": {"store": False}}
-
-    built = _Built(tmp_path, {**_OPENAI_RESPONSES, "extra_kwargs": options}, _responses_reply(_completed()))
-    request = ModelRequest(messages=[_user()], portable_replay=True)
-    await _turn(built, request)
-
-    body = built.body()
-    expected = [] if variant == "overridden" else None if variant == "replay-only" else edits
-    assert body.get("context_management") == expected
-    capabilities = built.adapter.capabilities
-    assert not capabilities.native_compaction
-    assert capabilities.compacts_reply_automatically(request) is (variant in {"extra-body", "request-params"})
-    assert not capabilities.compacts_reply_automatically(replace(request, compact_on_demand=True))
 
 
 _OPENROUTER_RESPONSES = {

@@ -8,9 +8,12 @@ from typing import TYPE_CHECKING
 from mindroom.history.tool_pruning import is_inline_prunable_tool_output, tool_output_recovery_receipt
 from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.llm.messages import Message, stable_serialize
+from mindroom.token_counting.counts import count
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
+
+    from mindroom.llm.provider import TokenCounter
 
 __all__ = ["UnreadToolResults", "tool_results_handoff", "without_handoff"]
 
@@ -49,8 +52,6 @@ class UnreadToolResults:
     keep_verbatim: frozenset[str]
 
     def _render(self, records: Sequence[dict[str, object]], *, media: bool) -> list[Message]:
-        if not records and not self.media:
-            return []
         data: dict[str, object] = {"results": records}
         if self.media and not media:
             data["media"] = "omitted_not_recallable"
@@ -100,6 +101,16 @@ class UnreadToolResults:
                 yield {**record, **receipt}
                 continue
             yield {**record, "content": message.content}
+
+    def reservation(self, counter: TokenCounter) -> list[Message]:
+        """Estimate the minimum packet without searching the provider's rendering for a fit."""
+        chosen = [
+            compact
+            if count(counter, stable_serialize(compact)) < count(counter, stable_serialize(original))
+            else original
+            for original, compact in zip(self._records(compact=False), self._records(compact=True), strict=True)
+        ]
+        return self._render(chosen, media=False)
 
     def fit(  # noqa: C901 - ordered fidelity trials, with one final argument restoration
         self,

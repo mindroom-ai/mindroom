@@ -52,8 +52,7 @@ def _compact_edits(context_management: Mapping[str, Any] | None) -> list[dict[st
 
 def authored_native_compaction_supported(*, route: ClaudeRouteKind, settings: ClaudeSettings) -> bool:
     """Return whether the model's own ``context_management`` carries a compaction edit MindRoom can replay."""
-    edits = _compact_edits(settings.effective_context_management()) if route in _NATIVE_COMPACTION_ROUTES else []
-    return bool(edits) and not any(edit.get("pause_after_compaction") for edit in edits)
+    return route in _NATIVE_COMPACTION_ROUTES and bool(_compact_edits(settings.effective_context_management()))
 
 
 def _supports_native_compaction(model_id: str) -> bool:
