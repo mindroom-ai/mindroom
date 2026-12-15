@@ -385,12 +385,19 @@ def _validate_paid_overflow_target(
     ):
         msg = f"{field} requires a matching {route} model on its official endpoint, without fallbacks or paid_overflow"
         raise ValueError(msg)
+    _validate_paid_overflow_overrides(target, field)
+
+
+def _validate_paid_overflow_overrides(model: ModelConfig, field: str) -> None:
+    """Keep authored request settings from replacing a paid chain member's configured model."""
+    extra = model.extra_kwargs or {}
     params = extra.get("request_params")
     layers = (extra, extra.get("extra_body"), params, params.get("extra_body") if isinstance(params, dict) else None)
+    openrouter = provider_route(model.provider) == "openrouter"
     forbidden = {"model"}
-    if route == "openrouter":
+    if openrouter:
         forbidden |= OPENROUTER_DYNAMIC_ROUTING_KEYS | {"fallbacks"}
-    if (route == "openrouter" and "@preset/" in model_id.casefold()) or any(
+    if (openrouter and "@preset/" in model.id.casefold()) or any(
         isinstance(layer, dict) and forbidden.intersection(layer) for layer in layers
     ):
         msg = f"{field} cannot override the configured model or use dynamic routing"
@@ -621,6 +628,7 @@ class Config(BaseModel):
             if provider_route(model.provider) != "codex" or not model.requires_included_usage:
                 msg = f"{field} requires a Codex model with require_included_usage: true"
                 raise ValueError(msg)
+            _validate_paid_overflow_overrides(model, field)
             model_id = model_identity(model).id
             for route, ref, endpoint, expected_id in (
                 ("openai", overflow.openai, OPENAI_BASE_URL_DEFAULT, model_id),

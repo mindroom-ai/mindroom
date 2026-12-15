@@ -702,13 +702,10 @@ class ResponsesStream:
 
     def add(self, event: ResponsesEvent) -> list[StreamEvent]:
         """Fold one event and return the deltas it carried; failure events raise."""
-        match event.get("type") if isinstance(event, Mapping) else None:
+        kind = event.get("type") if isinstance(event, Mapping) else None
+        match kind:
             case "error" | "response.failed":
                 raise self._failure(event)
-            case "response.refusal.delta":
-                self.parts.refused = True
-            case "response.content_part.added" | "response.content_part.done":
-                self.parts.refused |= (_mapping(event.get("part")) or {}).get("type") == "refusal"
             case "response.output_item.added" | "response.output_item.done" as kind:
                 return self._output_item(event, done=kind == "response.output_item.done")
             case "response.output_text.delta" if isinstance(delta := event.get("delta"), str):
@@ -728,6 +725,23 @@ class ResponsesStream:
                 events = self._ready_calls(sorted(self._pending_calls))
                 self._end(response)
                 return events
+        return self._buffered_progress(kind, event)
+
+    def _buffered_progress(self, kind: object, event: ResponsesEvent) -> list[StreamEvent]:
+        """Report hidden work without displaying its content or preventing a same-route retry."""
+        refused = kind in ("response.refusal.delta", "response.refusal.done") or (
+            kind in ("response.content_part.added", "response.content_part.done")
+            and (_mapping(event.get("part")) or {}).get("type") == "refusal"
+        )
+        self.parts.refused |= refused
+        if refused or kind in (
+            "response.reasoning_text.delta",
+            "response.reasoning_text.done",
+            "response.reasoning_summary_part.added",
+            "response.reasoning_summary_part.done",
+            "response.reasoning_summary_text.done",
+        ):
+            return [StreamProgress(produced_work=True)]
         return []
 
     def _output_item(self, event: ResponsesEvent, *, done: bool) -> list[StreamEvent]:
@@ -736,13 +750,15 @@ class ResponsesStream:
             return []
         kind, index = item.get("type"), stream_int(event.get("output_index"))
         if done:
-            if index is None:
-                return []
-            self._items[index] = dict(item)
-            return self._ready_calls((index,)) or ([StreamProgress(produced_work=True)] if kind == "reasoning" else [])
-        if kind == "reasoning":
+            if index is not None:
+                self._items[index] = dict(item)
+                return self._ready_calls((index,)) or (
+                    [StreamProgress(produced_work=True)] if kind == "reasoning" else []
+                )
+        elif kind == "reasoning":
             # Its summary streams seconds after the model began reasoning, so the summary's deltas carry this start.
             self._reasoning_started_at = time.monotonic()
+            return [StreamProgress(produced_work=True)]
         elif kind == "function_call" and index is not None:
             arguments = item.get("arguments")
             arguments = arguments if isinstance(arguments, str) else ""

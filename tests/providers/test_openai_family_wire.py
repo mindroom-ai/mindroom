@@ -983,6 +983,13 @@ async def test_chat_safeguard_stop_is_a_refusal(
     assert len(built.requests) == 1
 
 
+def test_chat_refusal_delta_marks_work_without_exposing_text() -> None:
+    """A buffered refusal does not commit the stream, but another route must not treat it as no work."""
+    stream = ChatStream(ChatWire(route="openai", system_role="system"))
+    chunk = _chunk({"refusal": "I can't help."})["data"]
+    assert stream.add(chunk) == [StreamProgress(produced_work=True)]
+
+
 @pytest.mark.asyncio
 async def test_openrouter_refusal_delta_preserves_the_native_finish_reason(tmp_path: Path) -> None:
     reply = _streamed_chat(

@@ -368,9 +368,9 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
             else (inner, _primary_request(request, paid_overflow=paid_overflow))
         )
         if target is None or target == "context_window":
+            excluded_by_size |= target == "context_window"
             if paid_overflow:
                 break
-            excluded_by_size |= target == "context_window"
             continue
         provider, sent = target
         direct = state is not None and is_fallback and member is chain[0]

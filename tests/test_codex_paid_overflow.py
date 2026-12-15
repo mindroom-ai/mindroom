@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from mindroom.agent_loop.model_loop import LoopHooks, LoopState
+from mindroom.agent_loop.model_loop import ContinueText, LoopHooks, LoopState
 from mindroom.agent_loop.output_limit import OutputLimitPolicy
 from mindroom.config.main import Config
 from mindroom.config.runtime import validate_config_with_runtime
@@ -44,7 +44,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
-    from mindroom.llm.provider import ModelProvider
+    from mindroom.llm.provider import ModelProvider, TurnCompleted
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from tests.test_codex_allowance_guard import _Traffic
 
@@ -96,8 +96,15 @@ def _provider(paths: RuntimePaths) -> ModelProvider:
         ("direct", {"fallbacks": ["broker"]}),
         ("direct", {"extra_kwargs": {"paid_overflow": _PAID}}),
         ("direct", {"extra_kwargs": {"client_params": {"base_url": "https://api.openai.com.example.org/v1"}}}),
-        ("direct", {"extra_kwargs": {"extra_body": {"model": "other"}}}),
-        ("direct", {"extra_kwargs": {"request_params": {"extra_body": {"model": "other"}}}}),
+        *(
+            pytest.param(name, {"extra_kwargs": extra | override}, id=f"{name}-model-override-{layer}")
+            for name, extra in (("default", _EXTRA | {"paid_overflow": _PAID}), ("direct", {}))
+            for layer, override in (
+                ("params", {"request_params": {"model": "other"}}),
+                ("body", {"extra_body": {"model": "other"}}),
+                ("params-body", {"request_params": {"extra_body": {"model": "other"}}}),
+            )
+        ),
         ("broker", {"id": "other/gpt-5.6-sol"}),
         ("broker", {"extra_kwargs": {"request_params": {"route": "fallback"}}}),
     ],
@@ -283,6 +290,15 @@ async def test_ambiguous_or_committed_direct_failure_never_sends_to_openrouter(
             id="partial-function-arguments",
         ),
         pytest.param([_item_event("done", _REASONING_ITEM), _SERVER_ERROR], id="buffered-reasoning"),
+        pytest.param([_item_event("added", _REASONING_ITEM), _SERVER_ERROR], id="reasoning-started"),
+        *(
+            pytest.param([{"type": f"response.{kind}.delta", "delta": "Hidden"}, _SERVER_ERROR], id=kind)
+            for kind in ("reasoning_text", "refusal")
+        ),
+        pytest.param(
+            [{"type": "response.content_part.added", "part": {"type": "refusal", "refusal": ""}}, _SERVER_ERROR],
+            id="refusal-content-part",
+        ),
         pytest.param(
             [_item_event("added", {"type": "tool_search_call", "id": "ts_1", "status": "in_progress"}), _SERVER_ERROR],
             id="read-only-hosted-tool",
@@ -376,6 +392,30 @@ async def test_non_chat_pipelines_do_not_enable_paid_overflow(
         with pytest.raises(ProviderError, match="included usage is exhausted"):
             await complete(provider, request)
         assert traffic.order == ["usage"]
+
+
+@pytest.mark.asyncio
+async def test_peer_mail_that_does_not_fit_preserves_paid_answer(paths: RuntimePaths, traffic: _Traffic) -> None:
+    models = _models()
+    models["direct"]["context_window"] = 4_000
+    config = Config.model_validate({"models": models})
+    provider = registry.build_model_provider(config, paths, execution_identity=_identity(paths))
+    traffic.usage.append(httpx.Response(200, json=_EXHAUSTED))
+    note = "Supporting detail. " * 2_000
+
+    async def optional_input(state: LoopState) -> Message | None:
+        return Message(role="user", content=note, ephemeral=True) if state.request_index else None
+
+    async def continue_after_text(_state: LoopState, _turn: TurnCompleted) -> ContinueText:
+        return ContinueText(requires_optional_input=True)
+
+    messages = list(_REQUEST.messages)
+    hooks = LoopHooks(optional_input=optional_input, continue_after_text=(continue_after_text,))
+    _, record = await run_loop(spec(provider), messages, hooks=hooks)
+
+    assert record.content == "Answered"
+    assert all(message.content != note for message in messages)
+    assert traffic.order == ["usage", "api.openai.com", "usage"]
 
 
 def _output_limit_response() -> httpx.Response:
