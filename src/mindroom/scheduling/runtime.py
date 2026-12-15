@@ -93,6 +93,7 @@ class ScheduledTaskRuntime:
     # The hook registry schedule:fired hooks run under; runners outlive their owners' restarts, so it ends with this
     # runtime's stop rather than with any bot generation.
     hooks: HookRegistryLifetime
+    entity_is_disabled: Callable[[str], bool] = lambda _name: False
     _runners: dict[str, tuple[_TaskRunner, asyncio.Task[None]]] = field(default_factory=dict, init=False)
     _recoveries: set[asyncio.Task[object]] = field(default_factory=set, init=False)
     # Bots that are stopping; a replacement bot is a new object and is never fenced.

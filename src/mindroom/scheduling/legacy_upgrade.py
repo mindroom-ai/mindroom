@@ -5,7 +5,12 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING
 
-from mindroom.entity_resolution import entity_identity_registry, owner_matrix_id, persisted_bot_user_ids
+from mindroom.entity_resolution import (
+    configured_routable_entity_names_for_room,
+    entity_identity_registry,
+    owner_matrix_id,
+    persisted_bot_user_ids,
+)
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_session import single_attempt_transport
 from mindroom.matrix.mentions import parse_mentions_in_text
@@ -146,13 +151,16 @@ async def _slot_owner(task: ScheduledTaskRecord, room: nio.MatrixRoom, runtime: 
     if task.owner_id is not None and task.owner_id != router:
         return task.owner_id
     names = {matrix_id.full_id: name for name, matrix_id in entity_identity_registry(config, paths).current_ids.items()}
+    configured = configured_routable_entity_names_for_room(config, room.room_id, paths)
     mentioned = parse_mentions_in_text(task.workflow.message, config, paths)[1]
     trigger = "m.room.encrypted" if room.encrypted else scheduled_trigger_message_type(task.workflow.silent)
     for user_id in dict.fromkeys([*mentioned, *sorted(names)]):
         if (
-            user_id != router
+            (name := names.get(user_id)) is not None
+            and user_id != router
             and room.power_levels.can_user_send_message(user_id, trigger)
-            and await retained_owner(runtime, room, names.get(user_id, ""), user_id)
+            and not runtime.entity_is_disabled(name)
+            and ((name in configured and _joined(room, user_id)) or await retained_owner(runtime, room, name, user_id))
         ):
             return user_id
     msg = "The router's schedule has no eligible retained heir"

@@ -923,15 +923,37 @@ async def test_upgraded_schedule_waits_for_its_sending_owners_room_state(  # noq
 
 
 @pytest.mark.asyncio
-async def test_upgrade_resumes_the_prepared_legacy_checkpoint(sole_owner: _SoleOwner) -> None:
-    """Read and deliver the already-frozen cron trigger under its original transaction and device."""
-    room, bot, client, runtime = sole_owner
-    paths = runtime.runtime_paths
+@pytest.mark.parametrize("startup", ["running", "retryable", "disabled"])
+async def test_upgrade_resumes_the_prepared_legacy_checkpoint(tmp_path: Path, startup: str) -> None:
+    """A retryable startup delay does not transfer the prepared trigger to the available responder."""
+    config, paths, ids = config_and_ids(tmp_path, "general", "helper")
+    for agent in config.agents.values():
+        agent.rooms = [ROOM_ID]
+    room = SharedRoom({ids["general"]: 100, ids["helper"]: 100})
+    client = room.client(ids["helper"])
+    bot = scheduling_bot(client, agent_name="helper")
+    steward = scheduling_bot(room.client(ids["general"]), agent_name="general")
+    steward.retains_joined_room.return_value = True
+    runtime = fleet_runtime(paths, config, {"general": steward, "helper": bot})
+    runtime.entity_is_disabled = lambda name: name == "helper" and startup == "disabled"
+    if startup != "running":
+        bot.client = None
+        bot.running = bot.first_sync_complete = False
     client.device_id = "TEST_DEVICE"
     workflow = make_workflow().model_copy(
-        update={"schedule_type": "cron", "execute_at": None, "cron_schedule": CronSchedule()},
+        update={
+            "schedule_type": "cron",
+            "execute_at": None,
+            "cron_schedule": CronSchedule(),
+            "message": "@helper water the plants",
+        },
     )
-    room._put(SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID, {"workflow": workflow.model_dump_json()}, client.user_id)
+    source = SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID
+    room._put(
+        *source,
+        {"workflow": workflow.model_dump_json()},
+        client.user_id if startup == "running" else ids["router"],
+    )
     occurrence = await plan_recurring_occurrence(
         paths,
         homeserver=client.homeserver,
@@ -944,17 +966,46 @@ async def test_upgrade_resumes_the_prepared_legacy_checkpoint(sole_owner: _SoleO
         grace_seconds=3600,
     )
     await prepare_recurring_delivery(occurrence, {"msgtype": "m.text", "body": "Already prepared"}, client.device_id)
-    delivered = asyncio.Event()
+    settled = asyncio.Event()
 
-    async def send(*_args: object, **_kwargs: object) -> SimpleNamespace:
-        delivered.set()
-        return SimpleNamespace(event_id="$delivered")
+    async def checkpoint(selected: RecurringOccurrence, cron: str, now: datetime, *, cron_timezone: str) -> None:
+        assert selected.path == occurrence.path
+        await complete_recurring_occurrence(selected, cron, now, cron_timezone=cron_timezone)
+        settled.set()
 
-    with patch(
-        "mindroom.scheduling.executor.client_delivery.send_frozen_outcome",
-        new=AsyncMock(side_effect=send),
-    ) as sent:
-        assert await restore_schedules(runtime, bot, ROOM_ID) == 1
-        await asyncio.wait_for(delivered.wait(), timeout=2)
-        assert sent.await_args.kwargs["transaction_id"] == occurrence.transaction_id
-        assert sent.await_args.args[2]["body"] == "Already prepared"
+    sent = AsyncMock(return_value=SimpleNamespace(event_id="$delivered"))
+    slot = migrated_slot_id(ROOM_ID, LEGACY_TASK_ID)
+    try:
+        with (
+            patch.object(client_delivery, "send_frozen_outcome", sent),
+            patch.object(
+                scheduling_runtime,
+                "complete_recurring_occurrence",
+                new=AsyncMock(side_effect=checkpoint),
+            ) as advance,
+        ):
+            if startup == "disabled":
+                assert await restore_schedules(runtime, steward, ROOM_ID) == 1
+                assert room.task(slot)["content"]["owner"] == ids["general"]
+                return
+            if startup == "retryable":
+                restored = await restore_schedules(runtime, steward, ROOM_ID)
+                pending = room.task(slot)["content"]
+                assert (pending["owner"], pending["status"]) == (client.user_id, "pending")
+                assert room.events[source]["content"] == {}
+                assert restored == 0
+                assert not runtime._runners
+                sent.assert_not_awaited()
+                bot.client = client
+                bot.running = bot.first_sync_complete = True
+            assert await restore_schedules(runtime, bot, ROOM_ID) == 1
+            await asyncio.wait_for(settled.wait(), timeout=2)
+            sent.assert_awaited_once()
+            advance.assert_awaited_once()
+            assert sent.await_args.args[0] is client
+            assert (sent.await_args.kwargs["transaction_id"], sent.await_args.args[2]["body"]) == (
+                occurrence.transaction_id,
+                "Already prepared",
+            )
+    finally:
+        await runtime.stop()
