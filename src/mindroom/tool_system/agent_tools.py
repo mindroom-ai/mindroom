@@ -292,7 +292,7 @@ class AgentTools:
         *,
         requested_name: str | None = None,
     ) -> _NameBound:
-        """Return finite possible names, or None and enforced exclusions for an opaque toolkit."""
+        """Bound the names of a validated candidate, or return None and enforced exclusions if opaque."""
         metadata = self.tools.entries[entry.name]
         declared = self._local_function_names(entry.name)
         if declared is None and metadata.mcp_server_id is None and entry.name not in {"apify", "composio"}:
@@ -302,6 +302,11 @@ class AgentTools:
         try:
             return _configured_name_bound(metadata, self._settings(entry, paths, target), target, declared)
         except (OSError, ValueError, TypeError):
+            if metadata.factory is not None and metadata.supports_toolkit_filters and metadata.mcp_server_id is None:
+                # Keep validated authored exclusions without deriving names from incomplete settings.
+                exclude = entry.tool_config_overrides.get("exclude_tools")
+                if isinstance(exclude, list):
+                    return _filtered_name_bound(metadata, {"exclude_tools": exclude}, declared)
             return None if declared is None else frozenset(declared), frozenset()
 
     def _local_function_names(self, name: str) -> tuple[str, ...] | None:
@@ -386,6 +391,14 @@ def _configured_name_bound(
         actions = settings.get("actions")
         actions = actions if isinstance(actions, list) else ()
         names = tuple(composio_action_name(action) for action in actions if isinstance(action, str))
+    return _filtered_name_bound(metadata, settings, names)
+
+
+def _filtered_name_bound(
+    metadata: ToolMetadata,
+    settings: dict[str, object],
+    names: tuple[str, ...] | None,
+) -> _NameBound:
     # Only enforced filters can remove possible names, not predictions of constructor switches.
     include, exclude = pop_implicit_toolkit_filters(metadata, settings)
     candidates = include if names is None else names

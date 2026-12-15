@@ -897,13 +897,22 @@ async def test_deferred_catalog_uses_normal_builder_without_opening_unrelated_to
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
 @pytest.mark.parametrize(
-    "filter_key",
-    [None, "include_tools", "exclude_tools", "saved", "shared"],
-    ids=["opaque", "allowlisted", "excluded", "malformed-saved", "shared-exclusion"],
+    ("filter_key", "malformed_saved"),
+    [
+        pytest.param(None, False, id="opaque"),
+        pytest.param("include_tools", False, id="allowlisted"),
+        pytest.param("exclude_tools", False, id="excluded"),
+        pytest.param(None, True, id="malformed-saved"),
+        pytest.param("exclude_tools", True, id="malformed-with-authored-exclusion"),
+        pytest.param("shared", False, id="shared-exclusion"),
+    ],
 )
 async def test_minimal_bare_call_needs_a_unique_owner_without_opening_opaque_plugins(
     tmp_path: Path,
+    mocker,
     filter_key: str | None,
+    *,
+    malformed_saved: bool,
 ) -> None:
     built: list[str] = []
     effects: list[tuple[str, int]] = []
@@ -925,14 +934,14 @@ async def test_minimal_bare_call_needs_a_unique_owner_without_opening_opaque_plu
     class Observatory(Almanac):
         owner = "observatory"
 
+    toolkit_builds = mocker.spy(toolkit_builder, "build_agent_toolkit")
     runtime = _runtime_context(tmp_path, cli_registry=TurnToolRegistry())
     with (
         registered_toolkit("almanac", Almanac, function_names=("duckduckgo_search", "local_time")),
         registered_toolkit("observatory", Observatory),
     ):
-        malformed_saved = filter_key == "saved"
         shared_exclusion = filter_key == "shared"
-        excluded = filter_key is not None and not malformed_saved
+        excluded = filter_key is not None
         other_name = "duckduckgo" if malformed_saved or shared_exclusion else "observatory"
         other: dict[str, object] = {"defer": True} | {
             "include_tools": {"include_tools": ["local_time"]},
@@ -996,7 +1005,7 @@ async def test_minimal_bare_call_needs_a_unique_owner_without_opening_opaque_plu
                     assert built == effects == []
                     if excluded:
                         assert await call("duckduckgo_search") == "almanac"
-                        if not shared_exclusion:
+                        if other_name == "observatory":
                             with pytest.raises(CliOperationError, match=r"^No toolkit 'local_time'$"):
                                 await call("local_time")
                         assert built == ["almanac"]
@@ -1012,8 +1021,12 @@ async def test_minimal_bare_call_needs_a_unique_owner_without_opening_opaque_plu
                         else:
                             assert await call("observatory", "duckduckgo_search") == "observatory"
                     assert await call("almanac", "duckduckgo_search") == "almanac"
-    assert built == (["observatory", "almanac"] if filter_key is None else ["almanac"])
-    assert effects == [("observatory", 7)] * (filter_key is None) + [("almanac", 7)] * (1 + excluded)
+    competing = other_name == "observatory" and not excluded
+    assert built == (["observatory", "almanac"] if competing else ["almanac"])
+    assert effects == [("observatory", 7)] * competing + [("almanac", 7)] * (1 + excluded)
+    assert ("duckduckgo" in {attempt.args[0] for attempt in toolkit_builds.call_args_list}) == (
+        malformed_saved and not excluded
+    )
 
 
 @pytest.mark.asyncio
