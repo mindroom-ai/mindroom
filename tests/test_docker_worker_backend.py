@@ -12,6 +12,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -22,6 +23,7 @@ from typing import TYPE_CHECKING, Any, Literal, Never
 import httpx
 import pytest
 import yaml
+from requests.exceptions import Timeout as DockerRequestTimeout
 from structlog.testing import capture_logs
 
 from mindroom.config import worker_projection
@@ -66,6 +68,7 @@ from mindroom.tool_system.worker_routing import (
 )
 from mindroom.workers import progress as progress_module
 from mindroom.workers.backend import (
+    WorkerAllocationUncertainError,
     WorkerBackendError,
     WorkerReadinessCancelledError,
     WorkerStartTimeoutError,
@@ -173,7 +176,8 @@ class _FakeContainer:
         self.attrs["State"]["Status"] = self.status
 
     def start(self) -> None:
-        self.started += 1
+        if self.status != "created":
+            self.started += 1
         self.status = "running"
         self.reload()
 
@@ -273,6 +277,11 @@ class _FakeContainersApi:
         self.run_calls.append({"image": image, **kwargs})
         return container
 
+    def create(self, image: str, **kwargs: object) -> _FakeContainer:
+        container = self.run(image, **kwargs)
+        container.status = "created"
+        return container
+
 
 class _FakeImage:
     def __init__(self, image_id: str) -> None:
@@ -345,6 +354,9 @@ class _FakeDockerClient:
         self.images = _FakeImagesApi()
         self.networks = _FakeNetworksApi()
         self.containers = _FakeContainersApi(images=self.images, networks=self.networks)
+
+    def close(self) -> None:
+        pass
 
 
 class _WorkerThreadContext(threading.local):
@@ -821,16 +833,17 @@ def _backend(
     fake_client.images.by_name[config.image] = _FakeImage("sha256:image-v1")
     sync_calls: list[tuple[str, frozenset[str]]] = []
 
-    monkeypatch.setattr(
-        "mindroom.workers.backends.docker._load_docker_client_and_errors",
-        lambda *_args, **_kwargs: (
+    def load_docker(**options: object) -> tuple[_FakeDockerClient, SimpleNamespace]:
+        fake_client.api.timeout = options.get("timeout_seconds")
+        return (
             fake_client,
             SimpleNamespace(
                 DockerException=_FakeDockerError,
                 NotFound=_FakeNotFoundError,
             ),
-        ),
-    )
+        )
+
+    monkeypatch.setattr("mindroom.workers.backends.docker._load_docker_client_and_errors", load_docker)
 
     def _record_sync_call(
         worker_key: str,
@@ -4986,6 +4999,66 @@ def test_docker_backend_shutdown_reports_network_removal_failure(
     monkeypatch.setattr(client.networks.get(backend._worker_network_name()), "remove", fail_removal)
     with pytest.raises(WorkerBackendError, match=r"Failed to shut down Docker workers: .*network has active endpoints"):
         backend.shutdown()
+    assert container.removed == 1
+
+
+def test_docker_shutdown_shares_deadline_between_inspection_and_removal(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """An unconfirmed removal keeps its worker metadata and does not schedule network teardown."""
+    backend, client, _ = _backend(monkeypatch, tmp_path)
+    worker = backend.ensure_worker(_spec(backend, _TEST_UNSCOPED_WORKER_KEY))
+    container = client.containers.get(worker.worker_id)
+    network = client.networks.get(backend._worker_network_name())
+    get = client.containers.get
+    clock = [10.0]
+
+    def inspect(name: str) -> _FakeContainer:
+        assert client.api.timeout == 3.0
+        clock[0] += 2.0
+        return get(name)
+
+    def timed_out_removal(*, force: bool) -> None:
+        assert force
+        assert client.api.timeout == 1.0
+        raise DockerRequestTimeout
+
+    with monkeypatch.context() as patch:
+        patch.setattr(time, "monotonic", lambda: clock[0])
+        patch.setattr(client.containers, "get", inspect)
+        patch.setattr(container, "remove", timed_out_removal)
+        with pytest.raises(WorkerBackendError, match="Failed to shut down Docker workers"):
+            backend.shutdown_before(13.0)
+
+    assert not network.removed
+    saved = backend._load_metadata(backend._worker_paths(worker.worker_key))
+    assert saved is not None
+    assert saved.lifecycle.status == "ready"
+    backend.shutdown()
+    assert network.removed
+
+
+def test_docker_unconfirmed_create_keeps_the_worker_key_for_retirement(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A daemon can create the container even though its bounded request loses the response."""
+    backend, client, _ = _backend(monkeypatch, tmp_path)
+    create = client.containers.create
+
+    def lost_response(image: str, **kwargs: object) -> _FakeContainer:
+        assert 0 < client.api.timeout <= 3.0
+        create(image, **kwargs)
+        raise DockerRequestTimeout
+
+    monkeypatch.setattr(client.containers, "create", lost_response)
+    spec = _spec(backend, _TEST_UNSCOPED_WORKER_KEY)
+    with pytest.raises(WorkerAllocationUncertainError, match="did not confirm worker container creation"):
+        backend.ensure_worker(spec)
+    [container] = client.containers.created_containers
+    assert container.status == "created"
+    backend.retire_worker(spec.worker_key)
     assert container.removed == 1
 
 

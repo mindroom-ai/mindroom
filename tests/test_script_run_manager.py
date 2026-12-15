@@ -56,7 +56,7 @@ from mindroom.shell.supervisor import ShellSupervisorStartupError
 from mindroom.tool_system.runtime_context import ToolRuntimeContext
 from mindroom.tool_system.sandbox_proxy import runner_config_snapshot
 from mindroom.tool_system.worker_routing import agent_workspace_root_path, worker_root_path
-from mindroom.workers.backend import WorkerBackendError, run_cancellable_worker_probe
+from mindroom.workers.backend import WorkerAllocationUncertainError, WorkerBackendError, run_cancellable_worker_probe
 from mindroom.workers.backends.local import _LocalWorkerBackend
 from mindroom.workers.backends.static_runner import StaticSandboxRunnerBackend
 from mindroom.workers.models import (
@@ -917,6 +917,65 @@ async def test_shutdown_interrupts_script_check_worker_readiness_and_retires_by_
         release.set()
         await asyncio.gather(launch, return_exceptions=True)
         assert await asyncio.to_thread(probe_finished.wait, SETTLE_TIMEOUT_SECONDS)
+
+
+@pytest.mark.asyncio
+async def test_script_shutdown_releases_an_outstanding_plain_worker_probe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A plain script launch can yield its durable key before its cache-only Docker work returns."""
+    manager, backend, _ = _manager(tmp_path, mode=None, backend="docker")
+    entered, release, done = threading.Event(), threading.Event(), threading.Event()
+
+    def cache_only() -> None:
+        entered.set()
+        release.wait()
+        done.set()
+
+    def ensure(_spec: WorkerSpec) -> WorkerHandle:
+        run_cancellable_worker_probe(cache_only)
+        raise AssertionError
+
+    monkeypatch.setattr(backend, "ensure_worker", ensure)
+    launch = asyncio.create_task(manager.run(_context(tmp_path, mode=None, backend="docker"), source="print('ok')\n"))
+    try:
+        assert await asyncio.to_thread(entered.wait, 5.0)
+        await asyncio.wait_for(manager.begin_shutdown(), timeout=2.0)
+        assert isinstance((await asyncio.gather(launch, return_exceptions=True))[0], ScriptRunManagerError)
+        [pending] = manager.store.list_runs(include_finished=False)
+        assert pending.cancellation_reason == RUNTIME_SHUTDOWN
+        assert pending.worker_key is not None
+        assert not done.is_set()
+    finally:
+        release.set()
+        await asyncio.gather(launch, return_exceptions=True)
+    assert await asyncio.to_thread(done.wait, 5.0)
+
+
+@pytest.mark.asyncio
+async def test_script_allocation_timeout_defers_retirement_to_reconciliation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Do not discard an ambiguous Docker allocation's durable owner on launch failure."""
+    manager, backend, _ = _manager(tmp_path, mode=None, backend="docker")
+    ensure_worker = backend.ensure_worker
+
+    def lost_response(spec: WorkerSpec) -> WorkerHandle:
+        ensure_worker(spec)
+        raise WorkerAllocationUncertainError
+
+    monkeypatch.setattr(backend, "ensure_worker", lost_response)
+    with pytest.raises(ScriptRunManagerError):
+        await manager.run(_context(tmp_path, mode=None, backend="docker"), source="print('ok')\n")
+
+    [pending] = manager.store.list_runs(include_finished=False)
+    assert pending.cancel_requested_at is not None
+    assert list(backend.handles) == [pending.worker_key]
+    assert not backend.retired_worker_keys
+    await manager.reconcile_durable(run_id=pending.run_id)
+    assert backend.retired_worker_keys == [pending.worker_key]
 
 
 @pytest.mark.asyncio

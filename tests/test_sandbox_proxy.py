@@ -5622,6 +5622,31 @@ def test_shutdown_primary_worker_manager_resets_cached_runtime_manager() -> None
     assert workers_runtime_module._RETIRED_PRIMARY_WORKER_MANAGER_ENTRIES == []
 
 
+def test_primary_worker_manager_passes_one_deadline_to_all_remote_teardowns() -> None:
+    """A second retired manager must not get a fresh shutdown window."""
+    deadlines: list[float] = []
+
+    class _RemoteManager:
+        def shutdown_before(self, deadline: float) -> None:
+            deadlines.append(deadline)
+
+        def shutdown(self) -> None:
+            pytest.fail("Primary teardown must supply its deadline")
+
+    first, second = (
+        workers_runtime_module._WorkerManagerEntry(manager=_RemoteManager(), config_signature=(name,))
+        for name in ("cached", "retired")
+    )
+    workers_runtime_module._PRIMARY_WORKER_MANAGER_ENTRY = first
+    workers_runtime_module._RETIRED_PRIMARY_WORKER_MANAGER_ENTRIES.append(second)
+    started = time.monotonic()
+    workers_runtime_module.shutdown_primary_worker_manager(timeout_seconds=2.0)
+
+    assert len(deadlines) == 2
+    assert deadlines[0] == deadlines[1]
+    assert started + 2.0 <= deadlines[0] <= time.monotonic() + 2.0
+
+
 def test_explicit_primary_worker_reset_reopens_construction_after_shutdown(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

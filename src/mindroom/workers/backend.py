@@ -18,7 +18,9 @@ if TYPE_CHECKING:
     from mindroom.workers.models import ProgressSink, WorkerHandle, WorkerLaunchConfig, WorkerSpec, WorkerStatus
 
 __all__ = [
+    "DeadlineWorkerShutdown",
     "RetiringWorkerBackend",
+    "WorkerAllocationUncertainError",
     "WorkerBackend",
     "WorkerBackendDefaults",
     "WorkerBackendError",
@@ -41,6 +43,10 @@ class WorkerBackendError(RuntimeError):
 
 class WorkerStartTimeoutError(WorkerBackendError):
     """Raised when a starting worker does not become ready within its backend's ready timeout."""
+
+
+class WorkerAllocationUncertainError(WorkerBackendError):
+    """The backend lost the allocation response; the worker key still needs reconciliation."""
 
 
 class WorkerReadinessCancelledError(WorkerBackendError):
@@ -144,6 +150,14 @@ class WorkerBackendDefaults(Protocol):
     def named_worker_keys(self) -> frozenset[str]:
         """List existing named workers, running or stopped, that are not being removed."""
         return frozenset()
+
+
+@runtime_checkable
+class DeadlineWorkerShutdown(Protocol):
+    """A worker backend that tears down remote resources within a shared deadline."""
+
+    def shutdown_before(self, deadline: float) -> None:
+        """Tear down remote resources before a monotonic deadline."""
 
 
 @runtime_checkable
