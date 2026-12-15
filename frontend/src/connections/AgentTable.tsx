@@ -76,7 +76,7 @@ const portalColumns: ColumnDef<typeof features, AgentTableRow>[] = [
       return (
         <button
           type="button"
-          className="flex w-full items-center gap-3 rounded-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="flex w-full items-center gap-2 rounded-md wrap-anywhere text-start focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           aria-label={`${row.getIsExpanded() ? "Collapse" : "Expand"} ${agent.agent_display_name}`}
           aria-describedby={`agent-${agent.agent_name}-type`}
           aria-expanded={row.getIsExpanded()}
@@ -92,7 +92,7 @@ const portalColumns: ColumnDef<typeof features, AgentTableRow>[] = [
             />
           ) : (
             <ChevronRight
-              className="h-4 w-4 shrink-0 text-muted-foreground"
+              className="h-4 w-4 shrink-0 text-muted-foreground rtl:rotate-180"
               aria-hidden="true"
             />
           )}
@@ -247,27 +247,28 @@ export function AgentTable({
   });
   return (
     <section
-      className="overflow-hidden rounded-2xl border bg-card shadow-sm"
+      className="@container overflow-hidden rounded-2xl border bg-card shadow-sm"
       aria-label="Agent connections"
     >
-      <div className="flex flex-col gap-4 border-b px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b p-3 @xl:px-5">
         <div className="flex items-center gap-2">
-          <h2 className="font-semibold">Agents</h2>
-          <span className="rounded-md bg-muted px-2 py-0.5 text-xs text-muted-foreground">
+          {!embedded && <h2 className="font-semibold">Agents</h2>}
+          <span className="rounded-md bg-muted px-2 py-1 text-xs text-muted-foreground">
             {agents.length}
+            {embedded && (agents.length === 1 ? " agent" : " agents")}
           </span>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="relative flex-1 max-sm:basis-full sm:w-80">
+        <div className="flex min-w-0 grow basis-full flex-wrap items-center gap-2 @xl:grow-0 @xl:basis-auto">
+          <div className="relative min-w-0 grow basis-52 @xl:w-64">
             <Search
-              className="absolute left-3 top-2.5 h-4 w-4 text-muted-foreground"
+              className="absolute start-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"
               aria-hidden="true"
             />
             <Input
               type="search"
               aria-label="Search agents, tools, or services"
               placeholder="Search agents, tools, services…"
-              className="h-9 pl-9"
+              className="h-11 ps-9"
               value={search}
               onChange={(event) => setSearch(event.target.value)}
             />
@@ -276,7 +277,7 @@ export function AgentTable({
             aria-label="Filter agents"
             value={scope}
             onChange={(event) => setScope(event.target.value)}
-            className="h-9 rounded-lg border bg-background px-3 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="glass-control h-11 max-w-full rounded-lg px-3 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             <option value="all">All agents</option>
             <option value="personal">Personal</option>
@@ -290,10 +291,10 @@ export function AgentTable({
       <div className="overflow-x-auto">
         <table
           aria-label="Agents"
-          className={`w-full text-sm sm:min-w-[680px] ${STACKED.table}`}
+          className={`w-full text-sm ${embedded ? "table-fixed" : "sm:min-w-[680px]"} ${STACKED.table}`}
         >
           <thead
-            className={`bg-muted/30 text-left text-xs text-muted-foreground ${STACKED.head}`}
+            className={`bg-muted/30 text-start text-xs text-muted-foreground ${STACKED.head}`}
           >
             {table.getHeaderGroups().map((group) => (
               <tr key={group.id}>
@@ -302,7 +303,7 @@ export function AgentTable({
                     key={header.id}
                     scope="col"
                     // The Agent column is as wide as an open agent's Tool column, so the columns after it line up.
-                    className={`px-5 py-3 font-medium ${header.column.id === "agent" ? "w-[44%]" : ""}`}
+                    className={`px-3 py-3 font-medium @xl:px-5 ${header.column.id === "agent" ? "w-[44%]" : ""}`}
                   >
                     {flexRender(
                       header.column.columnDef.header,
@@ -332,7 +333,7 @@ export function AgentTable({
                           ? undefined
                           : String(cell.column.columnDef.header)
                       }
-                      className={`px-5 py-4 ${STACKED_CELL} max-sm:px-4 max-sm:py-1.5 ${cell.column.id === "agent" ? "" : STACKED_LABEL}`}
+                      className={`px-3 py-3 @xl:px-5 ${STACKED_CELL} max-sm:py-1.5 ${cell.column.id === "agent" ? "" : STACKED_LABEL}`}
                     >
                       {flexRender(
                         cell.column.columnDef.cell,
@@ -372,7 +373,9 @@ export function AgentTable({
                   colSpan={columns.length}
                   className={`px-5 py-12 text-center text-muted-foreground ${STACKED_CELL}`}
                 >
-                  No agents match your search.
+                  {agents.length === 0
+                    ? "No agents are available on this server."
+                    : "No agents match your search."}
                 </td>
               </tr>
             )}

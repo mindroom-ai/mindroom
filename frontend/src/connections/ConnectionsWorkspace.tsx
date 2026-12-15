@@ -1,11 +1,17 @@
-import { useEffect, useMemo, useRef, type ReactNode } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import {
   ArrowLeft,
   Bot,
   ChevronRight,
   ContactRound,
   KeyRound,
-  LayoutGrid,
   Plug,
   UserRound,
   Wallet,
@@ -40,15 +46,11 @@ export interface ConnectionsWorkspaceProps {
   agentName?: string;
   onBack: () => void;
   serverPicker?: ReactNode;
+  browserAction?: ReactNode;
   onExternalLink?: OpenExternalLink;
 }
 
 const sections = {
-  overview: {
-    label: "Overview",
-    description: "Your agents, accounts and access in one place.",
-    icon: LayoutGrid,
-  },
   agents: {
     label: "Agents & tools",
     description: "Manage the services and accounts your agents can use.",
@@ -76,7 +78,9 @@ const sections = {
     icon: Plug,
   },
 } as const;
-const views = Object.keys(sections) as ConnectionsView[];
+type Section = keyof typeof sections;
+const views = Object.keys(sections) as Section[];
+const caption = "Manage your agents, accounts and access.";
 
 async function readAvatar(response: Response): Promise<Blob | null> {
   if (
@@ -108,6 +112,7 @@ function WorkspaceScope({
   agentName,
   onBack,
   serverPicker,
+  browserAction,
   onExternalLink,
 }: ConnectionsWorkspaceProps) {
   const send = useMemo(() => adaptConnectionsRequest(request), [request]);
@@ -147,6 +152,7 @@ function WorkspaceScope({
           agentName,
           onBack,
           serverPicker,
+          browserAction,
           send,
         }}
       />
@@ -163,27 +169,50 @@ function WorkspaceLayout({
   agentName,
   onBack,
   serverPicker,
+  browserAction,
   send,
 }: Omit<ConnectionsWorkspaceProps, "request" | "onExternalLink"> & {
   send: ReturnType<typeof adaptConnectionsRequest>;
 }) {
-  const catalog = useAgentCatalog();
-  const mcp = useMcpSelection();
-  const models = useModelAccounts(send);
   const heading = useRef<HTMLHeadingElement>(null);
+  const header = useRef<HTMLElement>(null);
   const pane = useRef<HTMLElement>(null);
   const frame = useRef<HTMLDivElement>(null);
+  const [wide, setWide] = useState(false);
+  useLayoutEffect(() => {
+    const element = frame.current;
+    if (!element) return;
+    const measure = () => {
+      const rem =
+        parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+      setWide(element.clientWidth >= 62 * rem);
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    // Page zoom in Chat changes the root font size, not necessarily the frame width.
+    if (header.current) observer.observe(header.current);
+    return () => observer.disconnect();
+  }, []);
+
+  // The default is a section on desktop, but an index on phones. Keep the URL intact.
+  const active = view === "overview" ? (wide ? "agents" : null) : view;
+  const mcp = useMcpSelection();
+  const models = useModelAccounts(send);
+  const catalog = useAgentCatalog(
+    active === "agents" ||
+      (active === "apps" && mcp.selection?.enabled === true),
+  );
   const lastView = useRef(view);
   useEffect(() => {
     if (lastView.current === view) return;
     lastView.current = view;
     if (pane.current) pane.current.scrollTop = 0;
-    if (frame.current) frame.current.scrollTop = 0;
     heading.current?.focus({ preventScroll: true });
   }, [view]);
 
-  const allowed: Record<ConnectionsView, boolean> = {
-    overview: true,
+  const allowed: Record<Section, boolean> = {
     agents: true,
     models: models.accounts.length > 0,
     keys: identity.egress_enabled,
@@ -191,8 +220,7 @@ function WorkspaceLayout({
     apps: mcp.selection?.enabled === true,
   };
   const count = catalog.connections?.agents.length;
-  const notes: Record<ConnectionsView, string> = {
-    overview: "All connections",
+  const notes: Record<Section, string> = {
     agents:
       count === undefined
         ? "Services and scopes"
@@ -202,143 +230,185 @@ function WorkspaceLayout({
     contacts: "Requests & access",
     apps: "Tool access & clients",
   };
-  return (
-    <div
-      ref={frame}
-      className="flex h-full min-h-0 w-full min-w-0 flex-col overflow-y-auto bg-background text-foreground lg:grid lg:grid-cols-[14rem_minmax(0,1fr)] lg:overflow-hidden"
+  const backToChat = wide || !active;
+  const back = (
+    <Button
+      variant="ghost"
+      className="min-h-11 justify-start gap-2 px-2 text-muted-foreground"
+      onClick={backToChat ? onBack : () => navigate("overview")}
     >
-      <aside
-        className={`${view === "overview" ? "order-2 block" : "hidden"} px-3 pb-6 sm:px-5 lg:order-none lg:block lg:min-h-0 lg:overflow-y-auto lg:border-e lg:bg-muted/30 lg:px-4 lg:py-5`}
+      <ArrowLeft aria-hidden="true" className="size-4 rtl:rotate-180" />
+      {backToChat ? "Back to chat" : "Back to Connections"}
+    </Button>
+  );
+  const navigation = (
+    <>
+      <nav
+        aria-label="Connections sections"
+        className={wide ? "space-y-1" : "divide-y rounded-2xl border bg-card"}
       >
-        <Button
-          variant="ghost"
-          className="mb-4 min-h-10 justify-start px-3 text-muted-foreground max-lg:hidden"
-          onClick={onBack}
-        >
-          <ArrowLeft aria-hidden="true" className="size-4 rtl:rotate-180" />{" "}
-          Back to chat
-        </Button>
-        <p className="mb-3 px-3 text-xl font-semibold tracking-tight max-lg:hidden">
-          Connections
-        </p>
-        <nav
-          aria-label="Connections sections"
-          className="overflow-hidden rounded-2xl border bg-card lg:space-y-1 lg:overflow-visible lg:rounded-none lg:border-0 lg:bg-transparent"
-        >
-          {views
-            .filter((item) => allowed[item])
-            .map((item) => {
-              const { icon: Icon, label } = sections[item];
-              return (
-                <Button
-                  key={item}
-                  variant="ghost"
-                  aria-current={view === item ? "page" : undefined}
-                  onClick={() => navigate(item)}
-                  className={`h-auto min-h-14 w-full justify-start gap-3 rounded-none px-3 py-2.5 text-start hover:bg-muted/60 aria-[current=page]:bg-primary/10 aria-[current=page]:text-primary max-lg:not-last:border-b lg:min-h-12 lg:rounded-xl ${item === "overview" ? "max-lg:hidden" : ""}`}
+        {views
+          .filter((item) => allowed[item])
+          .map((item) => {
+            const { icon: Icon, label } = sections[item];
+            return (
+              <Button
+                key={item}
+                variant="ghost"
+                aria-current={active === item ? "page" : undefined}
+                onClick={() => {
+                  if (active !== item || agentName) navigate(item);
+                }}
+                className={`h-auto w-full justify-start gap-2.5 whitespace-normal text-start aria-[current=page]:bg-primary/10 aria-[current=page]:text-primary ${wide ? "min-h-10 rounded-lg px-2.5 py-1.5" : "min-h-14 rounded-none px-3 py-2.5 first:rounded-t-2xl last:rounded-b-2xl"}`}
+              >
+                <span
+                  className={`grid shrink-0 place-items-center rounded-lg ${wide ? "size-7 bg-muted/80" : "size-9 bg-primary/10 text-primary"}`}
                 >
-                  <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-muted text-primary">
-                    <Icon className="size-4" aria-hidden="true" />
-                  </span>
-                  <span className="min-w-0 flex-1 whitespace-normal">
-                    <span className="block font-semibold">{label}</span>
+                  <Icon className="size-4" aria-hidden="true" />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block font-semibold">{label}</span>
+                  {!wide && (
                     <span className="block text-xs font-normal text-muted-foreground">
                       {notes[item]}
                     </span>
-                  </span>
+                  )}
+                </span>
+                {!wide && (
                   <ChevronRight
-                    className="size-4 shrink-0 text-muted-foreground lg:hidden rtl:rotate-180"
+                    className="size-4 shrink-0 text-muted-foreground rtl:rotate-180"
                     aria-hidden="true"
                   />
-                </Button>
-              );
-            })}
-        </nav>
-      </aside>
-      <main
-        ref={pane}
-        className="min-w-0 px-3 py-4 sm:px-5 lg:min-h-0 lg:overflow-y-auto lg:px-7 lg:py-6"
-      >
-        <div className="mx-auto max-w-6xl space-y-5">
-          <Button
-            variant="ghost"
-            className="min-h-10 justify-start px-2 text-muted-foreground lg:hidden"
-            onClick={view === "overview" ? onBack : () => navigate("overview")}
-          >
-            <ArrowLeft className="size-4 rtl:rotate-180" aria-hidden="true" />{" "}
-            {view === "overview" ? "Back to chat" : "Back to Connections"}
-          </Button>
-          <header className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border bg-card px-3 py-2.5 sm:px-4">
-            <div className="flex min-w-0 items-center gap-3">
-              <span className="grid size-9 shrink-0 place-items-center rounded-xl bg-primary/10 text-primary">
-                <UserRound className="size-4" aria-hidden="true" />
+                )}
+              </Button>
+            );
+          })}
+      </nav>
+      {browserAction && <div className="mt-3">{browserAction}</div>}
+      {!wide && (models.loading || mcp.loading) && (
+        <p role="status" className="mt-3 text-sm text-muted-foreground">
+          Checking available sections…
+        </p>
+      )}
+      {models.error && active !== "models" && (
+        <Button
+          variant="outline"
+          size="sm"
+          className="mt-3 h-auto min-h-9 whitespace-normal"
+          onClick={models.reload}
+        >
+          Retry model accounts
+        </Button>
+      )}
+      {mcp.error && active !== "apps" && (
+        <Button
+          variant="outline"
+          size="sm"
+          className="mt-3 h-auto min-h-9 whitespace-normal"
+          onClick={() => void mcp.reload()}
+        >
+          Retry external app access
+        </Button>
+      )}
+    </>
+  );
+  const [initial] = identity.display_name.trim();
+  const section = active && sections[active];
+  return (
+    <div
+      ref={frame}
+      className={`h-full min-h-0 w-full min-w-0 overflow-hidden bg-background text-foreground ${wide ? "grid grid-cols-[12.5rem_minmax(0,1fr)]" : "flex flex-col"}`}
+    >
+      {wide && (
+        <aside className="min-h-0 overflow-y-auto border-e bg-linear-to-b from-muted/70 to-muted/30 px-3 py-5">
+          {back}
+          <p className="mt-3 mb-2 px-2.5 text-base font-semibold tracking-tight">
+            Connections
+          </p>
+          {navigation}
+        </aside>
+      )}
+      <main ref={pane} className="min-h-0 min-w-0 overflow-y-auto">
+        <div
+          className={`mx-auto max-w-6xl space-y-4 ${wide ? "px-7 py-6" : "px-4 pt-2 pb-6 sm:px-6"}`}
+        >
+          {!wide && back}
+          <header ref={header} className="space-y-1">
+            <h1
+              ref={wide ? undefined : heading}
+              tabIndex={wide ? undefined : -1}
+              className="text-3xl font-semibold tracking-tight focus:outline-none"
+            >
+              {wide || !section ? "Connections" : section.label}
+            </h1>
+            <p className="text-sm text-muted-foreground">
+              {wide || !section ? caption : section.description}
+            </p>
+          </header>
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-xl border bg-card px-3 py-2.5">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <span
+                aria-hidden="true"
+                className="grid size-9 shrink-0 place-items-center rounded-lg bg-primary/10 text-sm font-semibold text-primary"
+              >
+                {initial ? (
+                  <bdi>{initial.toUpperCase()}</bdi>
+                ) : (
+                  <UserRound className="size-4" />
+                )}
               </span>
               <div className="min-w-0 wrap-anywhere">
-                <p className="text-xs text-muted-foreground">Signed in as</p>
-                <p
-                  className="text-sm font-semibold"
-                  title={identity.matrix_user_id}
-                >
+                <p className="text-sm font-semibold">
+                  <span className="text-xs font-normal text-muted-foreground">
+                    Signed in as
+                  </span>{" "}
                   <bdi>{identity.display_name}</bdi>
                 </p>
+                <bdi className="block text-xs text-muted-foreground">
+                  {identity.matrix_user_id}
+                </bdi>
               </div>
             </div>
-            <div className="min-w-0 max-w-full wrap-anywhere text-sm text-muted-foreground">
+            <div className="ms-auto min-w-0 max-w-full wrap-anywhere text-sm text-muted-foreground [&>*]:max-w-full">
               {serverPicker ?? <bdi>{backendOrigin}</bdi>}
             </div>
-          </header>
-          <div className="space-y-1">
-            <h1
-              ref={heading}
-              tabIndex={-1}
-              className="text-2xl font-semibold tracking-tight focus:outline-none sm:text-3xl"
-            >
-              {view === "overview" ? "Connections" : sections[view].label}
-            </h1>
-            <p className="max-w-2xl text-sm text-muted-foreground">
-              {sections[view].description}
-            </p>
           </div>
-          {view === "overview" && (
-            <>
-              {(models.loading || mcp.loading) && (
-                <p role="status" className="text-sm text-muted-foreground">
-                  Checking available sections…
-                </p>
-              )}
-              {models.error && (
-                <Button variant="outline" onClick={models.reload}>
-                  Retry model accounts
-                </Button>
-              )}
-              {mcp.error && (
-                <Button variant="outline" onClick={() => void mcp.reload()}>
-                  Retry external app access
-                </Button>
-              )}
-              <p className="hidden rounded-2xl border bg-card p-5 text-sm text-muted-foreground lg:block">
-                Choose a section to see what’s connected and manage what this
-                server can access.
+          {!active && navigation}
+          {wide && section && (
+            <div className="space-y-1 pt-1">
+              <h2
+                ref={heading}
+                tabIndex={-1}
+                className="text-xl font-semibold tracking-tight focus:outline-none"
+              >
+                {section.label}
+              </h2>
+              <p className="text-sm text-muted-foreground">
+                {section.description}
               </p>
-            </>
+            </div>
           )}
-          {view === "agents" && (
-            <AgentsPanel agentName={agentName} catalog={catalog} mcp={mcp} />
+          {active === "agents" && (
+            <AgentsPanel
+              agentName={view === "agents" ? agentName : undefined}
+              catalog={catalog}
+              mcp={mcp}
+            />
           )}
-          {view === "models" && (
+          {active === "models" && (
             <ModelAccountsPanel state={models} send={send} />
           )}
-          {view === "apps" && (
+          {active === "apps" && (
             <ExternalApps origin={backendOrigin} mcp={mcp} catalog={catalog} />
           )}
-          {view === "keys" && allowed.keys && (
+          {active === "keys" && allowed.keys && (
             <EgressCredentialsPanel key={agentName} agentName={agentName} />
           )}
-          {view === "contacts" && allowed.contacts && (
+          {active === "contacts" && allowed.contacts && (
             <ContactsPanel agentName={agentName} />
           )}
-          {((view === "keys" && !allowed.keys) ||
-            (view === "contacts" && !allowed.contacts)) && (
+          {((active === "keys" && !allowed.keys) ||
+            (active === "contacts" && !allowed.contacts)) && (
             <Alert>
               <AlertDescription>
                 This section is not available for your account on this server.

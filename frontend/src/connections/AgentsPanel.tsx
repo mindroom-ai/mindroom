@@ -95,7 +95,7 @@ function useAgentStates(
   return { agents, onAccountStatus };
 }
 
-export function useAgentCatalog() {
+export function useAgentCatalog(enabled = true) {
   const { request } = useConnectionsHost();
   const [connections, setConnections] = useState<ConnectionList | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -105,10 +105,14 @@ export function useAgentCatalog() {
     setVersion((value) => value + 1);
   };
   useEffect(() => {
+    if (!enabled) return;
     const controller = new AbortController();
     void request<ConnectionList>("/api/connections", controller.signal).then(
       (data) => {
-        if (!controller.signal.aborted) setConnections(data);
+        if (!controller.signal.aborted) {
+          setError(null);
+          setConnections(data);
+        }
       },
       (cause) => {
         if (!controller.signal.aborted)
@@ -116,7 +120,7 @@ export function useAgentCatalog() {
       },
     );
     return () => controller.abort();
-  }, [request, version]);
+  }, [enabled, request, version]);
   return { connections, error, retry };
 }
 

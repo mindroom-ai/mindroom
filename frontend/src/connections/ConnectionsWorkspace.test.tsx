@@ -125,7 +125,60 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+it("opens the real agent search by default in a wide Connections pane", async () => {
+  vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(1100);
+  const answer = vi.fn(baseResponse);
+  const props = {
+    ...workspaceProps(answer),
+    browserAction: <button type="button">Open in browser</button>,
+  };
+  render(<ConnectionsWorkspace {...props} />);
+
+  const search = await screen.findByRole("searchbox", {
+    name: /Search agents/,
+  });
+  expect(
+    rail().getByRole("button", { name: "Agents & tools" }),
+  ).toHaveAttribute("aria-current", "page");
+  expect(
+    rail().queryByRole("button", { name: /Overview/ }),
+  ).not.toBeInTheDocument();
+  expect(screen.getByText(identity.matrix_user_id)).toBeVisible();
+  expect(screen.getByRole("button", { name: "Open in browser" })).toBeVisible();
+  expect(answer.mock.calls.filter(([path]) => path === api)).toHaveLength(1);
+  fireEvent.change(search, { target: { value: "orchard" } });
+  expect(screen.getByText("No agents match your search.")).toBeVisible();
+});
+
+it("loads the narrow index without agent data and focuses the heading on drill-in and return", async () => {
+  vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(500);
+  const answer = vi.fn((path: string) =>
+    path === `${api}/mcp/selection`
+      ? json({ enabled: true, agents: {} })
+      : baseResponse(path),
+  );
+  const props = {
+    ...workspaceProps(answer),
+    browserAction: <button type="button">Open in browser</button>,
+  };
+  render(<RoutedWorkspace props={props} />);
+  await rail().findByRole("button", { name: /External apps/ });
+
+  expect(screen.getByRole("heading", { name: "Connections" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Open in browser" })).toBeVisible();
+  expect(screen.queryByRole("searchbox")).not.toBeInTheDocument();
+  expect(answer.mock.calls.some(([path]) => path === api)).toBe(false);
+  fireEvent.click(rail().getByRole("button", { name: /Agents & tools/ }));
+  await screen.findByRole("button", { name: "Expand Reader agent" });
+  expect(screen.getByRole("heading", { name: "Agents & tools" })).toHaveFocus();
+  expect(screen.queryByRole("navigation")).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Back to Connections" }));
+  expect(screen.getByRole("heading", { name: "Connections" })).toHaveFocus();
+  expect(screen.queryByRole("searchbox")).not.toBeInTheDocument();
+});
+
 it("discovers external app access, saves the tool selection and revokes a client at the selected server", async () => {
+  vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(1100);
   let selected = {};
   let clients = [
     {
@@ -268,6 +321,7 @@ it("keeps two account challenges independent and hands a trusted browser link to
 });
 
 it("opens the matching Agent Keys editor panel from the agent's scoped detail", async () => {
+  vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(1100);
   const props = workspaceProps((path) =>
     path === `${api}/egress`
       ? json({ agents: [keyAgent()] })
