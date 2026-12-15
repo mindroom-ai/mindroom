@@ -212,7 +212,7 @@ function WorkspaceLayout({
     <div className="@container/connections-workspace h-full min-h-0 min-w-0 bg-background text-foreground">
       <div className="grid h-full min-h-0 grid-rows-[fit-content(50%)_minmax(0,1fr)]">
         <div className="min-h-0 min-w-0 overflow-auto border-b bg-card">
-          <div className="flex min-w-0 flex-col gap-x-4 gap-y-2 px-3 py-2 connections-wide:flex-row connections-wide:items-center connections-wide:px-5">
+          <div className="flex min-w-0 flex-col gap-x-4 gap-y-1.5 px-3 py-1.5 connections-wide:flex-row connections-wide:items-center connections-wide:px-5 connections-wide:py-2">
             <div className="flex min-w-0 items-center gap-2">
               <Button
                 variant="ghost"
@@ -289,35 +289,37 @@ function WorkspaceLayout({
                 </DropdownMenuContent>
               </DropdownMenu>
             </div>
-            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-2">
-              <div className="flex min-w-0 grow items-center gap-2">
-                <span
-                  aria-hidden="true"
-                  className="grid size-8 shrink-0 place-items-center rounded-lg bg-primary/10 text-xs font-semibold text-primary"
-                >
-                  {initial ? (
-                    <bdi>{initial.toUpperCase()}</bdi>
-                  ) : (
-                    <UserRound className="size-4" />
-                  )}
-                </span>
-                <div className="min-w-0 wrap-anywhere">
-                  <p className="text-sm font-semibold">
-                    <span className="sr-only">Signed in as </span>
-                    <bdi>{identity.display_name}</bdi>
-                  </p>
-                  <bdi className="block text-xs text-muted-foreground">
-                    {identity.matrix_user_id}
-                  </bdi>
+            <div className="connections-toolbar-details flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-2">
+              <div className="flex min-w-0 grow basis-36 flex-col gap-0.5 connections-wide:contents">
+                <div className="flex min-w-0 grow items-center gap-2">
+                  <span
+                    aria-hidden="true"
+                    className="hidden size-8 shrink-0 place-items-center rounded-lg bg-primary/10 text-xs font-semibold text-primary connections-wide:grid"
+                  >
+                    {initial ? (
+                      <bdi>{initial.toUpperCase()}</bdi>
+                    ) : (
+                      <UserRound className="size-4" />
+                    )}
+                  </span>
+                  <div className="min-w-0 wrap-anywhere">
+                    <p className="text-xs font-semibold connections-wide:text-sm">
+                      <span className="sr-only">Signed in as </span>
+                      <bdi>{identity.display_name}</bdi>
+                    </p>
+                    <bdi className="block text-xs text-muted-foreground">
+                      {identity.matrix_user_id}
+                    </bdi>
+                  </div>
                 </div>
-              </div>
-              <div className="min-w-0 max-w-full wrap-anywhere text-sm text-muted-foreground [&>*]:max-w-full">
-                {serverPicker ?? <bdi>{backendOrigin}</bdi>}
+                <div className="connections-toolbar-server min-w-0 max-w-full wrap-anywhere text-xs text-muted-foreground connections-wide:text-sm [&>*]:max-w-full">
+                  {serverPicker ?? <bdi>{backendOrigin}</bdi>}
+                </div>
               </div>
               {browserAction}
             </div>
           </div>
-          {dialog}
+          <div className="connections-pending-sign-in contents">{dialog}</div>
         </div>
         <div className="grid min-h-0 min-w-0 grid-cols-[minmax(0,1fr)] connections-wide:grid-cols-[12.5rem_minmax(0,1fr)]">
           <nav
@@ -347,16 +349,18 @@ function WorkspaceLayout({
             aria-label="Connections"
             className="min-h-0 min-w-0 overflow-y-auto"
           >
-            <div className="mx-auto max-w-6xl space-y-4 px-4 py-4 connections-wide:px-7 connections-wide:py-6">
+            <div className="mx-auto max-w-6xl space-y-3 px-4 py-3 connections-wide:space-y-4 connections-wide:px-7 connections-wide:py-6">
               <header className="space-y-1">
                 <h1
                   ref={heading}
                   tabIndex={-1}
-                  className="text-2xl font-semibold tracking-tight focus:outline-none focus-visible:ring-2 focus-visible:ring-ring connections-wide:text-3xl"
+                  className="text-xl font-semibold tracking-tight focus:outline-none focus-visible:ring-2 focus-visible:ring-ring connections-wide:text-3xl"
                 >
                   {section.label}
                 </h1>
-                <p className="text-sm text-muted-foreground">
+                <p
+                  className={`text-sm text-muted-foreground ${active === "agents" ? "hidden connections-wide:block" : ""}`}
+                >
                   {section.description}
                 </p>
               </header>
