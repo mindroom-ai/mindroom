@@ -38,8 +38,10 @@ ORIGIN_KEY = "io.mindroom.origin"
 _ID = re.compile("[0-9a-f]{64}")
 _URL = re.compile(r"(?:(?<![\w@/])https://|(?<![^\s(<])matrix:(?:roomid|r)/)[^\s<>\[\]()\"']+")
 _CHAT_SECTIONS = frozenset({"home", "direct", "room", "activity", "threads"})
-_HIDDEN_HTML = frozenset(
-    ["code", "pre", "mx-reply", "style", "script", "textarea", "option", "noscript", "iframe", "template"],
+_HIDDEN_HTML = (
+    frozenset(["code", "pre", "mx-reply", "style", "script", "textarea", "option", "noscript", "iframe", "template"])
+    # Chat renders these custom HTML blocks collapsed by default.
+    | frozenset({"think", "debug", "system", "plan", "analysis", "research"})
 )
 _VOID_HTML = frozenset(
     ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"],

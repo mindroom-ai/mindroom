@@ -532,6 +532,10 @@ async def test_visible_html_references_use_links_not_hidden_fallback(server: Thr
     await server.message(notes, "$notes")
     await server.message(notes, "$hidden")
     hidden = f"https://matrix.to/#/{notes}/$hidden"
+    folded_blocks = "".join(
+        f'<{tag}><a href="{hidden}">Folded link</a></{tag}>'
+        for tag in ("think", "debug", "system", "plan", "analysis", "research")
+    )
     await server.message(
         work,
         "$citation",
@@ -542,6 +546,7 @@ async def test_visible_html_references_use_links_not_hidden_fallback(server: Thr
             f'<a href="{hidden}"><em><span data-mx-spoiler>Secret</span></em></a>'
             f"<details><summary>Hidden</summary>{hidden}</details>"
             f"<code>{hidden}</code>"
+            f"{folded_blocks}"
             f'<a href="matrix:roomid/{notes[1:]}/e/notes?via=example.org">{hidden}</a>'
         ),
         **{"m.relates_to": {"rel_type": "m.thread", "event_id": "$planning"}},
