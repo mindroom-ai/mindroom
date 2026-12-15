@@ -17,7 +17,8 @@ from mindroom.authorization import is_sender_allowed_for_responder
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.custom_tools.attachment_helpers import requester_joined_target_room
 from mindroom.custom_tools.matrix_message_origin import (
-    RemoteOrigin,  # noqa: TC001 - Pydantic validates the persisted intent.
+    RemoteOrigin,
+    revalidate_origin,
 )
 from mindroom.durable_write import create_directory_durable, write_json_file_durable
 from mindroom.file_locks import async_exclusive_file_lock
@@ -164,7 +165,7 @@ def _read(path: Path, scope: tuple[str, str, str]) -> _State:
 
 @dataclass
 class MatrixMessageSendClaim:
-    """One locked send identity; the first prepared target and payload are immutable."""
+    """One locked send identity; only optional origin metadata can be omitted on retry."""
 
     context: ToolRuntimeContext
     path: Path
@@ -222,7 +223,7 @@ class MatrixMessageSendClaim:
             raise MatrixMessageIdempotencyError(_CAPACITY_ERROR)
         await run_blocking_until_complete(_write, self.path, self.state)
 
-    async def deliver(self) -> tuple[str, str | None]:
+    async def deliver(self, *, replay: bool = False) -> tuple[str, str | None]:
         """Return success only after Matrix acknowledgement and durable receipt storage."""
         intent = self.intent
         assert intent is not None
@@ -234,10 +235,13 @@ class MatrixMessageSendClaim:
             # succeeded. Reaffirm its transaction before any transport attempt.
             await run_blocking_until_complete(_write, self.path, self.state)
             assert intent.payload is not None
+            payload = intent.payload
+            if replay:
+                payload = await revalidate_origin(self.context, self.state.scope[2], payload, intent.remote_origin)
             outcome = await send_frozen_outcome(
                 self.context.client,
                 self.state.scope[2],
-                FrozenContent(intent.payload),
+                FrozenContent(payload),
                 transaction_id=intent.transaction_id,
             )
             if not isinstance(outcome, DeliveredMatrixEvent):

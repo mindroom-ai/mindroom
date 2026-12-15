@@ -112,6 +112,8 @@ A new thread may not appear in `matrix_room(action="threads")` until it has a re
 The tool also takes the standard [`mindroom_output_path`](execution-and-coding.md#workspace-and-tool-output-files) argument, which saves the tool result to a file; it does not change where the message goes.
 
 `send` requires text, attachments, or both.
+Sending from one thread into another can [link the two threads](matrix-and-attachments.md#thread_links) automatically when both rooms are verified as unencrypted and the evidence is visible to their audiences.
+Encrypted or unverifiable rooms omit the link without changing message delivery.
 `edit` requires non-empty text and can only edit messages the agent's own account sent.
 Edit a native Matrix poll through [`polls(action="edit")`](polls.md) instead.
 [Interactive prompts](../interactive.md) cannot be sent or edited through this tool and return `Interactive prompts are only supported in normal agent responses.`; put them in the agent's normal reply instead.

@@ -13,7 +13,6 @@ from mindroom.contacts.store import is_contact_room
 from mindroom.custom_tools.attachment_helpers import room_access_allowed
 from mindroom.custom_tools.room_read_history import RoomReadHistoryWindow
 from mindroom.matrix.client_visible_messages import room_timeline_event_source
-from mindroom.matrix.conversation_hydration import readable_event
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.event_types import VISIBLE_MESSAGE_EVENT_TYPES
 from mindroom.matrix.history_visibility import is_valid_history_timestamp
@@ -40,14 +39,16 @@ class LinkAccess:
     """Cache verified snapshots for this invocation only; never trust sync membership alone."""
 
     context: ToolRuntimeContext
-    # Only use encrypted reads to operate on opaque Matrix metadata, never for shared disclosure.
-    for_wire: bool = field(default=False, kw_only=True)
     _rooms: dict[str, tuple[RoomAudience, RoomReadHistoryWindow] | None] = field(default_factory=dict)
     _events: dict[tuple[str, str], dict[str, Any] | None] = field(default_factory=dict)
     _audience: dict[tuple[str, str, int], bool] = field(default_factory=dict)
 
     async def room(self, room_id: str) -> tuple[RoomAudience, RoomReadHistoryWindow] | None:
-        """Check both the tool's read scope and the real requester's joined membership."""
+        """Require a proven clear room, tool read scope, and current requester membership."""
+        client = self.context.client
+        cached = client.rooms.get(room_id)
+        if room_id in client.encrypted_rooms or (cached is not None and cached.encrypted):
+            return None
         if room_id not in self._rooms:
             self._rooms[room_id] = await self._read_room(room_id)
         return self._rooms[room_id]
@@ -66,29 +67,21 @@ class LinkAccess:
             audience = await read_room_audience(ctx.client, room_id)
         except LINK_READ_ERRORS:
             return None
-        if audience is None or ctx.client.user_id not in audience.history.joined_members:
-            return None
-        cached = ctx.client.rooms.get(room_id)
-        # Fail closed on inconsistent delivery state; the bot's keys cannot prove anyone else's.
-        if (cached is not None and cached.encrypted != audience.encrypted) or (
-            audience.encrypted and not self.for_wire
-        ):
+        if audience is None or audience.encrypted or ctx.client.user_id not in audience.history.joined_members:
             return None
         if not (audience.history.joined_members.keys() & equivalent_requester_ids(ctx.requester_id, config, paths)):
             return None
         return audience, RoomReadHistoryWindow(ctx, room_id, audience.history, _for_requester=True)
 
-    def event_source(self, room_id: str, event: nio.Event) -> dict[str, Any] | None:
-        """Reject foreign or redacted events, and read ciphertext only for wire operations."""
-        if not self.for_wire and (isinstance(event, nio.MegolmEvent) or event.decrypted):
+    @staticmethod
+    def event_source(room_id: str, event: nio.Event) -> dict[str, Any] | None:
+        """Accept only original cleartext timeline events, never decrypted history."""
+        if isinstance(event, nio.MegolmEvent) or event.decrypted:
             return None
-        if isinstance(event, nio.MegolmEvent) and not event.room_id:
-            event.room_id = room_id
-        clear = readable_event(self.context.client, event)
-        return room_timeline_event_source(clear, room_id) if clear is not None else None
+        return room_timeline_event_source(event, room_id)
 
     async def visible(self, room_id: str, *timestamps: object, output_room_id: str | None = None) -> bool:
-        """Check requester and audience history for the allowed evidence channel."""
+        """Check requester and output audience history for clear evidence."""
         output_room_id = self.context.room_id if output_room_id is None else output_room_id
         if room_id == output_room_id:
             source = output = await self.room(room_id)
@@ -108,7 +101,6 @@ class LinkAccess:
                     ctx.runtime_paths,
                     source=(room_id, source[0]),
                     output=(output_room_id, output[0]),
-                    requester_id=ctx.requester_id,
                     timestamp=ts,
                 )
             if not self._audience[key]:

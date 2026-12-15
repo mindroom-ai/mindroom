@@ -232,7 +232,6 @@ class MatrixMessageOperations:
                 room_id,
                 thread_id,
                 starts_thread=starts_thread,
-                keyed=send_claim is not None,
             )
             if attach_origin
             else ({}, None)
@@ -436,7 +435,7 @@ class MatrixMessageOperations:
         title: str | None = None,
     ) -> MatrixMessageOperationResult:
         if send_claim is not None and send_claim.intent is not None:
-            event_id, resolved_thread_id = await send_claim.deliver()
+            event_id, resolved_thread_id = await send_claim.deliver(replay=True)
             if resolved_thread_id is not None:
                 await publish_origin(
                     context,

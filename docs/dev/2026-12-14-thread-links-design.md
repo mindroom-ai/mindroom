@@ -33,17 +33,19 @@ Custom events use normal Matrix delivery, with no state power-level requirement 
 Follow `thread_tags` for runtime scope and catalog integration, and the history-window and fork-audience owners for authorization.
 A friendlier error is not worth leaking whether a hidden counterpart exists.
 Read bounded Matrix pages and relations, validate the requester and output audience before returning an endpoint or an anchor, and mark partial results instead of assuming complete room history.
-Shared tool output omits links involving encrypted rooms because neither membership nor the bot's own keys prove decryption access for the requester and audience.
-Opaque Matrix writes still use the normal encrypted transport and require source-room membership predating the evidence; receipts do not report whether an encrypted link already existed.
-Chat discovers encrypted links on devices that can decrypt both sides.
+Agent-side listing, linking, unlinking, and automatic origins all require clear rooms on both sides.
+Matrix membership and server history establish neither the requester’s nor the audience’s access to historical Megolm keys, even if the bot has those keys.
+Unknown or conflicting room state is not proof of a clear room.
+Encrypted links remain available to Chat on devices that can decrypt both sides; the v1 wire format is unchanged.
+Mirror an unlink only if the counterpart’s audience can read its prior marker as well as its root.
 Scan a bounded batch of rooms per list call, with continuation for additional rooms and targeted verification of requested endpoints.
 Within a turn, prioritize the last successful manual pair as a discovery hint; its evidence still comes from live Matrix reads.
 No second persistent index or private-derived E2EE plaintext store.
 
 Prepare outbound origin together with the existing Matrix message send intent, after normal send checks.
 Let the existing transport choose the actual message (including attachments-only); reuse the intent and transaction identity on replay.
-A source metadata write is best-effort and cannot take precedence over the original delivery or receipt.
-Keyed sends omit origin evidence involving encrypted rooms instead of saving it in the plaintext send ledger.
-Before retrying a clear-room marker, recheck the original receipt and the exact source anchor with current history and audience policy, and inherit denials from the delivered message as well as the current turn.
+Preparing, rechecking, or publishing origin metadata is best-effort and cannot take precedence over the ordinary message or its receipt.
+Before retrying a pending send, recheck its stored origin with the current requester and audience, dropping unverified metadata without changing the message transaction.
+Before retrying a source marker, verify that the actual delivered message carries the same pairing ID, and inherit denials from that message as well as the current turn.
 
 Verify all wire variants through the parsers, tool registration and operator approval, both ends of pairing and unlink, edit and redaction, denied room/audience/history cases, bounded coverage, and actual Matrix send/replay orchestration.

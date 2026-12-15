@@ -31,6 +31,8 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("enforce_turn_authori
         "unknown-state",
         "contact",
         "encrypted-state",
+        "encrypted-cache",
+        "malformed-encryption",
     ],
 )
 async def test_pair_hidden_without_both_history_and_audience_proofs(server: ThreadLinksMatrix, denied: str) -> None:
@@ -78,10 +80,19 @@ async def test_pair_hidden_without_both_history_and_audience_proofs(server: Thre
             origin_thread_id=None,
         )
         update_contacts(server.context.runtime_paths, lambda book: book.contacts.append(record))
-    elif denied == "encrypted-state":
+    elif denied in ("encrypted-state", "encrypted-cache", "malformed-encryption"):
         state = room_state_from_room(server.rooms[notes])
         encryption = {"algorithm": "m.megolm.v1.aes-sha2"}
-        state.events.append({"type": "m.room.encryption", "state_key": "", "content": encryption})
+        if denied == "encrypted-cache":
+            server.rooms[notes].encrypted = True
+        else:
+            state.events.append(
+                {
+                    "type": "m.room.encryption",
+                    "state_key": "",
+                    "content": encryption if denied == "encrypted-state" else {},
+                },
+            )
         cast("AsyncMock", server.context.client.room_get_state).side_effect = lambda room_id: (
             state if room_id == notes else room_state_from_room(server.rooms[work])
         )
@@ -121,3 +132,33 @@ async def test_list_withholds_encrypted_counterpart(server: ThreadLinksMatrix, e
     targeted = await server.tool(room_id=notes, thread_id="$notes")
     assert not targeted.get("links")
     assert "$notes" not in json.dumps(targeted)
+
+
+@pytest.mark.parametrize("join_ts", [150, 250])
+async def test_unlink_only_mirrors_a_marker_visible_to_its_local_audience(
+    server: ThreadLinksMatrix,
+    join_ts: int,
+) -> None:
+    """A readable counterpart root does not prove its prior marker is readable there."""
+    work, notes = server.rooms
+    await server.message(work, "$planning")
+    await server.message(notes, "$notes")
+    server.events[notes, "$notes"]["origin_server_ts"] = 300
+    for event in server.fixture["manualHalves"]:
+        await server.ingest({**event, "origin_server_ts": 200})
+    assert (await server.tool())["links"]
+
+    # Matrix timestamps from different servers need not follow event arrival order.
+    late = "@late:example.org"
+    server.rooms[notes].add_member(late, "Late", None)
+    server.rooms[notes].history_visibility = "joined"
+    state = room_state_from_room(server.rooms[notes])
+    next(event for event in state.events if event.get("state_key") == late)["origin_server_ts"] = join_ts
+    cast("AsyncMock", server.context.client.room_get_state).side_effect = lambda room_id: (
+        state if room_id == notes else room_state_from_room(server.rooms[work])
+    )
+    result = await server.tool("unlink", room_id=notes, thread_id="$notes")
+    assert result["status"] == "ok"
+    assert result["changed"]
+    assert {room for room, _, _ in server.attempts} == ({work, notes} if join_ts == 150 else {work})
+    assert (await server.tool())["links"] == []

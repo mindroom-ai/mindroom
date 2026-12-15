@@ -12,6 +12,7 @@ import nio
 from nio.api import RelationshipType
 
 from mindroom.custom_tools.thread_link_access import LINK_READ_ERRORS, LinkAccess
+from mindroom.matrix.history_visibility import is_valid_history_timestamp
 from mindroom.matrix.room_thread_pages import RoomThreadsPageError, raw_room_messages_page
 from mindroom.matrix.thread_links import LINK_EVENT_TYPE, Endpoint, LinkMarker, parse_link_marker
 from mindroom.matrix_identifiers import is_concrete_matrix_user_id
@@ -32,6 +33,7 @@ class LinkRecord:
     endpoint: Endpoint
     sender: str
     marker: LinkMarker
+    timestamp: int
     visible: bool = True
 
 
@@ -44,18 +46,17 @@ def _marker(room_id: str, source: dict[str, Any] | None) -> LinkRecord | None:
         or (marker := parse_link_marker(content)) is None
         or not isinstance(sender := source.get("sender"), str)
         or not is_concrete_matrix_user_id(sender)
+        or not is_valid_history_timestamp(timestamp := source.get("origin_server_ts"))
     ):
         return None
-    return LinkRecord(Endpoint(room_id, marker.root_id), sender, marker)
+    return LinkRecord(Endpoint(room_id, marker.root_id), sender, marker, timestamp)
 
 
 async def read_local_markers(access: LinkAccess, endpoint: Endpoint) -> tuple[set[LinkRecord], bool]:
     """Read reference relations for a specific root, marking unverified/truncated snapshots."""
-    room = await access.room(endpoint.room_id)
-    if room is None:
+    if await access.room(endpoint.room_id) is None:
         return set(), False
     records: set[LinkRecord] = set()
-    complete = True
     try:
         async with (
             asyncio.timeout(_RELATION_DEADLINE),
@@ -65,29 +66,20 @@ async def read_local_markers(access: LinkAccess, endpoint: Endpoint) -> tuple[se
                     endpoint.thread_id,
                     rel_type=RelationshipType.reference,
                     limit=_RELATION_PAGE_SIZE,
-                    event_type=None if room[0].encrypted else LINK_EVENT_TYPE,
+                    event_type=LINK_EVENT_TYPE,
                 ),
             ) as events,
         ):
             async for event in events:
                 source = access.event_source(endpoint.room_id, event)
-                if source is None and isinstance(event, nio.MegolmEvent):
-                    complete = False
-                    continue
-                if (
-                    source is None
-                    or (record := _marker(endpoint.room_id, source)) is None
-                    or record.endpoint != endpoint
-                ):
+                if (record := _marker(endpoint.room_id, source)) is None or record.endpoint != endpoint:
                     continue
                 # An older, invisible marker must not invalidate unrelated fresh pairs. A
                 # known invisible unlink can still suppress its own ID without exposing it.
-                records.add(
-                    replace(record, visible=await access.visible(endpoint.room_id, source.get("origin_server_ts"))),
-                )
+                records.add(replace(record, visible=await access.visible(endpoint.room_id, record.timestamp)))
     except (*LINK_READ_ERRORS, TimeoutError):
         return records, False
-    return records, complete
+    return records, True
 
 
 def manual_pairs(records: Iterable[LinkRecord]) -> Iterable[tuple[str, Endpoint, Endpoint]]:
@@ -131,6 +123,6 @@ async def room_markers(access: LinkAccess, room_id: str) -> set[LinkRecord]:
         if not isinstance(event, nio.Event):
             continue
         source = access.event_source(room_id, event)
-        if source is not None and (record := _marker(room_id, source)) is not None:
-            records.add(replace(record, visible=await access.visible(room_id, source.get("origin_server_ts"))))
+        if (record := _marker(room_id, source)) is not None:
+            records.add(replace(record, visible=await access.visible(room_id, record.timestamp)))
     return records

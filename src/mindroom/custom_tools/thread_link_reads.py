@@ -322,7 +322,7 @@ async def _manual_edges(
     records: set[LinkRecord],
     snapshots: dict[Endpoint, tuple[set[LinkRecord], bool]],
 ) -> set[_Evidence]:
-    # History pages discover peers, but may not contain the unlink (e.g. in busy encrypted rooms).
+    # History pages discover peers, but may not contain the unlink.
     # Recheck each discovered peer by local root, and keep only complete snapshots for the pair.
     candidates = {(a, b) for _, a, b in manual_pairs(records) if _concerns(focus, other, a, b)}
     for endpoint in sorted({ep for pair in candidates for ep in pair} - snapshots.keys()):

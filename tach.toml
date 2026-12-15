@@ -869,7 +869,6 @@ visibility = [
     "mindroom.model_selection_scope",
     "mindroom.custom_tools.room_read_history",
     "mindroom.response_runner",
-    "mindroom.custom_tools.thread_link_access",
     "mindroom.custom_tools.thread_link_reads",
 ]
 
@@ -7934,6 +7933,7 @@ visibility = [
     "mindroom.orchestration.plugin_http_runtime",
     "mindroom.plugin_http",
     "mindroom.custom_tools.thread_link_access",
+    "mindroom.custom_tools.thread_link_markers",
 ]
 
 [[modules]]
@@ -20650,7 +20650,6 @@ depends_on = [
     "mindroom.custom_tools.attachment_helpers",
     "mindroom.custom_tools.room_read_history",
     "mindroom.matrix.client_visible_messages",
-    "mindroom.matrix.conversation_hydration",
     "mindroom.matrix.event_info",
     "mindroom.matrix.event_types",
     "mindroom.matrix.history_visibility",
@@ -20677,6 +20676,7 @@ depends_on = [
 path = "mindroom.custom_tools.thread_link_markers"
 depends_on = [
     "mindroom.custom_tools.thread_link_access",
+    "mindroom.matrix.history_visibility",
     "mindroom.matrix.room_thread_pages",
     "mindroom.matrix.thread_links",
     "mindroom.matrix_identifiers",

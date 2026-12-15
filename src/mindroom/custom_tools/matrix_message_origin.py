@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from mindroom.custom_tools.thread_link_access import LinkAccess
 from mindroom.logging_config import get_logger
@@ -15,6 +15,7 @@ from mindroom.matrix.thread_links import (
     ORIGIN_KEY,
     Endpoint,
     LinkMarker,
+    LocalOrigin,
     is_event_id,
     link_content,
     new_link_id,
@@ -26,7 +27,7 @@ from mindroom.turn_restrictions import TurnRestrictions, turn_restrictions_from_
 if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
-__all__ = ["RemoteOrigin", "prepare_origin", "publish_origin"]
+__all__ = ["RemoteOrigin", "prepare_origin", "publish_origin", "revalidate_origin"]
 
 logger = get_logger(__name__)
 # Auxiliary reads and writes cannot use up matrix_message's delivery deadline.
@@ -49,9 +50,16 @@ async def _visible_source(
     anchor: str,
     output_room_id: str,
 ) -> bool:
-    if not await access.anchor(source, anchor, output_room_id=source.room_id):
-        return False
-    return output_room_id == source.room_id or bool(await access.anchor(source, anchor, output_room_id=output_room_id))
+    for event_id in dict.fromkeys((source.thread_id, anchor)):
+        if not await access.anchor(source, event_id, output_room_id=source.room_id):
+            return False
+        if output_room_id != source.room_id and not await access.anchor(
+            source,
+            event_id,
+            output_room_id=output_room_id,
+        ):
+            return False
+    return True
 
 
 async def prepare_origin(
@@ -60,7 +68,6 @@ async def prepare_origin(
     thread_id: str | None,
     *,
     starts_thread: bool,
-    keyed: bool = False,
 ) -> tuple[dict[str, object], RemoteOrigin | None]:
     """Associate a real outgoing message with the turn which caused it, when permitted."""
     root = context.resolved_thread_id
@@ -72,12 +79,9 @@ async def prepare_origin(
         return {}, None
     try:
         async with asyncio.timeout(_ORIGIN_TIMEOUT):
-            access = LinkAccess(context, for_wire=True)
+            access = LinkAccess(context)
             source = Endpoint(context.room_id, root)
             if not await _visible_source(access, source, root, room_id):
-                return {}, None
-            if keyed and not await _clear_pair(access, source.room_id, room_id):
-                # Neither a pending payload nor its plaintext receipt can safely hold the pair.
                 return {}, None
             trigger = context.visible_turn_source_event_id
             anchor = (
@@ -92,13 +96,30 @@ async def prepare_origin(
         return {}, None
 
 
-async def _clear_pair(access: LinkAccess, source_room_id: str, destination_room_id: str) -> bool:
-    for room_id in (source_room_id, destination_room_id):
-        snapshot = await access.room(room_id)
-        cached = access.context.client.rooms.get(room_id)
-        if snapshot is None or snapshot[0].encrypted or (cached is not None and cached.encrypted):
-            return False
-    return True
+async def revalidate_origin(
+    context: ToolRuntimeContext,
+    room_id: str,
+    payload: dict[str, Any],
+    remote: RemoteOrigin | None,
+) -> dict[str, Any]:
+    """Recheck pending origin evidence without changing the send's transaction or message."""
+    if ORIGIN_KEY not in payload:
+        return payload
+    try:
+        async with asyncio.timeout(_ORIGIN_TIMEOUT):
+            origin = parse_origin(payload)
+            if isinstance(origin, LocalOrigin):
+                source, anchor = Endpoint(room_id, origin.thread_id), origin.event_id
+            elif remote is not None and remote.room_id != room_id and origin == remote.id:
+                source, anchor = Endpoint(remote.room_id, remote.thread_id), remote.event_id
+            else:
+                source = None
+            access = LinkAccess(context)
+            if source is not None and await _visible_source(access, source, anchor, room_id):
+                return payload
+    except Exception:
+        logger.warning("Pending thread origin could not be verified", exc_info=True)
+    return {key: value for key, value in payload.items() if key != ORIGIN_KEY}
 
 
 async def publish_origin(
@@ -114,19 +135,12 @@ async def publish_origin(
         return
     try:
         async with asyncio.timeout(_ORIGIN_TIMEOUT):
-            access = LinkAccess(context, for_wire=True)
+            access = LinkAccess(context)
             source = Endpoint(origin.room_id, origin.thread_id)
-            if not await _visible_source(access, source, source.thread_id, room_id) or not await _visible_source(
-                access,
-                source,
-                origin.event_id,
-                room_id,
-            ):
+            if not await _visible_source(access, source, origin.event_id, room_id):
                 return
             restrictions = context.turn_restrictions
             if replay_receipt is not None:
-                if not await _clear_pair(access, source.room_id, room_id):
-                    return
                 event_id, root_id = replay_receipt
                 destination = Endpoint(room_id, root_id)
                 if not await access.anchor(destination, root_id, output_room_id=room_id):

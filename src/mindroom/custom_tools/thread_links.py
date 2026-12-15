@@ -53,30 +53,37 @@ async def _mutate(access: LinkAccess, action: Literal["link", "unlink"], focus: 
     can_write_other = bool(await access.anchor(other, other.thread_id, output_room_id=other.room_id))
     if action == "link" and not can_write_other:
         return _payload("error", action=action, message="No accessible current thread or distinct counterpart.")
-    a, b = await asyncio.gather(read_local_markers(access, focus), read_local_markers(access, other))
-    if not a[1] or not b[1]:
+    (local, local_ok), (counterpart, counterpart_ok) = await asyncio.gather(
+        read_local_markers(access, focus),
+        read_local_markers(access, other),
+    )
+    if not local_ok or not counterpart_ok:
         return _payload("error", action=action, message="Could not verify both endpoints' link records.")
-    existing = active_manual_ids(a[0] | b[0], focus, other)
-    rooms = (await access.room(focus.room_id), await access.room(other.room_id))
-    disclose_change = all(room is not None and not room[0].encrypted for room in rooms)
+    existing = active_manual_ids(local | counterpart, focus, other)
     if action == "link":
         if not existing:
             link_id = new_link_id()
             for endpoint in (focus, other):
                 if not await _write_marker(access.context, endpoint, action, link_id):
                     return _payload("error", action=action, message="Could not confirm both halves of the link.")
-        if disclose_change:
-            access.context.remember_thread_link(focus, other)
-        changed = not existing
-    else:
-        writable = (focus, other) if can_write_other else (focus,)
-        for link_id in existing:
-            written = await asyncio.gather(*(_write_marker(access.context, ep, action, link_id) for ep in writable))
-            if not any(written):
-                return _payload("error", action=action, message="Could not confirm removal of every manual link.")
-        changed = bool(existing)
-    # Do not reveal whether an encrypted pairing already existed in shared tool output.
-    return _payload("ok", action=action, **({"changed": changed} if disclose_change else {}))
+        access.context.remember_thread_link(focus, other)
+        return _payload("ok", action=action, changed=not existing)
+
+    # Only mirror IDs which are already visible at that root to the counterpart's own audience.
+    mirror = {
+        record.marker.id
+        for record in counterpart
+        if can_write_other
+        and record.marker.op == "link"
+        and record.marker.id in existing
+        and await access.visible(other.room_id, record.timestamp, output_room_id=other.room_id)
+    }
+    for link_id in existing:
+        writable = (focus, other) if link_id in mirror else (focus,)
+        written = await asyncio.gather(*(_write_marker(access.context, ep, action, link_id) for ep in writable))
+        if not any(written):
+            return _payload("error", action=action, message="Could not confirm removal of every manual link.")
+    return _payload("ok", action=action, changed=bool(existing))
 
 
 class ThreadLinksTools(Toolkit):
@@ -112,7 +119,7 @@ class ThreadLinksTools(Toolkit):
         if isinstance(ctx := tool_context_or_error(_payload, "Thread links"), str):
             return ctx
         try:
-            access = LinkAccess(ctx, for_wire=action != "list")
+            access = LinkAccess(ctx)
             focus, other = await _select_endpoints(access, thread_id, room_id)
             if focus is None:
                 return _payload("error", action=action, message="No accessible current thread or distinct counterpart.")

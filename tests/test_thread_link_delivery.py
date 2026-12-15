@@ -19,8 +19,11 @@ from mindroom.attachments.storage import register_local_attachment
 from mindroom.constants import TURN_RESTRICTIONS_KEY
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.custom_tools.thread_links import ThreadLinksTools
+from mindroom.matrix.client_delivery import send_message_result
 from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.conversation_reads import ConversationReader
+from mindroom.matrix.provenance import TurnOutput
+from mindroom.matrix.thread_links import LINK_EVENT_TYPE, ORIGIN_KEY, LinkMarker, link_content, new_link_id
 from mindroom.matrix_content_keys import SUPPRESS_PUSH_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.runtime_context import tool_runtime_context
@@ -149,7 +152,7 @@ async def test_media_root_gets_origin_before_any_recipient_dispatch(
     ]
 
 
-@pytest.mark.parametrize("target", ["$planning", "room", "$alternate", "!notes:example.org"])
+@pytest.mark.parametrize("target", ["$planning", "room", "$alternate", "wider-target", "encrypted-target"])
 async def test_send_origin_is_scoped_to_permitted_branch(server: ThreadLinksMatrix, target: str) -> None:
     """Timeline and same-thread sends get none; an unavailable trigger uses the root, not the latest reply."""
     work, notes = server.rooms
@@ -158,14 +161,18 @@ async def test_send_origin_is_scoped_to_permitted_branch(server: ThreadLinksMatr
     await server.message(work, "$latest", **{"m.relates_to": {"rel_type": "m.thread", "event_id": "$planning"}})
     await server.message(notes, "$notes")
     args = {"thread_id": target}
-    if target == notes:
-        server.rooms[notes].add_member("@elsewhere:example.org", "Elsewhere", None)
+    if target.endswith("-target"):
         args = {"thread_id": "$notes", "room_id": notes}
+        if target == "wider-target":
+            server.rooms[notes].add_member("@elsewhere:example.org", "Elsewhere", None)
+        else:
+            server.rooms[notes].encrypted = True
+            server.context.client.olm = Mock()
     with tool_runtime_context(server.context):
         result = json.loads(await MatrixMessageTools().matrix_message(action="send", message="memo", **args))
     assert result["status"] == "ok", result
     [(room_id, message_type, content)] = server.attempts
-    assert room_id == (notes if target == notes else work)
+    assert room_id == args.get("room_id", work)
     assert message_type == "m.room.message"
     if target == "$alternate":
         assert content["io.mindroom.origin"] == {"v": 1, "thread_id": "$planning", "event_id": "$planning"}
@@ -208,7 +215,10 @@ async def test_start_is_listed_before_sync_echo_even_with_only_a_point_read(serv
     assert (await server.tool(thread_id=root))["links"][0]["evidence"][0]["kind"] == "started"
 
 
-@pytest.mark.parametrize("change", ["source-redacted", "destination-redacted", "audience-changed", "denials"])
+@pytest.mark.parametrize(
+    "change",
+    ["source-redacted", "destination-redacted", "audience-changed", "destination-encrypted", "denials"],
+)
 async def test_retry_revalidates_marker_and_preserves_original_denials(server: ThreadLinksMatrix, change: str) -> None:
     """An undelivered marker may be retried only with fresh proofs and at least the original denials."""
     work, notes = server.rooms
@@ -232,6 +242,8 @@ async def test_retry_revalidates_marker_and_preserves_original_denials(server: T
     server.fail_room = None
     if change == "audience-changed":
         server.rooms[notes].add_member("@only-notes:example.org", "Only in notes", None)
+    if change == "destination-encrypted":
+        server.rooms[notes].encrypted = True
     if change.endswith("-redacted"):
         room_id, event_id = (work, "$suggestion") if change == "source-redacted" else (notes, first["event_id"])
         await server.ingest(
@@ -292,36 +304,125 @@ async def test_keyed_send_omits_encrypted_pairing_from_pending_and_completed_rec
     assert all(kind == "m.room.message" and "io.mindroom.origin" not in body for _, kind, body in server.attempts)
 
 
-async def test_manual_halves_use_real_encrypted_matrix_delivery(
+@pytest.mark.parametrize("target", ["local", "remote"])
+async def test_pending_send_rechecks_origin_before_first_delivery(server: ThreadLinksMatrix, target: str) -> None:
+    """A persisted intent does not grant a later send authority to publish its origin."""
+    work, notes = server.rooms
+    room_id = work if target == "local" else notes
+    await server.message(work, "$planning")
+    await server.message(work, "$suggestion", **{"m.relates_to": {"rel_type": "m.thread", "event_id": "$planning"}})
+    with (
+        tool_runtime_context(server.context),
+        patch.object(
+            server.context.client,
+            "room_send",
+            new=AsyncMock(return_value=nio.RoomSendError("Unavailable", "M_UNKNOWN")),
+        ) as rejected_send,
+    ):
+        first = json.loads(
+            await MatrixMessageTools().matrix_message(
+                action="send",
+                room_id=room_id,
+                message="memo",
+                new_thread=True,
+                idempotency_key="pending",
+            ),
+        )
+    assert first["status"] == "error"
+    assert rejected_send.await_args is not None
+    frozen = rejected_send.await_args.kwargs
+    assert ORIGIN_KEY in frozen["content"]
+    assert not server.transactions
+
+    # The source became encrypted; existing clear roots are still readable.
+    server.rooms[work].encrypted = True
+    server.context.client.olm = Mock()
+    with tool_runtime_context(server.context):
+        retry = json.loads(
+            await MatrixMessageTools().matrix_message(action="send", room_id=room_id, idempotency_key="pending"),
+        )
+        replay = json.loads(
+            await MatrixMessageTools().matrix_message(action="send", room_id=room_id, idempotency_key="pending"),
+        )
+    assert retry["status"] == "ok"
+    assert replay == retry
+    assert server.transactions == {frozen["tx_id"]: retry["event_id"]}
+    [(_, kind, sent)] = server.attempts
+    assert kind == "m.room.message"
+    assert sent["body"] == frozen["content"]["body"]
+    assert ORIGIN_KEY not in sent
+
+
+async def _check_encrypted_link_and_send_tools(
+    client: MindRoomAsyncClient,
+    wire_events: list[dict[str, Any]],
+    reject_marker: asyncio.Event,
+) -> None:
+    opaque = new_link_id()
+    for root in ("$a", "$b"):
+        assert await send_message_result(
+            client,
+            ROOM,
+            {**link_content(LinkMarker("link", opaque, root)), SUPPRESS_PUSH_KEY: True},
+            provenance=TurnOutput(TurnRestrictions()),
+            message_type=LINK_EVENT_TYPE,
+        )
+    # Prove this would otherwise be usable evidence to the bot alone.
+    old_half = nio.Event.parse_event(wire_events[0])
+    assert isinstance(old_half, nio.MegolmEvent)
+    assert client.decrypt_event(old_half).source["content"]["id"] == opaque
+    toolkit = ThreadLinksTools()
+    with patch.object(client, "decrypt_event", wraps=client.decrypt_event) as decrypt:
+        linked = json.loads(await toolkit.thread_links("link", "$b"))
+        unlinked = json.loads(await toolkit.thread_links("unlink", "$b"))
+        reject_marker.set()
+        assert json.loads(await toolkit.thread_links("link", "$b")) == linked
+        assert json.loads(await toolkit.thread_links("unlink", "$b")) == unlinked
+        assert json.loads(await toolkit.thread_links("list", "$b"))["status"] == "error"
+        decrypt.assert_not_called()
+    assert linked["status"] == unlinked["status"] == "error"
+    assert "$b" not in json.dumps([linked, unlinked])
+    assert len(wire_events) == 2
+
+    receipt = json.loads(
+        await MatrixMessageTools().matrix_message(action="send", new_thread=True, message="ordinary memo"),
+    )
+    assert receipt["status"] == "ok", receipt
+    assert len(wire_events) == 3
+    assert wire_events[-1]["event_id"] == receipt["event_id"] == receipt["thread_id"]
+    encrypted = nio.Event.parse_event(wire_events[-1])
+    assert isinstance(encrypted, nio.MegolmEvent)
+    content = client.decrypt_event(encrypted).source["content"]
+    assert content["body"] == "ordinary memo"
+    assert ORIGIN_KEY not in content
+
+
+async def test_historical_encrypted_links_do_not_authorize_tool_writes_or_change_sends(
     context: ToolRuntimeContext,
     tmp_path: Path,
     journal_store: EventJournalStore,
 ) -> None:
-    """Keep real encrypted link writes without exposing the pairing to an audience missing keys."""
+    """The bot can read the old pair, but cannot prove a joined member has its keys."""
     no_key = "@no-key:example.org"
     shares: list[dict[str, Any]] = []
     wire_events: list[dict[str, Any]] = []
+    reject_marker = asyncio.Event()
 
     @web.middleware
     async def routes(
         request: web.Request,
         handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
     ) -> web.StreamResponse:
-        if "/relations/" in request.path or request.path.endswith("/messages"):
+        if "/relations/" in request.path:
             root = request.path.split("/relations/")[-1].partition("/")[0]
             return web.json_response(
-                {
-                    "start": "recent",
-                    "chunk": [
-                        event
-                        for event in wire_events
-                        if request.path.endswith("/messages") or event["content"]["m.relates_to"]["event_id"] == root
-                    ],
-                },
+                {"chunk": [event for event in wire_events if event["content"]["m.relates_to"]["event_id"] == root]},
             )
-        response = await handler(request)
         if "/send/m.room.encrypted/" not in request.path:
-            return response
+            return await handler(request)
+        content = await request.json()
+        if reject_marker.is_set() and content.get("m.relates_to", {}).get("rel_type") == "m.reference":
+            return web.json_response({"errcode": "M_FORBIDDEN", "error": "Marker refused"}, status=403)
         event_id = f"$encrypted-{len(wire_events)}"
         wire_events.append(
             {
@@ -330,7 +431,7 @@ async def test_manual_halves_use_real_encrypted_matrix_delivery(
                 "sender": USER,
                 "origin_server_ts": 100,
                 "type": "m.room.encrypted",
-                "content": await request.json(),
+                "content": content,
             },
         )
         return web.json_response({"event_id": event_id})
@@ -345,23 +446,23 @@ async def test_manual_halves_use_real_encrypted_matrix_delivery(
         client = MindRoomAsyncClient(f"http://{host}:{port}", USER, "BOT", store_path=None)
         client.restore_login(USER, "BOT", "test-token")
         durable = open_durable_sync(client, consumer_id=uuid4(), store_path=tmp_path / "crypto")
-        peer = OlmAccount()
-        peer.generate_one_time_keys(1)
         try:
+            peer = OlmAccount()
+            peer.generate_one_time_keys(1)
             _seed_peer_keys(durable, client, peer)
             room = nio.MatrixRoom(ROOM, USER, encrypted=True)
-            room.add_member(USER, "Bot", None)
-            room.add_member(PEER, "Peer", None)
-            # This member joined with the others (timestamp 0) but was never sent a session key.
-            room.add_member(no_key, "No historical key", None)
+            for user in (USER, PEER, no_key):
+                room.add_member(user, user, None)
             client.rooms[ROOM] = room
-            store = journal_store.principal("encrypted-links")
             ctx = replace(
                 context,
                 client=client,
                 room=room,
                 requester_id=PEER,
-                conversation_reader=ConversationReader(store, cast("ConversationHydrator", None)),
+                conversation_reader=ConversationReader(
+                    journal_store.principal("encrypted-links"),
+                    cast("ConversationHydrator", None),
+                ),
                 target=MessageTarget.resolve(room_id=ROOM, thread_id="$a", reply_to_event_id=None),
             )
             with (
@@ -388,36 +489,11 @@ async def test_manual_halves_use_real_encrypted_matrix_delivery(
                 ),
                 tool_runtime_context(ctx),
             ):
-                await _assert_encrypted_mutation_receipts(wire_events)
-            assert len(wire_events) == 4
+                await _check_encrypted_link_and_send_tools(client, wire_events, reject_marker)
             assert any(PEER in share for share in shares)
             assert all(no_key not in share for share in shares)
-            for pair in (wire_events[:2], wire_events[2:]):
-                assert {event["content"]["m.relates_to"]["event_id"] for event in pair} == {"$a", "$b"}
-            for event in wire_events:
-                wire = event["content"]
-                assert wire[SUPPRESS_PUSH_KEY] is True
-                assert wire["m.relates_to"]["rel_type"] == "m.reference"
-                assert "ciphertext" in wire
-                assert not {"id", "op", "body", "m.mentions"}.intersection(wire)
         finally:
             await durable.close()
             await client.close()
     finally:
         await runner.cleanup()
-
-
-async def _assert_encrypted_mutation_receipts(wire_events: list[dict[str, Any]]) -> None:
-    toolkit = ThreadLinksTools()
-    linked = json.loads(await toolkit.thread_links("link", "$b"))
-    assert linked["status"] == "ok", linked
-    listed = json.loads(await toolkit.thread_links("list"))
-    assert not listed.get("links")
-    assert "$b" not in json.dumps(listed)
-    assert "changed" not in linked
-    assert json.loads(await toolkit.thread_links("link", "$b")) == linked
-    assert len(wire_events) == 2
-    unlinked = json.loads(await toolkit.thread_links("unlink", "$b"))
-    assert unlinked["status"] == "ok", unlinked
-    assert "changed" not in unlinked
-    assert json.loads(await toolkit.thread_links("unlink", "$b")) == unlinked

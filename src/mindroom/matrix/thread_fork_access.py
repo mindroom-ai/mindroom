@@ -130,34 +130,20 @@ async def _allow_timestamps_for_audience(
     ):
         return CrossRoomForkDecision.ALLOWED
 
-    return (
-        CrossRoomForkDecision.ALLOWED
-        if await _all_joined_before(client, earliest_timestamp, parent_room_id, parent_state, audience_parent_id_groups)
-        else CrossRoomForkDecision.DENIED
-    )
-
-
-async def _all_joined_before(
-    client: nio.AsyncClient,
-    timestamp: int,
-    room_id: str,
-    history: RoomHistoryState,
-    audience: set[frozenset[str]],
-) -> bool:
     # Config disallows shared aliases and alias chains, so distinct groups never repeat a membership walk.
-    for accounts in audience:
+    for accounts in audience_parent_id_groups:
         for member_id in sorted(accounts):
             try:
-                member_history = await history.history_for(client, room_id, member_id)
+                history = await parent_state.history_for(client, parent_room_id, member_id)
             except Exception:  # noqa: S112 - Another equivalent ID can still prove the join.
                 continue
-            since = member_history.since("joined") if member_history is not None else None
+            since = history.since("joined") if history is not None else None
             # A same-millisecond join does not prove it came before the original or edit.
-            if since is not None and since < timestamp:
+            if since is not None and since < earliest_timestamp:
                 break
         else:
-            return False
-    return True
+            return CrossRoomForkDecision.DENIED
+    return CrossRoomForkDecision.ALLOWED
 
 
 async def _allow_parent_segment_for_audience(
@@ -248,16 +234,13 @@ async def room_audience_has_history(
     *,
     source: tuple[str, RoomAudience],
     output: tuple[str, RoomAudience],
-    requester_id: str,
     timestamp: int,
 ) -> bool:
-    """Check Matrix history policy, not whether devices hold keys for an encrypted event."""
+    """Check audience history for a link between rooms already verified as clear."""
     source_room_id, source_state = source
     output_room_id, output_state = output
-    cached = cached_room(client, source_room_id)
-    encrypted = source_state.encrypted or (cached is not None and cached.encrypted)
     if source_room_id == output_room_id:
-        if not encrypted and source_state.history.visibility == "world_readable":
+        if source_state.history.visibility == "world_readable":
             # A public output can be read by people outside the membership snapshot.
             policy = source_state.history.visibility_event
             return policy is not None and policy["origin_server_ts"] < timestamp
@@ -273,11 +256,6 @@ async def room_audience_has_history(
         )
     if groups is None:
         return False
-    if encrypted:
-        # This is a history floor for opaque wire operations, not a decryption proof.
-        # Shared history and account aliases do not grant old Megolm keys.
-        accounts = {frozenset({member}) for member in output_state.members | {requester_id}}
-        return await _all_joined_before(client, timestamp, source_room_id, source_state.history, accounts)
     if source_state.history.has_initial_visibility and source_state.history.visibility in ("shared", "world_readable"):
         return True
     return (
