@@ -13,14 +13,14 @@ from typing import TYPE_CHECKING, Any
 from mindroom.ai_run_metadata import build_ai_run_metadata_content
 from mindroom.constants import TEAM_MEMBERS_CONTENT_KEY
 from mindroom.history.interrupted_replay import stored_turn_input
-from mindroom.llm.events import ToolCompleted, ToolStarted
+from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunStatus, TeamRunRecord
 from mindroom.matrix_content_keys import is_no_reply_prefix, is_standalone_no_reply
 from mindroom.providers.login_notices import FallbackLoginCapture
 from mindroom.response_turn import TurnPartialSnapshot
 from mindroom.run_storage import TerminalRecord
-from mindroom.teams.presentation import apply_team_event
+from mindroom.teams.presentation import DeferredTeamText, apply_team_event
 from mindroom.teams.runtime import MemberEvent
 from mindroom.timing import emit_timing_event
 from mindroom.tool_system.events import StructuredStreamChunk, append_stream_text
@@ -55,9 +55,8 @@ class TeamAttempt:
     prepared_history: PreparedHistoryState | None
     records: TerminalRecord[TeamRunRecord] = field(default_factory=partial(TerminalRecord, TeamRunRecord))
     hold_no_reply: bool = False
-    _streamed_runs: set[str] = field(default_factory=set, init=False, repr=False)
-    # Only a possible marker is buffered. None means the run already wrote unambiguous prose.
-    _held_text: dict[str, str | None] = field(default_factory=dict, init=False, repr=False)
+    # A live run's reserved prefix, or whether it has streamed new, unambiguous prose.
+    _run_text: dict[str, DeferredTeamText | bool] = field(default_factory=dict, init=False, repr=False)
 
     login_fallback: FallbackLoginCapture = field(default_factory=FallbackLoginCapture, init=False)
 
@@ -85,45 +84,95 @@ class TeamAttempt:
         the message a stopped reply shows.
         """
         record = self.records.record
-        return self.presentation.text_without_tool_markers(
-            finished=record is not None and record.status is RunStatus.completed,
-        )
+        status = record.status if record is not None else None
+        shown = self.presentation.document(progress=status is not RunStatus.error)
+        return shown.text_without_tool_markers(finished=status is RunStatus.completed)
 
-    def seed_paused_prefixes(self, paused: TeamRunRecord) -> None:
-        """Retain only the projection decision from the raw legs an approval continues."""
-        if self.hold_no_reply:
-            for run in (paused, *paused.member_responses):
-                if text := (run.content or "").strip():
-                    self._held_text[run.run_id] = f"{text}\n\n" if is_no_reply_prefix(text) else None
+    def restore_paused_text(self, paused: TeamRunRecord) -> None:
+        """Normalize the old displayed slots and seed only the still-ambiguous legs of this approval."""
+        if not self.hold_no_reply:
+            return
+        saved = self.presentation.normalize_restored_markers()
+        earlier = {
+            (run.agent_id, (run.content or "").strip())
+            for run in paused.ended_member_runs
+            if run.status is RunStatus.completed
+        }
+        for run in (paused, *paused.member_responses):
+            text = (run.content or "").strip()
+            if not text:
+                continue
+            slot = (
+                None
+                if isinstance(run, TeamRunRecord)
+                else self.presentation.resolve_member_id(run.agent_id, run.agent_display_name)
+            )
+            if is_no_reply_prefix(text) and (text != saved[slot].strip() or (slot, text) in earlier):
+                part = self.presentation.reserve_text(slot)
+                part.text = f"{text}\n\n"
+                self._run_text[run.run_id] = part
+            else:
+                self._run_text[run.run_id] = False
 
-    def _project_delta(self, run_id: str, delta: TextDelta) -> TextDelta | None:
-        if self.hold_no_reply and (held := self._held_text.get(run_id, "")) is not None:
-            text = append_stream_text(held, delta.text, separate=delta.separate)
+    def _project_delta(self, slot: str | None, run_id: str, delta: TextDelta) -> TextDelta | None:
+        state = self._run_text.get(run_id)
+        if self.hold_no_reply and not isinstance(state, bool):
+            text = delta.text if state is None else append_stream_text(state.text, delta.text, separate=delta.separate)
             if is_no_reply_prefix(text):
-                self._held_text[run_id] = text
+                state = state or self.presentation.reserve_text(slot)
+                state.text = text
+                self._run_text[run_id] = state
                 return None
-            self._held_text[run_id] = None
-            delta = replace(delta, text=text)
-        if delta.text:
-            self._streamed_runs.add(run_id)
+            if state is not None and self.presentation.resolve_prefix(slot, state):
+                delta = replace(delta, text=text)
+        if delta.text.strip():
+            if self.hold_no_reply and state is not True:
+                self.presentation.show_decided_text(slot)
+            self._run_text[run_id] = True
         return delta
 
+    def _finish_run(self, slot: str | None, run: AnyRunRecord) -> None:
+        if run.status is RunStatus.paused:
+            return
+        state = self._run_text.pop(run.run_id, None)
+        failed = run.status is RunStatus.error
+        if not failed and (state is True or (not self.hold_no_reply and self.prepared_history is not None)):
+            return
+        part = state if isinstance(state, DeferredTeamText) else None
+        raw = run.handover_content
+        marker = self.hold_no_reply and not failed and is_standalone_no_reply(raw or "")
+        handover = raw if part is not None else run.new_handover_content
+        if part is not None and (failed or marker or not handover):
+            self.presentation.resolve_prefix(slot, part, discard=True)
+            part = None
+        if not handover or marker:
+            return
+        if part is not None and part.text.endswith("\n\n") and handover.startswith(part.text):
+            # A completion-only answer followed the reserved text across a tool or approval.
+            part.visibility = "decided"
+            handover = handover.removeprefix(part.text)
+            part = None
+        part = part or self.presentation.reserve_text(slot)
+        part.text, part.visibility = handover, "decided"
+
     def apply(self, event: TeamRunEvent) -> bool:
-        """Project each run's text before it joins the document; pass through tool events immediately."""
-        if self.records.collect(event):
-            return False
+        """Reduce text and finish events in stream order, passing through tool events immediately."""
         member = event if isinstance(event, MemberEvent) else None
         inner = member.event if member is not None else event
         run_id = member.run_id if member is not None else self.run_id
+        slot = self.presentation.resolve_member_id(member.member_id, member.member_name) if member is not None else None
+        if isinstance(inner, RunFinished):
+            self.records.collect(event)
+            self._finish_run(slot, inner.record)
+            return False
         if isinstance(inner, TextDelta):
-            delta = self._project_delta(run_id, inner)
+            delta = self._project_delta(slot, run_id, inner)
             if delta is None:
                 return False
             event = delta if member is None else replace(member, event=delta)
         elif isinstance(inner, ToolStarted | ToolCompleted):
-            # In-turn delegation can resume this same run after its tool without a new prose-separation event.
-            if isinstance(inner, ToolStarted) and (held := self._held_text.get(run_id)):
-                self._held_text[run_id] = f"{held.rstrip()}\n\n"
+            if isinstance(inner, ToolStarted) and isinstance(state := self._run_text.get(run_id), DeferredTeamText):
+                state.text = f"{state.text.rstrip()}\n\n"
             emit_timing_event(
                 "Dispatch tool-call timing",
                 phase="tool_call_started" if isinstance(inner, ToolStarted) else "tool_call_completed",
@@ -139,46 +188,13 @@ class TeamAttempt:
         apply_team_event(self.presentation, event)
         return True
 
-    def _unshown_handover(self, run: AnyRunRecord) -> str | None:
-        """Use raw handovers for failures, completion-only text, or a held prefix that ended as prose."""
-        if run.status is RunStatus.paused or (run.run_id in self._streamed_runs and run.status is not RunStatus.error):
-            return None
-        if self.hold_no_reply and run.status is RunStatus.completed:
-            if is_standalone_no_reply(run.handover_content or ""):
-                return None
-            if self._held_text.get(run.run_id):
-                # A saved pause may have withheld part of this run too, so use the full handover, not its new tail.
-                return run.handover_content
-        return run.new_handover_content
-
-    def reconcile_handovers(
-        self,
-        record: TeamRunRecord,
-        *,
-        failures_only: bool = False,
-        skip_run_ids: frozenset[str] = frozenset(),
-    ) -> None:
-        """Add terminal handovers the document did not stream, including recorded failure reasons.
-
-        A resume skips members whose handovers were already reconciled before the pause.
-        """
-        for run in (record, *record.ended_member_runs):
-            if run.run_id in skip_run_ids or (failures_only and run.status is not RunStatus.error):
-                continue
-            if not (handover := self._unshown_handover(run)):
-                continue
-            if isinstance(run, TeamRunRecord):
-                self.presentation.append_consensus(handover, separate=True)
-            else:
-                member_id = self.presentation.resolve_member_id(run.agent_id, run.agent_display_name)
-                self.presentation.append_member(member_id, handover, separate=True)
-
     def chunk(self, *, finished: bool) -> StructuredStreamChunk:
         """Snapshot the document for progress, keeping tool-only activity provisional in visible checks."""
+        shown = self.presentation.document(progress=not finished)
         return StructuredStreamChunk(
-            content=self.presentation.render_body(finished=finished, provisional_tools=self.hold_no_reply),
-            tool_trace=self.presentation.tool_trace.copy(),
-            presentation_state=self.presentation.to_state(),
+            content=shown.render_body(finished=finished, provisional_tools=self.hold_no_reply),
+            tool_trace=shown.tool_trace.copy(),
+            presentation_state=shown.to_state(),
         )
 
     def metadata_content(

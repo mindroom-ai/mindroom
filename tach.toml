@@ -6975,6 +6975,7 @@ depends_on = [
     "mindroom.delegation.state",
     "mindroom.llm",
     "mindroom.matrix.message_builder",
+    "mindroom.matrix_content_keys",
     "mindroom.teams.legacy_team_presentation",
     "mindroom.teams.runtime",
     "mindroom.tool_system.events",
@@ -12405,6 +12406,7 @@ from = ["mindroom.teams.presentation"]
 [[interfaces]]
 expose = [
     "NO_TEAM_RESPONSE",
+    "DeferredTeamText",
     "TeamStreamPresentation",
     "apply_team_event",
     "format_team_header",

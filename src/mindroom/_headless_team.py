@@ -9,6 +9,7 @@ from mindroom.agent_loop.model_loop import ModelCallBudget
 from mindroom.ai_run_metadata import ai_run_extra_content_from_metadata, build_ai_run_metadata_content
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.error_handling import describe_reply_error
+from mindroom.llm.events import RunFinished
 from mindroom.llm.runs import RunStatus, TeamRunRecord
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.run_storage import TerminalRecord
@@ -60,7 +61,8 @@ async def _collect(
                 continue
             # Keep observer exceptions outside model error settlement.
             if isinstance(event, MemberEvent):
-                await observe(event.event, member=event.member_id, run_id=event.run_id)
+                if not isinstance(event.event, RunFinished):
+                    await observe(event.event, member=event.member_id, run_id=event.run_id)
             else:
                 await observe(event)
 

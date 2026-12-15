@@ -91,8 +91,8 @@ async def _stored_paused_team_run(
     *,
     telemetry: TurnTelemetry | None,
     model_name: str,
-) -> tuple[TeamRunRecord, frozenset[str]]:
-    """Return the paused team run with pre-pause member runs hydrated, and the pre-pause finished member run IDs.
+) -> TeamRunRecord:
+    """Return the paused team run with its pre-pause member runs hydrated.
 
     A run of another session of the scope, or of a session with no stored row, is refused, as the agent path refuses it.
     """
@@ -101,12 +101,12 @@ async def _stored_paused_team_run(
     if not isinstance(persisted, TeamRunRecord) or persisted.status is not RunStatus.paused:
         msg = f"Paused team run {run_id!r} is no longer available"
         raise RuntimeError(msg)
-    record, ended_ids = hydrate_team_member_runs(persisted, runs)
+    record = hydrate_team_member_runs(persisted, runs)
     record.prior_provider_calls = await prior_approval_provider_calls(record, scope.storage)
     if telemetry is not None:
         telemetry.model_name = model_name
         telemetry.observe(record)
-    return record, ended_ids
+    return record
 
 
 def _route_decisions(
@@ -323,15 +323,14 @@ async def _build_paused_members(team: TeamSpec, paused: TeamRunRecord) -> None:
 def hydrate_team_member_runs(
     persisted: TeamRunRecord,
     session_runs: Sequence[AnyRunRecord],
-) -> tuple[TeamRunRecord, frozenset[str]]:
-    """Restore member runs onto a reloaded team record; also return the IDs of members that did not pause.
+) -> TeamRunRecord:
+    """Restore member runs onto a reloaded team record.
 
     ``ended_member_runs`` is never stored on the team row itself, so a reloaded paused run starts without pre-pause
     member rows. Hydrating it once from the session's stored child rows gives both live progress and final
     ``TeamAttempt.metadata_content`` one deduplicated member set matching an in-memory ``continue_team``; paused
     members being resumed keep their run ID so ``_MemberRuns._persist`` replaces them in place when they finish.
     """
-    paused_member_ids = {member.run_id for member in persisted.member_responses}
     by_id: dict[str, RunRecord] = {
         row.run_id: row for row in session_runs if isinstance(row, RunRecord) and row.parent_run_id == persisted.run_id
     }
@@ -339,8 +338,7 @@ def hydrate_team_member_runs(
         by_id[member.run_id] = member
     for member in persisted.member_responses:
         by_id[member.run_id] = member
-    pre_pause_finished_ids = frozenset(run_id for run_id in by_id if run_id not in paused_member_ids)
-    return replace(persisted, ended_member_runs=list(by_id.values())), pre_pause_finished_ids
+    return replace(persisted, ended_member_runs=list(by_id.values()))
 
 
 @with_ai_policy_scope(
@@ -415,7 +413,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
     )
     try:
         set_consumption_storage(scope.storage_factory)
-        persisted, pre_pause_finished_ids = await _stored_paused_team_run(
+        persisted = await _stored_paused_team_run(
             scope,
             run_id,
             telemetry=telemetry,
@@ -513,7 +511,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
             prepared_history=None,
             hold_no_reply=allow_standalone_no_report and not quiet,
         )
-        attempt.seed_paused_prefixes(persisted)
+        attempt.restore_paused_text(persisted)
         # The resumed turn goes on from what its subagents had cost before the pause, and its reply reports it.
         subagent_cost = SubagentCost.from_metadata(persisted.metadata)
         budget = ModelCallBudget(built.spec.leader.max_model_calls_per_turn)
@@ -579,7 +577,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
                     if attempt.apply(event) and progress is not None:
                         await progress(attempt.chunk(finished=False))
         continued = attempt.terminal_record()
-        attempt.reconcile_handovers(continued, skip_run_ids=pre_pause_finished_ids)
+        presentation = presentation.document(progress=False)
         paused = paused_attempt_from_response(continued, toolkit_owners=built.spec.tool_owners())
         if paused is not None:
             return continued_team_pause(presentation, paused, quiet=quiet)

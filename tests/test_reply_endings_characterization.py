@@ -115,6 +115,7 @@ from mindroom.run_metadata_keys import (
     MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
 )
 from mindroom.streaming import _flush_phase_boundary_if_needed
+from mindroom.teams.resume import continued_team_pause
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.events import tool_markers_in_text
 from mindroom.tool_system.runtime_context import (
@@ -175,6 +176,8 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.response_runner import ResponseRunner
+    from mindroom.response_turn import PausedAttempt
+    from mindroom.teams.presentation import TeamStreamPresentation
     from mindroom.turns.facts import IngressFacts
 
 pytestmark = pytest.mark.asyncio
@@ -1964,19 +1967,38 @@ async def test_a_direct_visible_team_wake_checks_the_whole_team_for_findings(
     assert all("NO_REPLY" not in body.replace(report or "", "").upper() for body in turn.homeserver.bodies)
 
 
-@pytest.mark.parametrize("report", [None, "NO_REPLY is just a label."], ids=["two-markers", "literal-suffix"])
+@pytest.mark.usefixtures("echo_tool")
+@pytest.mark.parametrize(
+    ("first", "report", "ordered", "with_tool"),
+    [
+        pytest.param("NO_REPLY", None, None, False, id="two-markers"),
+        pytest.param("NO_REPLY", "NO_REPLY is just a label.", "NO_REPLY is just a label.", False, id="literal-suffix"),
+        pytest.param("No", "Yes, fixed.", "No\n\nYes, fixed.", False, id="short-first-finding"),
+        pytest.param(
+            "No",
+            "Yes, fixed.",
+            "No\n\n🔧 `echo` [1]\n\nStill checking.\n\nYes, fixed.",
+            True,
+            id="prefix-before-tool-and-more-text",
+        ),
+    ],
+)
 async def test_a_visible_check_projects_repeated_delegations_before_showing_the_member_slot(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    first: str,
     report: str | None,
+    ordered: str | None,
+    with_tool: bool,
 ) -> None:
-    """Two completed runs of the same member do not turn separate markers into a finding."""
+    """Repeated runs keep individual findings in order and never turn separate markers into a finding."""
     ready, release = asyncio.Event(), asyncio.Event()
 
     async def leader_terminal() -> None:
         ready.set()
         await release.wait()
 
+    writer = [calls(tool_call("echo", "inspect", text="hi"), content=first), answer("Still checking.")]
     turn = await _turn(
         tmp_path,
         monkeypatch,
@@ -1987,9 +2009,10 @@ async def test_a_visible_check_projects_repeated_delegations_before_showing_the_
                 calls(tool_call("delegate_task_to_member", "two", member_id="writer", task="Check again")),
                 [Await(leader_terminal), *answer("NO_REPLY")],
             ],
-            "writer-model": [answer("NO_REPLY"), answer(report or "no_reply", chunk=80)],
+            "writer-model": [*(writer if with_tool else [answer(first)]), answer(report or "no_reply", chunk=80)],
         },
     )
+    turn.bot.config.agents["writer"].tools = [_ECHO_TOOL]
     request = _auditable_schedule(_plain_request(_target()), visible=True)
     response = asyncio.create_task(
         turn.runner.generate_team_response_helper(request, member_names=_MEMBERS, team_mode="coordinate"),
@@ -1999,6 +2022,8 @@ async def test_a_visible_check_projects_repeated_delegations_before_showing_the_
         await _wait_shown(turn, "`delegate_task_to_member` [2]")
         if report:
             await _wait_shown(turn, report)
+            assert ordered is not None
+            assert any(body.count(ordered) == 1 for body in turn.homeserver.bodies)
         assert all("NO_REPLY" not in body.replace(report or "", "").upper() for body in turn.homeserver.bodies)
         parent = (await turn.reply()).event_id
         assert parent is not None
@@ -2008,7 +2033,8 @@ async def test_a_visible_check_projects_repeated_delegations_before_showing_the_
 
     assert not await turn.pending()
     if report:
-        assert turn.homeserver.bodies[-1].count(report) == 1
+        assert ordered is not None
+        assert turn.homeserver.bodies[-1].count(ordered) == turn.homeserver.bodies[-1].count(report) == 1
         assert not turn.homeserver.audits
         assert turn.hooks.names == ["transform", "after"]
     else:
@@ -2933,6 +2959,62 @@ async def test_a_silent_schedule_s_resumed_finding_that_streamed_no_text_is_show
 
     assert (await turn.reply()).state is rl.ReplyState.COMPLETED
     assert turn.homeserver.bodies[-1] == "Disk full."
+
+
+@pytest.mark.usefixtures("echo_tool")
+@pytest.mark.parametrize(
+    ("legacy", "show_tool_calls"),
+    [
+        pytest.param(False, True, id="current"),
+        pytest.param(True, True, id="legacy"),
+        pytest.param(True, False, id="legacy-hidden-tools"),
+    ],
+)
+async def test_a_visible_team_approval_restores_the_shown_document_not_its_raw_no_report_slot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    legacy: bool,
+    show_tool_calls: bool,
+) -> None:
+    """A v3 pause hid the checker's marker only in its displayed copy; its raw slot must not resurface."""
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        show_tool_calls=show_tool_calls,
+        scripts={
+            "default": [calls(tool_call("delegate_task_to_members", "call-all", task="Check")), answer("NO_REPLY")],
+            "writer-model": [calls(tool_call("echo", "approve", text="hi"), content="No"), answer("Disk full.")],
+            "checker-model": [
+                calls(tool_call("calculate", "inspect", action="multiply", a=6, b=7)),
+                answer("NO_REPLY"),
+            ],
+        },
+    )
+    turn.bot.config.agents["writer"].tools = [_ECHO_TOOL]
+    turn.bot.config.agents["checker"].tools = ["calculator"]
+
+    def freeze(presentation: TeamStreamPresentation, paused: PausedAttempt, *, quiet: bool) -> PausedAttempt:
+        saved = continued_team_pause(presentation, paused, quiet=quiet)
+        if not legacy:
+            return saved
+        raw_checker = f"{presentation.per_member['checker'].rstrip()}\n\nNO_REPLY".lstrip()
+        raw = replace(presentation, per_member=presentation.per_member | {"checker": raw_checker})
+        state = saved.response_presentation_state | {"members": raw.to_state()["members"]}
+        return replace(saved, response_presentation_state=state)
+
+    with patch("mindroom.teams.envelope.continued_team_pause", side_effect=freeze):
+        await _respond_auto_approved(turn, _auditable_schedule(_plain_request(_target()), visible=True), team=True)
+
+    assert "pending" in turn.homeserver.statuses
+    assert any("Disk full." in body for body in turn.homeserver.bodies[:-1])
+    assert all("NO_REPLY" not in body for body in turn.homeserver.bodies)
+    final = turn.homeserver.bodies[-1]
+    assert turn.homeserver.statuses[-1] == "completed"
+    assert final.count("Disk full.") == 1
+    assert sum(line in {"No", "**Writer**: No"} for line in final.splitlines()) == 1
+    assert ("🔧 `calculate` [2]" in final) is show_tool_calls
+    assert (await turn.reply()).state is rl.ReplyState.COMPLETED
 
 
 @pytest.mark.usefixtures("echo_tool")

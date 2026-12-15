@@ -336,7 +336,7 @@ def _read_continuation_run(continuation: ApprovalContinuation, store: Conversati
     if record is None or record.session_id != continuation.session_id or record.parent_run_id is not None:
         return None
     if isinstance(record, TeamRunRecord) and continuation.entity_kind == "team":
-        return hydrate_team_member_runs(record, store.list_runs(continuation.session_id))[0]
+        return hydrate_team_member_runs(record, store.list_runs(continuation.session_id))
     return record if isinstance(record, RunRecord) and continuation.entity_kind == "agent" else None
 
 

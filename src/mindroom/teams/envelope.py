@@ -872,11 +872,8 @@ class _TeamTurn:
                 ),
             )
             return
-        finally:
-            # A visible check also needs completion-only findings before settling or freezing a pause.
-            if (stored := attempt.records.record) is not None:
-                attempt.reconcile_handovers(stored, failures_only=not visible_check)
         record = attempt.terminal_record()
+        attempt.presentation = attempt.presentation.document(progress=False)
         if record.status is RunStatus.paused:
             paused = self.resolve_paused(attempt, record)
             if paused.response_text or shown is not None:
