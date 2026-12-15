@@ -7868,6 +7868,7 @@ visibility = [
     "mindroom.matrix_rtc.call_manager",
     "mindroom.matrix_rtc.call_writeback",
     "mindroom.scheduling.executor",
+    "mindroom.scheduling.runtime",
     "mindroom.streaming",
     "mindroom.thread_summary.notices",
     "mindroom.skill_learning.runner",

@@ -14,6 +14,7 @@ import pytest
 from aiohttp import ClientResponse
 
 from mindroom.config.matrix import MatrixSyncConfig
+from mindroom.matrix import client_delivery
 from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix_content_keys import (
     SCHEDULED_SLOT_EVENT_TYPE,
@@ -24,7 +25,11 @@ from mindroom.message_target import MessageTarget
 from mindroom.scheduling import executor as scheduling_executor
 from mindroom.scheduling import runtime as scheduling_runtime
 from mindroom.scheduling.errors import ScheduledTaskNotFoundError, SchedulingError
-from mindroom.scheduling.recurring_schedule import plan_recurring_occurrence, prepare_recurring_delivery
+from mindroom.scheduling.recurring_schedule import (
+    complete_recurring_occurrence,
+    plan_recurring_occurrence,
+    prepare_recurring_delivery,
+)
 from mindroom.scheduling.slots import migrated_slot_id, new_slot_task_id, schedule_address
 from mindroom.scheduling.tasks import (
     CronSchedule,
@@ -734,10 +739,8 @@ async def test_upgraded_schedule_waits_for_its_sending_owners_encrypted_sliding_
         assert cache_bypass is not encrypted
         return nio.RoomSendResponse("$delivered", room_id)
 
-    complete = scheduling_runtime.complete_recurring_occurrence
-
     async def checkpoint(occurrence: RecurringOccurrence, cron: str, now: datetime, *, cron_timezone: str) -> None:
-        await complete(occurrence, cron, now, cron_timezone=cron_timezone)
+        await complete_recurring_occurrence(occurrence, cron, now, cron_timezone=cron_timezone)
         settled.set()
 
     owner.ensure_sliding_room_subscription.side_effect = subscribe
@@ -750,7 +753,7 @@ async def test_upgraded_schedule_waits_for_its_sending_owners_encrypted_sliding_
                 wraps=scheduling_executor._prepare_scheduled_trigger,
             ) as trigger,
             patch.object(
-                scheduling_executor.client_delivery,
+                client_delivery,
                 "_send_prepared_room_message",
                 new=AsyncMock(side_effect=send),
             ) as wire,
