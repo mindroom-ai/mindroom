@@ -2819,6 +2819,7 @@ describe("adding another account", () => {
   let savePut: (
     path: string,
     headers?: HeadersInit,
+    signal?: AbortSignal | null,
   ) => Response | Promise<Response>;
 
   const writes = () => calls.filter((call) => call.method !== "GET");
@@ -2863,7 +2864,7 @@ describe("adding another account", () => {
       if (path === "/api/connections/egress") return json({ agents: listing });
       if (path === PRESETS) return json(egressPresets);
       if (method === "PUT" && path.startsWith(`${SERVICES}/`))
-        return savePut(path, options?.headers);
+        return savePut(path, options?.headers, options?.signal);
       if (method === "PUT" && path === `${OWN_ACCOUNT}/oauth-reuse`)
         return new Response(null, { status: 204 });
       if (method === "POST" && path === `${OWN_ACCOUNT}/connect`)
@@ -3210,6 +3211,27 @@ describe("adding another account", () => {
     expect(writes()).toHaveLength(1);
     finish();
     await waitFor(() => expect(button).toBeEnabled());
+  });
+
+  it("does not reload Agent Keys after leaving during an account add", async () => {
+    let writeSignal: AbortSignal | null | undefined;
+    savePut = (_path, _headers, signal) => {
+      writeSignal = signal;
+      return new Promise<Response>((_, reject) => {
+        signal?.addEventListener("abort", () => reject(signal.reason), {
+          once: true,
+        });
+      });
+    };
+    await renderPage();
+    fireEvent.click(await link());
+    expect(writes()).toHaveLength(1);
+
+    await act(async () => cleanup());
+    expect(writeSignal?.aborted).toBe(true);
+    expect(
+      calls.filter(({ path }) => path === "/api/connections/egress"),
+    ).toHaveLength(1);
   });
 
   it("a failed save shows the error and opens nothing", async () => {

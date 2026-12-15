@@ -163,7 +163,9 @@ export function EgressCredentialsPanel({ agentName }: { agentName?: string }) {
                     catalog={catalog}
                     open={open.has(agent.agent_name)}
                     onToggle={() => toggle(agent.agent_name)}
-                    onChanged={() => void load()}
+                    onChanged={() => {
+                      if (!request.current?.signal.aborted) void load();
+                    }}
                   />
                 ))}
               </tbody>
