@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sqlite3
+import threading
 from contextlib import AsyncExitStack, suppress
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
 
@@ -44,6 +47,7 @@ from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.models import ScriptRunState
 from mindroom.script_runs.reasons import PLUGIN_TOOLS_CHANGED
 from mindroom.shell.supervisor import background_script_supervision_supported
+from mindroom.tool_system import tool_calls
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
@@ -58,7 +62,6 @@ from tests.workflow_helpers import CallFailed, NodeFailed, WorkflowStack, tool_a
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
-    from pathlib import Path
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -1338,6 +1341,66 @@ async def test_restart_rechecks_a_budget_refused_wait(stack: WorkflowStack, kind
     assert (refused.state, refused.handle, refused.waiting_on) == (WorkflowNodeState.CANCELLED, None, None)
     assert stack.counting_tool.lines == ["once"]
     assert _questions(stack) == []
+
+
+@pytest.mark.asyncio
+async def test_kill_drains_cancelled_tool_log_before_removing_storage(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A tool cancelled during kill cannot write into the directory that kill is deleting."""
+    await stack.start()
+    stack.counting_tool.after_effect = asyncio.Event().wait
+    await stack.submit("@0", "tool", tool_args("counter", "append", line="once"))
+    await stack.until(lambda: stack.counting_tool.lines == ["once"])
+
+    tracking = (stack.tmp_path / "storage" / "tracking").resolve()
+    tracking.mkdir(exist_ok=True)
+    log_path = tracking / "tool_calls.jsonl"
+    storage_stat = tracking.parent.stat()
+    release_writer, write_finished = threading.Event(), threading.Event()
+    writer = tool_calls._TOOL_CALL_WRITER
+    write, sync, rmdir = writer._write, writer.sync, os.rmdir
+
+    def gated_write(item: tool_calls._LogItem) -> None:
+        if item.path != log_path:
+            write(item)
+            return
+        if release_writer.wait(SETTLE_TIMEOUT_SECONDS):
+            try:
+                write(item)
+            finally:
+                write_finished.set()
+
+    def gated_sync(item: tool_calls._DrainItem | tool_calls._StopItem) -> tool_calls._Notices:
+        if isinstance(item, tool_calls._DrainItem) and item.close_path == log_path:
+            release_writer.set()
+        return sync(item)
+
+    def gated_rmdir(path: str | bytes | os.PathLike[str] | os.PathLike[bytes], *, dir_fd: int | None = None) -> None:
+        name = os.fsdecode(path)
+        is_tracking = dir_fd is None and Path(name).resolve() == tracking
+        if dir_fd is not None and name == tracking.name:
+            parent = os.fstat(dir_fd)
+            is_tracking = (parent.st_dev, parent.st_ino) == (storage_stat.st_dev, storage_stat.st_ino)
+        if is_tracking and not release_writer.is_set():
+            # Without the drain, let the real write land after rmtree has removed the directory's contents.
+            release_writer.set()
+            assert write_finished.wait(SETTLE_TIMEOUT_SECONDS), "No tool log write after cancellation"
+            assert list(tracking.iterdir()) == [log_path]
+        rmdir(path, dir_fd=dir_fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(writer, "_write", gated_write)
+        patch.setattr(writer, "sync", gated_sync)
+        patch.setattr(os, "rmdir", gated_rmdir)
+        try:
+            await stack.kill()
+        finally:
+            release_writer.set()
+
+    assert write_finished.is_set(), "Kill did not wait for the cancelled tool's log write"
+    assert not log_path.exists(), "The post-snapshot cancellation log survived restore"
 
 
 @pytest.mark.asyncio
