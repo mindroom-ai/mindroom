@@ -933,7 +933,7 @@ class _TeamTurn:
         if paused is None:
             raise pause_without_approval_error(record, entity_label="team")
         return replace(
-            continued_team_pause(attempt.pause_document(), paused, quiet=self.ctx.allow_no_report_response),
+            continued_team_pause(attempt.pause_document(record), paused, quiet=self.ctx.allow_no_report_response),
             runtime_model_name=attempt.runtime_model_name,
             team_member_model_names=tuple(sorted(attempt.members.model_names.items())),
         )

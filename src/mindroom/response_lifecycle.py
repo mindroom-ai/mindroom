@@ -1132,23 +1132,6 @@ def _turn_end_for(ending: TurnEnding, *, run_succeeded: bool) -> TurnOutcome | L
             return TurnOutcome.COMPLETED
 
 
-def _standalone_no_report(
-    text: str,
-    trace: Sequence[ToolTraceEntry],
-    identity: ResponseIdentity,
-    *,
-    run_succeeded: bool,
-) -> bool:
-    """Whether a successful visible automation produced only the no-report token and tools."""
-    return (
-        run_succeeded
-        and identity.silent_schedule is not None
-        and not identity.contact_turn
-        and not identity.response_envelope.origin.silent
-        and is_standalone_no_reply(strip_matching_visible_tool_markers(text, trace))
-    )
-
-
 async def answer_suppression(
     draft: ResponseDraft,
     identity: ResponseIdentity,
@@ -1164,13 +1147,18 @@ async def answer_suppression(
     """
     suppression = Suppression.HOOK if draft.suppress else None
     silent = draft.envelope.origin.silent
-    if suppression is None:
-        trace = draft.tool_trace or ()
-        if (
-            is_silent_schedule_no_report_response(strip_matching_visible_tool_markers(draft.response_text, trace))
-            if silent
-            else _standalone_no_report(draft.response_text, trace, identity, run_succeeded=run_succeeded)
-        ):
+    if suppression is None and (
+        silent
+        or (
+            run_succeeded
+            and identity.silent_schedule is not None
+            and not identity.contact_turn
+            and not identity.response_envelope.origin.silent
+        )
+    ):
+        text = strip_matching_visible_tool_markers(draft.response_text, draft.tool_trace or ())
+        matches = is_silent_schedule_no_report_response if silent else is_standalone_no_reply
+        if matches(text):
             suppression = Suppression.SILENT_NO_REPORT
     if suppression is None and identity.contact_turn:
         suppression = Suppression.CONTACT_TURN

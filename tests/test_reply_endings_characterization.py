@@ -311,6 +311,11 @@ class _Homeserver:
         return [_body(content) for content in self.writes]
 
     @property
+    def pending_bodies(self) -> list[str]:
+        """Return visible bodies written with pending status, in order."""
+        return [_body(content) for content in self.writes if content.get(STREAM_STATUS_KEY) == "pending"]
+
+    @property
     def statuses(self) -> list[str | None]:
         """Return each write's ``io.mindroom.stream_status``, in order."""
         return [content.get(STREAM_STATUS_KEY) for content in self.writes]
@@ -696,12 +701,12 @@ def _queue_worker_warmup() -> None:
     )
 
 
-def _blocks(running: asyncio.Event) -> Await:
-    """Return a model step that sets ``running``, then waits until it is cancelled."""
+def _blocks(running: asyncio.Event, release: asyncio.Event | None = None) -> Await:
+    """Signal ``running``, then wait for ``release`` or cancellation."""
 
     async def block() -> None:
         running.set()
-        await asyncio.Event().wait()
+        await (release if release is not None else asyncio.Event()).wait()
 
     return Await(block)
 
@@ -1281,16 +1286,13 @@ async def test_a_silent_schedule_that_reports_nothing_shows_nothing(
 def _auditable_schedule(request: ResponseRequest, *, visible: bool = False) -> ResponseRequest:
     thread_id = request.response_envelope.target.source_thread_id
     task = {"task_id": "poll", "description": "Check for changes", "trigger_event_id": _SOURCE}
-    scheduled = _silent_schedule(request)
-    if visible:
-        scheduled = replace(
-            scheduled,
-            response_envelope=replace(
-                scheduled.response_envelope,
-                origin=message_origin(sender_id=_REQUESTER, requester_id=_REQUESTER, source_kind=SCHEDULED_SOURCE_KIND),
-            ),
-        )
-    return replace(scheduled, silent_schedule=task | ({"thread_id": thread_id} if thread_id else {}))
+    source_kind = SCHEDULED_SOURCE_KIND if visible else SILENT_SCHEDULE_SOURCE_KIND
+    origin = message_origin(sender_id=_REQUESTER, requester_id=_REQUESTER, source_kind=source_kind)
+    return replace(
+        request,
+        response_envelope=replace(request.response_envelope, origin=origin),
+        silent_schedule=task | ({"thread_id": thread_id} if thread_id else {}),
+    )
 
 
 @pytest.mark.parametrize(
@@ -1442,10 +1444,6 @@ async def test_visible_automation_streams_before_it_knows_whether_it_has_a_repor
     """A blocked visible run owns a stoppable reply; only its terminal result decides whether to keep it."""
     running, release = asyncio.Event(), asyncio.Event()
 
-    async def block() -> None:
-        running.set()
-        await release.wait()
-
     text = "NO_REPORT is a different word." if report else "  no_REpLy  "
     terminal = answer(text)
     turn = await _turn(
@@ -1457,7 +1455,7 @@ async def test_visible_automation_streams_before_it_knows_whether_it_has_a_repor
         scripts={
             "default": [
                 calls(tool_call("calculate", "check", action="multiply", a=6, b=7)),
-                [*terminal[:-2], Await(block), *terminal[-2:]],
+                [*terminal[:-2], _blocks(running, release), *terminal[-2:]],
             ],
         },
     )
@@ -1636,15 +1634,11 @@ async def test_visible_no_report_audits_even_when_the_pending_create_lost_its_ac
     """One no-report audit settles the source whether recovery confirms the placeholder before or after it."""
     running, release = asyncio.Event(), asyncio.Event()
 
-    async def finish_check() -> None:
-        running.set()
-        await release.wait()
-
     turn = await _turn(
         tmp_path,
         monkeypatch,
         streaming=False,
-        scripts={"default": [[Await(finish_check), *answer("NO_REPLY")]]},
+        scripts={"default": [[_blocks(running, release), *answer("NO_REPLY")]]},
     )
     turn.bot.config.defaults.enable_streaming = False
     turn.homeserver.lose_pending_ack = True
@@ -1940,10 +1934,8 @@ async def test_a_direct_visible_team_wake_checks_the_whole_team_for_findings(
         assert turn.homeserver.statuses[0] == "pending"
         assert turn.homeserver.statuses[-1] == "completed"
         final = turn.homeserver.bodies[-1]
-        assert any(
-            status == "pending" and "**Writer**: No" in body.splitlines()
-            for status, body in zip(turn.homeserver.statuses, turn.homeserver.bodies, strict=True)
-        ) is (writer_prefix is not None)
+        writer_shown = any("**Writer**: No" in body.splitlines() for body in turn.homeserver.pending_bodies)
+        assert writer_shown is (writer_prefix is not None)
         if checker_answer == _CHECKER_OUTPUT:
             assert any(_CHECKER_OUTPUT in body for body in turn.homeserver.bodies[:-1])
         if report is None:
@@ -1994,10 +1986,6 @@ async def test_a_visible_check_projects_repeated_delegations_before_showing_the_
     """Repeated runs keep individual findings in order and never turn separate markers into a finding."""
     ready, release = asyncio.Event(), asyncio.Event()
 
-    async def leader_terminal() -> None:
-        ready.set()
-        await release.wait()
-
     writer = [calls(tool_call("echo", "inspect", text="hi"), content=first), answer("Still checking.")]
     turn = await _turn(
         tmp_path,
@@ -2007,7 +1995,7 @@ async def test_a_visible_check_projects_repeated_delegations_before_showing_the_
             "default": [
                 calls(tool_call("delegate_task_to_member", "one", member_id="writer", task="Check once")),
                 calls(tool_call("delegate_task_to_member", "two", member_id="writer", task="Check again")),
-                [Await(leader_terminal), *answer("NO_REPLY")],
+                [_blocks(ready, release), *answer("NO_REPLY")],
             ],
             "writer-model": [*(writer if with_tool else [answer(first)]), answer(report or "no_reply", chunk=80)],
         },
@@ -3023,11 +3011,7 @@ async def test_a_visible_team_approval_restores_the_shown_document_not_its_raw_n
         monkeypatch.setattr("mindroom.teams.envelope.continued_team_pause", freeze)
     await _respond_auto_approved(turn, _auditable_schedule(_plain_request(_target()), visible=True), team=True)
 
-    waiting = [
-        body
-        for status, body in zip(turn.homeserver.statuses, turn.homeserver.bodies, strict=True)
-        if status == "pending"
-    ]
+    waiting = turn.homeserver.pending_bodies
     assert any("Disk full." in body for body in turn.homeserver.bodies[:-1])
     assert all("NO_REPLY" not in body for body in turn.homeserver.bodies)
     final = turn.homeserver.bodies[-1]
@@ -3041,6 +3025,73 @@ async def test_a_visible_team_approval_restores_the_shown_document_not_its_raw_n
         assert any(f"**Writer**: {waiting_writer}" in body for body in waiting)
     checker_index = 3 if second_pause else 2
     assert (f"🔧 `calculate` [{checker_index}]" in final) is show_tool_calls
+    assert (await turn.reply()).state is rl.ReplyState.COMPLETED
+
+
+@pytest.mark.usefixtures("echo_tool")
+@pytest.mark.parametrize(
+    "case",
+    ["marker-only", "marker-only-hidden-tools", "whole-before-approval", "whole-after-tool", "blank-before-tool"],
+)
+async def test_a_visible_team_keeps_only_real_findings_around_tools(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    """Only genuine findings belong in the document, in order, even without a matching text delta."""
+    scripts = _team_scripts(consensus=answer("NO_REPLY"))
+    scripts["checker-model"] = [answer("NO_REPLY")]
+    echo = tool_call("echo", "first", text="sample")
+    marker_only = case.startswith("marker-only")
+    show_tool_calls = case != "marker-only-hidden-tools"
+    if marker_only:
+        scripts["default"][0] = calls(
+            tool_call("delegate_task_to_members", "call-all", task="Check"),
+            content="NO_REPLY",
+        )
+        scripts["writer-model"] = [
+            calls(echo, content="NO_REPLY"),
+            calls(tool_call("echo", "second", text="again"), content="NO_REPLY"),
+            answer("NO_REPLY"),
+        ]
+    elif case == "whole-before-approval":
+        whole = [step for step in calls(echo, content="Disk full.") if not isinstance(step, TextDelta)]
+        scripts["writer-model"] = [whole, answer("NO_REPLY")]
+    else:
+        whole = [TurnCompleted(message=Message(role="assistant", content="Disk full."), stop_reason="end")]
+        prefix = "  No" if case == "whole-after-tool" else "  "
+        scripts["writer-model"] = [calls(echo, content=prefix), whole]
+
+    turn = await _turn(tmp_path, monkeypatch, streaming=True, show_tool_calls=show_tool_calls, scripts=scripts)
+    turn.bot.config.agents["writer"].tools = [_ECHO_TOOL]
+    request = _auditable_schedule(_plain_request(_target()), visible=True)
+    if marker_only or case == "whole-before-approval":
+        await _respond_auto_approved(turn, request, team=True)
+    else:
+        assert await _team_reply(turn, request) == Owned()
+
+    waiting = turn.homeserver.pending_bodies
+    bodies = turn.homeserver.bodies
+    final = bodies[-1]
+    if marker_only:
+        if show_tool_calls:
+            assert any("🔧 `echo` [1] ⏳" in body for body in waiting)
+            assert any("🔧 `echo` [2] ⏳" in body for body in waiting)
+        assert final == "Done."
+        assert not turn.homeserver.audits
+    elif case == "whole-before-approval":
+        writer_tool = "**Writer**:\n\n🔧 `echo` [1]"
+        pending = f"{writer_tool} ⏳\n\nDisk full."
+        assert any(pending in body and body.count("Disk full.") == 1 for body in waiting)
+        mixed = f"{writer_tool}\n\nDisk full.\n\nNO_REPLY"
+        assert mixed in final
+        bodies = [body.replace(mixed, "", 1) for body in bodies]
+    else:
+        writer = "**Writer**: No" if case == "whole-after-tool" else "**Writer**:"
+        assert f"{writer}\n\n🔧 `echo` [1]\n\nDisk full." in final
+    if not marker_only:
+        assert final.count("Disk full.") == 1
+    assert all("NO_REPLY" not in body for body in bodies)
     assert (await turn.reply()).state is rl.ReplyState.COMPLETED
 
 
@@ -3093,10 +3144,7 @@ async def test_visible_automation_chained_approval_keeps_marker_off_matrix(
 
     await _respond_auto_approved(turn, _auditable_schedule(_plain_request(_target()), visible=True))
 
-    assert any(
-        status == "pending" and "[2] ⏳" in body
-        for status, body in zip(turn.homeserver.statuses, turn.homeserver.bodies, strict=True)
-    )
+    assert any("[2] ⏳" in body for body in turn.homeserver.pending_bodies)
     assert all("NO_REPLY" not in body for body in turn.homeserver.bodies)
     assert (await turn.reply()).state is rl.ReplyState.COMPLETED
     assert not turn.homeserver.audits

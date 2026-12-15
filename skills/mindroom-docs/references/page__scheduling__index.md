@@ -97,8 +97,7 @@ Set a positive integer `history_limit` to cap each run to recent messages, and p
 
 Schedules are visible by default.
 Pass `silent=True` to `scheduler(action="create", ...)` (or `action="edit"`) when the trigger and routine no-report results should stay out of the room timeline.
-For a visible wake sent directly to an agent or team, a successful response consisting solely of `NO_REPLY` (any case) leaves a collapsed audit instead of a completed reply, even if the run showed [progress](https://docs.mindroom.chat/streaming/#automation-replies).
-If the wake paused for [tool approval](https://docs.mindroom.chat/tool-approval/), a no-report response instead finishes the approval message in place.
+For visible schedules, see [Automation Replies](https://docs.mindroom.chat/streaming/#automation-replies) for when progress is shown and what happens if the run has nothing to report.
 
 ```python
 scheduler(

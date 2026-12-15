@@ -23,9 +23,7 @@ A silent wake posts no chat message and shows no typing or streaming progress.
 As with [silent scheduled delivery](https://docs.mindroom.chat/scheduling/#silent-delivery), a successful run suppresses its reply if the final response is empty or whitespace-only, or ends with `NO_REPLY` in any case alone on its last non-blank line.
 The run instead leaves a collapsed Matrix audit card readable by room members, except in contact rooms.
 Findings, approval prompts, and explicit tool output (for example, from `matrix_message`) still post normally.
-For a visible reactive or direct trigger (including a callback), the wake stays in the conversation, but a successful response consisting solely of `NO_REPLY` (any case) leaves the same audit instead of a reply.
-If the wake paused for [tool approval](https://docs.mindroom.chat/tool-approval/), a no-report response instead finishes the approval message in place.
-Visible trigger wakes still show [progress](https://docs.mindroom.chat/streaming/#automation-replies) and approval prompts as they run.
+A visible reactive or direct trigger (including a callback) posts its wake in the conversation. See [Automation Replies](https://docs.mindroom.chat/streaming/#automation-replies) for when progress is shown and what happens if the run has nothing to report.
 
 `silent=True` cannot be combined with `new_thread=True`, even when that is the event source's default. Set `target_thread_id="room"` to run on the room timeline, or name a fixed thread. The wake itself does not reopen an existing thread; a visible report or approval can reopen it. A silent GitHub event subscription can use the scoped `watch_pr` exception only when it targets a fixed thread.
 

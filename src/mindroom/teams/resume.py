@@ -34,11 +34,7 @@ from mindroom.hooks.enrichment import render_system_enrichment_block
 from mindroom.llm.provider import ModelRequest, RequestOverrides
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.loop_hooks import HookTurn, leader_loop_hooks
-from mindroom.matrix_content_keys import (
-    is_silent_schedule_no_report_response,
-    is_standalone_no_reply,
-    without_no_report_lines,
-)
+from mindroom.matrix_content_keys import is_silent_schedule_no_report_response, without_no_report_lines
 from mindroom.owner_run_options import resume_owner_run
 from mindroom.response_turn import CompletedApprovalRun, pause_without_approval_error, paused_attempt_from_response
 from mindroom.run_storage import scope_run_storage
@@ -283,20 +279,27 @@ def settle_team_no_report(
 ) -> str | None:
     """Return the bare leader answer for delivery to withhold only when the entire team reports nothing.
 
-    Inspect raw handovers, before team labels and tool markers. A visible wake needs an explicit standalone
-    marker from its leader and successful members. An empty member handover is fine only when its run completed.
+    A visible wake needs an explicit leader marker, successful members, and no projected prose. Raw handovers
+    may include multiple hidden markers from separate approvals, but the document preserves actual mixed answers.
     """
     answer = (record.handover_content or "").strip()
-    matches = is_silent_schedule_no_report_response if quiet else is_standalone_no_reply
-    leader_no_report = (quiet or record.status is RunStatus.completed) and matches(answer)
-    if leader_no_report and all(
-        (quiet or run.status is RunStatus.completed)
-        and (not (text := (run.handover_content or "").strip()) or matches(text))
-        for run in member_runs
-    ):
-        return answer
     if quiet:
+        if is_silent_schedule_no_report_response(answer) and all(
+            is_silent_schedule_no_report_response(run.handover_content or "") for run in member_runs
+        ):
+            return answer
         _strip_no_report_lines(presentation)
+    elif (
+        record.status is RunStatus.completed
+        and answer
+        and not without_no_report_lines(answer).strip()
+        and not presentation.text_without_tool_markers(finished=False)
+        and all(
+            run.status is RunStatus.completed and not without_no_report_lines(run.handover_content or "").strip()
+            for run in member_runs
+        )
+    ):
+        return answer.splitlines()[-1]
     return None
 
 
@@ -580,7 +583,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
         continued = attempt.terminal_record()
         paused = paused_attempt_from_response(continued, toolkit_owners=built.spec.tool_owners())
         if paused is not None:
-            return continued_team_pause(attempt.pause_document(), paused, quiet=quiet)
+            return continued_team_pause(attempt.pause_document(continued, baseline=baseline), paused, quiet=quiet)
         if continued.status is not RunStatus.completed:
             # Paused on a call no approval asks about and no delegation answers, as the agent resume fails on it.
             raise pause_without_approval_error(continued, entity_label="team")

@@ -1208,18 +1208,16 @@ def suppress(
     if stale is not None:
         return stale
     outcome = SpanOutcome.SUPPRESSED if reason == "suppressed" else SpanOutcome.FAILED
-    # A span that runs for its approval, a resume or one approved in place, leaves the reply to that approval.
-    for_approval = span.kind is SpanKind.APPROVAL_RESUME or reply.approval_id is not None
-    if reply.unapplied_stop and not for_approval:
+    if span.kind is SpanKind.APPROVAL_RESUME or reply.approval_id is not None:
+        # The approval owns the reply and its sources, whether resumed or approved in place.
+        return _end_span_only(reply, span, outcome, now_ns)
+    if reply.unapplied_stop:
+        if retire_progress:
+            return stopped(reply, span, None, now_ns=now_ns)
         outcome = SpanOutcome.CANCELLED
     updated = _clear_current(reply, span.span_id)
     effects = _settle_sources(reply, span)
     ended = (_end(span, outcome),)
-    if for_approval:
-        # Its failure settlement writes the reply's end, the FINAL that lets the approval finish.
-        return Transition(outcome=Outcome.APPLIED, reply=_touch(updated, now_ns), spans=ended)
-    if retire_progress and reply.unapplied_stop:
-        return stopped(reply, span, None, now_ns=now_ns)
     if retire_progress or reply.event_id is None or reply.placeholder_only:
         gone = _gone(updated, now_ns)
         # The automation's provisional parent was not a report. Queue both redactions but don't link its event.

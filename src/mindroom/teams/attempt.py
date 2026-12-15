@@ -16,7 +16,7 @@ from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunStatus, TeamRunRecord
-from mindroom.matrix_content_keys import is_no_reply_prefix, is_standalone_no_reply
+from mindroom.matrix_content_keys import is_no_reply_prefix, is_standalone_no_reply, without_no_report_lines
 from mindroom.providers.login_notices import FallbackLoginCapture
 from mindroom.response_turn import TurnPartialSnapshot
 from mindroom.run_storage import TerminalRecord
@@ -87,11 +87,18 @@ class TeamAttempt:
         shown = self.presentation.document(progress=False)
         return shown.text_without_tool_markers(finished=record is not None and record.status is RunStatus.completed)
 
-    def pause_document(self) -> TeamStreamPresentation:
-        """Settle held prose at the durable paragraph break, before the pending calls are added."""
-        for part in self._run_text.values():
-            if isinstance(part, DeferredTeamText) and part.text.strip() and not is_standalone_no_reply(part.text):
-                part.visibility = "decided"
+    def pause_document(
+        self,
+        paused: TeamRunRecord,
+        *,
+        baseline: tuple[AnyRunRecord, ...] = (),
+    ) -> TeamStreamPresentation:
+        """Keep received tool markers in place and settle paused text before adding missing approval markers."""
+        if self.hold_no_reply:
+            self._finish_run(None, paused, baseline)
+            for member in paused.member_responses:
+                slot = self.presentation.resolve_member_id(member.agent_id, member.agent_display_name)
+                self._finish_run(slot, member, baseline)
         self.presentation = self.presentation.document(progress=False)
         return self.presentation
 
@@ -101,7 +108,7 @@ class TeamAttempt:
             return
         self.presentation.normalize_restored_markers()
         for run in (paused, *paused.member_responses):
-            if (text := (run.content or "").strip()) and not is_standalone_no_reply(text):
+            if without_no_report_lines(run.content or "").strip():
                 self._run_text[run.run_id] = False
 
     def _project_delta(self, slot: str | None, run_id: str, delta: TextDelta) -> TextDelta | None:
@@ -122,29 +129,29 @@ class TeamAttempt:
         return delta
 
     def _finish_run(self, slot: str | None, run: AnyRunRecord, baseline: tuple[AnyRunRecord, ...]) -> None:
-        if run.status is RunStatus.paused:
-            return
         state = self._run_text.pop(run.run_id, None)
         failed = run.status is RunStatus.error
         if not failed and (state is True or (not self.hold_no_reply and self.prepared_history is not None)):
             return
         part = state if isinstance(state, DeferredTeamText) else None
-        if part is not None and run.status is RunStatus.completed:
+        if run.status is RunStatus.paused or (part is not None and run.status is RunStatus.completed):
             carried = next((row.content for row in baseline if row.run_id == run.run_id), None)
             handover = run.handover_after(carried)
         else:
             handover = run.new_handover_content
         marker = self.hold_no_reply and state is not False and not failed and is_standalone_no_reply(handover or "")
-        if part is not None and (failed or marker or not handover):
+        if part is not None and (failed or marker or not handover or not part.text.strip()):
             self.presentation.resolve_prefix(slot, part, discard=True)
             part = None
         if not handover or marker:
             return
-        if part is not None and part.text.endswith("\n\n") and handover.startswith(part.text):
-            # A completion-only answer followed the reserved text across a tool.
-            part.visibility = "decided"
-            handover = handover.removeprefix(part.text)
-            part = None
+        if part is not None and part.text.endswith("\n\n"):
+            # joined_texts strips both paragraphs when a completion-only answer follows a tool.
+            prefix = f"{part.text.strip()}\n\n"
+            if handover.startswith(prefix):
+                part.visibility = "decided"
+                handover = handover.removeprefix(prefix)
+                part = None
         part = part or self.presentation.reserve_text(slot)
         part.text, part.visibility = handover, "decided"
 
@@ -156,7 +163,8 @@ class TeamAttempt:
         slot = self.presentation.resolve_member_id(member.member_id, member.member_name) if member is not None else None
         if isinstance(inner, RunFinished):
             self.records.collect(event)
-            self._finish_run(slot, inner.record, baseline)
+            if inner.record.status is not RunStatus.paused:
+                self._finish_run(slot, inner.record, baseline)
             return False
         if isinstance(inner, TextDelta):
             delta = self._project_delta(slot, run_id, inner)

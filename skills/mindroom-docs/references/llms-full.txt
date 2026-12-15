@@ -5629,8 +5629,7 @@ Set a positive integer `history_limit` to cap each run to recent messages, and p
 
 Schedules are visible by default.
 Pass `silent=True` to `scheduler(action="create", ...)` (or `action="edit"`) when the trigger and routine no-report results should stay out of the room timeline.
-For a visible wake sent directly to an agent or team, a successful response consisting solely of `NO_REPLY` (any case) leaves a collapsed audit instead of a completed reply, even if the run showed [progress](https://docs.mindroom.chat/streaming/#automation-replies).
-If the wake paused for [tool approval](https://docs.mindroom.chat/tool-approval/), a no-report response instead finishes the approval message in place.
+For visible schedules, see [Automation Replies](https://docs.mindroom.chat/streaming/#automation-replies) for when progress is shown and what happens if the run has nothing to report.
 
 ```python
 scheduler(
@@ -6138,10 +6137,16 @@ When no requester can be identified and streaming is enabled, MindRoom streams r
 
 ### Automation Replies
 
-[Silent wakes](https://docs.mindroom.chat/scheduling/#silent-delivery) do not stream.
-Visible [scheduled](https://docs.mindroom.chat/scheduling/) or [trigger](https://docs.mindroom.chat/external-triggers/) wakes sent directly to a single agent or team show progress when streaming is enabled, even if the creator is offline or presence is unavailable.
-They show the usual placeholder and Stop control, and when a successful run has only the standalone `NO_REPLY` marker to report, the progress message gives way to the audit without showing that marker.
-A visible wake's no-report audit omits tool details when `show_tool_calls: false`; genuinely silent wakes still include them.
+A visible [scheduled](https://docs.mindroom.chat/scheduling/) or [trigger](https://docs.mindroom.chat/external-triggers/) wake sent as a single, unbatched message directly to one agent or team shows progress when streaming is enabled, even if the creator is offline or presence is unavailable.
+It shows the usual placeholder and Stop control. This rule does not apply to relayed wakes.
+
+When a successful run has only the standalone `NO_REPLY` marker to report (in any case), it never shows the marker.
+Only provisional progress gives way to a collapsed audit.
+A reply that already showed findings keeps them across restarts or [tool approval](https://docs.mindroom.chat/tool-approval/) and finishes in place.
+An approval with no findings also finishes in place.
+
+[Explicitly silent wakes](https://docs.mindroom.chat/scheduling/#silent-delivery) do not stream and use their own no-report rule.
+A visible wake's no-report audit omits tool details when `show_tool_calls: false`; silent wakes still include them.
 
 ## Presence
 
@@ -24747,9 +24752,7 @@ A silent wake posts no chat message and shows no typing or streaming progress.
 As with [silent scheduled delivery](https://docs.mindroom.chat/scheduling/#silent-delivery), a successful run suppresses its reply if the final response is empty or whitespace-only, or ends with `NO_REPLY` in any case alone on its last non-blank line.
 The run instead leaves a collapsed Matrix audit card readable by room members, except in contact rooms.
 Findings, approval prompts, and explicit tool output (for example, from `matrix_message`) still post normally.
-For a visible reactive or direct trigger (including a callback), the wake stays in the conversation, but a successful response consisting solely of `NO_REPLY` (any case) leaves the same audit instead of a reply.
-If the wake paused for [tool approval](https://docs.mindroom.chat/tool-approval/), a no-report response instead finishes the approval message in place.
-Visible trigger wakes still show [progress](https://docs.mindroom.chat/streaming/#automation-replies) and approval prompts as they run.
+A visible reactive or direct trigger (including a callback) posts its wake in the conversation. See [Automation Replies](https://docs.mindroom.chat/streaming/#automation-replies) for when progress is shown and what happens if the run has nothing to report.
 
 `silent=True` cannot be combined with `new_thread=True`, even when that is the event source's default. Set `target_thread_id="room"` to run on the room timeline, or name a fixed thread. The wake itself does not reopen an existing thread; a visible report or approval can reopen it. A silent GitHub event subscription can use the scoped `watch_pr` exception only when it targets a fixed thread.
 
