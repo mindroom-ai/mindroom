@@ -2,28 +2,65 @@
 
 ## Goal
 
-Chat can call the existing personal Connections data API directly, including consent starts, without bringing a portal cookie or sending credentials through Matrix. The standalone portal and protected report handoff keep their browser sessions.
+Chat can call the existing personal Connections data API directly, including consent starts, without bringing a portal cookie or sending credentials through Matrix.
+The standalone portal and protected report handoff keep their browser sessions.
 
 ## Decisions
 
-- Exchange `POST /api/connections/session/token` with `{"openid_token": ...}` for `{token, matrix_user_id, expires_in}` (seconds). `DELETE` at the same route revokes the bearer and returns 204. Reuse the bounded in-memory client session store implementation in a **separate** app-state slot; neither credential is valid in the other's API. Restarts expire these sessions.
-- Require `verify_bound_matrix_openid` for every exchange, even for explicitly configured web origins. Use the existing Connections public-origin, sign-in switch and visible-agent checks. Bind each bearer to the requesting origin and deployment origin. Recheck the current origin policy, local Matrix subject, user header and visible-agent eligibility on every data request. An explicit `Authorization: Bearer` never falls back to a portal cookie or upstream login; a raw JWT in `Authorization` remains supported when trusted upstream auth is configured to read that header. Chat sends `Authorization: Bearer …` and `X-MindRoom-Connections-User` with credentials omitted, and refuses redirects.
-- Web origins use the existing exact Connections allowlist or its hosted-Chat/local defaults. The bundled iOS and Electron `capacitor://localhost` origin uses the existing native sign-in rule: strict audience binding and the Connections off switch. Chat leaves Capacitor 9.2 Android’s `CapConfig` and `Bridge` defaults (`https://localhost`) unchanged; that origin follows the existing HTTP(S) origin policy, so a remote portal requires an explicit allowlist entry. Do not accept `null`, wildcard, or other custom-scheme origins. Cross-origin requests must send their actual Origin. A same-origin read without Origin only works with a bearer issued for that same deployment origin, with no contradictory fetch metadata. Mutations require explicit Origin.
-- Only existing personal data handlers opt into the new identity. Their existing agent/provider, requester, egress, contact and MCP account/selection checks still own authorization. Cookie and upstream mutations retain the same-origin requirement. Connections data preflights use current Connections origin policy without credentials; standalone sign-in and unrelated APIs keep their existing policies.
-- `connections_sign_in_page` keeps the same browser form and backend-owned report return cookie, using Chat’s separate sign-in route on a shared origin so the backend still owns `/connections`. See [Connections portal sign-in](../architecture/security-posture.md#connections-portal-sign-in) for the routes, exact server hint and legacy behavior.
+- Exchange `POST /api/connections/session/token` with `{"openid_token": ...}` for `{token, matrix_user_id, expires_in}` (seconds).
+  `DELETE` at the same route revokes the bearer and returns 204.
+  Reuse the bounded in-memory client session store implementation in a **separate** app-state slot; neither credential is valid in the other's API.
+  Restarts expire these sessions.
+- Require `verify_bound_matrix_openid` for every exchange, even for explicitly configured web origins.
+  Use the existing Connections public-origin, sign-in switch and visible-agent checks.
+  Bind each bearer to the requesting origin and deployment origin.
+  Recheck the current origin policy, local Matrix subject, user header and visible-agent eligibility on every data request.
+  An explicit `Authorization: Bearer` never falls back to a portal cookie or upstream login; a raw JWT in `Authorization` remains supported when trusted upstream auth is configured to read that header.
+  Chat sends `Authorization: Bearer …` and `X-MindRoom-Connections-User` with credentials omitted, and refuses redirects.
+- Web origins use the existing exact Connections allowlist or its hosted-Chat/local defaults.
+  The bundled iOS and Electron `capacitor://localhost` origin uses the existing native sign-in rule: strict audience binding and the Connections off switch.
+  Chat leaves Capacitor 9.2 Android’s `CapConfig` and `Bridge` defaults (`https://localhost`) unchanged; that origin follows the existing HTTP(S) origin policy, so a remote portal requires an explicit allowlist entry.
+  Do not accept `null`, wildcard, or other custom-scheme origins.
+  Cross-origin requests must send their actual Origin.
+  A same-origin read without Origin only works with a bearer issued for that same deployment origin, with no contradictory fetch metadata.
+  Mutations require explicit Origin.
+- Only existing personal data handlers opt into the new identity.
+  Their existing agent/provider, requester, egress, contact and MCP account/selection checks still own authorization.
+  Cookie and upstream mutations retain the same-origin requirement.
+  Connections data preflights use current Connections origin policy without credentials; standalone sign-in and unrelated APIs keep their existing policies.
+- `connections_sign_in_page` keeps the same browser form and backend-owned report return cookie, using Chat’s separate sign-in route on a shared origin so the backend still owns `/connections`.
+  See [Connections portal sign-in](../architecture/security-posture.md#connections-portal-sign-in) for the routes, exact server hint and legacy behavior.
 
 ## Browser return for Chat consent
 
-1. Single-provider, consent-group and Agent Keys starts resolve the target with their existing permission checks. In addition to `provider`, `auth_url`, `completion_origin` and `flow_id`, a bearer start returns a random `completion_secret` to the initiating dialog. Only its digest is retained in the opaque state. Neither the secret nor the bearer travels to the provider or the browser. Standalone starts do not return a secret.
-2. The provider's existing callback recognizes the separate bearer OAuth state kind and consumes it without requiring a browser login. On success it shows a copyable, one-use receipt for up to three minutes, not the provider code. The code remains in server-side opaque state; no grant is exchanged or stored at this step. The hosted Google relay still enforces its own five-minute sealed-code expiry. Provider cancellation or error yields a browser notice with no receipt. There is no opener message, native URL scheme or polling for Chat completion.
-3. The original Chat dialog posts `{provider, flow_id, completion_secret, receipt}` to `POST /api/connections/oauth/complete`. Only a valid Connections bearer for the same Matrix user, client origin and deployment may redeem it, and both flow ID and secret must match. A matching receipt is consumed once. Completion rechecks the current agent/provider or Agent Keys service permissions and uses the existing token exchange, credential target binding and generation checks. It returns `{connected, skipped, missing_capabilities}`; `skipped` entries carry a provider ID and safe reason, including when a group connects only some members. Malformed requests do not echo submitted values.
+1. Single-provider, consent-group and Agent Keys starts resolve the target with their existing permission checks.
+   In addition to `provider`, `auth_url`, `completion_origin` and `flow_id`, a bearer start returns a random `completion_secret` to the initiating dialog.
+   Only its digest is retained in the opaque state.
+   Neither the secret nor the bearer travels to the provider or the browser.
+   Standalone starts do not return a secret.
+2. The provider's existing callback recognizes the separate bearer OAuth state kind and consumes it without requiring a browser login.
+   On success it shows a copyable, one-use receipt for up to three minutes, not the provider code.
+   The code remains in server-side opaque state; no grant is exchanged or stored at this step.
+   The hosted Google relay still enforces its own five-minute sealed-code expiry.
+   Provider cancellation or error yields a browser notice with no receipt.
+   There is no opener message, native URL scheme or polling for Chat completion.
+3. The original Chat dialog posts `{provider, flow_id, completion_secret, receipt}` to `POST /api/connections/oauth/complete`.
+   Only a valid Connections bearer for the same Matrix user, client origin and deployment may redeem it, and both flow ID and secret must match.
+   A matching receipt is consumed once.
+   Completion rechecks the current agent/provider or Agent Keys service permissions and uses the existing token exchange, credential target binding and generation checks.
+   It returns `{connected, skipped, missing_capabilities}`; `skipped` entries carry a provider ID and safe reason, including when a group connects only some members.
+   Malformed requests do not echo submitted values.
 
 Standalone callback and popup behavior, dashboard and conversation links, MCP browser consent and report sign-in keep their existing authority.
 
 ## Rejected alternatives
 
-No shared dashboard/client bearer, Matrix route registration, iframe/cross-site cookie, new persisted session database, or broadening the Android allowlist. No general-purpose authentication bypass.
+No shared dashboard/client bearer, Matrix route registration, iframe/cross-site cookie, new persisted session database, or broadening the Android allowlist.
+No general-purpose authentication bypass.
 
 ## Evidence
 
-The API tests use an isolated binding homeserver and invented data. They cover bearer exchange and scope, a persisted personal mutation, and an OAuth round trip against a separate loopback HTTP provider. Checks include no exchange at browser return, rejection of mismatched authority and flow, receipt expiry/replay, provider denial, stale generation, partial consent and storage in an Agent Keys service's own account. Regression coverage includes standalone sign-in, same-origin mutations, provider callbacks and the report round trip.
+The API tests use an isolated binding homeserver and invented data.
+They cover bearer exchange and scope, a persisted personal mutation, and an OAuth round trip against a separate loopback HTTP provider.
+Checks include no exchange at browser return, rejection of mismatched authority and flow, receipt expiry/replay, provider denial, stale generation, partial consent and storage in an Agent Keys service's own account.
+Regression coverage includes standalone sign-in, same-origin mutations, provider callbacks and the report round trip.

@@ -145,12 +145,12 @@ async def require_connections_api_user(request: Request) -> SignedMatrixUser:
         for value in request.headers.getlist("authorization")
         for credential in parse_http_list(value)
     ):
-        return require_connections_bearer_user(request)
+        return await require_connections_bearer_user(request)
     return await require_connections_user(request)
 
 
-def require_connections_bearer_user(request: Request) -> SignedMatrixUser:
-    """Authenticate a bearer-only data operation without consulting a browser login."""
+async def require_connections_bearer_user(request: Request) -> SignedMatrixUser:
+    """Authenticate a bearer-only operation on the event loop that owns the session store."""
     _, session = _require_bearer(request)
     require_visible_connections_user(request, session.user_id)
     return bind_request_auth_user(

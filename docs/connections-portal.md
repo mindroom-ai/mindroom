@@ -25,6 +25,7 @@ You can also open `/connections/` on a MindRoom server you trust directly in a b
 **Open in Browser** in web Chat starts sign-in in a new window as the Chat account, replacing any other Connections session on success; on iOS, Android, and Electron it only opens the link, without signing the browser in.
 When the portal is opened directly rather than from Chat, or reloaded after the Chat tab that opened it closed, it uses the existing session or a [trusted upstream](deployment/trusted-upstream-auth.md) identity.
 Without either, the portal sends the browser to the first eligible web origin in `MINDROOM_CONNECTIONS_ALLOWED_ORIGINS`, so list the web Chat people use first.
+If the list is unset, the portal shows sign-in instructions instead of redirecting; choose **Open in Browser** in web Chat to sign in.
 On a remote deployment, the portal and protected reports skip Android's `https://localhost` when choosing a default browser destination, and show sign-in directions if no other web origin is listed.
 If you intentionally serve web Chat at `https://localhost` on the default HTTPS port and connect it to a remote backend, open the portal from Chat instead of relying on that redirect.
 Current web Chat only follows a server hint automatically if it exactly matches a configured or saved origin; otherwise select the correct server where offered.

@@ -21,7 +21,7 @@ import uvicorn
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from mindroom.api import main
+from mindroom.api import connections, main
 from mindroom.api.app_state import app_state
 from mindroom.api.client_api import create_client_api_app
 from mindroom.egress_broker.oauth_source import separate_account_provider
@@ -46,8 +46,10 @@ from tests.api.test_report_publishing_api import _publish_static_site
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+    from fastapi import Request
     from httpx import Response
 
+    from mindroom.oauth.providers import OAuthProvider
     from tests.computer_helpers import ComputerPeer
 
 _TOKEN = "/api/connections/session/token"  # noqa: S105
@@ -354,6 +356,8 @@ def test_chat_oauth_return_does_not_override_current_policy_or_provider_result(
             agent = signin["payload"]["agents"]["personal"]
             _serve(signin, {**signin["payload"], "agents": {"personal": {**agent, "tools": ["calculator"]}}})
         assert client.post(_COMPLETE, headers=headers, json=body).status_code == expected
+        if change == "removed-tool":
+            assert client.post(_COMPLETE, headers=headers, json=body).status_code == 404
         if change == "new-generation":
             assert client.get(f"{_DRIVE}/status", headers=headers).json()["connected"] is True
             return
@@ -412,13 +416,12 @@ def test_chat_oauth_completion_exposes_only_safe_detail(
     assert _stored_oauth_credentials(provider, signin["paths"], agent_name="personal") is None
 
 
-@pytest.mark.parametrize("egress", [False, True], ids=["group", "egress"])
+@pytest.mark.parametrize("flow", ["group", "egress", "egress-cancelled"])
 def test_bearer_completes_other_personal_consent_flows(
     signin: dict[str, Any],
     binding_homeserver: ComputerPeer,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    egress: bool,
+    flow: str,
 ) -> None:
     """Publish in the intended scope and report partial group consent without silently connecting a member."""
     group = OAuthConsentGroup("workspace", "Workspace")
@@ -456,6 +459,7 @@ def test_bearer_completes_other_personal_consent_flows(
     )
     client = signin["client"]
     headers = _bearer(client, binding_homeserver)
+    egress = flow != "group"
     if egress:
         created = client.put(
             "/api/connections/egress/agents/personal/services/drive",
@@ -479,16 +483,43 @@ def test_bearer_completes_other_personal_consent_flows(
     assert ("scope.calendar" in query["scope"][0].split()) is (not egress)
     path, params = _callback_for(start)
     completion = _completion(client.get(path, params=params), start)
-    connected = client.post(_COMPLETE, headers=headers, json=completion)
-    assert connected.status_code == 200, connected.text
-    assert connected.json() == {
-        "connected": ["google_drive"],
-        "skipped": [] if egress else [{"provider": "google_calendar", "reason": "access was not granted"}],
-        "missing_capabilities": [],
-    }
+    if flow == "egress-cancelled":
+        asyncio.run(_cancel_oauth_at_reauthorization(monkeypatch, headers, completion))
+    else:
+        connected = client.post(_COMPLETE, headers=headers, json=completion)
+        assert connected.status_code == 200, connected.text
+        assert connected.json() == {
+            "connected": ["google_drive"],
+            "skipped": [] if egress else [{"provider": "google_calendar", "reason": "access was not granted"}],
+            "missing_capabilities": [],
+        }
     target = separate_account_provider(drive, "drive") if egress else drive
     assert _stored_oauth_credentials(target, signin["paths"], agent_name="personal") is not None
     assert _stored_oauth_credentials(drive if egress else calendar, signin["paths"], agent_name="personal") is None
+
+
+async def _cancel_oauth_at_reauthorization(
+    monkeypatch: pytest.MonkeyPatch,
+    headers: dict[str, str],
+    completion: dict[str, str],
+) -> None:
+    resolve = connections.resolve_egress_oauth_start
+
+    async def cancel_at_reauthorization(
+        request: Request,
+        user_id: str,
+        agent: str,
+        service: str,
+    ) -> tuple[OAuthProvider, str | None]:
+        completing.cancel()
+        return await resolve(request, user_id, agent, service)
+
+    monkeypatch.setattr(connections, "resolve_egress_oauth_start", cancel_at_reauthorization)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=PORTAL_ORIGIN) as client:
+        completing = asyncio.create_task(client.post(_COMPLETE, headers=headers, json=completion))
+        with pytest.raises(asyncio.CancelledError):
+            await completing
+        assert (await client.post(_COMPLETE, headers=headers, json=completion)).status_code == 404
 
 
 def test_bearer_scope_excludes_reports_dashboard_and_client_sessions(
@@ -713,19 +744,31 @@ def test_expired_connections_token_does_not_fall_back_to_the_portal_session(
     binding_homeserver: ComputerPeer,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The store rejects an expired bearer even with an independently live cookie."""
-    client = signin["client"]
-    headers = _bearer(client, binding_homeserver)
-    assert sign_in(client, "openid-secret").status_code == 200
-    store = app_state(main.app).connections_sessions
-    assert store is not None
-    now = store.clock()
-    monkeypatch.setattr(store, "clock", lambda: now + 86_400)
-    assert client.get(_ME, headers=headers).status_code == 401
-    selection = client.get(_SELECTION, headers=headers)
-    assert selection.status_code == 401
-    assert selection.headers.get("www-authenticate") == "Bearer"
-    assert client.get(_ME).status_code == 200
+    """Expiry cannot race between completion and data reads or fall back to the live cookie."""
+    with signin["client"] as client:
+        headers = _bearer(client, binding_homeserver)
+        assert sign_in(client, "openid-secret").status_code == 200
+        store = app_state(main.app).connections_sessions
+        assert store is not None
+        now = store.clock()
+
+        def expired_clock() -> float:
+            # If completion runs in a worker, finish an overlapping read on the API loop before it removes the entry.
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                assert client.get(_ME, headers=headers).status_code == 401
+            return now + 86_400
+
+        monkeypatch.setattr(store, "clock", expired_clock)
+        completion = client.post(_COMPLETE, headers=headers, json={})
+        assert completion.status_code == 401
+        assert completion.headers.get("www-authenticate") == "Bearer"
+        assert client.get(_ME, headers=headers).status_code == 401
+        selection = client.get(_SELECTION, headers=headers)
+        assert selection.status_code == 401
+        assert selection.headers.get("www-authenticate") == "Bearer"
+        assert client.get(_ME).status_code == 200
 
 
 @pytest.mark.parametrize("origin", [CHAT_ORIGIN, _NATIVE])

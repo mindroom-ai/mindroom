@@ -35,6 +35,7 @@ from mindroom.api.egress_credentials import (
     egress_services_for_agent,
     resolve_egress_oauth_start,
 )
+from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.contacts.parties import owner_contact_agents
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.egress_broker.env import egress_broker_enabled
@@ -704,6 +705,11 @@ async def complete_oauth(
     response.headers.update(CONNECTIONS_HEADERS)
     if request.query_params:
         raise HTTPException(400, "Query parameters are not accepted", headers=CONNECTIONS_HEADERS)
+    # Once the one-use receipt is consumed, finish reauthorization and storage before unwinding the request.
+    return await run_coroutine_until_complete(_redeem_oauth(request, user.matrix_user_id, body))
+
+
+async def _redeem_oauth(request: Request, matrix_user_id: str, body: _OAuthCompletion) -> oauth.ConnectionsOAuthResult:
     pending, code = consume_connections_oauth_receipt(
         request,
         provider=body.provider,
@@ -711,7 +717,7 @@ async def complete_oauth(
         completion_secret=body.completion_secret,
         receipt=body.receipt,
     )
-    await _reauthorize_oauth_target(request, user.matrix_user_id, body.provider, pending)
+    await _reauthorize_oauth_target(request, matrix_user_id, body.provider, pending)
     return await oauth.complete_connections_oauth(request, body.provider, pending, code)
 
 
