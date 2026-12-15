@@ -12,6 +12,8 @@ from uuid import uuid4
 
 from mindroom.ai_policy import entity_ai_policy_scope
 from mindroom.background_tasks import SupervisedLoop, run_blocking_until_complete
+from mindroom.budgets.monitor import budget_model
+from mindroom.budgets.pricing import is_priced_model
 from mindroom.history.compaction import ConversationChangedError
 from mindroom.history.idle_compaction import (
     compact_idle_scope,
@@ -19,6 +21,7 @@ from mindroom.history.idle_compaction import (
     idle_compaction_window,
     idle_policy_eligible,
     idle_session_blocked,
+    latest_idle_answer,
     resolve_idle_compaction_threshold,
     resolve_idle_prompt_cache_policy,
 )
@@ -34,7 +37,7 @@ from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.providers import registry as provider_registry
 from mindroom.thread_tags import RESOLVED_THREAD_TAG, ThreadTagsError, get_thread_tag_content, parse_thread_tag_record
 from mindroom.tool_system.runtime_context import tool_runtime_context
-from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
+from mindroom.turn_model import ModelScope, resolve_turn_model
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -72,7 +75,6 @@ def _idle_log_context(key: _CandidateKey, candidate: _PendingCandidate, correlat
     fields = {
         "agent_id": key.entity_name,
         "session_id": key.session_id,
-        "requester_id": candidate.requester_id,
         "room_id": candidate.target.room_id,
         "thread_id": candidate.target.resolved_thread_id,
         "correlation_id": correlation_id,
@@ -185,7 +187,7 @@ class IdleCompactionService:
                 if self._pending.get(key) is candidate:
                     del self._pending[key]
 
-    async def _attempt(self, key: _CandidateKey, candidate: _PendingCandidate, correlation_id: str) -> None:  # noqa: C901, PLR0911, PLR0915
+    async def _attempt(self, key: _CandidateKey, candidate: _PendingCandidate, correlation_id: str) -> None:  # noqa: C901, PLR0911, PLR0912, PLR0915
         entity, session_id = key.entity_name, key.session_id
         target, requester_id = candidate.target, candidate.requester_id
         room, thread = target.room_id, target.resolved_thread_id
@@ -200,37 +202,57 @@ class IdleCompactionService:
         ):
             return
         paths = self.runtime_paths
-        turn_model = resolve_turn_model(
-            config,
-            paths,
-            ModelScope(entity, room, thread),
-            TurnBudget(self.budget_monitor, requester_id, log_fallback=False),
-        )
-        model_name = turn_model.model_name
+        requested = resolve_turn_model(config, paths, ModelScope(entity, room, thread), None).model_name
         idle = history.compaction_config.idle
         assert idle is not None
+        private = entity in config.agents and config.agents[entity].private is not None
+        model_name = (
+            budget_model(config, paths, self.budget_monitor, requester_id, requested, log_fallback=False)
+            if private
+            else requested
+        )
         policy = resolve_idle_prompt_cache_policy(config, model_name)
-        if not idle_policy_eligible(policy, idle.idle_seconds):
+        # A shared scope's budgeted fallback could be warm even if its requested route cannot be.
+        budgets = config.budgets
+        if not idle_policy_eligible(policy, idle.idle_seconds) and (
+            private
+            or budgets is None
+            or (self.budget_monitor is None and budgets.monthly_limit_usd != 0)
+            or not is_priced_model(config, requested)
+            or not idle_policy_eligible(
+                resolve_idle_prompt_cache_policy(config, budgets.fallback_model),
+                idle.idle_seconds,
+            )
+        ):
             return
         scope = HistoryScope("team" if entity in config.teams else "agent", entity)
-        identity = bot.tool_runtime_support.build_execution_identity(target=target, user_id=requester_id)
+        storage_execution_identity = (
+            bot.tool_runtime_support.build_execution_identity(target=target, user_id=requester_id) if private else None
+        )
 
         def load_warm_session() -> ScopeSessionContext | None:
             storage_identity = scope_session_storage_identity(
                 scope=scope,
                 config=config,
                 runtime_paths=paths,
-                execution_identity=identity,
+                execution_identity=storage_execution_identity,
             )
             # Don't load history or check the journal without a frame for this exact store and scope.
             if storage_identity is None or not has_fork_frame(warm_frame_key(storage_identity, scope, session_id)):
                 return None
-            return load_scope_session(scope, session_id, paths, config, identity)
+            return load_scope_session(scope, session_id, paths, config, storage_execution_identity)
 
         context = await run_blocking_until_complete(load_warm_session)
         if context is None or (session := context.session) is None or idle_session_blocked(session):
             return
         runs = scope_visible_runs(session)
+        anchor = latest_idle_answer(runs)
+        if anchor is None or (private and anchor[1] != requester_id):
+            return  # Never bind a private store to another user's execution identity.
+        _, owner, _ = anchor
+        if not private:
+            model_name = budget_model(config, paths, self.budget_monitor, owner, requested, log_fallback=False)
+            policy = resolve_idle_prompt_cache_policy(config, model_name)
         now = self.clock()
         window = idle_compaction_window(
             session.updated_at,
@@ -259,15 +281,11 @@ class IdleCompactionService:
             config=config,
             history_settings=history,
             active_model_name=model_name,
-            active_context_window=turn_model.context_window,
+            active_context_window=config.get_model_context_window(model_name),
         )
         threshold = resolve_idle_compaction_threshold(inputs.execution_plan, idle)
         model_config = config.models.get(model_name)
-        if (
-            not runs
-            or threshold is None
-            or fast_below_idle_threshold(runs, model_config=model_config, idle_threshold=threshold)
-        ):
+        if threshold is None or fast_below_idle_threshold(runs, model_config=model_config, idle_threshold=threshold):
             return
         if thread is not None:
             try:
@@ -308,18 +326,23 @@ class IdleCompactionService:
         before_request()
         tool_context = bot.tool_runtime_support.build_turn_context(
             target,
-            user_id=requester_id,
+            user_id=owner,
             active_model_name=model_name,
             turn_id=correlation_id,
         )
         redactions = partial(bot.redacted_history_events_for_room, room)
 
-        with entity_ai_policy_scope(config, entity):
+        owner_context = {"requester_id": owner} if owner is not None else {}
+        with (
+            bound_log_context(**owner_context),
+            bind_llm_request_log_context(**owner_context),
+            entity_ai_policy_scope(config, entity),
+        ):
             model = await provider_registry.abuild_model_provider(
                 config,
                 paths,
                 model_name,
-                execution_identity=identity,
+                execution_identity=tool_context.execution_identity,
                 purpose="chat",
             )
 
@@ -333,13 +356,16 @@ class IdleCompactionService:
                 reloaded = await run_blocking_until_complete(context.storage.load_session, session_id)
                 if reloaded is None or idle_session_blocked(reloaded):
                     return False
-                removed = await remove_history_of_redacted_events(context.storage, reloaded, redactions)
-                visible_runs = scope_visible_runs(reloaded)
-                if not visible_runs or (
-                    removed
-                    and fast_below_idle_threshold(visible_runs, model_config=model_config, idle_threshold=threshold)
-                ):
+                if latest_idle_answer(scope_visible_runs(reloaded)) != anchor:
                     return False
+                if await remove_history_of_redacted_events(context.storage, reloaded, redactions):
+                    visible_runs = scope_visible_runs(reloaded)
+                    if latest_idle_answer(visible_runs) != anchor or fast_below_idle_threshold(
+                        visible_runs,
+                        model_config=model_config,
+                        idle_threshold=threshold,
+                    ):
+                        return False
                 with tool_runtime_context(tool_context):
                     await compact_idle_scope(
                         context=replace(context, session=reloaded),
