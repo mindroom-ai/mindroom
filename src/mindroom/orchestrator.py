@@ -1731,7 +1731,7 @@ class _MultiAgentOrchestrator:
     def _paused_startup_maintenance(self) -> AbstractAsyncContextManager[bool]:
         """Pause startup maintenance across a runtime replacement, then replay it with the bots running after it."""
         return self._startup_maintenance.paused(
-            config_provider=lambda: self.config if self.running else None,
+            config_provider=lambda: self.config if self.running and not self.config_reload.shutting_down else None,
             running_bots=lambda: self._running_bots_for_entities(self.agent_bots),
         )
 
