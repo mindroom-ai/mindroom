@@ -128,7 +128,6 @@ afterEach(() => {
 });
 
 it("opens the real agent search by default in a wide Connections pane", async () => {
-  vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(1100);
   const answer = vi.fn(baseResponse);
   const props = {
     ...workspaceProps(answer),
@@ -152,35 +151,77 @@ it("opens the real agent search by default in a wide Connections pane", async ()
   expect(screen.getByText("No agents match your search.")).toBeVisible();
 });
 
-it("loads the narrow index without agent data and focuses the heading on drill-in and return", async () => {
-  vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(500);
-  const answer = vi.fn((path: string) =>
+it("opens the agent directory immediately and lets a phone choose a section", async () => {
+  resizeWorkspace(500);
+  const answer = (path: string) =>
     path === `${api}/mcp/selection`
       ? json({ enabled: true, agents: {} })
-      : baseResponse(path),
-  );
+      : baseResponse(path);
   const props = {
     ...workspaceProps(answer),
     browserAction: <button type="button">Open in browser</button>,
+    serverPicker: (
+      <select aria-label="Server" defaultValue="gateway">
+        <option value="gateway">Gateway</option>
+        <option value="other">Other gateway</option>
+      </select>
+    ),
   };
   render(<RoutedWorkspace props={props} />);
-  await rail().findByRole("button", { name: /External apps/ });
 
-  expect(screen.getByRole("heading", { name: "Connections" })).toBeVisible();
+  const pane = screen.getByRole("region", { name: "Connections" });
+  const search = await within(pane).findByRole("searchbox", {
+    name: /Search agents/,
+  });
+  expect(search).toBeVisible();
+  expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
+  expect(screen.getByRole("heading", { name: "Agents & tools" })).toBeVisible();
   expect(screen.getByRole("button", { name: "Open in browser" })).toBeVisible();
-  expect(screen.queryByRole("searchbox")).not.toBeInTheDocument();
-  expect(answer.mock.calls.some(([path]) => path === api)).toBe(false);
-  fireEvent.click(rail().getByRole("button", { name: /Agents & tools/ }));
-  await screen.findByRole("button", { name: "Expand Reader agent" });
+  const server = screen.getByRole("combobox", { name: "Server" });
+  expect(
+    within(server).getByRole("option", { name: "Other gateway" }),
+  ).toBeEnabled();
+
+  const picker = screen.getByRole("combobox", { name: "Connections sections" });
+  expect(picker).toHaveDisplayValue("Agents & tools");
+  expect(
+    within(picker).getByRole("option", { name: "External apps" }),
+  ).toBeEnabled();
+  picker.focus();
+  fireEvent.change(picker, { target: { value: "apps" } });
+  expect(screen.getByRole("heading", { name: "External apps" })).toHaveFocus();
+  expect(picker).toHaveDisplayValue("External apps");
+  const back = screen.getByRole("button", { name: "Back to Connections" });
+  fireEvent.click(back);
   expect(screen.getByRole("heading", { name: "Agents & tools" })).toHaveFocus();
-  expect(screen.queryByRole("navigation")).not.toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "Back to Connections" }));
-  expect(screen.getByRole("heading", { name: "Connections" })).toHaveFocus();
-  expect(screen.queryByRole("searchbox")).not.toBeInTheDocument();
+  expect(await within(pane).findByRole("searchbox")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Back to chat" }));
+  expect(props.onBack).toHaveBeenCalledOnce();
+});
+
+it("keeps an unavailable phone deep link readable and lets the user leave it", async () => {
+  resizeWorkspace(500);
+  render(
+    <RoutedWorkspace
+      props={{ ...workspaceProps(baseResponse), view: "keys" }}
+    />,
+  );
+
+  expect(screen.getByRole("alert")).toHaveTextContent(
+    "This section is not available for your account on this server.",
+  );
+  const picker = screen.getByRole("combobox", { name: "Connections sections" });
+  expect(picker).toHaveDisplayValue("Agent Keys");
+  fireEvent.change(picker, { target: { value: "agents" } });
+  expect(screen.getByRole("heading", { name: "Agents & tools" })).toHaveFocus();
+  expect(
+    within(picker).queryByRole("option", { name: "Agent Keys" }),
+  ).not.toBeInTheDocument();
+  expect(await screen.findByRole("searchbox")).toBeVisible();
 });
 
 it("keeps the agent linked from Contacts in view until its scope is cleared", async () => {
-  const resize = observeWorkspaceWidth(1100);
+  resizeWorkspace(1100);
   const you = {
     kind: "agent" as const,
     id: "reader",
@@ -258,9 +299,9 @@ it("keeps the agent linked from Contacts in view until its scope is cleared", as
   ).toBeVisible();
   expect(screen.getByRole("heading", { name: "Agents & tools" })).toHaveFocus();
   expect(pane.scrollTop).toBe(480);
-  resize(500);
+  resizeWorkspace(500);
   expect(pane.scrollTop).toBe(480);
-  resize(1100);
+  resizeWorkspace(1100);
   expect(pane.scrollTop).toBe(480);
 
   fireEvent.click(rail().getByRole("button", { name: "Agents & tools" }));
@@ -271,7 +312,6 @@ it("keeps the agent linked from Contacts in view until its scope is cleared", as
 });
 
 it("discovers external app access, saves the tool selection and revokes a client at the selected server", async () => {
-  vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(1100);
   let selected = {};
   let clients = [
     {
@@ -414,7 +454,6 @@ it("keeps two account challenges independent and hands a trusted browser link to
 });
 
 it("opens the matching Agent Keys editor panel from the agent's scoped detail", async () => {
-  vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(1100);
   const props = workspaceProps((path) =>
     path === `${api}/egress`
       ? json({ agents: [keyAgent()] })
@@ -442,29 +481,14 @@ it("opens the matching Agent Keys editor panel from the agent's scoped detail", 
   expect(screen.getByRole("heading", { name: "Agent Keys" })).toHaveFocus();
 });
 
-function observeWorkspaceWidth(initial: number) {
-  const width = vi
-    .spyOn(HTMLElement.prototype, "clientWidth", "get")
-    .mockReturnValue(initial);
-  let measure!: () => void;
-  vi.stubGlobal(
-    "ResizeObserver",
-    class {
-      constructor(callback: () => void) {
-        measure = callback;
-      }
-      observe() {}
-      disconnect() {}
-    },
-  );
-  return (pixels: number) => {
-    width.mockReturnValue(pixels);
-    act(measure);
-  };
+// jsdom delivers viewport events but does not evaluate container queries.
+function resizeWorkspace(pixels: number) {
+  vi.stubGlobal("innerWidth", pixels);
+  act(() => window.dispatchEvent(new Event("resize")));
 }
 
 it("keeps one scoped browser action on a directly opened detail across resizes", async () => {
-  const resize = observeWorkspaceWidth(500);
+  resizeWorkspace(500);
   const props = workspaceProps((path) =>
     path === `${api}/egress`
       ? json({ agents: [keyAgent()] })
@@ -495,14 +519,14 @@ it("keeps one scoped browser action on a directly opened detail across resizes",
     );
   };
   expectScopedAction();
-  resize(1100);
+  resizeWorkspace(1100);
   expectScopedAction();
-  resize(500);
+  resizeWorkspace(500);
   expectScopedAction();
 });
 
 it("completes the original grouped consent after resizing the default Agents pane", async () => {
-  const resize = observeWorkspaceWidth(1100);
+  resizeWorkspace(1100);
   const providers = ["notes", "files"];
   const services = providers.map((provider): ConnectionService => ({
     provider,
@@ -592,17 +616,13 @@ it("completes the original grouped consent after resizing the default Agents pan
   const browser = dialog.getByRole("link", { name: "Continue in browser" });
   expect(browser).toHaveAttribute("href", "https://auth.example.test/consent");
   fireEvent.click(browser);
-  resize(500);
-  expect(screen.queryByRole("textbox", { name: "Return code" })).toBe(input);
-  expect(
-    screen.getByRole("heading", { level: 1, hidden: true }),
-  ).toHaveTextContent("Agents & tools");
-  resize(1100);
-  expect(screen.getByRole("textbox", { name: "Return code" })).toBe(input);
-  expect(
-    screen.getByRole("heading", { level: 1, hidden: true }),
-  ).toHaveTextContent("Connections");
   fireEvent.change(input, { target: { value: "sample-return" } });
+  input.focus();
+  resizeWorkspace(500);
+  expect(input).toHaveFocus();
+  resizeWorkspace(1100);
+  expect(screen.getByRole("textbox", { name: "Return code" })).toBe(input);
+  expect(input).toHaveValue("sample-return");
   fireEvent.click(dialog.getByRole("button", { name: "Submit code" }));
   expect(await dialog.findByText("files: Access not granted")).toBeVisible();
   fireEvent.click(dialog.getByRole("button", { name: "Done" }));
@@ -610,11 +630,6 @@ it("completes the original grouped consent after resizing the default Agents pan
     await screen.findByRole("button", { name: "Disconnect for notes" }),
   ).toBeVisible();
   expect(screen.getByRole("button", { name: "Connect files" })).toBeVisible();
-
-  resize(500);
-  fireEvent.click(screen.getByRole("button", { name: "Back to Connections" }));
-  expect(screen.getByRole("heading", { name: "Connections" })).toHaveFocus();
-  expect(screen.queryByRole("searchbox")).not.toBeInTheDocument();
 });
 
 it.each([

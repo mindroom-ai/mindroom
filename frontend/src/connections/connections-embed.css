@@ -8,6 +8,11 @@
 @source "../components/ui/{alert,badge,button,card,checkbox,dialog,dropdown-menu,input,label,popover,select,textarea,toggle-group}.tsx";
 @source "../components/shared/AvatarImage.tsx";
 @custom-variant dark (&:where([data-theme="dark"] *, .dark *));
+@custom-variant connections-wide {
+  @container connections-workspace (min-width: 62rem) {
+    @slot;
+  }
+}
 
 @theme inline {
   --color-background: var(--embed-background);
