@@ -402,7 +402,8 @@ _SIGNATURES = {
     "PluginLifecycle": "(plugin_name, process_state)",
     "ProviderCall": (
         "(*, provider_attempt_id, provider, started_at, duration_ms, outcome, model_name, model_id, run_id, "
-        "parent_run_id, workflow_run_id, tokens, time_to_first_token_ms, cost_usd, cost_unknown, node_name, request_tokens)"
+        "parent_run_id, workflow_run_id, tokens, time_to_first_token_ms, cost_usd, cost_unknown, node_name, request_tokens, "
+        "codex_usage_scope)"
     ),
     "PublicFetchError": "(message, *, code, status_code)",
     "PublicFetchResult": "(url, content_type, content)",
@@ -931,7 +932,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 70), "0a8425475d6d5d3fc3870a5bbcc796e581104da18346dfa0c84ff73da06558e7")
+_PINNED_VERSION = ((1, 71), "cf9d9a436dd88804ec9353132bc62ebc17f5679a3cc997751cfefb5088657bfc")
 
 
 def _is_enum(obj: object) -> bool:
@@ -1001,6 +1002,27 @@ def test_provider_call_from_dict_keeps_strict_request_token_validation() -> None
     assert best_effort is not None
     assert best_effort.tokens == tokens
     assert best_effort.request_tokens == ()
+
+
+def test_provider_call_keeps_optional_opaque_codex_attribution() -> None:
+    """Plugins can omit attribution; a retained attempt preserves an opaque key without showing it in repr."""
+    payload = {
+        "provider_attempt_id": "one",
+        "provider": "OpenAI Codex",
+        "started_at": 1.5,
+        "duration_ms": 10.0,
+        "outcome": "completed",
+    }
+    legacy = plugin_api.ProviderCall.from_dict(payload)
+    assert legacy is not None
+    assert legacy.codex_usage_scope is None
+    assert "codex_usage_scope" not in legacy.to_dict()
+
+    opaque = "e865bda52861c31e"
+    retained = plugin_api.ProviderCall.from_dict(payload | {"codex_usage_scope": opaque})
+    assert retained is not None
+    assert retained.to_dict()["codex_usage_scope"] == opaque
+    assert opaque not in repr(retained)
 
 
 def test_report_tool_progress_only_forwards_to_an_active_reporter() -> None:

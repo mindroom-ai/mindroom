@@ -62,8 +62,7 @@ from mindroom.background_tasks import (
     run_coroutine_until_complete,
     wait_for_future_until_complete,
 )
-from mindroom.budgets.monitor import is_priced_model
-from mindroom.budgets.pricing import model_prices
+from mindroom.budgets.pricing import is_priced_model, model_prices
 from mindroom.budgets.run_budget import (
     DEFAULT_CHILD_BUDGET_FRACTION,
     RunCostBudget,

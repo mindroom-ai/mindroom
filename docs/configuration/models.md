@@ -218,7 +218,8 @@ Setting both `api_key` and `extra_kwargs.api_key` is a validation error, and a b
 A model key written as `${NAME}`, such as `api_key: ${OPENROUTER_TEAM_API_KEY}`, is read from that environment variable (or `NAME_FILE`), so two models of one provider can use different accounts while the keys stay out of `config.yaml`; the whole value must be the reference.
 When the variable is unset and that key is the one the model uses, `mindroom config validate` and `mindroom doctor` name it and replies fail with an error naming it; a key saved in the dashboard that overrides it prevents both.
 A model that authenticates another way (`auth_token` for `anthropic`, `azure_ad_token` or `azure_ad_token_provider` for `azure`, or Vertex AI for `google` and `gemini`) never receives the shared key.
-`codex`, `kimi`, `claude_code`, `bedrock_claude`, `vertexai_claude`, and `synthetic` models authenticate without an API key and ignore a configured one.
+Unnamed `codex` models and `kimi`, `claude_code`, `bedrock_claude`, `vertexai_claude`, and `synthetic` models authenticate without an API key and ignore a configured one.
+[Named Codex connections](#separate-work-and-personal-codex-sign-ins) reject a configured API key.
 
 Shared API keys are read from these variables:
 
@@ -400,6 +401,42 @@ Codex clients also offer Ultra for Sol, Astra, and Terra, but Ultra's Codex-mana
 The provider supports text and image input with text output; transcription, text-to-speech, and realtime speech are not supported.
 The adapter depends on the Codex CLI login format and backend, so a Codex CLI update can require a MindRoom update; use `provider: openai` for the public API contract and API billing.
 
+### Separate work and personal Codex sign-ins
+
+With `auth_scope: user`, set `extra_kwargs.connection` to a stable name of 1–32 lowercase letters, digits, or hyphens, starting with a letter or digit; `default` and `shared` are reserved.
+Omitting it uses your existing unnamed sign-in; named connections use only OpenAI's official Codex endpoint, without a custom home, host, or API key.
+Models with the same connection name share a sign-in for each person, even when their upstream IDs differ.
+
+```yaml
+models:
+  default:
+    provider: codex
+    id: gpt-6.2-sol
+    display_name: Sol (Work)
+    extra_kwargs: {auth_scope: user, connection: work}
+    fallbacks: [approved_api]
+  personal_sol:
+    provider: codex
+    id: gpt-6.2-sol
+    display_name: Sol (Personal)
+    extra_kwargs: {auth_scope: user, connection: personal}
+  approved_api:
+    provider: openai
+    id: gpt-6.2-sol
+```
+
+Connect both accounts in [Connections](../connections-portal.md#model-accounts), then select the work or personal model through your usual agent, room, or thread model setting.
+The work model can use `approved_api` only when configured as shown and allowed by [AI policy](../ai-policy.md) and [budgets](../budgets.md); that sends the conversation to the API and can incur charges.
+The personal model has no fallback in this example.
+Automatic fallback can use aliases on the selected named Codex connection, but cannot switch Codex connections or enter a named connection from an API model, even through another fallback model.
+A dedicated [compaction model](history.md#agent-compaction-settings) also will not reuse the active turn's Codex connection if it belongs to a different slot.
+[Idle compaction](history.md#idle-compaction) skips a scope with an explicit summary model on a different Codex connection, even if the active provider could run a warm summary.
+For a named Codex summary model, list any approved API fallback in its fallback chain rather than relying on the active turn's model.
+`budgets.fallback_model` cannot target a named connection.
+When a named connection has a priced model, including a price inherited from an alias with the same provider and upstream model ID, keep the budget fallback and its chain off Codex.
+Unpriced connections do not trigger budget substitution or require any changes to your existing budget fallback.
+Connection names select sign-ins, not data boundaries: configure only destinations authorized to receive that conversation.
+
 ## Kimi Models with Kimi Code Login
 
 Use `provider: kimi` to call Kimi models through an authenticated local Kimi Code CLI session (Kimi Code subscription) instead of the billed Moonshot API.
@@ -440,6 +477,8 @@ Managed settings an administrator installed for Claude Code on the machine, such
 Use it for a personal deployment that runs as the subscriber: every reply the agent gives, to anyone who may talk to it, counts toward that one subscription's limits.
 No reply is billed to an API key, but that does not mean no extra charge: Claude Code follows your Claude account's extra-usage setting.
 With extra usage turned on, replies continue past the plan's included usage and Anthropic charges the account for them; turn it off in your Claude account's usage settings if you want a hard limit.
+
+To allow billed Anthropic API use instead when the subscription is unavailable, list an explicitly approved `provider: anthropic` model in `fallbacks`; the Claude Code sign-in never uses that API key itself.
 
 Set it up as the user that runs MindRoom:
 
@@ -703,7 +742,7 @@ A null, empty, or whitespace-only `base_url`, `project_id`, `region`, `location`
 | `groq` | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_headers`, `extra_query`, `frequency_penalty`, `logit_bias`, `logprobs`, `max_tokens`, `presence_penalty`, `request_params`, `seed`, `stop`, `temperature`, `timeout`, `top_logprobs`, `top_p`, `user` |
 | `cerebras` | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_body`, `extra_headers`, `extra_query`, `max_completion_tokens`, `parallel_tool_calls`, `repetition_penalty`, `request_params`, `strict_output`, `temperature`, `timeout`, `top_k`, `top_p` |
 | `openai` or `openrouter` with Responses | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_body`, `extra_headers`, `extra_query`, `include`, `max_output_tokens`, `max_tool_calls`, `metadata`, `organization`, `parallel_tool_calls`, `prompt_cache_options`, `prompt_cache_retention`, `reasoning`, `reasoning_effort`, `reasoning_summary`, `request_params`, `service_tier`, `store`, `strict_output`, `temperature`, `timeout`, `top_p`, `truncation`, `user`, `verbosity` |
-| `codex` | The Responses keys without `max_output_tokens` and `temperature`, which the Codex endpoint rejects, plus `auth_scope`, `codex_home`, `default_instructions`, `prompt_cache_key`, and `session_id` |
+| `codex` | The Responses keys without `max_output_tokens` and `temperature`, which the Codex endpoint rejects, plus `auth_scope`, `codex_home`, `connection`, `default_instructions`, `prompt_cache_key`, and `session_id` |
 | `anthropic` | `api_key`, `auth_token`, `base_url`, `betas`, `cache_system_prompt`, `client_params`, `context_management`, `default_headers`, `extended_cache_time`, `max_tokens`, `output_config`, `request_params`, `stop_sequences`, `temperature`, `thinking`, `timeout`, `top_k`, `top_p` |
 | `claude_code` | `api_key`, `cli_path`, `effort` |
 | `github_copilot` | `api_key`, `cli_path`, `reasoning_effort` |
@@ -778,6 +817,7 @@ agents:
 An agent's own `cheap_model` takes precedence over `defaults.cheap_model`.
 Inherited cold-cache switching skips agents without a compatible cheap model; enabling it on an agent explicitly requires one.
 The cheap model must differ from the agent's model, and `context_window` must be set on both models or neither; when set, the cheap model's window must be at least as large.
+Unlike a temporary fallback to an explicitly configured API model, a cold-cache switch persists a new thread default and cannot enter or leave a named Codex connection or switch between named connections.
 
 | `cold_cache` field | Type | Default | Description |
 |-------|------|---------|-------------|

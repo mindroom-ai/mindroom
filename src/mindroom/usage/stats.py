@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import asdict, dataclass, replace
 from dataclasses import field as dataclass_field
 from datetime import UTC, datetime
@@ -34,6 +35,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+    from mindroom.usage.evidence import ModelKey
     from mindroom.usage.storage import UsageKind
 
 __all__ = [
@@ -231,6 +233,9 @@ class UsageDailyBreakdownRow:
     totals: TokenCounts
     run_count: int
     model_breakdown: tuple[UsageModelBreakdownRow, ...]
+
+    # Internal admin attribution only. Neither requester/slot keys nor this omission signal go on the wire.
+    personal_codex_keys: frozenset[ModelKey] = dataclass_field(default_factory=frozenset, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, object]:
         """Return the public daily breakdown row."""
@@ -816,10 +821,12 @@ def collect_admin_daily_usage_with_entities(
 
     The overall daily rows equal ``collect_admin_usage(include_daily=True, since=since).daily_breakdown``,
     and per-entity daily rows partition the same admitted runs by admin entity ID.
+    Overall rows also carry internal evidence of ambiguous Codex ownership for account attribution.
     """
     prices = model_prices(config)
     daily_usage = _DailyUsageAccumulator(prices)
     entity_days: dict[str, _DailyUsageAccumulator] = {}
+    personal_codex_keys: defaultdict[str, set[ModelKey]] = defaultdict(set)
     for row, entries in _dated_admin_rows(config, runtime_paths, since, set(), set()):
         entity_id = _admin_entity_id(row)
         assert entity_id is not None
@@ -827,8 +834,19 @@ def collect_admin_daily_usage_with_entities(
         for entry in entries:
             daily_usage.add_run(entry, source_path=row.source.path_label)
             entity_daily.add_run(entry, source_path=row.source.path_label)
+            _, evidence = entry
+            for attempt in evidence.attempts:
+                if attempt.call.codex_usage_scope is None:
+                    continue
+                for piece in attempt.pieces:
+                    timestamp = piece.created_at if piece.created_at is not None else evidence.run_created_at
+                    if timestamp is not None:
+                        personal_codex_keys[_day(timestamp)].add(piece.model)
     return (
-        daily_usage.rows(),
+        tuple(
+            replace(day, personal_codex_keys=frozenset(personal_codex_keys.get(day.date, ())))
+            for day in daily_usage.rows()
+        ),
         {entity_id: rows for entity_id, days in sorted(entity_days.items()) if (rows := days.rows())},
     )
 

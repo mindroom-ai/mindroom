@@ -36,6 +36,7 @@ __all__ = [
     "CODEX_BASE_URL",
     "CODEX_CLIENT_ID",
     "SHARED_CODEX_COOLDOWN_SCOPE",
+    "USER_CODEX_CONNECTIONS_DIR",
     "BorrowedCodexLogin",
     "CodexAuthError",
     "CodexLoginStatus",
@@ -60,6 +61,7 @@ __all__ = [
     "shared_login_required_error",
     "user_codex_cooldown_scope",
     "user_codex_home",
+    "user_codex_usage_scope",
     "uses_dashboard_shared_codex",
     "uses_official_codex_endpoint",
     "without_codex_auth_headers",
@@ -102,14 +104,24 @@ def _user_codex_scope_key(user_id: str) -> str:
     return hashlib.sha256(user_id.strip().encode()).hexdigest()[:32]
 
 
-def user_codex_cooldown_scope(user_id: str | None) -> str:
+def user_codex_usage_scope(user_id: str, connection: str | None) -> str:
+    """Build an opaque attempt-ledger key for a canonical human and their Codex slot."""
+    return _user_codex_scope_key(f"codex-usage\0{user_id}\0{connection or ''}")
+
+
+def user_codex_cooldown_scope(user_id: str | None, connection: str | None = None) -> str:
     """Return the provider cooldown suffix for a personal or anonymous requester."""
-    return f":user:{_user_codex_scope_key(user_id) if user_id is not None else 'anonymous'}"
+    user = _user_codex_scope_key(user_id) if user_id is not None else "anonymous"
+    return f":user:{user}" if connection is None else f":user:{user}:connection:{connection}"
 
 
-def user_codex_home(storage_root: Path, user_id: str) -> Path:
+USER_CODEX_CONNECTIONS_DIR = "connections"
+
+
+def user_codex_home(storage_root: Path, user_id: str, connection: str | None = None) -> Path:
     """Locate the user's Codex login in primary-only storage."""
-    return storage_root / _MANAGED_CODEX_DIR / _user_codex_scope_key(user_id)
+    home = storage_root / _MANAGED_CODEX_DIR / _user_codex_scope_key(user_id)
+    return home if connection is None else home / USER_CODEX_CONNECTIONS_DIR / connection
 
 
 def shared_codex_home(storage_root: Path) -> Path:

@@ -102,6 +102,18 @@ In **Connections → Model accounts**, select **Connect Codex**, copy the one-ti
 If OpenAI asks you to enable device-code authorization in your ChatGPT security settings, enable it and try again.
 Leave Connections open until it shows **Connected**; future replies use your Codex login when they select a listed model.
 **Reconnect** keeps your existing sign-in until a new one succeeds, and **Disconnect** removes it from MindRoom.
+If your operator configured [named Codex connections](https://docs.mindroom.chat/configuration/models/#separate-work-and-personal-codex-sign-ins), sign in to each row with the intended ChatGPT account, then choose one of that row's listed models when you want to use it.
+**Cancel**, **Reconnect**, and **Disconnect** affect only that row; if a model is removed, you can still disconnect its saved sign-in.
+Select **Show usage** to load usage for all configured rows. It does not load automatically on a visit or sign-in.
+Each configured row then shows reported tokens for that connection over the last seven days, from currently configured agents and other visible sessions.
+Removing an agent can lower this total even if its sessions are still on disk.
+If any usage snapshots could not be read, the row warns that the displayed total may be incomplete.
+Unreadable snapshots do not necessarily mean tokens are missing from that total.
+This is not an estimate of your subscription allowance; older untracked requests and API fallbacks are not included.
+The row also shows the last reported allowance usage for the current sign-in, but only for windows whose Codex-reported reset time is still in the future.
+The last reported time refers to the allowance reading as a whole, not the reset of any individual window.
+Connections never contacts Codex to refresh those limits. After completing or canceling sign-in or disconnecting, select **Show usage** again.
+
 If your login is missing or no longer works, eligible replies use the configured fallback and MindRoom posts a one-time notice; without a fallback, sign in and retry the reply.
 Background system tasks without a requester identity, such as routing and thread summaries, use the configured fallback model instead of a personal Codex sign-in.
 Enabling or rotating `MINDROOM_CREDENTIALS_ENCRYPTION_KEY` requires users with previously saved personal Codex logins to reconnect.

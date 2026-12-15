@@ -632,6 +632,24 @@ async def test_lower_spend_applies_even_while_some_stores_are_unread(
     await monitor.stop()
 
 
+def test_unpriced_named_connection_does_not_take_an_unrelated_budget_fallback(tmp_path: Path) -> None:
+    config = Config(
+        models=_config().models
+        | {
+            "shared": ModelConfig(provider="codex", id="same-upstream"),
+            "work": ModelConfig(
+                provider="codex",
+                id="same-upstream",
+                extra_kwargs={"auth_scope": "user", "connection": "work"},
+            ),
+        },
+        budgets={"monthly_limit_usd": 0, "fallback_model": "shared"},
+    )
+    paths = _paths(tmp_path)
+    assert budget_model(config, paths, None, ALICE, "astra") == "shared"
+    assert budget_model(config, paths, None, ALICE, "work") == "work"
+
+
 @pytest.mark.parametrize(("priced", "unpriced"), [("google", "gemini"), ("codex", "openai_codex")])
 def test_provider_aliases_of_a_priced_model_are_swapped_too(tmp_path: Path, priced: str, unpriced: str) -> None:
     config = _config(monthly_limit_usd=0)

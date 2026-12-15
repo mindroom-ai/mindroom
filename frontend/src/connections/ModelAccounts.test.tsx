@@ -68,6 +68,7 @@ beforeEach(() => {
   read = () => json({ accounts: account ? [account] : [] });
   vi.mocked(fetch).mockImplementation(async (url, options) => {
     if (options?.method === "GET" && url === path) return read();
+    if (url === `${path}/codex/usage`) return new Response("[]");
     expect(options).toMatchObject({ method: "POST", body: "{}" });
     switch (url) {
       case `${path}/codex/connect`: {
@@ -222,7 +223,11 @@ it("disconnects a connected account only after confirmation", async () => {
   await act(async () =>
     fireEvent.click(dialog().getByRole("button", { name: "Cancel" })),
   );
-  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(
+    vi
+      .mocked(fetch)
+      .mock.calls.filter(([, options]) => options?.method === "POST"),
+  ).toHaveLength(0);
   await click("Disconnect");
   await act(async () =>
     fireEvent.click(dialog().getByRole("button", { name: "Disconnect" })),
@@ -474,4 +479,238 @@ it("uses an administrator-specific 403 message and keeps status retry available"
     "Administrator access required.",
   );
   expect(button("Retry status")).toBeEnabled();
+});
+
+it("keeps named rows, sign-ins and usage independent", async () => {
+  const reportedAt = "2026-12-14T16:29:47Z";
+  const resetsAt = "2026-12-14T19:41:52Z";
+  vi.setSystemTime(new Date(reportedAt));
+  const time = new Intl.DateTimeFormat(undefined, {
+    dateStyle: "medium",
+    timeStyle: "short",
+  });
+  const rows: Record<string, ModelAccount> = Object.fromEntries(
+    ["work", "personal"].map((connection) => [
+      connection,
+      {
+        ...disconnected,
+        connection,
+        display_name: `Codex (ChatGPT) · ${connection}`,
+        models: [`Sol (${connection})`],
+      },
+    ]),
+  );
+  const delayedRead: { pause: boolean; release?: () => void } = {
+    pause: false,
+  };
+  vi.mocked(fetch).mockImplementation(async (url) => {
+    if (url === path) {
+      const snapshot = json({ accounts: Object.values(rows) });
+      if (!delayedRead.pause) return snapshot;
+      delayedRead.pause = false;
+      return new Promise((resolve) => {
+        delayedRead.release = () => resolve(snapshot);
+      });
+    }
+    if (url === `${path}/codex/usage`)
+      return new Response(
+        JSON.stringify([
+          {
+            connection: "work",
+            reported_tokens_7d: 1234,
+            incomplete: true,
+            windows: [],
+            limits_observed_at: null,
+          },
+          {
+            connection: "personal",
+            reported_tokens_7d: null,
+            incomplete: true,
+            windows: [
+              {
+                id: "primary",
+                label: "5-hour window",
+                used_percent: 25.5,
+                resets_at: resetsAt,
+              },
+            ],
+            limits_observed_at: reportedAt,
+          },
+        ]),
+      );
+    const match = String(url).match(
+      /\/codex\/(work|personal)\/(connect|cancel)$/,
+    );
+    if (!match) throw new Error(`Unexpected request: ${url}`);
+    const [, slot, action] = match;
+    const challenge =
+      action === "connect" ? { ...pending(), user_code: `${slot}-code` } : null;
+    rows[slot] = { ...rows[slot], challenge };
+    return challenge ? json(challenge) : new Response(null, { status: 204 });
+  });
+  await show();
+  const usageReads = () =>
+    vi
+      .mocked(fetch)
+      .mock.calls.filter(([url]) => url === `${path}/codex/usage`);
+  expect(usageReads()).toHaveLength(0);
+  await act(async () =>
+    fireEvent.click(screen.getByRole("button", { name: "Show usage" })),
+  );
+  expect(usageReads()).toHaveLength(1);
+  const row = (slot: string) =>
+    within(screen.getByRole("group", { name: `Codex (ChatGPT) · ${slot}` }));
+  expect(row("work").getByText("Models: Sol (work)")).toBeVisible();
+  expect(
+    row("work").getByText("From configured agents and other visible sessions."),
+  ).toBeVisible();
+  expect(
+    row("work").getByText(`${(1234).toLocaleString()} tokens`, {
+      exact: false,
+    }),
+  ).toBeVisible();
+  expect(
+    row("work").getByText("Some usage reports could not be read."),
+  ).toBeVisible();
+  expect(
+    row("personal").getByText("Some usage reports could not be read."),
+  ).toBeVisible();
+  expect(
+    row("personal").queryByText("No attributed token reports"),
+  ).not.toBeInTheDocument();
+  await act(async () =>
+    fireEvent.click(row("work").getByRole("button", { name: "Connect Codex" })),
+  );
+  delayedRead.pause = true;
+  await advance(2500);
+  expect(delayedRead.release).toBeTypeOf("function");
+  await act(async () =>
+    fireEvent.click(
+      row("personal").getByRole("button", { name: "Connect Codex" }),
+    ),
+  );
+  // The work poll's snapshot predates the personal sign-in. It must not overwrite the personal row.
+  await act(async () => delayedRead.release?.());
+  expect(row("work").getByText("work-code")).toBeVisible();
+  expect(row("personal").getByText("personal-code")).toBeVisible();
+  await act(async () =>
+    fireEvent.click(row("work").getByRole("button", { name: "Cancel" })),
+  );
+  expect(row("work").queryByText("work-code")).not.toBeInTheDocument();
+  expect(row("personal").getByText("personal-code")).toBeVisible();
+  expect(row("work").queryByText(/Some usage reports/)).not.toBeInTheDocument();
+  expect(usageReads()).toHaveLength(1);
+  await act(async () =>
+    fireEvent.click(screen.getByRole("button", { name: "Show usage" })),
+  );
+  rows.personal = {
+    ...rows.personal,
+    connected: true,
+    has_credentials: true,
+    challenge: null,
+  };
+  await advance(2500);
+  expect(row("personal").getByText("Connected")).toBeVisible();
+  expect(row("personal").queryByText(/5-hour window/)).not.toBeInTheDocument();
+  expect(usageReads()).toHaveLength(2);
+  await act(async () =>
+    fireEvent.click(screen.getByRole("button", { name: "Show usage" })),
+  );
+  const percent = new Intl.NumberFormat(undefined, {
+    style: "percent",
+    maximumFractionDigits: 1,
+  });
+  expect(
+    row("personal").getByText(`${percent.format(0.255)} used`).tagName,
+  ).toBe("STRONG");
+  for (const stamp of [reportedAt, resetsAt]) {
+    expect(
+      row("personal").getByText(time.format(new Date(stamp))),
+    ).toHaveAttribute("datetime", stamp);
+  }
+  expect(row("work").queryByText("5-hour window:")).not.toBeInTheDocument();
+  expect(row("work").getByText("Not connected")).toBeVisible();
+});
+
+it("expires each reported allowance locally without refreshing accounts or usage", async () => {
+  const observedAt = new Date("2026-12-14T16:00:00Z");
+  vi.setSystemTime(observedAt);
+  vi.mocked(fetch).mockImplementation(async (url) => {
+    if (url === path) return json({ accounts: [connected] });
+    if (url !== `${path}/codex/usage`)
+      throw new Error(`Unexpected request: ${url}`);
+    return new Response(
+      JSON.stringify([
+        {
+          connection: null,
+          reported_tokens_7d: 1234,
+          incomplete: false,
+          limits_observed_at: observedAt.toISOString(),
+          windows: [
+            {
+              id: "five-hour",
+              label: "5-hour window",
+              used_percent: 25,
+              resets_at: new Date(+observedAt + 1_000).toISOString(),
+            },
+            {
+              id: "weekly",
+              label: "Weekly window",
+              used_percent: 60,
+              resets_at: new Date(+observedAt + 3_000).toISOString(),
+            },
+          ],
+        },
+      ]),
+    );
+  });
+  await show();
+  expect(fetch).toHaveBeenCalledTimes(1);
+  await act(async () =>
+    fireEvent.click(screen.getByRole("button", { name: "Show usage" })),
+  );
+  expect(screen.getByText(/5-hour window:/)).toBeVisible();
+  expect(screen.getByText(/Weekly window:/)).toBeVisible();
+  await advance(999);
+  expect(screen.getByText(/5-hour window:/)).toBeVisible();
+  await advance(1);
+  expect(screen.queryByText(/5-hour window:/)).not.toBeInTheDocument();
+  expect(screen.getByText(/Weekly window:/)).toBeVisible();
+  await advance(2_000);
+  expect(screen.queryByText(/ChatGPT allowance/)).not.toBeInTheDocument();
+  expect(screen.getByText(`${(1234).toLocaleString()} tokens`)).toBeVisible();
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+it("allows retry and aborts a manual usage read on disconnect", async () => {
+  const accountFetch = vi.mocked(fetch).getMockImplementation()!;
+  account = connected;
+  let attempts = 0;
+  let signal: AbortSignal | null | undefined;
+  let finish: ((response: Response) => void) | undefined;
+  vi.mocked(fetch).mockImplementation(async (url, options) => {
+    if (url !== `${path}/codex/usage`) return accountFetch(url, options);
+    if (++attempts === 1) return new Response(null, { status: 503 });
+    signal = options?.signal;
+    return new Promise((resolve) => {
+      finish = resolve;
+    });
+  });
+  await show();
+  expect(attempts).toBe(0);
+  await click("Show usage");
+  expect(screen.getByRole("alert")).toHaveTextContent("Could not load usage.");
+  await click("Show usage");
+  expect(screen.getByRole("button", { name: "Loading usage…" })).toBeDisabled();
+  await click("Disconnect");
+  const confirmation = within(
+    screen.getByRole("dialog", { name: /Disconnect Codex/ }),
+  );
+  await act(async () =>
+    fireEvent.click(confirmation.getByRole("button", { name: "Disconnect" })),
+  );
+  expect(signal?.aborted).toBe(true);
+  await act(async () => finish?.(new Response("[]")));
+  expect(screen.getByRole("button", { name: "Show usage" })).toBeEnabled();
+  expect(attempts).toBe(2);
 });
