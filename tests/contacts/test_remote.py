@@ -1233,8 +1233,9 @@ async def test_an_agent_that_loses_contacts_withdraws_its_unanswered_request_els
     without, _ = _setup(tmp_path, contacts=False)
     left: list[str] = []
 
-    async def record_left(_client: object, room_ids: list[str], **_kwargs: object) -> None:
+    async def record_left(_client: object, room_ids: list[str], **_kwargs: object) -> set[str]:
         left.extend(room_ids)
+        return set()
 
     monkeypatch.setattr("mindroom.bot_room_lifecycle.get_joined_rooms", AsyncMock(return_value=[REMOTE_ROOM]))
     monkeypatch.setattr("mindroom.bot_room_lifecycle.leave_non_dm_rooms", record_left)
@@ -1316,8 +1317,9 @@ async def test_a_withdrawal_that_raises_still_lets_the_agent_leave(
     without, _ = _setup(tmp_path, contacts=False)
     left: list[str] = []
 
-    async def record_left(_client: object, room_ids: list[str], **_kwargs: object) -> None:
+    async def record_left(_client: object, room_ids: list[str], **_kwargs: object) -> set[str]:
         left.extend(room_ids)
+        return set()
 
     monkeypatch.setattr("mindroom.bot_room_lifecycle.get_joined_rooms", AsyncMock(return_value=[REMOTE_ROOM]))
     monkeypatch.setattr("mindroom.bot_room_lifecycle.leave_non_dm_rooms", record_left)

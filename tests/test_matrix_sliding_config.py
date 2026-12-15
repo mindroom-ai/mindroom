@@ -190,15 +190,17 @@ class TestSlidingBot(ThreadingBehaviorTestBase):
         joined = False
         left = False
 
-        async def join_rooms() -> None:
+        async def join_rooms() -> set[str]:
             nonlocal joined
             bot.rooms = ["!outside:example.org", "#unresolved:example.org"]
             joined = True
+            return set()
 
-        async def leave_rooms() -> None:
+        async def leave_rooms(_remaining: set[str]) -> set[str]:
             nonlocal left
             assert joined
             left = True
+            return set()
 
         monkeypatch.setattr(bot._room_lifecycle, "join_configured_rooms", join_rooms)
         monkeypatch.setattr(bot._room_lifecycle, "leave_unconfigured_rooms", leave_rooms)
@@ -213,7 +215,7 @@ class TestSlidingBot(ThreadingBehaviorTestBase):
                 assert ["m.room.member", "$LAZY"] in request["room_subscriptions"]["!outside:example.org"][
                     "required_state"
                 ]
-                monkeypatch.setattr(bot._room_lifecycle, "join_configured_rooms", AsyncMock())
+                monkeypatch.setattr(bot._room_lifecycle, "join_configured_rooms", AsyncMock(return_value=set()))
                 bot.rooms = []
                 await bot.ensure_rooms()
                 assert json.loads(session._sliding.request(0)[2])["room_subscriptions"] == {}
@@ -249,8 +251,8 @@ class TestSlidingBot(ThreadingBehaviorTestBase):
             config=DurableSyncConfig(sliding=SlidingSyncConfig(room_subscriptions={"!old:example.org": {}})),
         )
         bot._ingestion_session = session
-        monkeypatch.setattr(bot._room_lifecycle, "join_configured_rooms", AsyncMock())
-        monkeypatch.setattr(bot._room_lifecycle, "leave_unconfigured_rooms", AsyncMock())
+        monkeypatch.setattr(bot._room_lifecycle, "join_configured_rooms", AsyncMock(return_value=set()))
+        monkeypatch.setattr(bot._room_lifecycle, "leave_unconfigured_rooms", AsyncMock(return_value=set()))
         for method in ("ensure_rooms_exist", "link_root_space", "_ensure_room_invitations"):
             monkeypatch.setattr(orchestrator._rooms, method, AsyncMock())
         monkeypatch.setattr(orchestrator, "refresh_agent_reply_memberships", AsyncMock())

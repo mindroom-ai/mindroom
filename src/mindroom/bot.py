@@ -22,7 +22,7 @@ from mindroom.contacts.turns import contact_room
 from mindroom.email_invites.receiver import revoke_orphaned_sends
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.legacy_ledger import legacy_responses_file_path
-from mindroom.event_journal.models import AdmissionResult, EventClass, EventKind, InboundEvent
+from mindroom.event_journal.models import AdmissionResult, DepartureSource, EventClass, EventKind, InboundEvent
 from mindroom.hooks.context import AgentLifecycleContext, HookContextSupport
 from mindroom.hooks.execution import emit
 from mindroom.hooks.ingress import IngressHookRunner
@@ -42,7 +42,7 @@ from mindroom.matrix.presence import build_agent_status_message, set_presence_st
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.state import resolve_room_aliases
 from mindroom.matrix.sync_continuity import SyncContinuityStore
-from mindroom.matrix.sync_loop import bot_ingestion_config, subscribe_sliding_rooms
+from mindroom.matrix.sync_loop import bot_ingestion_config, probe_room_ready, subscribe_sliding_rooms
 from mindroom.matrix.users import AgentMatrixUser, login_agent_owned_session
 from mindroom.matrix_rtc.call_manager import CallManager, maybe_build_call_manager
 from mindroom.message_target import MessageTarget
@@ -1765,6 +1765,8 @@ class AgentBot:
                 self._request_call_reconciliation(room_id)
         if joined != (admission.previous_membership == "join"):
             self.steward_duties.mark_joined_for_room_state(room_id)
+            if joined and admission.source is DepartureSource.REPORTED and self.first_sync_complete:
+                self.orchestrator.scheduled_tasks.queue_room_recovery(self, {room_id}, epoch=position.membership_epoch)
         if not joined and admission.previous_membership == "join":
             await self._reply_runtime.departed(room_id)
             if (runtime := get_background_runtime(self.runtime_paths)) is not None:
@@ -1775,10 +1777,20 @@ class AgentBot:
 
     async def ensure_rooms(self) -> None:
         """Join the rooms this entity belongs in and leave the ones it no longer does."""
-        await self._room_lifecycle.join_configured_rooms()
-        await self._room_lifecycle.leave_unconfigured_rooms()
+        remaining = await self._room_lifecycle.join_configured_rooms()
+        kept = await self._room_lifecycle.leave_unconfigured_rooms(remaining)
+        self.orchestrator.scheduled_tasks.queue_room_recovery(self, kept)
         if self._ingestion_session is not None:
             await subscribe_sliding_rooms(self._ingestion_session, self.config, self.rooms)
+
+    async def has_initial_room_state(self, room_id: str) -> bool:
+        """Check the sending session's room readiness without waiting for a future sync."""
+        session = self._ingestion_session
+        return (
+            session is not None
+            and not self.matrix_session_poisoned
+            and await probe_room_ready(session, room_id) is True
+        )
 
     async def ensure_sliding_room_subscription(self, room_id: str) -> None:
         """Ensure this bot's Sliding Sync session subscribes to one additional joined room."""

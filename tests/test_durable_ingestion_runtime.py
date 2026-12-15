@@ -783,7 +783,9 @@ async def test_joined_invitation_recovers_without_an_invite_cache(
         assert room.room_id in bot.client.rooms
         assert room.room_id not in bot.client.invited_rooms
         # Startup computes cleanup before the invitation's room setup runs.
-        assert await bot._room_lifecycle._rooms_to_leave() == ([] if policy_allows_recovery else [room.room_id])
+        assert (await bot._room_lifecycle._room_cleanup_plan(None))[0] == (
+            [] if policy_allows_recovery else [room.room_id]
+        )
         room_setup.assert_not_awaited()
         await bot._room_lifecycle.reconcile_pending_invites()
         assert (room.room_id in bot._room_lifecycle.invited_room_ids()) is policy_allows_recovery
@@ -1499,8 +1501,8 @@ async def test_sliding_join_of_an_unconfigured_room_keeps_it_subscribed_until_ni
     bot = _agent_bot(tmp_path)
     configured = "!configured:localhost"
     bot.rooms = [configured]
-    monkeypatch.setattr(bot._room_lifecycle, "join_configured_rooms", AsyncMock())
-    monkeypatch.setattr(bot._room_lifecycle, "leave_unconfigured_rooms", AsyncMock())
+    monkeypatch.setattr(bot._room_lifecycle, "join_configured_rooms", AsyncMock(return_value=set()))
+    monkeypatch.setattr(bot._room_lifecycle, "leave_unconfigured_rooms", AsyncMock(return_value=set()))
     joined: list[str] = []
     delivered_with: list[set[str]] = []
     subscribed = asyncio.Event()

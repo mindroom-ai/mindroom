@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
 
-__all__ = ["bot_ingestion_config", "subscribe_sliding_rooms"]
+__all__ = ["bot_ingestion_config", "probe_room_ready", "subscribe_sliding_rooms"]
 
 _SLIDING_SYNC_REQUIRED_STATE: tuple[tuple[str, str], ...] = (
     ("m.room.create", ""),
@@ -40,14 +40,13 @@ def _sliding_sync_room_subscriptions(room_ids: Iterable[str], timeline_limit: in
     return {room_id: _sliding_room_config(timeline_limit) for room_id in room_ids if room_id.startswith("!")}
 
 
-async def _awaits_room_state(session: DurableSync, room_id: str) -> bool:
-    """Return whether nio still waits for a sync to deliver this joined room's state; otherwise it answers at once."""
+async def probe_room_ready(session: DurableSync, room_id: str) -> bool | None:
+    """Return nio's room-ready answer, or None if nio still waits for room state."""
     try:
         async with asyncio.timeout(0):
-            await session.wait_for_room_ready(room_id)
+            return await session.wait_for_room_ready(room_id)
     except TimeoutError:
-        return True
-    return False
+        return None
 
 
 async def subscribe_sliding_rooms(session: DurableSync, config: Config, room_ids: Iterable[str]) -> None:
@@ -59,7 +58,7 @@ async def subscribe_sliding_rooms(session: DurableSync, config: Config, room_ids
     """
     if config.matrix_sync.mode != "sliding":
         return
-    awaited = [room_id for room_id in tuple(session.client.rooms) if await _awaits_room_state(session, room_id)]
+    awaited = [room_id for room_id in tuple(session.client.rooms) if await probe_room_ready(session, room_id) is None]
     await session.update_sliding_subscriptions(
         _sliding_sync_room_subscriptions((*room_ids, *awaited), config.matrix_sync.sliding_timeline_limit),
     )

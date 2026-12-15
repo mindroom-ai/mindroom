@@ -435,8 +435,8 @@ class BotRoomLifecycle:
         if event_id is None:
             self._logger().warning("Managed room notice delivery failed", room_id=room.room_id)
 
-    async def join_configured_rooms(self) -> None:
-        """Join all rooms this bot should preserve across restarts."""
+    async def join_configured_rooms(self) -> set[str]:
+        """Join configured, retained and invited rooms and return joined rooms outside that pass."""
         invited_rooms = await self._invited_room_ids_after_joined_invites()
         client = self._client()
         joined_rooms = await get_joined_rooms(client)
@@ -498,6 +498,7 @@ class BotRoomLifecycle:
             self.deps.agent_name,
             self.deps.get_agent_bot,
         )
+        return current_rooms - configured_and_retained - invited_only
 
     async def _forget_unreachable_invited_room(self, room_id: str, error: HttpError) -> bool:
         """Remove a stale saved room, without dropping its pending invite or racing a new join."""
@@ -533,8 +534,8 @@ class BotRoomLifecycle:
         )
         return True
 
-    async def leave_unconfigured_rooms(self) -> None:
-        """Leave any rooms this bot is no longer configured for.
+    async def leave_unconfigured_rooms(self, candidates: set[str] | None = None) -> set[str]:
+        """Leave unconfigured rooms and return candidates positively kept by cleanup.
 
         A personal agent without contacts leaves its contact rooms, so it ends those contacts in the store first.
         """
@@ -542,16 +543,14 @@ class BotRoomLifecycle:
         if agent_party(config, name) is None:
             await self._end_contacts(config)
         client = self._client()
-        rooms_to_leave = await self._rooms_to_leave()
+        rooms_to_leave, kept = await self._room_cleanup_plan(candidates)
         await withdraw_removed_contact_invites(client, config, self.deps.runtime_paths, name, rooms_to_leave)
-        await leave_non_dm_rooms(
+        dms = await leave_non_dm_rooms(
             client,
             rooms_to_leave,
-            leave_room_action=lambda room_id: self.deps.change_membership(
-                room_id,
-                "leave",
-            ),
+            leave_room_action=lambda room_id: self.deps.change_membership(room_id, "leave"),
         )
+        return (kept | dms) & (candidates or frozenset())
 
     async def leave_all_rooms(self, *, timeout_seconds: float) -> None:
         """Leave non-DM rooms for entity removal before sync stops, bounding durable command waits.
@@ -611,37 +610,36 @@ class BotRoomLifecycle:
         if removed:
             self._logger().info("contacts_removed_as_agent_leaves", contact_ids=removed)
 
-    async def _rooms_to_leave(self) -> list[str]:
-        """Return joined rooms this bot should now leave before DM filtering.
-
-        A room that one of the rooms this bot stays in lists, as this bot would follow it, is not returned but kept as
-        followed from then on.
-        """
+    async def _room_cleanup_plan(self, candidates: set[str] | None) -> tuple[list[str], set[str]]:
+        """Separate possible departures before DM filtering from positively retained rooms."""
         if self.deps.agent_name == ROUTER_AGENT_NAME:
             # The owner account stays in every room it joined: it administers rooms no configuration lists.
-            return []
-        client = self._client()
-        joined_rooms = await get_joined_rooms(client)
+            return [], candidates or set()
+        joined_rooms = await get_joined_rooms(self._client())
         if joined_rooms is None:
-            return []
+            return [], set()
 
         current_rooms = set(joined_rooms)
-        configured_rooms = set(self.deps.get_configured_rooms())
-        configured_rooms.update(await self.deps.get_cleanup_exclusions())
-        configured_rooms.update(await self._invited_room_ids_after_joined_invites())
+        retained = set(self.deps.get_configured_rooms())
         # An active contact keeps its room while the agent has contacts, whatever the agent's invite policy says.
         config = self._config()
         if agent_party(config, self.deps.agent_name) is not None:
-            configured_rooms.update(
+            retained.update(
                 await asyncio.to_thread(contact_room_ids, config, self.deps.runtime_paths, self.deps.agent_name),
             )
 
-        leaving, parent_ids = current_rooms - configured_rooms, current_rooms & configured_rooms
+        # An exclusion can protect an interrupted room create without confirming it. Invites have their own join path.
+        protected = (
+            retained | await self.deps.get_cleanup_exclusions() | await self._invited_room_ids_after_joined_invites()
+        )
+        kept = current_rooms & retained
+        leaving, parent_ids = current_rooms - protected, current_rooms & protected
         # A room kept this way can list others in turn, so the rooms it lists are checked against it next.
         while parent_ids:
             parent_ids = {room_id for room_id in leaving if await self._keep_listed_room(room_id, parent_ids)}
             leaving -= parent_ids
-        return list(leaving)
+            kept.update(parent_ids)
+        return list(leaving), kept
 
     async def send_welcome_message_if_empty(self, room_id: str) -> bool:
         """Send the owner account's welcome only after confirming a configured room has no message history."""
