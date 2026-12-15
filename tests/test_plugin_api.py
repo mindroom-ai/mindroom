@@ -132,6 +132,9 @@ _EXPORTS = [
     "HookRoomStateEventsQuerier",
     "HookRoomStateSnapshotQuerier",
     "Image",
+    "InteractiveAnswerRefusedError",
+    "InteractiveAnswerResult",
+    "InteractiveAnswerStatus",
     "JudgmentCompletedContext",
     "JudgmentSummary",
     "ManagedEntity",
@@ -217,6 +220,7 @@ _EXPORTS = [
     "WorkerServiceError",
     "WorkerServiceState",
     "WorkflowPlan",
+    "answer_interactive_question",
     "atlassian_connection_oauth_provider",
     "automation",
     "automation_threads",
@@ -444,6 +448,7 @@ _SIGNATURES = {
         f"({_TOOL_HOOK}, tool_name, arguments, agent_name, room_id, thread_id, requester_id, session_id, result, "
         "error, blocked, duration_ms, message_received_depth, shown)"
     ),
+    "InteractiveAnswerResult": "(status)",
     "ToolApprovalDecisionResult": "(status)",
     "ToolBatchCall": "(*, tool_call_id, tool_name, index, arguments, paused)",
     "ToolBeforeBatchContext": (
@@ -503,6 +508,7 @@ _SIGNATURES = {
     "current_execution_identity": "()",
     "current_plugin_context": "(plugin_name)",
     "decide_tool_approval": "(approval_id, *, acting_user_id, approve, auto_approve_minutes, reason)",
+    "answer_interactive_question": "(question_event_id, *, acting_user_id, option)",
     "dump_worker_target": "(target)",
     "emit_custom_event": "(plugin_name, event_name, payload)",
     "ensure_worker_service": "(context, service, target)",
@@ -566,6 +572,7 @@ _ANNOTATION_TYPES = [
     "EventSourceReceiptReadError",
     "MemoryCallContext",
     "MemoryResult",
+    "InteractiveAnswerRefusedError",
     "OAuthConnectionRequired",
     "OAuthProviderError",
     "RuntimePaths",
@@ -932,7 +939,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 71), "cf9d9a436dd88804ec9353132bc62ebc17f5679a3cc997751cfefb5088657bfc")
+_PINNED_VERSION = ((1, 72), "1a84375f621a9d5c5fca29d5ce0cd9980b4e3823e423c9924538494092e27946")
 
 
 def _is_enum(obj: object) -> bool:

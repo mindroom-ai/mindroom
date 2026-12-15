@@ -134,6 +134,12 @@ from mindroom.hooks.types import (
     TurnRerunStatus,
     WorkflowPlan,
 )
+from mindroom.interactive_answers import (
+    InteractiveAnswerRefusedError,
+    InteractiveAnswerResult,
+    InteractiveAnswerStatus,
+    answer_interactive_question,
+)
 from mindroom.judgment.observation import JudgmentSummary
 from mindroom.llm.media import Audio, File, Image, Video
 from mindroom.llm.provider import ModelProvider
@@ -319,6 +325,9 @@ __all__ = [
     "HookRoomStateEventsQuerier",
     "HookRoomStateSnapshotQuerier",
     "Image",
+    "InteractiveAnswerRefusedError",
+    "InteractiveAnswerResult",
+    "InteractiveAnswerStatus",
     "JudgmentCompletedContext",
     "JudgmentSummary",
     "ManagedEntity",
@@ -404,6 +413,7 @@ __all__ = [
     "WorkerServiceError",
     "WorkerServiceState",
     "WorkflowPlan",
+    "answer_interactive_question",
     "atlassian_connection_oauth_provider",
     "automation",
     "automation_threads",
