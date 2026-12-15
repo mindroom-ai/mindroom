@@ -1125,6 +1125,8 @@ class LiveTurnTools(TurnToolBridge):
             try:
                 single = await self._describe_function(toolkit)
             except AmbiguousToolkitError as exc:
+                if require_single:
+                    raise
                 keys = exc.keys
             except UnknownToolkitError:
                 # An explicitly named deferred namespace that yielded no functions cannot redirect.

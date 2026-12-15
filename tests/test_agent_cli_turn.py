@@ -2716,6 +2716,32 @@ async def test_exact_function_collision_uses_bound_toolkit_cardinality(
 
 
 @pytest.mark.asyncio
+async def test_cold_multi_function_shorthand_cannot_select_its_own_exact_name(tmp_path: Path) -> None:
+    """An exact match discovered by the cold lookup is eligible only on a later lookup."""
+    catalog = await _catalog(tmp_path, [])
+    catalog.add_deferred(_deferred_toolkit("scheduler", [_named_tool("scheduler"), _named_tool("list_schedules")]))
+    owner = live_turn_tools_for_test(
+        CliTurnOwner(catalog.runtime_context.execution_identity, "turn", "run"),
+        catalog=catalog,
+        authorize=_allow,
+        output_file_policy=ToolOutputFilePolicy(tmp_path / "workspace"),
+    )
+    try:
+        async with owner._window("bash") as window:
+            selector = ToolDescribeOperation(operation="tools.describe", toolkit="scheduler", require_single=True)
+            assert not catalog.prepared_keys("scheduler")
+            with pytest.raises(
+                CliOperationError,
+                match=r"^Toolkit 'scheduler' has multiple functions: list_schedules, scheduler; specify TOOLKIT\.FUNCTION$",
+            ):
+                await owner.operation(window=window, operation=selector)
+            descriptor = await owner.operation(window=window, operation=selector)
+            assert (descriptor["toolkit"], descriptor["function"]) == ("scheduler", "scheduler")
+    finally:
+        await owner.close()
+
+
+@pytest.mark.asyncio
 async def test_unbuilt_singleton_shorthand_does_not_open_a_competing_namespace(tmp_path: Path) -> None:
     """A named singleton can load beside an opaque toolkit, but not when a prepared function owns its name."""
     loaded: list[str] = []
