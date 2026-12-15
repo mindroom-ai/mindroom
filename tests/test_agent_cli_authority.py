@@ -677,6 +677,9 @@ async def test_named_deferred_refusal_cannot_redirect_to_a_prepared_owner(tmp_pa
             qualified = selector.model_copy(update={"toolkit": "mcp_library", "function": "mcp_almanac"})
             assert (await owner.operation(window=window, operation=qualified))["function"] == "mcp_almanac"
             checked.clear()
+            discovery = selector.model_copy(update={"require_single": False})
+            if failure == "duplicate":
+                await owner.operation(window=window, operation=discovery)
             error = CliCatalogReloadedError if failure == "reload" else CliOperationError
             pattern = {
                 "duplicate": (
@@ -685,11 +688,12 @@ async def test_named_deferred_refusal_cannot_redirect_to_a_prepared_owner(tmp_pa
                 ),
                 "reload": "configuration was reloaded",
             }.get(failure, r"^Tool is unavailable$")
-            for _ in range(2 if failure == "empty" else 1):
-                with pytest.raises(error, match=pattern):
+            with pytest.raises(error, match=pattern):
+                await owner.operation(window=window, operation=selector if failure == "duplicate" else discovery)
+            if failure == "empty":
+                with pytest.raises(CliOperationError, match=r"^Tool is unavailable$"):
                     await owner.operation(window=window, operation=selector)
-    if failure == "reload":
-        assert not checked  # Reload was detected before any keys were offered.
+    assert failure != "reload" or not checked  # Reload was detected before any keys were offered.
     assert loaded == 1
 
 

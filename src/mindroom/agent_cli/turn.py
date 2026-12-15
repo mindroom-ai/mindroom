@@ -1108,10 +1108,20 @@ class LiveTurnTools(TurnToolBridge):
     ) -> dict[str, object]:
         toolkit = canonical_tool_name(name)
         keys = self.catalog.prepared_keys(toolkit)
+        unbound = not keys and self.catalog.knows_toolkit(toolkit)
+        if (
+            require_single
+            and (len(keys) == 1 or unbound)
+            and self.catalog.has_competing_function(
+                name,
+                exclude_toolkit=toolkit,
+            )
+        ):
+            raise PermissionError
         single = None
         if len(keys) == 1:
             single = await self._describe_function(keys[0])
-        elif not keys and self.catalog.knows_toolkit(toolkit):
+        elif unbound:
             try:
                 single = await self._describe_function(toolkit)
             except AmbiguousToolkitError as exc:
@@ -1120,9 +1130,7 @@ class LiveTurnTools(TurnToolBridge):
                 # An explicitly named deferred namespace that yielded no functions cannot redirect.
                 raise PermissionError from None
         if single is not None:
-            if require_single and any(
-                binding.key.function == name and binding.key.toolkit != toolkit for binding in self.catalog.bindings()
-            ):
+            if require_single and self.catalog.has_competing_function(name, exclude_toolkit=toolkit):
                 raise PermissionError
             return single
         if not keys or require_single:

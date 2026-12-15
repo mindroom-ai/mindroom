@@ -408,6 +408,14 @@ class PreparedAgentToolCatalog:
             return None
         return exact_function_key(name, self._bindings)
 
+    def has_competing_function(self, name: str, *, exclude_toolkit: str) -> bool:
+        """Return whether another toolkit owns or explicitly declares exact function ``name``."""
+        self._check_open()
+        return any(key.function == name and key.toolkit != exclude_toolkit for key in self._bindings) or any(
+            item.name != exclude_toolkit and item.declared_names is not None and name in item.declared_names
+            for item in self._deferred.values()
+        )
+
     def prepared_keys(self, toolkit: str) -> tuple[ToolKey, ...]:
         """Return the already-prepared function keys for this toolkit without loading it."""
         self._check_open()

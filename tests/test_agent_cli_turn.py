@@ -2658,7 +2658,7 @@ async def test_exact_function_collision_uses_bound_toolkit_cardinality(
     prepared: bool,
     singleton: bool,
 ) -> None:
-    """The same declared pair can materialize as a real multi-function toolkit or a singleton shorthand."""
+    """A bare collision never builds a toolkit; checked cardinality can allow an exact call later."""
     loaded: list[str] = []
     name = "mcp_almanac"
     catalog = await _catalog(tmp_path, [_toolkit("mcp_library", _named_tool(name))])
@@ -2684,9 +2684,14 @@ async def test_exact_function_collision_uses_bound_toolkit_cardinality(
         async with owner._window("bash") as window:
             selector = ToolDescribeOperation(operation="tools.describe", toolkit=name, require_single=True)
             explicit = selector.model_copy(update={"function": "read_index"})
+            discovery = selector.model_copy(update={"require_single": False})
             if prepared:
                 await owner.operation(window=window, operation=explicit)
-            assert loaded == ([name] if prepared else [])
+            else:
+                with pytest.raises(CliOperationError, match=r"^Tool is unavailable$"):
+                    await owner.operation(window=window, operation=selector)
+                assert loaded == []
+                await owner.operation(window=window, operation=discovery)
             qualified = selector.model_copy(update={"toolkit": "mcp_library", "function": name})
             exact = await owner.operation(window=window, operation=qualified)
             assert (exact["toolkit"], exact["function"]) == ("mcp_library", name)
@@ -2699,7 +2704,6 @@ async def test_exact_function_collision_uses_bound_toolkit_cardinality(
 
             local = await owner.operation(window=window, operation=explicit)
             assert (local["toolkit"], local["function"]) == (name, "read_index")
-            discovery = selector.model_copy(update={"require_single": False})
             group = await owner.operation(window=window, operation=discovery)
             if singleton:
                 assert group == local
@@ -2712,8 +2716,8 @@ async def test_exact_function_collision_uses_bound_toolkit_cardinality(
 
 
 @pytest.mark.asyncio
-async def test_named_singletons_bind_before_considering_exact_owners(tmp_path: Path) -> None:
-    """The named toolkit's first bound surface overrides previews, but not a known competing owner."""
+async def test_unbuilt_singleton_shorthand_does_not_open_a_competing_namespace(tmp_path: Path) -> None:
+    """A named singleton can load beside an opaque toolkit, but not when a prepared function owns its name."""
     loaded: list[str] = []
     catalog = await _catalog(tmp_path, [_toolkit("other", _named_tool("press"), _named_tool("inspect"))])
     for name, actual in (("capture", "screenshot"), ("sleep", "sleep"), ("press", "press_copy")):
@@ -2745,7 +2749,40 @@ async def test_named_singletons_bind_before_considering_exact_owners(tmp_path: P
                     await owner.operation(window=window, operation=selector)
     finally:
         await owner.close()
-    assert loaded == ["capture", "sleep", "press"]
+    assert loaded == ["capture", "sleep"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("declared_names", [frozenset({"sleep"}), None], ids=["explicit-competitor", "opaque"])
+async def test_prepared_singleton_shorthand_checks_only_explicit_deferred_collisions(
+    tmp_path: Path,
+    declared_names: frozenset[str] | None,
+) -> None:
+    """Opaque toolkits do not block singleton shorthand; explicit colliders do without being built."""
+    loaded: list[str] = []
+    catalog = await _catalog(tmp_path, [_toolkit("sleep", _named_tool("sleep"))])
+    catalog.add_deferred(_deferred_toolkit("other", [_named_tool("read_other")], loaded, functions=declared_names))
+    owner = live_turn_tools_for_test(
+        CliTurnOwner(catalog.runtime_context.execution_identity, "turn", "run"),
+        catalog=catalog,
+        authorize=_allow,
+        output_file_policy=ToolOutputFilePolicy(tmp_path / "workspace"),
+    )
+    try:
+        async with owner._window("bash") as window:
+            selector = ToolDescribeOperation(operation="tools.describe", toolkit="sleep", require_single=True)
+            explicit = selector.model_copy(update={"function": "sleep"})
+            descriptor = await owner.operation(window=window, operation=explicit)
+            discovery = selector.model_copy(update={"require_single": False})
+            assert await owner.operation(window=window, operation=discovery) == descriptor
+            if declared_names is None:
+                assert await owner.operation(window=window, operation=selector) == descriptor
+            else:
+                with pytest.raises(CliOperationError, match=r"^Tool is unavailable$"):
+                    await owner.operation(window=window, operation=selector)
+            assert loaded == []
+    finally:
+        await owner.close()
 
 
 @pytest.mark.asyncio
