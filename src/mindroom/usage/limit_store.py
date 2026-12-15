@@ -5,21 +5,17 @@ from __future__ import annotations
 import math
 import threading
 from collections import OrderedDict
+from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass, fields
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
-
-if TYPE_CHECKING:
-    from collections.abc import Mapping
-    from collections.abc import Set as AbstractSet
+from typing import Literal
 
 __all__ = [
     "PassiveLimitReading",
     "PassiveWindow",
     "WindowKind",
-    "build_codex_window",
     "build_window",
     "claude_window_metadata",
     "finite_float",
@@ -27,6 +23,7 @@ __all__ = [
     "format_utc_iso",
     "get_passive_windows",
     "normalize_codex_scope_key",
+    "parse_codex_usage_windows",
     "parse_reset_timestamp",
     "record_claude_rate_limit",
     "record_codex_headers",
@@ -74,7 +71,7 @@ class PassiveLimitReading:
 
 
 _LOCK = threading.Lock()
-type _WindowReading = tuple[PassiveWindow, datetime, str]
+type _WindowReading = tuple[PassiveWindow, datetime]
 _STORE: OrderedDict[tuple[str, str], tuple[dict[str, _WindowReading], str | None]] = OrderedDict()
 
 
@@ -153,10 +150,37 @@ def _codex_window_metadata(slot: str, duration_mins: int | None) -> tuple[str, W
     return (slot, kind, label)
 
 
-def build_codex_window(slot: str, duration: int | None, used: float, resets_at: str | None) -> PassiveWindow:
-    """Normalize a Codex window for display."""
+def _build_codex_window(slot: str, duration: int | None, used: float, resets_at: str | None) -> PassiveWindow:
     wid, kind, label = _codex_window_metadata(slot, duration)
     return build_window(wid, kind, label, used, duration, resets_at)
+
+
+def _codex_display_reset(raw: object, after: object, now: datetime) -> str | None:
+    reset = parse_reset_timestamp(raw)
+    if reset is None and (seconds := finite_float(after)) is not None and seconds > 0:
+        with suppress(OverflowError):
+            return format_utc_iso(now + timedelta(seconds=seconds))
+    return reset
+
+
+def parse_codex_usage_windows(data: Mapping[str, object], *, now: datetime) -> dict[str, PassiveWindow]:
+    """Parse display windows keyed by provider slot; these readings do not authorize a send."""
+    windows: dict[str, PassiveWindow] = {}
+    if not isinstance(rate_limit := data.get("rate_limit"), Mapping):
+        return windows
+    for slot, default_mins in (("primary", 300), ("secondary", 10080)):
+        window = rate_limit.get(f"{slot}_window")
+        if not isinstance(window, Mapping) or (used := finite_float(window.get("used_percent"))) is None:
+            continue
+        secs, mins = finite_float(window.get("limit_window_seconds")), finite_float(window.get("window_minutes"))
+        duration = round(secs / 60) if secs and secs > 0 else (round(mins) if mins and mins > 0 else default_mins)
+        reset = _codex_display_reset(
+            window.get("reset_at") or window.get("resets_at"),
+            window.get("reset_after_seconds"),
+            now,
+        )
+        windows[slot] = _build_codex_window(slot, duration, used, reset)
+    return windows
 
 
 def claude_window_metadata(bucket: str) -> tuple[str, WindowKind, str, int | None]:
@@ -199,33 +223,25 @@ def _store(key: tuple[str, str], readings: dict[str, _WindowReading], plan: str 
 
 def _record_codex(
     scope_key: str,
-    windows: Mapping[str, PassiveWindow],
+    updates: Mapping[str, PassiveWindow | None],
     *,
     observed_at: datetime,
-    plan: str | None = None,
-    replace_slots: AbstractSet[str] | None = None,
+    plan: str | None,
+    replace_all: bool,
 ) -> None:
     key = ("codex", scope_key)
     with _LOCK:
         previous, previous_plan = _STORE.get(key, ({}, None))
-        readings = (
-            {wid: row for wid, row in previous.items() if row[2] not in replace_slots}
-            if replace_slots is not None
-            else {}
-        )
-        readings.update({window.id: (window, observed_at, slot) for slot, window in windows.items()})
+        readings = {} if replace_all else previous
+        for slot, window in updates.items():
+            if window is None:
+                readings.pop(slot, None)
+            else:
+                readings[slot] = (window, observed_at)
         if readings:
             _store(key, readings, plan if plan is not None else previous_plan)
         else:
             _STORE.pop(key, None)
-
-
-def _merge(provider: str, scope_key: str, window: PassiveWindow, *, observed_at: datetime) -> None:
-    key = (provider, scope_key)
-    with _LOCK:
-        readings, plan = _STORE.get(key, ({}, None))
-        readings[window.id] = (window, observed_at, window.id)
-        _store(key, readings, plan)
 
 
 def record_codex_windows(
@@ -237,7 +253,7 @@ def record_codex_windows(
 ) -> None:
     """Replace the displayed snapshot of windows keyed by provider slot, without granting permission to send."""
     if scope_key:
-        _record_codex(scope_key, windows, observed_at=_utc(now), plan=plan)
+        _record_codex(scope_key, windows, observed_at=_utc(now), plan=plan, replace_all=True)
 
 
 def record_codex_headers(scope_key: str, headers: Mapping[str, object], *, now: datetime | None = None) -> None:
@@ -246,27 +262,26 @@ def record_codex_headers(scope_key: str, headers: Mapping[str, object], *, now: 
         return
     lowered = {k.lower(): v for k, v in headers.items() if isinstance(k, str)}
     observed_at = _utc(now)
-    parsed: dict[str, PassiveWindow] = {}
-    replace_slots: set[str] = set()
+    updates: dict[str, PassiveWindow | None] = {}
     for slot in ("primary", "secondary"):
         prefix = f"x-codex-{slot}-"
         duration = None
         if (key := prefix + "window-minutes") in lowered:
             if (mins := finite_float(lowered[key])) is None or mins <= 0:
-                replace_slots.add(slot)
+                updates[slot] = None
                 continue
             duration = round(mins)
         if (used := finite_float(lowered.get(prefix + "used-percent"))) is None:
             continue
-        resets_at = parse_reset_timestamp(lowered.get(prefix + "reset-at"))
-        if resets_at is None and (after := finite_float(lowered.get(prefix + "reset-after-seconds"))) and after > 0:
-            with suppress(OverflowError):
-                resets_at = format_utc_iso(observed_at + timedelta(seconds=after))
-        replace_slots.add(slot)
-        parsed[slot] = build_codex_window(slot, duration, used, resets_at)
-    if replace_slots:
+        resets_at = _codex_display_reset(
+            lowered.get(prefix + "reset-at"),
+            lowered.get(prefix + "reset-after-seconds"),
+            observed_at,
+        )
+        updates[slot] = _build_codex_window(slot, duration, used, resets_at)
+    if updates:
         plan = format_codex_plan(lowered.get("x-codex-plan-type"))
-        _record_codex(scope_key, parsed, observed_at=observed_at, plan=plan, replace_slots=replace_slots)
+        _record_codex(scope_key, updates, observed_at=observed_at, plan=plan, replace_all=False)
 
 
 def record_claude_rate_limit(
@@ -284,7 +299,11 @@ def record_claude_rate_limit(
         return
     wid, kind, label, duration = claude_window_metadata(rate_limit_type)
     window = build_window(wid, kind, label, fraction * 100.0, duration, parse_reset_timestamp(resets_at))
-    _merge("claude_code", scope_key, window, observed_at=_utc(now))
+    key = ("claude_code", scope_key)
+    with _LOCK:
+        readings, _ = _STORE.get(key, ({}, None))
+        readings[window.id] = (window, _utc(now))
+        _store(key, readings, None)
 
 
 def get_passive_windows(provider: str, scope_key: str) -> PassiveLimitReading | None:
@@ -295,8 +314,9 @@ def get_passive_windows(provider: str, scope_key: str) -> PassiveLimitReading | 
         if state is None or not state[0]:
             return None
         _STORE.move_to_end(key)
-        windows, times, _ = zip(*state[0].values(), strict=True)
-        return PassiveLimitReading(windows=sort_windows(windows), observed_at=min(times), plan=state[1])
+        windows, times = zip(*state[0].values(), strict=True)
+        observed_at = min(times) if provider == "codex" else max(times)
+        return PassiveLimitReading(windows=sort_windows(windows), observed_at=observed_at, plan=state[1])
 
 
 def _clear() -> None:

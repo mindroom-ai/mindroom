@@ -690,6 +690,21 @@ async def test_a_plain_retry_resends_the_request_and_marks_nothing() -> None:
 
 
 @pytest.mark.asyncio
+async def test_retry_returning_to_original_request_is_not_marked_rewritten() -> None:
+    request = ModelRequest(messages=[_user()])
+    rewritten = replace(request, messages=[_user("corrective prompt")])
+    retries = iter((Retry(rewritten), Retry(request)))
+    inner = _ScriptedProvider([[_transient()], [_transient()], [_turn()]])
+    provider = WrappedProvider(inner, partial(attempts, retry=lambda _error: next(retries)))
+
+    finished = (await drain(provider, request))[-1]
+
+    assert [sent.messages for sent in inner.requests] == [request.messages, rewritten.messages, request.messages]
+    assert isinstance(finished, TurnCompleted)
+    assert finished.message.meta.attempt_rewritten is False
+
+
+@pytest.mark.asyncio
 async def test_reconnect_reissue_must_check_fresh_allowance(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     paths = resolve_primary_runtime_paths(storage_path=tmp_path, process_env={})
     monkeypatch.setattr(connectivity_stage, "_probe_homeserver_reachable", AsyncMock(return_value=False))

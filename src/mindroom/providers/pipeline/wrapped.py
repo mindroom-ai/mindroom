@@ -209,11 +209,10 @@ async def attempts(
         if reissue.delay_seconds:
             await asyncio.sleep(reissue.delay_seconds)
         carried = add_usage(carried, usage.settled)
-        rewritten = rewritten or stripped or reissue.request is not sent
-        next_request = (
-            replace(reissue.request, strip_encrypted_replay=True, retry_budget=budget) if stripped else reissue.request
-        )
-        request = replace(next_request, force_fresh_allowance=True)
+        rewritten = stripped or reissue.request is not sent
+        request = replace(reissue.request, force_fresh_allowance=True)
+        if stripped:
+            request = replace(request, strip_encrypted_replay=True, retry_budget=budget)
 
 
 def with_carried_usage(event: StreamEvent, carried: MessageMetrics | None) -> StreamEvent:

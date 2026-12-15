@@ -219,7 +219,6 @@ def _build_account(
 ) -> ProviderLimitAccount:
     last_good_key = (runtime_key, spec.id, spec.scope_key)
     chosen: ProbeResult | None = None
-    stale = False
     if probe.succeeded:
         if record_last_good:
             _put_bounded(_LAST_GOOD, last_good_key, probe, max_entries=_MAX_LAST_GOOD_ENTRIES)
@@ -227,14 +226,12 @@ def _build_account(
     elif probe.unavailable_reason in {"unsupported", "not_signed_in"}:
         if spec.probe_kind == "codex" and not spec.managed_credentials and probe.unavailable_reason == "not_signed_in":
             chosen = _passive_as_probe(spec)
-            stale = chosen is not None
         if chosen is None and record_last_good:
             _LAST_GOOD.pop(last_good_key, None)
     else:
         candidates = [c for c in (_LAST_GOOD.get(last_good_key), _passive_as_probe(spec)) if c is not None]
         if candidates:
             chosen = max(candidates, key=lambda item: item.observed_at or datetime.min.replace(tzinfo=UTC))
-            stale = True
     return ProviderLimitAccount(
         id=spec.id,
         provider=spec.provider,
@@ -245,7 +242,7 @@ def _build_account(
         windows=chosen.windows if chosen else (),
         unavailable_reason=None if chosen else (probe.unavailable_reason or "probe_failed"),
         checked_at=format_utc_iso((chosen.observed_at if chosen else None) or now),
-        stale=stale,
+        stale=not probe.succeeded and chosen is not None,
         tokens_7d=tokens_7d,
         cost_usd_7d=cost_usd_7d,
         cost_estimated=cost_usd_7d is not None,
@@ -279,7 +276,7 @@ def _codex_login_matches(target: str, scope_key: str, manager: CredentialsManage
     if not codex_login_status(codex_home=target, credentials_manager=manager).signed_in:
         return False
     owner = codex_login_owner(codex_home=target, credentials_manager=manager)
-    return owner is not None and normalize_codex_scope_key(target, owner) == scope_key
+    return normalize_codex_scope_key(target, owner) == scope_key
 
 
 async def _probe_codex_account(
@@ -310,8 +307,12 @@ async def _probe_codex_account(
         return ProbeResult(unavailable_reason="not_signed_in")
     result = await probe_codex(account.target, now, credentials_manager=manager, expected_scope=account.scope_key)
     if result.succeeded:
-        windows = result.codex_windows or {w.id: w for w in result.windows}
-        record_codex_windows(account.scope_key, windows, plan=result.plan, now=result.observed_at or now)
+        record_codex_windows(
+            account.scope_key,
+            result.codex_windows or {},
+            plan=result.plan,
+            now=result.observed_at or now,
+        )
     elif result.unavailable_reason == "not_signed_in":
         record_codex_windows(account.scope_key, {}, now=now)
     return result
@@ -427,6 +428,7 @@ async def _compute_snapshot(
     now: datetime | None,
     epoch: int,
 ) -> ProviderUsageSnapshot:
+    started_at = _monotonic()
     current_utc = (datetime.now(UTC) if now is None else now).astimezone(UTC)
     # Include one extra UTC day before the 7-day window so sessions started the prior day with runs in range are read.
     since = datetime.combine(current_utc.date() - timedelta(days=7), dt_time(), UTC).timestamp()
@@ -447,7 +449,9 @@ async def _compute_snapshot(
     attribution = (
         UsageAttribution() if usage_scan is None else attribute_7d_usage(specs, usage_scan, config, current_utc)
     )
-    record_cache = epoch == _CACHE_EPOCH[0]
+    existing = _CACHE.get(cache_key)
+    superseded = not force_refresh and existing is not None and not existing[2] and existing[1] >= started_at
+    record_cache = epoch == _CACHE_EPOCH[0] and not superseded
     accounts = tuple(
         _build_account(
             spec,

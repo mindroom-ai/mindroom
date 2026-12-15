@@ -11,7 +11,6 @@ import tempfile
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -25,18 +24,19 @@ from mindroom.providers.openai.codex_usage import fetch_codex_usage, fetch_usage
 from mindroom.usage.limit_store import (
     PassiveWindow,
     WindowKind,
-    build_codex_window,
     build_window,
     claude_window_metadata,
     finite_float,
     format_codex_plan,
-    format_utc_iso,
     normalize_codex_scope_key,
+    parse_codex_usage_windows,
     parse_reset_timestamp,
     sort_windows,
 )
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
     from mindroom.credentials.manager import CredentialsManager
 
 __all__ = [
@@ -102,18 +102,7 @@ def _as_mapping(value: object) -> Mapping[str, Any] | None:
 
 def _parse_codex_payload(data: Mapping[str, Any], now: datetime) -> ProbeResult:
     plan = format_codex_plan(data.get("plan_type"))
-    rate_limit = _as_mapping(data.get("rate_limit")) or {}
-    windows: dict[str, PassiveWindow] = {}
-    for slot, default_mins in (("primary", 300), ("secondary", 10080)):
-        entry = _as_mapping(rate_limit.get(f"{slot}_window"))
-        if entry is None or (used := finite_float(entry.get("used_percent"))) is None:
-            continue
-        secs, mins = finite_float(entry.get("limit_window_seconds")), finite_float(entry.get("window_minutes"))
-        duration = round(secs / 60.0) if secs and secs > 0 else (round(mins) if mins and mins > 0 else default_mins)
-        resets_at = parse_reset_timestamp(entry.get("reset_at") or entry.get("resets_at"))
-        if resets_at is None and (after := finite_float(entry.get("reset_after_seconds"))) and after > 0:
-            resets_at = format_utc_iso(now + timedelta(seconds=after))
-        windows[slot] = build_codex_window(slot, duration, used, resets_at)
+    windows = parse_codex_usage_windows(data, now=now)
     ok = bool(windows or plan)
     return ProbeResult(
         windows=sort_windows(list(windows.values())),

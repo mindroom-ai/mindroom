@@ -31,11 +31,12 @@ from mindroom.llm.errors import (
 )
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import AttemptDeadlineError, complete
+from mindroom.llm.provider import AttemptDeadlineError, TurnCompleted, complete
 from mindroom.providers import registry
 from mindroom.providers.openai import codex_usage
 from mindroom.providers.openai.build import build_provider
 from mindroom.providers.openai.codex_auth import codex_login_owner, user_codex_home, write_codex_auth
+from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from mindroom.usage import limit_store
 from tests.history_helpers import _completed_run, _summarizer
@@ -114,6 +115,25 @@ def _login(paths: RuntimePaths, connection: str) -> str:
     return f"Bearer {token}"
 
 
+def _signed_in_paths(tmp_path: Path) -> RuntimePaths:
+    paths = _encrypted_paths(tmp_path)
+    _login(paths, "work")
+    return paths
+
+
+def _reply(headers: dict[str, str] | None = None) -> httpx.Response:
+    reply = encoded_response(_responses_reply(*_text_events("Answered"), _completed()))
+    if headers is not None:
+        reply.headers.update(headers)
+    return reply
+
+
+def _fake_clock(mp: pytest.MonkeyPatch, wall_time: float) -> tuple[list[float], list[float]]:
+    wall, mono = [wall_time], [100.0]
+    mp.setattr(codex_usage, "time", SimpleNamespace(time=lambda: wall[0], monotonic=lambda: mono[0]))
+    return wall, mono
+
+
 @pytest_asyncio.fixture
 async def traffic(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Traffic]:
     """Record real SDK sends and usage probes without contacting either endpoint."""
@@ -152,7 +172,7 @@ async def traffic(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Traffic]:
         calls.sends.append(request)
         return calls.replies.pop(0) if calls.replies else answer
 
-    answer = encoded_response(_responses_reply(*_text_events("Answered"), _completed()))
+    answer = _reply()
     monkeypatch.setattr(httpx, "AsyncClient", UsageClient)
     async with httpx2.AsyncClient(transport=httpx2_transport(send)) as client:
         monkeypatch.setattr(
@@ -289,8 +309,7 @@ async def test_unverified_check_never_enters_dispatch(
     traffic: _Traffic,
     answer: dict[str, object] | httpx.Response | httpx.HTTPError,
 ) -> None:
-    paths = _encrypted_paths(tmp_path)
-    _login(paths, "work")
+    paths = _signed_in_paths(tmp_path)
     identity = build_requester_execution_identity(agent_name="agent", runtime_paths=paths, requester_id=_ALICE)
     provider = registry.build_single_model_provider(
         Config(models={"default": _model(_EXTRA)}),
@@ -330,8 +349,7 @@ async def test_spend_control_details_do_not_block_available_allowance(
     traffic: _Traffic,
     individual_limit: dict[str, object] | None,
 ) -> None:
-    paths = _encrypted_paths(tmp_path)
-    _login(paths, "work")
+    paths = _signed_in_paths(tmp_path)
     payload = _PAYLOAD | {
         "plan_type": "business",
         "spend_control": {"reached": False, "individual_limit": individual_limit},
@@ -351,8 +369,7 @@ async def test_blocked_check_does_not_retry_without_inline_media(
     monkeypatch: pytest.MonkeyPatch,
     status: int,
 ) -> None:
-    paths = _encrypted_paths(tmp_path)
-    _login(paths, "work")
+    paths = _signed_in_paths(tmp_path)
     refresh = Mock()
     monkeypatch.setattr(httpx, "post", refresh)
     provider = _guarded_provider(paths)
@@ -421,8 +438,7 @@ async def test_model_deadline_does_not_restart_allowance_check(
     owner: Literal["idle", "compaction"],
 ) -> None:
     monkeypatch.setattr(codex_usage, "_USAGE_TIMEOUT_SECONDS", 0.4)
-    paths = _encrypted_paths(tmp_path)
-    _login(paths, "work")
+    paths = _signed_in_paths(tmp_path)
     provider = _guarded_provider(paths, stream_idle_timeout_seconds=deadline_seconds)
     for _ in range(2):  # Expose an unintended restart instead of falling off the transport script.
         traffic.usage.extend((asyncio.Event() if first_stalls else httpx.Response(503), asyncio.Event()))
@@ -447,8 +463,7 @@ async def test_model_deadline_does_not_restart_allowance_check(
 
 @pytest.mark.asyncio
 async def test_compaction_deadline_after_grant_is_an_ordinary_timeout(tmp_path: Path, traffic: _Traffic) -> None:
-    paths = _encrypted_paths(tmp_path)
-    _login(paths, "work")
+    paths = _signed_in_paths(tmp_path)
     provider = _guarded_provider(paths)
     traffic.usage.append(httpx.Response(200, json=_PAYLOAD))
     traffic.replies.append(sse_response([{}], pause_seconds=2))
@@ -466,8 +481,7 @@ async def test_compaction_deadline_after_grant_is_an_ordinary_timeout(tmp_path: 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("owner", ["idle", "compaction"])
 async def test_cancellation_during_usage_check_does_not_retry(tmp_path: Path, traffic: _Traffic, owner: str) -> None:
-    paths = _encrypted_paths(tmp_path)
-    _login(paths, "work")
+    paths = _signed_in_paths(tmp_path)
     provider = _guarded_provider(paths)
     started = asyncio.Event()
     traffic.usage.extend((started, httpx.Response(200, json=_PAYLOAD)))
@@ -621,16 +635,27 @@ async def _verify(
 
 
 @pytest.mark.asyncio
-async def test_clean_codex_stream_reuses_allowance_and_updates_display(tmp_path: Path, traffic: _Traffic) -> None:
-    paths = _encrypted_paths(tmp_path)
-    _login(paths, "work")
+@pytest.mark.parametrize("close_after_turn", [False, True])
+async def test_clean_codex_stream_reuses_allowance_and_updates_display(
+    tmp_path: Path,
+    traffic: _Traffic,
+    close_after_turn: bool,
+) -> None:
+    paths = _signed_in_paths(tmp_path)
     provider = _guarded_provider(paths)
     traffic.usage.append(httpx.Response(200, json=_SAFE_PAYLOAD))
-    reply = encoded_response(_responses_reply(*_text_events("Answered"), _completed()))
-    reply.headers.update(_HEADERS)
-    traffic.replies.append(reply)
+    traffic.replies.append(_reply(_HEADERS))
 
-    await complete(provider, _REQUEST)
+    if close_after_turn:
+        stream = provider.stream(_REQUEST)
+        async with closing_async_stream(stream):
+            async for event in stream:
+                if isinstance(event, TurnCompleted):
+                    break
+            else:
+                pytest.fail("Codex did not complete the turn")
+    else:
+        await complete(provider, _REQUEST)
     await complete(provider, _REQUEST)
 
     assert (len(traffic.checks), len(traffic.sends)) == (1, 2)
@@ -645,8 +670,7 @@ async def test_clean_codex_stream_reuses_allowance_and_updates_display(tmp_path:
 
 @pytest.mark.asyncio
 async def test_caller_managed_retry_rechecks_usage_after_completion(tmp_path: Path, traffic: _Traffic) -> None:
-    paths = _encrypted_paths(tmp_path)
-    _login(paths, "work")
+    paths = _signed_in_paths(tmp_path)
     provider = _guarded_provider(paths)
     denied = _PAYLOAD | {"rate_limit": _DENIED}
     traffic.usage.extend(httpx.Response(200, json=payload) for payload in (_SAFE_PAYLOAD, denied))
@@ -659,13 +683,10 @@ async def test_caller_managed_retry_rechecks_usage_after_completion(tmp_path: Pa
 
 @pytest.mark.asyncio
 async def test_turning_guard_back_on_rechecks_after_an_unguarded_send(tmp_path: Path, traffic: _Traffic) -> None:
-    paths = _encrypted_paths(tmp_path)
-    _login(paths, "work")
+    paths = _signed_in_paths(tmp_path)
     traffic.usage.extend(httpx.Response(200, json=_SAFE_PAYLOAD) for _ in range(2))
     await complete(_guarded_provider(paths), _REQUEST)
-    reply = encoded_response(_responses_reply(*_text_events("Answered"), _completed()))
-    reply.headers.update(_HEADERS | {"x-codex-primary-used-percent": "95"})
-    traffic.replies.append(reply)
+    traffic.replies.append(_reply(_HEADERS | {"x-codex-primary-used-percent": "95"}))
     await complete(_usage_provider(paths, _EXTRA | {"require_included_usage": False}), _REQUEST)
     assert len(traffic.checks) == 1
     await complete(_guarded_provider(paths), _REQUEST)
@@ -675,8 +696,7 @@ async def test_turning_guard_back_on_rechecks_after_an_unguarded_send(tmp_path: 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["truncated", "retry"])
 async def test_unclean_attempt_drops_a_warm_grant(tmp_path: Path, traffic: _Traffic, failure: str) -> None:
-    paths = _encrypted_paths(tmp_path)
-    _login(paths, "work")
+    paths = _signed_in_paths(tmp_path)
     provider = _guarded_provider(paths)
     denial = httpx.Response(200, json=_PAYLOAD | {"rate_limit": _DENIED})
     traffic.usage.extend((httpx.Response(200, json=_SAFE_PAYLOAD), denial))
@@ -734,8 +754,7 @@ async def test_suspend_expires_grant_even_if_monotonic_clock_barely_moves(
     traffic: _Traffic,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    wall, mono = [_WINDOW["reset_at"] - 3600], [100.0]
-    monkeypatch.setattr(codex_usage, "time", SimpleNamespace(time=lambda: wall[0], monotonic=lambda: mono[0]))
+    wall, mono = _fake_clock(monkeypatch, _WINDOW["reset_at"] - 3600)
     traffic.usage.extend(httpx.Response(200, json=_SAFE_PAYLOAD) for _ in range(2))
     generation = await _verify()
     wall[0] += 899
@@ -754,8 +773,7 @@ async def test_passive_updates_can_only_shorten_grant_lifetime(
     mode: str,
 ) -> None:
     reset = _WINDOW["reset_at"]
-    wall, mono = [reset - 600], [100.0]
-    monkeypatch.setattr(codex_usage, "time", SimpleNamespace(time=lambda: wall[0], monotonic=lambda: mono[0]))
+    wall, mono = _fake_clock(monkeypatch, reset - 600)
     traffic.usage.extend(httpx.Response(200, json=_SAFE_PAYLOAD) for _ in range(2))
     generation = await _verify()
     mono[0] += 899
@@ -838,20 +856,15 @@ async def test_contradictory_passive_headers_force_next_probe(traffic: _Traffic,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("used", ["95", "100"])
 @pytest.mark.parametrize("decision", ["primary-denied", "additional-denied", "unverified"])
 async def test_high_passive_usage_needs_fresh_primary_exhaustion(
     tmp_path: Path,
     traffic: _Traffic,
-    used: str,
     decision: str,
 ) -> None:
-    paths = _encrypted_paths(tmp_path)
-    _login(paths, "work")
+    paths = _signed_in_paths(tmp_path)
     provider = _guarded_provider(paths)
-    reply = encoded_response(_responses_reply(*_text_events("Answered"), _completed()))
-    reply.headers.update(_HEADERS | {"x-codex-primary-used-percent": used})
-    traffic.replies.append(reply)
+    traffic.replies.append(_reply(_HEADERS | {"x-codex-primary-used-percent": "100"}))
     payload = {
         "primary-denied": {"rate_limit": _DENIED},
         "additional-denied": {"additional_rate_limits": [_EXTRA_LIMIT | {"rate_limit": _DENIED}]},

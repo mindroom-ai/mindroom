@@ -520,15 +520,17 @@ class ResponsesAdapter:
         auth: CodexClientAuth | None,
         *,
         force_fresh: bool,
-    ) -> tuple[str | None, int | None]:
+    ) -> tuple[str | None, int]:
         """Admit the exact selected login before the attempt is counted as dispatched."""
+        scope = (
+            codex_allowance_scope_key(auth.home, auth.owner) if auth is not None and auth.manager is not None else None
+        )
         if not self.settings.require_included_usage:
-            if self.wire.route == "codex" and auth is not None and auth.manager is not None:
-                invalidate_included_usage(codex_allowance_scope_key(auth.home, auth.owner))
-            return None, None
+            if self.wire.route == "codex":
+                invalidate_included_usage(scope)
+            return None, 0
         if auth is None or auth.manager is None:
             raise login_required_error()
-        scope = codex_allowance_scope_key(auth.home, auth.owner)
         generation = await require_included_usage(
             client.api_key,
             auth.account_id,
@@ -548,7 +550,7 @@ class ResponsesAdapter:
         auth: CodexClientAuth | None,
         request: ModelRequest,
         allowance_scope: str | None,
-        allowance_generation: int | None,
+        allowance_generation: int,
     ) -> AsyncIterator[StreamEvent]:
         with track_direct_openai_send(request):
             sdk_stream = await client.responses.create(**with_large_fields_untyped(kwargs, ("input", "tools")))
@@ -560,8 +562,7 @@ class ResponsesAdapter:
                         owner = auth.owner if auth else None
                         store_key = allowance_scope or normalize_codex_scope_key(self._codex_home(auth), owner)
                         record_codex_headers(store_key, headers)
-                    if allowance_generation is not None:
-                        observe_codex_response_headers(allowance_scope, headers, generation=allowance_generation)
+                    observe_codex_response_headers(allowance_scope, headers, generation=allowance_generation)
             async for frame in raw_stream(sdk_stream):
                 if is_heartbeat_event(frame):
                     continue
@@ -696,6 +697,7 @@ class ResponsesAdapter:
                 return
             parts = accumulator.finish()
             stop_reason = responses_stop_reason(parts)
+            completed = parts.status == "completed"
             for event in finished_turn(
                 self.identity,
                 timer,
@@ -713,7 +715,6 @@ class ResponsesAdapter:
                 ),
             ):
                 yield event
-            completed = parts.status == "completed"
         finally:
             if allowance_scope is not None and not completed:
                 invalidate_included_usage(allowance_scope)
