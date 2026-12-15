@@ -276,10 +276,10 @@ def _prepare_delivery_from_snapshot(snapshot: _StreamingDeliverySnapshot) -> _Pr
         if answer.kind == "answer" and answer.span_id == snapshot.span.span_id:
             # Checkpoint only the shown part of this answer; earlier work and restart notes stay typed.
             shown = _visible_text(answer.text, check_cutoff_mention=check_cutoff_mention)
-            presentation = with_answer(
-                replace(presentation, segments=presentation.segments[:-1]),
-                replace(answer, text="" if shown == PROGRESS_PLACEHOLDER else shown),
-            )
+            projected = replace(answer, text="" if shown == PROGRESS_PLACEHOLDER else shown)
+            base = replace(presentation, segments=presentation.segments[:-1])
+            # Keep a standalone placeholder checkpoint, but not an empty answer after a restart note.
+            presentation = with_answer(base, projected) if base.segments else replace(base, segments=(projected,))
 
     latest_for_message = (
         snapshot.latest_thread_event_id if snapshot.event_id is None and not snapshot.room_mode else None
