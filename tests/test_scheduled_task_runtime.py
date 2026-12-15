@@ -848,7 +848,8 @@ async def test_cancel_all_reports_partial_success_with_a_blocked_upgrade(tmp_pat
     config, paths, ids = _config_and_ids(tmp_path)
     room = _SharedRoom({ids["general"]: 100})
     client = room.client(ids["general"])
-    runtime = _runtime(paths, config, {})
+    bot = scheduling_bot(client, agent_name="general")
+    runtime = _runtime(paths, config, {"general": bot})
     workflow = _workflow(due=False)
     await _save_task(runtime, client, workflow)
     payload = {"workflow": workflow.model_dump_json()}

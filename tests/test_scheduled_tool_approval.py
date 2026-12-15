@@ -3120,7 +3120,7 @@ async def test_editing_a_pre_approved_task_through_tool_is_refused_before_parsin
         workflow=workflow,
     )
     with (
-        patch("mindroom.scheduling.tasks.get_scheduled_task", new=AsyncMock(return_value=record)),
+        patch("mindroom.scheduling.tasks.require_scheduled_task", new=AsyncMock(return_value=record)),
         tool_runtime_context(context),
         pytest.raises(SchedulingError, match="cannot be edited; cancel it and schedule the call again"),
     ):
