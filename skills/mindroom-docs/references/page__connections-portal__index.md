@@ -11,7 +11,7 @@ A link or a server discovered in a room does not establish trust; verify the add
 Use HTTPS for in-app Connections except on loopback addresses; saving an empty **Computer service URL** disables it for this account on this device.
 
 In-app Connections requires a compatible MindRoom server and [OpenID token binding](#token-binding), and does not share a session with the browser portal or grant dashboard or report access.
-Choose **Open in Browser** for a separate browser session, including on older servers that lack in-app support; this fallback is not shown when the server denies sign-in.
+Choose **Open in Browser** for a separate browser session, including on older servers that lack in-app support; Chat does not show this fallback when it receives a `401` or `403` sign-in refusal.
 When Chat shows **Continue in browser** for provider consent, authorize it there, then copy your one-time **Return code** to the original Connections dialog and choose **Submit code**.
 Never paste it into a conversation; a **Model accounts** device code instead goes on the provider's sign-in page.
 
@@ -19,7 +19,6 @@ Never paste it into a conversation; a **Model accounts** device code instead goe
 
 You can also open `/connections/` on a MindRoom server you trust directly in a browser without saving it in Chat.
 **Open in Browser** in web Chat starts sign-in in a new window as the Chat account, replacing any other Connections session on success; on iOS, Android, and Electron it only opens the link, without signing the browser in.
-Older web Chat opens the portal directly from the same Settings tile, and older native Chat may not show that tile at all.
 When the portal is opened directly rather than from Chat, or reloaded after the Chat tab that opened it closed, it uses the existing session or a [trusted upstream](https://docs.mindroom.chat/deployment/trusted-upstream-auth/) identity.
 Without either, the portal sends the browser to the first eligible web origin in `MINDROOM_CONNECTIONS_ALLOWED_ORIGINS`, so list the web Chat people use first.
 On a remote deployment, the portal and protected reports skip Android's `https://localhost` when choosing a default browser destination, and show sign-in directions if no other web origin is listed.
@@ -27,7 +26,7 @@ If you intentionally serve web Chat at `https://localhost` on the default HTTPS 
 Current web Chat only follows a server hint automatically if it exactly matches a configured or saved origin; otherwise select the correct server where offered.
 An older sign-in link without a server hint can still use one unambiguous room-discovered server when the homeserver binds tokens and there is no configured or saved server.
 HTTPS Chat can open an HTTP localhost portal in a separate window rather than signing in in the same tab.
-On a shared origin, update web Chat first.
+If you operate a shared-origin deployment, update web Chat before MindRoom.
 Before updating MindRoom, verify that `/manage-connections/` opens in Chat on both navigation and reload and that `/connections` still reaches the standalone backend.
 If the browser is still running an older copy of Chat, reload Chat to get the update, then reopen the original report or portal link.
 Older split-origin Chat ignores the server hint and signs in automatically only when it finds one server.
@@ -156,6 +155,8 @@ Exclude `/connections` from the other application's service-worker navigation fa
 Portal assets are served under `/connections/assets/`, so root `/assets/` can keep serving the other application.
 
 ## Troubleshooting
+
+If the browser blocks the in-app sign-in CORS preflight, Chat cannot read a `401` or `403` response; check that `MINDROOM_CONNECTIONS_ALLOWED_ORIGINS` allows the exact client origin.
 
 | Status and message | Fix |
 | --- | --- |
