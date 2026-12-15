@@ -64,6 +64,7 @@ from mindroom.history.storage import (
     remove_history_of_redacted_events,
     set_pending_idle_compaction,
 )
+from mindroom.history.summarizer import load_summarizer
 from mindroom.history.summary_message import compaction_summary_message
 from mindroom.history.types import HistoryScope
 from mindroom.history.warm_frames import (
@@ -1943,7 +1944,6 @@ async def test_required_foreground_compaction_forks_after_idle_refresh(
     assert len(_keep_warm_usage(store)) == 1
 
     case.now = _T0 + 70 * 60
-    load_summarizer = history_runtime.load_summarizer
     monkeypatch.setattr(
         history_runtime,
         "load_summarizer",
