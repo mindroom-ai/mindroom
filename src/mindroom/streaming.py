@@ -51,7 +51,6 @@ from mindroom.reply_presentation import (
     render_body,
     render_stream_body,
     with_answer,
-    with_display_body,
 )
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.streaming_warmup import RenderedWarmupLine, WorkerWarmupState
@@ -268,17 +267,19 @@ def _visible_text(
 
 def _prepare_delivery_from_snapshot(snapshot: _StreamingDeliverySnapshot) -> _PreparedStreamingDelivery:
     """Format one outbound payload from immutable stream state."""
-    display_text = _visible_text(
-        snapshot.body,
-        # Rendering segments trims text; only a word at the raw span's open end might be cut off.
-        check_cutoff_mention=bool(snapshot.span.text[-1:].strip()),
-    )
+    # Rendering segments trims text; only a word at the raw span's open end might be cut off.
+    check_cutoff_mention = bool(snapshot.span.text[-1:].strip())
+    display_text = _visible_text(snapshot.body, check_cutoff_mention=check_cutoff_mention)
     presentation = snapshot.presentation
-    if snapshot.body.strip() and display_text != snapshot.body:
-        # The journal is also the source for Stop/restart notes. Record what could
-        # actually have been shown, not a withheld block or mention, or a transport placeholder.
-        shown = "" if display_text == PROGRESS_PLACEHOLDER else display_text
-        presentation = with_display_body(presentation, shown, render_body(presentation)[1])
+    if snapshot.body.strip() and display_text != snapshot.body and presentation.segments:
+        answer = presentation.segments[-1]
+        if answer.kind == "answer" and answer.span_id == snapshot.span.span_id:
+            # Checkpoint only the shown part of this answer; earlier work and restart notes stay typed.
+            shown = _visible_text(answer.text, check_cutoff_mention=check_cutoff_mention)
+            presentation = with_answer(
+                replace(presentation, segments=presentation.segments[:-1]),
+                replace(answer, text="" if shown == PROGRESS_PLACEHOLDER else shown),
+            )
 
     latest_for_message = (
         snapshot.latest_thread_event_id if snapshot.event_id is None and not snapshot.room_mode else None

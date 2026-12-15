@@ -2311,11 +2311,20 @@ async def test_silent_schedule_bounds_frozen_audits_for_encrypted_delivery(
 
 
 @pytest.mark.usefixtures("echo_tool")
-@pytest.mark.parametrize("earlier_text", [None, "", "First finding."], ids=["silent", "tools-only", "finding"])
+@pytest.mark.parametrize(
+    ("earlier_text", "withheld_fence"),
+    [
+        pytest.param(None, False, id="silent"),
+        pytest.param("", False, id="tools-only"),
+        pytest.param("First finding.", False, id="finding"),
+        pytest.param("", True, id="withheld_fence"),
+    ],
+)
 async def test_automation_no_report_after_restarting_a_tool_run(  # noqa: PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     earlier_text: str | None,
+    withheld_fence: bool,
 ) -> None:
     """An audit keeps prior tool work but can't retire a parent that showed a finding."""
     running, release = asyncio.Event(), asyncio.Event()
@@ -2332,6 +2341,8 @@ async def test_automation_no_report_after_restarting_a_tool_run(  # noqa: PLR091
     before = calls(tool_call("echo", "before", text="before"), content=earlier_text)
     second_finding = "Second finding." if earlier_text else None
     middle = calls(tool_call("echo", "middle", text="middle"), content=second_finding)
+    fence = '```interactive\n{"question": "unfinished"'
+    second = _streams_then_blocks(fence, running) if withheld_fence else middle
     after = calls(tool_call("echo", "after", text="after"))
     turn = await _turn(
         tmp_path,
@@ -2339,13 +2350,19 @@ async def test_automation_no_report_after_restarting_a_tool_run(  # noqa: PLR091
         streaming=False,
         show_tool_calls=visible,
         tools=[_ECHO_TOOL],
-        scripts={"default": [before, *([middle] if visible else [[_blocks(running)]]), after, answer("NO_REPLY")]},
+        scripts={"default": [before, second if visible else [_blocks(running)], after, answer("NO_REPLY")]},
     )
     request = _auditable_schedule(_plain_request(_target()), visible=visible)
     checkpoints: list[Presentation] = []
 
     async def checkpoint() -> None:
-        await _wait_shown(turn, f"`echo` [{len(checkpoints) + 1}]")
+        index = len(checkpoints) + 1
+        marker = (
+            ("`echo` [1]", _RESTART_INTERRUPTED_RESPONSE_NOTE, "`echo` [2]")[index - 1]
+            if withheld_fence
+            else f"`echo` [{index}]"
+        )
+        await _wait_shown(turn, marker)
         shown = await turn.reply()
         checkpoints.append(decode_presentation(shown.possibly_shown or shown.presentation))
 
@@ -2380,9 +2397,14 @@ async def test_automation_no_report_after_restarting_a_tool_run(  # noqa: PLR091
     assert final.state is (rl.ReplyState.COMPLETED if earlier_text else rl.ReplyState.GONE)
     for index, checkpoint in enumerate(checkpoints, start=1):
         body, trace = render_body(checkpoint)
-        assert [call.tool_call_id for call in trace] == ["before", "middle", "after"][:index]
-        assert body.count(_RESTART_INTERRUPTED_RESPONSE_NOTE) == index - 1
-        assert [segment.kind for segment in checkpoint.segments] == ["answer", *(["note", "answer"] * (index - 1))]
+        assert fence not in body
+        calls_so_far = ["before", "middle", "after"][:index]
+        expected_calls = [call for call in calls_so_far if not withheld_fence or call != "middle"]
+        expected_kinds = ["answer", *(["note", "answer"] * (index - 1))]
+        assert [call.tool_call_id for call in trace] == expected_calls
+        assert body.count(_RESTART_INTERRUPTED_RESPONSE_NOTE) == (min(1, index - 1) if withheld_fence else index - 1)
+        expected_kinds = expected_kinds[:index] if withheld_fence else expected_kinds
+        assert [segment.kind for segment in checkpoint.segments] == expected_kinds
     if earlier_text:
         assert not turn.homeserver.audits
         assert final.event_id == prior.event_id
@@ -2414,10 +2436,10 @@ async def test_automation_no_report_after_restarting_a_tool_run(  # noqa: PLR091
     [content] = turn.homeserver.audits.values()
     assert await turn.span_outcomes() == [rl.SpanOutcome.LOST] * (2 if visible else 1) + [rl.SpanOutcome.SUPPRESSED]
     events = _trace_events(content)
-    call_ids = ["before", "middle", "after"] if visible else ["before", "after"]
+    call_ids = ["before", "middle", "after"] if visible and not withheld_fence else ["before", "after"]
     assert [(call["tool_name"], call["tool_call_id"]) for call in events] == [("echo", call) for call in call_ids]
     assert [event["type"] for event in events[:-1]] == (
-        ["tool_call_started", "tool_call_started"] if visible else ["tool_call_completed"]
+        ["tool_call_started"] * (len(call_ids) - 1) if visible else ["tool_call_completed"]
     )
     assert visible or "echoed before" in events[0]["result_preview"]
     assert "echoed after" in events[-1]["result_preview"]
