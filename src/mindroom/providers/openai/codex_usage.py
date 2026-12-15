@@ -21,18 +21,32 @@ _INCLUDED_PLANS = {"free", "go", "plus", "pro", "prolite", "promax", "team", "bu
 
 
 type _UsageResult = dict[str, Any] | Literal["not_signed_in", "probe_failed"]
+type _UsageAttempt = _UsageResult | Literal["transient"]
 
 
-async def fetch_usage_json(url: str, headers: dict[str, str]) -> _UsageResult:
-    """Read a provider's usage object without following redirects or surfacing upstream errors."""
+async def _read_usage(url: str, headers: dict[str, str], *, overall_timeout: float | None = None) -> _UsageAttempt:
+    interrupted: _UsageAttempt = "transient"
     try:
-        async with httpx.AsyncClient(timeout=_USAGE_TIMEOUT_SECONDS, follow_redirects=False) as client:
-            response = await client.get(url, headers=headers)
+        async with (
+            asyncio.timeout(overall_timeout),
+            httpx.AsyncClient(timeout=_USAGE_TIMEOUT_SECONDS, follow_redirects=False) as client,
+            client.stream("GET", url, headers=headers) as response,
+        ):
+            # Keep refusals and backoff even if reading or closing the response is interrupted.
+            if response.status_code in {401, 403}:
+                interrupted = "not_signed_in"
+            elif (
+                response.status_code not in {200, 500, 502, 503, 504}
+                or "retry-after" in response.headers
+                or "retry-after-ms" in response.headers
+            ):
+                interrupted = "probe_failed"
+            if response.status_code != 200:
+                return interrupted
+            await response.aread()
+    except (TimeoutError, httpx.TimeoutException, httpx.NetworkError):
+        return interrupted
     except Exception:
-        return "probe_failed"
-    if response.status_code in {401, 403}:
-        return "not_signed_in"
-    if response.status_code != 200:
         return "probe_failed"
     try:
         data = response.json()
@@ -41,12 +55,22 @@ async def fetch_usage_json(url: str, headers: dict[str, str]) -> _UsageResult:
     return data if isinstance(data, dict) else "probe_failed"
 
 
-async def fetch_codex_usage(token: str, account_id: str | None) -> _UsageResult:
-    """Read official Codex usage for the supplied login, without borrowing any credentials."""
+async def fetch_usage_json(url: str, headers: dict[str, str]) -> _UsageResult:
+    """Read a provider's usage object once without following redirects or surfacing upstream errors."""
+    result = await _read_usage(url, headers)
+    return "probe_failed" if result == "transient" else result
+
+
+def _codex_headers(token: str, account_id: str | None) -> dict[str, str]:
     headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
     if account_id:
         headers["ChatGPT-Account-Id"] = account_id
-    return await fetch_usage_json(_CODEX_USAGE_URL, headers)
+    return headers
+
+
+async def fetch_codex_usage(token: str, account_id: str | None) -> _UsageResult:
+    """Read official Codex usage for the supplied login, without borrowing any credentials."""
+    return await fetch_usage_json(_CODEX_USAGE_URL, _codex_headers(token, account_id))
 
 
 def _reset_at(windows: list[dict[str, Any]]) -> str | None:
@@ -129,11 +153,11 @@ def _included_usage_block(payload: object, account_id: str | None) -> str | None
 
 
 async def require_included_usage(token: str, account_id: str | None, *, provider: str) -> None:
-    """Check this send's login once; never authorize based on credits or retry a failed usage check."""
-    payload = None
-    with suppress(TimeoutError):
-        async with asyncio.timeout(_USAGE_TIMEOUT_SECONDS):
-            payload = await fetch_codex_usage(token, account_id)
+    """Require fresh allowance for this send, retrying only a transient read failure once."""
+    headers = _codex_headers(token, account_id)
+    payload = await _read_usage(_CODEX_USAGE_URL, headers, overall_timeout=_USAGE_TIMEOUT_SECONDS)
+    if payload == "transient":
+        payload = await _read_usage(_CODEX_USAGE_URL, headers, overall_timeout=_USAGE_TIMEOUT_SECONDS)
     message = (
         "Could not verify Codex included usage. Check or reconnect your Codex sign-in in Connections. "
         "This attempt was not sent."

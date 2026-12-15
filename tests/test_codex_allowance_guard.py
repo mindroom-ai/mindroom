@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
@@ -24,10 +25,11 @@ from mindroom.llm.media import Image
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import complete
 from mindroom.providers import registry
+from mindroom.providers.openai import codex_usage
 from mindroom.providers.openai.build import build_provider
 from mindroom.providers.openai.codex_auth import user_codex_home, write_codex_auth
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
-from tests.providers.golden_support import encoded_response, httpx2_transport
+from tests.providers.golden_support import PacedBytes, encoded_response, httpx2_transport
 from tests.providers.openai_family_support import unsigned_jwt
 from tests.providers.test_openai_family_wire import _completed, _item_event, _responses_reply, _text_events
 from tests.test_codex_user_auth import _ALICE, _REQUEST, _encrypted_paths
@@ -48,7 +50,7 @@ _PAYLOAD = {"plan_type": "pro", "account_id": "acct-work", "rate_limit": _ALLOWE
 
 @dataclass
 class _Traffic:
-    usage: list[httpx.Response | httpx.HTTPError] = field(default_factory=list)
+    usage: list[httpx.Response | httpx.HTTPError | asyncio.Event] = field(default_factory=list)
     replies: list[httpx.Response] = field(default_factory=list)
     checks: list[httpx.Request] = field(default_factory=list)
     sends: list[httpx2.Request] = field(default_factory=list)
@@ -76,13 +78,16 @@ async def traffic(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Traffic]:
     """Record real SDK sends and usage probes without contacting either endpoint."""
     calls = _Traffic()
 
-    def check(request: httpx.Request) -> httpx.Response:
+    async def check(request: httpx.Request) -> httpx.Response:
         assert request.method == "GET"
         assert str(request.url) == "https://chatgpt.com/backend-api/wham/usage"
         calls.checks.append(request)
         answer = calls.usage.pop(0)
         if isinstance(answer, httpx.HTTPError):
             raise answer
+        if isinstance(answer, asyncio.Event):
+            answer.set()
+            return await asyncio.Future[httpx.Response]()  # Stall until the check is cancelled.
         return answer
 
     class UsageClient(httpx.AsyncClient):
@@ -208,8 +213,11 @@ def test_guard_config_has_no_unguarded_fallbacks() -> None:
         ),
         httpx.Response(200, content=b"not JSON"),
         httpx.Response(302, headers={"Location": "https://example.org/redirect"}),
-        httpx.Response(503),
-        httpx.ReadTimeout("upstream private detail"),
+        httpx.Response(429, stream=PacedBytes((b"upstream private detail",), drop=True)),
+        httpx.Response(501),
+        httpx.Response(503, headers={"Retry-After": "60"}, stream=PacedBytes((b"try later",), drop=True)),
+        httpx.Response(503, headers={"Retry-After-MS": "60000"}),
+        httpx.RemoteProtocolError("malformed response"),
     ],
 )
 async def test_unverified_check_never_enters_dispatch(
@@ -226,6 +234,7 @@ async def test_unverified_check_never_enters_dispatch(
         execution_identity=identity,
     )
     traffic.usage.append(httpx.Response(200, json=_PAYLOAD | answer) if isinstance(answer, dict) else answer)
+    traffic.usage.append(httpx.Response(200, json=_PAYLOAD))
     on_send = AsyncMock()
     with pytest.raises(ProviderError, match="Could not verify Codex included usage") as error:
         await complete(provider, replace(_REQUEST, on_send=on_send))
@@ -253,7 +262,9 @@ async def test_blocked_check_does_not_retry_without_inline_media(
         paths,
         execution_identity=identity,
     )
-    traffic.usage.extend((httpx.Response(status, text="upstream private detail"), httpx.Response(200, json=_PAYLOAD)))
+    attempts = 2 if status == 503 else 1
+    traffic.usage.extend(httpx.Response(status, text="upstream private detail") for _ in range(attempts))
+    traffic.usage.append(httpx.Response(200, json=_PAYLOAD))
     on_send = AsyncMock()
     image = Image(id="att_photo", content=b"PNG photo", mime_type="image/png")
     message = replace(_REQUEST.messages[0], images=(image,))
@@ -261,7 +272,7 @@ async def test_blocked_check_does_not_retry_without_inline_media(
         await complete(provider, replace(_REQUEST, messages=(message,), on_send=on_send))
     assert error.value.code == CODEX_INCLUDED_USAGE_BLOCKED
     assert not error.value.retryable
-    assert len(traffic.checks) == 1
+    assert len(traffic.checks) == attempts
     on_send.assert_not_awaited()
     assert traffic.sends == []
     refresh.assert_not_called()
@@ -269,6 +280,52 @@ async def test_blocked_check_does_not_retry_without_inline_media(
     assert "upstream private detail" not in str(error.value)
     if status in (401, 403):
         assert "reconnect your Codex sign-in in Connections" in str(error.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [500, 502, 503, 504, httpx.ReadTimeout, httpx.ReadError, "outer-timeout"])
+async def test_transient_usage_failure_rechecks_same_login_before_one_send(
+    tmp_path: Path,
+    traffic: _Traffic,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: int | type[httpx.HTTPError] | str,
+) -> None:
+    paths = _encrypted_paths(tmp_path)
+    work = _login(paths, "work")
+    identity = build_requester_execution_identity(agent_name="agent", runtime_paths=paths, requester_id=_ALICE)
+    provider = registry.build_model_provider(
+        Config(models={"default": _model(_EXTRA)}),
+        paths,
+        execution_identity=identity,
+    )
+    if isinstance(failure, str):
+        monkeypatch.setattr(codex_usage, "_USAGE_TIMEOUT_SECONDS", 0.05)
+        traffic.usage.append(asyncio.Event())
+    else:
+        response = httpx.Response(failure) if isinstance(failure, int) else failure("connection interrupted")
+        traffic.usage.append(response)
+    traffic.usage.append(httpx.Response(200, json=_PAYLOAD))
+
+    await complete(provider, _REQUEST)
+
+    assert len(traffic.checks) == 2
+    assert len(traffic.sends) == 1
+    for request in (*traffic.checks, *traffic.sends):
+        assert request.headers["authorization"] == work
+        assert request.headers["chatgpt-account-id"] == "acct-work"
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_usage_check_does_not_retry(traffic: _Traffic) -> None:
+    started = asyncio.Event()
+    traffic.usage.extend((started, httpx.Response(200, json=_PAYLOAD)))
+    async with asyncio.TaskGroup() as tasks:
+        checking = tasks.create_task(codex_usage.require_included_usage("token", "acct-work", provider="codex"))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        checking.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await checking
+    assert len(traffic.checks) == 1
 
 
 @pytest.mark.asyncio
@@ -309,6 +366,7 @@ async def test_selected_connection_checks_every_send_and_recovers(
             _PAYLOAD | {"additional_rate_limits": [_EXTRA_LIMIT]},
         )
     )
+    traffic.usage.insert(1, httpx.Response(503))
     call = {
         "id": "fc_1",
         "type": "function_call",
@@ -335,7 +393,7 @@ async def test_selected_connection_checks_every_send_and_recovers(
     on_send.assert_not_awaited()
     unguarded = registry.build_model_provider(config, paths, "personal", execution_identity=identity)
     await complete(unguarded, _REQUEST)
-    assert len(traffic.checks) == 3
+    assert len(traffic.checks) == 4
     await complete(guarded, followup)
     on_send.assert_awaited_once()
     assert [r.headers["authorization"] for r in traffic.sends] == [work, personal, work]
