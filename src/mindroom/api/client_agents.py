@@ -52,10 +52,11 @@ def _visible_agents(
     runtime_paths: RuntimePaths,
     memberships: AgentReplyMembershipIndex,
     embedded: EmbeddedRuntime | None,
-) -> tuple[list[ClientAgent], bool]:
+    live_owners: dict[str, list[str]] | None,
+) -> tuple[list[ClientAgent], bool] | None:
+    """Scan visibility, returning None if a candidate needs a live roster read first."""
     requester = resolve_human_requester_alias(user_id, config, runtime_paths)
     agents: list[ClientAgent] = []
-    live_owners: dict[str, list[str]] | None = None
     pending = False
     for entity_id, name in sorted(prepared_entity_names_by_user_id(config, runtime_paths).items()):
         team = config.teams.get(name)
@@ -69,7 +70,7 @@ def _visible_agents(
                 continue
             # The roster can revoke an owner before the next config publication.
             if live_owners is None:
-                live_owners = live_generated_agent_owners(runtime_paths)
+                return None
             if requester not in live_owners.get(name, ()):
                 continue
         membership_pending = False
@@ -118,6 +119,7 @@ async def list_client_agents(
     """List prepared agents and teams the viewer may discover, including unjoined responders."""
     snapshot = bind_current_request_snapshot(request)
     refreshed = False
+    live_owners: dict[str, list[str]] | None = None
     while True:
         config, runtime_paths = snapshot.runtime_config, snapshot.runtime_paths
         if config is None:
@@ -130,11 +132,21 @@ async def list_client_agents(
         if not refreshed and embedded is not None and memberships.needs_refresh(config):
             snapshot = await _refresh_memberships_and_rebind_snapshot(request, embedded)
             refreshed = True
+            live_owners = None
             continue
-        agents, pending = _visible_agents(user.user_id, config, runtime_paths, memberships, embedded)
+        visibility = _visible_agents(user.user_id, config, runtime_paths, memberships, embedded, live_owners)
+        if visibility is None:
+            owners = await asyncio.to_thread(live_generated_agent_owners, runtime_paths)
+            current = rebind_current_request_snapshot(request)
+            # Recheck loop-owned state even if config did not change during the read.
+            live_owners = owners if current is snapshot else None
+            snapshot = current
+            continue
+        agents, pending = visibility
         if pending and not refreshed and embedded is not None:
             snapshot = await _refresh_memberships_and_rebind_snapshot(request, embedded)
             refreshed = True
+            live_owners = None
             continue
         if pending and embedded is not None and not memberships.knows_joined_rooms():
             raise HTTPException(503, "Room membership is currently unavailable.")
