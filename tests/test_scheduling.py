@@ -763,7 +763,7 @@ async def test_run_once_task_executes_latest_state_workflow_and_marks_it_complet
     record = _record("s1_task_once_update_807131ebc7dc0460", updated_workflow)
 
     with (
-        patch("mindroom.scheduling.runtime.get_scheduled_task", new=AsyncMock(side_effect=[record, record])),
+        patch("mindroom.scheduling.runtime.get_scheduled_task", new=AsyncMock(return_value=record)),
         patch(
             "mindroom.scheduling.executor.execute_scheduled_workflow",
             new=AsyncMock(return_value=ScheduledWorkflowOutcome(status="delivered")),
@@ -860,7 +860,8 @@ async def test_run_once_task_retries_transient_state_read_failure(tmp_path: Path
         )
 
     sleep.assert_awaited_once()
-    assert sum(SCHEDULED_SLOT_EVENT_TYPE in call.args[2] for call in client._send.await_args_list) == 3
+    # Failed fetch, retry, post-readiness recheck, then settlement.
+    assert sum(SCHEDULED_SLOT_EVENT_TYPE in call.args[2] for call in client._send.await_args_list) == 4
     execute.assert_awaited_once()
     failure_notice.assert_not_awaited()
     assert client.room_put_state.await_args.kwargs["content"]["status"] == "completed"
@@ -887,7 +888,7 @@ async def test_run_once_task_marks_failed_after_execution_failure() -> None:
     with (
         patch(
             "mindroom.scheduling.runtime.get_scheduled_task",
-            new=AsyncMock(side_effect=[pending_record, pending_record]),
+            new=AsyncMock(return_value=pending_record),
         ),
         patch(
             "mindroom.scheduling.executor.execute_scheduled_workflow",
@@ -946,13 +947,14 @@ async def test_run_cron_task_executes_latest_state_workflow(tmp_path: Path) -> N
     admin = object()
 
     record = _record("s1_task_cron_update_1dbfabce7f679503", updated_workflow)
+    execute_mock = AsyncMock(return_value=ScheduledWorkflowOutcome(status="delivered"))
 
     with (
-        patch("mindroom.scheduling.runtime.get_scheduled_task", new=AsyncMock(side_effect=[record, record])),
         patch(
-            "mindroom.scheduling.executor.execute_scheduled_workflow",
-            new=AsyncMock(return_value=ScheduledWorkflowOutcome(status="delivered")),
-        ) as execute_mock,
+            "mindroom.scheduling.runtime.get_scheduled_task",
+            new=AsyncMock(side_effect=lambda **_kwargs: None if execute_mock.await_count else record),
+        ),
+        patch("mindroom.scheduling.executor.execute_scheduled_workflow", new=execute_mock),
         patch("mindroom.scheduling.runtime.plan_recurring_occurrence", return_value=occurrence),
     ):
         await run_cron_task(
