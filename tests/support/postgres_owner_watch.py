@@ -1,18 +1,15 @@
-"""Detached FIFO reader for Docker daemons that cannot share the owner's kernel."""
+"""Launch and reap disposable Postgres for Docker daemons outside the owner's kernel."""
 
 from __future__ import annotations
 
+import json
 import os
 import selectors
 import shutil
 import subprocess
 import sys
-import time
+from contextlib import suppress
 from pathlib import Path
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from io import FileIO
 
 
 def _owner_at_eof(owner_fd: int) -> bool:
@@ -22,92 +19,61 @@ def _owner_at_eof(owner_fd: int) -> bool:
         return False
 
 
-def _wait_for_owner(owner_fd: int, creator: FileIO, ready_fd: int, startup_timeout: float) -> bytes:
-    """Return the creator status once the owner dies, or exit early for a loser."""
+def _wait_for_owner_eof(owner_fd: int) -> None:
     with selectors.DefaultSelector() as selector:
         selector.register(owner_fd, selectors.EVENT_READ)
-        selector.register(creator, selectors.EVENT_READ)
-        os.write(ready_fd, b"1")
-        os.close(ready_fd)
-        status = b""
-        deadline = None
-        # On macOS 27, neither kqueue nor poll wakes when the last FIFO
-        # writer closes, even though a nonblocking read then returns EOF.
+        # Darwin can miss the last writer closing, even though read sees EOF.
         timeout = 0.25 if sys.platform == "darwin" else None
-        while True:
-            # Check before waiting too: the owner may have died before open.
-            if deadline is None and _owner_at_eof(owner_fd):
-                selector.unregister(owner_fd)
-                deadline = time.monotonic() + startup_timeout
-            if deadline is not None:
-                timeout = deadline - time.monotonic()
-                if creator.closed or timeout <= 0:
-                    return status
-            for key, _ in selector.select(timeout):
-                if key.fileobj is creator:
-                    status = creator.read(1)
-                    selector.unregister(creator)
-                    creator.close()
-                    if status == b"0":
-                        return status
+        while not _owner_at_eof(owner_fd):
+            selector.select(timeout)
 
 
-def _remove_if_owned(docker: str, container: str, run_id: str) -> bool:
-    inspect = subprocess.run(
-        [
-            docker,
-            "container",
-            "inspect",
-            "--format",
-            '{{.Id}}\t{{index .Config.Labels "mindroom.pytest.run"}}',
-            container,
-        ],
-        capture_output=True,
-        check=False,
-        text=True,
-        timeout=5,
-    )
-    if inspect.returncode and "No such container" in inspect.stderr:
-        return False
-    inspect.check_returncode()
-    container_id, _, label = inspect.stdout.rstrip("\n").partition("\t")
-    if container_id and label == run_id:
-        # Remove the verified ID, not a name that might have been reused.
-        removed = subprocess.run(
-            [docker, "rm", "-f", "-v", container_id],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=5,
-        )
-        if "No such container" not in removed.stderr:
-            removed.check_returncode()
-    return True
+def _report_result(result_fd: int, result: subprocess.CompletedProcess[str]) -> None:
+    # The caller may have been killed while Docker was starting the server.
+    with suppress(OSError), os.fdopen(result_fd, "w", encoding="utf-8") as stream:
+        json.dump({"returncode": result.returncode, "stdout": result.stdout, "stderr": result.stderr}, stream)
 
 
-def _main() -> int:
-    pipe_path, docker, container, run_id, ready, creator, startup_timeout = sys.argv[1:]
-    pipe = Path(pipe_path)
-    ready_fd = int(ready)
+def _launch(pipe: Path, result_fd: int, timeout: float, command: list[str]) -> int:
     try:
         owner_fd = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)
     except OSError:
-        os.write(ready_fd, b"0")
-        os.close(ready_fd)
+        os.close(result_fd)
         return 1
-    with os.fdopen(owner_fd, "rb", buffering=0), os.fdopen(int(creator), "rb", buffering=0) as creator_pipe:
-        status = _wait_for_owner(owner_fd, creator_pipe, ready_fd, float(startup_timeout))
-    if status == b"0":
-        return 0
-    try:
-        # Losing the creator before it reported success does not mean the
-        # daemon abandoned an in-flight create. Give it time to register.
-        deadline = time.monotonic() + 5
-        while not _remove_if_owned(docker, container, run_id) and status != b"1" and time.monotonic() < deadline:
-            time.sleep(0.2)
-    finally:
-        shutil.rmtree(pipe.parent, ignore_errors=True)
+    with os.fdopen(owner_fd, "rb"):
+        if _owner_at_eof(owner_fd):
+            _report_result(result_fd, subprocess.CompletedProcess(command, 1, "", "Postgres test owner already exited"))
+            shutil.rmtree(pipe.parent, ignore_errors=True)
+            return 0
+        # Only the detached watcher starts Docker. It can wait for the actual
+        # result after SIGKILL and never tries to remove a container mid-start.
+        result = subprocess.run(command, check=False, capture_output=True, text=True)
+        _report_result(result_fd, result)
+        if result.returncode != 0:
+            return 0  # A conflict loser owns neither the container nor the FIFO.
+        try:
+            _wait_for_owner_eof(owner_fd)
+            removed = subprocess.run(
+                [command[0], "rm", "-f", "-v", result.stdout.strip()],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+            if "No such container" not in removed.stderr:
+                removed.check_returncode()
+        finally:
+            shutil.rmtree(pipe.parent, ignore_errors=True)
     return 0
+
+
+def _main() -> int:
+    # Popen started a fresh session. Fork from this single-threaded process
+    # so pytest can reap its child immediately, even inside pytest.main().
+    if os.fork() > 0:
+        os._exit(0)
+    pipe, result_fd, timeout, *command = sys.argv[1:]
+    return _launch(Path(pipe), int(result_fd), float(timeout), command)
 
 
 if __name__ == "__main__":

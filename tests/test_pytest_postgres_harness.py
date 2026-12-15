@@ -11,15 +11,17 @@ import subprocess
 import sys
 import time
 import uuid
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
+from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
 
-from tests.support import postgres, postgres_owner_watch
+from tests.support import postgres
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
     from pytest_mock import MockerFixture
 
@@ -63,18 +65,21 @@ def test_postgres_server_watches_the_run_that_owns_it() -> None:
 
 
 @pytest.mark.parametrize(
-    ("platform", "docker_host", "server", "returncode", "expected"),
+    ("platform", "docker_host", "docker_context", "server", "returncode", "expected"),
     [
-        ("linux", "", "linux\tkernel\tlocal", 0, True),
-        ("linux", "unix:///run/user/docker.sock", "linux\tkernel\tlocal", 0, True),
-        ("linux", "ssh://remote", "linux\tkernel\tlocal", 0, False),
-        ("linux", "tcp://remote:2376", "linux\tkernel\tlocal", 0, False),
-        ("linux", "", "linux\tkernel\tdocker-desktop", 0, False),
-        ("linux", "", "linux\tvm-kernel\tvm", 0, False),
-        ("linux", "", "windows\tkernel\tlocal", 0, False),
-        ("darwin", "", "linux\tkernel\tcolima", 0, False),
-        ("linux", "", "", 0, False),
-        ("linux", "", "", 1, None),
+        ("linux", "", "", "linux\tkernel\tlocal", 0, True),
+        ("linux", "", "default", "linux\tkernel\tlocal", 0, True),
+        ("linux", "", "remote", "linux\tkernel\tlocal", 0, False),
+        ("linux", "", "", "linux\tkernel\tremote", 0, False),
+        ("linux", "unix:///run/user/docker.sock", "", "linux\tkernel\tlocal", 0, True),
+        ("linux", "ssh://remote", "", "linux\tkernel\tlocal", 0, False),
+        ("linux", "tcp://remote:2376", "", "linux\tkernel\tlocal", 0, False),
+        ("linux", "", "", "linux\tkernel\tdocker-desktop", 0, False),
+        ("linux", "", "", "linux\tvm-kernel\tvm", 0, False),
+        ("linux", "", "", "windows\tkernel\tlocal", 0, False),
+        ("darwin", "", "", "linux\tkernel\tcolima", 0, False),
+        ("linux", "", "", "", 0, False),
+        ("linux", "", "", "", 1, None),
     ],
 )
 def test_postgres_detects_same_kernel_docker(
@@ -83,6 +88,7 @@ def test_postgres_detects_same_kernel_docker(
     *,
     platform: str,
     docker_host: str,
+    docker_context: str,
     server: str,
     returncode: int,
     expected: bool | None,
@@ -91,6 +97,7 @@ def test_postgres_detects_same_kernel_docker(
     monkeypatch.setattr(sys, "platform", platform)
     monkeypatch.setattr(os, "uname", lambda: os.uname_result(("Linux", "local", "kernel", "", "")))
     monkeypatch.setenv("DOCKER_HOST", docker_host)
+    monkeypatch.setenv("DOCKER_CONTEXT", docker_context)
     mocker.patch.object(
         subprocess,
         "run",
@@ -232,11 +239,8 @@ def test_owner_pipe_reports_the_owner_s_death_and_nothing_else() -> None:
         shutil.rmtree(postgres._owner_pipe_dir(run_id), ignore_errors=True)
 
 
-# In the early case, hand the real Docker argv to the parent instead of waiting
-# for docker run in the owner. This makes the registration-after-death window
-# deterministic without slowing Postgres down or changing its entrypoint.
+_REPO_ROOT = Path(__file__).resolve().parents[1]
 _OWNER_PROCESS = """\
-import json
 import signal
 import sys
 from pathlib import Path
@@ -245,20 +249,17 @@ from tests.support import postgres
 
 root, run_id, stage = sys.argv[1:]
 postgres._OWNER_PIPE_ROOT = Path(root)
-postgres._hold_owner_pipe(run_id)
-if stage != "serving":
-    run = postgres.subprocess.run
+owner_fd = postgres._hold_owner_pipe(run_id)
+if stage == "serving-host":
+    postgres._docker_shares_host_kernel = lambda _: False
+if stage == "before-readiness":
+    # docker run completed, but don't wait for the database to accept queries.
+    def pause_before_ready(*args):
+        print("started", flush=True)
+        while True:
+            signal.pause()
 
-    def hold_create_result(argv, **kwargs):
-        if argv[1] == "run":
-            if stage == "bootstrap":
-                run(argv, **kwargs).check_returncode()
-            print(json.dumps(argv), flush=True)
-            while True:
-                signal.pause()
-        return run(argv, **kwargs)
-
-    postgres.subprocess.run = hold_create_result
+    postgres._wait_for_postgres_container_port = pause_before_ready
 
 for url in postgres.postgres_journal_server("harness", run_id):
     print(url, flush=True)
@@ -272,6 +273,7 @@ def _disposable_owner(docker: str, run_id: str, stage: str) -> Iterator[tuple[su
     name = postgres._POSTGRES_JOURNAL_CONTAINER_PREFIX + run_id
     with subprocess.Popen(
         [sys.executable, "-c", _OWNER_PROCESS, str(postgres._OWNER_PIPE_ROOT), run_id, stage],
+        cwd=_REPO_ROOT,
         stdout=subprocess.PIPE,
         text=True,
     ) as owner:
@@ -315,42 +317,160 @@ def _query_postgres(url: str) -> None:
         assert db.execute("SELECT 1").fetchone() == (1,)
 
 
-@pytest.mark.parametrize("stage", ["serving", "bootstrap", "early"])
+@pytest.mark.parametrize("stage", ["serving", "serving-host", "before-readiness"])
 def test_postgres_owner_sigkill_across_docker(postgres_journal_url: str, testrun_uid: str, stage: str) -> None:
-    """An owner is watched across Docker, before bootstrap and while serving."""
+    """The reaper removes only its own container, at startup and while serving."""
     docker = shutil.which("docker")
     assert docker is not None  # The sibling fixture already started Docker.
     run_id = f"{testrun_uid}-harness-{uuid.uuid4().hex}"
     with _disposable_owner(docker, run_id, stage) as (owner, message):
-        if stage == "serving":
+        if stage.startswith("serving"):
             _query_postgres(message)
-            time.sleep(postgres._POSTGRES_OWNER_SHUTDOWN_GRACE_SECONDS + 1)
-            _query_postgres(message)
+            if stage == "serving":
+                time.sleep(postgres._POSTGRES_OWNER_SHUTDOWN_GRACE_SECONDS + 1)
+                _query_postgres(message)
         owner.kill()
         assert owner.wait(timeout=5) == -signal.SIGKILL
-        if stage == "early":
-            # The creator vanished before it could report success (or failure).
-            # Docker can still finish the in-flight create/start request.
-            result = subprocess.run(json.loads(message), check=False, capture_output=True, text=True, timeout=15)
-            # The host reaper can already have removed the registered container
-            # while the Docker CLI was still waiting for its start response.
-            assert result.returncode == 0 or "No such container" in result.stderr, result.stderr
         _wait_for_container_removal(docker, run_id)
         _query_postgres(postgres_journal_url)
 
 
-@pytest.mark.parametrize("label", ["this-run", "sibling-run"])
-def test_host_watcher_only_removes_a_verified_container(mocker: MockerFixture, label: str) -> None:
-    """A different run must not be removed, even if the name has been reused."""
-    run = mocker.patch.object(
-        subprocess,
-        "run",
-        return_value=subprocess.CompletedProcess([], 0, stdout=f"container-id\t{label}\n", stderr=""),
+_FAKE_CONTAINER_ID = "a" * 64
+
+
+@pytest.fixture
+def fake_docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A real CLI process with a controllable docker run response."""
+    docker = tmp_path / "docker"
+    docker.write_text(
+        f"#!{sys.executable}\n"
+        """\
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+root = Path(__file__).parent
+args = sys.argv[1:]
+with (root / "calls").open("a") as stream:
+    print(json.dumps(args), file=stream)
+if args[0] == "run":
+    (root / "watcher-pid").write_text(str(os.getppid()))
+    deadline = time.monotonic() + 20
+    while (root / "block-start").exists():
+        if time.monotonic() >= deadline:
+            sys.exit("test did not release the launch barrier")
+        time.sleep(0.02)
+"""
+        f"    print({_FAKE_CONTAINER_ID!r})\n",
+        encoding="utf-8",
     )
-    assert postgres_owner_watch._remove_if_owned("docker", "exact-name", "this-run")
-    commands = [call.args[0] for call in run.call_args_list]
-    assert commands[0][-1] == "exact-name"
-    assert commands[1:] == ([["docker", "rm", "-f", "-v", "container-id"]] if label == "this-run" else [])
+    docker.chmod(0o700)
+    monkeypatch.setattr(postgres, "_OWNER_PIPE_ROOT", tmp_path)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    return docker
+
+
+def _fake_calls(docker: Path) -> list[list[str]]:
+    log = docker.with_name("calls")
+    return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
+
+
+def _wait_until(check: Callable[[], bool], message: str) -> None:
+    deadline = time.monotonic() + 10
+    while not check():
+        if time.monotonic() >= deadline:
+            pytest.fail(message)
+        time.sleep(0.05)
+
+
+def _watcher_exited(docker: Path) -> bool:
+    pid = docker.with_name("watcher-pid").read_text(encoding="utf-8")
+    status = subprocess.run(["ps", "-p", pid, "-o", "stat="], capture_output=True, check=False, text=True)
+    return not status.stdout.strip() or status.stdout.lstrip().startswith("Z")
+
+
+def test_host_watcher_resolves_slow_docker_run_after_owner_sigkill(fake_docker: Path) -> None:
+    """Even after the old five-second window, reap the exact ID from docker run."""
+    barrier = fake_docker.with_name("block-start")
+    barrier.touch()
+    run_id = "slow-owner"
+    with subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "from tests.support import postgres; import sys; from pathlib import Path; "
+                "postgres._OWNER_PIPE_ROOT = Path(sys.argv[1]); fd = postgres._hold_owner_pipe(sys.argv[2]); "
+                "postgres._run_with_host_owner_watch([sys.argv[3], 'run'], sys.argv[2])"
+            ),
+            str(fake_docker.parent),
+            run_id,
+            str(fake_docker),
+        ],
+        cwd=_REPO_ROOT,
+    ) as owner:
+        try:
+            _wait_until(fake_docker.with_name("watcher-pid").exists, "Docker launch did not reach the barrier")
+            owner.kill()
+            assert owner.wait(timeout=5) == -signal.SIGKILL
+            time.sleep(5.25)
+            assert _fake_calls(fake_docker) == [["run"]]
+        finally:
+            owner.kill()
+            barrier.unlink()
+    _wait_until(lambda: _watcher_exited(fake_docker), "Detached watcher did not exit after the slow launch")
+    assert _fake_calls(fake_docker) == [["run"], ["rm", "-f", "-v", _FAKE_CONTAINER_ID]]
+    assert not postgres._owner_pipe_dir(run_id).exists()
+
+
+def test_host_watcher_skips_launch_if_owner_already_dead(fake_docker: Path) -> None:
+    """An already-closed FIFO never reaches Docker."""
+    run_id = "before-start"
+    os.close(postgres._hold_owner_pipe(run_id))
+    result = postgres._run_with_host_owner_watch([str(fake_docker), "run"], run_id)
+
+    assert result.returncode != 0
+    assert "owner already exited" in result.stderr
+    assert not _fake_calls(fake_docker)
+    _wait_until(lambda: not postgres._owner_pipe_dir(run_id).exists(), "Dead owner's directory was not removed")
+
+
+@pytest.mark.parametrize("controller", [False, True])
+def test_clean_postgres_teardown_releases_owner_and_watcher(
+    fake_docker: Path,
+    mocker: MockerFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    controller: bool,
+) -> None:
+    """Keeping the Python process alive after teardown must not keep its FIFO open."""
+    run_id = "clean-owner"
+    hold = mocker.spy(postgres, "_hold_owner_pipe")
+    if controller:
+        config = SimpleNamespace(stash=pytest.Stash())
+        session = SimpleNamespace(config=config, exitstatus=0)
+        postgres.configure_postgres_worker(SimpleNamespace(config=config, workerinput={"testrunuid": run_id}))
+        try:
+            result = postgres._run_with_host_owner_watch([str(fake_docker), "run"], run_id)
+            assert result.returncode == 0
+            assert not _watcher_exited(fake_docker)
+        finally:
+            postgres.finish_postgres_session(session)
+            postgres.finish_postgres_session(session)  # Must not double-close.
+    else:
+        monkeypatch.setattr(postgres, "_docker_shares_host_kernel", lambda _: False)
+        monkeypatch.setattr(postgres, "_wait_for_postgres_container_port", lambda *_: "test-url")
+        monkeypatch.setattr(postgres, "_wait_for_postgres_container", lambda _: None)
+        with closing(postgres.postgres_journal_server("master", run_id)) as server:
+            assert next(server) == "test-url"
+            assert not _watcher_exited(fake_docker)
+    with pytest.raises(OSError, match="Bad file descriptor"):
+        os.fstat(hold.spy_return)
+    _wait_until(lambda: _watcher_exited(fake_docker), "Detached watcher survived clean teardown")
+    assert _fake_calls(fake_docker)[-1] == ["rm", "-f", "-v", _FAKE_CONTAINER_ID]
+    assert not postgres._owner_pipe_dir(hold.call_args.args[0]).exists()
 
 
 def test_removing_the_postgres_server_takes_its_storage_with_it(mocker: MockerFixture) -> None:
