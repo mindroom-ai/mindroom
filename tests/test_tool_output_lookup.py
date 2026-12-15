@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from mindroom.agent_cli.minimal_agent import minimal_turn, prepare_minimal_catalog, presented_build
-from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks
+from mindroom.agent_loop.model_loop import EMPTY_REQUEST, ContinueText, LoopHooks, PassText
 from mindroom.agent_loop.run import resume_agent, run_agent
 from mindroom.agent_loop.spec import RunContext
 from mindroom.agents import create_agent
@@ -28,8 +28,9 @@ from mindroom.history.tool_output_lookup import PrunedToolOutputLookupResult, To
 from mindroom.history.tool_pruning import apply_pruned_tool_outputs
 from mindroom.history.types import HistoryScope, with_pruned_tool_outputs
 from mindroom.llm.media import Image
+from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message, system_text
-from mindroom.llm.provider import Capabilities
+from mindroom.llm.provider import Capabilities, NativeCompactionReplay, TurnCompleted
 from mindroom.llm.runs import RunStatus
 from mindroom.llm.tool_search import portable_tool_search_request, resolve_call_tool_calls
 from mindroom.loop_hooks import offered_tool_output_version
@@ -68,6 +69,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.agent_loop.build import AgentBuild
+    from mindroom.agent_loop.model_loop import LoopState
     from mindroom.llm.runs import RunRecord
     from mindroom.session_storage.types import ConversationSession
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
@@ -607,6 +609,52 @@ async def test_lookup_is_discoverable_without_prompt_hint(
         m.tool_name == _NAME and source.get_content_string()[:20] in m.get_content_string()
         for m in model.requests[-1].messages
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reset", [False, True], ids=["checkpoint", "reset"])
+async def test_live_lookup_follows_the_answering_replay(reset: bool) -> None:
+    """An encrypted retry delivers the source that the original checkpoint request omits."""
+    route = "synthetic-openrouter"
+
+    def read_sample() -> str:
+        return "ordinary sample"
+
+    checkpoint = answer("Checkpoint created")
+    anchor = checkpoint[-1]
+    assert isinstance(anchor, TurnCompleted)
+    anchor.message.meta = MessageMeta(
+        native_compaction={"route": route, "items": [{"type": "compaction", "encrypted_content": "opaque"}]},
+    )
+    lookup = calls(tool_call(_NAME, "lookup", tool_call_id="source"))
+    answered = lookup[-1]
+    assert isinstance(answered, TurnCompleted)
+    if reset:
+        answered.message.meta = MessageMeta(encrypted_replay_reset=route)
+    model = ScriptedModel(
+        [calls(tool_call("read_sample", "source")), checkpoint, lookup, answer("done")],
+        capabilities=Capabilities(replay_reset_scope=route),
+    )
+
+    async def continue_at_checkpoint(_state: LoopState, turn: TurnCompleted) -> ContinueText | PassText:
+        return ContinueText() if turn is anchor else PassText()
+
+    agent = spec(model, toolkit(read_sample), tool_output_offer().project())
+    native = NativeCompactionReplay(route=route, threshold=None)
+    _, record = await collect(
+        run_agent(
+            agent,
+            [Message(role="user", content="Read the sample")],
+            ctx=replace(context(), tool_output_reader=bind_tool_output_reader(None)),
+            persist=None,
+            request_template=replace(EMPTY_REQUEST, native_compaction=native),
+            hooks=LoopHooks(continue_after_text=(continue_at_checkpoint,)),
+        ),
+    )
+    assert not model.requests[2].strip_encrypted_replay
+    result = next(message.get_content_string() for message in record.messages if message.tool_call_id == "lookup")
+    assert result.startswith("[tool_output " if reset else "No retained tool output")
+    assert ("ordinary sample" in result) is reset
 
 
 @pytest.mark.asyncio

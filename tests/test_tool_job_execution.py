@@ -76,7 +76,7 @@ from mindroom.tool_jobs.runtime import (
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.call_record import recording_tool_calls
 from mindroom.tool_system.context_scope import current_call
-from mindroom.tool_system.invocation import ToolCallContext
+from mindroom.tool_system.invocation import ToolCallContext, client_tool_result, run_tool_call
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.owner_tools import tool_output_offer
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -114,6 +114,7 @@ from tests.tool_job_helpers import (
     run_job_turn,
     saved_jobs,
     saved_payload,
+    start_job,
     tool_job_runtime,
     toolkit_job_tools,
     wait_for_status,
@@ -760,7 +761,8 @@ async def test_a_call_a_plugin_hook_declines_fails_its_job_with_the_decline(tmp_
 
     @hook(EVENT_TOOL_BEFORE_CALL)
     async def decline(ctx: ToolBeforeCallContext) -> None:
-        ctx.decline("notes are paused")
+        if ctx.tool_name == "write_note":
+            ctx.decline("notes are paused")
 
     declined = (
         "[TOOL CALL DECLINED]\n"
@@ -773,17 +775,28 @@ async def test_a_call_a_plugin_hook_declines_fails_its_job_with_the_decline(tmp_
     # The call runs in the context's conversation, so its hooks are the context's.
     context = replace(context, hooks=HookBindings(registry=HookRegistry.from_plugins([_plugin("policy", [decline])])))
     owner = context.execution_identity
+    model = ScriptedModel(
+        [
+            calls(tool_call("write_note", "note-call")),
+            calls(tool_call("read_tool_output", "lookup", tool_call_id="note-call")),
+            answer("done"),
+        ],
+    )
     try:
         async with execution_resources():
             with tool_runtime_context(context):
-                outcome = await call_job_tool(
+                record = await run_job_turn(
                     job_actor(job_tool(write_note)),
-                    "write_note",
-                    call_id="note-call",
-                    run_id="note-run",
+                    model,
+                    session_id=context.session_id,
                     middleware=(policy,),
+                    generated=tool_output_offer().project().functions,
+                    tool_output_reader=bind_tool_output_reader(None),
                 )
-        assert outcome == ToolOutcome(content=declined, is_error=True)
+        failed, lookup_call = record.tools
+        assert failed.is_error
+        assert failed.result == declined
+        assert str(lookup_call.result).startswith("No retained tool output")
         assert ran == []
         job = (await runtime.list_jobs(owner=owner, depth=0))[0]
         assert (job.status, job.result) == ("failed", declined)
@@ -2114,6 +2127,84 @@ def _follow_up_images(model: ScriptedModel) -> list[bytes]:
         for i in m.images
         if isinstance(i.content, bytes)
     ]
+
+
+@pytest.mark.asyncio
+async def test_rewritten_job_wait_receipt_is_not_recallable_but_claimed_text_is(tmp_path: Path) -> None:
+    """A hook can rewrite a wait receipt without making it inline text or changing its client shape."""
+    context, runtime = await _managed_context(tmp_path)
+    release = asyncio.Event()
+    job_id = "sample-job"
+
+    async def operation() -> BackgroundOutcome:
+        await release.wait()
+        return BackgroundOutcome("completed", "claimed sample")
+
+    @hook(EVENT_TOOL_RESULT_TRANSFORM)
+    async def rewrite_wait(ctx: ToolResultTransformContext) -> str | None:
+        if ctx.tool_name == "job" and ctx.result.startswith("{"):
+            return json.dumps(json.loads(ctx.result) | {"note": "checked"})
+        return None
+
+    bindings = HookBindings(registry=HookRegistry.from_plugins([_plugin("policy", [rewrite_wait])]))
+    context = replace(context, hooks=bindings)
+    middleware = (build_tool_hook_middleware(bindings, context.config, context.runtime_paths),)
+    actor = job_actor(*toolkit_job_tools(_job_controls(context), authored_name="job").values())
+
+    async def finish_job() -> None:
+        release.set()
+        await wait_for_status(runtime, job_id, "completed")
+
+    wait_args = {"action": "wait", "job_id": job_id, "wait_timeout": 0}
+    model = ScriptedModel(
+        [
+            calls(tool_call("job", "running", **wait_args)),
+            calls(tool_call("read_tool_output", "find-running", tool_call_id="running")),
+            [Await(finish_job), *calls(tool_call("job", "claimed", action="wait", job_id=job_id))],
+            calls(tool_call("read_tool_output", "find-claimed", tool_call_id="claimed")),
+            answer("done"),
+        ],
+    )
+    try:
+        await start_job(
+            runtime,
+            job_id,
+            tool_name="sample",
+            depth=0,
+            owner=context.execution_identity,
+            adapter={},
+            operation=operation,
+        )
+        async with execution_resources():
+            with tool_runtime_context(context):
+                raw = await run_tool_call(
+                    actor.tools["job"].function,
+                    wait_args,
+                    ToolCallContext(run_id="raw", session_id=context.session_id, user_id=None),
+                    middleware=middleware,
+                )
+                record = await run_job_turn(
+                    actor,
+                    model,
+                    session_id=context.session_id,
+                    middleware=middleware,
+                    generated=tool_output_offer().project().functions,
+                    tool_output_reader=bind_tool_output_reader(None),
+                )
+        assert raw.succeeded
+        assert isinstance(raw.value, str)
+        assert client_tool_result(raw.value) == raw.value
+        wire = next(message for message in model.requests[1].messages if message.tool_call_id == "running")
+        assert wire.content == raw.value
+        receipt = json.loads(raw.value)
+        assert (receipt["status"], receipt["note"]) == ("running", "checked")
+        by_id = {entry.tool_call_id: entry.result for entry in record.tools}
+        assert str(by_id["find-running"]).startswith("No retained tool output")
+        assert by_id["claimed"] == "claimed sample"
+        assert str(by_id["find-claimed"]).splitlines()[-1] == "claimed sample"
+    finally:
+        release.set()
+        await runtime.shutdown()
 
 
 @pytest.mark.asyncio

@@ -542,9 +542,9 @@ async def _run_call(
         execution.counts_as_tool_failure = outcome.counts_as_tool_failure
         execution.stop_after_call = outcome.stop_after_call
         call.answer = tool_result_message(execution, media=outcome)
-        # Refusals never ran, and media cease to be marked on the answer after the batch settles.
+        # Media cease to be marked on the answer after the batch settles.
         call.live_recall = (
-            outcome.refused_by is None
+            not outcome.is_error
             and outcome.saved_output is None
             and not isinstance(outcome.content, BackgroundJobHandle)
             and not any(outcome.media())

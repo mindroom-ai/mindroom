@@ -3,8 +3,8 @@
 A second call to a source can return a different value, and a deliberate save only helps if the caller plans it before reading.
 Direct inline tool results could not be retrieved with even their exact IDs until pruned.
 
-Allow the owning attempt's authorized callers to look up a direct inline result during tool dispatch if the result was present in the request that produced the current model step.
-This does not extend recall to a sibling result from the same batch, an earlier attempt's input, media, or saved-output receipts.
+Allow the owning attempt's authorized callers to look up a successful direct inline result during tool dispatch if the result was present in the request that produced the current model step.
+This does not extend recall to a sibling result from the same batch, an earlier attempt's input, failed or withheld results, media, or saved-output and background-job receipts.
 The live view ends when dispatch ends, including on cancellation, and cannot be read from a retired attempt.
 
 Discover a result with a literal from its output and use the returned tool-call and message IDs to page it.

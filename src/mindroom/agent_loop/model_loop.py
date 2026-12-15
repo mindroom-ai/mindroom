@@ -398,9 +398,9 @@ class _Progress:
         if not self._direct_output_ids:
             return
         messages = request.messages
-        # A fallback replays portably; a native checkpoint on the answering route covers its prefix.
+        # Fallback and encrypted replay recovery send the full history instead of the checkpoint.
         if (native := request.native_compaction) is not None and not (
-            request.strip_encrypted_replay or answer.meta.fallback_model
+            request.strip_encrypted_replay or answer.meta.encrypted_replay_reset or answer.meta.fallback_model
         ):
             messages = native_replay(messages, native.route, reset_scope=reset_scope).messages
         yield from (

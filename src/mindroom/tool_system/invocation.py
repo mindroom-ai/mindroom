@@ -34,6 +34,7 @@ from mindroom.tool_system.runtime_context import tool_runtime_model_context
 from mindroom.tool_system.tool_function import (
     OUTPUT_PATH_ARGUMENT,
     SERVICE_ARGUMENT,
+    BackgroundJobHandle,
     ToolOutcome,
     ToolValue,
     media_reference,
@@ -386,7 +387,7 @@ def model_tool_outcome(function: ToolFunction, result: CallResult) -> ToolOutcom
         return replace(result.value, stop_after_call=function.stop_after_call or result.value.stop_after_call)
     value = result.value
     if not isinstance(value, ToolValue):
-        value = ToolValue(content=value if isinstance(value, str) else str(value))
+        value = ToolValue(content=value if isinstance(value, BackgroundJobHandle) else str(value))
     return tool_outcome(
         value,
         stop_after_call=function.stop_after_call,

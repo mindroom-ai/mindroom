@@ -86,6 +86,7 @@ from mindroom.tool_system.tool_environment import (
 )
 from mindroom.tool_system.tool_function import (
     NATIVE_TOOL_FAILURE,
+    BackgroundJobHandle,
     ToolOutcome,
     ToolValue,
     check_turn_restrictions,
@@ -629,6 +630,8 @@ async def _transform_result_with_status(
         return result, hooks_ran
     if isinstance(result, ToolOutcome):
         return replace(result, content=transformed, saved_output=None), hooks_ran
+    if isinstance(result, BackgroundJobHandle):
+        return BackgroundJobHandle(transformed), hooks_ran
     checked = replace(result, content=transformed) if isinstance(result, ToolValue) else transformed
     return checked, hooks_ran
 
