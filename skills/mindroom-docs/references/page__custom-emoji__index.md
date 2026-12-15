@@ -162,11 +162,10 @@ A user who may not add still sees **+**.
 Their emoji goes to their own Personal Pack, and the form says so.
 To change the rule later, set **Manage Emojis & Stickers** in the room's permissions; for a room MindRoom maintains, set `server_emoji.moderators_only` instead.
 
-In MindRoom Chat, the **Server Emoji** section of **Settings → Emojis & Stickers** lists the server's packs.
+In MindRoom Chat, **Settings → Chats → Server Emoji** lists the server's packs when the server has an emoji room.
 Opening a pack shows its emoji.
 Users who may change the pack can rename or delete them there.
 Users who may change power levels also get a **Permissions** button that opens the room's permissions.
-Simple Mode (**Settings → General → Interface**) hides the Emojis & Stickers page, so turn it off to manage the packs.
 
 ## Moderate the room
 
@@ -197,5 +196,5 @@ MindRoom Chat also mutes the room when it joins it, so a mention hidden in a pac
   Only MindRoom Chat hides the room, so other clients logged in to the same account list it like any other room.
 - Other Matrix clients do not join the room or add to its packs by themselves.
 - Custom emoji a user picks appear under Recent, in the `:` autocomplete list and in the quick reactions, ranked by use like Unicode emoji.
-- The shrinking, the GIF limit and the taken-name check apply to **Add custom emoji** in the emoji board; the pack editor under **Settings → Emojis & Stickers**, which also serves sticker packs, uploads images as they are and numbers duplicate names.
+- The shrinking, the GIF limit and the taken-name check apply to **Add custom emoji** in the emoji board; the pack editor under **Settings → Chats**, which also serves sticker packs, uploads images as they are and numbers duplicate names.
 - Emoji show no "added by", and existing personal emoji do not move to the server, so add them again to share them.

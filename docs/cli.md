@@ -804,7 +804,9 @@ See the [Matrix Desktop Bridge](tools/desktop.md) guide for setup, security, and
 
 ### desktop setup
 
-Log in when needed and claim the pairing from `!desktop setup`. Use **Computer access** in **MindRoom Chat** for GUI setup.
+Log in when needed and claim the pairing from `!desktop setup`.
+For GUI setup on an Apple silicon Mac, open the agent's room in **MindRoom Chat for Mac** and choose **Give Mac Access** or send `/desktop` with no subcommand.
+From a browser or another client, use the CLI pairing flow above.
 For CLI-only setup, use `--allow-app` to save an app when pairing, or run `mindroom desktop run --allow-app APPLICATION_ID`
 to allow an app for one run. To save access before `mindroom desktop run`, use
 `mindroom desktop access --allow-folder PATH` for a read-only folder or `mindroom desktop access --shell` for shell requests.
@@ -844,8 +846,9 @@ to allow an app for one run. To save access before `mindroom desktop run`, use
 │                                logged-in account. Repeat as needed.                    │
 │ --allow-agent            TEXT  Agent name from the setup message; prompts if omitted.  │
 │                                Repeat as needed.                                       │
-│ --allow-app              TEXT  Save allowed app IDs for CLI runs. Use Computer access  │
-│                                in MindRoom Chat for GUI setup.                         │
+│ --allow-app              TEXT  Save allowed app IDs for CLI runs. For GUI setup, use   │
+│                                Give Mac Access or bare /desktop in MindRoom Chat for   │
+│                                Mac on Apple silicon.                                   │
 ╰────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Matrix connection ────────────────────────────────────────────────────────────────────╮
 │ --user-id                         TEXT  Expected Matrix user ID; required for password │

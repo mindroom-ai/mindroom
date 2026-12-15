@@ -49,12 +49,12 @@ _MACOS_DESKTOP_DEPENDENCIES = [
 ]
 
 _SETUP_MISSING = (
-    "For GUI setup, open Computer access in MindRoom Chat. For CLI setup, run the `mindroom desktop setup` "
-    "command shown in your agent chat."
+    "For GUI setup in MindRoom Chat for Mac on Apple silicon, choose Give Mac Access or send `/desktop` in the "
+    "agent's room. For CLI setup, run the `mindroom desktop setup` command shown in your agent chat."
 )
 _SETUP_DISABLED = (
     "Desktop access is disabled in the saved configuration. Rerun `mindroom desktop setup` for CLI use, "
-    "or use Computer access in MindRoom Chat for GUI setup."
+    "or choose Give Mac Access or send `/desktop` in the agent's room in MindRoom Chat for Mac on Apple silicon."
 )
 _SHELL_WARNING = (
     "Warning: shell commands run as your user account with its full access, including files outside the "
@@ -485,7 +485,10 @@ def desktop_setup(
     allow_app: list[str] | None = typer.Option(  # noqa: B008
         None,
         "--allow-app",
-        help="Save allowed app IDs for CLI runs. Use Computer access in MindRoom Chat for GUI setup.",
+        help=(
+            "Save allowed app IDs for CLI runs. For GUI setup, use Give Mac Access or bare /desktop "
+            "in MindRoom Chat for Mac on Apple silicon."
+        ),
         rich_help_panel="Access",
     ),
     user_id: str | None = _USER_ID_OPTION,
@@ -597,7 +600,10 @@ def desktop_setup(
             "`mindroom desktop access --shell`.",
         )
     _console.print("After confirming in chat, run `mindroom desktop run` to start this connection.")
-    _console.print("To start from MindRoom Chat instead, set up a separate connection under Computer access.")
+    _console.print(
+        "To set up a separate connection in MindRoom Chat for Mac on Apple silicon, "
+        "choose Give Mac Access or send `/desktop` in the agent's room."
+    )
 
 
 def _load_setup_config(path: Path) -> tuple[NativeDesktopConfig | None, int]:
@@ -1101,7 +1107,8 @@ def _resolve_run_config(
     )
     if not config.has_local_capability:
         msg = (
-            "Choose and save apps, folders, or shell access in MindRoom Chat > Computer access, use "
+            "To choose and save access in MindRoom Chat for Mac on Apple silicon, open Give Mac Access or send "
+            "`/desktop` in the agent's room. For CLI use, run "
             "`mindroom desktop run --allow-app APPLICATION_ID` for one run, or save folder or shell access with "
             "`mindroom desktop access --allow-folder PATH` or `mindroom desktop access --shell` before `mindroom desktop run`."
         )

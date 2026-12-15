@@ -284,7 +284,7 @@ def test_reset_required_guidance_uses_authenticated_dashboard_for_shared_scope(t
     exc = oauth_connection_required(context, reason=OAUTH_RESET_REQUIRED_REASON)
     payload = oauth_connection_required_payload(exc)
     assert payload["reset_required"] is True
-    assert "authenticated MindRoom dashboard" in payload["error"]
+    assert "Tools tab of the authenticated MindRoom dashboard" in payload["error"]
     assert "reset_oauth_connection" not in payload["error"]
 
 
