@@ -39,6 +39,7 @@ from mindroom.matrix_content_keys import (
     STREAM_STATUS_STREAMING,
     STREAM_VISIBLE_BODY_KEY,
     STREAM_WARMUP_SUFFIX_KEY,
+    is_standalone_no_reply,
 )
 from mindroom.orchestration.runtime import log_cancelled_response
 from mindroom.reply_presentation import (
@@ -48,6 +49,8 @@ from mindroom.reply_presentation import (
     Presentation,
     ProgressPermission,
     Segment,
+    current_answer,
+    project_answer,
     render_body,
     render_stream_body,
     with_answer,
@@ -62,8 +65,8 @@ from mindroom.tool_system.events import (
     StreamingLifecycleSuspensionError,
     StreamingPresentation,
     StructuredStreamChunk,
+    project_reply_text,
     serialize_tool_trace_entry,
-    without_no_reply_prefix,
 )
 from mindroom.tool_system.events import tool_entry_live_started_at as _tool_entry_live_started_at
 from mindroom.tool_system.events import tool_trace_identity as _tool_trace_identity
@@ -97,6 +100,7 @@ __all__ = [
     "ProgressWriteAhead",
     "StreamCompletion",
     "StreamingDeliveryError",
+    "TerminalStreamAnswer",
     "send_streaming_response",
     "stream_progress_edits",
 ]
@@ -106,18 +110,32 @@ _STREAM_ERROR_RESPONSE_NOTE = STREAM_ERROR_RESPONSE_NOTE
 
 
 @dataclass(frozen=True, slots=True)
+class TerminalStreamAnswer:
+    """The selected terminal draft and its hook scope, before any hooks run."""
+
+    text: str | None
+    scope: Literal["whole", "streamed", "retained"] = "whole"
+
+
+@dataclass(frozen=True, slots=True)
 class StreamCompletion:
     """A drained stream's answer and the progress that reached Matrix, before any terminal write."""
 
     span: Segment
     event_id: str | None = None
-    canonical_final_body_candidate: str | None = None
+    terminal: TerminalStreamAnswer | None = None
     acknowledged_body: str | None = None
     acknowledged_visible_state: Literal["none", "placeholder_only", "visible_body"] = "none"
     reasoning_content: dict[str, Any] | None = None
     live_checkpoint: dict[str, Any] | None = None
     failed_reply: FailedReply | None = None
     record_live_presentation: Callable[[], Awaitable[None]] | None = None
+
+    def answer(self) -> TerminalStreamAnswer:
+        """A stream without a separate terminal draft answers with its span."""
+        return self.terminal or (
+            TerminalStreamAnswer(self.span.text, "streamed") if self.span.text.strip() else TerminalStreamAnswer(None)
+        )
 
 
 # How long queued and in-flight progress edits get to land before stopping the stream cancels them.
@@ -271,12 +289,12 @@ def _prepare_delivery_from_snapshot(snapshot: _StreamingDeliverySnapshot) -> _Pr
     check_cutoff_mention = bool(snapshot.span.text[-1:].strip())
     display_text = _visible_text(snapshot.body, check_cutoff_mention=check_cutoff_mention)
     presentation = snapshot.presentation
-    if snapshot.body.strip() and display_text != snapshot.body and presentation.segments:
-        answer = presentation.segments[-1]
-        if answer.kind == "answer" and answer.span_id == snapshot.span.span_id:
+    if snapshot.body.strip() and display_text != snapshot.body:
+        answer = current_answer(presentation, snapshot.span.span_id)
+        if answer is not None and answer.span_id == snapshot.span.span_id:
             # Checkpoint only the shown part of this answer; earlier work and restart notes stay typed.
             shown = _visible_text(answer.text, check_cutoff_mention=check_cutoff_mention)
-            projected = replace(answer, text="" if shown == PROGRESS_PLACEHOLDER else shown)
+            projected = project_answer(replace(answer, text="" if shown == PROGRESS_PLACEHOLDER else shown))
             base = replace(presentation, segments=presentation.segments[:-1])
             # Keep a standalone placeholder checkpoint, but not an empty answer after a restart note.
             presentation = with_answer(base, projected) if base.segments else replace(base, segments=(projected,))
@@ -549,12 +567,12 @@ class _StreamingResponse:
         """Reduce an answer chunk and sample the delivery clock once for every text mutation."""
         self._presentation.show_tool_calls = self.show_tool_calls
         if isinstance(chunk, FailedReply):
-            self._failed_reply = chunk
             if self.hold_no_reply and not self.replaces_text:
                 # The diagnostic ends the stream, but it is not a continuation of held model text.
-                self.accumulated_text = without_no_reply_prefix(self.accumulated_text, self.tool_trace)
+                self.accumulated_text = self._visible_span(self._span_answer()).text
                 if not self.accumulated_text:
                     chunk = replace(chunk, text=chunk.text.lstrip("\r\n"))
+            self._failed_reply = chunk
         weights = self._presentation.apply_chunk(chunk)
         for weight in weights or ():
             self._count_text_mutation(weight)
@@ -570,10 +588,30 @@ class _StreamingResponse:
         )
 
     def _visible_span(self, span: Segment) -> Segment:
+        return project_answer(span, hold_no_reply=self.hold_no_reply and self._failed_reply is None)
+
+    def _terminal_answer(self, span: Segment) -> TerminalStreamAnswer | None:
+        """Use the projection before formatting: an unfinished interactive block still streams its transform."""
+        candidate = self._presentation.final_candidate
+        has_base = bool(self.base_presentation.segments)
+        if isinstance(candidate, StructuredStreamChunk):
+            if self._failed_reply is None:
+                # A settled team document owns the candidate; the live document decides the hook scope.
+                _, kind = project_reply_text(span.text, span.tool_trace)
+                scope = "streamed" if kind == "answer" and not is_standalone_no_reply(candidate.content) else "whole"
+                return TerminalStreamAnswer(candidate.content, scope)
+            candidate = candidate.content
+        text = span.text if span.text.strip() else candidate
         if not self.hold_no_reply or self._failed_reply is not None:
-            return span
-        text = without_no_reply_prefix(span.text, span.tool_trace)
-        return span if text == span.text else replace(span, text=text)
+            if has_base:
+                return TerminalStreamAnswer(text, "streamed")
+            return TerminalStreamAnswer(candidate) if not span.text.strip() and candidate is not None else None
+        _, kind = project_reply_text(span.text, span.tool_trace, hold_no_reply=True)
+        if kind == "answer":
+            return None  # The unheld span already owns the terminal answer.
+        if kind == "held":
+            return TerminalStreamAnswer(text)
+        return TerminalStreamAnswer(candidate or text, "retained" if has_base and not candidate else "whole")
 
     def _visible_trace(self, presentation: Presentation) -> tuple[ToolTraceEntry, ...]:
         if not self.show_tool_calls:
@@ -1172,10 +1210,11 @@ class _StreamingResponse:
             state, body = ack.visible_body_state, ack.rendered_body
         elif self.event_id is not None and self.placeholder_progress_sent:
             state, body = "placeholder_only", PROGRESS_PLACEHOLDER
+        span = _copy_span(self._span_answer())
         return StreamCompletion(
-            span=_copy_span(self._span_answer()),
+            span=span,
             event_id=self.event_id,
-            canonical_final_body_candidate=self._presentation.canonical_final_body_candidate,
+            terminal=self._terminal_answer(span),
             acknowledged_body=body,
             acknowledged_visible_state=state,
             reasoning_content=self._reasoning_content(),
@@ -1286,7 +1325,7 @@ class _StreamingResponse:
         if ack is None:
             return StreamingPresentation(response_text="")
         # An empty placeholder can give way to the approval wait message.
-        has_body = ack.visible_body_state == "visible_body" or bool(self._visible_span(ack.span).text.rstrip())
+        has_body = ack.visible_body_state == "visible_body" or not ack.placeholder_progress_sent
         return StreamingPresentation(
             response_text=ack.span.text.rstrip(),
             acknowledged_body=ack.rendered_body if has_body else None,

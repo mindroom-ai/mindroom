@@ -26,8 +26,8 @@ from mindroom.tool_system.events import (
     append_stream_text,
     complete_pending_tool_block,
     is_visible_tool_marker_line,
+    project_reply_text,
     remap_visible_tool_marker_indices,
-    strip_matching_visible_tool_markers,
     strip_visible_tool_markers,
     tool_markers_match_trace,
 )
@@ -431,7 +431,7 @@ class TeamStreamPresentation:
         if provisional_tools and self.tool_trace:
             # The trace indexes are aligned to this same slot order, not tool start time.
             slots = "\n\n".join(filter(None, (*(self.per_member[slot] for slot in self.member_ids), self.consensus)))
-            if not strip_matching_visible_tool_markers(slots, self.tool_trace).strip():
+            if project_reply_text(slots, self.tool_trace)[1] == "progress":
                 # Headers and member labels alone don't turn tool progress into a finding.
                 return slots
         parts = _render_team_member_slots(

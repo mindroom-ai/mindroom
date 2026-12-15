@@ -2431,11 +2431,20 @@ async def test_automation_no_report_after_restarting_a_tool_run(  # noqa: PLR091
         assert fence not in body
         calls_so_far = ["before", "middle", "after"][:index]
         expected_calls = [call for call in calls_so_far if not withheld_fence or call != "middle"]
-        expected_kinds = ["answer", *(["note", "answer"] * (index - 1))]
         assert [call.tool_call_id for call in trace] == expected_calls
         assert body.count(_RESTART_INTERRUPTED_RESPONSE_NOTE) == (min(1, index - 1) if withheld_fence else index - 1)
-        expected_kinds = expected_kinds[:index] if withheld_fence else expected_kinds
-        assert [segment.kind for segment in checkpoint.segments] == expected_kinds
+        kinds = (
+            ["answer", "note", "answer", "note", "progress"]
+            if earlier_text
+            else [
+                "progress",
+                "note",
+                "progress",
+                "note",
+                "progress",
+            ]
+        )
+        assert [segment.kind for segment in checkpoint.segments] == kinds[: index if withheld_fence else 2 * index - 1]
     if earlier_text:
         assert not turn.homeserver.audits
         assert final.event_id == prior.event_id

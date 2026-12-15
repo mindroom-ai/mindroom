@@ -117,9 +117,9 @@ from mindroom.reply_presentation import (
     current_answer,
     decode_presentation,
     note_segment,
+    project_active_answer,
     render_body,
     with_display_body,
-    without_no_reply_prefix_in_answer,
 )
 from mindroom.reply_scope import (
     ReplyWriteRefusedError,
@@ -263,7 +263,7 @@ def _pause_display(
         team_state=paused.response_presentation_state or None,
         trailing_note=None if waiting_text is None else note_segment(NoteKind.APPROVAL_WAIT, waiting_text),
     )
-    shown = without_no_reply_prefix_in_answer(canonical, handle.span_id) if hold_no_reply else canonical
+    shown = project_active_answer(canonical, handle.span_id) if hold_no_reply else canonical
     raw_body, trace = render_body(shown)
     body = paused.acknowledged_response_text
     if body is None:

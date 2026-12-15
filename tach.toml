@@ -13201,17 +13201,12 @@ from = ["mindroom.tool_system.events"]
 [[interfaces]]
 expose = ["strip_matching_visible_tool_markers"]
 from = ["mindroom.tool_system.events"]
-visibility = [
-    "mindroom.delivery_gateway",
-    "mindroom.reply_scope",
-    "mindroom.response_lifecycle",
-    "mindroom.teams.presentation",
-]
+visibility = ["mindroom.response_lifecycle"]
 
 [[interfaces]]
-expose = ["without_no_reply_prefix"]
+expose = ["project_reply_text"]
 from = ["mindroom.tool_system.events"]
-visibility = ["mindroom.reply_presentation", "mindroom.streaming"]
+visibility = ["mindroom.reply_presentation", "mindroom.streaming", "mindroom.teams.presentation"]
 
 [[interfaces]]
 expose = ["StreamInputChunk"]

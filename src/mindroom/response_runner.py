@@ -2563,7 +2563,7 @@ class ResponseRunner:
 
         def response_event_for_snapshot() -> str | None:
             # An interrupted attempt may be stored before we know that its provisional reply will be retired.
-            if request.silent_schedule is not None and handle.provisional_reply() and not current_span_stopped():
+            if request.silent_schedule is not None and handle.can_retire_progress() and not current_span_stopped():
                 return None
             return current_reply_event_id()
 

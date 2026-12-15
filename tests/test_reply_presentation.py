@@ -24,6 +24,7 @@ from mindroom.reply_presentation import (
     encode_presentation,
     format_error_note,
     note_segment,
+    project_answer,
     render,
     render_body,
     with_answer,
@@ -77,6 +78,22 @@ def test_codec_round_trips_every_field() -> None:
     assert restored == presentation
     assert restored.segments[0].tool_trace[0].tool_call_id == "call-1"
     assert restored.segments[0].tool_trace[0].member_id == "member"
+
+
+def test_progress_kind_survives_checkpoint_and_restart() -> None:
+    """Keep trace-backed progress distinct from literal prose through both checkpoint formats."""
+    marker = "🔧 `search` [1]"
+    held = project_answer(_answer(f"No\n\n{marker}", _trace("search")), hold_no_reply=True)
+    assert (held.kind, held.text) == ("progress", marker)
+    assert project_answer(_answer(marker), hold_no_reply=True).kind == "answer"
+    current = encode_presentation(Presentation(segments=(held,)))
+    legacy = json.loads(current)
+    legacy["version"] = 1
+    legacy["segments"][0]["kind"] = "answer"
+    for stored in (current, json.dumps(legacy)):
+        replay = after_restart(decode_presentation(stored))
+        assert replay.segments[0] == held
+        assert replay.segments[1].note is NoteKind.RESTART
 
 
 def test_codec_rejects_unknown_versions_and_malformed_segments() -> None:

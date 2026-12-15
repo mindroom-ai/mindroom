@@ -60,6 +60,7 @@ __all__ = [
     "html_block_spans",
     "is_visible_tool_marker_line",
     "message_tool_trace",
+    "project_reply_text",
     "remap_visible_tool_marker_indices",
     "renumbered_tool_trace",
     "serialize_tool_trace",
@@ -74,7 +75,6 @@ __all__ = [
     "tool_trace_identity",
     "tool_traces_match",
     "with_stored_calls",
-    "without_no_reply_prefix",
 ]
 
 logger = get_logger(__name__)
@@ -364,7 +364,7 @@ class CollectedStreamPresentation:
     track_hidden_tools: bool = False
     # The live stream tracks hidden progress without a trace and holds owned, non-shrinking snapshots.
     live: bool = False
-    canonical_final_body_candidate: str | None = None
+    final_candidate: str | StructuredStreamChunk | None = None
     # The structured state of a team document the stream showed whole, which a resume restores.
     document_state: dict[str, object] | None = None
     # Whether a text chunk replaces the collected text, as in a team's stream of whole documents, instead of continuing it.
@@ -388,7 +388,7 @@ class CollectedStreamPresentation:
         """Report text mutation weights for a visible chunk, or None when there's no visible update to queue."""
         if isinstance(chunk, RunFinished):
             if chunk.record.content is not None:
-                self.canonical_final_body_candidate = chunk.record.content
+                self.final_candidate = chunk.record.content
         elif isinstance(chunk, ToolProgress):
             self.show_tool_progress(chunk.tool_call_id, chunk.text)
         elif isinstance(chunk, ToolStarted):
@@ -542,7 +542,7 @@ class CollectedStreamPresentation:
     def _apply_document(self, chunk: StructuredStreamChunk) -> tuple[int, ...] | None:
         if self.live:
             if chunk.terminal_only:
-                self.canonical_final_body_candidate = chunk.content
+                self.final_candidate = chunk
                 return None
             # A normal stream may interleave deltas with structured snapshots. Unlike an approval
             # progress publication, a snapshot is not authoritative over a longer trace.
@@ -563,7 +563,12 @@ class CollectedStreamPresentation:
 
     def final_text(self) -> str:
         """Return collected deltas, falling back to the provider's canonical final body."""
-        return self.response_text or self.canonical_final_body_candidate or ""
+        candidate = self.final_candidate
+        return (
+            self.response_text
+            or (candidate.content if isinstance(candidate, StructuredStreamChunk) else candidate)
+            or ""
+        )
 
     async def publish(self, progress: Callable[[StructuredStreamChunk], Awaitable[None]] | None) -> None:
         """Show the current ordered presentation in a live reply, when a progress publisher is attached."""
@@ -1390,17 +1395,22 @@ def strip_matching_visible_tool_markers(text: str, tool_trace: Sequence[ToolTrac
     return strip_visible_tool_markers(text) if tool_trace and tool_markers_match_trace(text, tool_trace) else text
 
 
-def without_no_reply_prefix(text: str, tool_trace: Sequence[ToolTraceEntry]) -> str:
-    """Hold a possible standalone NO_REPLY, keeping the tool markers backed by the trace."""
-    if is_no_reply_prefix(text):
-        return ""
-    if (
-        tool_trace
-        and _TOOL_REF_ICON in text
-        and is_no_reply_prefix(strip_matching_visible_tool_markers(text, tool_trace))
-    ):
-        return "\n\n".join(_trace_marker_lines(tool_trace))
-    return text
+def project_reply_text(
+    text: str,
+    tool_trace: Sequence[ToolTraceEntry],
+    *,
+    hold_no_reply: bool = False,
+) -> tuple[str, Literal["answer", "held", "progress"]]:
+    """Separate prose from trace-backed progress, optionally holding an ambiguous model prefix."""
+    if not text.strip():
+        return ("" if hold_no_reply else text), "progress"
+    prose = strip_matching_visible_tool_markers(text, tool_trace) if _TOOL_REF_ICON in text else text
+    if not prose.strip():
+        return ("\n\n".join(_trace_marker_lines(tool_trace)) if hold_no_reply else text), "progress"
+    if hold_no_reply and is_no_reply_prefix(prose):
+        markers = "\n\n".join(_trace_marker_lines(tool_trace)) if prose != text else ""
+        return markers, "held"
+    return text, "answer"
 
 
 def _preview_target(tool_name: str | None, tool_args: dict[str, object]) -> str | None:

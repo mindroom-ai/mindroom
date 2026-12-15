@@ -26,9 +26,9 @@ from mindroom.tool_system.events import (
     ToolTraceEntry,
     complete_pending_tool_block,
     deserialize_tool_trace,
+    project_reply_text,
     remap_visible_tool_marker_indices,
     serialize_tool_trace,
-    without_no_reply_prefix,
 )
 from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions, parse_turn_restrictions
 
@@ -55,6 +55,8 @@ __all__ = [
     "format_error_note",
     "is_interrupted_partial_reply",
     "note_segment",
+    "project_active_answer",
+    "project_answer",
     "render",
     "render_body",
     "render_stream_body",
@@ -62,7 +64,6 @@ __all__ = [
     "with_answer",
     "with_display_body",
     "with_trailing_note",
-    "without_no_reply_prefix_in_answer",
 ]
 
 PROGRESS_PLACEHOLDER = "Thinking..."
@@ -133,7 +134,7 @@ class ProgressPermission(Enum):
     REFUSE = "refuse"
 
 
-_PRESENTATION_VERSION = 1
+_PRESENTATION_VERSION = 2
 AGENT_PLACEHOLDER = PROGRESS_PLACEHOLDER
 TEAM_PLACEHOLDER = TEAM_PROGRESS_PLACEHOLDER
 _DELIVERY_FAILED_NOTE = "Response delivery failed. Please retry."
@@ -159,9 +160,9 @@ _FIXED_NOTE_TEXTS = {
 
 @dataclass(frozen=True, slots=True)
 class Segment:
-    """One contiguous part of a reply: an answer some span produced, or a note."""
+    """An answer, its visible progress without prose, or a lifecycle note."""
 
-    kind: Literal["answer", "note"]
+    kind: Literal["answer", "progress", "note"]
     text: str
     span_id: str | None = None
     # Visible trace as collected; marker indices in ``text`` count from one within this segment.
@@ -244,7 +245,7 @@ def _combined(segments: Sequence[Segment], placeholder: str) -> tuple[str, tuple
                 )
             trace.extend(segment.tool_trace)
         stripped = text.rstrip()
-        if segment.kind == "answer" and stripped == placeholder:
+        if segment.kind != "note" and stripped == placeholder:
             continue
         if stripped:
             parts.append(stripped)
@@ -358,13 +359,13 @@ def with_answer(presentation: Presentation, answer: Segment) -> Presentation:
 
     Blank text without trace or team state is not output. An empty team state still counts.
     """
-    if answer.kind != "answer":
+    if answer.kind == "note":
         msg = "Only an answer segment can be a span's answer"
         raise ValueError(msg)
     if not answer.text.strip() and not answer.tool_trace and answer.team_state is None:
         return presentation
     segments = list(presentation.segments)
-    if segments and segments[-1].kind == "answer" and segments[-1].span_id == answer.span_id:
+    if segments and segments[-1].kind != "note" and segments[-1].span_id == answer.span_id:
         segments[-1] = answer
     else:
         segments.append(answer)
@@ -373,19 +374,25 @@ def with_answer(presentation: Presentation, answer: Segment) -> Presentation:
 
 def current_answer(presentation: Presentation, span_id: str | None) -> Segment | None:
     """Return the answer segment a span is still writing, if the reply ends with one."""
-    if presentation.segments and presentation.segments[-1].kind == "answer":
+    if presentation.segments and presentation.segments[-1].kind != "note":
         last = presentation.segments[-1]
         if span_id is None or last.span_id == span_id:
             return last
     return None
 
 
-def without_no_reply_prefix_in_answer(presentation: Presentation, span_id: str) -> Presentation:
-    """Project the current answer for progress while leaving earlier answers intact."""
+def project_answer(answer: Segment, *, hold_no_reply: bool = False) -> Segment:
+    """Give a visible segment its kind before delivery or checkpointing."""
+    text, kind = project_reply_text(answer.text, answer.tool_trace, hold_no_reply=hold_no_reply)
+    return replace(answer, text=text, kind="answer" if kind == "answer" else "progress")
+
+
+def project_active_answer(presentation: Presentation, span_id: str) -> Presentation:
+    """Hold a possible no-report prefix in the current answer, leaving earlier segments intact."""
     answer = current_answer(presentation, span_id)
-    if answer is None or (text := without_no_reply_prefix(answer.text, answer.tool_trace)) == answer.text:
+    if answer is None or (shown := project_answer(answer, hold_no_reply=True)) == answer:
         return presentation
-    return replace(presentation, segments=(*presentation.segments[:-1], replace(answer, text=text)))
+    return replace(presentation, segments=(*presentation.segments[:-1], shown))
 
 
 def continued_by(presentation: Presentation, span_id: str) -> Presentation:
@@ -429,7 +436,7 @@ def _decode_segment(raw: object) -> Segment:
     team_state = item.get("team_state")
     note = item.get("note")
     if (
-        kind not in {"answer", "note"}
+        kind not in {"answer", "progress", "note"}
         or not isinstance(text, str)
         or (span_id is not None and not isinstance(span_id, str))
         or not isinstance(trace, list)
@@ -439,7 +446,7 @@ def _decode_segment(raw: object) -> Segment:
         msg = "Stored reply segment is malformed"
         raise TypeError(msg)
     return Segment(
-        kind=cast("Literal['answer', 'note']", kind),
+        kind=cast("Literal['answer', 'progress', 'note']", kind),
         text=text,
         span_id=span_id,
         tool_trace=tuple(deserialize_tool_trace(cast("list[Mapping[str, object]]", trace))),
@@ -474,7 +481,8 @@ def decode_presentation(stored: str) -> Presentation:
         msg = "Stored reply presentation is not an object"
         raise TypeError(msg)
     data = cast("dict[str, object]", raw)
-    if data.get("version") != _PRESENTATION_VERSION:
+    version = data.get("version")
+    if version not in (1, _PRESENTATION_VERSION):
         msg = f"Unsupported reply presentation version {data.get('version')!r}"
         raise ValueError(msg)
     segments = data.get("segments")
@@ -493,8 +501,14 @@ def decode_presentation(stored: str) -> Presentation:
     ):
         msg = "Stored reply presentation is malformed"
         raise TypeError(msg)
+    work = tuple(_decode_segment(segment) for segment in segments)
+    if version == 1:
+        # LEGACY_COMPAT: v1 typed checkpoints used the same kind for tool progress and reports.
+        # Last v1 writer: e988e42657; classify that format here, without changing its stored body.
+        # Coverage: tests/test_reply_presentation.py::test_progress_kind_survives_checkpoint_and_restart.
+        work = tuple(project_answer(segment) if segment.kind == "answer" else segment for segment in work)
     return Presentation(
-        segments=tuple(_decode_segment(segment) for segment in segments),
+        segments=work,
         trailing_note=_decode_segment(trailing) if trailing is not None else None,
         placeholder=placeholder,
         show_tool_calls=show_tool_calls,

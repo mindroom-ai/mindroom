@@ -99,13 +99,13 @@ from mindroom.reply_presentation import (
     current_answer,
     decode_presentation,
     note_segment,
+    project_active_answer,
     render,
     render_body,
     render_stream_body,
     restart_note,
     with_display_body,
     with_trailing_note,
-    without_no_reply_prefix_in_answer,
 )
 from mindroom.reply_scope import (
     ReplyWrite,
@@ -130,7 +130,6 @@ from mindroom.stop import send_stop_button
 from mindroom.streaming import ProgressState, send_streaming_response, stream_progress_edits
 from mindroom.tool_system.events import (
     build_tool_trace_content,
-    strip_matching_visible_tool_markers,
     tool_markers_in_text,
 )
 
@@ -249,30 +248,6 @@ def _reply_body(
         return text, tuple(tool_trace or ())
     body, trace = render_body(shown)
     return body, trace if shown.show_tool_calls else ()
-
-
-def _stream_answer(
-    stream: StreamCompletion,
-    identity: ResponseIdentity,
-    handle: SpanHandle,
-) -> tuple[str, bool]:
-    """Pick the terminal body and whether it belongs to streamed or whole-answer hooks."""
-    span = stream.span
-    has_base = bool(handle.base.segments)
-    candidate = stream.canonical_final_body_candidate or ""
-    streamed = bool(span.text.strip() or has_base)
-    text = span.text if span.text.strip() else candidate
-    if identity.silent_schedule is None or stream.failed_reply is not None:
-        return text, streamed
-    prose = strip_matching_visible_tool_markers(span.text, span.tool_trace).strip()
-    if identity.response_kind == "team":
-        if not candidate:
-            return text, streamed
-        # A bare candidate is the raw team no-report decision, not a heading or a stream edit.
-        return candidate, bool(prose) and not content_keys.is_standalone_no_reply(candidate)
-    if not prose:
-        return candidate or text, has_base and not candidate and not handle.provisional_reply()
-    return text, not content_keys.is_no_reply_prefix(prose)
 
 
 def _with_note(shown: Presentation, note: Segment) -> Presentation:
@@ -2078,7 +2053,7 @@ class DeliveryGateway:
             or request.identity.contact_turn
             or not (suppression is Suppression.SILENT_NO_REPORT or (silent and suppression is Suppression.HOOK))
             or reply is None
-            or (reply.event_id is not None and (silent or not handle.provisional_reply(reply)))
+            or (reply.event_id is not None and (silent or not handle.can_retire_progress(reply)))
             or reply.unapplied_stop
         ):
             return None
@@ -2203,15 +2178,16 @@ class DeliveryGateway:
         handle.silent_schedule = request.identity.response_envelope.origin.silent_reply_metadata(
             request.identity.silent_schedule,
         )
-        text, streamed_answer = (
-            (request.response_text, False) if stream is None else _stream_answer(stream, request.identity, handle)
+        terminal = stream.answer() if stream is not None else None
+        text = request.response_text if terminal is None else terminal.text or ""
+        streamed_answer = terminal is not None and (
+            terminal.scope == "streamed" or (terminal.scope == "retained" and not handle.can_retire_progress())
         )
         if stream is not None and streamed_answer:
             answer = await self._prepare_streamed_answer(request, handle, stream, text=text)
         elif (
             stream is None
-            or text
-            or stream.canonical_final_body_candidate is not None
+            or (terminal is not None and terminal.text is not None)
             or request.empty_reply_text
             # A successful automation's before-response hook may supply an otherwise empty answer.
             or (stream.failed_reply is None and request.run_succeeded and request.identity.silent_schedule is not None)
@@ -2394,7 +2370,7 @@ class DeliveryGateway:
         if (
             suppression_reason is Suppression.SILENT_NO_REPORT
             and handle.reply.event_id is not None
-            and (request.identity.response_envelope.origin.silent or not handle.provisional_reply())
+            and (request.identity.response_envelope.origin.silent or not handle.can_retire_progress())
         ):
             # Finish existing silent replies, approvals, and shown answers in place without the no-report token.
             shown = content_keys.without_no_report_lines(draft.response_text)
@@ -2507,7 +2483,7 @@ class DeliveryGateway:
         if (
             automation
             and reply is not None
-            and (handle.provisional_reply(reply) or (handle.replayed_approval and reply.approval_id is None))
+            and (handle.can_retire_progress(reply) or (handle.replayed_approval and reply.approval_id is None))
         ):
             # Report the hook failure without replacing a live approval's own settlement.
             note = note_segment(NoteKind.ERROR, _BEFORE_RESPONSE_HOOK_FAILURE_TEXT)
@@ -2858,9 +2834,7 @@ class DeliveryGateway:
             self.deps.runtime.config,
             self.deps.runtime_paths,
             event_id=event_id,
-            base_presentation=(
-                without_no_reply_prefix_in_answer(handle.base, handle.span_id) if hold_no_reply else handle.base
-            ),
+            base_presentation=(project_active_answer(handle.base, handle.span_id) if hold_no_reply else handle.base),
             span_id=handle.span_id,
             show_tool_calls=show_tool_calls,
             hold_no_reply=hold_no_reply,

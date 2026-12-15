@@ -61,7 +61,6 @@ from mindroom.tool_system.events import (
     deserialize_tool_trace,
     format_tool_combined,
     serialize_tool_trace,
-    strip_matching_visible_tool_markers,
 )
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
 from mindroom.turn_restrictions import UNRESTRICTED
@@ -196,8 +195,8 @@ class SpanHandle:
             # A durable write recorded the last progress edit's confirmation.
             self.unconfirmed_progress = None
 
-    def provisional_reply(self, reply: rl.Reply | None = None) -> bool:
-        """Whether only a placeholder or tool progress stands behind this automation's answer."""
+    def can_retire_progress(self, reply: rl.Reply | None = None) -> bool:
+        """Whether this span can retire the recorded display without removing an answer or approval."""
         reply = self.reply if reply is None else reply
         if (
             self.replayed_approval
@@ -209,17 +208,13 @@ class SpanHandle:
         shown = decode_presentation(reply.possibly_shown) if reply.possibly_shown is not None else canonical
         if canonical.trailing_note is not None or shown.trailing_note is not None:
             return False
-        return all(
-            segment.note is rl.NoteKind.RESTART
-            or not strip_matching_visible_tool_markers(segment.text, segment.tool_trace).strip()
-            for segment in shown.segments
-        )
+        return all(segment.kind == "progress" or segment.note is rl.NoteKind.RESTART for segment in shown.segments)
 
     def stopped_work(self) -> tuple[Segment, ...]:
         """Return the retained answers a replay continues below, not its restart notes."""
         if self.span.kind is not rl.SpanKind.REPLAY:
             return ()
-        return tuple(segment for segment in self.base.segments if segment.kind == "answer")
+        return tuple(segment for segment in self.base.segments if segment.kind != "note")
 
     def presentation(
         self,
@@ -988,7 +983,7 @@ def suppress_decision(
         reason=reason,
         confirms=confirms,
         now_ns=time.time_ns(),
-        retire_progress=retire_progress and handle.provisional_reply(reply),
+        retire_progress=retire_progress and handle.can_retire_progress(reply),
     )
 
 

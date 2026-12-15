@@ -41,7 +41,7 @@ from mindroom.post_response_effects import (
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import Segment
 from mindroom.response_sources import ResponseSources
-from mindroom.streaming import StreamCompletion, send_streaming_response
+from mindroom.streaming import StreamCompletion, TerminalStreamAnswer, send_streaming_response
 from tests.reply_span_helpers import reply_span
 from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
@@ -303,7 +303,7 @@ async def test_transport_final_event_only_body_uses_canonical_final_candidate(tm
     assert outcome.span.text == ""
     assert outcome.acknowledged_body == "Thinking..."
     assert outcome.acknowledged_visible_state == "placeholder_only"
-    assert outcome.canonical_final_body_candidate == "hello from final event"
+    assert outcome.answer().text == "hello from final event"
 
 
 @pytest.mark.asyncio
@@ -374,8 +374,10 @@ async def test_streamed_interactive_final_reply_registers_reactions_on_root_even
     formatted_interactive = interactive.parse_and_format_interactive(raw_interactive, extract_mapping=True)
     captured_stream_edits: list[dict[str, Any]] = []
 
-    async def interactive_stream() -> AsyncIterator[str]:
+    async def interactive_stream() -> AsyncIterator[str | RunFinished]:
         yield raw_interactive
+        # A different final provider body cannot replace streamed text or its question.
+        yield RunFinished(RunRecord(run_id="run-final", content="```interactive\n{"))
 
     async def record_stream_edit(*args: object, **_kwargs: object) -> DeliveredMatrixEvent:
         content = args[3]
@@ -404,8 +406,6 @@ async def test_streamed_interactive_final_reply_registers_reactions_on_root_even
     envelope = _envelope()
     principal = journal_store.principal("code@alice")
     gateway = _delivery_gateway(tmp_path, principal, client=client)
-    # A different final provider body cannot replace streamed text or its question.
-    stream_outcome = replace(stream_outcome, canonical_final_body_candidate="```interactive\n{")
     with patch(
         "mindroom.delivery_gateway.send_frozen_outcome",
         AsyncMock(return_value=DeliveredMatrixEvent("$final", {})),
@@ -566,7 +566,7 @@ async def test_final_only_answer_cannot_create_before_participation_is_approved(
     """An undecided participant never runs whole-answer hooks or creates a FINAL from fallback text."""
     principal = journal_store.principal("code@alice")
     gateway = _delivery_gateway(tmp_path, principal)
-    completion = StreamCompletion(span=Segment(kind="answer", text=""), canonical_final_body_candidate="Answer")
+    completion = StreamCompletion(span=Segment(kind="answer", text=""), terminal=TerminalStreamAnswer("Answer"))
     request = replace(
         _stream_request(completion),
         allow_new_terminal_message=lambda: False,
@@ -609,7 +609,7 @@ async def test_an_explicit_empty_final_candidate_still_reaches_before_response(
         provenance=UNRESTRICTED_OUTPUT,
         **FakeReplyRecords().hooks(),
     )
-    assert completion.canonical_final_body_candidate == ""
+    assert completion.answer().text == ""
     async with _reply_span(principal):
         outcome = await gateway.deliver_final(_stream_request(completion))
 
