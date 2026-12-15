@@ -250,7 +250,7 @@ class MatrixMessageOperations:
             content["m.mentions"] = {"user_ids": [recipient_user_id]}
         provenance = TurnOutput(context.turn_restrictions, acting_requester=acting_requester)
         if send_claim is not None:
-            await send_claim.prepare(
+            first_envelope = await send_claim.prepare(
                 content,
                 provenance=provenance,
                 recipient=recipient_name,
@@ -258,28 +258,15 @@ class MatrixMessageOperations:
                 thread_id=thread_id,
                 starts_thread=starts_thread,
                 title=title,
-                remote_origin=remote_origin,
             )
-            event_id, _ = await send_claim.deliver()
-            assert send_claim.intent is not None
-            await publish_origin(
-                context,
-                remote_origin,
-                Endpoint(room_id, thread_id or event_id),
-                event_id,
-                transaction_id=f"{send_claim.intent.transaction_id}-origin",
-            )
-            return event_id
-        delivered = await send_message_result(context.client, room_id, content, provenance=provenance)
-        if delivered is None:
-            return None
-        await publish_origin(
-            context,
-            remote_origin,
-            Endpoint(room_id, thread_id or delivered.event_id),
-            delivered.event_id,
-        )
-        return delivered.event_id
+            event_id, _ = await send_claim.deliver(first_envelope=first_envelope)
+        else:
+            delivered = await send_message_result(context.client, room_id, content, provenance=provenance)
+            if delivered is None:
+                return None
+            event_id = delivered.event_id
+        await publish_origin(context, remote_origin, Endpoint(room_id, thread_id or event_id), event_id)
+        return event_id
 
     async def _send_message_attachments(
         self,
@@ -299,25 +286,22 @@ class MatrixMessageOperations:
             if attach_origin
             else ({}, None)
         )
-        if thread_id is None and not room_mode:
-            if state.event_id is not None:
-                thread_id = state.event_id
-            elif needs_thread or len(attachments) > 1:
-                first_ids, error = await send_resolved_attachments(
-                    context,
-                    room_id=state.room_id,
-                    thread_id=None,
-                    attachments=attachments[:1],
-                    suppress_push=suppress_push,
-                    first_message_content=origin_content or None,
-                )
-                state.attachment_event_ids.extend(first_ids)
-                if error is not None or not first_ids:
-                    return error or "Failed to send the first attachment."
-                thread_id = first_ids[0]
-                await publish_origin(context, remote_origin, Endpoint(state.room_id, thread_id), thread_id)
-                origin_content, remote_origin = {}, None
-                attachments = attachments[1:]
+        if starts:
+            first_ids, error = await send_resolved_attachments(
+                context,
+                room_id=state.room_id,
+                thread_id=None,
+                attachments=attachments[:1],
+                suppress_push=suppress_push,
+                first_message_content=origin_content or None,
+            )
+            state.attachment_event_ids.extend(first_ids)
+            if error is not None or not first_ids:
+                return error or "Failed to send the first attachment."
+            thread_id = first_ids[0]
+            await publish_origin(context, remote_origin, Endpoint(state.room_id, thread_id), thread_id)
+            origin_content, remote_origin = {}, None
+            attachments = attachments[1:]
         state.thread_id = thread_id
         if attachments:
             sent_ids, error = await send_resolved_attachments(
@@ -442,15 +426,7 @@ class MatrixMessageOperations:
         title: str | None = None,
     ) -> MatrixMessageOperationResult:
         if send_claim is not None and send_claim.intent is not None:
-            event_id, resolved_thread_id = await send_claim.deliver(replay=True)
-            if resolved_thread_id is not None:
-                await publish_origin(
-                    context,
-                    send_claim.intent.remote_origin,
-                    Endpoint(room_id, resolved_thread_id),
-                    event_id,
-                    transaction_id=f"{send_claim.intent.transaction_id}-origin",
-                )
+            event_id, resolved_thread_id = await send_claim.deliver()
             return await self._complete_send(
                 context,
                 _MessageSendState(room_id=room_id, thread_id=resolved_thread_id, event_id=event_id),

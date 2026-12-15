@@ -43,11 +43,12 @@ Scan a bounded batch of rooms per list call, with continuation for additional ro
 Within a turn, prioritize the last successful manual pair as a discovery hint; its evidence still comes from live Matrix reads.
 No second persistent index or private-derived E2EE plaintext store.
 
-Prepare outbound origin together with the existing Matrix message send intent, after normal send checks.
-Let the existing transport choose the actual message (including attachments-only); reuse the intent and transaction identity on replay.
-Preparing, rechecking, or publishing origin metadata is best-effort and cannot take precedence over the ordinary message or its receipt.
+Origin is best-effort and must not change keyed-send admission, v1 receipts, or retry authorization.
+Freeze the ordinary prepared payload for keyed sends, so optional link metadata neither consumes receipt capacity nor breaks strict v1 readers.
+Use the origin-bearing envelope only on the first attempt, with the same Matrix transaction ID as any retry.
+If the first send is unacknowledged, a retry can deliver or confirm the ordinary message without creating a link or repairing an unpaired origin.
 Put origin metadata only on the event envelope if it fits without resizing the ordinary message; a long-message sidecar never carries it, and hydration preserves it only from the envelope.
-Verify visibility of any existing destination root before attaching or retrying an origin, and recheck the stored origin against the current requester and audiences before retrying a pending send.
-Before publishing a source marker, including on retry, verify the destination root and the matching pairing ID on the actual delivered message, and inherit denials from that message as well as the current turn.
+Verify visibility of any existing destination root before attaching an origin.
+Before publishing a source marker after first delivery, verify the destination root and the matching pairing ID on the actual delivered message, and inherit denials from that message as well as the current turn.
 
 Verify all wire variants through the parsers, tool registration and operator approval, both ends of pairing and unlink, edit and redaction, denied room/audience/history cases, bounded coverage, and actual Matrix send/replay orchestration.

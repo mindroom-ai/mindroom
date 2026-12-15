@@ -113,7 +113,7 @@ The tool also takes the standard [`mindroom_output_path`](execution-and-coding.m
 
 `send` requires text, attachments, or both.
 Sending from one thread into another can [link the two threads](matrix-and-attachments.md#thread_links) automatically when both rooms are verified as unencrypted, the evidence is visible to their audiences, and the destination audience can read any existing destination thread root.
-When text and files start a thread together, only the thread root carries the link: the text when there is no recipient, or the first file for a recipient-directed send.
+When text and files start a thread together, the origin is on the actual thread root: the text without a recipient, or the first file when files go first for a recipient.
 Encrypted or unverifiable rooms omit the link without changing message delivery.
 `edit` requires non-empty text and can only edit messages the agent's own account sent.
 Edit a native Matrix poll through [`polls(action="edit")`](polls.md) instead.
@@ -154,9 +154,8 @@ Errors that end in `retry with the same idempotency_key.`, such as the 60-second
 Retries recheck authorization for the sender and the original recipient, and they still count toward the rate limit.
 There is no automatic retry; the agent decides when to retry.
 
-A version without thread-link support cannot read a receipt file containing a saved cross-room origin (`remote_origin`), whether the send is pending or complete.
-An in-place downgrade in that case blocks all keyed sends and retries in the affected requester, agent, and room scope.
-Keep the receipt file intact and use a version that supports thread links to retry; deleting the file discards transaction IDs and can cause duplicate messages.
+Automatic thread links are best-effort on the first send attempt only.
+Retrying with the same key does not rebuild a missing link, even if it confirms that the first message arrived.
 
 Keys cannot be used with `read`, `edit`, `react`, or attachments.
 They need persistent MindRoom storage and the same Matrix device across retries, so keep the storage across restarts.

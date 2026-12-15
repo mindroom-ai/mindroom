@@ -14,7 +14,9 @@ from nio.crypto.attachments import decrypt_attachment
 
 from mindroom.attachments.storage import register_local_attachment
 from mindroom.constants import TURN_RESTRICTIONS_KEY
+from mindroom.custom_tools import matrix_message_idempotency as durable
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
+from mindroom.matrix import large_messages
 from mindroom.matrix.thread_links import ORIGIN_KEY
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.turn_restrictions import TurnRestrictions
@@ -31,39 +33,163 @@ if TYPE_CHECKING:
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("enforce_turn_authorization")]
 
 
-async def test_keyed_same_room_start_carries_origin_on_the_actual_message(server: ThreadLinksMatrix) -> None:
-    """A lost response does not create a second send or change the originating anchor."""
-    work = server.context.room_id
+def _ledger_path(server: ThreadLinksMatrix) -> Path:
+    root = server.context.runtime_paths.control_state_root
+    assert root is not None
+    (ledger,) = (root / "matrix_message_sends").glob("*.json")
+    return ledger
+
+
+@pytest.mark.parametrize("remote", [False, True])
+async def test_keyed_origin_does_not_enter_v1_receipts(server: ThreadLinksMatrix, remote: bool) -> None:
+    """Both v1 states remain strict-reader compatible after a linked send loses its acknowledgement."""
+    work, notes = server.rooms
+    room_id = notes if remote else work
     await server.message(work, "$planning")
     await server.message(work, "$suggestion", **{"m.relates_to": {"rel_type": "m.thread", "event_id": "$planning"}})
     server.lost_type = "m.room.message"
+    v1_fields = {
+        "payload",
+        "transaction_id",
+        "sender_id",
+        "device_id",
+        "recipient",
+        "recipient_user_id",
+        "thread_id",
+        "starts_thread",
+        "event_id",
+        "completed_at",
+    }
     with tool_runtime_context(server.context):
         first = json.loads(
             await MatrixMessageTools().matrix_message(
                 action="send",
+                room_id=room_id,
                 message="work here",
                 new_thread=True,
                 idempotency_key="origin",
             ),
         )
-        second = json.loads(await MatrixMessageTools().matrix_message(action="send", idempotency_key="origin"))
-    assert first["status"] == "error"
-    assert second["status"] == "ok"
-    assert len(server.transactions) == 1
-    assert (
-        server.attempts[0][2]["io.mindroom.origin"] == server.fixture["sameRoomOrigin"]["content"]["io.mindroom.origin"]
-    )
-    assert server.attempts[0] == server.attempts[1]
+        assert first["status"] == "error"
+        ledger = _ledger_path(server)
+        pending = json.loads(ledger.read_text())
+        assert pending.keys() == {"version", "scope", "sends"}
+        assert pending["version"] == 1
+        [(key, intent)] = pending["sends"].items()
+        assert intent.keys() == v1_fields
+        assert intent["event_id"] is intent["completed_at"] is None
+        [(sent_room, kind, sent)] = server.attempts
+        assert (sent_room, kind) == (room_id, "m.room.message")
+        origin = sent[ORIGIN_KEY]
+        if remote:
+            assert origin.keys() == {"v", "id"}
+        else:
+            assert origin == server.fixture["sameRoomOrigin"]["content"][ORIGIN_KEY]
+        assert intent["payload"] == {name: value for name, value in sent.items() if name != ORIGIN_KEY}
+
+        retry = json.loads(
+            await MatrixMessageTools().matrix_message(action="send", room_id=room_id, idempotency_key="origin"),
+        )
+    assert retry["status"] == "ok", retry
+    assert server.transactions == {intent["transaction_id"]: retry["event_id"]}
+    assert server.events[room_id, retry["event_id"]]["content"][ORIGIN_KEY] == origin
+    assert len(server.attempts) == 2
+    assert server.attempts[1] == (room_id, "m.room.message", intent["payload"])
+    completed = json.loads(ledger.read_text())
+    assert completed.keys() == pending.keys()
+    assert completed["version"] == 1
+    [receipt] = completed["sends"].values()
+    assert completed["sends"].keys() == {key}
+    assert receipt.keys() == v1_fields
+    assert receipt["transaction_id"] == intent["transaction_id"]
+    assert receipt["event_id"] == retry["event_id"]
+    assert receipt["payload"] is None
+    assert receipt["completed_at"] > 0
+    if remote:
+        assert (await server.tool())["links"] == []
 
 
-async def test_remote_marker_failure_and_replay_do_not_change_the_receipt(server: ThreadLinksMatrix) -> None:
-    """Retry the same intent and marker ID, including after a source marker acknowledgement is lost."""
+@pytest.mark.parametrize("remote", [False, True])
+async def test_keyed_origin_does_not_use_ledger_capacity(
+    server: ThreadLinksMatrix,
+    monkeypatch: pytest.MonkeyPatch,
+    remote: bool,
+) -> None:
+    """A link fits when a second ordinary intent and its receipt reserve exactly fill the store."""
+    work, notes = server.rooms
+    room_id = notes if remote else work
+    server.lost_type = "m.room.message"
+    with tool_runtime_context(server.context):
+        first = json.loads(
+            await MatrixMessageTools().matrix_message(
+                action="send",
+                room_id=room_id,
+                new_thread=True,
+                message="memo",
+                idempotency_key="without-origin",
+            ),
+        )
+        assert first["status"] == "error"
+        assert ORIGIN_KEY not in server.attempts[0][2]
+        ledger = json.loads(_ledger_path(server).read_text())
+        [plain] = ledger["sends"].values()
+        # A second digest and transaction ID have the same lengths as the first.
+        ledger["sends"]["0" * 64] = plain
+        limit = len(json.dumps(ledger).encode()) + 2 * durable._RECEIPT_RESERVE_BYTES
+        monkeypatch.setattr(durable, "_MAX_STORE_BYTES", limit)
+
+        await server.message(work, "$planning")
+        linked = json.loads(
+            await MatrixMessageTools().matrix_message(
+                action="send",
+                room_id=room_id,
+                new_thread=True,
+                message="memo",
+                idempotency_key="with-origin",
+            ),
+        )
+    assert linked["status"] == "ok", linked
+    assert ORIGIN_KEY in server.attempts[1][2]
+
+
+async def test_keyed_origin_never_pushes_the_message_into_a_sidecar(
+    server: ThreadLinksMatrix,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first attempt uses the already-sized envelope and omits an origin that would exceed it."""
+    with tool_runtime_context(server.context):
+        ordinary = await MatrixMessageTools().matrix_message(action="send", new_thread=True, message="memo")
+        assert json.loads(ordinary)["status"] == "ok"
+        [plain] = server.attempts
+        monkeypatch.setattr(large_messages, "_NORMAL_MESSAGE_LIMIT", large_messages.calculate_event_size(plain[2]))
+        await server.message(server.context.room_id, "$planning")
+        keyed = await MatrixMessageTools().matrix_message(
+            action="send",
+            new_thread=True,
+            message="memo",
+            idempotency_key="full-envelope",
+        )
+    assert json.loads(keyed)["status"] == "ok"
+    assert server.attempts == [plain, plain]
+    cast("AsyncMock", server.context.client.upload).assert_not_awaited()
+
+
+@pytest.mark.parametrize("marker_accepted", [False, True])
+async def test_remote_marker_failure_does_not_change_the_receipt_or_retry_marker(
+    server: ThreadLinksMatrix,
+    marker_accepted: bool,
+) -> None:
+    """A rejected marker is not repaired, and a lost marker acknowledgement does not change the send receipt."""
     work, notes = server.rooms
     await server.message(work, "$planning")
     await server.message(work, "$suggestion", **{"m.relates_to": {"rel_type": "m.thread", "event_id": "$planning"}})
     await server.message(notes, "$notes")
-    server.lost_type = "io.mindroom.thread.link"
-    with tool_runtime_context(server.context):
+    if marker_accepted:
+        server.lost_type = "io.mindroom.thread.link"
+    else:
+        server.fail_room = work
+    original = TurnRestrictions(frozenset({"slack:write"}))
+    with tool_runtime_context(replace(server.context, turn_restrictions=original)):
         first = json.loads(
             await MatrixMessageTools().matrix_message(
                 action="send",
@@ -73,20 +199,27 @@ async def test_remote_marker_failure_and_replay_do_not_change_the_receipt(server
                 idempotency_key="cross-room",
             ),
         )
+    server.fail_room = None
+    with tool_runtime_context(server.context):
         second = json.loads(
             await MatrixMessageTools().matrix_message(action="send", room_id=notes, idempotency_key="cross-room"),
         )
     assert first["status"] == "ok"
     assert first == second
-    sent, marker, repeated_marker = server.attempts
-    assert marker == repeated_marker
-    assert sent[2]["io.mindroom.origin"] == {"v": 1, "id": marker[2]["id"]}
+    sent, marker = server.attempts
+    assert sent[2][ORIGIN_KEY] == {"v": 1, "id": marker[2]["id"]}
     assert marker[0] == work
     assert marker[2]["event_id"] == "$suggestion"
     assert "$notes" not in json.dumps(marker[2])
     assert "$planning" not in json.dumps(sent[2])
-    assert len(server.transactions) == 2
-    assert (await server.tool())["links"][0]["evidence"][0]["kind"] == "sent"
+    assert marker[2][TURN_RESTRICTIONS_KEY] == {"denied": ["slack:write"]}
+    links = (await server.tool())["links"]
+    if marker_accepted:
+        assert len(server.transactions) == 2
+        assert links[0]["evidence"][0]["kind"] == "sent"
+    else:
+        assert len(server.transactions) == 1
+        assert links == []
 
 
 def _register_sample_file(server: ThreadLinksMatrix, tmp_path: Path) -> ToolRuntimeContext:
@@ -250,60 +383,6 @@ async def test_start_is_listed_before_sync_echo_even_with_only_a_point_read(serv
     assert (await server.tool(thread_id=root))["links"][0]["evidence"][0]["kind"] == "started"
 
 
-@pytest.mark.parametrize(
-    "change",
-    ["source-redacted", "destination-redacted", "audience-changed", "destination-encrypted", "denials"],
-)
-async def test_retry_revalidates_marker_and_preserves_original_denials(server: ThreadLinksMatrix, change: str) -> None:
-    """An undelivered marker may be retried only with fresh proofs and at least the original denials."""
-    work, notes = server.rooms
-    await server.message(work, "$planning")
-    await server.message(work, "$suggestion", **{"m.relates_to": {"rel_type": "m.thread", "event_id": "$planning"}})
-    await server.message(notes, "$notes")
-    server.fail_room = work
-    original = TurnRestrictions(frozenset({"slack:write"}))
-    with tool_runtime_context(replace(server.context, turn_restrictions=original)):
-        first = json.loads(
-            await MatrixMessageTools().matrix_message(
-                action="send",
-                room_id=notes,
-                thread_id="$notes",
-                message="memo",
-                idempotency_key="recheck",
-            ),
-        )
-    assert first["status"] == "ok"
-    assert len(server.attempts) == 2
-    server.fail_room = None
-    if change == "audience-changed":
-        server.rooms[notes].add_member("@only-notes:example.org", "Only in notes", None)
-    if change == "destination-encrypted":
-        server.rooms[notes].encrypted = True
-    if change.endswith("-redacted"):
-        room_id, event_id = (work, "$suggestion") if change == "source-redacted" else (notes, first["event_id"])
-        await server.ingest(
-            {
-                "type": "m.room.redaction",
-                "room_id": room_id,
-                "event_id": "$redaction",
-                "sender": "@casey:example.org",
-                "redacts": event_id,
-                "content": {},
-            },
-        )
-    current = TurnRestrictions(frozenset({"automation:write"}))
-    with tool_runtime_context(replace(server.context, turn_restrictions=current)):
-        replay = json.loads(
-            await MatrixMessageTools().matrix_message(action="send", room_id=notes, idempotency_key="recheck"),
-        )
-    assert replay == first
-    if change == "denials":
-        assert len(server.attempts) == 3
-        assert server.attempts[-1][2][TURN_RESTRICTIONS_KEY] == {"denied": ["automation:write", "slack:write"]}
-    else:
-        assert len(server.attempts) == 2
-
-
 async def test_keyed_send_omits_encrypted_pairing_from_pending_and_completed_receipt(server: ThreadLinksMatrix) -> None:
     """The pre-send intent and the completed receipt do not serialize the private association."""
     work, notes = server.rooms
@@ -313,8 +392,6 @@ async def test_keyed_send_omits_encrypted_pairing_from_pending_and_completed_rec
     await server.message(work, "$suggestion", **{"m.relates_to": {"rel_type": "m.thread", "event_id": "$planning"}})
     await server.message(notes, "$notes")
     server.lost_type = "m.room.message"
-    ledger_root = server.context.runtime_paths.control_state_root
-    assert ledger_root is not None
     with tool_runtime_context(server.context):
         first = json.loads(
             await MatrixMessageTools().matrix_message(
@@ -326,7 +403,7 @@ async def test_keyed_send_omits_encrypted_pairing_from_pending_and_completed_rec
             ),
         )
         assert first["status"] == "error"
-        (ledger,) = (ledger_root / "matrix_message_sends").glob("*.json")
+        ledger = _ledger_path(server)
         pending = ledger.read_text()
         replay = json.loads(
             await MatrixMessageTools().matrix_message(action="send", room_id=notes, idempotency_key="encrypted"),
@@ -340,8 +417,8 @@ async def test_keyed_send_omits_encrypted_pairing_from_pending_and_completed_rec
 
 
 @pytest.mark.parametrize("target", ["local", "local-large", "remote", "old-destination"])
-async def test_pending_send_rechecks_origin_before_first_delivery(server: ThreadLinksMatrix, target: str) -> None:
-    """A persisted intent does not grant a later send authority to publish its origin."""
+async def test_retry_delivers_the_pending_payload_without_origin(server: ThreadLinksMatrix, target: str) -> None:
+    """Retry still delivers the ordinary payload if access to the origin changed after the first attempt."""
     work, notes = server.rooms
     room_id = work if target.startswith("local") else notes
     body = "b" * 80_000 if target == "local-large" else "memo"
@@ -452,16 +529,36 @@ async def test_send_to_inaccessible_old_destination_root_has_no_origin(
     assert ORIGIN_KEY not in sent
 
 
-async def test_first_marker_rechecks_destination_root_after_ack(server: ThreadLinksMatrix) -> None:
-    """Delivery can succeed while a destination root becomes unavailable to the audience."""
+@pytest.mark.parametrize(
+    "changed", ["destination-root", "destination-encrypted", "message-redacted", "source-redacted"]
+)
+async def test_first_marker_rechecks_delivery_and_audiences_after_ack(server: ThreadLinksMatrix, changed: str) -> None:
+    """Delivery succeeds even if live evidence or audience permission is lost before the marker send."""
     work, notes = server.rooms
     await server.message(work, "$planning")
     await server.message(notes, "$notes")
 
     async def send_then_change_history(**kwargs: Any) -> object:  # noqa: ANN401
         response = await server.send_event(**kwargs)
-        if kwargs["message_type"] == "m.room.message":
+        if kwargs["message_type"] != "m.room.message":
+            return response
+        if changed == "destination-root":
             _make_destination_root_invisible(server, server.context.requester_id)
+        elif changed == "destination-encrypted":
+            server.rooms[notes].encrypted = True
+        else:
+            assert isinstance(response, nio.RoomSendResponse)
+            room_id, event_id = (work, "$planning") if changed == "source-redacted" else (notes, response.event_id)
+            await server.ingest(
+                {
+                    "type": "m.room.redaction",
+                    "room_id": room_id,
+                    "event_id": "$redaction",
+                    "sender": "@casey:example.org",
+                    "redacts": event_id,
+                    "content": {},
+                },
+            )
         return response
 
     cast("AsyncMock", server.context.client.room_send).side_effect = send_then_change_history

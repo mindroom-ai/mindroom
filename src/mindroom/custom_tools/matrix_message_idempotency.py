@@ -16,14 +16,11 @@ from pydantic import BaseModel, ConfigDict, Field
 from mindroom.authorization import is_sender_allowed_for_responder
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.custom_tools.attachment_helpers import requester_joined_target_room
-from mindroom.custom_tools.matrix_message_origin import (
-    RemoteOrigin,
-    revalidate_origin,
-)
 from mindroom.durable_write import create_directory_durable, write_json_file_durable
 from mindroom.file_locks import async_exclusive_file_lock
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, prepare_message_content, send_frozen_outcome
 from mindroom.matrix.provenance import FrozenContent
+from mindroom.matrix.thread_links import ORIGIN_KEY
 from mindroom.requester_identity import resolve_human_requester_alias
 from mindroom.turn_restrictions import TurnRestrictions, parse_turn_restrictions, turn_restrictions_from_trusted_content
 
@@ -67,7 +64,6 @@ class _Intent(BaseModel):
     thread_id: str | None
     starts_thread: bool
     title: str | None = None
-    remote_origin: RemoteOrigin | None = None
     title_turn_restrictions: object = None
     event_id: str | None = None
     completed_at: float | None = None
@@ -114,7 +110,7 @@ def _serialize_state(state: _State) -> dict[str, Any]:
     for key, row in payload["sends"].items():
         if "title_turn_restrictions" not in state.sends[key].model_fields_set:
             row.pop("title_turn_restrictions")
-        for field in ("title", "title_event_id", "remote_origin"):
+        for field in ("title", "title_event_id"):
             if row[field] is None:
                 row.pop(field)
     return payload
@@ -165,7 +161,7 @@ def _read(path: Path, scope: tuple[str, str, str]) -> _State:
 
 @dataclass
 class MatrixMessageSendClaim:
-    """One locked send identity; only optional origin metadata can be omitted on retry."""
+    """One locked send identity with an immutable ordinary message and target."""
 
     context: ToolRuntimeContext
     path: Path
@@ -193,9 +189,8 @@ class MatrixMessageSendClaim:
         thread_id: str | None,
         starts_thread: bool,
         title: str | None = None,
-        remote_origin: RemoteOrigin | None = None,
-    ) -> None:
-        """Persist exactly the payload Matrix will receive before attempting delivery."""
+    ) -> FrozenContent:
+        """Persist ordinary content and return the sized envelope for the first attempt."""
         context = self.context
         assert context.client.device_id is not None
         prepared = await prepare_message_content(context.client, self.state.scope[2], content, provenance=provenance)
@@ -203,7 +198,7 @@ class MatrixMessageSendClaim:
             msg = "Matrix message could not be prepared; retry with the same idempotency_key."
             raise MatrixMessageIdempotencyError(msg)
         self.state.sends[self.key] = _Intent(
-            payload=prepared,
+            payload={key: value for key, value in prepared.items() if key != ORIGIN_KEY},
             transaction_id=f"matrix-message-{uuid4().hex}",
             sender_id=context.client.user_id,
             device_id=context.client.device_id,
@@ -212,7 +207,6 @@ class MatrixMessageSendClaim:
             thread_id=thread_id,
             starts_thread=starts_thread,
             title=title,
-            remote_origin=remote_origin,
         )
         if title is not None and (denials := provenance.restrictions.derived().to_dict()) is not None:
             self.state.sends[self.key].title_turn_restrictions = denials
@@ -222,8 +216,9 @@ class MatrixMessageSendClaim:
         if reserved_size > _MAX_STORE_BYTES:
             raise MatrixMessageIdempotencyError(_CAPACITY_ERROR)
         await run_blocking_until_complete(_write, self.path, self.state)
+        return prepared
 
-    async def deliver(self, *, replay: bool = False) -> tuple[str, str | None]:
+    async def deliver(self, *, first_envelope: FrozenContent | None = None) -> tuple[str, str | None]:
         """Return success only after Matrix acknowledgement and durable receipt storage."""
         intent = self.intent
         assert intent is not None
@@ -235,19 +230,10 @@ class MatrixMessageSendClaim:
             # succeeded. Reaffirm its transaction before any transport attempt.
             await run_blocking_until_complete(_write, self.path, self.state)
             assert intent.payload is not None
-            payload = intent.payload
-            if replay:
-                payload = await revalidate_origin(
-                    self.context,
-                    self.state.scope[2],
-                    intent.thread_id,
-                    payload,
-                    intent.remote_origin,
-                )
             outcome = await send_frozen_outcome(
                 self.context.client,
                 self.state.scope[2],
-                FrozenContent(payload),
+                first_envelope if first_envelope is not None else FrozenContent(intent.payload),
                 transaction_id=intent.transaction_id,
             )
             if not isinstance(outcome, DeliveredMatrixEvent):
