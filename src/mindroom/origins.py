@@ -139,12 +139,12 @@ def dashboard_origin(paths: RuntimePaths) -> str | None:
 
 
 def allowed_client_origins(paths: RuntimePaths, env_name: str) -> tuple[str, ...]:
-    """Read a JSON list of exact web and bundled iOS app origins from `env_name`; invalid configuration fails closed."""
+    """Read a JSON list of exact web and bundled app origins from `env_name`; invalid configuration fails closed."""
     try:
         origins = json.loads(paths.env_value(env_name, default="[]"))
         if not isinstance(origins, list) or not all(isinstance(origin, str) for origin in origins):
             return ()
-        # The bundled iOS app has a fixed custom-scheme origin. Accept only
+        # The bundled iOS and Electron apps share one fixed custom-scheme origin. Accept only
         # this literal, never arbitrary capacitor origins or opaque "null".
         return tuple(
             origin if origin == BUNDLED_CONNECTIONS_ORIGIN else parse_browser_origin(origin) for origin in origins

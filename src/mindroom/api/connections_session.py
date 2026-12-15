@@ -44,6 +44,8 @@ from mindroom.origins import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
 
+    from mindroom.api.connection_agents import ConnectionUserContext
+
 __all__ = [
     "SIGN_IN_NOT_ALLOWED",
     "SignInRoute",
@@ -145,13 +147,14 @@ async def verified_connections_user(openid_token: MatrixOpenIDToken, request: Re
     return matrix_user_id
 
 
-def require_visible_connections_user(request: Request, matrix_user_id: str) -> None:
-    """Require access to at least one visible agent in the current Connections policy."""
+def require_visible_connections_user(request: Request, matrix_user_id: str) -> ConnectionUserContext:
+    """Resolve the current Connections user and require at least one visible agent."""
     app_state = get_app_state(request.app)
     snapshot = config_lifecycle.bind_current_request_snapshot(request)
     user = resolve_connection_user(snapshot, matrix_user_id, membership_index=app_state.runtime.agent_reply_memberships)
     if not user.visible_agent_names:
         raise HTTPException(403, "No connections are available for this account", headers=CONNECTIONS_HEADERS)
+    return user
 
 
 def set_portal_cookie(response: Response, name: str, value: str, *, max_age: int) -> None:

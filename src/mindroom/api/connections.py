@@ -22,14 +22,13 @@ from mindroom.api.connection_agents import (
     EmptyMutation,
     masked_oauth_call,
     resolve_connection_agent,
-    resolve_connection_user,
 )
 from mindroom.api.connections_api_session import (
     require_connections_api_mutation,
     require_connections_api_user,
     require_connections_bearer_user,
 )
-from mindroom.api.connections_session import SignInRoute
+from mindroom.api.connections_session import SignInRoute, require_visible_connections_user
 from mindroom.api.credentials_oauth_flows import consume_connections_oauth_receipt
 from mindroom.api.egress_credentials import (
     EgressCredentialService,
@@ -205,21 +204,9 @@ class _Connections:
 async def _connection_user(request: Request, response: Response) -> ConnectionUserContext:
     response.headers.update(CONNECTIONS_HEADERS)
     auth_user = await require_connections_api_user(request)
-    return _visible_connection_user(request, auth_user.matrix_user_id)
-
-
-def _visible_connection_user(request: Request, matrix_user_id: str) -> ConnectionUserContext:
-    snapshot = config_lifecycle.bind_current_request_snapshot(request)
     if request.query_params:
         raise HTTPException(400, "Connection target overrides are not accepted", headers=CONNECTIONS_HEADERS)
-    user = resolve_connection_user(
-        snapshot,
-        matrix_user_id,
-        membership_index=app_state(request.app).runtime.agent_reply_memberships,
-    )
-    if not user.visible_agent_names:
-        raise HTTPException(403, "No connections are available for this account", headers=CONNECTIONS_HEADERS)
-    return user
+    return require_visible_connections_user(request, auth_user.matrix_user_id)
 
 
 _ConnectionUserContext = Annotated[ConnectionUserContext, Depends(_connection_user)]
@@ -696,7 +683,7 @@ async def _reauthorize_oauth_target(
             )
             target_matches = (provider.id, credential_service) == (provider_id, pending.credential_service)
         else:
-            context = await _connections(request, _visible_connection_user(request, matrix_user_id))
+            context = await _connections(request, require_visible_connections_user(request, matrix_user_id))
             for member_id in [member.get("provider", "") for member in pending.group_members] or [provider_id]:
                 _require_connectable_service(context, agent_name, member_id)
             target_matches = True

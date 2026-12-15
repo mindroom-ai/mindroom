@@ -137,9 +137,10 @@ async def _exercise_data_api(client: httpx.AsyncClient, headers: dict[str, str])
         assert response.status_code == 200, (path, response.text)
         assert response.headers["access-control-allow-origin"] == CHAT_ORIGIN
         assert "access-control-allow-credentials" not in response.headers
+        if path == _ME:
+            assert response.json()["matrix_user_id"] == "@alice:example.org"
     # The log route passes auth but requires a live broker, which this app does not start.
     assert (await client.get("/api/connections/egress/logs", headers=headers)).status_code == 409
-    assert (await client.get(_ME, headers=headers)).json()["matrix_user_id"] == "@alice:example.org"
     service = "/api/connections/egress/agents/personal/services/notes"
     preflight = await client.options(
         service,
