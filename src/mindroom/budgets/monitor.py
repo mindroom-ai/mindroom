@@ -174,6 +174,12 @@ def budget_fallback_model(config: Config, monitor: BudgetMonitor | None, model_n
     return budgets.fallback_model if is_priced_model(config, model_name) else None
 
 
+def _retained_price_matches_live(config: Config, live: Config, key: tuple[str, str]) -> bool:
+    """Settlement uses the retained config, which must price this identity at the live rate."""
+    price = model_prices(config).get(key)
+    return price is not None and (config is live or price == model_prices(live).get(key))
+
+
 def budget_allows_model_fallback(
     config: Config,
     live: Config,
@@ -205,7 +211,6 @@ def budget_allows_model_fallback(
     reached = limit_reached(spend, limit)
     pinned = config.models.get(model_name)
     if paid_overflow:
-        # The live budget must be able to meter the identity actually serving the retained request.
         identity = model_identity(pinned) if pinned is not None else None
         return (
             monitor is not None
@@ -213,7 +218,7 @@ def budget_allows_model_fallback(
             and not reached
             and monitor.spend_ready_for(live)
             and identity is not None
-            and (identity.provider, identity.id) in model_prices(live)
+            and _retained_price_matches_live(config, live, (identity.provider, identity.id))
         )
     if not reached:
         return True

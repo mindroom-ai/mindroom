@@ -472,6 +472,7 @@ An earlier opened OpenAI stream (even without output), a timeout, or an uncertai
 Each paid destination must pass [AI policy](../ai-policy.md) and [USD budget](../budgets.md) checks before every send, including retries; a blocked route is not skipped.
 With monthly budgets enabled, paid overflow is unavailable without a budget monitor, and capped users must wait for spend to be calculated for the current month and settings.
 When a monthly or per-run USD cap applies, MindRoom blocks a paid route unless the cap's effective price table covers that provider and model ID; a price configured on another alias for the same provider and ID counts.
+For a monthly cap, the effective price must also match between the reply's original configuration and the current configuration. If the rate was added or changed mid-reply, that reply cannot use the paid route.
 Under a cap, every paid request must retain `stream: true` after any `extra_body` overrides. Chat Completions requests must also retain `stream_options.include_usage: true`.
 OpenRouter can share the conversation with its chosen upstream provider even for an `openai/` model ID, so include those upstreams in your trust decision.
 Paid overflow applies only to chat replies, not composer edits, conversation history or skill compaction, memory, summaries, routing, judgments, or knowledge tasks.

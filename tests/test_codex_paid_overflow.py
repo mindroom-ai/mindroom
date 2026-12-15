@@ -409,6 +409,35 @@ async def test_paid_overflow_requires_ready_monthly_spend_for_a_persisted_cap(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("retained_rate", [None, 1, 2], ids=["missing", "unchanged", "different"])
+async def test_capped_paid_overflow_requires_matching_price_after_reload(
+    paths: RuntimePaths,
+    traffic: _Traffic,
+    retained_rate: int | None,
+) -> None:
+    models = _models()
+    budgets = {"monthly_limit_usd": 10, "fallback_model": "direct"}
+    if retained_rate is not None:
+        models["direct"]["pricing"] = {"input": retained_rate, "output": 1}
+    retained = Config.model_validate({"models": models, "budgets": budgets})
+    provider = _provider(paths, retained)
+    models["direct"]["pricing"] = {"input": 1, "output": 1}
+    live = Config.model_validate({"models": models, "budgets": budgets})
+    context = replace(
+        _budget_context(retained, paths, await _scanned_monitor(live, paths)),
+        config_provider=lambda: live,
+    )
+
+    with detached_requester_context(context):
+        if retained_rate == 1:
+            await complete(provider, _reply_request())
+        else:
+            with pytest.raises(ProviderError, match="included usage is exhausted"):
+                await complete(provider, _reply_request())
+    assert traffic.order == (["usage", "api.openai.com"] if retained_rate == 1 else ["usage"])
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("cap", ["monthly", "run"])
 async def test_cap_meters_paid_routes_by_model_identity(paths: RuntimePaths, traffic: _Traffic, cap: str) -> None:
     models = _models()
