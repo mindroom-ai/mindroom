@@ -347,8 +347,10 @@ async def test_html_permalinks_resolve_replies_but_ignore_quotes(server: ThreadL
         **{
             "m.relates_to": {"rel_type": "m.thread", "event_id": "$planning"},
             "format": "org.matrix.custom.html",
-            "formatted_body": '<mx-reply><a href="https://matrix.to/#/!notes:example.org/$quoted">Quoted</a></mx-reply>'
-            f'<a href="{href}">Look there</a>',
+            "formatted_body": (
+                '<mx-reply><blockquote><p><a href="https://matrix.to/#/!notes:example.org/$quoted">Quoted</a>'
+                f'</blockquote></mx-reply><a href="{href}">Look there</a>'
+            ),
         },
     )
     assert (await server.tool())["links"] == [
@@ -428,7 +430,7 @@ async def test_closed_details_only_exposes_first_direct_summary_references(serve
         "Details",
         format="org.matrix.custom.html",
         formatted_body=(
-            f"<details><div><summary>{hidden}</summary></div>"
+            f"<details><div></summary><summary>{hidden}</summary></div>"
             f'<summary><b><a href="https://matrix.to/#/{notes}/$closed">Visible</a></b>'
             f"<span data-mx-spoiler>{hidden}</span></summary>"
             f"<summary>{hidden}</summary><details><summary>{hidden}</summary></details><p>{hidden}</details>"

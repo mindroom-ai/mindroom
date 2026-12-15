@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from contextlib import suppress
 from dataclasses import dataclass
 from html.parser import HTMLParser
@@ -158,6 +159,7 @@ class _Anchors(HTMLParser):
         self.urls: list[str] = []
         # Track subtree boundaries only inside hidden content or a closed disclosure.
         self._scopes: list[tuple[str, bool, bool]] = []  # tag, hidden, awaiting first direct summary
+        self._scope_tags: Counter[str] = Counter()
         self._href: str | None = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
@@ -173,24 +175,24 @@ class _Anchors(HTMLParser):
         closed = tag == "details" and "open" not in attributes
         if tag not in _VOID_HTML and (self._scopes or hidden or closed):
             self._scopes.append((tag, hidden or closed, closed and not hidden))
+            self._scope_tags[tag] += 1
         if not hidden and tag == "a" and (href := attributes.get("href")):
             self._href = href.strip()
 
     def handle_endtag(self, tag: str) -> None:
         if self._scopes:
-            if tag in ("details", "summary"):
-                # A disclosure can close unclosed inner tags. Stray closes cannot open hidden content.
-                while self._scopes and self._scopes[-1][0] != tag:
-                    owner, hidden, _ = self._scopes.pop()
-                    if owner == "a" and not hidden:
-                        self._href = None
-                if not self._scopes:
-                    self._scopes.append(("", True, False))
-                    return
-            owner, hidden, _ = self._scopes[-1]
-            if owner != tag:
+            # Do not unwind for unmatched tags. A matching close can end implicitly closed children.
+            if tag not in self._scope_tags:
                 return
-            self._scopes.pop()
+            while True:
+                owner, hidden, _ = self._scopes.pop()
+                self._scope_tags[owner] -= 1
+                if not self._scope_tags[owner]:
+                    del self._scope_tags[owner]
+                if owner == tag:
+                    break
+                if owner == "a" and not hidden:
+                    self._href = None
             if hidden:
                 return
         if tag == "a":
