@@ -3271,8 +3271,7 @@ class _RestartOrderStack(ManagedTuwunelStack):
 class _RestartOrderRunner(LiveFuzzRunner):
     """Satisfy every outstanding reply so the batch loop can complete."""
 
-    async def _await_replies(self, *, require_terminal: bool = False) -> None:
-        assert require_terminal
+    async def _await_replies(self) -> None:
         stack = cast("_RestartOrderStack", self.stack)
         outstanding = self.oracle.outstanding()
         stack.order.append(f"await:{len(outstanding)}")
@@ -4369,8 +4368,7 @@ class _WaveRecordingRunner(LiveFuzzRunner):
 
     waves: list[int]
 
-    async def _await_replies(self, *, require_terminal: bool = False) -> None:
-        assert not require_terminal
+    async def _await_replies(self) -> None:
         outstanding = self.oracle.outstanding()
         self.waves.append(len(outstanding))
         for event_id in outstanding:
@@ -6078,12 +6076,14 @@ async def test_exact_reply_oracle_drops_a_reply_its_redaction_removed() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("finishes", [True, False], ids=["late-terminal-edit", "never-terminal"])
-async def test_fuzz_batch_requires_terminal_direct_reply(
+@pytest.mark.parametrize("after_batch", [True, False], ids=["batch", "roots"])
+async def test_fuzz_wait_requires_terminal_direct_reply(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     finishes: bool,
+    after_batch: bool,
 ) -> None:
-    """A quiet placeholder or a full but still-pending body must not release the next batch."""
+    """A quiet placeholder or full pending body must not release the next batch, even during setup."""
     clock = _FakeClock()
     monkeypatch.setattr(fuzz_live_matrix, "time", clock)
     stack = ManagedTuwunelStack(state_root=tmp_path)
@@ -6097,10 +6097,10 @@ async def test_fuzz_batch_requires_terminal_direct_reply(
     )
     runner = LiveFuzzRunner(stack, (client,), LiveFuzzScenario(2, batches), reply_timeout=2.5, settle_seconds=0.5)
     runner.event_ids.update({"root:0": "$root", "root:1": "$other-root"})
+    first_txn = "live-fuzz-op-1" if after_batch else "live-fuzz-root:0"
+    first_ref = "op:1" if after_batch else "root:0"
     client.send_event = AsyncMock(
-        side_effect=lambda _event_type, txn_id, _content, **_kwargs: (
-            "$source" if txn_id == "live-fuzz-op-1" else "$other-source"
-        ),
+        side_effect=lambda _event_type, txn_id, _content, **_kwargs: "$source" if txn_id == first_txn else "$other-source",
     )
 
     body = _ModelHandler.response_text_for(7)
@@ -6128,17 +6128,23 @@ async def test_fuzz_batch_requires_terminal_direct_reply(
         room = {"timeline": {"limited": False, "events": deliveries.get(clock.now, [])}}
         return {"next_batch": f"s{clock.now}", "rooms": {"join": {client.room_id: room}}}
 
+    async def wait() -> None:
+        if after_batch:
+            await runner._run_batches(batches)
+        else:
+            await runner._send_root_wave(range(2))
+
     client.sync = sync  # type: ignore[method-assign]
     try:
         if finishes:
-            await runner._run_batches(batches)
+            await wait()
 
-            assert runner.executed_batches == 1
+            assert runner.executed_batches == int(after_batch)
             assert runner.slow_wait_extensions == 1  # The first terminal edit bought time for the second.
             assert clock.now == 3.75  # Quiet for 0.5s after the last edit, not after the original.
         else:
-            with pytest.raises(AssertionError, match=r"op:1 \(\$source\): observed but incomplete: \$reply"):
-                await runner._run_batches(batches)
+            with pytest.raises(AssertionError, match=rf"{first_ref} \(\$source\): observed but incomplete: \$reply"):
+                await wait()
 
             assert runner.executed_batches == 0
             assert clock.now == 2.5  # Pending writes did not push out the adaptive stall guard.

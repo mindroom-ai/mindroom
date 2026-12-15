@@ -98,7 +98,7 @@ uv run python scripts/testing/fuzz_live_matrix.py --profile chaos --seed 42 --st
 uv run python scripts/testing/fuzz_live_matrix.py --trace tests/fixtures/matrix_fuzz/limited_sync_concurrent_branch_replay.json
 ```
 
-Randomized fuzz waits for exactly one terminal direct reply per source, then observes a quiet window after reply edits before starting the next batch.
+During setup and after each batch, randomized fuzz waits for exactly one terminal direct reply per source, then observes a quiet window after reply edits before advancing.
 
 The `chaos` profile adds concurrent clients across multiple rooms, hot-thread traffic, in-flight edits and redactions, MindRoom restarts, Tuwunel restarts, and downtime followed by recovery.
 It settles at generated checkpoints and audits the final Matrix view against exact source events, response bodies, redaction provenance, and durable turn records in the current event journal.

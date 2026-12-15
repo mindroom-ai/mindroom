@@ -8434,7 +8434,7 @@ class LiveFuzzRunner:
             else:
                 await self._apply_batch_in_completion_order(batch, on_complete=self._record_batch_results)
             try:
-                await self._await_replies(require_terminal=self.scenario.profile == "fuzz")
+                await self._await_replies()
             except AssertionError as exc:
                 msg = f"{exc}\nfailure occurred after live batch {batch_index}"
                 raise AssertionError(msg) from exc
@@ -8921,13 +8921,15 @@ class LiveFuzzRunner:
         self.slow_wait_extensions += 1
         print(notice.render(), file=sys.stderr, flush=True)
 
-    async def _await_replies(self, *, require_terminal: bool = False) -> None:
+    async def _await_replies(self) -> None:
         """Wait out every outstanding reply under a work-derived budget.
 
         A failure here is reported with the durable position of each missing
         reply, because "one of forty-five is missing" is a count and the next
         reader needs a cause.
         """
+        # The first fuzz batch can redact a root, so setup owes terminal replies too.
+        require_terminal = self.scenario.profile == "fuzz"
         budget = WaitBudget(
             turns=len(self.oracle.outstanding(require_terminal=require_terminal)),
             per_turn_seconds=self.latency.per_turn_seconds,
