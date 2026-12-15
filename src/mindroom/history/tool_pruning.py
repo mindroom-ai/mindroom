@@ -236,7 +236,7 @@ def tool_output_recovery_receipt(text: str, *, appended_notice: str | None = Non
     envelope = _receipt_stdout(body)
     if envelope is None:
         return None
-    notes = {key: envelope[key] for key in ("notices", "handoff") if key in envelope}
+    notes = {key: envelope[key] for key in ("notices", "handoff", "subagent_receipt") if key in envelope}
     if notice:
         notes["appended_notice"] = notice
     if shell is not None:

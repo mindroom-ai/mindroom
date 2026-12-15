@@ -17761,6 +17761,7 @@ depends_on = [
     "mindroom.history.summary_message",
     "mindroom.history.types",
     "mindroom.llm",
+    "mindroom.providers.claude_wire_blocks",
     "mindroom.usage.storage",
     "mindroom.token_counting.counts",
     "mindroom.logging_config",

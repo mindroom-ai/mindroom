@@ -70,6 +70,7 @@ from mindroom.llm.messages import (
 )
 from mindroom.llm.runs import PROVIDER_CALLS_INCOMPLETE, RunRecord, RunStatus, TeamRunRecord
 from mindroom.logging_config import get_logger
+from mindroom.providers.claude_wire_blocks import CLAUDE_BLOCKS_KEY
 from mindroom.run_metadata_keys import (
     AI_RUN_METADATA_KEY,
     PRIOR_USAGE_BY_RUN_METADATA_KEY,
@@ -520,6 +521,27 @@ def _has_protected_prefix(model: ModelProvider, request: ModelRequest) -> bool:
     return (strict is not None and strict(request)) or has_in_turn_fallback(request.messages)
 
 
+def _has_signed_thinking(messages: Sequence[Message]) -> bool:
+    for message in messages:
+        if message.from_history or message.role != "assistant":
+            continue
+        blocks = (message.provider_data or {}).get(CLAUDE_BLOCKS_KEY)
+        if isinstance(blocks, list) and any(
+            isinstance(block, dict)
+            and (
+                block.get("type") == "redacted_thinking" or (block.get("type") == "thinking" and block.get("signature"))
+            )
+            for block in blocks
+        ):
+            return True
+    return False
+
+
+def _needs_prefix_repair(model: ModelProvider, request: ModelRequest) -> bool:
+    """Only replayable signatures require replacing a prefix that lost its ephemeral handoff."""
+    return _has_protected_prefix(model, request) and _has_signed_thinking(request.messages)
+
+
 async def _prepare_request(  # noqa: C901, PLR0912, PLR0915 - fold lifecycle and handoff handling
     compaction: _MidTurnCompaction,
     state: LoopState,
@@ -541,7 +563,7 @@ async def _prepare_request(  # noqa: C901, PLR0912, PLR0915 - fold lifecycle and
     messages = state.messages
     restore_paused_tool_notices(messages, state.record)
     live_request = state.request()
-    repair_prefix = take_paused_handoff_marker(state.record) and _has_protected_prefix(compaction.model, live_request)
+    repair_prefix = take_paused_handoff_marker(state.record) and _needs_prefix_repair(compaction.model, live_request)
     if repair_prefix and policy is not None:
         # Neither the lead nor its summary fork can replay the old signed exchange without the packet.
         policy = replace(policy, allow_fork=False)

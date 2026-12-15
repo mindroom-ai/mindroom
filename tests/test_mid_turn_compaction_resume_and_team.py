@@ -47,7 +47,7 @@ from mindroom.providers import registry
 from mindroom.providers.anthropic.wire import format_claude_messages
 from mindroom.providers.claude_wire_blocks import CLAUDE_BLOCKS_KEY
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt, ResponsePausedForApproval
-from mindroom.run_metadata_keys import PAUSED_TOOL_NOTICES_KEY
+from mindroom.run_metadata_keys import PAUSED_HANDOFF_KEY, PAUSED_TOOL_NOTICES_KEY
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.store import persist_to
@@ -172,10 +172,14 @@ def resume_probe() -> Iterator[None]:
 class _PausingLoop(ToolLoopModel):
     """A tool loop whose fifth response calls ``approve_me``, which pauses the run for approval."""
 
+    approval_fallback = False
+
     def respond(self, number: int, request: ModelRequest) -> Message:
         message = super().respond(number, request)
         if number == 5 and message.tool_calls:
             message.tool_calls[0]["function"]["name"] = "approve_me"
+            if self.approval_fallback:
+                message.meta = replace(message.meta, fallback_model="backup")
         return message
 
 
@@ -812,6 +816,7 @@ async def test_approval_resume_after_mid_turn_compaction(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("resume_probe")
+@pytest.mark.parametrize("fallback", [False, True], ids=["strict-lead", "signed-fallback"])
 @pytest.mark.parametrize("scoped", [False, True], ids=["run-local-pause", "scoped-pause"])
 @pytest.mark.parametrize("fail_repair", [False, True], ids=["repair-succeeds", "repair-fails"])
 async def test_signed_approval_after_a_handoff_requires_a_fresh_fold(
@@ -819,12 +824,15 @@ async def test_signed_approval_after_a_handoff_requires_a_fresh_fold(
     monkeypatch: pytest.MonkeyPatch,
     summary_calls: SummaryCalls,
     *,
+    fallback: bool,
     scoped: bool,
     fail_repair: bool,
 ) -> None:
     """A restored approval may not pair its signature with a prefix missing the model-only packet."""
     model = _SignedPausingLoop(tool_rounds=6)
-    model.capabilities = replace(model.capabilities, strict_thinking_prefix=lambda _request: True)
+    model.approval_fallback = fallback
+    if not fallback:
+        model.capabilities = replace(model.capabilities, strict_thinking_prefix=lambda _request: True)
     agent = _resumable(tmp_path, monkeypatch, model, replays_history=scoped)
 
     paused = await _pause(agent)
@@ -862,6 +870,37 @@ async def test_signed_approval_after_a_handoff_requires_a_fresh_fold(
     assert approval["tool_call_id"] == call["id"]
     assert approval["content"] == "approved"
     assert any("approve_me" in xml for xml in summary_calls.inputs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("resume_probe")
+async def test_unsigned_fallback_approval_after_a_handoff_resumes_without_a_repair_fold(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    summary_calls: SummaryCalls,
+) -> None:
+    model = _PausingLoop(tool_rounds=5)
+    model.approval_fallback = True
+    agent = _resumable(tmp_path, monkeypatch, model)
+
+    paused = RunRecord.from_dict((await _pause(agent)).to_dict())
+    assert tool_results_handoff(model.requests[-1].messages) is not None
+    assert (paused.metadata or {}).get(PAUSED_HANDOFF_KEY) is True
+    reply = paused.messages[-1]
+    assert reply.meta.fallback_model == "backup"
+    assert CLAUDE_BLOCKS_KEY not in (reply.provider_data or {})
+    [call] = reply.tool_calls or ()
+    before = len(model.requests)
+    summary_count = len(summary_calls.inputs)
+    summary_calls.fail = True
+
+    result = await _resume(agent, paused)
+
+    assert result.status is RunStatus.completed
+    assert len(summary_calls.inputs) == summary_count
+    [resumed] = model.requests[before:]
+    [approval] = [message for message in resumed.messages if message.tool_call_id == call["id"]]
+    assert approval.content == "approved"
 
 
 @pytest.mark.asyncio

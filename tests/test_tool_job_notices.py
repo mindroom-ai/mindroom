@@ -375,6 +375,8 @@ async def test_background_notice_keeps_structured_delivery_json(
             assert projected["status"] == expected_status
             assert projected["notices"] == notice
             assert projected["appended_notice"] == status_note
+            if "subagent_receipt" in capture:
+                assert projected["subagent_receipt"] == capture["subagent_receipt"]
         else:
             assert projected["status"] == ("available" if lookup_enabled else "unavailable")
             assert projected.get("appended_notice") == notice
