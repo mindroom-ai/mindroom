@@ -53,6 +53,7 @@ from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
     ModelRequest,
     ModelSelected,
+    PaidOverflowState,
     ProviderCallSink,
     ReasoningDelta,
     ReasoningReset,
@@ -469,6 +470,7 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                         request,
                         messages=(*request.messages, extra),
                         optional_tail_id=extra.id,
+                        paid_overflow_state=PaidOverflowState(),  # Keep sends if this tail must be reissued.
                         requires_optional_tail=requires_input,
                     )
                 elif requires_input:

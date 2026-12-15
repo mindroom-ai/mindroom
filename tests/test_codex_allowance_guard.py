@@ -22,7 +22,12 @@ from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.summarizer import summarize_chunk
 from mindroom.history.summary_call import generate_compaction_summary
 from mindroom.history.summary_fork import compaction_fork_request
-from mindroom.llm.errors import CODEX_INCLUDED_USAGE_BLOCKED, AuthenticationFailed, ProviderError
+from mindroom.llm.errors import (
+    CODEX_INCLUDED_USAGE_BLOCKED,
+    AuthenticationFailed,
+    CodexIncludedUsageExhausted,
+    ProviderError,
+)
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import complete
@@ -58,6 +63,8 @@ class _Traffic:
     replies: list[httpx.Response] = field(default_factory=list)
     checks: list[httpx.Request] = field(default_factory=list)
     sends: list[httpx2.Request] = field(default_factory=list)
+    paid: bool = False
+    order: list[str] = field(default_factory=list)
 
 
 def _model(extra: dict[str, object], **kwargs: object) -> ModelConfig:
@@ -92,6 +99,7 @@ async def traffic(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Traffic]:
         assert request.method == "GET"
         assert str(request.url) == "https://chatgpt.com/backend-api/wham/usage"
         calls.checks.append(request)
+        calls.order.append("usage")
         answer = calls.usage.pop(0)
         if isinstance(answer, httpx.HTTPError):
             raise answer
@@ -105,7 +113,18 @@ async def traffic(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Traffic]:
             super().__init__(timeout=timeout, follow_redirects=follow_redirects, transport=httpx.MockTransport(check))
 
     def send(request: httpx2.Request) -> httpx.Response:
-        assert str(request.url) == "https://chatgpt.com/backend-api/codex/responses"
+        assert str(request.url) == {
+            "chatgpt.com": "https://chatgpt.com/backend-api/codex/responses",
+            **(
+                {
+                    "api.openai.com": "https://api.openai.com/v1/responses",
+                    "openrouter.ai": "https://openrouter.ai/api/v1/responses",
+                }
+                if calls.paid
+                else {}
+            ),
+        }.get(request.url.host)
+        calls.order.append(request.url.host)
         calls.sends.append(request)
         return calls.replies.pop(0) if calls.replies else answer
 
@@ -248,6 +267,7 @@ async def test_unverified_check_never_enters_dispatch(
     on_send = AsyncMock()
     with pytest.raises(ProviderError, match="Could not verify Codex included usage") as error:
         await complete(provider, replace(_REQUEST, on_send=on_send))
+    assert type(error.value) is ProviderError
     assert not error.value.retryable
     on_send.assert_not_awaited()
     assert len(traffic.checks) == 1
@@ -455,14 +475,14 @@ async def test_selected_connection_checks_every_send_and_recovers(
     on_send = AsyncMock()
     result = Message(role="tool", tool_call_id="call_1", content="sunny")
     followup = replace(_REQUEST, messages=(*_REQUEST.messages, first.message, result), on_send=on_send)
-    with pytest.raises(ProviderError, match="included usage is exhausted") as error:
+    with pytest.raises(CodexIncludedUsageExhausted, match="included usage is exhausted") as error:
         await complete(guarded, followup)
     if expected_reset is None:
         assert "Reported reset" not in str(error.value)
     else:
         assert expected_reset in str(error.value)
     pinned = compaction_fork_request(_REQUEST, warm_only=True)
-    with pytest.raises(ProviderError, match=r"included usage is exhausted.*2033-05-18T03:33:20Z"):
+    with pytest.raises(CodexIncludedUsageExhausted, match=r"included usage is exhausted.*2033-05-18T03:33:20Z"):
         await complete(guarded, pinned)
     assert len(traffic.sends) == 1
     on_send.assert_not_awaited()

@@ -26,6 +26,7 @@ from mindroom.config.models import (
     unsupported_level_message,
 )
 from mindroom.llm.errors import AuthenticationFailed
+from mindroom.llm.provider import PaidOverflowState, bind_paid_overflow_state
 from mindroom.logging_config import get_logger
 from mindroom.providers.anthropic.settings import ACCEPTED_KEYS as CLAUDE_ACCEPTED_KEYS
 from mindroom.providers.anthropic.settings import ENDPOINT_VARIABLES as CLAUDE_ENDPOINT_VARIABLES
@@ -48,6 +49,7 @@ from mindroom.providers.openai.build import (
     ProviderRuntime,
     check_extra_kwargs_values,
     configured_openai_local_tokenizer,
+    validate_paid_overflow_endpoint,
 )
 from mindroom.providers.openai.build import accepted_extra_kwargs as openai_accepted_extra_kwargs
 from mindroom.providers.openai.build import build_provider as build_openai_provider
@@ -69,6 +71,7 @@ from mindroom.providers.synthetic_adapter import SyntheticSettings
 from mindroom.providers.synthetic_adapter import build_provider as build_synthetic_provider
 from mindroom.requester_identity import canonical_human_requester_id
 from mindroom.token_counting.families import counter_for_model
+from mindroom.tool_system.context_bound_streams import context_bound_async_stream
 from mindroom.tool_system.context_scope import current_budget_monitor, current_requester_id
 from mindroom.tool_system.runtime_context import live_runtime_config
 
@@ -334,7 +337,7 @@ async def abuild_model_provider(
     runtime_paths: RuntimePaths,
     model_name: str | _Unset = _UNSET,
     *,
-    execution_identity: ToolExecutionIdentity | None | _Unset = _UNSET,
+    execution_identity: ToolExecutionIdentity | _Unset | None = _UNSET,
     purpose: AIPurpose | _Unset = _UNSET,
 ) -> ModelProvider:
     """Build a configured provider with its full request pipeline and configured fallbacks.
@@ -373,6 +376,21 @@ async def abuild_composer_model_provider(
     )
 
 
+def _paid_connectivity_stream(
+    inner: ModelProvider,
+    request: ModelRequest,
+    *,
+    runtime_paths: RuntimePaths,
+) -> AsyncIterator[StreamEvent]:
+    stream = partial(connectivity_retry_stream, inner, request, runtime_paths=runtime_paths)
+    if not request.overrides.allow_fallbacks or request.overrides.warm_cache_only or request.compact_on_demand:
+        return stream()
+    return context_bound_async_stream(
+        context_factory=partial(bind_paid_overflow_state, request.paid_overflow_state or PaidOverflowState()),
+        stream_factory=stream,
+    )
+
+
 def _build_model_provider(
     config: Config,
     runtime_paths: RuntimePaths,
@@ -392,19 +410,22 @@ def _build_model_provider(
         purpose=purpose,
         bound_scope=bound_scope,
     )
+    paid_refs = config.paid_overflow_references(model_name) if fallback_models is None else []
     chain = _fallback_chain(
         config,
         runtime_paths,
         model_name,
         execution_identity=execution_identity,
         purpose=purpose,
-        references=fallback_models,
+        references=paid_refs or fallback_models,
+        paid_overflow=bool(paid_refs),
     )
     if chain:
         stage = partial(
             fallback_stream,
             model_name=model_name,
             chain=chain,
+            paid_overflow=bool(paid_refs),
             connection=config.models[model_name].codex_connection,
             cooldown_key=_cooldown_key(
                 config,
@@ -418,12 +439,14 @@ def _build_model_provider(
                 execution_identity=execution_identity,
                 purpose=purpose,
                 budget_monitor=budget_monitor,
+                paid_overflow=bool(paid_refs),
             ),
         )
         # Cooldown can put a fallback first; require primary authorization before every chain entry.
         policy_guard = _policy_guard_stage(config, model_name, purpose, bound_scope)
         provider = WrappedProvider(WrappedProvider(provider, stage), policy_guard)
-    return WrappedProvider(provider, partial(connectivity_retry_stream, runtime_paths=runtime_paths))
+    connect = _paid_connectivity_stream if paid_refs else connectivity_retry_stream
+    return WrappedProvider(provider, partial(connect, runtime_paths=runtime_paths))
 
 
 def fallback_eligibility(
@@ -433,6 +456,7 @@ def fallback_eligibility(
     execution_identity: ToolExecutionIdentity | None = None,
     purpose: AIPurpose = "chat",
     budget_monitor: BudgetMonitor | None = None,
+    paid_overflow: bool = False,
 ) -> Callable[[str], bool]:
     """Bind the requester and policy scope, checking current policy and budget spend at each candidate attempt."""
     bound_scope = current_ai_policy_scope()
@@ -461,6 +485,7 @@ def fallback_eligibility(
             budget_monitor or current_budget_monitor(),
             requester if requester is not None else current_requester_id(),
             candidate,
+            paid_overflow=paid_overflow,
         )
 
     return allowed
@@ -497,6 +522,7 @@ def _fallback_chain(
     execution_identity: ToolExecutionIdentity | None = None,
     purpose: AIPurpose = "chat",
     references: Sequence[str] | None = None,
+    paid_overflow: bool = False,
 ) -> tuple[ChainModel, ...]:
     """Return the models ``model_name`` falls back to, in configured order, each built only when first tried.
 
@@ -506,7 +532,7 @@ def _fallback_chain(
     chain: list[ChainModel] = []
     for reference in fallback_references(config.models, model_name) if references is None else references:
         candidate = config.models[reference]
-        if not allows_connection_fallback(config.models[model_name], candidate):
+        if not paid_overflow and not allows_connection_fallback(config.models[model_name], candidate):
             continue
         # Built once per chain, on its first failover, and logged at debug since that happens per request.
         build = cache(
@@ -517,6 +543,7 @@ def _fallback_chain(
                 reference,
                 execution_identity=execution_identity,
                 fallback=True,
+                paid_overflow_target=paid_overflow,
                 purpose=purpose,
                 bound_scope=bound_scope,
             ),
@@ -546,6 +573,7 @@ def _build_single_provider(
     purpose: AIPurpose,
     bound_scope: AIPolicyScope | None,
     fallback: bool = False,
+    paid_overflow_target: bool = False,
 ) -> ModelProvider:
     """Return the provider of the model configured as ``model_name`` alone, without its fallback chain."""
     live = live_runtime_config() or config
@@ -553,6 +581,8 @@ def _build_single_provider(
         if denial := _model_denial(config, model_name, purpose, site="model_provider", live=live):
             raise denial
     model_config = configured_model(config, runtime_paths, model_name)
+    if paid_overflow_target:
+        validate_paid_overflow_endpoint(model_config, runtime_paths)
     codex_owner = (
         _codex_owner(config, runtime_paths, execution_identity) if is_user_scoped_codex_model(model_config) else None
     )
@@ -626,11 +656,18 @@ def _stream_idle_timeout_seconds(model_config: ModelConfig, runtime_paths: Runti
     return _DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS
 
 
-def check_extra_kwargs(model_config: ModelConfig, runtime_paths: RuntimePaths) -> None:
+def check_extra_kwargs(
+    model_config: ModelConfig,
+    runtime_paths: RuntimePaths,
+    *,
+    paid_overflow_target: bool = False,
+) -> None:
     """Raise ``ValueError`` for unsupported keys or invalid wire controls in ``extra_kwargs``.
 
     Config load calls this before building any models, without loading provider SDKs.
     """
+    if paid_overflow_target:
+        validate_paid_overflow_endpoint(model_config, runtime_paths)
     provider = provider_route(model_config.provider)
     if provider in OPENAI_FAMILY_PROVIDERS:
         allowed = openai_accepted_extra_kwargs(model_config, runtime_paths)

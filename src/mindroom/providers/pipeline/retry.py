@@ -21,6 +21,7 @@ from mindroom.llm.errors import (
     STREAM_DEGENERATE,
     STREAM_STALLED,
     ProviderError,
+    explicit_non_timeout_rejection,
     incomplete_turn_error,
 )
 from mindroom.llm.provider import TurnCompleted
@@ -158,6 +159,12 @@ def retrying_stream(
     transient = partial(_reissue, request=request, budget=budget, model_id=identity.id)
 
     def reissue(error: ProviderError) -> Retry | None:
+        if (
+            request.fallback_model is not None
+            and request.paid_overflow_state is not None
+            and not explicit_non_timeout_rejection(error)
+        ):
+            request.paid_overflow_state.direct_unknown_send = True
         if error.code in {SAFEGUARD_REFUSAL, DLP_BLOCKED}:
             return None
         error.retry_budget = budget

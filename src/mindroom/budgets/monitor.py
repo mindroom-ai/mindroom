@@ -178,12 +178,16 @@ def budget_allows_model_fallback(
     monitor: BudgetMonitor | None,
     requester_id: str | None,
     model_name: str,
+    *,
+    paid_overflow: bool = False,
 ) -> bool:
     """Check the live cap against the configured route actually serving the fallback."""
     if live.budgets is None or requester_id is None:
         return True
     if _spend_at_cap(live, runtime_paths, monitor, requester_id) is None:
         return True
+    if paid_overflow:
+        return False  # Paid routes never inherit the ordinary budget fallback exemption.
     pinned, current = config.models.get(model_name), live.models.get(model_name)
     same_destination = config is live or (
         pinned is not None

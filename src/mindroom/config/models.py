@@ -66,6 +66,7 @@ __all__ = [
     "TOOL_PRESETS",
     "BackgroundToolJobsConfig",
     "CoalescingConfig",
+    "CodexPaidOverflowConfig",
     "CompactionConfig",
     "CompactionOverrideConfig",
     "DebugConfig",
@@ -90,6 +91,8 @@ __all__ = [
     "fallback_references",
     "lazy_loading_prohibited_reason",
     "normalize_api_key_setting",
+    "paid_overflow_references",
+    "reachable_fallback_references",
     "reject_unmergeable_spellings",
     "split_model_reference",
     "unsupported_level_message",
@@ -1139,6 +1142,13 @@ class ReasoningConfig(BaseModel):
         return f"levels: {', '.join(self.levels)}; default {self.default}"
 
 
+class CodexPaidOverflowConfig(BaseModel, extra="forbid"):
+    """Exact model aliases for paid routes after verified subscription exhaustion."""
+
+    openai: str
+    openrouter: str | None = None
+
+
 class ModelConfig(BaseModel):
     """Configuration for an AI model."""
 
@@ -1359,6 +1369,12 @@ class ModelConfig(BaseModel):
         """Whether this Codex model may send only when its included allowance is verified."""
         return (self.extra_kwargs or {}).get("require_included_usage") is True
 
+    @property
+    def codex_paid_overflow(self) -> CodexPaidOverflowConfig | None:
+        """The explicit paid-overflow destinations, if enabled for this model."""
+        raw = (self.extra_kwargs or {}).get("paid_overflow")
+        return CodexPaidOverflowConfig.model_validate(raw) if raw is not None else None
+
     def configured_destination(self) -> tuple[object, ...]:
         """Return the settings that identify this provider destination, excluding metadata and fallbacks."""
         return self.provider, self.id, self.api, self.host, self.api_key, self.extra_kwargs
@@ -1435,6 +1451,23 @@ def fallback_references(models: Mapping[str, ModelConfig], reference: str) -> li
     if level is None:
         return fallbacks
     return [ref if (ref := f"{fallback}@{level}") in models else fallback for fallback in fallbacks]
+
+
+def paid_overflow_references(models: Mapping[str, ModelConfig], reference: str) -> list[str]:
+    """List only the separately authorized paid routes, propagating a supported reasoning level."""
+    name, level = split_model_reference(reference)
+    if (overflow := models[name].codex_paid_overflow) is None:
+        return []
+    return [
+        ref if level is not None and (ref := f"{alias}@{level}") in models else alias
+        for alias in (overflow.openai, overflow.openrouter)
+        if alias is not None
+    ]
+
+
+def reachable_fallback_references(models: Mapping[str, ModelConfig], reference: str) -> list[str]:
+    """List all possible chat fallback destinations for inventory and refresh policy checks."""
+    return paid_overflow_references(models, reference) or fallback_references(models, reference)
 
 
 def unsupported_level_message(models: Mapping[str, ModelConfig], reference: object) -> str | None:

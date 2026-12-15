@@ -20,20 +20,25 @@ from typing import TYPE_CHECKING, Literal
 from mindroom.ai_policy import AIPolicyError
 from mindroom.llm.errors import (
     PROVIDER_LOGIN_REQUIRED,
+    QUOTA_EXHAUSTED,
     SAFEGUARD_REFUSAL,
     STREAM_DEGENERATE,
     AuthenticationFailed,
+    CodexIncludedUsageExhausted,
     ContextWindowExceeded,
     ModelSafeguardRefusal,
     ProviderError,
     ProviderUnavailable,
+    RateLimited,
     RequiredInputUnavailableError,
+    explicit_non_timeout_rejection,
     fails_over,
 )
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
     DeferredTools,
     ModelSelected,
+    PaidOverflowState,
     ReasoningDelta,
     ReasoningReset,
     ReportedUsage,
@@ -43,15 +48,18 @@ from mindroom.llm.provider import (
     ToolCallReady,
     TurnCompleted,
     UsageReported,
+    commits_attempt,
     json_output_prompt,
+    paid_overflow_state,
 )
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Sequence
+    from collections.abc import AsyncIterator, Callable, Mapping, Sequence
     from collections.abc import Set as AbstractSet
+    from typing import Any
 
     from mindroom.llm.provider import ModelProvider, ModelRequest, StreamEvent
 
@@ -82,7 +90,7 @@ def _follows_fallback(messages: Sequence[Message]) -> bool:
     return False
 
 
-def _primary_request(request: ModelRequest) -> ModelRequest:
+def _primary_request(request: ModelRequest, *, paid_overflow: bool = False) -> ModelRequest:
     """Return ``request`` for the primary model, making continuation portable when following a fallback turn.
 
     Keeps the primary's own ``native_compaction`` checkpoint intact: foreign Responses IDs and encrypted items are
@@ -90,7 +98,7 @@ def _primary_request(request: ModelRequest) -> ModelRequest:
     """
     if _follows_fallback(request.messages):
         return replace(request, portable_replay=True, refused_routes=None)
-    return replace(request, refused_routes=None) if request.refused_routes is not None else request
+    return replace(request, refused_routes=None) if paid_overflow or request.refused_routes is not None else request
 
 
 def _fallback_request(request: ModelRequest, *, model_name: str) -> ModelRequest:
@@ -110,6 +118,7 @@ def _fallback_request(request: ModelRequest, *, model_name: str) -> ModelRequest
         fallback_model=model_name,
         refused_routes=None,
         retry_budget=None,
+        paid_overflow_state=None,
         prompt_hold=None,
         prompt_hold_pin=None,
     )
@@ -271,6 +280,27 @@ def _is_refusal(error: ProviderError) -> bool:
     return isinstance(error, ModelSafeguardRefusal) or error.code == SAFEGUARD_REFUSAL
 
 
+def _may_overflow(state: PaidOverflowState, error: ProviderError, *, primary: bool) -> bool:
+    if primary:
+        return not state.primary_dispatched and isinstance(error, CodexIncludedUsageExhausted)
+    return (
+        not state.direct_unknown_send
+        and explicit_non_timeout_rejection(error)
+        and (isinstance(error, RateLimited | ProviderUnavailable) or error.code == QUOTA_EXHAUSTED)
+    )
+
+
+def _paid_request(request: ModelRequest, state: PaidOverflowState, *, primary: bool) -> ModelRequest:
+    if not primary:
+        return replace(request, paid_overflow_state=state)
+
+    async def on_send(body: Mapping[str, Any]) -> None:
+        state.primary_dispatched = True
+        await request.on_send(body)
+
+    return replace(request, on_send=on_send, paid_overflow_state=None)
+
+
 async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop over attempts and their stream events
     inner: ModelProvider,
     request: ModelRequest,
@@ -280,6 +310,7 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
     cooldown_key: str,
     connection: str | None = None,
     allow_fallback: Callable[[str], bool] | None = None,
+    paid_overflow: bool = False,
 ) -> AsyncIterator[StreamEvent]:
     """Stream ``request`` on ``inner`` (``model_name``), then on eligible ``chain`` members while models fail over.
 
@@ -288,10 +319,10 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
     refusals. Other requests can carry loop-local refusal memory, demoting routes until they succeed again without
     starting a global cooldown. Fallback turns are marked so later requests never reuse foreign continuation or
     encrypted replay state. A context rejection before output excludes the route for a continuation whose new input
-    cannot be omitted.
+    cannot be omitted. Paid overflow is ordered and never skips a candidate or uses cooldowns or refusal memory.
     """
     if not request.overrides.allow_fallbacks:
-        events = inner.stream(_primary_request(request))
+        events = inner.stream(_primary_request(request, paid_overflow=paid_overflow))
         async with closing_async_stream(events):
             async for event in events:
                 yield event
@@ -299,9 +330,18 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
 
     primary = ChainModel(model_name, None, lambda: inner, cooldown_key)
     pinned = request.overrides.warm_cache_only or request.compact_on_demand
-    members = [primary] if pinned else _in_turn(primary, chain, request.refused_routes)
+    members = (
+        [primary]
+        if pinned
+        else [primary, *chain]
+        if paid_overflow
+        else _in_turn(primary, chain, request.refused_routes)
+    )
+    state = (paid_overflow_state.get() or PaidOverflowState()) if paid_overflow and not pinned else None
     # A success clears only the cooldown this request saw, not one a concurrent request set since.
-    seen = {member.cooldown_key: _COOLDOWN_UNTIL.get(member.cooldown_key) for member in members}
+    seen = (
+        {} if paid_overflow else {member.cooldown_key: _COOLDOWN_UNTIL.get(member.cooldown_key) for member in members}
+    )
     failure: tuple[str, ProviderError] | None = None
     login_required_provider = None
     excluded_by_size = False
@@ -309,16 +349,23 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
     for member in members:
         is_fallback = member is not primary
         if is_fallback and allow_fallback is not None and not allow_fallback(member.name):
+            if paid_overflow:
+                break
             continue
         target = (
             await _sendable(member, request, primary_structured_output=inner.capabilities.structured_output)
             if is_fallback
-            else (inner, _primary_request(request))
+            else (inner, _primary_request(request, paid_overflow=paid_overflow))
         )
         if target is None or target == "context_window":
+            if paid_overflow:
+                break
             excluded_by_size |= target == "context_window"
             continue
         provider, sent = target
+        direct = state is not None and is_fallback and member is chain[0]
+        if state is not None and (not is_fallback or direct):
+            sent = _paid_request(sent, state, primary=not is_fallback)
         selected = ModelSelected(
             identity=provider.identity,
             model_name=member.name,
@@ -327,7 +374,7 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
             login_required_connection=connection if is_fallback and login_required_provider is not None else None,
         )
         selection: tuple[StreamEvent, ...] = (ReasoningReset(), selected) if saw_reasoning else (selected,)
-        committed_output = committed_tool = False
+        committed_output = committed_tool = committed_paid_work = False
         usage = ReportedUsage()
         try:
             events = provider.stream(sent)
@@ -340,6 +387,12 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
                         selection = ()
                         saw_reasoning = False
                     usage.observe(event)
+                    if paid_overflow:
+                        committed_paid_work |= (
+                            commits_attempt(event)
+                            or isinstance(event, TurnCompleted)
+                            or (isinstance(event, UsageReported) and event.usage.reported)
+                        )
                     if isinstance(event, TextDelta):
                         committed_output |= bool(event.text)
                     elif isinstance(event, StreamProgress):
@@ -366,6 +419,8 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
         except (AIPolicyError, ProviderError) as error:
             # A fallback denied before its first event never took over from the preceding route.
             if isinstance(error, AIPolicyError) and is_fallback and selection:
+                if paid_overflow:
+                    break
                 continue
             if selection:
                 _log_fallback(failure, to_model=member.name)
@@ -377,16 +432,29 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
             # Local tool calls are only executed once a completed turn accepts them.
             refusal = _is_refusal(error)
             committed = committed_output or (committed_tool and not refusal)
-            if isinstance(error, ModelSafeguardRefusal) and error.usage.reported and usage.received is None:
-                yield UsageReported(error.usage)
+            if isinstance(error, ModelSafeguardRefusal) and error.usage.reported:
+                committed_paid_work = True
+                if usage.received is None:
+                    yield UsageReported(error.usage)
             defer_transient = request.overrides.transient_retries == "caller" and error.retryable
             rejects_required_input = request.requires_optional_tail and isinstance(error, ContextWindowExceeded)
-            can_fail_over = not pinned and not defer_transient and (rejects_required_input or fails_over(error))
-            if can_fail_over:
+            if paid_overflow:
+                if direct and state is not None and (committed_paid_work or not explicit_non_timeout_rejection(error)):
+                    state.direct_unknown_send = True
+                can_fail_over = (
+                    state is not None
+                    and (not is_fallback or direct)
+                    and request.overrides.transient_retries != "caller"
+                    and not committed_paid_work
+                    and _may_overflow(state, error, primary=not is_fallback)
+                )
+            else:
+                can_fail_over = not pinned and not defer_transient and (rejects_required_input or fails_over(error))
+            if not paid_overflow and can_fail_over:
                 _remember_reset(member.cooldown_key, error, committed=committed)
             if committed or not can_fail_over:
                 raise
-            if refusal and request.refused_routes is not None:
+            if not paid_overflow and refusal and request.refused_routes is not None:
                 request.refused_routes.add(member.cooldown_key)
             excluded_by_size |= rejects_required_input
             failure = (member.name, error)
@@ -397,9 +465,10 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
             ):
                 login_required_provider = error.provider
         else:
-            _clear_cooldown(member.cooldown_key, seen[member.cooldown_key])
-            if not pinned and request.refused_routes is not None:
-                request.refused_routes.discard(member.cooldown_key)
+            if not paid_overflow:
+                _clear_cooldown(member.cooldown_key, seen[member.cooldown_key])
+                if not pinned and request.refused_routes is not None:
+                    request.refused_routes.discard(member.cooldown_key)
             return
         if (report := usage.settle()) is not None:
             yield report

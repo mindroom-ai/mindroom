@@ -26,6 +26,7 @@ from mindroom.llm.errors import (
     TLS_CERTIFICATE_ERROR,
     TOKENS_PER_MINUTE,
     TRANSPORT_TIMEOUT,
+    UPSTREAM_TIMEOUT_CODES,
     AuthenticationFailed,
     ContextWindowExceeded,
     InvalidRequest,
@@ -173,9 +174,7 @@ _TRANSIENT_NAMES = frozenset(
         "server_error",
         "internal_server_error",
         "api_error",
-        "timeout_error",
-        "upstream_timeout",
-        "vector_store_timeout",
+        *UPSTREAM_TIMEOUT_CODES,
     },
 )
 
@@ -352,7 +351,8 @@ def classify_provider_error(  # noqa: C901, PLR0911 - one rule per provider fail
             provider=provider,
             status_code=status_code,
             code=marker,
-            provider_code=provider_code,
+            # Timeout types can accompany a generic or absent code; preserve the more specific outcome.
+            provider_code=error_type if (error_type or "").casefold() in UPSTREAM_TIMEOUT_CODES else provider_code,
             retry_after_seconds=retry_after_seconds,
             explicit_rejection=True,
         )

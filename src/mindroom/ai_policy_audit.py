@@ -86,9 +86,11 @@ def _rows(config: Config, use: _Site) -> Iterator[dict[str, Any] | _Warning]:
         return
 
     refs = [target]
+    strict = False
     if isinstance(target, str):
-        refs.extend(use.fallbacks if use.fallbacks is not None else config.fallback_references(target))
-    primary_blocked = False
+        refs.extend(use.fallbacks if use.fallbacks is not None else config.reachable_fallback_references(target))
+        strict = use.fallbacks is None and bool(config.paid_overflow_references(target))
+    unreachable = False
     site = use.name
     for i, ref in enumerate(refs):
         if isinstance(ref, str):
@@ -102,13 +104,13 @@ def _rows(config: Config, use: _Site) -> Iterator[dict[str, Any] | _Warning]:
             dest, provider, tags, endpoint = ref
             host = _host(endpoint)
         error = check_tags_allowed(config.ai_policy, purpose=use.purpose, destination=dest, tags=tags)
-        if primary_blocked:
+        if unreachable:
             verdict = "UNREACHED"
         elif error is None:
             verdict = "ALLOW"
         else:
             verdict = "EXCLUDED" if i or use.fallback_of else "BLOCK"
-            primary_blocked = not i
+            unreachable = not i or strict
         yield {
             "site": site,
             "purpose": use.purpose,
@@ -417,7 +419,9 @@ def _active_sites(
     if config.defaults.thread_summary_model or config.agents or config.teams:
         yield _Site("defaults.thread_summary_model", "summary", config.defaults.thread_summary_model or "default")
     if config.defaults.composer_edit_model is not None or "default" in config.models:
-        yield _Site("defaults.composer_edit_model", "chat", config.defaults.composer_edit_model or "default")
+        model = config.defaults.composer_edit_model or "default"
+        fallbacks = tuple(config.fallback_references(model)) if model in config.models else ()
+        yield _Site("defaults.composer_edit_model", "chat", model, fallbacks=fallbacks)
     rooms = (config.rooms.get(key) for key in config.managed_room_keys())
     if any(room is None or not room.description.strip() for room in rooms):
         yield _Site("topic_generator", "summary", "default")
