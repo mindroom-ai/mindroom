@@ -1413,9 +1413,9 @@ async def run_delegated_child_response(
         nonlocal requested_model_name
         requested_model_name = model
 
-    def on_attempt_start(run_id: str, model_name: str) -> None:
+    async def on_attempt_start(run_id: str, model_name: str) -> None:
         nonlocal requested_model_name
-        note_child_run_id(
+        await note_child_run_id(
             child,
             run_id,
             runtime_paths,
@@ -1662,7 +1662,7 @@ async def _stream_agent_attempt_chunks(
         if requested_model_name is not None and sinks.on_requested_model is not None:
             sinks.on_requested_model(requested_model_name)
         if sinks.on_attempt_start is not None:
-            sinks.on_attempt_start(attempt.run_id, run_context.prepared_run.runtime_model_name)
+            await sinks.on_attempt_start(attempt.run_id, run_context.prepared_run.runtime_model_name)
         request_context = _attempt_request_log_context(run_context)
         with bind_llm_request_log_context(**request_context):
             if pipeline_timing is not None:
