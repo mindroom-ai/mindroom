@@ -600,7 +600,10 @@ async def test_restore_fails_a_task_whose_owner_was_removed_while_mindroom_was_d
     assert not runtime._runners
     if agent_may_write:
         assert client.room_put_state.await_count == (3 if legacy else 1)
-        assert client.room_put_state.await_args.kwargs["content"]["status"] == "failed"
+        slot_id = migrated_slot_id(ROOM_ID, task_id) if legacy else task_id
+        assert room.task(slot_id)["content"]["status"] == "failed"
+        if legacy:
+            assert room.events[task_type, key]["content"] == {}
         notice.assert_awaited_once()
         assert "❌ Schedule failed because its agent was removed: " in notice.await_args.args[2]
     else:
