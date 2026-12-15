@@ -6100,7 +6100,9 @@ async def test_fuzz_wait_requires_terminal_direct_reply(
     first_txn = "live-fuzz-op-1" if after_batch else "live-fuzz-root:0"
     first_ref = "op:1" if after_batch else "root:0"
     client.send_event = AsyncMock(
-        side_effect=lambda _event_type, txn_id, _content, **_kwargs: "$source" if txn_id == first_txn else "$other-source",
+        side_effect=lambda _event_type, txn_id, _content, **_kwargs: (
+            "$source" if txn_id == first_txn else "$other-source"
+        ),
     )
 
     body = _ModelHandler.response_text_for(7)
