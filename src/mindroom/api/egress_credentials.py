@@ -108,6 +108,7 @@ __all__ = [
     "list_egress_credentials",
     "put_egress_secret",
     "put_user_service",
+    "resolve_egress_oauth_start",
     "router",
     "stop_egress_account_reuse",
 ]
@@ -759,15 +760,14 @@ def _set_account_reuse(
     set_oauth_reuse(context, service, provider.id, enabled=enabled, by=by, access=access)
 
 
-@router.post("/agents/{agent_name}/{service}/connect")
-async def connect_egress_account(
+async def resolve_egress_oauth_start(
     request: Request,
+    requester_id: str,
     agent_name: str,
     service: str,
-    requester_id: _EgressUser,
-    _body: EmptyMutation,
-) -> oauth.OAuthConnectResponse:
-    """Start the OAuth flow of a service's provider for one agent's credential scope."""
+) -> tuple[OAuthProvider, str | None]:
+    """Resolve the provider and its exact credential service at start and again at Chat completion."""
+    await require_egress_broker_enabled(request)
     _agent, egress_service, provider = await _account_provider(
         request,
         requester_id,
@@ -775,12 +775,26 @@ async def connect_egress_account(
         service,
         connecting=True,
     )
+    return provider, _account_credential_service(egress_service, provider)
+
+
+@router.post("/agents/{agent_name}/{service}/connect")
+async def connect_egress_account(
+    request: Request,
+    agent_name: str,
+    service: str,
+    requester_id: _EgressUser,
+    _body: EmptyMutation,
+) -> oauth.ConnectionsOAuthConnectResponse | oauth.OAuthConnectResponse:
+    """Start the OAuth flow of a service's provider for one agent's credential scope."""
+    provider, credential_service = await resolve_egress_oauth_start(request, requester_id, agent_name, service)
     return await masked_oauth_call(
         oauth.start_connect(
             request,
             provider.id,
             agent_name=agent_name,
-            credential_service=_account_credential_service(egress_service, provider),
+            credential_service=credential_service,
+            egress_service=service,
             egress_flow=True,
         ),
         "Could not start account connection",

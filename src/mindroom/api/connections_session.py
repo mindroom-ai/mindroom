@@ -62,7 +62,10 @@ SIGN_IN_NOT_ALLOWED = "Connections sign-in is not allowed from this client"
 
 
 class SignInRoute(APIRoute):
-    """Connections sign-in route that never echoes invalid request bodies."""
+    """A secret-bearing Connections route that never echoes invalid request bodies."""
+
+    validation_detail = "Invalid sign-in request"
+    validation_status = 401
 
     def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
         """Wrap the default handler to redact validation failures."""
@@ -74,8 +77,8 @@ class SignInRoute(APIRoute):
             except RequestValidationError:
                 # FastAPI's default validation response echoes the submitted input, including the token.
                 return JSONResponse(
-                    {"detail": "Invalid sign-in request"},
-                    status_code=401,
+                    {"detail": self.validation_detail},
+                    status_code=self.validation_status,
                     headers=CONNECTIONS_HEADERS,
                 )
 

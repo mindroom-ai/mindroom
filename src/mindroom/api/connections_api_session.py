@@ -39,6 +39,7 @@ __all__ = [
     "is_connections_data_path",
     "require_connections_api_mutation",
     "require_connections_api_user",
+    "require_connections_bearer_user",
     "router",
 ]
 
@@ -137,6 +138,11 @@ async def require_connections_api_user(request: Request) -> SignedMatrixUser:
     """Use direct bearer authentication only when requested; never fall back if it fails."""
     if "authorization" not in request.headers:
         return await require_connections_user(request)
+    return require_connections_bearer_user(request)
+
+
+def require_connections_bearer_user(request: Request) -> SignedMatrixUser:
+    """Authenticate a bearer-only data operation without consulting a browser login."""
     _, session = _require_bearer(request)
     return bind_request_auth_user(
         request,

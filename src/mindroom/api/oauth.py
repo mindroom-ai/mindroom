@@ -26,10 +26,13 @@ from mindroom.api.auth import (
     oauth_callback_hostname,
     verify_user,
 )
-from mindroom.api.auth_user import AuthSource, AuthUser
+from mindroom.api.auth_user import AuthSource, AuthUser, request_auth_user
 from mindroom.api.config_lifecycle import snapshot_oauth_providers
+from mindroom.api.connection_agents import CONNECTIONS_HEADERS
 from mindroom.api.credentials_oauth_flows import (
+    consume_connections_oauth_callback,
     consume_pending_oauth_request,
+    issue_connections_oauth_receipt,
     issue_pending_oauth_state,
     pending_oauth_opener_notice,
     pending_oauth_state_browser_auth_source,
@@ -122,12 +125,15 @@ from mindroom.tool_system.worker_routing import build_requester_execution_identi
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
 
+    from mindroom.api.credentials_oauth_flows import PendingOAuthState
     from mindroom.api.credentials_target import RequestCredentialsTarget
     from mindroom.constants import RuntimePaths
     from mindroom.oauth.credential_lifecycle import OAuthGroupConnectResult, OAuthGroupSkipReason
     from mindroom.tool_system.worker_routing import WorkerScope
 
 __all__ = [
+    "ConnectionsOAuthConnectResponse",
+    "ConnectionsOAuthResult",
     "OAuthClientSetupRequiredError",
     "OAuthConnectResponse",
     "OAuthStatusResponse",
@@ -136,6 +142,7 @@ __all__ = [
     "authorize",
     "callback",
     "client_metadata",
+    "complete_connections_oauth",
     "confirm_reset",
     "connect",
     "connection_status",
@@ -180,6 +187,25 @@ class OAuthConnectResponse(BaseModel):
     auth_url: str
     completion_origin: str
     flow_id: str | None = None
+
+
+class ConnectionsOAuthConnectResponse(OAuthConnectResponse):
+    """Chat's original dialog also receives an independent secret, never sent to the authorization browser."""
+
+    completion_secret: str = Field(repr=False)
+
+
+class _SkippedConnection(BaseModel):
+    provider: str
+    reason: str
+
+
+class ConnectionsOAuthResult(BaseModel):
+    """Public, provider-secret-free result of redeeming a Chat browser return code."""
+
+    connected: list[str]
+    skipped: list[_SkippedConnection] = Field(default_factory=list)
+    missing_capabilities: list[str] = Field(default_factory=list)
 
 
 class OAuthStatusResponse(BaseModel):
@@ -373,6 +399,7 @@ async def _issue_authorization_url(
     agent_name: str | None,
     connect_target: OAuthConnectTarget | None = None,
     credential_service: str | None = None,
+    egress_service: str | None = None,
     include_optional_scopes: bool = False,
     record_opener_origin: bool = False,
     egress_flow: bool = False,
@@ -402,6 +429,7 @@ async def _issue_authorization_url(
             payload=payload,
             browser_user_required=connect_target is None or connect_target.binding.worker_scope != "shared",
             credential_service=credential_service,
+            egress_service=egress_service,
             include_optional_scopes=include_optional_scopes,
             record_opener_origin=record_opener_origin,
             egress_flow=egress_flow,
@@ -469,6 +497,7 @@ async def _authorization_response(
     browser_user_required: bool = True,
     credential_service: str | None = None,
     group_members: Sequence[Mapping[str, str]] = (),
+    egress_service: str | None = None,
     include_optional_scopes: bool = False,
     record_opener_origin: bool = False,
     egress_flow: bool = False,
@@ -482,6 +511,12 @@ async def _authorization_response(
         else None
     )
     flow_id = secrets.token_urlsafe(12) if record_opener_origin else None
+    auth_user = request_auth_user(request)
+    completion_secret = (
+        secrets.token_urlsafe(32)
+        if auth_user is not None and auth_user.source is AuthSource.CONNECTIONS_BEARER
+        else None
+    )
     state = issue_pending_oauth_state(
         request,
         provider.id,
@@ -496,6 +531,8 @@ async def _authorization_response(
         group_members=group_members,
         include_optional_scopes=include_optional_scopes,
         egress_flow=egress_flow,
+        egress_service=egress_service,
+        completion_secret=completion_secret,
     )
     auth_url = await provider.authorization_uri_async(
         runtime_paths,
@@ -505,12 +542,15 @@ async def _authorization_response(
         include_optional_scopes=include_optional_scopes,
     )
     completion_origin = _oauth_success_origin(provider, runtime_paths)
-    return OAuthConnectResponse(
+    response = OAuthConnectResponse(
         provider=provider.id,
         auth_url=auth_url,
         completion_origin=completion_origin,
         flow_id=flow_id,
     )
+    if completion_secret is not None:
+        return ConnectionsOAuthConnectResponse(**response.model_dump(), completion_secret=completion_secret)
+    return response
 
 
 async def _credential_context_binding_payload(context: OAuthCredentialContext) -> dict[str, str]:
@@ -780,6 +820,7 @@ _OAUTH_PAGE_STYLE = """
         cursor: pointer;
       }
       button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+      #oauth-receipt { box-sizing: border-box; max-width: 100%; padding: 0.35rem; }
       @media (prefers-color-scheme: dark) {
         body { background: #14171a; color: #e8eaed; }
         main { border-color: #333a42; background: #1e2227; box-shadow: none; }
@@ -795,8 +836,35 @@ def _oauth_browser_page(
     tone: Literal["success", "error"],
     status_code: int = 200,
     script: str = "",
+    receipt: str | None = None,
 ) -> HTMLResponse:
-    """Render one browser-facing OAuth page: a titled message and a button that closes the popup."""
+    """Render a browser-facing OAuth page, optionally with Chat's copyable return code."""
+    return_code = ""
+    headers = _OAUTH_BROWSER_SECURITY_HEADERS
+    if receipt is not None:
+        return_code = f"""
+      <p><label for="oauth-receipt">Return code</label><br>
+      <input id="oauth-receipt" readonly value="{escape(receipt)}" size="30" spellcheck="false" autocomplete="off"></p>
+      <button type="button" id="copy-code">Copy code</button>"""
+        headers = {
+            **headers,
+            "Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline'; "
+            "style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+        }
+        script = """
+      document.getElementById("copy-code").addEventListener("click", async (event) => {
+        const button = event.currentTarget;
+        const code = document.getElementById("oauth-receipt");
+        code.select();
+        try {
+          await navigator.clipboard.writeText(code.value);
+          button.textContent = "Copied";
+        } catch (error) {
+          code.focus();
+          code.select();
+        }
+      });
+      window.history.replaceState(null, "", window.location.pathname);"""
     return HTMLResponse(
         f"""<!doctype html>
 <html lang="en">
@@ -809,7 +877,7 @@ def _oauth_browser_page(
   <body>
     <main class="{tone}">
       <h1>{escape(title)}</h1>
-      <p>{escape(message)}</p>
+      <p>{escape(message)}</p>{return_code}
       <button type="button" id="close-window">Close window</button>
     </main>
     <script>
@@ -818,7 +886,7 @@ def _oauth_browser_page(
   </body>
 </html>""",
         status_code=status_code,
-        headers=_OAUTH_BROWSER_SECURITY_HEADERS,
+        headers=headers,
     )
 
 
@@ -1011,6 +1079,7 @@ async def start_connect(
     *,
     agent_name: str | None,
     credential_service: str | None = None,
+    egress_service: str | None = None,
     include_optional_scopes: bool = False,
     egress_flow: bool = False,
 ) -> OAuthConnectResponse:
@@ -1026,6 +1095,7 @@ async def start_connect(
         runtime_paths,
         agent_name=agent_name,
         credential_service=credential_service,
+        egress_service=egress_service,
         include_optional_scopes=include_optional_scopes,
         record_opener_origin=True,
         egress_flow=egress_flow,
@@ -1374,10 +1444,9 @@ async def _store_callback_credentials(
     runtime_paths: RuntimePaths,
     *,
     code: str,
-    state: str,
+    pending: PendingOAuthState,
 ) -> _SingleCallbackOutcome | _GroupCallbackOutcome:
     """Resolve and store one callback's exact credential target, or each member's for a consent group sign-in."""
-    pending = consume_pending_oauth_request(request, provider.id, state)
     if pending.credential_service is not None:
         provider = replace(provider, credential_service=pending.credential_service)
     token_url = pending.token_url
@@ -1481,16 +1550,20 @@ async def _complete_oauth_callback(
     runtime_paths: RuntimePaths,
     *,
     code: str,
-    state: str,
+    state: str | None = None,
+    pending: PendingOAuthState | None = None,
 ) -> _SingleCallbackOutcome | _GroupCallbackOutcome:
     """Store callback credentials and map failures to the public OAuth boundary."""
     try:
+        if pending is None:
+            assert state is not None  # Standalone callbacks consume their own state here.
+            pending = consume_pending_oauth_request(request, provider.id, state)
         return await _store_callback_credentials(
             request,
             provider,
             runtime_paths,
             code=code,
-            state=state,
+            pending=pending,
         )
     except HTTPException as exc:
         if exc.status_code == 409:
@@ -1508,12 +1581,74 @@ async def _complete_oauth_callback(
         )
         raise HTTPException(status_code=400, detail="OAuth callback could not be completed") from exc
     except Exception as exc:
-        logger.exception(
+        user = request_auth_user(request)
+        log = logger.warning if user is not None and user.source is AuthSource.CONNECTIONS_BEARER else logger.exception
+        log(
             "oauth_callback_failed",
             provider_id=provider.id,
             error_type=type(exc).__name__,
         )
         raise HTTPException(status_code=500, detail="OAuth callback failed") from exc
+
+
+async def complete_connections_oauth(
+    request: Request,
+    provider_id: str,
+    pending: PendingOAuthState,
+    code: str,
+) -> ConnectionsOAuthResult:
+    """Publish an authorized Chat return using the same credential lifecycle as a standalone callback."""
+    try:
+        provider, paths = _load_provider(request, provider_id)
+        outcome = await _complete_oauth_callback(request, provider, paths, code=code, pending=pending)
+    except OAuthCredentialConflictError as exc:
+        raise HTTPException(
+            409,
+            "This connection changed. Start the connection again.",
+            headers=CONNECTIONS_HEADERS,
+        ) from exc
+    except (HTTPException, OAuthUserFacingError) as exc:
+        status = exc.status_code if isinstance(exc, HTTPException) else 400
+        raise HTTPException(status, "Could not complete account connection", headers=CONNECTIONS_HEADERS) from exc
+    if isinstance(outcome, _GroupCallbackOutcome):
+        return ConnectionsOAuthResult(
+            connected=list(outcome.result.connected),
+            skipped=[
+                _SkippedConnection(provider=provider_id, reason=_GROUP_SKIP_REASONS[reason])
+                for provider_id, reason in outcome.result.skipped
+            ],
+        )
+    return ConnectionsOAuthResult(connected=[provider.id], missing_capabilities=list(outcome.missing_capabilities))
+
+
+def _connections_oauth_browser_return(request: Request, provider_id: str) -> HTMLResponse | None:
+    """Handle Chat's callback without browser authentication, credential exchange or opener notification."""
+    state = request.query_params.get("state")
+    if not state:
+        return None
+    try:
+        _, paths = _load_provider(request, provider_id)
+        pending = consume_connections_oauth_callback(request, paths, provider_id, state)
+    except _UnknownOAuthProviderError:
+        pending = None
+    except HTTPException as exc:
+        return _oauth_flow_error_response(exc, notice=None)
+    if pending is None:
+        return None
+    params = request.query_params
+    if params.get("error") == "access_denied":
+        return _oauth_provider_error_response("access_denied", notice=None)
+    code = params.get("code")
+    if not code or "error" in params or any(len(params.getlist(key)) != 1 for key in ("code", "state")):
+        return _oauth_provider_error_response("", notice=None)
+    receipt = issue_connections_oauth_receipt(request, pending, code)
+    return _oauth_browser_page(
+        "Return to MindRoom Chat",
+        "Paste this one-time code into the connection dialog you opened in MindRoom Chat. "
+        "Do not share it or paste it into a conversation. Nothing is connected until you submit it in the dialog.",
+        tone="success",
+        receipt=receipt,
+    )
 
 
 @router.get("/{provider_id}/callback")
@@ -1523,6 +1658,9 @@ async def callback(provider_id: str, request: Request) -> Response:
     The provider sends the browser here, so every refusal, a cancelled authorization included, is a page the popup
     can show, with the same status as the JSON error would have had.
     """
+    chat_return = _connections_oauth_browser_return(request, provider_id)
+    if chat_return is not None:
+        return chat_return
     # Read before handling, which consumes the state that recorded the notice details.
     notice = _opener_notice(request, provider_id, from_state=True)
     error = request.query_params.get("error")

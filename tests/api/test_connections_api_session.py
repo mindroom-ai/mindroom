@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import socket
+import threading
+import time
 from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
 import pytest
@@ -17,6 +21,7 @@ from fastapi.testclient import TestClient
 from mindroom.api import main
 from mindroom.api.app_state import app_state
 from mindroom.api.client_api import create_client_api_app
+from mindroom.egress_broker.oauth_source import separate_account_provider
 from mindroom.oauth import registry as oauth_registry
 from mindroom.oauth.providers import OAuthConsentGroup
 from tests.api.test_connections_signin import (
@@ -28,19 +33,24 @@ from tests.api.test_connections_signin import (
 )
 from tests.api.test_connections_signin import binding_homeserver as binding_homeserver  # noqa: PLC0414
 from tests.api.test_connections_signin import signin as signin  # noqa: PLC0414
-from tests.api.test_oauth_api import _fake_provider
+from tests.api.test_oauth_api import _fake_provider, _stored_oauth_credentials
 from tests.api.test_report_publishing_api import _publish_static_site
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from httpx import Response
 
     from tests.computer_helpers import ComputerPeer
 
 _TOKEN = "/api/connections/session/token"  # noqa: S105
 _ME = "/api/connections/me"
+_COMPLETE = "/api/connections/oauth/complete"
+_DRIVE = "/api/connections/agents/personal/google_drive"
 _SELECTION = "/api/connections/mcp/selection"
 _USER = "X-MindRoom-Connections-User"
 _NATIVE = "capacitor://localhost"
+_GETADDRINFO = socket.getaddrinfo
 _OPENID = {
     "access_token": "openid-secret",
     "token_type": "Bearer",
@@ -160,40 +170,187 @@ async def _exercise_data_api(client: httpx.AsyncClient, headers: dict[str, str])
     assert (await client.get(_ME, headers=headers)).status_code == 401
 
 
-def test_provider_consent_starts_but_cannot_complete_with_a_portal_cookie(
+@pytest.fixture
+def invented_provider(signin: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> Iterator[list[dict[str, list[str]]]]:
+    """Serve a separate local provider, using the real OAuth client, token parser and credential store."""
+    exchanges: list[dict[str, list[str]]] = []
+    # The shared sign-in fixture stubs public DNS. This provider uses a real loopback listener instead.
+    monkeypatch.setattr(socket, "getaddrinfo", _GETADDRINFO)
+
+    class Provider(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            query = parse_qs(urlsplit(self.path).query)
+            response = urlencode({"code": "invented-provider-code", "state": query["state"][0]})
+            self.send_response(302)
+            self.send_header("Location", f"{query['redirect_uri'][0]}?{response}")
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            exchanges.append(parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode()))
+            body = json.dumps({"access_token": "invented-access-token", "token_type": "Bearer", "scope": "scope.read"})
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body.encode())
+
+        def log_message(self, _format: str, *args: object) -> None:
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
+        origin = f"http://127.0.0.1:{server.server_port}"
+        provider = replace(
+            signin["provider"],
+            authorization_url=f"{origin}/authorize",
+            token_url=f"{origin}/token",
+            token_exchanger=None,
+            pkce_code_challenge_method="S256",
+        )
+        monkeypatch.setattr(oauth_registry, "_builtin_oauth_providers", lambda: (provider,))
+        signin["provider"] = provider
+        _serve(signin)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield exchanges
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+
+
+def _callback_for(start: dict[str, str]) -> tuple[str, dict[str, str]]:
+    return f"/api/oauth/{start['provider']}/callback", {
+        "code": "test-code",
+        "state": parse_qs(urlsplit(start["auth_url"]).query)["state"][0],
+    }
+
+
+def _completion(browser: Response, start: dict[str, str]) -> dict[str, str]:
+    assert browser.status_code == 200, browser.text
+    assert "no-store" in browser.headers["cache-control"]
+    assert browser.headers["referrer-policy"] == "no-referrer"
+    assert "postMessage" not in browser.text
+    assert "BroadcastChannel" not in browser.text
+    match = re.search(r'id="oauth-receipt"[^>]*value="([A-Za-z0-9_-]+)"', browser.text)
+    assert match is not None
+    return {key: start[key] for key in ("provider", "flow_id", "completion_secret")} | {"receipt": match[1]}
+
+
+def test_provider_http_round_trip_requires_the_original_chat_authority(
     signin: dict[str, Any],
     binding_homeserver: ComputerPeer,
+    invented_provider: list[dict[str, list[str]]],
 ) -> None:
-    """Starting OAuth returns a provider URL, not a broader browser session or callback grant."""
+    """The browser returns only a receipt; the original Chat authority exchanges and publishes exactly once."""
+    client = signin["client"]
+    alice = _bearer(client, binding_homeserver)
+    started = client.post(f"{_DRIVE}/connect", headers=alice, json={})
+    assert started.status_code == 200, started.text
+    assert "no-store" in started.headers["cache-control"]
+    start = started.json()
+    secret = start["completion_secret"]
+    assert len(secret) >= 43
+    assert secret not in start["auth_url"]
+    assert start["completion_origin"] == PORTAL_ORIGIN
+    with httpx.Client(trust_env=False, timeout=5) as provider_client:
+        authorized = provider_client.get(start["auth_url"])
+    assert authorized.status_code == 302
+    returned = client.get(authorized.headers["location"], follow_redirects=False)
+    body = _completion(returned, start)
+    assert all(value not in returned.text for value in (secret, "invented-provider-code", alice["Authorization"]))
+    assert not client.cookies
+    assert not invented_provider
+    assert (client.get(authorized.headers["location"], follow_redirects=False)).status_code == 400
+    assert client.get(f"{_DRIVE}/status", headers=alice).json()["connected"] is False
+
+    assert sign_in(client, "openid-secret").status_code == 200
+    assert client.post(_COMPLETE, headers={"Origin": PORTAL_ORIGIN}, json=body).status_code == 401
+    standalone = client.post(f"{_DRIVE}/connect", headers={"Origin": PORTAL_ORIGIN}, json={})
+    assert standalone.status_code == 200
+    assert "completion_secret" not in standalone.json()
+
+    other_origin = _bearer(client, binding_homeserver, _NATIVE)
+    binding_homeserver.openid_subject = "@bob:example.org"
+    bob = _bearer(client, binding_homeserver)
+    for headers in (other_origin, bob):
+        assert client.post(_COMPLETE, headers=headers, json=body).status_code == 403
+    for wrong in ({"flow_id": "other-flow"}, {"provider": "other-provider"}, {"completion_secret": "A" * 43}):
+        assert client.post(_COMPLETE, headers=alice, json=body | wrong).status_code == 400
+    malformed = client.post(_COMPLETE, headers=alice, json={**body, secret: body["receipt"]})
+    assert malformed.status_code == 422
+    assert all(value not in malformed.text for value in (secret, body["receipt"]))
+    assert not invented_provider
+
+    completed = client.post(_COMPLETE, headers=alice, json=body)
+    assert completed.status_code == 200, completed.text
+    assert completed.json() == {"connected": ["google_drive"], "skipped": [], "missing_capabilities": []}
+    assert completed.headers["access-control-allow-origin"] == CHAT_ORIGIN
+    assert client.post(_COMPLETE, headers=alice, json=body).status_code == 400
+    assert len(invented_provider) == 1
+    assert invented_provider[0]["code"] == ["invented-provider-code"]
+    assert invented_provider[0]["code_verifier"]
+    assert client.get(f"{_DRIVE}/status", headers=alice).json()["connected"] is True
+
+
+@pytest.mark.parametrize("change", ["expired", "deployment", "new-generation", "removed-tool", "denied"])
+def test_chat_oauth_return_does_not_override_current_policy_or_provider_result(
+    signin: dict[str, Any],
+    binding_homeserver: ComputerPeer,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """A provider callback does not supersede expiry, installation or target state, or a provider denial."""
     client = signin["client"]
     headers = _bearer(client, binding_homeserver)
-    base = "/api/connections/agents/personal/google_drive"
-    started = client.post(f"{base}/connect", headers=headers, json={})
-    assert started.status_code == 200, started.text
-    body = started.json()
-    assert body["flow_id"]
-    url = urlsplit(body["auth_url"])
-    assert url.hostname == "auth.example.test"
-    state = parse_qs(url.query)["state"][0]
-    assert sign_in(client, "openid-secret").status_code == 200
-    refused = client.get("/api/oauth/google_drive/callback", params={"code": "test-code", "state": state})
-    assert refused.status_code >= 400
-    assert client.get(f"{base}/status", headers=headers).json()["connected"] is False
+    start = client.post(f"{_DRIVE}/connect", headers=headers, json={}).json()
+    path, query = _callback_for(start)
+    if change == "denied":
+        denied = client.get(path, params={**query, "error": "access_denied", "error_description": "invented detail"})
+        assert denied.status_code == 400
+        assert "cancelled" in denied.text
+        assert "invented detail" not in denied.text
+        assert 'id="oauth-receipt"' not in denied.text
+        assert client.get(path, params=query).status_code == 400
+    else:
+        body = _completion(client.get(path, params=query), start)
+        expected = 409
+        if change == "expired":
+            now = time.time()
+            monkeypatch.setattr("mindroom.oauth.state.time.time", lambda: now + 181)
+            expected = 400
+        elif change == "deployment":
+            changed = "https://other-portal.example.org"
+            _serve(signin, MINDROOM_PUBLIC_URL=changed)
+            binding_homeserver.expected_audience = changed
+            headers = _bearer_headers(_exchange(client), binding_homeserver, CHAT_ORIGIN)
+            expected = 403
+        elif change == "new-generation":
+            fresh = client.post(f"{_DRIVE}/connect", headers=headers, json={}).json()
+            fresh_path, fresh_query = _callback_for(fresh)
+            fresh_body = _completion(client.get(fresh_path, params=fresh_query), fresh)
+            assert client.post(_COMPLETE, headers=headers, json=fresh_body).status_code == 200
+        else:
+            agent = signin["payload"]["agents"]["personal"]
+            _serve(signin, {**signin["payload"], "agents": {"personal": {**agent, "tools": ["calculator"]}}})
+        assert client.post(_COMPLETE, headers=headers, json=body).status_code == expected
+        if change == "new-generation":
+            assert client.get(f"{_DRIVE}/status", headers=headers).json()["connected"] is True
+            return
+    assert _stored_oauth_credentials(signin["provider"], signin["paths"], agent_name="personal") is None
 
 
 @pytest.mark.parametrize("egress", [False, True], ids=["group", "egress"])
-def test_bearer_can_start_other_personal_consent_flows(
+def test_bearer_completes_other_personal_consent_flows(
     signin: dict[str, Any],
     binding_homeserver: ComputerPeer,
     monkeypatch: pytest.MonkeyPatch,
     *,
     egress: bool,
 ) -> None:
-    """The egress and grouped starts record authorized targets and the expected provider scopes."""
+    """Publish in the intended scope and report partial group consent without silently connecting a member."""
     group = OAuthConsentGroup("workspace", "Workspace")
     shared_client = ("test_drive_oauth_client",)
     drive = replace(
-        signin["provider"],
+        _fake_provider("google_drive", credential_service="google_drive_oauth", granted_scopes=("scope.read",)),
         consent_group=group,
         client_config_services=(),
         shared_client_config_services=shared_client,
@@ -212,12 +369,6 @@ def test_bearer_can_start_other_personal_consent_flows(
     )
     monkeypatch.setattr(oauth_registry, "_builtin_oauth_providers", lambda: (drive, calendar))
     agent = signin["payload"]["agents"]["personal"]
-    services = {
-        "drive": {
-            "oauth_provider": "google_drive",
-            "rules": [{"host": "www.googleapis.com", "auth": {"type": "bearer"}}],
-        },
-    }
     _serve(
         signin,
         {
@@ -225,13 +376,23 @@ def test_bearer_can_start_other_personal_consent_flows(
             "agents": {
                 "personal": {**agent, "tools": [*agent["tools"], "google_calendar", "shell", "egress_credentials"]},
             },
-            "egress_broker": {"services": services},
         },
         MINDROOM_EGRESS_BROKER_PORT="8768",
         MINDROOM_WORKER_BACKEND="docker",
     )
     client = signin["client"]
     headers = _bearer(client, binding_homeserver)
+    if egress:
+        created = client.put(
+            "/api/connections/egress/agents/personal/services/drive",
+            headers=headers,
+            json={
+                "oauth_provider": "google_drive",
+                "oauth_separate_account": True,
+                "rules": [{"host": "www.googleapis.com", "auth": {"type": "bearer"}}],
+            },
+        )
+        assert created.status_code == 204, created.text
     path = (
         "/api/connections/egress/agents/personal/drive/connect"
         if egress
@@ -239,9 +400,21 @@ def test_bearer_can_start_other_personal_consent_flows(
     )
     response = client.post(path, headers=headers, json={})
     assert response.status_code == 200, response.text
-    query = parse_qs(urlsplit(response.json()["auth_url"]).query)
-    assert "state" in query
+    start = response.json()
+    query = parse_qs(urlsplit(start["auth_url"]).query)
     assert ("scope.calendar" in query["scope"][0].split()) is (not egress)
+    path, params = _callback_for(start)
+    completion = _completion(client.get(path, params=params), start)
+    connected = client.post(_COMPLETE, headers=headers, json=completion)
+    assert connected.status_code == 200, connected.text
+    assert connected.json() == {
+        "connected": ["google_drive"],
+        "skipped": [] if egress else [{"provider": "google_calendar", "reason": "access was not granted"}],
+        "missing_capabilities": [],
+    }
+    target = separate_account_provider(drive, "drive") if egress else drive
+    assert _stored_oauth_credentials(target, signin["paths"], agent_name="personal") is not None
+    assert _stored_oauth_credentials(drive if egress else calendar, signin["paths"], agent_name="personal") is None
 
 
 def test_bearer_scope_excludes_reports_dashboard_and_client_sessions(

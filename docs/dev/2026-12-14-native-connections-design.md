@@ -2,7 +2,7 @@
 
 ## Goal
 
-Chat can call the existing personal Connections data API directly, including consent starts, without bringing a portal cookie or sending credentials through Matrix. The standalone portal and protected report handoff keep their browser sessions. This proof does not complete provider callbacks from Chat's external browser.
+Chat can call the existing personal Connections data API directly, including consent starts, without bringing a portal cookie or sending credentials through Matrix. The standalone portal and protected report handoff keep their browser sessions.
 
 ## Decisions
 
@@ -12,9 +12,13 @@ Chat can call the existing personal Connections data API directly, including con
 - Only existing personal data handlers opt into the new identity. Their existing agent/provider, requester, egress, contact and MCP account/selection checks still own authorization. Cookie and upstream mutations retain the same-origin requirement. Connections data preflights use current Connections origin policy without credentials; standalone sign-in and unrelated APIs keep their existing policies.
 - `connections_sign_in_page` emits `/connections?intent=signin`. Old Chat routes by path and still posts the same form; new web Chat also recognizes legacy bare URLs. The backend continues to own the report return cookie, without placing any report location in the Chat link.
 
-## Provider continuation seam
+## Browser return for Chat consent
 
-Single-provider, consent-group and Agent Keys consent starts still resolve the target and produce the provider URL and correlation ID. Bearer-initiated starts record `AuthSource.CONNECTIONS_BEARER` in `CONNECTIONS_PENDING_OAUTH_STATE_KIND`; the standalone reader does not accept that kind. The next stage owns browser return delivery and authenticated completion: bind it to the initiating deployment, origin, user and exact flow, consume once, and reauthorize the target and stored generation before credential publication. Do not widen the standalone callback's cookie policy or reuse MCP browser consent as a continuation.
+1. Single-provider, consent-group and Agent Keys starts resolve the target with their existing permission checks. In addition to `provider`, `auth_url`, `completion_origin` and `flow_id`, a bearer start returns a random `completion_secret` to the initiating dialog. Only its digest is retained in the opaque state. Neither the secret nor the bearer travels to the provider or the browser. Standalone starts do not return a secret.
+2. The provider's existing callback recognizes the separate bearer OAuth state kind and consumes it without requiring a browser login. On success it shows a copyable, one-use receipt for up to three minutes, not the provider code. The code remains in server-side opaque state; no grant is exchanged or stored at this step. The hosted Google relay still enforces its own five-minute sealed-code expiry. Provider cancellation or error yields a browser notice with no receipt. There is no opener message, native URL scheme or polling for Chat completion.
+3. The original Chat dialog posts `{provider, flow_id, completion_secret, receipt}` to `POST /api/connections/oauth/complete`. Only a valid Connections bearer for the same Matrix user, client origin and deployment may redeem it, and both flow ID and secret must match. A matching receipt is consumed once. Completion rechecks the current agent/provider or Agent Keys service permissions and uses the existing token exchange, credential target binding and generation checks. It returns `{connected, skipped, missing_capabilities}`; `skipped` entries carry a provider ID and safe reason, including when a group connects only some members. Malformed requests do not echo submitted values.
+
+Standalone callback and popup behavior, dashboard and conversation links, MCP browser consent and report sign-in keep their existing authority.
 
 ## Rejected alternatives
 
@@ -22,4 +26,4 @@ No shared dashboard/client bearer, Matrix route registration, iframe/cross-site 
 
 ## Evidence
 
-Use real HTTP requests with an isolated binding homeserver and invented data. Verify exchange, authorization across the personal API families, a persisted mutation, consent starts, expiry/revocation, wrong user/origin, policy changes, no cookie fallback, and denial on protected sibling surfaces. Keep the standalone sign-in/probe, same-origin mutations, OAuth callback and report round trip covered by regression tests.
+The API tests use an isolated binding homeserver and invented data. They cover bearer exchange and scope, a persisted personal mutation, and an OAuth round trip against a separate loopback HTTP provider. Checks include no exchange at browser return, rejection of mismatched authority and flow, receipt expiry/replay, provider denial, stale generation, partial consent and storage in an Agent Keys service's own account. Regression coverage includes standalone sign-in, same-origin mutations, provider callbacks and the report round trip.
