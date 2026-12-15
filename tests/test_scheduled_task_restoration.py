@@ -125,7 +125,10 @@ async def test_startup_recovers_native_reminder_only_in_confirmed_leftover(
     bot = native_bot
     client = bot.client
     assert client is not None
-    kept, outgoing, unknown, excluded = (f"!{name}:localhost" for name in ("dm", "outgoing", "unknown", "excluded"))
+    # Each inventory case needs independent DM probes; the classifier caches by user and room ID.
+    kept, outgoing, unknown, excluded = (
+        f"!{name}-{first_inventory}:localhost" for name in ("dm", "outgoing", "unknown", "excluded")
+    )
     joined = (outgoing, unknown, excluded, kept)
     client.rooms = {room_id: nio.MatrixRoom(room_id, client.user_id) for room_id in joined}
     first = {

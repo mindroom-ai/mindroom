@@ -197,15 +197,17 @@ class TestSlidingBot(ThreadingBehaviorTestBase):
         joined = False
         left = False
 
-        async def join_rooms() -> set[str]:
+        async def join_rooms() -> tuple[set[str], set[str]]:
             nonlocal joined
             bot.rooms = ["!outside:example.org", "#unresolved:example.org"]
             joined = True
-            return set()
+            return set(), set()
 
-        async def leave_rooms(_remaining: set[str]) -> set[str]:
+        async def leave_rooms(*, joined_at_setup: set[str], handled: set[str]) -> set[str]:
             nonlocal left
             assert joined
+            assert not joined_at_setup
+            assert not handled
             left = True
             return set()
 
@@ -222,7 +224,7 @@ class TestSlidingBot(ThreadingBehaviorTestBase):
                 assert ["m.room.member", "$LAZY"] in request["room_subscriptions"]["!outside:example.org"][
                     "required_state"
                 ]
-                monkeypatch.setattr(bot._room_lifecycle, "join_configured_rooms", AsyncMock(return_value=set()))
+                monkeypatch.setattr(bot._room_lifecycle, "join_configured_rooms", AsyncMock(return_value=(set(), set())))
                 bot.rooms = []
                 await bot.ensure_rooms()
                 assert json.loads(session._sliding.request(0)[2])["room_subscriptions"] == {}
@@ -258,7 +260,7 @@ class TestSlidingBot(ThreadingBehaviorTestBase):
             config=DurableSyncConfig(sliding=SlidingSyncConfig(room_subscriptions={"!old:example.org": {}})),
         )
         bot._ingestion_session = session
-        monkeypatch.setattr(bot._room_lifecycle, "join_configured_rooms", AsyncMock(return_value=set()))
+        monkeypatch.setattr(bot._room_lifecycle, "join_configured_rooms", AsyncMock(return_value=(set(), set())))
         monkeypatch.setattr(bot._room_lifecycle, "leave_unconfigured_rooms", AsyncMock(return_value=set()))
         for method in ("ensure_rooms_exist", "link_root_space", "_ensure_room_invitations"):
             monkeypatch.setattr(orchestrator._rooms, method, AsyncMock())
