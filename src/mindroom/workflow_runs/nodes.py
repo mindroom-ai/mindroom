@@ -7,7 +7,7 @@ import hashlib
 import json
 import math
 import secrets
-from contextlib import suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -80,6 +80,7 @@ from mindroom.workflow_runs.replay import (
     NO_AGENTS,
     OWNER_NOT_READY,
     RUN_ENDED,
+    TOOL_UNAVAILABLE,
     Outcome,
     call_outcome,
     changed,
@@ -102,7 +103,7 @@ from mindroom.workflow_runs.store import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping
+    from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 
     from mindroom.delegation.state import DelegationChild
     from mindroom.script_runs.models import ScriptCallRecord, ScriptRunRecord
@@ -196,17 +197,17 @@ def _tool_grant(request: dict[str, object]) -> tuple[ScriptToolGrant, dict[str, 
     return ScriptToolGrant(toolkit, function), arguments
 
 
-def _saved_toolkit(saved: WorkflowNode, args: dict[str, object], function: str) -> str | None:
+def _bare_replay_digest(saved: WorkflowNode, args: dict[str, object], function: str, digest: str) -> str:
+    """Use a saved owner or an identical bare request only to compare, never for fresh dispatch."""
     if saved.kind == "tool" and saved.request.get("function") == function:
-        return cast("str | None", saved.request.get("toolkit"))
+        if "toolkit" in saved.request:
+            return node_digest("tool", args | {"toolkit": saved.request["toolkit"]})
+        if saved.digest not in ("", DIRTY_DIGEST) and node_digest("tool", saved.request) == digest:
+            return saved.digest
     # A delegated tool saves an agent-shaped view, but its digest still names the tool that made it.
-    if (
-        saved.kind == "agent"
-        and function == RUN_SUBAGENT
-        and saved.digest == node_digest("tool", args | {"toolkit": "delegate"})
-    ):
-        return "delegate"
-    return None
+    if saved.kind == "agent" and function == RUN_SUBAGENT:
+        return node_digest("tool", args | {"toolkit": "delegate"})
+    return digest
 
 
 def _workflow_toolkit(context: ToolExecutionContext, run: WorkflowRun, function: str) -> str | None:
@@ -424,28 +425,26 @@ async def _admit_gated(
         msg = f"Run {run.run_id} takes no more calls from attempt {attempt.run_id}."
         raise SupersededAttemptError(msg)
     saved = await run_blocking_until_complete(engine.store.get_node, run.run_id, request.key)
-    replay_args = request.args
-    exact = None
-    if request.kind == "tool" and "toolkit" not in request.args:
-        exact = _tool_grant(request.args)[0].function_name
-        # A saved owner is evidence for comparing or recovering a receipt, never for a new dispatch.
-        if saved is not None and (toolkit := _saved_toolkit(saved, request.args, exact)) is not None:
-            replay_args = request.args | {"toolkit": toolkit}
     turn_ctx = (
         await run_blocking_until_complete(_turn_context, engine, run, request.key, request.args)
         if request.kind == "turn"
         else None
     )
-    digest = node_digest(request.kind, replay_args) if turn_ctx is None else turn_ctx.digest
+    digest = node_digest(request.kind, request.args) if turn_ctx is None else turn_ctx.digest
+    exact = (
+        _tool_grant(request.args)[0].function_name if request.kind == "tool" and "toolkit" not in request.args else None
+    )
+    if exact is not None and saved is not None:
+        digest = _bare_replay_digest(saved, request.args, exact, digest)
     members = _members(request.meta) if request.kind == "group" else None
     saved, previous, reused = await _resolve_saved(engine, run, epoch, request, turn_ctx, digest, members, saved)
     if reused is not None:
         return reused
+    kit = None
     if exact is not None:
-        if (toolkit := await _live_toolkit(engine, run, exact)) is not None:
-            request = replace(request, args=request.args | {"toolkit": toolkit})
-        digest = node_digest("tool", request.args)
-    return await _dispatch_new(engine, run, epoch, attempt, request, turn_ctx, digest, members, saved, previous)
+        kit = await _live_toolkit(engine, run, exact)
+        digest = node_digest("tool", request.args if kit is None else request.args | {"toolkit": kit})
+    return await _dispatch_new(engine, run, epoch, attempt, request, turn_ctx, digest, members, saved, previous, kit)
 
 
 async def _resolve_saved(
@@ -694,11 +693,12 @@ async def _new_call_error(
     """Return a terminal error dict if a new tool/agent/turn call is refused before dispatch, else None."""
     authorized: ToolExecutionContext | None = None
     if grant is not None:
-        access = engine.authorize(run, grant) if grant.toolkit_name else "Tool is unavailable"
+        bare = node.kind == "tool" and "toolkit" not in node.request
+        access = engine.authorize(run, grant) if grant.toolkit_name else TOOL_UNAVAILABLE
         if access is None:
             raise ScriptRuntimeUnavailableError(OWNER_NOT_READY)
         if isinstance(access, str):
-            return {"kind": "failed", "message": access}
+            return {"kind": "failed", "message": TOOL_UNAVAILABLE if bare else access}
         authorized = access
     if delegated and grant is not None and grant.function_name != RUN_SUBAGENT:
         return {"kind": "refused", "message": _NO_SESSIONS.format(function=grant.function_name)}
@@ -712,7 +712,7 @@ async def _new_call_error(
         schema_src = {**turn_ctx.session.request, **node.request} if turn_ctx is not None else node.request
         if (bad_schema := schema_failure(schema_src)) is not None:
             return {"kind": "schema", "message": bad_schema}
-    if grant == _SHELL_COMMAND and authorized is not None:
+    if grant == _SHELL_COMMAND and "toolkit" in node.request and authorized is not None:
         try:
             await _validate_shell_call(engine, run, node, authorized, arguments)
         except (NamedWorkerError, ValueError) as exc:
@@ -731,12 +731,14 @@ async def _dispatch_new(
     members: tuple[str, ...] | None,
     saved: WorkflowNode | None,
     previous: WorkflowNode | None,
+    toolkit: str | None,
 ) -> NodeReceipt:
     """Create and dispatch (or save as settled/failed) a new generation of `request.key`."""
     key, kind, meta = request.key, request.kind, request.meta
     lane, index = split_key(key)
     generation = 1 if saved is None else saved.generation + 1
-    grant, arguments = _tool_grant(request.args) if kind == "tool" else (None, request.args)
+    tool_args = request.args if toolkit is None else request.args | {"toolkit": toolkit}
+    grant, arguments = _tool_grant(tool_args) if kind == "tool" else (None, request.args)
     delegated = grant is not None and grant.toolkit_name == "delegate"
     shown, asked_args = ("agent", delegated_request(arguments)) if delegated else (kind, request.args)
     node_name = cast("str | None", meta.get("name"))
@@ -1039,7 +1041,7 @@ async def _ask_gate(
     if not await engine.check_budget(run):
 
         async def gate() -> Outcome:
-            outcome, _ = await _broker_outcome(engine, attempt, node, run.epoch, tool_call, gate_only=True)
+            outcome, _, _ = await _broker_outcome(engine, attempt, node, run.epoch, tool_call, gate_only=True)
             return outcome
 
         engine.spawn(run.run_id, start_gated(engine, run, node, gate))
@@ -1086,7 +1088,9 @@ async def _dispatch_tool(
     """
     shell_plan: _ShellExecutionPlan | None = None
     run_resources: ExecutionResources | None = None
-    if tool_call[0] == _SHELL_COMMAND and _has_shell_worker_options(tool_call[1]):
+    planned_shell = tool_call[0] == _SHELL_COMMAND and _has_shell_worker_options(tool_call[1])
+    bare = "toolkit" not in node.request
+    if planned_shell and not bare:
         access = engine.authorize(run, tool_call[0])
         if access is None:
             raise ScriptRuntimeUnavailableError(OWNER_NOT_READY)
@@ -1128,6 +1132,7 @@ async def _dispatch_tool(
         tool_call,
         shell_plan=shell_plan,
         run_resources=run_resources,
+        bare_shell_run=run if bare and planned_shell else None,
     )
     # The call has its task before anything else may fail: a saved call nobody runs would never end.
     engine.spawn(run.run_id, _run_tool_node(engine, node, run.epoch, call))
@@ -1136,7 +1141,7 @@ async def _dispatch_tool(
     return receipt(node)
 
 
-type _BrokerOutcome = tuple[Outcome, dict[str, str] | None]
+type _BrokerOutcome = tuple[Outcome, dict[str, str] | None, ScriptToolGrant | None]
 
 
 def _broker_result(node: WorkflowNode, call: ScriptCallRecord) -> _BrokerOutcome:
@@ -1147,7 +1152,38 @@ def _broker_result(node: WorkflowNode, call: ScriptCallRecord) -> _BrokerOutcome
     wait = metadata.get("worker_wait_ms")
     if isinstance(wait, int) and not isinstance(wait, bool) and wait >= 1000:
         links["worker_wait_ms"] = str(wait)
-    return call_outcome(node, call), links or None
+    return call_outcome(node, call), links or None, call.grant
+
+
+@asynccontextmanager
+async def _shell_scope(plan: _ShellExecutionPlan, run_resources: ExecutionResources | None) -> AsyncIterator[None]:
+    if plan.owner_id is None:
+        yield
+    elif plan.prelocked is not None:
+        assert run_resources is not None
+        with (
+            bind_execution_resources(run_resources, response=True, jobs_enabled=False),
+            named_worker_owner(plan.owner_id, prelocked=plan.prelocked),
+        ):
+            yield
+    else:
+        async with execution_resources(response=True, jobs_enabled=False):
+            with named_worker_owner(plan.owner_id):
+                yield
+
+
+@asynccontextmanager
+async def _bare_shell_scope(
+    engine: WorkflowEngine,
+    run: WorkflowRun,
+    node: WorkflowNode,
+    context: ToolExecutionContext,
+    arguments: dict[str, object],
+) -> AsyncIterator[dict[str, object]]:
+    plan = await asyncio.to_thread(_prepare_shell_worker, engine, run, node, context, arguments, commit=True)
+    resources = engine.worker_resources(node.run_id) if plan.prelocked is not None else None
+    async with _shell_scope(plan, resources):
+        yield plan.arguments
 
 
 async def _broker_outcome(
@@ -1160,41 +1196,30 @@ async def _broker_outcome(
     gate_only: bool = False,
     shell_plan: _ShellExecutionPlan | None = None,
     run_resources: ExecutionResources | None = None,
+    bare_shell_run: WorkflowRun | None = None,
 ) -> _BrokerOutcome:
     """Run one broker call for *node* within the rate limit and return its node outcome."""
-    waits = partial(node_waits, engine, node, epoch, gate_only=gate_only)
-    broker_arguments = shell_plan.arguments if shell_plan is not None else tool_call[1]
+    bare = node.kind == "tool" and "toolkit" not in node.request
     call = partial(
         engine.broker.execute_for_workflow,
         attempt,
         call_id=_broker_call_id(node),
         grant=tool_call[0],
-        arguments=broker_arguments,
-        waits=waits,
+        arguments=shell_plan.arguments if shell_plan else tool_call[1],
+        waits=partial(node_waits, engine, node, epoch, gate_only=gate_only),
         gate_only=gate_only,
+        bare=bare,
+        execution_scope=partial(_bare_shell_scope, engine, bare_shell_run, node) if bare_shell_run else None,
     )
-
-    async def _run() -> _BrokerOutcome:
+    async with _shell_scope(shell_plan, run_resources) if shell_plan else nullcontext():
         while True:
             try:
                 return _broker_result(node, await call())
             except ScriptCallRateLimitError:
                 await asyncio.sleep(_RATE_WAIT_SECONDS)
             except (ScriptRunStoreError, ScriptRuntimeUnavailableError) as exc:
-                return (WorkflowNodeState.FAILED, None, {"kind": "failed", "message": str(exc)}), None
-
-    if shell_plan is None or shell_plan.owner_id is None:
-        return await _run()
-    if shell_plan.prelocked is not None:
-        assert run_resources is not None
-        with (
-            bind_execution_resources(run_resources, response=True, jobs_enabled=False),
-            named_worker_owner(shell_plan.owner_id, prelocked=shell_plan.prelocked),
-        ):
-            return await _run()
-    async with execution_resources(response=True, jobs_enabled=False):
-        with named_worker_owner(shell_plan.owner_id):
-            return await _run()
+                error = {"kind": "failed", "message": TOOL_UNAVAILABLE if bare else str(exc)}
+                return (WorkflowNodeState.FAILED, None, error), None, None
 
 
 async def _run_tool_node(
@@ -1237,7 +1262,7 @@ def settle_from_handle(engine: WorkflowEngine, node: WorkflowNode, epoch: int) -
             started: bool | None = False
         except ScriptRunNotFoundError:
             started = None
-        resolution = unless_proven(node, started, (WorkflowNodeState.FAILED, None, INTERRUPTED)), None
+        resolution = unless_proven(node, started, (WorkflowNodeState.FAILED, None, INTERRUPTED)), None, None
     return _settle_broker(engine, node, epoch, resolution)
 
 
@@ -1247,8 +1272,13 @@ def _settle_broker(
     epoch: int,
     resolution: _BrokerOutcome,
 ) -> WorkflowNodeState:
-    outcome, links = resolution
-    if outcome[0] is WorkflowNodeState.COMPLETED and (interrupted := _nested_interrupted(engine, node)) is not None:
+    outcome, links, grant = resolution
+    if (
+        outcome[0] is WorkflowNodeState.COMPLETED
+        and grant is not None
+        and grant.toolkit_name == "workflow"
+        and (interrupted := _nested_interrupted(engine, node)) is not None
+    ):
         outcome = interrupted
     state, result, error = outcome
     engine.store.settle_node(
@@ -1266,8 +1296,6 @@ def _settle_broker(
 
 
 def _is_nested_workflow_start(request: dict[str, object]) -> bool:
-    if request.get("toolkit") != "workflow":
-        return False
     function = request.get("function")
     if function in {"workflow_write", "workflow"}:
         arguments = request.get("arguments")

@@ -8,14 +8,12 @@ import threading
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import pytest
 
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
-from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.hooks.context import HookBindings
 from mindroom.tool_jobs.execution import agent_tool_middleware
 from mindroom.tool_system import authoring, progress
@@ -23,7 +21,6 @@ from mindroom.tool_system.invocation import ToolCall, ToolCallContext, execute_t
 from mindroom.tool_system.tool_function import ToolFunction, ToolGate
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.toolkits import toolkit_function
-from mindroom.tools import apify
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
@@ -183,41 +180,3 @@ def tool_policy(
         )
 
     return call
-
-
-def offline_apify(
-    monkeypatch: pytest.MonkeyPatch,
-    paths: RuntimePaths,
-    **settings: object,
-) -> tuple[list[str], list[tuple[str, object]]]:
-    """Stub Apify's client boundary, leaving its registration, schema and tool execution real."""
-    builds: list[str] = []
-    effects: list[tuple[str, object]] = []
-    build = {"actorDefinition": {"input": {"properties": {"query": {"type": "string"}}, "required": ["query"]}}}
-
-    def actor(actor_id: str) -> SimpleNamespace:
-        def get() -> dict[str, str]:
-            builds.append(actor_id)
-            return {"id": actor_id}
-
-        def call(*, run_input: object) -> dict[str, str]:
-            effects.append((actor_id, run_input))
-            return {"id": "actor-run"}
-
-        return SimpleNamespace(
-            get=get,
-            call=call,
-            default_build=lambda: SimpleNamespace(get=lambda: build),
-        )
-
-    def client(_token: str) -> SimpleNamespace:
-        dataset = SimpleNamespace(list_items=lambda *, clean: SimpleNamespace(items=[{"ok": clean}]))
-        return SimpleNamespace(
-            http_client=SimpleNamespace(),
-            actor=actor,
-            run=lambda **_: SimpleNamespace(dataset=lambda: dataset),
-        )
-
-    get_runtime_credentials_manager(paths).save_credentials("apify", {"apify_api_token": "offline", **settings})
-    monkeypatch.setattr(apify, "_require_apify", lambda: client)
-    return builds, effects

@@ -6,7 +6,7 @@ import asyncio
 import hmac
 import inspect
 import json
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import AbstractAsyncContextManager, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -120,6 +120,10 @@ __all__ = [
 ]
 
 _CALL_UNAVAILABLE = "Background script call is unavailable."
+type _WorkflowExecutionScope = Callable[
+    [ToolExecutionContext, dict[str, object]],
+    AbstractAsyncContextManager[dict[str, object]],
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,6 +132,8 @@ class _WorkflowCall:
 
     waits: Callable[[str | None], Awaitable[object]] | None = None
     gate_only: bool = False
+    bare: bool = False
+    execution_scope: _WorkflowExecutionScope | None = None
 
 
 _WORKFLOW_CALL: ContextVar[_WorkflowCall | None] = ContextVar("workflow_call", default=None)
@@ -588,6 +594,8 @@ class ScriptToolBroker:
         arguments: dict[str, object],
         waits: Callable[[str | None], Awaitable[object]] | None = None,
         gate_only: bool = False,
+        bare: bool = False,
+        execution_scope: _WorkflowExecutionScope | None = None,
     ) -> ScriptCallRecord:
         """Claim one call of the workflow attempt *run*, which its gateway authenticated, and await its receipt.
 
@@ -597,10 +605,11 @@ class ScriptToolBroker:
         The stored receipt holds the tool's whole result, whatever its size, so the node can be settled from it later.
         *waits* is told `approval` when the call starts to wait for a person's decision, and None when it has one.
         The attempt's calls execute side by side: its run's engine holds them to the run's limit.
+        A *bare* node's candidate is private until preparation succeeds, before entering *execution_scope*.
         """
         request = ScriptToolCallRequest(run.run_id, call_id, grant, arguments)
         # The call's task is created in here and keeps the context it is created in.
-        token = _WORKFLOW_CALL.set(_WorkflowCall(waits=waits, gate_only=gate_only))
+        token = _WORKFLOW_CALL.set(_WorkflowCall(waits, gate_only, bare, execution_scope))
         try:
             return await self._execute_trusted_call(request)
         finally:
@@ -793,7 +802,8 @@ class ScriptToolBroker:
         call: ScriptCallRecord,
         request: ScriptToolCallRequest,
     ) -> ScriptCallRecord:
-        bare = not call.grant.toolkit_name
+        workflow_call = _WORKFLOW_CALL.get()
+        bare = not call.grant.toolkit_name or (workflow_call is not None and workflow_call.bare)
         prepared: _PreparedExecution | None = None
         execution_started = False
         metadata: dict[str, object] | None = None
@@ -812,7 +822,11 @@ class ScriptToolBroker:
             read_service(prepared.function, request.arguments, allow=False)
             with agent_ai_policy_scope(prepared.context.current_config, run.agent_name):
                 # A failed connect raises before the call starts; the close finishes before its receipt is published.
-                async with toolkit_call_lifetime(prepared.toolkit, self._cleanups):
+                scope = workflow_call.execution_scope if workflow_call is not None else None
+                async with (
+                    scope(prepared.context, request.arguments) if scope else nullcontext(request.arguments) as args,
+                    toolkit_call_lifetime(prepared.toolkit, self._cleanups),
+                ):
                     execution_started = True
                     # Workflows and the shared shell SDK use structured results.
                     structured = workflow or structured_shell
@@ -822,7 +836,7 @@ class ScriptToolBroker:
                             run=run,
                             call=execution_call,
                             origin=origin,
-                            arguments=request.arguments,
+                            arguments=args,
                         )
             if workflow:
                 # The tool's effect happened and its receipt is not saved yet: where a crash test stops MindRoom.

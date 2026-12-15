@@ -235,9 +235,9 @@ async def test_report_of_an_attempt_is_taken_while_a_call_it_did_not_reach_waits
 @pytest.mark.asyncio
 async def test_indeterminate_call_is_not_issued_again_until_rerun_names_it(stack: WorkflowStack) -> None:
     """A call that may have run blocks its key on every attempt, until a resume names it."""
-    node = await stack.leave_indeterminate("@0", _A)
-
-    bare = {key: value for key, value in _A.items() if key != "toolkit"}
+    bare = tool_args(None, "append", line="a")
+    node = await stack.leave_indeterminate("@0", bare)
+    assert node.request == bare
     await _resume(stack)
     with pytest.raises(NodeFailed) as error:
         await stack.result("@0", "tool", bare)
@@ -249,7 +249,7 @@ async def test_indeterminate_call_is_not_issued_again_until_rerun_names_it(stack
     assert _node(stack, "@0").attempt == 2
 
     await _resume(stack, rerun=[f"n{node.seq}"])
-    assert await stack.result("@0", "tool", _A) == "appended"
+    assert await stack.result("@0", "tool", bare) == "appended"
     assert stack.counting_tool.calls == 2
     assert _node(stack, "@0").generation == 2
 
@@ -378,12 +378,13 @@ async def test_edited_call_reruns_what_follows_unless_it_is_an_unforced_check_in
 @pytest.mark.asyncio
 async def test_cached_false_with_another_result_reruns_what_follows(stack: WorkflowStack) -> None:
     """The check answered something else, so the call after it may see something else: it runs again."""
+    bare = tool_args(None, "append", line="a")
     await stack.result("@0", "tool", _COUNT, _EVERY_TIME)
-    await stack.result("@1", "tool", _A)
+    await stack.result("@1", "tool", bare)
 
     await _resume(stack)
     await stack.result("@0", "tool", _COUNT, _EVERY_TIME)
-    assert await stack.result("@1", "tool", _A) == "appended"
+    assert await stack.result("@1", "tool", bare) == "appended"
 
     assert (_node(stack, "@1").generation, stack.counting_tool.lines) == (2, ["a", "a"])
 

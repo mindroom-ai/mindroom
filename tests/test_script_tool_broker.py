@@ -2757,9 +2757,8 @@ async def test_unavailable_exact_script_call_has_a_caller_shaped_receipt(
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://gateway.test") as client:
             if denial == "missing":
                 for invalid_toolkit in (None, ""):
-                    invalid = await client.post(
-                        route, json=payload | {"toolkit_name": invalid_toolkit}, headers=headers
-                    )
+                    payload_with_toolkit = payload | {"toolkit_name": invalid_toolkit}
+                    invalid = await client.post(route, json=payload_with_toolkit, headers=headers)
                     assert invalid.status_code == 422
             admitted = await client.post(route, json=payload, headers=headers)
             assert admitted.status_code == 202, admitted.text

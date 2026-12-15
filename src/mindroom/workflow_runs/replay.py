@@ -19,6 +19,7 @@ __all__ = [
     "OWNER_NOT_READY",
     "RUN_ENDED",
     "TIMED_PREFIX",
+    "TOOL_UNAVAILABLE",
     "Outcome",
     "call_outcome",
     "calling_node",
@@ -44,6 +45,7 @@ INTERRUPTED: dict[str, object] = {"kind": "interrupted", "message": "The call wa
 # How the engine's wait for an agent with a timeout is named, before its job's ID.
 TIMED_PREFIX = "timed:"
 OWNER_NOT_READY = "The run's agent is not ready in the run's room yet. Try again in a moment."
+TOOL_UNAVAILABLE = "Tool is unavailable"
 NO_AGENTS = "A workflow runs agents as background tool jobs. Set background_tool_jobs.enabled: true."
 RUN_ENDED = "The run ended before the agent did."
 OUT_OF_TIME = (
@@ -171,7 +173,10 @@ def call_outcome(node: WorkflowNode, call: ScriptCallRecord) -> Outcome:
     # A failed receipt without the stamp is a refusal. Without either, the call was claimed and still waited for
     # hooks or approval when its attempt ended.
     failed = call.state is ScriptCallState.FAILED
-    safe = {"kind": refusal, "message": details.get("message")} if failed else INTERRUPTED
+    message = details.get("message")
+    if node.kind == "tool" and "toolkit" not in node.request and details.get("kind") == "capability_revoked":
+        message = TOOL_UNAVAILABLE
+    safe = {"kind": refusal, "message": message} if failed else INTERRUPTED
     # With the stamp the tool was invoked: whatever failed then, the tool, a check of its result or the way back,
     # the call may have had its effect, unless the call's own word says it never left for its tool.
     started = call.effect_started_at is not None and not details.get("not_started")
