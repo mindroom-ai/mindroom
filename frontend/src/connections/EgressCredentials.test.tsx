@@ -536,6 +536,33 @@ describe("egress services on the personal page", () => {
     expect(putHeaders()[0]).toMatchObject({ "If-None-Match": "*" });
   });
 
+  it.each(["Add service", "Limit to repositories"])(
+    "%s keeps its draft when an earlier Edit finishes",
+    async (action) => {
+      let finish: (response: Response) => void = () => {};
+      const read = new Promise<Response>((resolve) => {
+        finish = resolve;
+      });
+      const respond = vi.mocked(fetch).getMockImplementation()!;
+      vi.mocked(fetch).mockImplementation((input, options) =>
+        String(input) === `${SERVICES}/mine` && options?.method === "GET"
+          ? read
+          : respond(input, options),
+      );
+      await renderPage();
+      fireEvent.click(await rowAction("Edit service for My API"));
+      if (action === "Add service") await openAdd();
+      else fireEvent.click(await rowAction("Limit to repositories for GitHub"));
+      const form = await screen.findByRole("form", { name: action });
+      const input = within(form).getByLabelText("Name");
+      fireEvent.change(input, { target: { value: "draft" } });
+
+      await act(async () => finish(json(authored.mine)));
+      expect(input).toBeVisible();
+      expect(input).toHaveValue("draft");
+    },
+  );
+
   it("keeps the editor and what is typed when the agent is closed and opened again", async () => {
     await renderPage();
     await openAdd();
@@ -2789,7 +2816,7 @@ describe("adding another account", () => {
   const OWN_ACCOUNT = `${KEYS}/google_gmail-2`;
   let listing: EgressCredentialAgent[];
   let calls: { method: string; path: string; body: unknown }[];
-  let savePut: () => Response | Promise<Response>;
+  let savePut: (headers?: HeadersInit) => Response | Promise<Response>;
 
   const writes = () => calls.filter((call) => call.method !== "GET");
   // The new service has no display name, so its row is Gmail too; only the administrator's has the link.
@@ -2832,7 +2859,7 @@ describe("adding another account", () => {
       if (path === "/api/connections/me") return json(identity);
       if (path === "/api/connections/egress") return json({ agents: listing });
       if (path === PRESETS) return json(egressPresets);
-      if (method === "PUT" && path === OWN) return savePut();
+      if (method === "PUT" && path === OWN) return savePut(options?.headers);
       if (method === "PUT" && path === `${OWN_ACCOUNT}/oauth-reuse`)
         return new Response(null, { status: 204 });
       if (method === "POST" && path === `${OWN_ACCOUNT}/connect`)
@@ -2879,6 +2906,23 @@ describe("adding another account", () => {
       body: { preset: "google_gmail", oauth_separate_account: true },
     });
     expect(screen.queryByRole("form", { name: "Add service" })).toBeNull();
+  });
+
+  it("reports a stale name collision without signing in", async () => {
+    const replace = savePut;
+    savePut = (headers) =>
+      new Headers(headers).get("If-None-Match") === "*"
+        ? json({ detail: "You already have a service with this name" }, 412)
+        : replace();
+    await renderPage();
+    const addAccount = await link();
+    await act(async () => fireEvent.click(addAccount));
+
+    expect(screen.queryByRole("alert")).toHaveTextContent(
+      "You already have a service with this name",
+    );
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(writes()).toHaveLength(1);
   });
 
   it("Save and sign in opens the new row's allow dialog", async () => {

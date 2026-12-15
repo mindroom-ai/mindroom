@@ -36,6 +36,7 @@ import type {
   EgressPresetCatalog,
 } from "./types";
 
+const CREATE_ONLY = { "If-None-Match": "*" };
 const SERVICE_ERROR_MESSAGES: RequestErrorMessages = {
   forbidden: "You are not allowed to change the services of this agent.",
   // The server says why, such as that a shared agent needs a credential manager.
@@ -87,6 +88,7 @@ export function EgressAgentSection({
   const [signInNext, setSignInNext] =
     useState<ServiceEditing["signInNext"]>(null);
   const operation = useRef<AbortController | null>(null);
+  const editRead = useRef<AbortController | null>(null);
 
   useEffect(() => () => operation.current?.abort(), []);
 
@@ -97,12 +99,19 @@ export function EgressAgentSection({
     return controller;
   };
 
+  const openAdd = (restrictOnly = false) => {
+    editRead.current?.abort();
+    setError(null);
+    setEditor({ kind: "add", session: Symbol(), restrictOnly });
+  };
+
   const setPendingEdit = (pendingEdit?: string) =>
     setEditor((current) => current && { ...current, pendingEdit });
 
   const edit = async (name: string) => {
     setPendingEdit(undefined);
     const controller = newOperation();
+    editRead.current = controller;
     setError(null);
     try {
       const authored = await requestConnection<AuthoredEgressService>(
@@ -117,6 +126,8 @@ export function EgressAgentSection({
     } catch (cause) {
       if (!controller.signal.aborted)
         setError(errorText(cause, "Could not load the service. Try again."));
+    } finally {
+      if (editRead.current === controller) editRead.current = null;
     }
   };
 
@@ -146,6 +157,9 @@ export function EgressAgentSection({
     return !controller.signal.aborted;
   };
 
+  const createService = (name: string, service: AuthoredEgressService) =>
+    write(servicePath(agent.agent_name, name), "PUT", service, CREATE_ONLY);
+
   // The editor stays open after the service is written: it saves the key next
   // and closes through `onClose`, so a key that fails can be reported there.
   // An Add only creates until its own create succeeded: it never replaces a
@@ -154,7 +168,7 @@ export function EgressAgentSection({
   const save = async (name: string, service: AuthoredEgressService) => {
     const session = editor?.kind === "add" ? editor.session : null;
     const adding = session !== null && created.current !== session;
-    const headers = adding ? { "If-None-Match": "*" } : undefined;
+    const headers = adding ? CREATE_ONLY : undefined;
     const path = servicePath(agent.agent_name, name);
     if (!(await write(path, "PUT", service, headers))) return;
     if (adding) created.current = session;
@@ -243,10 +257,7 @@ export function EgressAgentSection({
     if (!allow) return;
     setError(null);
     try {
-      const path = servicePath(agent.agent_name, name);
-      const create = { "If-None-Match": "*" };
-      if (await write(path, "PUT", { preset: preset.id }, create))
-        await allow();
+      if (await createService(name, { preset: preset.id })) await allow();
     } catch (cause) {
       setError(errorText(cause, "Could not use the account. Try again."));
       onChanged();
@@ -271,10 +282,7 @@ export function EgressAgentSection({
         agent.agent_display_name,
         agent.scope_agents,
       ),
-    onLimitToRepositories: () => {
-      setError(null);
-      setEditor({ kind: "add", session: Symbol(), restrictOnly: true });
-    },
+    onLimitToRepositories: () => openAdd(true),
     limitDisabled: editor !== null,
     signInNext,
     onSignInOpened: () => setSignInNext(null),
@@ -299,7 +307,7 @@ export function EgressAgentSection({
       const name = freeName(preset.id);
       return () => {
         setError(null);
-        write(servicePath(agent.agent_name, name), "PUT", {
+        createService(name, {
           preset: preset.id,
           oauth_separate_account: true,
         }).then(
@@ -353,10 +361,7 @@ export function EgressAgentSection({
               className="ml-auto"
               disabled={editor !== null}
               aria-label={`Add service for ${agent.agent_display_name}`}
-              onClick={() => {
-                setError(null);
-                setEditor({ kind: "add", session: Symbol() });
-              }}
+              onClick={() => openAdd()}
             >
               Add service
             </Button>
