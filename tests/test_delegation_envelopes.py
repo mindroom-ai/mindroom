@@ -6,15 +6,20 @@ import asyncio
 import json
 import threading
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
 import pytest
 
+from mindroom import ai
 from mindroom.config.agent import AgentConfig
 from mindroom.config.models import ModelConfig
 from mindroom.custom_tools.delegate import DelegateTools
+from mindroom.delegation import sessions
 from mindroom.delegation.execution import _drive_delegations
+from mindroom.delegation.lifecycle import note_child_run_id
 from mindroom.delegation.records import DelegationRecordOwner
 from mindroom.delegation.state import DelegationState, child_execution_identity
+from mindroom.durable_write import write_json_file_durable
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.runs import RunStatus
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt
@@ -38,6 +43,7 @@ from tests.delegation_helpers import (
 )
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
+from tests.test_delegation_audit import _child
 from tests.test_delegation_direct_audit import _identity, _only_run
 
 if TYPE_CHECKING:
@@ -106,6 +112,99 @@ async def test_direct_subagent_success_keeps_real_terminal_outcome(
     assert receipt["status"] == "completed"
     assert receipt["subagent_id"] == run["subagent_id"]
     assert f"Subagent ID: {run['subagent_id']}" in result
+
+
+def _gate_attempt_write(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    fail: bool = False,
+) -> tuple[asyncio.Event, threading.Event, threading.Event]:
+    entered, release, finished = asyncio.Event(), threading.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def write(path: Path, payload: object, *, strict_atomic_replace: bool) -> None:
+        # Skip the initial reservation; gate the first update to the retained turn.
+        gated = path.exists() and not finished.is_set()
+        try:
+            if gated:
+                loop.call_soon_threadsafe(entered.set)
+                if not release.wait(5):
+                    msg = "Attempt write was not released by the event loop"
+                    raise TimeoutError(msg)
+                if fail:
+                    msg = "Attempt publication failed"
+                    raise OSError(msg)
+            write_json_file_durable(path, payload, strict_atomic_replace=strict_atomic_replace)
+        finally:
+            if gated:
+                finished.set()
+
+    monkeypatch.setattr(sessions, "write_json_file_durable", write)
+    return entered, release, finished
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail", [False, True], ids=["success", "failure"])
+async def test_child_waits_for_publication_without_blocking_the_loop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fail: bool,
+) -> None:
+    """The loop can run while durable IO is held, but the agent attempt cannot start."""
+    config = _leader_and_child()
+    paths = _runtime_paths(tmp_path)
+    entity_ids(config, paths)
+    ScriptedAgents({"child": ScriptedModel([answer("Child completed the work.")])}).install(monkeypatch)
+    identity = _identity()
+    toolkit = DelegateTools(
+        "leader",
+        paths,
+        config,
+        agent_workspace_root_path(paths.storage_root, "leader"),
+        execution_identity=identity,
+        delegation_executor=default_delegation_executor(),
+    )
+    start = Mock(wraps=ai._start_agent_run)
+    monkeypatch.setattr(ai, "_start_agent_run", start)
+    entered, release, finished = _gate_attempt_write(monkeypatch, fail=fail)
+
+    with tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=identity)):
+        task = asyncio.create_task(toolkit.run_subagent(agent_name="child", task="Inspect"))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=10)
+            assert not finished.is_set(), "The event loop was blocked until the gated write timed out"
+            start.assert_not_called()
+        finally:
+            release.set()
+            await task
+
+    assert start.call_count == (0 if fail else 1)
+    run = _only_run(tmp_path)
+    assert run["status"] == ("failed" if fail else "completed")
+
+
+@pytest.mark.asyncio
+async def test_cancelling_child_publication_drains_the_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cancellation cannot escape the publication await while the accepted write is still pending."""
+    paths = _runtime_paths(tmp_path)
+    child = _child()
+    await sessions.reserve_subagent_turn(child, owner=_identity(), runtime_paths=paths)
+    entered, release, _finished = _gate_attempt_write(monkeypatch)
+    task = asyncio.create_task(note_child_run_id(child, "new-attempt", paths, model_name="new-model"))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=10)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert task.cancelled()
+    retained = await sessions.load_retained_subagent_turn(child, paths)
+    assert retained is not None
+    assert (retained.run_id, retained.model_name) == ("new-attempt", "new-model")
+    assert retained.requested_model_name == "new-model"
 
 
 @pytest.mark.asyncio
