@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Literal, Never, cast
 
 from mindroom.config.worker_projection import worker_config_data
 from mindroom.tool_system.placement import sandbox_proxy_config
-from mindroom.workers.backend import WorkerBackendError
+from mindroom.workers.backend import WorkerBackendError, begin_worker_backend_shutdown
 from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
 from mindroom.workers.backends.docker import configure_docker_worker_backend
 from mindroom.workers.backends.docker_config import DockerWorkerBackendConfig
@@ -34,6 +34,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "PrimaryWorkerManagerLease",
+    "begin_primary_worker_manager_shutdown",
     "bind_worker_launch_config_source",
     "configured_primary_worker_manager_identity",
     "current_worker_launch_config",
@@ -64,7 +65,6 @@ class _WorkerManagerEntry:
     manager: WorkerBackend
     config_signature: tuple[str, ...]
     active_leases: int = 0
-    shutdown_requested: bool = False
 
 
 @dataclass(slots=True)
@@ -360,7 +360,7 @@ def _drain_retired_entries_locked() -> list[WorkerBackend]:
     ready_managers: list[WorkerBackend] = []
     pending_entries: list[_WorkerManagerEntry] = []
     for entry in _RETIRED_PRIMARY_WORKER_MANAGER_ENTRIES:
-        if entry.shutdown_requested and entry.active_leases == 0:
+        if entry.active_leases == 0:
             ready_managers.append(entry.manager)
         else:
             pending_entries.append(entry)
@@ -422,7 +422,7 @@ def _publish_primary_worker_manager_build(
             active_entry.active_leases += 1
             leased_entry = active_entry
             _RETIRED_PRIMARY_WORKER_MANAGER_ENTRIES.append(
-                _WorkerManagerEntry(manager=built_manager, config_signature=config_signature, shutdown_requested=True),
+                _WorkerManagerEntry(manager=built_manager, config_signature=config_signature),
             )
         else:
             leased_entry = _WorkerManagerEntry(
@@ -432,7 +432,6 @@ def _publish_primary_worker_manager_build(
             )
             _PRIMARY_WORKER_MANAGER_ENTRY = leased_entry
             if active_entry is not None:
-                active_entry.shutdown_requested = True
                 _RETIRED_PRIMARY_WORKER_MANAGER_ENTRIES.append(active_entry)
         managers_to_shutdown = _drain_retired_entries_locked()
         _PRIMARY_WORKER_MANAGER_CONDITION.notify_all()
@@ -518,6 +517,15 @@ def _lease_primary_worker_manager(
     return PrimaryWorkerManagerLease(entry)
 
 
+def begin_primary_worker_manager_shutdown() -> None:
+    """Wake pending worker starts without waiting for their leases to drain."""
+    with _PRIMARY_WORKER_MANAGER_CONDITION:
+        entries = (*_RETIRED_PRIMARY_WORKER_MANAGER_ENTRIES, _PRIMARY_WORKER_MANAGER_ENTRY)
+        managers = [entry.manager for entry in entries if entry is not None]
+    for manager in managers:
+        begin_worker_backend_shutdown(manager)
+
+
 def shutdown_primary_worker_manager(
     *,
     timeout_seconds: float = _DEFAULT_PRIMARY_WORKER_SHUTDOWN_TIMEOUT_SECONDS,
@@ -535,15 +543,13 @@ def shutdown_primary_worker_manager(
         _PRIMARY_WORKER_MANAGER_ACCEPTING_BUILDS = False
         _PRIMARY_WORKER_MANAGER_CONDITION.notify_all()
 
+    begin_primary_worker_manager_shutdown()
     while True:
         with _PRIMARY_WORKER_MANAGER_CONDITION:
             active_entry = _PRIMARY_WORKER_MANAGER_ENTRY
             if active_entry is not None:
                 _RETIRED_PRIMARY_WORKER_MANAGER_ENTRIES.append(active_entry)
                 _PRIMARY_WORKER_MANAGER_ENTRY = None
-
-            for entry in _RETIRED_PRIMARY_WORKER_MANAGER_ENTRIES:
-                entry.shutdown_requested = True
 
             managers_to_shutdown = _drain_retired_entries_locked()
             if not managers_to_shutdown:

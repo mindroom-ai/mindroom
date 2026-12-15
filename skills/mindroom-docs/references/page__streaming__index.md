@@ -71,15 +71,21 @@ Even when streaming is enabled, MindRoom streams a response only when the user w
 Everyone in the room sees the same edits.
 If the presence check fails, for example because the homeserver has presence disabled, MindRoom does not stream.
 A reply that continues after a restart keeps the part it already showed.
-The rest streams even when streaming is off or the requester is offline, except for the automation replies described below.
+The rest of an ordinary human reply streams even when streaming is off or the requester is offline.
 When no requester can be identified and streaming is enabled, MindRoom streams replies that aren't collected.
 
 ### Automation Replies
 
-[Silent wakes](https://docs.mindroom.chat/scheduling/#silent-delivery) and eligible visible [scheduled](https://docs.mindroom.chat/scheduling/) or [trigger](https://docs.mindroom.chat/external-triggers/) wakes collect their replies instead of streaming, including after a restart.
-A visible wake is eligible when sent directly to a single agent or team, not as a relay or batched with other messages; it need not mention the responder.
-Visible wakes can still show typing and tool approvals, but there is no initial `Thinking...` message or reply Stop button, and no live foreground progress while generating the reply.
-A visible wake's no-report audit omits tool details when `show_tool_calls: false`; genuinely silent wakes still include them.
+A visible [scheduled](https://docs.mindroom.chat/scheduling/) or [trigger](https://docs.mindroom.chat/external-triggers/) wake sent as a single, unbatched message directly to one agent or team shows progress when streaming is enabled, even if the creator is offline or presence is unavailable.
+It shows the usual placeholder and Stop control. This rule does not apply to relayed wakes.
+
+When a successful run has only the standalone `NO_REPLY` marker to report (in any case), it never shows the marker.
+Only provisional progress gives way to a collapsed audit.
+A reply that already showed findings keeps them across restarts or [tool approval](https://docs.mindroom.chat/tool-approval/) and finishes in place.
+An approval with no findings also finishes in place.
+
+[Explicitly silent wakes](https://docs.mindroom.chat/scheduling/#silent-delivery) do not stream and use their own no-report rule.
+See [Silent Delivery](https://docs.mindroom.chat/scheduling/#silent-delivery) for which no-report audits can show tool details.
 
 ## Presence
 
@@ -156,7 +162,7 @@ The partial text stays in the message, followed by a note explaining how it ende
 |------|-------|
 | `**[Response cancelled by user]**` | The user stopped the response. |
 | `**[Response interrupted by service restart]**` | MindRoom restarted while the response was being generated; the reply continues below the note once MindRoom is back, or ends there if nothing is left to continue. |
-| `**[Response interrupted: agent restarted to apply a config change]**` | A `config.yaml` edit restarted this agent (for example, its tools changed) while the response was being generated; MindRoom itself kept running, and the reply continues below the note once the agent is back, or ends there if nothing is left to continue. |
+| `**[Response interrupted: agent restarted to apply a config change]**` | A [`config.yaml` edit](https://docs.mindroom.chat/configuration/#configuration-file) restarted this agent (for example, Desktop access was added or removed) while the response was being generated; MindRoom itself kept running, and the reply continues below the note once the agent is back, or ends there if nothing is left to continue. |
 | `**[Response interrupted]**` | The response was interrupted for another reason. |
 | `**[Response interrupted by an error: <error description>]**` | MindRoom could not finish the reply; the description says why. |
 | `Done.` | The agent finished without writing an answer of its own, for example after tool calls hidden by `show_tool_calls: false` or after a tool posted its answer; those tool calls still ran. |

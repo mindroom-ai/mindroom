@@ -213,7 +213,9 @@ class ScriptRunStore:
                     raise ScriptCallConflictError(msg)
                 return ScriptCallClaim(call=existing_call, created=False)
 
-            if not run.launch_allows(grant):
+            # Bare plain-script claims record only the request; execution checks its resolved launch grant.
+            can_claim = run.launch_allows(grant) if grant.toolkit_name else run.run_kind == "script"
+            if not can_claim:
                 raise ScriptCapabilityError(_GRANT_NOT_GRANTED)
             now = utc_timestamp()
             window_start = utc_timestamp(datetime.now(UTC) - timedelta(minutes=1))

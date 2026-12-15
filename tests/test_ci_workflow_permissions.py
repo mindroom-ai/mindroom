@@ -187,10 +187,13 @@ def test_smoke_stacks_builds_images_locally() -> None:
 def test_smoke_stacks_imports_registry_cache_with_read_only_token() -> None:
     """Smoke imports the release cache without a GHCR write token."""
     workflow = _load_workflow("smoke-stacks.yml")
-    build = next(step for step in workflow["jobs"]["smoke"]["steps"] if step.get("name") == "Build and load images")
+    steps = workflow["jobs"]["smoke"]["steps"]
+    build = next(step for step in steps if "build_load_images.sh" in step.get("run", ""))
 
     assert _job_permissions(workflow, "smoke") == {"contents": "read", "packages": "read"}
     assert build["env"]["DOCKER_BUILD_CACHE_REGISTRY_TAG"] == "buildcache-amd64"
+    assert '--smoke "${GITHUB_WORKSPACE}/mindroom-stack"' in build["run"]
+    assert steps[-1]["if"] == "always()"
 
 
 @pytest.mark.parametrize(("workflow_name", "job"), _CODE_RUNNING_JOBS)

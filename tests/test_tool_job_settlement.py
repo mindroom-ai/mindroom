@@ -26,6 +26,7 @@ from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_jobs.consumption import ConsumptionOwner, acknowledge_saved_run, consumption_context
 from mindroom.tool_jobs.resources import current_execution_resources
 from mindroom.tool_jobs.runtime import BackgroundOutcome, JobClaim, JobRecoveryBlockedError
+from mindroom.workflow_runs.store import WorkflowRunStoreError
 from tests.bot_helpers import _runtime_bound_config
 from tests.runtime_fixture_helpers import runtime_paths_for
 from tests.tool_job_helpers import (
@@ -57,6 +58,8 @@ async def test_shutdown_save_failure_does_not_abandon_orchestrator_cleanup(
     config = _runtime_bound_config(Config(), tmp_path)
     orchestrator = _MultiAgentOrchestrator(runtime_paths=runtime_paths_for(config), config=config)
     orchestrator.event_journal_store()
+    workflow_store = orchestrator.workflow_engine.store
+    assert not workflow_store.list_runs()
     runtime = await tool_job_runtime(orchestrator.runtime_paths.storage_root)
     orchestrator._tool_job_runtime._runtime = runtime
     started = asyncio.Event()
@@ -85,6 +88,8 @@ async def test_shutdown_save_failure_does_not_abandon_orchestrator_cleanup(
             intercept_job_saves(patch, before=fail_save)
             await orchestrator.stop()
         assert orchestrator._open_journal is None
+        with pytest.raises(WorkflowRunStoreError, match="closed"):
+            workflow_store.list_runs()
         assert any(entry["event"] == "Background tool job runtime shutdown failed" for entry in logs)
         assert any(entry["event"] == "All agent bots stopped" for entry in logs)
     finally:

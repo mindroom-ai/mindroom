@@ -1180,13 +1180,8 @@ async def test_the_pass_that_ends_a_stopped_jobs_run_neither_cuts_that_end_short
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The maintenance pass has less time than the end of a run may take, so that end is the engine's own task.
-
-    The reproducer of the second full review (Sol Major 2, Opus Minor 1), through the real wrapper: the run the
-    pass comes to first has a stopped job and an agent that does not end, and the other run only waits for its
-    next attempt.
-    """
-    monkeypatch.setattr(engine_module, "_STOP_SECONDS", 2.5)
+    """Maintenance starts the next run before waiting for a stopped run's engine-owned end."""
+    monkeypatch.setattr(engine_module, "_STOP_SECONDS", 0.05)
     second = stack.run_id
     await stack.scripts.end(stack.attempt.run_id, ScriptRunState.INTERRUPTED, reason=PLUGIN_TOOLS_CHANGED)
     first = (await stack.start()).run_id
@@ -1195,12 +1190,26 @@ async def test_the_pass_that_ends_a_stopped_jobs_run_neither_cuts_that_end_short
     set_run(stack.store, first, job_id="a-stopped-job")
     assert [run.run_id for run in stack.store.list_runs(include_finished=False)] == [first, second]
 
+    stop_asked, release_stop, second_launched = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    real_launch = stack.engine.launch
+
     async def ignored(_job_id: str, **_options: object) -> None:
-        return None
+        stop_asked.set()
+        await release_stop.wait()
+
+    async def observed_launch(*args: Any, **kwargs: Any) -> object:  # noqa: ANN401 - forward launch options.
+        run = await real_launch(*args, **kwargs)
+        if run.run_id == second:
+            second_launched.set()
+        return run
 
     monkeypatch.setattr(stack.jobs, "request_cancel", ignored)
-    standing = lambda _paths, job_id: "stopped" if job_id == "a-stopped-job" else "ended"  # noqa: E731
-    monkeypatch.setattr(workflow_runtime, "workflow_job_standing", standing)
+    monkeypatch.setattr(stack.engine, "launch", observed_launch)
+    monkeypatch.setattr(
+        workflow_runtime,
+        "workflow_job_standing",
+        lambda _paths, job_id: "stopped" if job_id == "a-stopped-job" else "ended",
+    )
     script_runtime = SimpleNamespace(
         pass_timeout_seconds=2.0,
         runtime_paths=stack.context.runtime_paths,
@@ -1208,13 +1217,38 @@ async def test_the_pass_that_ends_a_stopped_jobs_run_neither_cuts_that_end_short
     )
     lifecycle = WorkflowRuntimeLifecycle(engine=stack.engine, script_runtime=script_runtime)  # type: ignore[arg-type]
 
-    await asyncio.wait_for(lifecycle._maintain(), 10)
+    loop, pass_deadline = asyncio.get_running_loop(), asyncio.timeout(None)
+    budgets: list[float] = []
 
-    # The pass gave up after its half of 2 seconds, and the second run has its attempt by then.
-    assert [stack.store.get_run(run_id).attempt for run_id in (first, second)] == [1, 2]
-    await stack.until(lambda: stack.store.get_run(first).state is WorkflowRunState.CANCELLED)
-    stack.run_id = first
-    assert _node(stack).state is WorkflowNodeState.INDETERMINATE
+    def timeout(seconds: float) -> asyncio.Timeout:
+        budgets.append(seconds)
+        return pass_deadline
+
+    monkeypatch.setattr(workflow_runtime, "asyncio", SimpleNamespace(timeout=timeout, to_thread=asyncio.to_thread))
+    passing: asyncio.Task[None] | None = None
+    try:
+        passing = asyncio.create_task(lifecycle._maintain())
+        await asyncio.wait_for(asyncio.gather(stop_asked.wait(), second_launched.wait()), SETTLE_TIMEOUT_SECONDS)
+        assert not passing.done()
+        assert stack.store.get_run(first).state is not WorkflowRunState.CANCELLED
+
+        # Expire the real timeout while recovery waits for the held stop, regardless of database speed.
+        pass_deadline.reschedule(loop.time())
+        await asyncio.wait_for(passing, SETTLE_TIMEOUT_SECONDS)
+        assert pass_deadline.expired()
+        assert budgets == [script_runtime.pass_timeout_seconds / 2]
+        assert [stack.store.get_run(run_id).attempt for run_id in (first, second)] == [1, 2]
+        assert stack.store.get_run(first).state is not WorkflowRunState.CANCELLED
+
+        release_stop.set()
+        await stack.until(lambda: stack.store.get_run(first).state is WorkflowRunState.CANCELLED)
+        assert _node(stack).state is WorkflowNodeState.INDETERMINATE
+    finally:
+        release_stop.set()
+        with suppress(RuntimeError):
+            pass_deadline.reschedule(loop.time())
+        if passing is not None:
+            await asyncio.gather(passing, return_exceptions=True)
 
 
 @pytest.mark.asyncio

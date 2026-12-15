@@ -7,7 +7,7 @@ icon: lucide/terminal-square
 Chat commands are messages starting with `/` that you type in any Matrix room where MindRoom agents or teams are present.
 Every command also works with `!` instead of `/` (`!help`, `!list_schedules`, etc.), everywhere, including clients such as Element that intercept unknown `/` commands before they are sent.
 Use them to get help, manage schedules, switch models or modes, manage room encryption, and, when enabled, change configuration from chat.
-This page lists every command and covers `/help`, `/hi`, `/config`, and conversation goals; the other commands are documented on the linked pages.
+This page lists the built-in commands and covers `/help`, `/hi`, `/config`, and conversation goals; the other commands are documented on the linked pages.
 
 ## Command List
 
@@ -15,11 +15,13 @@ This page lists every command and covers `/help`, `/hi`, `/config`, and conversa
 |---------|-------------|---------|
 | `/help [topic]` | Get help on commands or a specific topic | [`/help`](#help) |
 | `/hi` | Show the welcome message again | [`/hi`](#hi) |
+| `/goal [task\|pause\|resume\|clear]` | Start, inspect, pause, resume, or clear a persistent goal | [`/goal`](#goal) |
 | `/list_schedules` | List pending scheduled tasks | [Scheduling](scheduling.md#list_schedules) |
 | `/cancel_schedule <id>` | Cancel a scheduled task | [Scheduling](scheduling.md#cancel_schedule) |
 | `/jobs` | List the background jobs running in this thread, or in the whole room when sent outside any thread | [Background jobs](tools/agent-orchestration.md#background-jobs) |
 | `/cancel_job <id\|all>` | Cancel a background job by the short ID `/jobs` shows, or all of them in this thread, or in the whole room when sent outside any thread | [Background jobs](tools/agent-orchestration.md#background-jobs) |
 | `/answer [id] <answer>` | Answer a question a workflow run asked you in this thread, with an option's number or text; the ID is needed only when several questions are open | [Questions](tools/workflows.md#questions) |
+| `/workflows` | List your recent workflow runs here and the saved workflows you can use | [Saved workflows](tools/workflows.md#saved-workflows) |
 | `/desktop [setup\|status\|list\|confirm\|rotate\|rename\|disconnect]` | Manage your paired computers for one agent | [Desktop](tools/desktop.md#desktop) |
 | `/mode <agent> minimal\|standard\|show\|reset` | Switch one agent between standard tools and a Bash-only interface | [Minimal Agent Mode](tools/agent-cli.md#mode) |
 | `/compact [agent_or_team]` | Compact context now, after any in-progress reply (bare `/compact` applies to every agent or configured team you may address that has a conversation here) | [History](configuration/history.md#manual-compaction) |
@@ -33,7 +35,8 @@ This page lists every command and covers `/help`, `/hi`, `/config`, and conversa
 | `/config <operation>` | View and modify configuration (disabled by default, platform administrators only) | [`/config`](#config) |
 | `/reload-plugins` | Force-reload all configured plugins (platform administrators only) | [Plugins](plugins.md#reload-plugins) |
 
-In MindRoom Chat for macOS, bare `/desktop` opens the access sheet instead of reporting status, just like the **Give Mac Access** button (shown as **Mac Access** once connected). Subcommands such as `/desktop status` still go to the agent.
+In MindRoom Chat for Mac on Apple silicon, bare `/desktop` opens the access sheet instead of reporting status, just like the **Give Mac Access** button (shown as **Mac Access** once connected).
+Subcommands such as `/desktop status` still go to the agent.
 
 Command names are case-insensitive.
 Other messages starting with `!` (apart from `!goal`) get ``❌ Unknown command. Try `/help` (or `!help`) for available commands.``
@@ -140,7 +143,7 @@ Unconfirmed changes expire after 24 hours.
 The agent or team that answered `/config set` keeps the pending change on the MindRoom host, not in the room, and it alone acts on the reactions.
 Pending changes survive a MindRoom restart, except a secret value, which is never saved: its confirmation asks you to run `/config set` again.
 
-On confirmation, the change is saved to `config.yaml` and applies to new agent interactions, except [event journal](deployment/storage.md#event-journal) changes, which apply after MindRoom restarts.
+On confirmation, the change is saved to `config.yaml` and applies to new agent interactions unless it [requires a restart](configuration/index.md#configuration-file).
 If `config.yaml` changes while a confirmed change is being saved, for example through a dashboard save, the change is refused with `Changes were NOT applied.`; run `/config set` again.
 
 ## Stop Button

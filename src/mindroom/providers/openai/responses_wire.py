@@ -126,6 +126,8 @@ class ResponsesReplay:
     # Messages before this index in ``history`` rebuild from canonical text and calls without encrypted state.
     encrypted_from: int = 0
     encrypted_owner: str | None = None
+    # Maps the in-memory wire parts to canonical File IDs without embedding those IDs in the request body.
+    inline_file_ids: dict[int, str] | None = field(default=None, compare=False, repr=False)
 
 
 def _latest_response(messages: Sequence[Message]) -> tuple[int, Message, str] | None:
@@ -269,11 +271,17 @@ def request_replay(
     )
 
 
-def _prompt_item(message: Message, provider: str) -> dict[str, Any]:
+def _prompt_item(message: Message, provider: str, inline_file_ids: dict[int, str] | None) -> dict[str, Any]:
     """Return a system or user message as a Responses input message with its images, videos, and files."""
     item: dict[str, Any] = {"role": "developer" if message.role == "system" else "user"}
-    if message.content is not None:
-        item["content"] = message.content
+    if isinstance(content := message.content, list):
+        # Media fallback appends a plain text block; Responses needs input_text for prompt blocks.
+        item["content"] = [
+            {**part, "type": "input_text"} if isinstance(part, dict) and part.get("type") == "text" else part
+            for part in content
+        ]
+    elif content is not None:
+        item["content"] = content
     if message.images and isinstance(message.content, str):
         item["content"] = [
             {"type": "input_text", "text": message.content},
@@ -292,9 +300,11 @@ def _prompt_item(message: Message, provider: str) -> dict[str, Any]:
         content = item.get("content")
         # A copy, so the stored message's own content list never takes the file parts.
         parts: list[Any] = [*content] if isinstance(content, list) else [{"type": "input_text", "text": content or ""}]
-        parts.extend(
-            part for file in message.files if (part := responses_file_part(file, provider=provider)) is not None
-        )
+        for file in message.files:
+            if (part := responses_file_part(file, provider=provider)) is not None:
+                parts.append(part)
+                if inline_file_ids is not None and "file_data" in part:
+                    inline_file_ids[id(part)] = file.id
         item["content"] = parts
     return item
 
@@ -327,7 +337,7 @@ def _input_items(replay: ResponsesReplay, provider: str) -> list[Any]:
     items: list[Any] = []
     for index, message in enumerate(canonical[replay.sent_from :], start=replay.sent_from):
         if message.role in {"user", "system"}:
-            items.append(_prompt_item(message, provider))
+            items.append(_prompt_item(message, provider, replay.inline_file_ids))
         elif message.role == "tool":
             result = tool_result_view(message)
             if result.call_id:

@@ -20,6 +20,7 @@ This page also covers automatic thread summaries.
 - [`stop_reply`] - Stop the reply another agent or team is writing in the current conversation.
 - [`react`] - Add an emoji reaction to a message in the current room, and do nothing else.
 - [`email_invite`] - Invite people to the current room by email, after someone who may invite approves.
+- [`reminders`](#reminders) - Get a private reminder about a Matrix message.
 - [`thread_model`](../configuration/models.md#thread_model) - List models or show, switch, and reset the current thread's model override.
 - [`matrix_api`] - Low-level Matrix event, state, redaction, and search calls with explicit IDs.
 - [`matrix_user`] - Read Matrix as a personal agent's owner and, when they ask, write as them.
@@ -35,7 +36,7 @@ Except the reads of [`matrix_user`], these tools work only while an agent is res
 Unless the call passes explicit IDs, they act on the current room and thread, except [`matrix_user`], which needs `room_id` for every action on a room.
 `matrix_message`, `matrix_voice_message`, `thread_tags`, `thread_resolution`, `thread_snooze`, `thread_move`, and `thread_summary` accept a reply event ID as `thread_id` and act on its thread root.
 `thread_tags`, `thread_resolution`, `thread_snooze`, `thread_move`, and `thread_summary` refuse a thread target with `Failed to resolve a canonical thread root for the target event.` when the agent cannot read the target message or its thread, for example because it cannot decrypt them, and a `matrix_api` send into such a thread is refused with `Failed to resolve threaded Matrix message send target.`; target a thread whose messages the agent can read.
-`room_id` takes a room ID, alias, or configured room name; `matrix_api` takes only a room ID.
+`room_id` takes a room ID, alias, or configured room name; `matrix_api` and `reminders` take only a room ID.
 `matrix_room`, `matrix_message`, `matrix_voice_message`, `thread_tags`, `thread_move`, and `thread_summary` also accept the display name of a room the agent has joined.
 IDs, aliases, and configured names take precedence; among accessible display names, an exact-case match wins over a case-insensitive match.
 If a display name is ambiguous or cannot be verified, pass a room ID or alias instead.
@@ -43,6 +44,21 @@ Display-name lookup is unavailable in contact turns.
 Except [`matrix_user`], tools that accept `room_id` can target another room only when the requester has access to the agent and is currently joined to that room.
 `matrix_api` is the exception: it defaults `room_id` to the current room but never infers event IDs, thread IDs, or state keys from the conversation.
 Attachment IDs (`att_*`) are limited to the current conversation and IDs registered earlier in the same tool run; see [Attachments](../attachments.md#attachment-ids).
+
+## Reminders
+
+Add `reminders` to the agent's `tools` to let people ask for a reminder about a Matrix message, rather than [schedule an agent task](../scheduling.md).
+Reminders belong to the requester and arrive in a private encrypted direct message, not in the source room.
+
+- `create` needs a `due_at` time with a timezone offset or `Z`, such as `2027-01-15T09:00:00-05:00`.
+  It defaults to the message you replied to or your current message.
+  To target another room you have joined, the agent needs its `room_id` and the message's `event_id`.
+- `list` shows your reminders for the current room in a shared conversation, without notes.
+  Use a private DM with the agent to list reminders from all rooms and see their notes.
+- `update` uses the `reminder_id` to change the time or note of a pending reminder or clear its note.
+  Supply notes yourself rather than having the agent copy from the source message.
+  Shared-room replies hide notes, and creating or updating a reminder for another room there also hides its source details.
+- `cancel` uses the `reminder_id` to cancel your pending reminder.
 
 ## [`matrix_room`]
 

@@ -254,12 +254,12 @@ async def test_search_ignores_queries_without_words(store: GraphitiStore, query:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("query", ["openai", "OpenAI"])
+@pytest.mark.parametrize("query", ["openai", "OpenAI", "NOT:(OpenAI)—API", "«CAFÉ_runner»"])
 async def test_fact_search_finds_a_bm25_hit_without_vector_similarity(store: GraphitiStore, query: str) -> None:
-    """Mixed-case lexical matches must not depend on vector similarity or change the embedding input."""
+    """Plain lexical matches must not depend on vector similarity or change the embedding input."""
     alice = await _seed_entity(store, ALPHA, "Alice")
     company = await _seed_entity(store, ALPHA, "OpenAI")
-    fact_id = await _seed_edge(store, ALPHA, alice, company, "Alice works for OpenAI")
+    fact_id = await _seed_edge(store, ALPHA, alice, company, "Alice uses the café_runner from OpenAI")
     with patch.object(_HashEmbedder, "aembed", return_value=[[-1.0] * 32]) as embed:
         hits = await store.search_facts(ALPHA, query, limit=5)
     embed.assert_awaited_once_with([query], purpose="query")
@@ -267,13 +267,74 @@ async def test_fact_search_finds_a_bm25_hit_without_vector_similarity(store: Gra
 
 
 @pytest.mark.asyncio
-async def test_entity_search_finds_a_mixed_case_bm25_hit(store: GraphitiStore) -> None:
+@pytest.mark.parametrize("query", ["OpenAI", "NOT:(OpenAI)"], ids=["mixed-case", "punctuation"])
+async def test_entity_search_finds_a_mixed_case_bm25_hit(store: GraphitiStore, query: str) -> None:
     """A fuzzy lookup can find a mixed-case name solely by its text."""
     entity_id = await _seed_entity(store, ALPHA, "OpenAI Research")
-    with patch.object(_HashEmbedder, "aembed", return_value=[[-1.0] * 32]):
-        entity = await store.entity(ALPHA, "OpenAI")
+    with patch.object(_HashEmbedder, "aembed", return_value=[[-1.0] * 32]) as embed:
+        entity = await store.entity(ALPHA, query)
+    embed.assert_awaited_once_with([query], purpose="query")
     assert entity is not None
     assert entity.uuid == entity_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("procedure", "index"),
+    [("queryNodes", "node_name_and_summary"), ("queryRelationships", "edge_name_and_fact")],
+    ids=["node", "edge"],
+)
+async def test_hybrid_search_survives_native_bm25_clause_overflow(
+    store: GraphitiStore,
+    procedure: str,
+    index: str,
+) -> None:
+    """Unspaced CJK text can exceed Relate's clause limit without exceeding the word limit."""
+    fact = "Alice leads Project Atlas"
+    fact_id = await _seed_fact(store, ALPHA, fact=fact, source_description="conversation: a", valid_at=JAN)
+    query = "我想了解这些中文文献主要描述了哪些内容" * 64
+
+    async def check_native_limit(graphiti: Graphiti) -> None:
+        with pytest.raises(
+            relate.ProgrammingError,
+            match=r"^syntax error: Invalid fulltext query.*: more than 1024 clauses$",
+        ):
+            await graphiti.driver.execute_query(f'CALL db.index.fulltext.{procedure}("{index}", $query)', query=query)
+
+    await store._run_scoped(ALPHA, check_native_limit)
+    node_search = procedure == "queryNodes"
+    vectors = await _HashEmbedder().aembed(["Project Atlas" if node_search else fact], purpose="query")
+    with patch.object(_HashEmbedder, "aembed", return_value=vectors) as embed:
+        if node_search:
+            hit = await store.entity(ALPHA, query)
+            assert hit is not None
+            assert hit.name == "Project Atlas"
+        else:
+            hits = await store.search_facts(ALPHA, query, limit=5)
+            assert [hit.uuid for hit in hits] == [fact_id]
+    embed.assert_awaited_once_with([query], purpose="query")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        relate.ProgrammingError("syntax error: parse error: more than 1024 clauses"),
+        relate.ProgrammingError("syntax error: Invalid fulltext query 'more than 1024 clauses': unsupported phrase"),
+        RuntimeError("syntax error: Invalid fulltext query: more than 1024 clauses"),
+    ],
+    ids=["unrelated-query-error", "limit-text-in-query", "unrelated-exception-type"],
+)
+async def test_bm25_search_propagates_other_errors(store: GraphitiStore, error: Exception) -> None:
+    """Only the native fulltext clause-limit error can be skipped."""
+
+    async def search(graphiti: Graphiti) -> None:
+        driver = graphiti.driver
+        with patch.object(driver, "execute_query", side_effect=error), pytest.raises(type(error)) as raised:
+            await driver.search_ops.node_fulltext_search(driver, "Atlas", SearchFilters())
+        assert raised.value is error
+
+    await store._run_scoped(ALPHA, search)
 
 
 @pytest.mark.asyncio
@@ -330,7 +391,7 @@ async def test_episode_batches_missing_embeddings_before_the_write(store: Graphi
 async def test_ingestion_invalidates_a_bm25_hit_without_blocking_exact_lookups(store: GraphitiStore) -> None:
     """An exact lookup still works while an invalidating episode waits for a missing embedding."""
     scope = graph_scope("mind", store._config_provider(), store._runtime_paths, None)
-    old_fact, new_fact = "Alice runs OpenAI", "Bob now leads OpenAI"
+    old_fact, new_fact = "Alice runs OpenAI", "Bob now leads (OpenAI's) research team"
     alice = await _seed_entity(store, scope, "Alice")
     company = await _seed_entity(store, scope, "OpenAI")
     fact_id = await _seed_edge(store, scope, alice, company, old_fact, source_description="conversation: a")
@@ -1019,6 +1080,8 @@ async def test_edge_fulltext_search_uses_index_hits_directly() -> None:
 
         with patch.object(RelateStore, "execute", check_query):
             hits = await driver.search_ops.edge_fulltext_search(driver, "OpenAI", filters, group_ids=["unused"])
+            assert await driver.search_ops.edge_fulltext_search(driver, "(— _) :", filters) == []
+            assert await driver.search_ops.edge_fulltext_search(driver, "OpenAI " * 128, filters) == []
 
         assert [(edge.uuid, edge.source_node_uuid, edge.target_node_uuid) for edge in hits] == [
             ("hit", "source", "target"),
@@ -1221,7 +1284,7 @@ async def test_lazy_loading_rejects_an_incompatible_relate_version(
     monkeypatch.syspath_prepend(str(dist_info.parent))
     store._runtime_paths = replace(store._runtime_paths, process_env={"MINDROOM_NO_AUTO_INSTALL_TOOLS": "1"})
 
-    with pytest.raises(ImportError, match=r"relate-db 1\.6\.0 \(needs ==1\.0\.1\)"):
+    with pytest.raises(ImportError, match=r"relate-db 1\.6\.0 \(needs ==1\.5\.0\)"):
         await store.delete_fact(ALPHA, "missing")
 
 

@@ -56,7 +56,7 @@ from mindroom.llm.provider import (
 from mindroom.llm.request_context import apply_request_headers
 from mindroom.llm.request_identity import v2_digest, wire_context_key
 from mindroom.logging_config import get_logger
-from mindroom.model_defaults import ANTHROPIC_BASE_URL_DEFAULT
+from mindroom.model_defaults import ANTHROPIC_BASE_URL_DEFAULT, ANTHROPIC_OPENROUTER_BASE_URL
 from mindroom.native_compaction import native_compaction_route
 from mindroom.providers.anthropic.native_compaction import (
     COMPACTION_BETA,
@@ -104,8 +104,7 @@ from mindroom.providers.assistant_turn import (
     stamp_finished_turn,
     turn_end,
 )
-from mindroom.providers.cache_ladder import contains_cache_marker
-from mindroom.providers.claude_wire_blocks import SERVER_TOOL_USE_BLOCK_TYPE, as_dict
+from mindroom.providers.claude_wire_blocks import SERVER_TOOL_USE_BLOCK_TYPE, TOOL_SEARCH_RESULT_BLOCK_TYPE, as_dict
 from mindroom.providers.credentials import model_api_key
 from mindroom.providers.errors import (
     classify_provider_error,
@@ -141,6 +140,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import MediaKind, NativeHistoryRoute, StructuredOutput, TokenCounter
+    from mindroom.llm.usage import MessageMetrics
     from mindroom.token_counting.requests import RequestParts
 
     type _AsyncClaudeClient = AsyncAnthropic | AsyncAnthropicVertex | AsyncAnthropicBedrockMantle
@@ -358,12 +358,12 @@ class ClaudeProvider:
                 async for event in events:
                     if event.type in _USAGE_EVENT_TYPES:
                         # The SDK has already added the event's usage to its accumulated message.
-                        usage = events.current_message_snapshot.usage
-                        metrics = parse_claude_usage(usage)
+                        snapshot = events.current_message_snapshot
+                        metrics = self._response_metrics(snapshot)
                         yield UsageReported(
                             metrics,
                             final=False,
-                            request_tokens=parse_claude_iteration_tokens(usage, metrics.tokens),
+                            request_tokens=parse_claude_iteration_tokens(snapshot.usage, metrics.tokens),
                         )
                     elif isinstance(event, (ParsedMessageStopEvent, ParsedBetaMessageStopEvent)):
                         for ending in self._finished_turn(event.message, request, body, timer, cache_routing=routing):
@@ -388,6 +388,14 @@ class ClaudeProvider:
         actual = self._cache_route_key(injected, betas)
         return kwargs, cache_route_stamp(self.cache_route_key, actual, warm_only=warm_cache_only)
 
+    def _response_metrics(self, response: AnthropicMessage | BetaMessage) -> MessageMetrics:
+        """Read usage from the same response snapshot that supplies evidence of a completed search."""
+        # OpenRouter Messages can combine the sampling passes around a server search in its top-level usage.
+        search = self.identity.endpoint == ANTHROPIC_OPENROUTER_BASE_URL and any(
+            block.type == TOOL_SEARCH_RESULT_BLOCK_TYPE for block in response.content
+        )
+        return parse_claude_usage(response.usage, require_message_iteration=search)
+
     def _finished_turn(
         self,
         response: AnthropicMessage | BetaMessage,
@@ -400,6 +408,7 @@ class ClaudeProvider:
         """Return the events that end a finished response, its message stamped with provenance and timings."""
         message = assistant_message_from_response(
             response,
+            metrics=self._response_metrics(response),
             record_context_management=self.settings.context_management is not None,
         )
         # Thinking and earlier compaction iterations count toward usage, but may not have streamed.
@@ -660,16 +669,6 @@ class ClaudeProvider:
         body: dict[str, Any] = {"model": self.identity.id, "messages": conversation.messages, **params}
         if tools:
             body["tools"] = tools
-        effective_ttl = settings.effective_cache_ttl()
-        cache_system_prompt = settings.cache_system_prompt and overrides.prompt_cache
-        # Keep the configured ladder with authored breakpoints, so a new 5m marker cannot precede a 1h marker.
-        if (
-            cache_system_prompt
-            and overrides.prompt_cache_ttl is not None
-            and not contains_cache_marker(settings.request_params)
-            and not contains_cache_marker(conversation.messages)
-        ):
-            effective_ttl = overrides.prompt_cache_ttl
         body = prepare_request_body(
             body,
             system=conversation.system,
@@ -677,9 +676,10 @@ class ClaudeProvider:
             endpoint=self.identity.endpoint,
             deferred_tool_names=request.deferred_tools.names,
             tool_choice=request.tool_choice,
-            extended_cache_time=effective_ttl == "1h",
-            cache_system_prompt=cache_system_prompt,
+            extended_cache_time=settings.effective_cache_ttl() == "1h",
+            cache_system_prompt=settings.cache_system_prompt and overrides.prompt_cache,
             automatic_breakpoint=settings.effective_cache_control() is not None,
+            prompt_cache_ttl=overrides.prompt_cache_ttl,
         )
         if overrides.plain_text:
             _drop_output_format(body)

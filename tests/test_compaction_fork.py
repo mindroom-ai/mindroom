@@ -47,19 +47,16 @@ from mindroom.history.summary_call import (
     _CompactionSummaryTimeoutError,
     request_compaction_summary,
 )
-from mindroom.history.summary_fork import (
-    SummaryFork,
+from mindroom.history.summary_fork import SummaryFork, build_scope_fork, holds_fold_basis, prepare_fork_request
+from mindroom.history.summary_message import compaction_summary_message, is_compaction_summary
+from mindroom.history.types import HistoryPreparationInputs, ScopeSummary
+from mindroom.history.warm_frames import (
     _clear_fork_frames,
-    build_scope_fork,
     has_fork_frame,
-    holds_fold_basis,
     lookup_fork_frame,
-    prepare_fork_request,
     remember_fork_frame,
     warm_frame_key,
 )
-from mindroom.history.summary_message import compaction_summary_message, is_compaction_summary
-from mindroom.history.types import HistoryPreparationInputs, ScopeSummary
 from mindroom.hooks.enrichment import is_transient_context
 from mindroom.llm.errors import (
     MALFORMED_TOOL_CALL,
@@ -673,10 +670,13 @@ def test_summary_fork_can_reuse_warm_cache_even_with_aggregate_usage() -> None:
     assert _gate(fork, identity=model.identity) == (None, "cache_cold")
 
 
-def test_idle_fork_skips_when_provider_explicitly_cached_nothing() -> None:
+@pytest.mark.parametrize("context_unavailable", [False, True])
+def test_idle_fork_skips_when_provider_explicitly_cached_nothing(*, context_unavailable: bool) -> None:
     model = ScriptedModel([], capabilities=Capabilities(prompt_cache=FIXED_5M_PROMPT_CACHE))
     _, fork = _warm_fork(model)
-    fork.request.messages[-1].metrics.context = TokenCounts(input_tokens=500)
+    metrics = fork.request.messages[-1].metrics
+    metrics.context_unavailable = context_unavailable
+    metrics.context = None if context_unavailable else TokenCounts(input_tokens=500)
     assert prepare_fork_request(
         fork,
         summary_prompt="Summarize",

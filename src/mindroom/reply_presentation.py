@@ -26,6 +26,7 @@ from mindroom.tool_system.events import (
     ToolTraceEntry,
     complete_pending_tool_block,
     deserialize_tool_trace,
+    project_reply_text,
     remap_visible_tool_marker_indices,
     serialize_tool_trace,
 )
@@ -54,6 +55,8 @@ __all__ = [
     "format_error_note",
     "is_interrupted_partial_reply",
     "note_segment",
+    "project_active_answer",
+    "project_answer",
     "render",
     "render_body",
     "render_stream_body",
@@ -157,9 +160,9 @@ _FIXED_NOTE_TEXTS = {
 
 @dataclass(frozen=True, slots=True)
 class Segment:
-    """One contiguous part of a reply: an answer some span produced, or a note."""
+    """An answer, its visible progress without prose, or a lifecycle note."""
 
-    kind: Literal["answer", "note"]
+    kind: Literal["answer", "progress", "note"]
     text: str
     span_id: str | None = None
     # Visible trace as collected; marker indices in ``text`` count from one within this segment.
@@ -242,7 +245,7 @@ def _combined(segments: Sequence[Segment], placeholder: str) -> tuple[str, tuple
                 )
             trace.extend(segment.tool_trace)
         stripped = text.rstrip()
-        if segment.kind == "answer" and stripped == placeholder:
+        if segment.kind != "note" and stripped == placeholder:
             continue
         if stripped:
             parts.append(stripped)
@@ -331,34 +334,24 @@ def _cut_short(work: Segment) -> Segment:
     return replace(work, text=text, tool_trace=trace)
 
 
-def _shown_work(possibly_shown: Presentation) -> Segment | None:
-    """Return the work a stopped reply may have shown, without its notes.
-
-    Trailing cancel, interruption, restart, and error notes are dropped, so a
-    reply interrupted twice before its continuation showed anything carries
-    one restart note, not two. ``None`` means only a placeholder or notes.
-    """
-    body, trace = _combined(possibly_shown.segments, possibly_shown.placeholder)
-    note = possibly_shown.trailing_note
-    if note is not None and note.note is not NoteKind.APPROVAL_WAIT:
-        body = f"{body}\n\n{note.text}" if body else note.text
-    body = body.rstrip()
-    text = clean_partial_reply_text("" if body == possibly_shown.placeholder else body)
-    if not text and not trace:
-        return None
-    return _cut_short(Segment(kind="answer", text=text, tool_trace=trace))
-
-
 def after_restart(possibly_shown: Presentation, *, config_change: bool = False) -> Presentation:
-    """Return what a replay continues below: the shown work and the restart note, or nothing.
-
-    A reply that showed only its placeholder is replaced rather than
-    annotated, as a continued stream is.
-    """
-    work = _shown_work(possibly_shown)
-    if work is None:
+    """Continue below the shown work, keeping earlier notes between answers, not in them."""
+    work: list[Segment] = []
+    for segment in possibly_shown.segments:
+        if segment.kind == "note":
+            work.append(segment)
+            continue
+        text = segment.text.rstrip()
+        if text == possibly_shown.placeholder:
+            text = ""
+        if text or segment.tool_trace:
+            work.append(_cut_short(replace(segment, text=text)))
+    # If the last replay showed nothing, replace its note rather than stacking another beneath it.
+    while work and work[-1].kind == "note":
+        work.pop()
+    if not work:
         return replace(possibly_shown, segments=(), trailing_note=None, ai_run=None)
-    return replace(possibly_shown, segments=(work, restart_note(config_change=config_change)), trailing_note=None)
+    return replace(possibly_shown, segments=(*work, restart_note(config_change=config_change)), trailing_note=None)
 
 
 def with_answer(presentation: Presentation, answer: Segment) -> Presentation:
@@ -366,13 +359,13 @@ def with_answer(presentation: Presentation, answer: Segment) -> Presentation:
 
     Blank text without trace or team state is not output. An empty team state still counts.
     """
-    if answer.kind != "answer":
+    if answer.kind == "note":
         msg = "Only an answer segment can be a span's answer"
         raise ValueError(msg)
     if not answer.text.strip() and not answer.tool_trace and answer.team_state is None:
         return presentation
     segments = list(presentation.segments)
-    if segments and segments[-1].kind == "answer" and segments[-1].span_id == answer.span_id:
+    if segments and segments[-1].kind != "note" and segments[-1].span_id == answer.span_id:
         segments[-1] = answer
     else:
         segments.append(answer)
@@ -381,11 +374,30 @@ def with_answer(presentation: Presentation, answer: Segment) -> Presentation:
 
 def current_answer(presentation: Presentation, span_id: str | None) -> Segment | None:
     """Return the answer segment a span is still writing, if the reply ends with one."""
-    if presentation.segments and presentation.segments[-1].kind == "answer":
+    if presentation.segments and presentation.segments[-1].kind != "note":
         last = presentation.segments[-1]
         if span_id is None or last.span_id == span_id:
             return last
     return None
+
+
+def project_answer(answer: Segment, *, hold_no_reply: Literal["prefix", "marker"] | None = None) -> Segment:
+    """Give a visible segment its kind before delivery or checkpointing."""
+    text, kind = project_reply_text(answer.text, answer.tool_trace, hold_no_reply=hold_no_reply)
+    return replace(answer, text=text, kind="answer" if kind == "answer" else "progress")
+
+
+def project_active_answer(
+    presentation: Presentation,
+    span_id: str,
+    *,
+    hold_no_reply: Literal["prefix", "marker"] | None = "prefix",
+) -> Presentation:
+    """Hold no-report text only in the current answer, leaving earlier segments intact."""
+    answer = current_answer(presentation, span_id) if hold_no_reply is not None else None
+    if answer is None or (shown := project_answer(answer, hold_no_reply=hold_no_reply)) == answer:
+        return presentation
+    return replace(presentation, segments=(*presentation.segments[:-1], shown))
 
 
 def continued_by(presentation: Presentation, span_id: str) -> Presentation:
@@ -406,6 +418,9 @@ def continued_by(presentation: Presentation, span_id: str) -> Presentation:
 
 def _encode_segment(segment: Segment) -> dict[str, object]:
     encoded: dict[str, object] = {"kind": segment.kind, "text": segment.text}
+    if segment.kind == "progress":
+        # v1 readers ignore the subtype and render the same text and trace as an answer.
+        encoded.update(kind="answer", subtype="progress")
     if segment.span_id is not None:
         encoded["span_id"] = segment.span_id
     if segment.tool_trace:
@@ -439,7 +454,9 @@ def _decode_segment(raw: object) -> Segment:
         msg = "Stored reply segment is malformed"
         raise TypeError(msg)
     return Segment(
-        kind=cast("Literal['answer', 'note']", kind),
+        kind="progress"
+        if kind == "answer" and item.get("subtype") == "progress"
+        else cast("Literal['answer', 'note']", kind),
         text=text,
         span_id=span_id,
         tool_trace=tuple(deserialize_tool_trace(cast("list[Mapping[str, object]]", trace))),

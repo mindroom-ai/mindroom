@@ -22,7 +22,8 @@ mindroom config validate --path /path/to/config.yaml
 
 Every section rejects keys MindRoom does not define, except free-form maps such as a plugin's `settings`, `memory.llm.config`, and `voice.stt.extra_kwargs`, so a misspelled key fails validation and startup with an error that names its location, for example `memory → embedder → config → base_url: Unknown key 'base_url': remove it or correct its spelling`.
 
-Edits to `config.yaml` apply by hot reload without restarting MindRoom, except [event journal](../deployment/storage.md#event-journal) changes and turning [background tool jobs](../tools/agent-orchestration.md#background-jobs) on or off or changing their excluded toolkits, which need a restart.
+Most edits to `config.yaml` apply by hot reload without restarting MindRoom.
+Restart MindRoom to change the [event journal](../deployment/storage.md#event-journal), [session or workflow database settings](../deployment/storage.md#postgresql-for-sessions-and-workflows), or to turn [background tool jobs](../tools/agent-orchestration.md#background-jobs) on or off or change their excluded toolkits.
 Edits to an agent's or team's own settings, such as `instructions`, `model`, `tools`, or a team's `mode`, apply from its next reply without restarting it.
 Changing `display_name` or `accept_invites`, an agent's `private` settings, whether an agent has the `desktop` tool, or which MCP tools it has restarts that agent or team.
 Removing an agent or team makes it leave its rooms, except direct messages, when the reload applies.
@@ -93,6 +94,9 @@ Keep `models.default` configured, because room topic generation and automatic th
 | `prompts` | Built-in prompt overrides | [Built-In Prompt Overrides](#built-in-prompt-overrides) |
 | `matrix_sync` | Matrix sync transport and limits | [Matrix Sync](../matrix.md#matrix-sync) |
 | `event_journal` | Storage for the Matrix event journal | [Event Journal](../deployment/storage.md#event-journal) |
+| `database` | Shared PostgreSQL defaults for session history and workflow runs | [PostgreSQL for sessions and workflows](../deployment/storage.md#postgresql-for-sessions-and-workflows) |
+| `session_storage` | Storage for conversation history and usage | [Conversation history and usage](../deployment/storage.md#conversation-history-and-usage) |
+| `workflow_runs` | Storage for workflow runs | [Workflow runs](../deployment/storage.md#workflow-runs) |
 | `debug` | Provider request logging | [Debug Logging](../deployment/operational-log-events.md#debug-logging) |
 | `mindroom_user` | Internal MindRoom user account | [Internal User](../matrix.md#internal-user) |
 
@@ -235,6 +239,7 @@ Container `env_file`/`--env-file` injection sets process variables and therefore
 | `MINDROOM_STORAGE_PATH` | Data storage directory | `mindroom_data/` next to config |
 | `MINDROOM_CONTROL_STATE_PATH` | Separate root for the primary's [control state](../deployment/storage.md#data-persistence); relative paths resolve from the config directory | `control_state/` under `MINDROOM_STORAGE_PATH` |
 | `MINDROOM_SESSION_STORAGE_PATH` | Separate root for agent and team session databases; relative paths resolve from the config directory, and other state stays under `MINDROOM_STORAGE_PATH` (see [Storage](../deployment/storage.md)) | `MINDROOM_STORAGE_PATH` |
+| `MINDROOM_DATABASE_URL` | Default [PostgreSQL connection URL for sessions and workflows](../deployment/storage.md#postgresql-for-sessions-and-workflows) | _(unset)_ |
 | `MINDROOM_CONFIG_TEMPLATE` | File copied to the config path when `config.yaml` does not exist, used by Docker images to seed config | _(unset)_ |
 | `MINDROOM_CREDENTIALS_ENCRYPTION_KEY` | Key for encrypted-at-rest credential files (see [Credential Storage Encryption](../oauth-framework.md#credential-storage-encryption)) | _(unset)_ |
 | `LOG_LEVEL` | Logging level for `mindroom run` (`DEBUG`, `INFO`, `WARNING`, `ERROR`); `mindroom run --log-level` takes precedence | `INFO` |

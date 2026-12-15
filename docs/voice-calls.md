@@ -134,18 +134,18 @@ If the agent's prompt plus voice guidance exceeds about 16,000 tokens (a local e
 Delegated turns keep their history while the call lasts, and each new call starts a fresh delegate session.
 For MatrixRTC calls, Live runs audio in a separate Python process, so a busy MindRoom process does not interrupt the call's audio; expect one extra process per active call, plus one idle process (about 130 MB) that MindRoom starts ahead of the next call so pickup stays fast.
 
-This example uses GPT-Live for speech and the `chat` model for delegated turns, with a voice credential independent of the agent's model provider:
+This example uses GPT-Live for speech and the `default` model for delegated turns, with a voice credential independent of the agent's model provider:
 
 ```yaml
 models:
-  chat:
+  default:
     provider: anthropic
     id: claude-opus-5-5
 
 agents:
   assistant:
     display_name: Assistant
-    model: chat
+    model: default
 
 calls:
   enabled: true
@@ -155,7 +155,7 @@ calls:
       model: gpt-live-1.1
       credentials_service: openai-live
       voice: marin
-      agent_model: chat
+      agent_model: default
   agents:
     assistant: openai-live
 ```
@@ -167,11 +167,11 @@ Each finalized transcript goes through the agent's normal response path, with th
 The profile's `model` changes only the LLM; speech services, prompts, history, memory, and tools stay the same.
 Turn ends are detected locally, and the caller can interrupt the agent by speaking.
 
-This example uses OpenAI speech services and a faster model for call turns than for text chat:
+This example uses OpenAI speech services and the faster `call_fast` model for call turns, while text chat uses `default`:
 
 ```yaml
 models:
-  chat:
+  default:
     provider: anthropic
     id: claude-opus-5-5
   call_fast:
@@ -181,7 +181,7 @@ models:
 agents:
   assistant:
     display_name: Assistant
-    model: chat
+    model: default
 
 calls:
   enabled: true

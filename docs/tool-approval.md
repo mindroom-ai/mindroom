@@ -84,6 +84,9 @@ The MCP gateway cannot pause for approval, so it still hides or rejects function
 
 ## Approving and Denying
 
+In MindRoom Chat, open **Activity → Needs you** and choose **Approve** or **Deny** on the pending request, if offered.
+You can also answer the card where the request was posted:
+
 - React to the approval card with `✅` to approve the tool call.
 - Reply to the card to deny the call; the start of the reply is recorded as the denial reason.
 - Only the original human requester can approve or deny their pending call.
@@ -93,12 +96,15 @@ The MCP gateway cannot pause for approval, so it still hides or rejects function
 - An unanswered card expires after its `timeout_days` and the call is denied.
 - A gated call can also be approved once, ahead of time, when an agent schedules it; see [Pre-Approved Tool Calls](scheduling.md#pre-approved-tool-calls).
 
-With background jobs on, the default, most gated calls ask from their job instead; [Approvals](tools/agent-orchestration.md#approvals) says how long the reply waits for the decision, that 🛑 on the reply while it is still running denies its jobs' pending cards, and what a restart does.
+With background jobs on, the default, most gated calls ask from their job instead; see [Background job approvals](tools/agent-orchestration.md#approvals) for how long the reply waits and what Stop does.
 A call that pauses its reply instead, such as a tool that asks for confirmation itself, a subagent call, or any gated call with background jobs off, works as follows.
 While approval is pending, the agent stops typing and counts as still responding in that conversation: later messages to it there wait until the approval ends and get a ⏳ reaction, while other conversations and agents carry on.
 Stopping the reply with 🛑, or deleting the message it answers, cancels the approval and expires its card, and deleting the message also removes the reply; an edit that regenerates the reply cancels it too (see [Message Edits](configuration/threads.md#message-edits)).
-Pending approvals survive restarts and config reloads, and an approved call resumes the paused response.
+The paused reply keeps its pending approval across restarts and config reloads, and an approved call resumes the reply.
 The approved call runs only with the exact arguments shown on the card.
+
+A restart interrupts an ordinary background job waiting for approval and denies its cards.
+In a [workflow](tools/workflows.md#restarts-and-interruptions), an agent waiting for approval keeps its card across a restart, but a script's direct `tool()` or `shell()` call waiting for approval asks again on the next attempt.
 
 ### Auto-Approval for a Few Minutes
 

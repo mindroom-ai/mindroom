@@ -255,7 +255,7 @@ test-standard:
     ./run-tests.sh
 
 # Boots a disposable Tuwunel, a deterministic model stub, and this worktree's
-# MindRoom, then restarts MindRoom mid-turn around forty times. Needs Docker,
+# MindRoom, then interrupts MindRoom mid-turn 24 times in the seeded trace. Needs Docker,
 # free ports, and a mostly idle machine for 30-60 minutes. Deliberately not in
 # CI; scripts/README.md explains why and says what a pass has to show.
 # Live pre-merge gate for Matrix ingress, journal, dispatch, and shutdown changes

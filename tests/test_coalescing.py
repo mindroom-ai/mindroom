@@ -3615,6 +3615,31 @@ async def test_bounded_shutdown_closes_metadata_for_abandoned_ready_work() -> No
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("ready_timeout_seconds", [None, 0.0, 0.1])
+async def test_drain_all_waits_for_cancelled_root_claim_cleanup(ready_timeout_seconds: float | None) -> None:
+    """A root dispatch cancelled before starting releases its claim in its done callback."""
+    gate, batches = _recording_gate(0.0)
+    key = CoalescingKey("!room:localhost", None, RequesterCoalescingOwner("@user:localhost"))
+    claim = live_turn_claim("$root:localhost")
+    pending = _pending(_text_event("$root:localhost", "typed", 1_000_000))
+    pending.claim = claim
+    await _admit_ready(gate, key, pending)
+
+    entry = gate._gates[key]
+    gate._start_root_dispatch(key, entry, gate._claim_front_events(entry, 1))
+    (root_task,) = gate._root_dispatches
+    root_task.cancel()
+    await asyncio.sleep(0)  # Let cancellation finish, but run before the queued done callback.
+    assert root_task.cancelled()
+    assert turn_claim_is_live(claim)
+
+    assert (await gate.drain_all(ready_timeout_seconds=ready_timeout_seconds)).completed
+    assert not turn_claim_is_live(claim)
+    assert not gate.has_pending_source_event("$root:localhost")
+    assert not batches
+
+
+@pytest.mark.asyncio
 async def test_drain_all_waits_for_lane_slot_to_admit() -> None:
     """Unbounded drains must treat undelivered lane slots as pending ingress work."""
     batches: list[PreparedTurn] = []

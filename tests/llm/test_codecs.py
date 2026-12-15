@@ -143,6 +143,15 @@ def test_claude_context_usage_stored_under_provider_metrics_reads_as_context() -
     assert MessageMetrics.from_dict({**stored, "context": {"input_tokens": 9}}).context == TokenCounts(input_tokens=9)
 
 
+def test_retried_message_metrics_keep_the_later_attempts_context_evidence() -> None:
+    """Unknown context stays unknown on storage but cannot discard billed use from either attempt."""
+    verified = MessageMetrics(tokens=TokenCounts(input_tokens=7), context=TokenCounts(input_tokens=7))
+    unsplit = MessageMetrics(tokens=TokenCounts(input_tokens=19), context_unavailable=True)
+    unavailable = MessageMetrics.from_dict((verified + unsplit).to_dict())
+    assert unavailable == MessageMetrics(tokens=TokenCounts(input_tokens=26), context_unavailable=True)
+    assert unsplit + verified == MessageMetrics(tokens=unavailable.tokens, context=verified.context)
+
+
 def test_usage_stored_with_provider_extras_and_a_cost_reads_without_them() -> None:
     """Request, run, and per-model usage an earlier release stored with provider extras or a cost read without them.
 

@@ -67,6 +67,9 @@ CONTRACT_FIXTURE = Path(__file__).parent / "fixtures" / "provider_usage_contract
 FIXED_NOW = datetime(2026, 11, 23, 20, 0, 0, tzinfo=UTC)
 
 
+_CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
+
+
 @pytest.fixture(autouse=True)
 def _clean_stores() -> None:
     limit_store._clear()
@@ -497,7 +500,7 @@ async def test_codex_openrouter_and_payg_probes_and_gateway_guard(
 
     def _handler(request: httpx.Request) -> httpx.Response:
         seen_urls.append((str(request.url), dict(request.headers)))
-        if str(request.url) == provider_probes._CODEX_USAGE_URL:
+        if str(request.url) == _CODEX_USAGE_URL:
             assert request.headers["authorization"] == "Bearer codex-tok"
             assert request.headers["chatgpt-account-id"] == "acct-42"
             return httpx.Response(
@@ -585,6 +588,22 @@ async def test_codex_openrouter_and_payg_probes_and_gateway_guard(
     assert by_id["google:default"].plan == "Pay-as-you-go"
     assert by_id["google:default"].windows == ()
     assert by_id["openrouter:custom"].plan == "Pay-as-you-go"
+
+
+@pytest.mark.asyncio
+async def test_dashboard_usage_probes_do_not_retry_transient_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A dashboard probe reports the first read failure for both HTTP usage endpoints."""
+    calls: list[str] = []
+
+    def fail(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        return httpx.Response(503)
+
+    _mock_httpx(monkeypatch, fail)
+    monkeypatch.setattr(provider_probes, "borrow_codex_key", lambda **_kw: ("codex-tok", "acct-42"))
+    assert (await provider_probes.probe_codex(None, FIXED_NOW)).unavailable_reason == "probe_failed"
+    assert (await provider_probes.probe_openrouter("test-key", FIXED_NOW)).unavailable_reason == "probe_failed"
+    assert calls == [_CODEX_USAGE_URL, provider_probes._OPENROUTER_KEY_URL]
 
 
 @pytest.mark.asyncio
@@ -1737,7 +1756,7 @@ async def test_codex_transient_refresh_error_preserves_last_good_reading_while_a
         raise CodexAuthError(msg, status_code=401)
 
     def _handler(request: httpx.Request) -> httpx.Response:
-        assert request.url == httpx.URL(provider_probes._CODEX_USAGE_URL)
+        assert request.url == httpx.URL(_CODEX_USAGE_URL)
         return httpx.Response(
             200,
             json={

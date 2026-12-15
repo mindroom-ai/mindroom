@@ -216,6 +216,13 @@ class ProviderCallSink:
     workflow_run_id: str | None = None
 
 
+@dataclass(slots=True)
+class AttemptDeadlineError:
+    """An adapter's pending terminal error, read only when the attempt's owner times out."""
+
+    error: ProviderError | None = None
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ModelRequest:
     """One provider request.
@@ -257,7 +264,16 @@ class ModelRequest:
     retry_budget: object | None = None
     on_send: Callable[[Mapping[str, Any]], Awaitable[None]] = field(default=_unobserved, compare=False, repr=False)
     provider_call_sink: ProviderCallSink | None = field(default=None, compare=False, repr=False)
+    deadline_error: AttemptDeadlineError | None = field(default=None, compare=False, repr=False)
     refused_routes: set[str] | None = field(default=None, compare=False, repr=False)
+    # Model-loop-local inline file omissions, keyed by dispatch route and fallback alias (None for the primary).
+    rejected_inline_files: dict[tuple[str, str | None], frozenset[str]] | None = field(
+        default=None,
+        compare=False,
+        repr=False,
+    )
+    # Only a targeted inline-file retry needs its unchanged dispatch route stamped on success.
+    stamp_inline_retry_route: bool = field(default=False, compare=False, repr=False)
     prompt_hold: Path | None = None
     prompt_hold_pin: list[dict[str, Any] | None] | None = None
     optional_tail_id: str | None = None
@@ -666,6 +682,7 @@ def count_turn_usage(metrics: RunMetrics, turn: ModelTurn, default: ModelIdentit
 
 __all__ = [
     "STRUCTURED_OUTPUT_TOOL",
+    "AttemptDeadlineError",
     "Capabilities",
     "DeferredTools",
     "MediaKind",

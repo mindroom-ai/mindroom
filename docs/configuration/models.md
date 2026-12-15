@@ -54,7 +54,7 @@ Composer edits count toward the signed-in user's [budget](../budgets.md); at the
 | `api_key` | No | `null` | Model-specific API key used instead of the provider's shared key; equivalent to `extra_kwargs.api_key` |
 | `extra_kwargs` | No | `null` | Additional provider-specific parameters (see [Extra Kwargs](#extra-kwargs)) |
 | `context_window` | No | `null` | Provider context window in tokens, at least 1; budgets history replay and compaction (see [Context Window](history.md#context-window)); a `compaction.model` needs its own value |
-| `pricing` | No | `null` | Prices in USD per million tokens for [Budgets](../budgets.md) and [reply costs](../usage.md#reply-cost): `input` and `output` (both required), plus `cache_read` and `cache_write`, which default to the `input` price; set `cache_write` for Claude models, whose cache writes cost more than input; optional [`tiers`](#long-context-pricing) set long-context rates |
+| `pricing` | No | `null` | Finite nonnegative prices in USD per million tokens for [Budgets](../budgets.md) and [reply costs](../usage.md#reply-cost): `input` and `output` (both required), plus `cache_read` and `cache_write`, which default to the `input` price; set `cache_write` for Claude models, whose cache writes cost more than input; optional [`tiers`](#long-context-pricing) set long-context rates |
 | `stream_idle_timeout_seconds` | No | `null` | Seconds a streamed request may go without a provider event before it counts as stalled, at least 0; `0` disables the limit (see [Stalled Streams](#stalled-streams)) |
 | `reasoning` | No | `null` | Reasoning levels the model offers: `levels` (non-empty, no repeats) and `default` (one of `levels`), each one of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` (see [Reasoning Levels](#reasoning-levels)) |
 | `fallbacks` | No | `[]` | Other model names under `models:`, in order, to answer with when this model's provider cannot serve a request; no repeats, no self-reference, no cycles (see [Fallback Models](#fallback-models)) |
@@ -437,6 +437,18 @@ When a named connection has a priced model, including a price inherited from an 
 Unpriced connections do not trigger budget substitution or require any changes to your existing budget fallback.
 Connection names select sign-ins, not data boundaries: configure only destinations authorized to receive that conversation.
 
+### Stop Codex before continuing on paid credits
+
+Set `extra_kwargs.require_included_usage: true` on every model alias for the named Codex connection you want to protect (a boolean, `false` by default).
+This requires a named user sign-in on the official endpoint and no model fallbacks; priced protected models cannot use budget substitution either.
+Leave `extra_kwargs.codex_home` unset on protected models: the guard uses the named sign-in from Connections, not a local Codex CLI login.
+Config reloads apply this setting to new replies; an in-flight reply keeps its original allowance setting.
+As with other provider option edits, changing this setting, even by adding an explicit `false`, can cause an AI tag allowlist to block the reply’s next request.
+MindRoom verifies included usage for the selected login before every send and stops if OpenAI reports no included usage or MindRoom cannot verify it, even when paid credits are available.
+The check supports personal plans and fixed-seat Business plans that report an included Codex allowance; unknown and usage-based plans are not treated as permission.
+If OpenAI reports additional limits, all must permit the request because MindRoom cannot reliably tell which applies to the chosen model.
+The check does not change billing or reserve usage: a single large request or simultaneous requests can cross the limit before usage is reported.
+
 ## Kimi Models with Kimi Code Login
 
 Use `provider: kimi` to call Kimi models through an authenticated local Kimi Code CLI session (Kimi Code subscription) instead of the billed Moonshot API.
@@ -627,11 +639,14 @@ A larger `num_ctx` needs more memory on the Ollama server.
 
 Use `provider: synthetic` to run normal MindRoom conversations without an API key or model server, for example for load testing.
 The model streams a repeatable random amount of Lorem Ipsum at a fixed rate, and when the agent has the `shell` tool it occasionally calls `run_shell_command` with `echo hi` before continuing.
+Use this standalone configuration for a separate test instance.
+To add the test agent to an existing configuration, keep `models.default` unchanged so it still powers thread summaries and room topics.
+Give the synthetic model a separate alias, such as `synthetic`, and set `agents.load_test.model` to that alias.
 The `extra_kwargs` values below are the defaults:
 
 ```yaml
 models:
-  synthetic:
+  default:
     provider: synthetic
     id: lorem-ipsum
     extra_kwargs:
@@ -646,13 +661,13 @@ agents:
   load_test:
     display_name: Load Test
     role: Generate synthetic traffic.
-    model: synthetic
+    model: default
     tools: [shell]
     rooms: [lobby]
 ```
 
 Tag `@load_test` in Lobby to receive a streamed synthetic reply.
-Set `tool_call_probability` to `1` to call the shell tool on every turn or `0` to disable tool calls.
+To exercise the shell tool, run the test agent in a [worker](../deployment/sandbox-proxy.md) and set `tool_call_probability` to `1` for a tool call every turn or `0` for none.
 Set `chars_per_second` to `0` to stream without pacing delays for maximum throughput.
 Changing `seed` changes the response length, split point, and tool-call choice, which stay the same for a given conversation history.
 
@@ -742,7 +757,7 @@ A null, empty, or whitespace-only `base_url`, `project_id`, `region`, `location`
 | `groq` | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_headers`, `extra_query`, `frequency_penalty`, `logit_bias`, `logprobs`, `max_tokens`, `presence_penalty`, `request_params`, `seed`, `stop`, `temperature`, `timeout`, `top_logprobs`, `top_p`, `user` |
 | `cerebras` | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_body`, `extra_headers`, `extra_query`, `max_completion_tokens`, `parallel_tool_calls`, `repetition_penalty`, `request_params`, `strict_output`, `temperature`, `timeout`, `top_k`, `top_p` |
 | `openai` or `openrouter` with Responses | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_body`, `extra_headers`, `extra_query`, `include`, `max_output_tokens`, `max_tool_calls`, `metadata`, `organization`, `parallel_tool_calls`, `prompt_cache_options`, `prompt_cache_retention`, `reasoning`, `reasoning_effort`, `reasoning_summary`, `request_params`, `service_tier`, `store`, `strict_output`, `temperature`, `timeout`, `top_p`, `truncation`, `user`, `verbosity` |
-| `codex` | The Responses keys without `max_output_tokens` and `temperature`, which the Codex endpoint rejects, plus `auth_scope`, `codex_home`, `connection`, `default_instructions`, `prompt_cache_key`, and `session_id` |
+| `codex` | The Responses keys without `max_output_tokens` and `temperature`, which the Codex endpoint rejects, plus `auth_scope`, `codex_home`, `connection`, `default_instructions`, `prompt_cache_key`, `require_included_usage`, and `session_id` |
 | `anthropic` | `api_key`, `auth_token`, `base_url`, `betas`, `cache_system_prompt`, `client_params`, `context_management`, `default_headers`, `extended_cache_time`, `max_tokens`, `output_config`, `request_params`, `stop_sequences`, `temperature`, `thinking`, `timeout`, `top_k`, `top_p` |
 | `claude_code` | `api_key`, `cli_path`, `effort` |
 | `github_copilot` | `api_key`, `cli_path`, `reasoning_effort` |
@@ -968,7 +983,9 @@ Thread and room overrides that named the deleted entry, or a level later removed
 ## Hot Reload
 
 After a successful config reload, changes to a model definition, including its provider options, model ID, and `context_window`, apply from the next agent or team reply and the next routing decision without restarting the bot.
-Agents with voice calls enabled can still restart, because their call runtime keeps its configuration between responses.
+Having voice calls enabled does not by itself require a restart.
+[An active voice call](../voice-calls.md#when-an-agent-joins-a-call) drops when a config change is applied unless the change is limited to `knowledge_graph`.
+Changing an agent's call backend restarts that agent even when no call is active.
 
 ## Model Overrides in Chat
 

@@ -19,6 +19,7 @@ from mindroom.dispatch_source import (
     IMAGE_SOURCE_KIND,
     MEDIA_SOURCE_KIND,
     VOICE_SOURCE_KIND,
+    source_kind_bypasses_coalescing,
 )
 from mindroom.logging_config import get_logger
 from mindroom.matrix.event_info import EventInfo
@@ -512,7 +513,15 @@ def build_prepared_turn(
             ),
             primary_pending_event,
         )
-    active_follow_up = any(pending_event.event.active_follow_up for pending_event in ordered_pending_events)
+    active_follow_up = any(pending_event.event.active_follow_up for pending_event in ordered_pending_events) or (
+        is_active_follow_up_coalescing_key(key)
+        and any(
+            pending.notice is not None
+            and pending.notice.followed_response
+            and not source_kind_bypasses_coalescing(pending.facts.source_kind)
+            for pending in ordered_pending_events
+        )
+    )
     prompt_rendering = _render_coalesced_prompt(
         ordered_pending_events,
         active_follow_up=active_follow_up,

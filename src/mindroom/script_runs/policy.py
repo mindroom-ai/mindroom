@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
+from mindroom.delegation.personas import persona_allows
+from mindroom.delegation.state import RUN_SUBAGENT
+from mindroom.mcp.registry import cached_mcp_function_names
 from mindroom.script_runs.models import ScriptToolGrant
 from mindroom.tool_system.agent_tools import offered_without_room, resolve_agent_tools, turn_keeps_room_tools
 from mindroom.tool_system.placement import tool_placement
+from mindroom.tool_system.runtime_context import DetachedToolRuntime
+from mindroom.tool_system.tool_access import ToolKey, exact_function_key
 from mindroom.tool_system.toolkits import adapt_toolkit, toolkit_function
 
 if TYPE_CHECKING:
@@ -26,6 +31,7 @@ __all__ = [
     "resolve_current_script_tool",
     "resolve_script_launch_grants",
     "resolve_script_launch_toolkit_names",
+    "resolve_workflow_function_key",
 ]
 
 
@@ -117,6 +123,40 @@ def resolve_current_script_tool(
             rejected_toolkit_cleanup(toolkit)
         return None
     return CurrentScriptTool(toolkit, function)
+
+
+def resolve_workflow_function_key(
+    context: ToolExecutionContext,
+    name: str,
+    *,
+    persona_tools: tuple[str, ...] | None,
+) -> ToolKey | None:
+    """Match a fresh exact name without constructing toolkits; the broker checks the grant live."""
+    candidates: list[ToolKey | None] = []
+    agent_tools, entries = _resolve_script_tools(context, context.current_config, run_kind="workflow")
+    room_tools = turn_keeps_room_tools(context.execution_identity)
+    for entry in entries:
+        toolkit = entry.name
+        if (
+            agent_tools.config.is_tool_preset(toolkit)
+            or (toolkit == "delegate" and name != RUN_SUBAGENT)
+            or (persona_tools is not None and not persona_allows(persona_tools, toolkit, name))
+            or (not room_tools and not offered_without_room(toolkit, name))
+        ):
+            continue
+        metadata = agent_tools.tools.entries[toolkit]
+        names = metadata.function_names or None if toolkit not in {"apify", "composio"} else None
+        if metadata.mcp_server_id is not None:
+            target = None
+            if metadata.auth_provider is not None:
+                runtime = context
+                if not isinstance(context, DetachedToolRuntime):
+                    runtime = replace(context, config=agent_tools.config)
+                target = runtime.worker_target()
+            names = cached_mcp_function_names(metadata, worker_target=target)
+        if names is None or name in names:
+            candidates.append(None if names is None else ToolKey(toolkit, name))
+    return exact_function_key(name, candidates)
 
 
 def _resolve_script_tools(
@@ -219,7 +259,7 @@ def _grantable(context: ToolExecutionContext, function: ToolFunction) -> bool:
             turn_keeps_room_tools(context.execution_identity)
             or offered_without_room(function.registered_toolkit or "", function.name)
         )
-        and not function.requires_native_run
+        and not (function.requires_native_run or function.direct_only)
         and not (function.controls_run or function.require_explicit_approval or function.reviews_in_job)
         and (run_filter is None or run_filter(function))
     )

@@ -68,6 +68,7 @@ from mindroom.llm.provider import (
     RequestOverrides,
 )
 from mindroom.logging_config import get_logger
+from mindroom.mcp.registry import cached_mcp_function_names
 from mindroom.mcp.toolkit import MindRoomMCPToolkit
 from mindroom.path_confinement import read_regular_file_within_root
 from mindroom.preload_cap import cap_preload_text
@@ -1373,18 +1374,10 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
             )
     workspace_in_worker = agent_tools.workspace_in_worker([*resolved_tool_configs, *deferred_configs], placement)
     entries: list[_ToolkitEntry] = []
-    assembly: _AgentToolAssembly | None = None
+    searchable_toolkits: tuple[DeferredToolkit, ...] = ()
+    search_has_code_mode = False
 
-    def searched_toolkits() -> tuple[DeferredToolkit, ...]:
-        # Tool search is one of the toolkits the assembly below is made of, and its names take part in the steps
-        # across toolkits, yet it searches what that assembly offers, so it reads the assembly when it runs.
-        assert assembly is not None
-        return assembly.deferred_toolkits
-
-    def code_mode_offered(offered: Sequence[_ToolkitEntry] | None = None) -> bool:
-        if offered is None:
-            assert assembly is not None
-            offered = assembly.entries
+    def code_mode_offered(offered: Sequence[_ToolkitEntry]) -> bool:
         return any(
             function.name == function.registered_toolkit == "code_mode"
             for entry in offered
@@ -1416,8 +1409,8 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
                 delegation_depth=delegation_depth,
                 refresh_scheduler=refresh_scheduler,
                 persona=persona,
-                deferred_toolkits=None if sandboxed else searched_toolkits,
-                code_mode_offered=code_mode_offered,
+                deferred_toolkits=None if sandboxed else lambda: searchable_toolkits,
+                code_mode_offered=lambda: search_has_code_mode,
                 calls_as_jobs=toolkit_calls_as_jobs,
                 worker_sandbox=worker_sandbox,
                 delegation_executor=delegation_executor,
@@ -1764,10 +1757,15 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
                 )
             return adapted
 
-        metadata = agent_tools.tools.get(deferred_entry.name)
-        cli_deferred.append(
-            DeferredAgentToolkit(deferred_entry.name, metadata.description if metadata else "", materialize),
-        )
+        name = deferred_entry.name
+        metadata = agent_tools.tools.get(name)
+        declared = metadata.function_names or None if metadata and name not in {"apify", "composio"} else None
+        if metadata is not None and metadata.mcp_server_id is not None:
+            declared = cached_mcp_function_names(metadata, worker_target=agent_runtime.execution.worker_target)
+        if config.is_tool_preset(name):
+            declared = ()
+        names = None if declared is None else frozenset(declared)
+        cli_deferred.append(DeferredAgentToolkit(name, metadata.description if metadata else "", materialize, names))
     prompt_tools = (
         _PromptToolCapabilities()
         if sandboxed
@@ -1825,6 +1823,11 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
         worker_routed_tool_names=worker_routed_tool_names,
         tool_middleware=(hook_middleware,),
     )
+    # Discovery must not own the assembly: it contains both the eager search toolkit and the lazy factories.
+    # The deferred projection cannot include the search toolkit itself, which is always eager.
+    if built_dynamic_tools is not None:
+        searchable_toolkits = assembly.deferred_toolkits
+        search_has_code_mode = code_mode_offered(offered)
     return assembly
 
 

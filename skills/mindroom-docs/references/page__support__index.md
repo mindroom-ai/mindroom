@@ -91,7 +91,15 @@ Ban them from shared rooms (including `#lobby`) in MindRoom Chat.
 Kicking alone still lets them rejoin public rooms.
 On workspaces with personal agents, a removed member can still use an existing session to access their private Mind and spend the workspace's model budget until the owner removes or disables personal agents or resets the instance.
 
+## Export hosted account data
+
+In the hosted dashboard, go to **Settings → Privacy & Data → Export My Data** to download a JSON file of your hosted account records, including subscriptions, instances, payments, and account activity.
+The download does not contain Matrix conversation history; see [Thread Exports](https://docs.mindroom.chat/thread-exports/) to save a conversation thread separately.
+You can export your account data before requesting deletion or while deletion is pending.
+
 ## Account Deletion
+
+[Download your hosted account data](#export-hosted-account-data) before deleting your account if you want to keep a copy.
 
 Request deletion of a hosted account from the platform dashboard under `Settings` -> `Delete Account`, or with `POST /my/gdpr/request-deletion` and the JSON body `{"confirmation": true}`.
 Without that confirmation, the API only returns a warning and schedules nothing.

@@ -694,7 +694,7 @@ def _verify_browser_reset_intent(
     # Deliberate split. A reset POST deletes a live credential before provider
     # authorization, so a leaked requester-scoped link must not let another room
     # member wipe the owner's connection and bind their own provider account into
-    # that scope; only a dashboard login as the token's requester proves the clicker
+    # that scope; only a browser sign-in as the token's requester proves the clicker
     # is that requester. Shared credentials have no single human owner to log in
     # as, so the one-time bearer link is the delegated authority for a configured
     # credential manager and is consumed on POST instead.

@@ -562,6 +562,26 @@ async def test_unknown_toolkit_error_does_not_suggest_unchecked_toolkits(tmp_pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("declared", [frozenset({"other"}), frozenset({"action", "other"}), None])
+async def test_deferred_names_can_veto_but_never_resolve_an_exact_key(
+    tmp_path: Path,
+    declared: frozenset[str] | None,
+) -> None:
+    """An opaque or colliding declaration is only a veto and never runs a deferred factory."""
+
+    def action() -> str:
+        return "ok"
+
+    catalog = await _catalog(tmp_path, [_toolkit("prepared", action)])
+    catalog.add_deferred(agent_tool_calls.DeferredAgentToolkit("lazy", "Deferred", _never_materialized, declared))
+    metadata = catalog.metadata()
+    assert catalog.exact_key("action") == (ToolKey("prepared", "action") if declared == {"other"} else None)
+    assert catalog.exact_key("other") is None
+    assert catalog.exact_key("actio") is None
+    assert catalog.metadata() == metadata
+
+
+@pytest.mark.asyncio
 async def test_lazy_metadata_and_single_materialization(tmp_path: Path) -> None:
     """Discovery stays lazy and concurrent describe builds only once."""
     builds = []

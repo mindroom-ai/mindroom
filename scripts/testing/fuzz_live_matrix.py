@@ -34,7 +34,7 @@ import time
 import tomllib
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from contextlib import closing, suppress
+from contextlib import closing, contextmanager, suppress
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from enum import StrEnum
@@ -53,13 +53,15 @@ import mindroom
 from mindroom.event_journal import turn_rows
 from mindroom.event_journal.identity import agent_of_principal, journal_principal_id, matrix_user_of_principal
 from mindroom.event_journal.schema import SQLITE_DIALECT, render
+from mindroom.matrix.visible_body import strip_matrix_rich_reply_fallback
 from mindroom.matrix_content_keys import STREAM_STATUS_KEY
-from mindroom.prompts import AGENT_IDENTITY_CONTEXT_TEMPLATE
+from mindroom.prompt_message_tags import parse_msg_tags
+from mindroom.prompts import AGENT_IDENTITY_CONTEXT_TEMPLATE, CURRENT_MESSAGE_PROMPT_INTRO
 from mindroom.reply_presentation import _RESTART_INTERRUPTED_RESPONSE_NOTE, INTERRUPTED_RESPONSE_NOTE
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection
+    from collections.abc import Callable, Collection, Iterator
     from io import TextIOWrapper
     from typing import Literal
 
@@ -71,6 +73,7 @@ INSTANCE_REGISTRY = PROJECT_ROOT / "local" / "instances" / "deploy" / "instances
 INSTANCE_ENV_DIR = INSTANCE_REGISTRY.parent / "envs"
 DEFAULT_LIVE_FUZZ_STATE_ROOT = Path.home() / ".mindroom" / "live-fuzz"
 MODEL_ID = "mindroom-live-fuzz"
+FUZZ_ROUTER_MODEL_ID = "mindroom-live-fuzz-router"
 RESTART_MODEL_ID = "mindroom-live-fuzz-replacement"
 RECOVERED_MODEL_ID = "mindroom-live-fuzz-recovered"
 ORIGINAL_RUNTIME_GENERATION_MARKER = "runtime-generation=original"
@@ -84,6 +87,7 @@ LIFECYCLE_COMMAND_TIMEOUT_SECONDS = 180.0
 # API, background, ingestion, and response shutdown windows can total 40s;
 # leave room for resource release while retaining a bounded outer watchdog.
 MINDROOM_SHUTDOWN_TIMEOUT_SECONDS = 60.0
+MINDROOM_CRASH_TIMEOUT_SECONDS = 20.0
 _PROCESS_GROUP_GRACE_SECONDS = 1.0
 _PROCESS_GROUP_KILL_SECONDS = 10.0
 _PROCESS_GROUP_POLL_SECONDS = 0.05
@@ -2163,6 +2167,29 @@ class ModelCallObservation:
     monotonic_ns: int
 
 
+class _ModelRequestLatch:
+    """Hold requests at the stub without treating a past start as an active hold."""
+
+    def __init__(self) -> None:
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self._lock = threading.Lock()
+        self._expires_at = 0.0
+
+    def hold(self, *, timeout: float) -> None:
+        """Withhold the stub response until disarmed or the model latch budget expires."""
+        deadline = time.monotonic() + timeout
+        with self._lock:
+            if not self.started.is_set():
+                self._expires_at = deadline
+                self.started.set()
+        self.release.wait(timeout=deadline - time.monotonic())
+
+    def is_held(self) -> bool:
+        """Do not accept a historical start once the handler may have resumed."""
+        return self.started.is_set() and not self.release.is_set() and time.monotonic() < self._expires_at
+
+
 class _ModelHandler(BaseHTTPRequestHandler):
     """Small deterministic OpenAI-compatible endpoint for live transport tests.
 
@@ -2181,8 +2208,8 @@ class _ModelHandler(BaseHTTPRequestHandler):
     slow_stream_delay = 0.02
     first_token_delay = 0.0
     blocked_request_timeout: float = 180.0
-    blocked_request_started = threading.Event()
-    blocked_request_release = threading.Event()
+    restart_request_latch = _ModelRequestLatch()
+    _batch_request_latch: ClassVar[tuple[str, _ModelRequestLatch] | None] = None
 
     # Class-level observation map guarded by a lock because the stub runs under a
     # ThreadingHTTPServer: concurrent MindRoom requests each land in their own
@@ -2201,8 +2228,22 @@ class _ModelHandler(BaseHTTPRequestHandler):
             cls._full_request_markers = {}
             cls._timed_observations = {}
         cls.call_ids = itertools.count(1)
-        cls.blocked_request_started.clear()
-        cls.blocked_request_release.clear()
+        cls.restart_request_latch = _ModelRequestLatch()
+
+    @classmethod
+    @contextmanager
+    def latch_batch_request(cls, marker: str) -> Iterator[_ModelRequestLatch]:
+        """Arm one fresh latch before the batch is sent, and always release it before recovery."""
+        if cls._batch_request_latch is not None:
+            msg = "a randomized interruption is already armed"
+            raise RuntimeError(msg)
+        latch = _ModelRequestLatch()
+        cls._batch_request_latch = (marker, latch)
+        try:
+            yield latch
+        finally:
+            cls._batch_request_latch = None
+            latch.release.set()
 
     @classmethod
     def _record_observation(
@@ -2288,7 +2329,7 @@ class _ModelHandler(BaseHTTPRequestHandler):
                     "object": "list",
                     "data": [
                         {"id": model_id, "object": "model", "owned_by": "mindroom-fuzz"}
-                        for model_id in (MODEL_ID, RESTART_MODEL_ID, RECOVERED_MODEL_ID)
+                        for model_id in (MODEL_ID, FUZZ_ROUTER_MODEL_ID, RESTART_MODEL_ID, RECOVERED_MODEL_ID)
                     ],
                 },
             )
@@ -2296,7 +2337,7 @@ class _ModelHandler(BaseHTTPRequestHandler):
         self.send_error(HTTPStatus.NOT_FOUND)
 
     @staticmethod
-    def _final_user_markers(payload: Mapping[str, object]) -> frozenset[str]:
+    def _final_user_markers(payload: Mapping[str, object], *, fuzz_body_only: bool = False) -> frozenset[str]:
         """Return the markers on the final user message only.
 
         MindRoom sends conversation history as earlier messages and the current
@@ -2313,30 +2354,44 @@ class _ModelHandler(BaseHTTPRequestHandler):
             if message.get("role") != "user":
                 continue
             content = message.get("content")
-            if isinstance(content, str):
-                return _parse_markers(content)
             if isinstance(content, list):
                 parts = [cast("dict[str, object]", part).get("text", "") for part in content if isinstance(part, dict)]
-                return _parse_markers(" ".join(text for text in parts if isinstance(text, str)))
-            return frozenset()
+                content = " ".join(text for text in parts if isinstance(text, str))
+            if not isinstance(content, str):
+                return frozenset()
+            if fuzz_body_only:
+                # The fresh single-source fuzz prompt is one <msg> under the
+                # current-message intro. Ignore model additions after its one
+                # authored line (and any Matrix rich-reply fallback before it).
+                current = content.removeprefix(CURRENT_MESSAGE_PROMPT_INTRO)
+                if current == content or not current.startswith("<msg "):
+                    return frozenset()
+                sender, _, body = parse_msg_tags(current, default_sender="")[0]
+                if not sender:
+                    return frozenset()
+                content = strip_matrix_rich_reply_fallback(body).partition("\n")[0]
+            return _parse_markers(content)
         return frozenset()
 
     def do_POST(self) -> None:
         if self.path.rstrip("/") != "/v1/chat/completions":
             self.send_error(HTTPStatus.NOT_FOUND)
             return
+        # A handler that began under an old arm cannot signal a later latch.
+        latch = self._batch_request_latch
         content_length = int(self.headers.get("Content-Length", "0"))
         payload = json.loads(self.rfile.read(content_length))
         call_id = next(self.call_ids)
-        self._record_observation(
-            call_id,
-            self._final_user_markers(payload),
-            full_request_markers=_parse_markers(json.dumps(payload)),
-        )
+        markers = self._final_user_markers(payload)
+        serialized = json.dumps(payload)
+        self._record_observation(call_id, markers, full_request_markers=_parse_markers(serialized))
         model_id = payload.get("model")
-        if model_id == RESTART_MODEL_ID and FRESH_RESTART_REQUEST in json.dumps(payload):
-            self.blocked_request_started.set()
-            self.blocked_request_release.wait(timeout=self.blocked_request_timeout)
+        if latch is not None and model_id == MODEL_ID:
+            marker, request_latch = latch
+            if marker in self._final_user_markers(payload, fuzz_body_only=True):
+                request_latch.hold(timeout=self.blocked_request_timeout)
+        if model_id == RESTART_MODEL_ID and FRESH_RESTART_REQUEST in serialized:
+            self.restart_request_latch.hold(timeout=self.blocked_request_timeout)
         generation_marker = {
             RESTART_MODEL_ID: REPLACEMENT_RUNTIME_GENERATION_MARKER,
             RECOVERED_MODEL_ID: RECOVERED_RUNTIME_GENERATION_MARKER,
@@ -2479,15 +2534,15 @@ def _run_command(
     return stdout
 
 
-def _hard_kill_mindroom_process(process: subprocess.Popen[str]) -> None:
+def _hard_kill_mindroom_process(process: subprocess.Popen[str], *, timeout: float = 10) -> None:
     """Require proof that SIGKILL reached the managed process group."""
     try:
         os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError as exc:
-        return_code = process.wait(timeout=10)
+        return_code = process.wait(timeout=timeout)
         msg = f"MindRoom exited before managed SIGKILL delivery with status {return_code}"
         raise RuntimeError(msg) from exc
-    return_code = process.wait(timeout=10)
+    return_code = process.wait(timeout=timeout)
     if return_code != -int(signal.SIGKILL):
         msg = f"MindRoom hard kill exited with status {return_code}"
         raise RuntimeError(msg)
@@ -2809,7 +2864,7 @@ class MissingReplyStage(StrEnum):
     NOT_ADMITTED = "not_admitted"
     ADMITTED_NEVER_DISPATCHED = "admitted_never_dispatched"
     DISPATCHED_NEVER_SENT = "dispatched_never_sent"
-    SENT_BUT_UNOBSERVED = "sent_but_unobserved"
+    MATRIX_ACKNOWLEDGED = "matrix_acknowledged"
     SETTLED_WITHOUT_REPLY = "settled_without_reply"
 
 
@@ -2854,11 +2909,8 @@ def classify_missing_reply(
 ) -> tuple[MissingReplyStage, str]:
     """Say where a source event stopped, from its own durable records.
 
-    The four durable positions are distinct failures with distinct owners: the
-    transport never delivered the event, the lane never picked it up, the turn
-    ran but never reached Matrix, or Matrix accepted a reply the harness never
-    saw. Reporting the position is the difference between a bug report and a
-    re-investigation.
+    An outbox ACK says which delivery Matrix accepted, not whether an exact
+    reply was ever visible to the observer. Report visibility separately.
     """
     if not journal_rows:
         return (
@@ -2892,8 +2944,8 @@ def classify_missing_reply(
             f"a response was staged but never acknowledged by Matrix: {deliveries}; journal {states}",
         )
     return (
-        MissingReplyStage.SENT_BUT_UNOBSERVED,
-        f"Matrix acknowledged the reply, so the harness never observed a delivered event: {deliveries}; journal {states}",
+        MissingReplyStage.MATRIX_ACKNOWLEDGED,
+        f"Matrix acknowledged delivery: {deliveries}; journal {states}",
     )
 
 
@@ -3236,6 +3288,11 @@ class ManagedTuwunelStack:
         a SIGKILL indistinguishable from a clean restart, so the run continued
         and reported PASS on a stack that had just been shot in the head.
         """
+        self._stop_for_restart()
+        self._start_mindroom()
+
+    def _stop_for_restart(self) -> None:
+        """Require a clean SIGINT exit before allowing a replacement process."""
         if not self.stop_mindroom():
             msg = (
                 "MindRoom did not shut down cleanly before its restart: it either ignored SIGINT until the "
@@ -3243,23 +3300,10 @@ class ManagedTuwunelStack:
                 f"shutdown ({ORDERLY_SHUTDOWN_MARKER!r})"
             )
             raise AssertionError(msg)
-        self._start_mindroom()
 
     def wait_for_blocked_restart_request(self, *, timeout: float) -> bool:
         """Wait until the pre-restart generation has an exact fresh request in flight."""
-        return _ModelHandler.blocked_request_started.wait(timeout=timeout)
-
-    def crash_mindroom(self, *, timeout: float = 20) -> None:
-        """Kill MindRoom outright and boot a replacement over the same state.
-
-        No signal the runtime can answer, so no drain, no orderly shutdown, and
-        no chance to finish the turn that was running. Everything the journal
-        had committed and not settled is now owed to durable recovery, which is
-        the guarantee this whole subsystem exists to make and the one a
-        graceful restart never puts under any pressure.
-        """
-        self._hard_kill(timeout=timeout)
-        self._start_mindroom()
+        return _ModelHandler.restart_request_latch.started.wait(timeout=timeout)
 
     def _hard_kill(self, *, timeout: float) -> None:
         """Stop the managed child the way a crash would, with nothing drained."""
@@ -3270,8 +3314,7 @@ class ManagedTuwunelStack:
         if process.poll() is not None:
             msg = "MindRoom exited before the hard-restart boundary"
             raise RuntimeError(msg)
-        os.killpg(process.pid, signal.SIGKILL)
-        process.wait(timeout=timeout)
+        _hard_kill_mindroom_process(process, timeout=timeout)
         self._mindroom_process = None
 
     def restart_mindroom_for_recovery(self, *, timeout: float) -> None:
@@ -3279,7 +3322,7 @@ class ManagedTuwunelStack:
         deadline = time.monotonic() + timeout
         self._hard_kill(timeout=timeout)
         self._set_model_id(RECOVERED_MODEL_ID)
-        _ModelHandler.blocked_request_release.set()
+        _ModelHandler.restart_request_latch.release.set()
         self._start_mindroom(timeout=max(0, deadline - time.monotonic()))
 
     def log_count(self, *markers: str) -> int:
@@ -3516,29 +3559,17 @@ class ManagedTuwunelStack:
         """Wait for the exact fresh event's committed checkpoint before hard restart."""
         return _wait_until(lambda: self._restart_event_checkpointed(room_id, event_id), timeout=timeout)
 
-    def restart_journal_event_state(self, event_id: str) -> str | None:
-        """Return the durable state of one agent message without creating storage.
-
-        Settled or pending, which is the whole of what the journal records.
-        An event whose turn is still running is simply pending: there is no
-        separate `deferred` state, since a process that dies mid-turn must
-        leave the event eligible for retry either way.
-        """
-        database_path = self.storage_path / "tracking" / "event_journal.db"
-        if not database_path.exists():
-            return None
-        with closing(sqlite3.connect(database_path)) as database:
-            row = database.execute(
-                """
-                SELECT state
-                FROM journal_events
-                WHERE principal_id = ? AND event_id = ? AND kind = 'message'
-                """,
-                (journal_principal_id(AGENT_NAME, self.agent_id), event_id),
-            ).fetchone()
-        if row is None:
-            return None
-        return str(row[0])
+    def restart_journal_event_state(self, event_id: str, *, room_id: str | None = None) -> str | None:
+        """Read one responder message's durable state (pending or settled)."""
+        rows = self._journal_query(
+            """
+            SELECT state FROM journal_events
+            WHERE principal_id = ? AND event_id = ? AND kind = 'message'
+              AND (? IS NULL OR room_id = ?)
+            """,
+            (journal_principal_id(AGENT_NAME, self.agent_id), event_id, room_id, room_id),
+        )
+        return str(rows[0][0]) if rows else None
 
     def _journal_query(self, query: str, parameters: tuple[object, ...]) -> list[tuple[object, ...]]:
         """Read the durable journal without creating it when it is absent."""
@@ -3606,20 +3637,6 @@ class ManagedTuwunelStack:
             head_event_id=str(head[0][0]) if head else None,
             head_receipt_order=int(cast("int", head[0][1])) if head else None,
         )
-
-    def pending_journal_event_count(self) -> int:
-        """Count the events the journal owns and has not finished."""
-        return sum(depth for _room_id, depth in self.pending_lane_report().depths)
-
-    def wait_for_pending_journal_work(self, *, timeout: float) -> bool:
-        """Wait until the journal holds committed work that is not settled yet.
-
-        This is the precondition for a restart that means something. An event
-        that is durably admitted and still pending is exactly the state the
-        journal exists to survive, so a crash taken here tests recovery; a
-        crash taken with an empty journal tests only that MindRoom can boot.
-        """
-        return _wait_until(lambda: self.pending_journal_event_count() > 0, timeout=timeout)
 
     def diagnose_missing_replies(self, missing: Mapping[str, str]) -> str:
         """Explain, per missing reply, how far its source event actually got."""
@@ -3730,7 +3747,7 @@ class ManagedTuwunelStack:
         before_destructive_cleanup: Callable[[], None] | None = None,
     ) -> None:
         """Attempt every teardown stage and report all cleanup failures."""
-        _ModelHandler.blocked_request_release.set()
+        _ModelHandler.restart_request_latch.release.set()
         errors: list[tuple[str, BaseException]] = []
 
         _attempt_cleanup(errors, "stop MindRoom", self._stop_mindroom)
@@ -3845,7 +3862,8 @@ class ManagedTuwunelStack:
                 },
                 "router": {
                     "provider": "openai",
-                    "id": MODEL_ID,
+                    # A routing prompt may quote the same source as the responder's current turn.
+                    "id": FUZZ_ROUTER_MODEL_ID if self.profile == "fuzz" else MODEL_ID,
                     "extra_kwargs": {"base_url": f"http://127.0.0.1:{model_port}/v1"},
                 },
             },
@@ -5001,6 +5019,8 @@ class ExactReplyOracle:
         self.observed_sources: set[str] = set()
         self.chains: dict[tuple[int, int], list[str]] = defaultdict(list)
         self.response_ids: dict[str, set[str]] = defaultdict(set)
+        # Diagnostic only: (reply, redaction, sender) for exact replies observed and later removed.
+        self.removed_replies: dict[str, list[tuple[str, str, str | None]]] = defaultdict(list)
         self.response_event_by_ref: dict[str, str] = {}
         # Newest visible body per agent reply (keyed by the reply event id),
         # folding in `m.replace` edits so settlement can tell a still-streaming
@@ -5229,13 +5249,37 @@ class ExactReplyOracle:
         msg = f"timed out waiting for exact agent replies: {missing}"
         raise AssertionError(msg)
 
-    def outstanding(self) -> dict[str, str]:
-        """Return the expected sources that still owe exactly one reply."""
+    def outstanding(self, *, require_terminal: bool = False) -> dict[str, str]:
+        """Return sources still owing one direct reply, requiring completion at fuzz batch boundaries."""
         return {
             event_id: logical_ref
             for event_id, logical_ref in self.expected_sources.items()
-            if len(self.response_ids[event_id]) != 1
+            if len(replies := self.response_ids[event_id]) != 1
+            or (require_terminal and not self._direct_reply_terminal(event_id, next(iter(replies))))
         }
+
+    def _direct_reply_terminal(self, source_event_id: str, reply_event_id: str) -> bool:
+        latest = self.latest_reply_bodies.get(reply_event_id)
+        if latest is None:
+            return False
+        order, body = latest
+        # Inspect status on the same winning event as the body, not the original
+        # or an older edit. The last streamed chunk can already be the full text.
+        content = self.canonical_events[order[2]]["content"]
+        payload = content["m.new_content"] if order[0] else content
+        if body.endswith((INTERRUPTED_RESPONSE_NOTE, _RESTART_INTERRUPTED_RESPONSE_NOTE)):
+            if payload.get(STREAM_STATUS_KEY) != "error":
+                return False
+            self.refresh_ledger_attributions()
+            proof = self.supersession_proofs.get(source_event_id)
+            return reply_event_id in self.dropped_regenerations or (
+                proof is not None and proof.interrupted_response_event_id == reply_event_id
+            )
+        return _response_payload_completed(payload) and self._reply_body_complete(
+            reply_event_id,
+            body,
+            source_event_id=source_event_id,
+        )
 
     async def wait_until_exact(
         self,
@@ -5261,12 +5305,13 @@ class ExactReplyOracle:
             started = time.monotonic()
             await self.wait_until_settled(deadline_seconds=deadline_seconds, settle_seconds=settle_seconds)
             return time.monotonic() - started
-        return await self._wait_with_budget(budget, on_slow=on_slow, liveness=liveness)
+        return await self.wait_with_budget(budget, on_slow=on_slow, liveness=liveness)
 
-    async def _wait_with_budget(
+    async def wait_with_budget(
         self,
         budget: WaitBudget,
         *,
+        require_terminal: bool = False,
         on_slow: Callable[[SlowWaitNotice], None] | None = None,
         liveness: Callable[[], None] | None = None,
     ) -> float:
@@ -5275,6 +5320,8 @@ class ExactReplyOracle:
         window_started = started
         deadline = started + budget.seconds
         self._last_progress_at = started
+        last_terminal_at = started
+        previous = self.outstanding(require_terminal=True) if require_terminal else {}
         extensions = 0
         complete_since: float | None = None
         while True:
@@ -5282,12 +5329,16 @@ class ExactReplyOracle:
             self._assert_no_wrong_replies()
             if liveness is not None:
                 liveness()
+            outstanding = self.outstanding(require_terminal=require_terminal)
             now = time.monotonic()
-            outstanding = self.outstanding()
+            # An initial ACK or another partial edit is not a completed turn.
+            last_terminal_at = now if require_terminal and previous.keys() - outstanding.keys() else last_terminal_at
+            previous = outstanding
             if not outstanding:
                 # Every expected reply is in, so the only open question is
                 # whether a duplicate follows it. That window closes on quiet.
-                if now - self._last_response_at >= budget.settle_seconds:
+                activity_at = self._last_response_activity_at if require_terminal else self._last_response_at
+                if now - activity_at >= budget.settle_seconds:
                     return now - started
                 complete_since = now if complete_since is None else complete_since
                 if now - complete_since < budget.stall_seconds:
@@ -5298,7 +5349,8 @@ class ExactReplyOracle:
                 )
                 raise AssertionError(msg)
             complete_since = None
-            silent_seconds = now - self._last_progress_at
+            progress_at = last_terminal_at if require_terminal else self._last_progress_at
+            silent_seconds = now - progress_at
             if silent_seconds >= budget.stall_seconds:
                 raise ExactReplyTimeoutError(
                     outstanding,
@@ -5312,7 +5364,7 @@ class ExactReplyOracle:
             # An extension is only defensible while the lane is still draining.
             # A window that produced no reply at all is a wedge whatever the
             # arithmetic says, so it must never buy itself more time.
-            drained_this_window = self._last_progress_at > window_started
+            drained_this_window = progress_at > window_started
             if drained_this_window and extensions < _MAX_BUDGET_EXTENSIONS:
                 extensions += 1
                 window_started = now
@@ -5414,7 +5466,7 @@ class ExactReplyOracle:
         if event_id in self.expected_sources:
             self.observed_sources.add(event_id)
         if event.get("type") == "m.room.redaction":
-            self._ingest_reply_redaction(event)
+            self._ingest_reply_redaction(event_id, event)
             return
         if event.get("sender") != self.agent_id or event.get("type") != "m.room.message":
             return
@@ -5424,7 +5476,7 @@ class ExactReplyOracle:
             for replacement in _bundled_replacement_events(event):
                 self._ingest_event(replacement)
 
-    def _ingest_reply_redaction(self, redaction: Mapping[str, Any]) -> None:
+    def _ingest_reply_redaction(self, event_id: str, redaction: Mapping[str, Any]) -> None:
         """Drop an agent reply its redaction removed, as `/messages` shows it.
 
         `/sync` delivers the redaction on its own and never resends the reply,
@@ -5438,8 +5490,11 @@ class ExactReplyOracle:
             target = content.get("redacts")
         if not isinstance(target, str) or self.latest_reply_bodies.pop(target, None) is None:
             return
-        for reply_event_ids in self.response_ids.values():
-            reply_event_ids.discard(target)
+        sender = redaction.get("sender")
+        for source, reply_event_ids in self.response_ids.items():
+            if target in reply_event_ids:
+                reply_event_ids.remove(target)
+                self.removed_replies[source].append((target, event_id, sender if isinstance(sender, str) else None))
         reply = self.canonical_events[target]
         unsigned = reply.get("unsigned")
         self.canonical_events[target] = {
@@ -5447,6 +5502,22 @@ class ExactReplyOracle:
             "content": {},
             "unsigned": {**(unsigned if isinstance(unsigned, dict) else {}), "redacted_because": dict(redaction)},
         }
+
+    def describe_missing_reply_visibility(self, missing: Mapping[str, str]) -> str:
+        """Explain exact observer membership independently of durable ACKs."""
+        lines = []
+        for source, ref in sorted(missing.items()):
+            removed = ", ".join(
+                f"{reply} by {redaction}" + (f" ({sender})" if sender else "")
+                for reply, redaction, sender in self.removed_replies.get(source, ())
+            )
+            present = self.response_ids.get(source)
+            if present:
+                detail = f"observed but incomplete: {', '.join(sorted(present))}"
+            else:
+                detail = f"observed then removed: {removed}" if removed else "observer saw no exact reply"
+            lines.append(f"  {ref} ({source}): {detail}")
+        return "\n".join(lines)
 
     def _ingest_agent_message(self, event_id: str, content: Mapping[str, Any]) -> None:
         """Fold one agent `m.room.message` into reply bodies and thread attributions."""
@@ -7187,7 +7258,6 @@ class LiveFuzzRunner:
         # begins with current-generation startup maintenance still owed.
         self._startup_maintenance_pending = True
         self.crash_count = 0
-        self.interruptions_with_work_outstanding = 0
         self.executed_batches = 0
         self.slow_wait_extensions = 0
 
@@ -8367,10 +8437,10 @@ class LiveFuzzRunner:
         """Run one contiguous scenario segment against already-created roots."""
         for relative_batch_index, batch in enumerate(batches):
             batch_index = batch_index_offset + relative_batch_index
-            work = tuple(operation for operation in batch if operation.kind not in _INTERRUPTION_KINDS)
-            await self._apply_batch_in_completion_order(work, on_complete=self._record_batch_results)
-            if len(work) != len(batch):
-                self._interrupt_outstanding_work(batch[-1].kind, batch_index)
+            if batch[-1].kind in _INTERRUPTION_KINDS:
+                await self._run_interrupted_batch(batch, batch_index)
+            else:
+                await self._apply_batch_in_completion_order(batch, on_complete=self._record_batch_results)
             try:
                 await self._await_replies()
             except AssertionError as exc:
@@ -8378,14 +8448,13 @@ class LiveFuzzRunner:
                 raise AssertionError(msg) from exc
             self.executed_batches += 1
 
-        self._require_interruptions_landed_mid_turn()
         return {
             "batches": self.executed_batches,
             "canonical_agent_replies": len(self.oracle.expected_sources),
             "operations": self.operation_count,
             "restarts": self.restart_count,
             "crashes": self.crash_count,
-            "interruptions_with_work_outstanding": self.interruptions_with_work_outstanding,
+            "interruptions_with_work_outstanding": self.restart_count + self.crash_count,
             "roots": self.scenario.thread_count,
             "measured_turn_seconds": round(self.latency.per_turn_seconds, 3),
             "slow_wait_extensions": self.slow_wait_extensions,
@@ -8765,48 +8834,46 @@ class LiveFuzzRunner:
             consumed.append((order, evidence))
         return consumed
 
-    def _interrupt_outstanding_work(self, kind: LiveOperationKind, batch_index: int) -> None:
-        """Take the process down while the journal still owes the batch a turn.
+    async def _run_interrupted_batch(self, batch: tuple[LiveOperation, ...], batch_index: int) -> None:
+        """Send concurrently, but interrupt only with an exact durably pending turn held in the stub."""
+        work, kind = batch[:-1], batch[-1].kind
+        source = next(operation for operation in work if _owes_reply(operation))
+        ref = source.event_ref
+        with _ModelHandler.latch_batch_request(_source_marker(ref, ORIGINAL_REVISION)) as latch:
+            await self._apply_batch_in_completion_order(work, on_complete=self._record_batch_results)
+            latch.started.wait(timeout=self.reply_timeout)
+            room_id = self._room_for_thread(source.thread)
+            state = self.stack.restart_journal_event_state(self.event_ids[ref], room_id=room_id)
+            if state != "pending" or not latch.is_held():
+                msg = (
+                    f"{kind.value} at live batch {batch_index}: {ref} was not pending with a held responder request "
+                    f"({state=})"
+                )
+                raise AssertionError(msg)
+            if kind is LiveOperationKind.CRASH_MINDROOM:
+                self.stack._hard_kill(timeout=MINDROOM_CRASH_TIMEOUT_SECONDS)
+            else:
+                self.stack._stop_for_restart()
+            # SIGINT can cancel the active request into durable recovery. Neither
+            # stop may rely on the model returning before the old process exits.
+            if not latch.is_held():
+                msg = (
+                    f"{kind.value} at live batch {batch_index}: {ref} responder request did not stay held through exit"
+                )
+                raise AssertionError(msg)
 
-        The batch's writes have left the harness, so the only question is
-        whether MindRoom has committed them yet. Waiting for a pending journal
-        row before pulling the process out answers it: what dies is a runtime
-        holding durable, unfinished obligations, which is the single case the
-        journal was built for and the case the harness never used to reach.
-        """
-        interrupted = self.stack.wait_for_pending_journal_work(timeout=self.reply_timeout)
+        print(
+            f"{kind.value} at live batch {batch_index}: held pending responder request for {ref}",
+            file=sys.stderr,
+            flush=True,
+        )
+        self.stack.start_mindroom()
         if kind is LiveOperationKind.CRASH_MINDROOM:
-            self.stack.crash_mindroom()
             self.crash_count += 1
         else:
-            self.stack.restart_mindroom()
             self.restart_count += 1
         self._startup_maintenance_pending = True
         self._record_lifecycle(kind)
-        self.interruptions_with_work_outstanding += int(interrupted)
-        if not interrupted:
-            print(
-                f"{kind.value} at live batch {batch_index} found no pending journal work within "
-                f"{self.reply_timeout:.0f}s and interrupted an idle runtime",
-                file=sys.stderr,
-                flush=True,
-            )
-
-    def _require_interruptions_landed_mid_turn(self) -> None:
-        """Fail a run whose restarts and crashes never actually interrupted anything.
-
-        Reporting `restarts: 18` while every one of them hit an idle process is
-        the failure this whole apparatus exists to stop: a number that reads
-        like crash coverage and is not.
-        """
-        interruptions = self.restart_count + self.crash_count
-        if interruptions and self.interruptions_with_work_outstanding != interruptions:
-            missed = interruptions - self.interruptions_with_work_outstanding
-            msg = (
-                f"{missed} of {interruptions} restarts and crashes found no committed unfinished journal work to "
-                "interrupt, so the run did not exercise the recovery it reports as covered"
-            )
-            raise AssertionError(msg)
 
     def _short_stream_parallel_start(self) -> int:
         """Return the first batch belonging to the parallel short-stream phase."""
@@ -8869,20 +8936,26 @@ class LiveFuzzRunner:
         reply, because "one of forty-five is missing" is a count and the next
         reader needs a cause.
         """
+        # The first fuzz batch can redact a root, so setup owes terminal replies too.
+        require_terminal = self.scenario.profile == "fuzz"
         budget = WaitBudget(
-            turns=len(self.oracle.outstanding()),
+            turns=len(self.oracle.outstanding(require_terminal=require_terminal)),
             per_turn_seconds=self.latency.per_turn_seconds,
             settle_seconds=self.settle_seconds,
             floor_seconds=self.reply_timeout,
         )
         try:
-            elapsed = await self.oracle.wait_until_exact(
+            elapsed = await self.oracle.wait_with_budget(
                 budget,
+                require_terminal=require_terminal,
                 on_slow=self._report_slow_wait,
                 liveness=self.stack.require_runtime_alive,
             )
         except ExactReplyTimeoutError as exc:
-            msg = f"{exc}\n{self.stack.diagnose_missing_replies(exc.missing)}"
+            msg = (
+                f"{exc}\n{self.stack.diagnose_missing_replies(exc.missing)}"
+                f"\n{self.oracle.describe_missing_reply_visibility(exc.missing)}"
+            )
             raise AssertionError(msg) from exc
         self.latency.observe(turns=budget.turns, elapsed_seconds=elapsed - self.settle_seconds)
 

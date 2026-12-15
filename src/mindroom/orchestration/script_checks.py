@@ -12,7 +12,8 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_agent_reply_in_room
-from mindroom.background_tasks import run_coroutine_until_complete
+from mindroom.background_tasks import run_blocking_until_complete
+from mindroom.cancellation import current_task_is_process_shutdown, request_task_cancel
 from mindroom.logging_config import get_logger
 from mindroom.reactive_triggers.models import ReactiveTriggerRecord, ScriptCheckCheckpoint, ScriptCheckSourceSpec
 from mindroom.reactive_triggers.monty_check import (
@@ -90,21 +91,11 @@ def _is_clean_exit(final: ScriptRunRecord | None) -> bool:
     )
 
 
-async def _wait_for_launch_task(launch_task: asyncio.Task[ScriptRunRecord]) -> None:
-    try:
-        await asyncio.shield(launch_task)
-    except asyncio.CancelledError:
-        current = asyncio.current_task()
-        if (current is not None and current.cancelling() > 0) or not launch_task.cancelled():
-            raise
-    except Exception:
-        logger.debug("script_check launch failed during cleanup", exc_info=True)
-
-
 def _consume_detached_launch_exception(task: asyncio.Task[ScriptRunRecord]) -> None:
     if not task.cancelled() and (exc := task.exception()) is not None:
         run_id = task.get_name().removeprefix("script_check_launch_")
-        logger.warning("script_check detached launch failed", run_id=run_id, exc_info=exc)
+        log = logger.debug if isinstance(exc, (ScriptRunManagerError, ScriptRunStoreError)) else logger.warning
+        log("script_check detached launch failed", run_id=run_id, exc_info=exc)
 
 
 async def _retire_and_prune(
@@ -114,13 +105,9 @@ async def _retire_and_prune(
     reason: str | None,
     launch_task: asyncio.Task[ScriptRunRecord] | None = None,
 ) -> None:
-    launch_consumed = False
-
     async def _run() -> None:
-        nonlocal launch_consumed
         if launch_task is not None:
-            await _wait_for_launch_task(launch_task)
-            launch_consumed = True
+            await asyncio.wait({launch_task})
         try:
             if reason is not None:
                 with contextlib.suppress(ScriptRunNotFoundError):
@@ -143,13 +130,6 @@ async def _retire_and_prune(
         if launch_task is not None:
             launch_task.cancel()
         raise
-    finally:
-        # A cancelled cleanup wait can leave the shielded launch running.
-        if launch_task is not None and not launch_consumed:
-            if launch_task.done():
-                _consume_detached_launch_exception(launch_task)
-            else:
-                launch_task.add_done_callback(_consume_detached_launch_exception)
 
 
 def _failed_tick(
@@ -266,6 +246,14 @@ class _ScriptCheckRunner:
         reason: str,
         launch_task: asyncio.Task[ScriptRunRecord] | None = None,
     ) -> None:
+        # The launch can outlive the tick, even if its retirement task never starts.
+        if launch_task is not None:
+            launch_task.add_done_callback(_consume_detached_launch_exception)
+        if current_task_is_process_shutdown():
+            # Interrupt the launch request, but leave process and broker cleanup to ScriptRuntimeLifecycle.
+            if launch_task is not None:
+                request_task_cancel(launch_task, process_shutdown=True)
+            return
         with contextlib.suppress(ScriptRunNotFoundError, ScriptRunStoreError):
             await asyncio.to_thread(manager.request_revocation, run_id, reason=reason)
         with contextlib.suppress(Exception):
@@ -274,15 +262,15 @@ class _ScriptCheckRunner:
             launch_task.cancel()
         self._schedule_cleanup(manager, run_id, reason=reason, launch_task=launch_task)
 
-    async def stop(self) -> None:
-        """Drain tracked launch and worker-retirement cleanup tasks with a bounded shutdown timeout."""
-        if not (tasks := list(self._cleanup_tasks)):
+    async def stop(self, *, drain_cleanup: bool = True) -> None:
+        """Drain cleanup, or cancel it so process shutdown can reconcile the script runs itself."""
+        if not (tasks := set(self._cleanup_tasks)):
             return
-        _, pending = await asyncio.wait(tasks, timeout=_STOP_DRAIN_TIMEOUT_SECONDS)
-        for task in pending:
+        if drain_cleanup:
+            _, tasks = await asyncio.wait(tasks, timeout=_STOP_DRAIN_TIMEOUT_SECONDS)
+        for task in tasks:
             task.cancel()
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     @staticmethod
     def _parse_identity(
@@ -402,7 +390,7 @@ class _ScriptCheckRunner:
         if hashlib.sha256(slot.source.encode("utf-8")).hexdigest() != run.source_digest:
             return _failed_tick("script_error", "script_check source digest mismatch.", run_id=run_id)
         try:
-            await run_coroutine_until_complete(asyncio.to_thread(manager.store.create_run, run))
+            await run_blocking_until_complete(manager.store.create_run, run)
             try:
                 output = await run_monty_script_check(run, slot.source, slot.initial_state, self.broker)
             except MontyScriptCheckUnavailableError as exc:

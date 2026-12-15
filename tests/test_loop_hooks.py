@@ -189,7 +189,8 @@ def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path) -> N
     assert agent.tool_middleware[1:] == leader.tool_middleware == (_middleware,)
     for hooks in (agent, leader):
         assert hooks.on_run_start is carry_live_compaction_request
-        assert _stages(hooks.after_turn) == ["native_compaction_after_turn_hook"]
+        assert hooks.optional_input is not None
+        assert _stages(hooks.after_turn) == ["unread_tool_result_hooks", "native_compaction_after_turn_hook"]
         assert _stages(hooks.after_tool_batch) == ["queued_notice_after_tool_batch", "job_notice_hook"]
         assert _stages(hooks.on_resume_entry) == ["queued_notice_on_resume_entry"]
         assert hooks.on_loop_end is settle_compaction_at_loop_end

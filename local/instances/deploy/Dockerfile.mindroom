@@ -14,29 +14,28 @@ RUN node node_modules/playwright/cli.js install chromium --no-shell \
 COPY src/mindroom/worker_computer/browser_guard.cjs ./browser_guard.cjs
 COPY src/mindroom/worker_computer/browser_mcp_config.json ./browser_mcp_config.json
 
-# Builder stage with uv for dependencies
-FROM mirror.gcr.io/library/python:3.13-slim AS builder
-# Copy uv from the uv image
+# Shared Python and project metadata for building dependencies and the editable app.
+FROM mirror.gcr.io/library/python:3.13-slim AS python-build
 COPY --from=uv /uv /uvx /bin/
-# Copy bun for explicit frontend builds in the builder stage
-COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
-COPY --from=bun /usr/local/bin/bunx /usr/local/bin/bunx
-
 WORKDIR /app
+COPY pyproject.toml uv.lock README.md /app/
 
+FROM python-build AS dependencies
 # Compile bytecode at install time so pod boots skip the first-import .pyc
 # compilation of the whole dependency tree (several seconds on small pods).
 ENV UV_COMPILE_BYTECODE=1
-
-# Copy project files
-COPY pyproject.toml uv.lock README.md hatch_build.py /app/
 
 # Keep the sentence_transformers extra runtime-only so the full image doesn't
 # pull torch and CUDA wheels into the smoke-stack build.
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-install-project --no-dev --all-extras --no-extra sentence_transformers
 
+FROM python-build AS builder
+COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
+COPY --from=bun /usr/local/bin/bunx /usr/local/bin/bunx
+
 # Copy source code
+COPY hatch_build.py /app/
 COPY src /app/src
 COPY avatars /app/avatars
 COPY skills /app/skills
@@ -51,10 +50,14 @@ ENV PUPPETEER_SKIP_DOWNLOAD=true
 # Set pretend version for setuptools-scm (no .git in container)
 ARG VERSION=0.0.0
 ENV SETUPTOOLS_SCM_PRETEND_VERSION=${VERSION}
-# mindroom itself installs editable (its modules import from /app/src), so
-# UV_COMPILE_BYTECODE only covers site-packages; compile the src tree too.
-RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --locked --no-dev --all-extras --no-extra sentence_transformers --reinstall-package mindroom \
+# Use the runtime venv's interpreter for the console-script shebang, but install
+# only the editable project to a separate prefix so source changes don't recopy dependencies.
+# Force the editable rebuild: the Hatch hook writes frontend/dist as a side effect.
+RUN --mount=type=bind,from=dependencies,source=/app/.venv,target=/app/.venv \
+    --mount=type=cache,target=/root/.cache/uv \
+    --mount=type=cache,target=/root/.bun/install/cache \
+    uv pip install --project /app --python /app/.venv/bin/python --prefix /project-install --no-deps --editable . \
+      --reinstall-package mindroom \
     && /app/.venv/bin/python -m compileall -q /app/src \
     && rm -rf frontend/node_modules
 
@@ -86,8 +89,10 @@ COPY --from=browser-mcp /opt/mindroom-browser-mcp /opt/mindroom-browser-mcp
 # Create non-root user before copying files
 RUN useradd -u 1000 -U -m mindroom
 
-# Copy the app with venv from builder (owned by mindroom)
+# Keep the large, locked dependency layer independent of the editable app and its assets.
+COPY --link --from=dependencies --chown=1000:1000 /app/.venv /app/.venv
 COPY --from=builder --chown=1000:1000 /app /app
+COPY --from=builder --chown=1000:1000 /project-install /app/.venv
 
 # Copy additional files needed by MindRoom
 COPY --chown=1000:1000 config.yaml /app/

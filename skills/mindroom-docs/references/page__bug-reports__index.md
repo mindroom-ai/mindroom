@@ -52,8 +52,10 @@ Unencrypted-room reports, opted-in encrypted-room reports, and local **Download 
 The report carries the IDs the backend uses, so one command on the MindRoom host gathers the agent runs, tool calls, model requests, deliveries, and log lines for that conversation:
 
 ```bash
-mindroom debug-report mindroom-bug-report-<time>.json --output backend-report.json
+mindroom debug-report mindroom-bug-report-2026-10-03T12-00-00-000Z.json --output backend-report.json
 ```
+
+Replace the input filename with the path to your downloaded report, quoting it if it contains spaces.
 
 Enable `debug.log_llm_requests` in advance if you also want full model requests and successful tool calls in it.
 See [`mindroom debug-report`](https://docs.mindroom.chat/cli/#debug-report) for every option and data source.

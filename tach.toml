@@ -472,6 +472,7 @@ expose = [
     "CliCallConflictError",
     "CliCatalogReloadedError",
     "CliOperationError",
+    "CliShuttingDownError",
     "MAX_CLI_GRANT_LIFETIME_NS",
     "RELOAD_STOPPED",
     "TurnToolBridge",
@@ -482,6 +483,7 @@ expose = [
 [[modules]]
 path = "mindroom.agent_cli.turn"
 depends_on = [
+    "mindroom.config.tool_aliases",
     "mindroom.tool_system.runtime_context",
     "mindroom.agent_cli.approval",
     "mindroom.agent_cli.delegation",
@@ -1172,6 +1174,7 @@ visibility = [
 [[modules]]
 path = "mindroom.agents"
 depends_on = [
+    "mindroom.mcp.registry",
     "mindroom.goal_mode",
     "mindroom.tool_system.owner_tools",
     "mindroom.ai_policy",
@@ -1673,7 +1676,7 @@ depends_on = ["mindroom.providers.extra_kwargs", "mindroom.providers.wire_option
 
 [[modules]]
 path = "mindroom.providers.openai.openrouter_cache"
-depends_on = ["mindroom.providers.cache_ladder", "mindroom.providers.names"]
+depends_on = ["mindroom.providers.cache_ladder", "mindroom.providers.names", "mindroom.providers.wire_options"]
 
 [[modules]]
 path = "mindroom.providers.identity"
@@ -1848,6 +1851,7 @@ depends_on = [
     "mindroom.history.context_gauge",
     "mindroom.history.message_content",
     "mindroom.history.mid_turn_compaction",
+    "mindroom.history.unread_tool_results",
     "mindroom.history.native_compaction_hook",
     "mindroom.history.run_checkpoint",
     "mindroom.history.types",
@@ -3554,6 +3558,7 @@ visibility = [
     "mindroom.api.script_gateway",
     "mindroom.api.tailnet_ssh_gateway",
     "mindroom._headless_gateway",
+    "mindroom.orchestrator",
 ]
 
 [[modules]]
@@ -4572,6 +4577,7 @@ expose = [
 [[modules]]
 path = "mindroom.workflow_runs.nodes"
 depends_on = [
+    "mindroom.script_runs.policy",
     "mindroom.background_tasks",
     "mindroom.delegation.state",
     "mindroom.tool_jobs.resources",
@@ -5689,6 +5695,14 @@ visibility = [
     "mindroom.history.mid_turn_compaction",
     "mindroom.history.runtime",
     "mindroom.history.summarizer",
+]
+
+[[modules]]
+path = "mindroom.history.warm_frames"
+depends_on = ["mindroom.llm"]
+visibility = [
+    "mindroom.history.mid_turn_compaction",
+    "mindroom.history.runtime",
     "mindroom.orchestration.idle_compaction_runtime",
 ]
 
@@ -5836,15 +5850,12 @@ visibility = ["mindroom.providers.anthropic.messages", "mindroom.providers.claud
 [[modules]]
 path = "mindroom.providers.cache_ladder"
 depends_on = ["mindroom.hooks.enrichment", "mindroom.providers.claude_wire_blocks"]
-visibility = [
-    "mindroom.providers.anthropic.messages",
-    "mindroom.providers.anthropic.prompt_cache",
-    "mindroom.providers.openai.openrouter_cache",
-]
+visibility = ["mindroom.providers.anthropic.prompt_cache", "mindroom.providers.openai.openrouter_cache"]
 
 [[modules]]
 path = "mindroom.providers.anthropic.prompt_cache"
 depends_on = [
+    "mindroom.providers.extra_kwargs",
     "mindroom.providers.model_families",
     "mindroom.providers.anthropic.repairs",
     "mindroom.providers.anthropic.stored_turns",
@@ -5880,7 +5891,6 @@ depends_on = [
     "mindroom.providers.anthropic.settings",
     "mindroom.providers.anthropic.wire",
     "mindroom.providers.assistant_turn",
-    "mindroom.providers.cache_ladder",
     "mindroom.providers.claude_wire_blocks",
     "mindroom.providers.credentials",
     "mindroom.providers.errors",
@@ -6021,6 +6031,7 @@ depends_on = [
     "mindroom.history.summarizer",
     "mindroom.history.summary_call",
     "mindroom.history.summary_fork",
+    "mindroom.history.warm_frames",
     "mindroom.history.types",
     "mindroom.failure_text",
     "mindroom.background_tasks",
@@ -6240,13 +6251,14 @@ path = "mindroom.orchestration.idle_compaction_runtime"
 depends_on = [
     "mindroom.ai_policy",
     "mindroom.background_tasks",
+    "mindroom.budgets.monitor",
     "mindroom.history.compaction",
     "mindroom.history.idle_compaction",
     "mindroom.history.policy",
     "mindroom.history.replay",
     "mindroom.history.session_context",
     "mindroom.history.storage",
-    "mindroom.history.summary_fork",
+    "mindroom.history.warm_frames",
     "mindroom.history.types",
     "mindroom.llm",
     "mindroom.logging_config",
@@ -6326,6 +6338,7 @@ depends_on = [
 path = "mindroom.orchestration.script_checks"
 depends_on = [
     "mindroom.background_tasks",
+    "mindroom.cancellation",
     "mindroom.reactive_triggers.monty_check",
     "mindroom.reactive_triggers.models",
     "mindroom.reactive_triggers.script_check",
@@ -6424,6 +6437,7 @@ depends_on = [
     "mindroom.orchestration.idle_compaction_runtime",
     "mindroom.api.app_state",
     "mindroom.agent_cli.session",
+    "mindroom.api.listener",
     "mindroom.api.startup_probes",
     "mindroom.approval.manager",
     "mindroom.approval.recovery",
@@ -6813,7 +6827,7 @@ depends_on = [
     "mindroom.mid_turn",
     "mindroom.ai_runtime",
     "mindroom.post_response_effects",
-    "mindroom.streaming",
+    "mindroom.tool_system.events",
     "mindroom.scheduling.scheduled_run_records",
     "mindroom.background_tasks",
     "mindroom.final_delivery",
@@ -7035,6 +7049,7 @@ depends_on = [
     "mindroom.delegation.state",
     "mindroom.llm",
     "mindroom.matrix.message_builder",
+    "mindroom.matrix_content_keys",
     "mindroom.teams.legacy_team_presentation",
     "mindroom.teams.runtime",
     "mindroom.tool_system.events",
@@ -10384,6 +10399,7 @@ expose = [
     "ToolKey",
     "UnknownToolError",
     "bm25_corpus_stats",
+    "exact_function_key",
     "bm25_query_groups",
     "bm25_term_score",
     "search_tool_metadata",
@@ -12486,10 +12502,10 @@ from = ["mindroom.teams.presentation"]
 [[interfaces]]
 expose = [
     "NO_TEAM_RESPONSE",
+    "DeferredTeamText",
     "TeamStreamPresentation",
     "apply_team_event",
     "format_team_header",
-    "publish_team_presentation",
 ]
 from = ["mindroom.teams.presentation"]
 visibility = ["mindroom.teams"]
@@ -13035,7 +13051,7 @@ visibility = ["mindroom.api.openai_compat", "mindroom.knowledge_graph.clients", 
 [[interfaces]]
 from = ["mindroom.tool_system.runtime_context"]
 expose = ["DetachedToolRuntime"]
-visibility = ["mindroom._headless_workflow", "mindroom.agent_cli.minimal_agent", "mindroom.agent_cli.response_owner", "mindroom.approval.tool_owners", "mindroom.custom_tools.code_mode", "mindroom.custom_tools.workflow", "mindroom.headless", "mindroom.script_runs.broker", "mindroom.tool_system.agent_tool_calls", "mindroom.workflow_runs.agent_nodes"]
+visibility = ["mindroom._headless_workflow", "mindroom.agent_cli.minimal_agent", "mindroom.agent_cli.response_owner", "mindroom.approval.tool_owners", "mindroom.custom_tools.code_mode", "mindroom.custom_tools.workflow", "mindroom.headless", "mindroom.script_runs.broker", "mindroom.script_runs.policy", "mindroom.tool_system.agent_tool_calls", "mindroom.workflow_runs.agent_nodes"]
 
 [[interfaces]]
 from = ["mindroom.tool_system.runtime_context"]
@@ -13282,6 +13298,16 @@ expose = [
     "with_stored_calls",
 ]
 from = ["mindroom.tool_system.events"]
+
+[[interfaces]]
+expose = ["strip_matching_visible_tool_markers"]
+from = ["mindroom.tool_system.events"]
+visibility = ["mindroom.reply_turn.enrichment", "mindroom.response_lifecycle"]
+
+[[interfaces]]
+expose = ["project_reply_text"]
+from = ["mindroom.tool_system.events"]
+visibility = ["mindroom.reply_presentation", "mindroom.streaming", "mindroom.teams.presentation"]
 
 [[interfaces]]
 expose = ["StreamInputChunk"]
@@ -14448,6 +14474,7 @@ visibility = [
     "mindroom.history.mid_turn_compaction",
     "mindroom.history.request_messages",
     "mindroom.history.summary_input",
+    "mindroom.history.unread_tool_results",
     "mindroom.loop_hooks",
     "mindroom.participation_hook",
 ]
@@ -16876,6 +16903,7 @@ visibility = ["mindroom.usage.provider_limits"]
 [[modules]]
 path = "mindroom.usage.provider_limits"
 depends_on = [
+    "mindroom.model_defaults",
     "mindroom.credentials.manager",
     "mindroom.ai_policy",
     "mindroom.providers.key_checks",
@@ -17769,8 +17797,10 @@ depends_on = [
     "mindroom.history.storage",
     "mindroom.history.summarizer",
     "mindroom.history.summary_fork",
+    "mindroom.history.warm_frames",
     "mindroom.history.summary_message",
     "mindroom.history.types",
+    "mindroom.history.unread_tool_results",
     "mindroom.llm",
     "mindroom.usage.storage",
     "mindroom.token_counting.counts",
@@ -17785,6 +17815,11 @@ visibility = [
     "mindroom.loop_hooks",
     "mindroom.teams",
 ]
+
+[[modules]]
+path = "mindroom.history.unread_tool_results"
+depends_on = ["mindroom.history.message_content", "mindroom.llm"]
+visibility = ["mindroom.history.mid_turn_compaction", "mindroom.loop_hooks"]
 
 [[modules]]
 path = "mindroom.history.run_checkpoint"
@@ -18345,6 +18380,7 @@ visibility = ["mindroom.custom_tools.triggers", "mindroom.orchestration.script_c
 [[modules]]
 path = "mindroom.reactive_triggers.script_check_poller"
 depends_on = [
+    "mindroom.cancellation",
     "mindroom.reactive_triggers.models",
     "mindroom.reactive_triggers.script_check",
     "mindroom.logging_config",
@@ -21020,6 +21056,11 @@ depends_on = [
 path = "mindroom.orchestration.plugin_watch"
 depends_on = ["mindroom.tool_system.plugins", "mindroom.file_watcher", "mindroom.logging_config"]
 
+# Retry timing is shared with the watcher tests.
+[[interfaces]]
+from = ["mindroom.orchestration.plugin_watch"]
+expose = ["PluginReloadDeferredError", "PluginWatchState", "WATCH_DEFERRED_RELOAD_BACKOFF_SECONDS", "watch_plugins_task"]
+
 [[modules]]
 path = "mindroom.orchestration.services"
 depends_on = []
@@ -21932,6 +21973,7 @@ depends_on = [
     "mindroom.agent_cli_launchers",
     "mindroom.ai_policy",
     "mindroom.background_tasks",
+    "mindroom.cancellation",
     "mindroom.config.resolution",
     "mindroom.config.tool_aliases",
     "mindroom.constants",
@@ -21963,10 +22005,15 @@ depends_on = [
 [[modules]]
 path = "mindroom.script_runs.policy"
 depends_on = [
+    "mindroom.delegation.personas",
+    "mindroom.delegation.state",
+    "mindroom.mcp.registry",
+    "mindroom.tool_system.tool_access",
     "mindroom.runtime_resolution",
     "mindroom.script_runs.models",
     "mindroom.tool_system.agent_tools",
     "mindroom.tool_system.placement",
+    "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.toolkit_builder",
     "mindroom.tool_system.toolkits",
 ]
