@@ -1,0 +1,26 @@
+# Upgrade pending schedules on room restore
+
+This supersedes the decision to keep updating old tasks in place in [reusable schedule slots](2026-12-14-schedule-slots-design.md).
+An old recurring task might never finish. Waiting for it to drain would make every release a writer of both formats.
+Instead, upgrade pending tasks when the scheduler first restores each room, including rooms joined after startup.
+No operator command, history replay, homeserver extension or local storage stamp can stand in for inspecting that room's current state.
+Leave settled history alone. Emptying a Matrix state key retires its content, not the physical key.
+
+## One execution, one writable address
+
+- The bridge recognizes trusted pending `com.mindroom.scheduled.task` events. The room snapshot nominates candidates; a fresh full event at the original address establishes authorship and the payload. Never infer a sender from content, transfer a workflow across rooms or turn redacted or unusable input into runnable work.
+- Derive one normal `s1_<slot>_<generation>` from the room and original key, using domain-separated collision-resistant hashing and the existing token widths. Random allocation on each retry could make one task run twice. The destination is a normal reusable slot, not a new event type or a permanent lookup table.
+- Keep the original execution identity for already-issued approvals, embedded call instructions, recurring checkpoints and delivery deduplication. Do not change the workflow serialization to encode a storage move. Do not reissue approvals or reset a prepared occurrence. Saved task handles can resolve to the exact migrated generation, never to a later occupant of the physical slot.
+- Preserve the stored owner, using the original managed sender when absent. For router-owned work, resolve the heir from membership, power and mentions before committing the move. Do not substitute the steward as owner. Without an eligible heir, leave the source for a later restore. Ordinary owner removal, overdue handling and creator membership checks still apply.
+
+## Interruption and retirement
+
+Matrix cannot atomically move two state keys. Use the scheduler's existing physical-address exclusion and one deployment per managed bot. Serialize competing restores with normal mutations. Publish the slot before retiring the source: clearing first risks losing a schedule or hiding it when new-type writes are refused. Never write to a destination unless it is provably missing. After an interrupted move, a matching trusted generation wins over the source, including edits, cancellations and completion. A different occupant is not free space. Never reconstruct pending work over it. Recheck before retiring the source; do not clear an unrelated or changed event.
+
+Only slots are runnable. The remaining old event during an interrupted handoff must not become a second editable or executable task. Failure to read or write one candidate must not suppress independent jobs. Report blocked upgrades and retry on room recovery. A bot restoring before its writer is ready must not permanently strand a job that another restoring bot can upgrade. Never wait for first sync inside a callback needed to complete first sync.
+
+Keep the old-state converter isolated beside scheduling. After deployments have booted the bridge, check for unresolved pending sources and old writers before retiring it. A local storage version alone cannot certify remote rooms. Read-only historical display is independent of this cutoff. Do not roll back to a scheduler that treats a partially moved pair as two live schedules.
+
+## Evidence required
+
+Exercise mixed rooms, concurrent restores, a failed write on each side of the handoff, restart after an edit or settlement, subsequent reuse, refused or forged state, router and steward ownership, old handles, a real approval binding and a checkpoint. On an isolated homeserver, verify automatic upgrade, another cold start, bot reload, cancellation and a single delivery. No changes to existing installations are part of the test.
