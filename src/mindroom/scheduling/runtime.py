@@ -167,12 +167,8 @@ class ScheduledTaskRuntime:
     async def _recover_legacy(self, bot: AgentBot, room: nio.MatrixRoom, sources: list[dict[str, object]]) -> int:
         if bot in self._fenced or self._stopping:
             return 0
-        try:
-            with self._tracked(bot):
-                return await recover_room(self, bot, room, sources)
-        except Exception:
-            logger.exception("scheduled_task_upgrade_failed", agent=bot.agent_name, room_id=room.room_id)
-            return 0
+        with self._tracked(bot):
+            return await recover_room(self, bot, room, sources)
 
     async def restore_owned_task(
         self,

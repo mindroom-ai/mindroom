@@ -315,6 +315,49 @@ async def test_router_schedule_retries_when_a_dm_responder_joins(tmp_path: Path,
 
 
 @pytest.mark.asyncio
+async def test_failed_router_dm_probe_does_not_block_the_next_legacy_schedule(
+    tmp_path: Path,
+    bot_factory: _BotFactory,
+) -> None:
+    """Unknown retention leaves the first source untouched, not the rest of the room."""
+    room_id = "!mixed-legacy:localhost"
+    config = _bind_runtime(
+        Config(
+            agents={
+                "dm_candidate": AgentConfig(display_name="DM Candidate"),
+                "owner": AgentConfig(display_name="Owner", rooms=[room_id]),
+            },
+        ),
+        tmp_path,
+    )
+    router, restore = bot_factory(ROUTER_AGENT_NAME, config, (room_id,))
+    candidate, _ = bot_factory("dm_candidate", config, (room_id,))
+    owner, _ = bot_factory("owner", config, (room_id,))
+    bots = {bot.agent_name: bot for bot in (router, candidate, owner)}
+    room = _SharedRoom({bot.agent_user.user_id: 100 for bot in bots.values()}, room_id=room_id)
+    for bot in bots.values():
+        bot.client = room.client(bot.agent_user.user_id)
+    assert candidate.client is not None
+    payload = {"workflow": _workflow(due=False).model_copy(update={"room_id": room_id}).model_dump_json()}
+    source = SCHEDULED_TASK_EVENT_TYPE, "router-source"
+    room._put(*source, payload, router.agent_user.user_id)
+    room._put(SCHEDULED_TASK_EVENT_TYPE, "agent-source", payload, owner.agent_user.user_id)
+    runtime = router.orchestrator.scheduled_tasks
+    runtime.bots = lambda: bots
+    restore.side_effect = partial(type(runtime).restore_room, runtime)
+    try:
+        with patch.object(candidate.client, "list_direct_rooms", new=AsyncMock(side_effect=TimeoutError)) as probe:
+            await router._restore_joined_room(room_id)
+            assert await wait_for_background_tasks(timeout=2, owner=router._runtime_view)
+        probe.assert_awaited_once()
+        assert room.events[source]["content"] == payload
+        assert list(runtime._runners) == [migrated_slot_id(room_id, "agent-source")]
+        assert room.events[SCHEDULED_TASK_EVENT_TYPE, "agent-source"]["content"] == {}
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
 async def test_setup_also_restores_a_still_joined_unconfigured_room_once(
     tmp_path: Path,
     bot_factory: _BotFactory,

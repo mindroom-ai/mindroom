@@ -71,9 +71,12 @@ async def recover_room(
         return 0
     restored = 0
     for source in sources:
-        task = await _upgrade_legacy_event(client, room, source, runtime)
-        if task is not None:
-            restored += await runtime.restore_owned_task(bot, client, room, task)
+        try:
+            task = await _upgrade_legacy_event(client, room, source, runtime)
+            if task is not None:
+                restored += await runtime.restore_owned_task(bot, client, room, task)
+        except Exception:
+            logger.exception("scheduled_task_upgrade_failed", room_id=room.room_id, task_id=source.get("state_key"))
     return restored
 
 
