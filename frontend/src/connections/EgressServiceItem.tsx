@@ -288,32 +288,47 @@ export function EgressServiceItem({
   const connect = () => {
     // A second click on Continue, while the first connect is under way, starts nothing.
     if (!oauth || busy !== null) return;
-    void run("connect", "Could not connect. Try again.", (signal) =>
-      authorizeConnect(
-        oauth.provider,
-        async () => {
-          // Connecting here is for Agent Keys, so it allows the account first; the popup is already open.
-          if (!oauth.reuse_enabled)
-            await requestConnection<void>(
-              paths.reuse,
+    void run("connect", "Could not connect. Try again.", async (signal) => {
+      let allowance: Promise<void> | undefined;
+      let waiting = true;
+      const checkActive = () => {
+        if (!waiting || signal.aborted)
+          throw new Error("Authorization was cancelled.");
+      };
+      try {
+        await authorizeConnect(
+          oauth.provider,
+          async () => {
+            checkActive();
+            if (!oauth.reuse_enabled) {
+              // Continue authorized one allowance change. Browser retries may
+              // start sign-in again, not replay this write from a stale form.
+              allowance ??= requestConnection<void>(
+                paths.reuse,
+                signal,
+                "PUT",
+                reuseBody(access),
+                errorMessages,
+              );
+              await allowance;
+              checkActive();
+            }
+            return requestConnection<OAuthAuthorization>(
+              paths.connect,
               signal,
-              "PUT",
-              reuseBody(access),
+              "POST",
+              {},
               errorMessages,
             );
-          return requestConnection<OAuthAuthorization>(
-            paths.connect,
-            signal,
-            "POST",
-            {},
-            errorMessages,
-          );
-        },
-        signal,
-        // A popup that closed after connecting is a connection, not a cancel.
-        () => paths.accountConnected(signal),
-      ),
-    );
+          },
+          signal,
+          // A popup that closed after connecting is a connection, not a cancel.
+          () => paths.accountConnected(signal),
+        );
+      } finally {
+        waiting = false;
+      }
+    });
   };
 
   const name = service.display_name;

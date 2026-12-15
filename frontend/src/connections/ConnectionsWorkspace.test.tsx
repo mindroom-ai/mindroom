@@ -14,11 +14,18 @@ import {
   type ConnectionsView,
   type ConnectionsWorkspaceProps,
 } from "./ConnectionsWorkspace";
-import { presets, validation } from "@/test/egressServiceTestKit";
+import {
+  credentialService,
+  oauthStatus,
+  presets,
+  validation,
+} from "@/test/egressServiceTestKit";
 import type { ConnectionsRequest } from "./request";
 import type {
   AgentConnections,
   ConnectionService,
+  EgressCredentialAgent,
+  EgressCredentialService,
   ModelAccount,
 } from "./types";
 
@@ -51,7 +58,21 @@ const agent: AgentConnections = {
     },
   ],
 };
-const json = (value: unknown) => new Response(JSON.stringify(value));
+const json = (value: unknown, status = 200) =>
+  new Response(JSON.stringify(value), { status });
+const keyAgent = (
+  services: EgressCredentialService[] = [],
+): EgressCredentialAgent => ({
+  agent_name: agent.agent_name,
+  agent_display_name: agent.agent_display_name,
+  can_manage: true,
+  shared: false,
+  scope: "user_agent",
+  scope_agents: [],
+  managers: [],
+  services,
+  inactive_services: [],
+});
 type Answer = (
   path: string,
   init: Parameters<ConnectionsRequest>[1],
@@ -249,21 +270,7 @@ it("keeps two account challenges independent and hands a trusted browser link to
 it("opens the matching Agent Keys editor panel from the agent's scoped detail", async () => {
   const props = workspaceProps((path) =>
     path === `${api}/egress`
-      ? json({
-          agents: [
-            {
-              agent_name: "reader",
-              agent_display_name: "Reader agent",
-              can_manage: true,
-              shared: false,
-              scope: "user_agent",
-              scope_agents: [],
-              managers: [],
-              services: [],
-              inactive_services: [],
-            },
-          ],
-        })
+      ? json({ agents: [keyAgent()] })
       : path === `${api}/egress/presets`
         ? json({ presets, validation, oauth_providers: [] })
         : baseResponse(path),
@@ -377,4 +384,61 @@ it("completes grouped consent in the workspace and refreshes only what the serve
     await screen.findByRole("button", { name: "Disconnect for notes" }),
   ).toBeVisible();
   expect(screen.getByRole("button", { name: "Connect files" })).toBeVisible();
+});
+
+it("retries browser sign-in without writing Agent Keys reuse again", async () => {
+  let reuseWrites = 0;
+  let starts = 0;
+  const props = workspaceProps((path) => {
+    if (path === `${api}/egress`)
+      return json({
+        agents: [
+          keyAgent([
+            credentialService({
+              oauth: oauthStatus({ reuse_enabled: false, reuse_access: null }),
+            }),
+          ]),
+        ],
+      });
+    if (path === `${api}/egress/presets`)
+      return json({ presets, validation, oauth_providers: [] });
+    if (path.endsWith("/oauth-reuse")) {
+      reuseWrites++;
+      return new Response(null, { status: 204 });
+    }
+    if (path.endsWith("/connect")) {
+      if (++starts === 1)
+        return json({ detail: "The browser session expired." }, 409);
+      return json({
+        provider: "github",
+        auth_url: "https://auth.example.test/consent",
+        completion_origin: "https://gateway.example.test",
+        flow_id: "sample-flow",
+        completion_secret: "sample-proof",
+      });
+    }
+    return baseResponse(path);
+  });
+  render(
+    <ConnectionsWorkspace
+      {...props}
+      view="keys"
+      agentName="reader"
+      identity={{ ...identity, egress_enabled: true }}
+    />,
+  );
+  fireEvent.click(
+    await screen.findByRole("button", {
+      name: "Connect GitHub for Agent Keys for GitHub",
+    }),
+  );
+  fireEvent.click(
+    within(await screen.findByRole("dialog")).getByRole("button", {
+      name: "Continue",
+    }),
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Try again" }));
+  await screen.findByRole("link", { name: "Continue in browser" });
+  expect(starts).toBe(2);
+  expect(reuseWrites).toBe(1);
 });
