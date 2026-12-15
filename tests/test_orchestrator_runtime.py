@@ -100,13 +100,25 @@ from mindroom.runtime_state import (
     set_api_server_address,
     set_runtime_ready,
 )
+from mindroom.script_runs.manager import ScriptRuntimeNotReadyError
+from mindroom.script_runs.models import ScriptRunState
+from mindroom.script_runs.reasons import RUNTIME_SHUTDOWN
 from mindroom.startup_errors import EventJournalLostError, MatrixSessionPoisonedError, PermanentStartupError
 from mindroom.storage_format import check_storage_format
 from mindroom.tailnet_ssh.links import GatewayStatus
 from mindroom.tool_jobs.instances import get_background_runtime, get_execution_authorizer
+from mindroom.tool_jobs.runtime import BackgroundOutcome
 from mindroom.tool_system import plugins as plugins_module
+from mindroom.tool_system.dedicated_threads import JOB_CALL_EXECUTOR
 from mindroom.tool_system.plugins import PluginGeneration, config_plugins
+from mindroom.tool_system.tool_hooks import owned_sync_tool_completion, run_sync_tool_entrypoint
+from mindroom.tool_system.worker_routing import resolve_worker_key
 from mindroom.workers.backend import WorkerBackendError
+from mindroom.workers.backends import docker as docker_backend_module
+from mindroom.workers.models import ConfiguredWorkerBackend, WorkerSpec
+from mindroom.workflow_runs.limits import WorkflowLimits
+from mindroom.workflow_runs.models import WorkflowRun, WorkflowRunState
+from mindroom.workflow_runs.start import reserve_workflow
 from tests.bot_helpers import (
     AgentBotTestBase,
     _configured_team_test_config,
@@ -122,6 +134,10 @@ from tests.support.approvals import initialize_approval_store_for_test
 from tests.support.common import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD
 from tests.support.config_reload import install_bots, orchestrator_runtime_paths, published_config_load, swap_fleet_bot
 from tests.support.plugins import cached_plugin_module
+from tests.support.turn_inputs import bound_worker_launch_config
+from tests.test_docker_worker_backend import _backend, _install_health, _use_real_wait_for_ready
+from tests.test_script_run_manager import _context as _script_launch_context
+from tests.tool_job_helpers import start_job
 
 
 def _mock_cfg(**attributes: object) -> MagicMock:
@@ -227,6 +243,8 @@ if TYPE_CHECKING:
     from mindroom.orchestration.entity_fleet import _FleetShutdown
     from mindroom.orchestration.script_runtime import ScriptRuntimeLifecycle
     from mindroom.tool_jobs.runtime import ToolJobRuntime
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.workers.backend import WorkerBackend
 
 
 @pytest.fixture(autouse=True)
@@ -6249,17 +6267,29 @@ async def test_dashboard_departure_uses_live_membership_owner(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
-async def test_worker_shutdown_waits_for_the_script_and_workflow_runtimes(tmp_path: Path) -> None:
-    """Worker starts stay available during API drain, then wake before the bots are stopped."""
+async def test_worker_shutdown_starts_after_owner_fencing_and_before_runtime_drains(tmp_path: Path) -> None:
+    """API drain leaves worker starts alone; process stop fences owners before waking their worker waits."""
     orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=Config())
     steps: list[str] = []
     stop_fleet = orchestrator.fleet.stop_all
+    begin_shutdown = orchestrator.begin_shutdown
+
+    def fence_api() -> None:
+        steps.append("api fence")
+        begin_shutdown()
 
     async def stop_fleet_after_workers() -> _FleetShutdown:
         steps.append("fleet")
         return await stop_fleet()
 
     with (
+        patch.object(orchestrator, "begin_shutdown", side_effect=fence_api),
+        patch.object(orchestrator.fleet, "begin_process_shutdown", side_effect=lambda: steps.append("fleet fence")),
+        patch.object(
+            type(orchestrator._tool_job_runtime),
+            "begin_shutdown",
+            side_effect=lambda: steps.append("job fence"),
+        ),
         patch.object(
             orchestrator_module,
             "begin_primary_worker_manager_shutdown",
@@ -6272,13 +6302,140 @@ async def test_worker_shutdown_waits_for_the_script_and_workflow_runtimes(tmp_pa
             side_effect=lambda *, drain_cleanup=True: None if drain_cleanup else steps.append("checks"),
         ),
         patch.object(type(orchestrator._script_runtime), "shutdown", side_effect=lambda: steps.append("scripts")),
+        patch.object(type(orchestrator._tool_job_runtime), "quiesce", side_effect=lambda: steps.append("jobs")),
         patch.object(orchestrator.fleet, "stop_all", side_effect=stop_fleet_after_workers),
     ):
         orchestrator.begin_shutdown()
-        assert steps == []
+        assert steps == ["api fence"]
+        steps.clear()
         await orchestrator.stop()
 
-    assert steps == ["workflow", "checks", "scripts", "workers", "fleet"]
+    before_fleet_stops = ["api fence", "fleet fence", "job fence", "workers", "workflow", "checks", "scripts", "jobs"]
+    assert steps[: steps.index("fleet")] == before_fleet_stops
+
+
+@pytest.fixture
+def blocked_docker_worker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[tuple[ToolRuntimeContext, WorkerBackend, threading.Event]]:
+    """Run real Docker readiness and worker locking, with an unready container and no Docker daemon."""
+    context = _script_launch_context(tmp_path, backend="docker")
+    context.config.models = {"default": ModelConfig(provider="openai", id="test-model")}
+    paths = context.runtime_paths
+    backend, _, _ = _backend(
+        monkeypatch,
+        tmp_path,
+        storage_root=paths.storage_root,
+        runtime_paths=paths,
+        config_text=context.config.model_dump_json(exclude_unset=True),
+        ready_timeout_seconds=60.0,
+    )
+    _use_real_wait_for_ready(monkeypatch, backend)
+    _install_health(monkeypatch, lambda _url: httpx.Response(503))
+    monkeypatch.setattr(docker_backend_module, "_READY_POLL_INTERVAL_SECONDS", 60.0)
+    waiting = threading.Event()
+    wait = backend._shutdown_event.wait
+
+    def observe_wait(timeout: float | None = None) -> bool:
+        waiting.set()
+        return wait(timeout)
+
+    monkeypatch.setattr(backend._shutdown_event, "wait", observe_wait)
+    configured = ConfiguredWorkerBackend(signature=("docker",), cleanup_signature=("docker",), build=lambda _: backend)
+    with (
+        bound_worker_launch_config(context.config),
+        workers_runtime_module._lease_primary_worker_manager(paths, configured) as manager,
+    ):
+        yield context, manager, waiting
+
+
+async def _stop_with_blocked_worker(orchestrator: _MultiAgentOrchestrator, waiting: threading.Event) -> None:
+    stop = None
+    try:
+        assert await asyncio.to_thread(waiting.wait, SETTLE_TIMEOUT_SECONDS), "Docker did not reach its readiness wait"
+        stop = asyncio.create_task(orchestrator.stop())
+        await asyncio.wait_for(asyncio.shield(stop), timeout=2.0)
+    finally:
+        if stop is None or not stop.done():
+            # Failure cleanup only: wake the real readiness event so a regression doesn't hang test teardown.
+            workers_runtime_module.begin_primary_worker_manager_shutdown()
+            await (orchestrator.stop() if stop is None else stop)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow", [True, False], ids=["workflow", "standalone"])
+async def test_stop_drains_script_launch_blocked_in_docker_readiness(
+    blocked_docker_worker: tuple[ToolRuntimeContext, WorkerBackend, threading.Event],
+    *,
+    workflow: bool,
+) -> None:
+    """Stop wakes readiness before joining launch admission or retiring the workflow attempt's worker."""
+    context, backend, waiting = blocked_docker_worker
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=context.runtime_paths, config=context.config)
+    initialize_approval_store_for_test(context.runtime_paths)
+    scripts = orchestrator._script_runtime
+    scripts.bind_api("http://primary.test/api/script-gateway")
+    scripts.manager.worker_backend = backend
+    if workflow:
+        engine = orchestrator.workflow_engine
+        engine.owner_access = lambda _run: context
+        source = {"source": "def main(args): return args"}
+        run = await reserve_workflow(WorkflowLimits(), engine, context, "owner", source)
+        launch = asyncio.create_task(engine.launch(run.run_id, context))
+    else:
+        launch = asyncio.create_task(scripts.manager.run(context, source="print('hello')"))
+
+    try:
+        await _stop_with_blocked_worker(orchestrator, waiting)
+    finally:
+        [launched] = await asyncio.gather(launch, return_exceptions=True)
+
+    [attempt] = scripts.store.list_runs()
+    assert (attempt.state, attempt.cancellation_reason) == (ScriptRunState.INTERRUPTED, RUNTIME_SHUTDOWN)
+    if workflow:
+        assert isinstance(launched, WorkflowRun)
+        assert (launched.state, launched.attempt, launched.script_run_id) == (WorkflowRunState.STARTING, 0, None)
+    else:
+        assert isinstance(launched, ScriptRuntimeNotReadyError)
+
+
+@pytest.mark.asyncio
+async def test_stop_interrupts_tool_job_blocked_in_docker_readiness(
+    blocked_docker_worker: tuple[ToolRuntimeContext, WorkerBackend, threading.Event],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancel the managed operation before waking its owned synchronous leaf, so the job isn't failed."""
+    context, backend, waiting = blocked_docker_worker
+    context.config.background_tool_jobs = BackgroundToolJobsConfig(enabled=True)
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=context.runtime_paths, config=context.config)
+    coordinator = orchestrator._tool_job_runtime
+    monkeypatch.setattr(type(coordinator), "_grant", lambda _self, _job: "allowed")
+    await coordinator.initialize()
+    runtime = coordinator.runtime
+    worker_key = resolve_worker_key("user_agent", context.execution_identity)
+    assert worker_key is not None
+    spec = WorkerSpec(worker_key, private_agent_names=frozenset())
+
+    async def operation() -> BackgroundOutcome:
+        async with owned_sync_tool_completion(JOB_CALL_EXECUTOR):
+            await run_sync_tool_entrypoint(partial(backend.ensure_worker, spec))
+        return BackgroundOutcome("completed", "done")
+
+    job = await start_job(
+        runtime,
+        "job",
+        tool_name="tool",
+        depth=0,
+        adapter={},
+        owner=context.execution_identity,
+        operation=operation,
+    )
+    await _stop_with_blocked_worker(orchestrator, waiting)
+
+    stopped = runtime.retained_job(job.job_id)
+    assert stopped is not None
+    assert stopped.status == "interrupted"
 
 
 @pytest.mark.asyncio

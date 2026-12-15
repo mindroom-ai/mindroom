@@ -387,6 +387,40 @@ async def test_quiescence_fences_control_but_retains_receipts_and_storage(tmp_pa
 
 
 @pytest.mark.asyncio
+async def test_shutdown_fences_an_admission_publishing_its_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An accepted job whose admission resumes during shutdown is interrupted without running its operation."""
+    runtime = await tool_job_runtime(tmp_path)
+    publishing, finish_save = asyncio.Event(), asyncio.Event()
+    ran = False
+
+    async def blocked_save(_job: dict[str, object], _payload: object) -> None:
+        publishing.set()
+        await finish_save.wait()
+
+    async def operation() -> BackgroundOutcome:
+        nonlocal ran
+        ran = True
+        return BackgroundOutcome("completed", "done")
+
+    intercept_job_saves(monkeypatch, after=blocked_save)
+    admission = asyncio.create_task(
+        start_job(runtime, "racing", tool_name="tool", depth=0, adapter={}, owner=job_owner(), operation=operation),
+    )
+    try:
+        await asyncio.wait_for(publishing.wait(), JOB_TEST_TIMEOUT)
+        runtime.begin_shutdown()
+        finish_save.set()
+        job = await admission
+        assert not ran
+        await runtime.quiesce()
+        assert (await lookup(runtime, job.job_id, owner=job_owner(), depth=0)).status == "interrupted"
+    finally:
+        finish_save.set()
+        await asyncio.gather(admission, return_exceptions=True)
+        await runtime.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_saved_outcome_keeps_its_payload_only_in_the_journal(tmp_path: Path) -> None:
     """Job metadata stays in memory, while the payload lives in the journal beside it and is read on demand."""
     runtime = await tool_job_runtime(tmp_path)

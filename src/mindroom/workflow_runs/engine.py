@@ -31,7 +31,7 @@ from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.launch_contract import WORKFLOW_FINISH_ACK_LOST_EXIT_CODE
 from mindroom.script_runs.manager import ScriptRunLimits, ScriptRuntimeNotReadyError
 from mindroom.script_runs.models import TERMINAL_SCRIPT_RUN_STATES, ScriptRunState, utc_timestamp
-from mindroom.script_runs.reasons import WORKFLOW_AUTO_RESUME_REASONS
+from mindroom.script_runs.reasons import RUNTIME_SHUTDOWN, WORKFLOW_AUTO_RESUME_REASONS
 from mindroom.script_runs.store import ScriptRunNotFoundError
 from mindroom.tool_jobs.resources import ExecutionResources
 from mindroom.tool_system.runtime_context import with_derived_turn_restrictions
@@ -1635,7 +1635,7 @@ class WorkflowEngine:
         self._admissions.clear()
         for task in tasks:
             if task not in self._finishing:
-                task.cancel()
+                task.cancel(msg=RUNTIME_SHUTDOWN)
         # Preserve stop intents and resources while any in-flight stop or settlement is still saving its outcome.
         await asyncio.gather(*tasks, return_exceptions=True)
         holders = [st.worker_resources for st in self._runs.values() if st.worker_resources is not None]

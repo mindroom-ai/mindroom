@@ -2028,8 +2028,11 @@ class _MultiAgentOrchestrator:
         bind_tool_approval_decisions(None)
         self.begin_shutdown()
         self.fleet.begin_process_shutdown()
+        self._tool_job_runtime.begin_shutdown()
         self._skill_reviews.begin_shutdown()
         self.agent_cli_registry.close()
+        # Fence or cancel worker-using owners, then wake blocked readiness waits before draining them.
+        begin_primary_worker_manager_shutdown()
         # The runtime's own hooks end now; each bot's end with its stop, after its agent:stopped hooks ran.
         self._hook_lifetime.end()
         if self._runtime_shutdown_event is not None:
@@ -2089,8 +2092,6 @@ class _MultiAgentOrchestrator:
         await run_shutdown_step("bot_start_tasks", self.fleet.cancel_retries())
         await run_shutdown_step("mcp_manager", self._stop_mcp_manager())
 
-        # Workflow and script owners have stopped; wake any remaining worker starts before draining bots.
-        begin_primary_worker_manager_shutdown()
         fleet_shutdown = await self.fleet.stop_all()
         await run_shutdown_step("automation_continuations", self.automations.drain_continuations())
         # No bot owns the grant refresh, and after the last bot stopped no sync frame asks for another.

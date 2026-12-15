@@ -641,6 +641,13 @@ class ToolJobRuntimeCoordinator:
                 self._recovered = True
                 register_background_runtime(self.runtime_paths, runtime)
 
+    def begin_shutdown(self) -> None:
+        """Cancel the worker and its executions now; quiesce still joins both."""
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+        if self._runtime is not None:
+            self._runtime.begin_shutdown()
+
     async def quiesce(self) -> None:
         """Stop the worker and execution while live response owners finish their receipts."""
         task, self._task = self._task, None
