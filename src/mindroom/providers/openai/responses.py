@@ -45,7 +45,12 @@ from mindroom.providers.openai.codex_auth import (
     shared_login_required_error,
     without_codex_auth_headers,
 )
-from mindroom.providers.openai.codex_usage import require_included_usage
+from mindroom.providers.openai.codex_usage import (
+    codex_allowance_scope_key,
+    invalidate_included_usage,
+    observe_codex_response_headers,
+    require_included_usage,
+)
 from mindroom.providers.openai.errors import (
     attribute_openrouter_file_rejection,
     codex_inline_file_rejection,
@@ -510,21 +515,26 @@ class ResponsesAdapter:
     async def _before_send(
         self,
         request: ModelRequest,
-        kwargs: Mapping[str, Any],
         client: AsyncOpenAI,
         auth: CodexClientAuth | None,
-    ) -> None:
+        *,
+        refresh_login: bool,
+    ) -> tuple[str | None, int | None]:
         """Admit the exact selected login before the attempt is counted as dispatched."""
-        if self.settings.require_included_usage:
-            if auth is None or auth.manager is None:
-                raise login_required_error()
-            await require_included_usage(
-                client.api_key,
-                auth.account_id,
-                provider=self.identity.provider,
-                deadline_error=request.deadline_error,
-            )
-        await request.on_send(sdk_request_body(kwargs, SDK_OPTION_KEYS))
+        if not self.settings.require_included_usage:
+            return None, None
+        if auth is None or auth.manager is None:
+            raise login_required_error()
+        scope = codex_allowance_scope_key(auth.home, auth.owner)
+        generation = await require_included_usage(
+            client.api_key,
+            auth.account_id,
+            provider=self.identity.provider,
+            deadline_error=request.deadline_error,
+            scope_key=scope,
+            force_fresh=request.force_fresh_allowance or not refresh_login,
+        )
+        return scope, generation
 
     async def _streamed(
         self,
@@ -533,15 +543,20 @@ class ResponsesAdapter:
         accumulator: ResponsesStream,
         timer: TurnTimer,
         auth: CodexClientAuth | None,
+        allowance_scope: str | None,
+        allowance_generation: int | None,
     ) -> AsyncIterator[StreamEvent]:
         sdk_stream = await client.responses.create(**with_large_fields_untyped(kwargs, ("input", "tools")))
-        if self.wire.route == "codex":
-            headers = getattr(getattr(sdk_stream, "response", None), "headers", None)
-            if isinstance(headers, Mapping):
-                with suppress(Exception):
-                    store_key = normalize_codex_scope_key(self._codex_home(auth), auth.owner if auth else None)
-                    record_codex_headers(store_key, headers)
         try:
+            if self.wire.route == "codex":
+                headers = getattr(getattr(sdk_stream, "response", None), "headers", None)
+                if isinstance(headers, Mapping):
+                    with suppress(Exception):
+                        owner = auth.owner if auth else None
+                        store_key = allowance_scope or normalize_codex_scope_key(self._codex_home(auth), owner)
+                        record_codex_headers(store_key, headers)
+                    if allowance_generation is not None:
+                        observe_codex_response_headers(allowance_scope, headers, generation=allowance_generation)
             async for frame in raw_stream(sdk_stream):
                 if is_heartbeat_event(frame):
                     continue
@@ -576,7 +591,7 @@ class ResponsesAdapter:
             else:
                 return
 
-    async def _stream_once(  # noqa: C901 - keep SDK error normalization and recovery at the request boundary
+    async def _stream_once(  # noqa: C901, PLR0912, PLR0915 - own admission, SDK recovery and cleanup in one attempt
         self,
         request: ModelRequest,
         static: Mapping[str, str],
@@ -592,6 +607,8 @@ class ResponsesAdapter:
         replay, client = None, None
         auth = None
         managed = False
+        allowance_scope: str | None = None
+        completed = False
         personal = self.settings.auth_scope == "user"
         try:
             client = await self.clients.client()
@@ -638,8 +655,9 @@ class ResponsesAdapter:
                 encrypted_replay_reset=self.wire.reset_scope if request.strip_encrypted_replay else None,
                 encrypted_owner=encrypted_owner,
             )
-            await self._before_send(request, kwargs, client, auth)
-            events = self._streamed(client, kwargs, accumulator, timer, auth)
+            allowance_scope, generation = await self._before_send(request, client, auth, refresh_login=refresh_login)
+            await request.on_send(sdk_request_body(kwargs, SDK_OPTION_KEYS))
+            events = self._streamed(client, kwargs, accumulator, timer, auth, allowance_scope, generation)
             async with closing_async_stream(events):
                 async for event in events:
                     yield event
@@ -667,25 +685,30 @@ class ResponsesAdapter:
             # ResponsesStream has already normalized the failure and identified any rejected media.
             self._marked(failure, dashboard=managed and not personal)
             raise
-        if not accumulator.ended:
-            # The stream stopped before the response ended, so the turn did not finish.
-            return
-        parts = accumulator.finish()
-        stop_reason = responses_stop_reason(parts)
-        for event in finished_turn(
-            self.identity,
-            timer,
-            content=parts.content,
-            reasoning=parts.reasoning,
-            tool_calls=parts.tool_calls,
-            provider_data=parts.provider_data,
-            meta=replace(parts.meta, cache_routing=cache_routing) if cache_routing is not None else parts.meta,
-            usage=parts.usage,
-            stop_reason=stop_reason,
-            raw_stop_reason=(
-                ("refusal" if stop_reason == "refusal" else parts.incomplete_reason or parts.status)
-                if stop_reason in ABNORMAL_STOP_REASONS
-                else None
-            ),
-        ):
-            yield event
+        else:
+            if not accumulator.ended:
+                # The stream stopped before the response ended, so the turn did not finish.
+                return
+            parts = accumulator.finish()
+            stop_reason = responses_stop_reason(parts)
+            for event in finished_turn(
+                self.identity,
+                timer,
+                content=parts.content,
+                reasoning=parts.reasoning,
+                tool_calls=parts.tool_calls,
+                provider_data=parts.provider_data,
+                meta=replace(parts.meta, cache_routing=cache_routing) if cache_routing is not None else parts.meta,
+                usage=parts.usage,
+                stop_reason=stop_reason,
+                raw_stop_reason=(
+                    ("refusal" if stop_reason == "refusal" else parts.incomplete_reason or parts.status)
+                    if stop_reason in ABNORMAL_STOP_REASONS
+                    else None
+                ),
+            ):
+                yield event
+            completed = parts.status == "completed"
+        finally:
+            if allowance_scope is not None and not completed:
+                invalidate_included_usage(allowance_scope)

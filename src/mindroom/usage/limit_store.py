@@ -7,12 +7,12 @@ import threading
 from collections import OrderedDict
 from contextlib import suppress
 from dataclasses import dataclass, fields
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
 
 __all__ = [
     "PassiveLimitReading",
@@ -22,12 +22,14 @@ __all__ = [
     "claude_window_metadata",
     "codex_window_metadata",
     "finite_float",
+    "format_codex_plan",
     "format_utc_iso",
     "get_passive_windows",
     "normalize_codex_scope_key",
     "parse_reset_timestamp",
     "record_claude_rate_limit",
     "record_codex_headers",
+    "record_codex_windows",
     "sort_windows",
 ]
 
@@ -67,10 +69,11 @@ class PassiveLimitReading:
 
     windows: tuple[PassiveWindow, ...]
     observed_at: datetime
+    plan: str | None = None
 
 
 _LOCK = threading.Lock()
-_STORE: OrderedDict[tuple[str, str], tuple[dict[str, PassiveWindow], datetime]] = OrderedDict()
+_STORE: OrderedDict[tuple[str, str], tuple[dict[str, tuple[PassiveWindow, datetime]], str | None]] = OrderedDict()
 
 
 def _utc(now: datetime | None) -> datetime:
@@ -86,7 +89,7 @@ def format_utc_iso(dt: datetime) -> str:
 def finite_float(value: object) -> float | None:
     """Parse a finite float from int/float/str, rejecting booleans, NaN, and Inf."""
     if isinstance(value, (int, float, str)) and not isinstance(value, bool):
-        with suppress(ValueError):
+        with suppress(OverflowError, ValueError):
             return parsed if math.isfinite(parsed := float(value)) else None
     return None
 
@@ -122,6 +125,16 @@ def normalize_codex_scope_key(codex_home: str | Path | None, owner: str | None =
     raw = str(codex_home).strip() if codex_home is not None else ""
     path = Path(raw or "~/.codex").expanduser().resolve(strict=False)
     return str(path) if owner is None else f"{path}\0{owner}"
+
+
+def format_codex_plan(raw_plan: object) -> str | None:
+    """Format a Codex plan for display, independently of allowance policy."""
+    if not isinstance(raw_plan, str) or not (plan := raw_plan.strip()):
+        return None
+    normalized = plan.lower()
+    return (
+        f"ChatGPT {normalized.title()}" if normalized in {"pro", "plus", "team", "enterprise", "free", "edu"} else plan
+    )
 
 
 def codex_window_metadata(slot: str, duration_mins: int | None) -> tuple[str, WindowKind, str]:
@@ -170,17 +183,45 @@ def sort_windows(windows: tuple[PassiveWindow, ...] | list[PassiveWindow]) -> tu
     )
 
 
-def _merge(provider: str, scope_key: str, windows: list[PassiveWindow], *, observed_at: datetime) -> None:
-    if not windows:
-        return
+def _store(key: tuple[str, str], readings: dict[str, tuple[PassiveWindow, datetime]], plan: str | None) -> None:
+    _STORE[key] = (readings, plan)
+    _STORE.move_to_end(key)
+    if len(_STORE) > _MAX_SCOPES:
+        _STORE.popitem(last=False)
+
+
+def _replace(
+    provider: str,
+    scope_key: str,
+    windows: Sequence[PassiveWindow],
+    *,
+    observed_at: datetime,
+    plan: str | None = None,
+) -> None:
     key = (provider, scope_key)
     with _LOCK:
-        merged = _STORE[key][0] if key in _STORE else {}
-        merged.update({w.id: w for w in windows})
-        _STORE[key] = (merged, observed_at)
-        _STORE.move_to_end(key)
-        while len(_STORE) > _MAX_SCOPES:
-            _STORE.popitem(last=False)
+        _, previous_plan = _STORE.get(key, ({}, None))
+        _store(key, {w.id: (w, observed_at) for w in windows}, plan if plan is not None else previous_plan)
+
+
+def _merge(provider: str, scope_key: str, window: PassiveWindow, *, observed_at: datetime) -> None:
+    key = (provider, scope_key)
+    with _LOCK:
+        readings, plan = _STORE.get(key, ({}, None))
+        readings[window.id] = (window, observed_at)
+        _store(key, readings, plan)
+
+
+def record_codex_windows(
+    scope_key: str,
+    windows: Sequence[PassiveWindow],
+    *,
+    plan: str | None = None,
+    now: datetime | None = None,
+) -> None:
+    """Replace the displayed Codex snapshot without granting permission to send."""
+    if scope_key:
+        _replace("codex", scope_key, windows, observed_at=_utc(now), plan=plan)
 
 
 def record_codex_headers(scope_key: str, headers: Mapping[str, object], *, now: datetime | None = None) -> None:
@@ -188,16 +229,26 @@ def record_codex_headers(scope_key: str, headers: Mapping[str, object], *, now: 
     if not scope_key:
         return
     lowered = {k.lower(): v for k, v in headers.items() if isinstance(k, str)}
+    observed_at = _utc(now)
     parsed: list[PassiveWindow] = []
     for slot in ("primary", "secondary"):
-        if (used := finite_float(lowered.get(f"x-codex-{slot}-used-percent"))) is None:
+        prefix = f"x-codex-{slot}-"
+        if (used := finite_float(lowered.get(prefix + "used-percent"))) is None:
             continue
-        raw_mins = finite_float(lowered.get(f"x-codex-{slot}-window-minutes"))
-        duration = round(raw_mins) if raw_mins is not None and raw_mins > 0 else None
+        duration = None
+        if (key := prefix + "window-minutes") in lowered:
+            if (mins := finite_float(lowered[key])) is None or mins <= 0:
+                continue
+            duration = round(mins)
         wid, kind, label = codex_window_metadata(slot, duration)
-        resets_at = parse_reset_timestamp(lowered.get(f"x-codex-{slot}-reset-at"))
+        resets_at = parse_reset_timestamp(lowered.get(prefix + "reset-at"))
+        if resets_at is None and (after := finite_float(lowered.get(prefix + "reset-after-seconds"))) and after > 0:
+            with suppress(OverflowError):
+                resets_at = format_utc_iso(observed_at + timedelta(seconds=after))
         parsed.append(build_window(wid, kind, label, used, duration, resets_at))
-    _merge("codex", scope_key, parsed, observed_at=_utc(now))
+    if any(k.startswith(("x-codex-primary-", "x-codex-secondary-")) for k in lowered):
+        plan = format_codex_plan(lowered.get("x-codex-plan-type"))
+        _replace("codex", scope_key, parsed, observed_at=observed_at, plan=plan)
 
 
 def record_claude_rate_limit(
@@ -215,7 +266,7 @@ def record_claude_rate_limit(
         return
     wid, kind, label, duration = claude_window_metadata(rate_limit_type)
     window = build_window(wid, kind, label, fraction * 100.0, duration, parse_reset_timestamp(resets_at))
-    _merge("claude_code", scope_key, [window], observed_at=_utc(now))
+    _merge("claude_code", scope_key, window, observed_at=_utc(now))
 
 
 def get_passive_windows(provider: str, scope_key: str) -> PassiveLimitReading | None:
@@ -226,7 +277,8 @@ def get_passive_windows(provider: str, scope_key: str) -> PassiveLimitReading | 
         if state is None or not state[0]:
             return None
         _STORE.move_to_end(key)
-        return PassiveLimitReading(windows=sort_windows(list(state[0].values())), observed_at=state[1])
+        windows, times = zip(*state[0].values(), strict=True)
+        return PassiveLimitReading(windows=sort_windows(windows), observed_at=min(times), plan=state[1])
 
 
 def _clear() -> None:

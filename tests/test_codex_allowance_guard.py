@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import dataclass, field, replace
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Literal
 from unittest.mock import AsyncMock, Mock
 
@@ -25,12 +26,13 @@ from mindroom.history.summary_fork import compaction_fork_request
 from mindroom.llm.errors import CODEX_INCLUDED_USAGE_BLOCKED, AuthenticationFailed, ProviderError
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import complete
+from mindroom.llm.provider import AttemptDeadlineError, complete
 from mindroom.providers import registry
 from mindroom.providers.openai import codex_usage
 from mindroom.providers.openai.build import build_provider
-from mindroom.providers.openai.codex_auth import user_codex_home, write_codex_auth
+from mindroom.providers.openai.codex_auth import codex_login_owner, user_codex_home, write_codex_auth
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
+from mindroom.usage import limit_store
 from tests.history_helpers import _completed_run, _summarizer
 from tests.providers.golden_support import PacedBytes, encoded_response, httpx2_transport, sse_response
 from tests.providers.openai_family_support import unsigned_jwt
@@ -50,6 +52,18 @@ _ALLOWED = {"allowed": True, "limit_reached": False, "primary_window": None, "se
 _DENIED = {**_ALLOWED, "allowed": False, "limit_reached": True, "secondary_window": {**_WINDOW, "used_percent": 0}}
 _EXTRA_LIMIT = {"limit_name": "Other Codex limit", "metered_feature": "other", "rate_limit": _ALLOWED}
 _PAYLOAD = {"plan_type": "pro", "account_id": "acct-work", "rate_limit": _ALLOWED}
+_SAFE_WINDOW = {**_WINDOW, "used_percent": 12}
+_SAFE_LIMIT = {**_ALLOWED, "primary_window": _SAFE_WINDOW, "secondary_window": None}
+_SAFE_PAYLOAD = _PAYLOAD | {"rate_limit": _SAFE_LIMIT}
+_HEADERS = {
+    "x-codex-primary-used-percent": "17",
+    "x-codex-primary-window-minutes": "10080",
+    "x-codex-primary-reset-at": str(_WINDOW["reset_at"]),
+    "x-codex-secondary-used-percent": "0",
+    "x-codex-secondary-window-minutes": "0",
+    "x-codex-active-limit": "premium",
+    "X-Codex-Plan-Type": " Pro ",
+}
 
 
 @dataclass
@@ -58,6 +72,12 @@ class _Traffic:
     replies: list[httpx.Response] = field(default_factory=list)
     checks: list[httpx.Request] = field(default_factory=list)
     sends: list[httpx2.Request] = field(default_factory=list)
+
+
+@pytest.fixture(autouse=True)
+def _clear_stores() -> None:
+    codex_usage._clear_allowance_cache()
+    limit_store._clear()
 
 
 def _model(extra: dict[str, object], **kwargs: object) -> ModelConfig:
@@ -510,3 +530,286 @@ async def test_provider_retries_need_fresh_permission(
     assert [r.headers["authorization"] for r in traffic.sends] == [old]
     assert [r.headers["authorization"] for r in traffic.checks] == [old, f"Bearer {fresh}" if status == 401 else old]
     assert traffic.checks[1].headers["chatgpt-account-id"] == expected_account
+
+
+async def _verify(
+    *,
+    scope: str | None = "work",
+    bearer: str = "fixture-token",
+    account: str = "acct-work",
+    deadline: AttemptDeadlineError | None = None,
+    provider: str = "Codex",
+    force_fresh: bool = False,
+) -> int:
+    return await codex_usage.require_included_usage(
+        bearer,
+        account,
+        provider=provider,
+        deadline_error=deadline,
+        scope_key=scope,
+        force_fresh=force_fresh,
+    )
+
+
+@pytest.mark.asyncio
+async def test_clean_codex_stream_reuses_allowance_and_updates_display(tmp_path: Path, traffic: _Traffic) -> None:
+    paths = _encrypted_paths(tmp_path)
+    _login(paths, "work")
+    provider = _guarded_provider(paths)
+    traffic.usage.append(httpx.Response(200, json=_SAFE_PAYLOAD))
+    reply = encoded_response(_responses_reply(*_text_events("Answered"), _completed()))
+    reply.headers.update(_HEADERS)
+    traffic.replies.append(reply)
+
+    await complete(provider, _REQUEST)
+    await complete(provider, _REQUEST)
+
+    assert (len(traffic.checks), len(traffic.sends)) == (1, 2)
+    home = user_codex_home(paths.storage_root, _ALICE, "work")
+    owner = codex_login_owner(codex_home=home, credentials_manager=get_runtime_credentials_manager(paths))
+    scope = limit_store.normalize_codex_scope_key(home, owner)
+    reading = limit_store.get_passive_windows("codex", scope)
+    assert reading is not None
+    assert reading.plan == "ChatGPT Pro"
+    assert [(w.id, w.used_percent) for w in reading.windows] == [("seven_day", 17)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["truncated", "retry"])
+async def test_unclean_attempt_drops_a_warm_grant(tmp_path: Path, traffic: _Traffic, failure: str) -> None:
+    paths = _encrypted_paths(tmp_path)
+    _login(paths, "work")
+    provider = _guarded_provider(paths)
+    denial = httpx.Response(200, json=_PAYLOAD | {"rate_limit": _DENIED})
+    traffic.usage.extend((httpx.Response(200, json=_SAFE_PAYLOAD), denial))
+    await complete(provider, _REQUEST)
+    if failure == "truncated":
+        traffic.replies.append(encoded_response(_responses_reply(*_text_events("Partial"))))
+        with pytest.raises(ProviderError):
+            await complete(provider, _REQUEST)
+        assert len(traffic.checks) == 1
+    else:
+        retry = httpx.Response(503, headers={"Retry-After": "0.001"}, json={"error": {"message": "Retry"}})
+        traffic.replies.append(retry)
+    with pytest.raises(ProviderError, match="included usage is exhausted"):
+        await complete(provider, _REQUEST)
+    assert (len(traffic.checks), len(traffic.sends)) == (2, 2)
+
+
+@pytest.mark.parametrize(("home", "owner"), [(None, "owner"), (" ", "owner"), ("/codex", None), ("/codex", " ")])
+def test_cache_scope_requires_both_home_and_owner(home: str | None, owner: str | None) -> None:
+    assert codex_usage.codex_allowance_scope_key(home, owner) is None
+
+
+@pytest.mark.asyncio
+async def test_grants_are_bound_to_token_account_and_scope(traffic: _Traffic) -> None:
+    traffic.usage.extend(httpx.Response(200, json=_SAFE_PAYLOAD | {"account_id": None}) for _ in range(6))
+    first = await _verify()
+    deadline = AttemptDeadlineError(ProviderError("unchanged", provider="Codex"))
+    old_error = deadline.error
+    assert await _verify(deadline=deadline) == first
+    assert deadline.error is old_error
+    rotated = await _verify(bearer="rotated")
+    assert rotated != first
+    assert await _verify(bearer="rotated", account="different-account") != rotated
+    await _verify(scope="other")
+    await _verify(scope=None)
+    await _verify(scope=None)
+    assert len(traffic.checks) == 6
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["ttl", "earlier-passive-reset"])
+async def test_passive_updates_never_extend_ttl_and_can_advance_reset(
+    traffic: _Traffic,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    wall, mono = [_WINDOW["reset_at"] - 600], [100.0]
+    monkeypatch.setattr(codex_usage, "time", SimpleNamespace(time=lambda: wall[0], monotonic=lambda: mono[0]))
+    traffic.usage.extend(httpx.Response(200, json=_SAFE_PAYLOAD) for _ in range(2))
+    generation = await _verify()
+    mono[0] += 899
+    wall[0] += 60
+    codex_usage.observe_codex_response_headers(
+        "work",
+        _HEADERS | {"x-codex-primary-reset-at": "", "x-codex-primary-reset-after-seconds": "480"},
+        generation=generation,
+    )
+    assert await _verify() == generation
+    if mode == "ttl":
+        mono[0] += 1
+    else:
+        wall[0] += 480
+    assert await _verify() > generation
+    assert len(traffic.checks) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("extra", "window"),
+    [
+        ({}, _SAFE_WINDOW | {"used_percent": 90}),
+        ({}, _SAFE_WINDOW | {"reset_after_seconds": 0}),
+        ({}, _SAFE_WINDOW | {"reset_at": 1}),
+        ({"additional_rate_limits": [_EXTRA_LIMIT]}, _SAFE_WINDOW),
+    ],
+)
+async def test_allowed_but_unsafe_to_cache_is_probed_each_time(
+    traffic: _Traffic,
+    extra: dict[str, object],
+    window: dict[str, int],
+) -> None:
+    payload = _SAFE_PAYLOAD | extra | {"rate_limit": _SAFE_LIMIT | {"primary_window": window}}
+    traffic.usage.extend(httpx.Response(200, json=payload) for _ in range(2))
+    await _verify()
+    await _verify()
+    assert len(traffic.checks) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"x-codex-rate-limit-reached-type": "primary"},
+        {"X-Codex-Plan-Type": "plus"},
+        {"x-codex-spark-primary-used-percent": "1"},
+        {"x-other-secondary-used-percent": "1"},
+        {"x-other-limit-name": "Another limit"},
+        {"x-codex-secondary-window-minutes": "0", "x-codex-secondary-used-percent": "1"},
+        {"x-codex-secondary-window-minutes": "bad", "x-codex-secondary-used-percent": "NaN"},
+        {"x-codex-primary-used-percent": "-1"},
+        {"x-codex-primary-used-percent": "90"},
+        {"x-codex-primary-used-percent": "inf"},
+        {"x-codex-primary-window-minutes": "10080.5"},
+        {"x-codex-primary-window-minutes": "300"},
+        {"x-codex-primary-window-minutes": None},
+        {"x-codex-primary-reset-at": "1"},
+        {"x-codex-primary-reset-at": str(_WINDOW["reset_at"] + 61)},
+        {"x-codex-primary-used-percent": None, "x-codex-primary-window-minutes": "0"},
+    ],
+)
+async def test_contradictory_passive_headers_force_next_probe(traffic: _Traffic, headers: dict[str, object]) -> None:
+    traffic.usage.extend(httpx.Response(200, json=_SAFE_PAYLOAD) for _ in range(2))
+    generation = await _verify()
+    codex_usage.observe_codex_response_headers("work", _HEADERS | headers, generation=generation)
+    assert await _verify() > generation
+    # A late response from the invalidated generation must not affect the new grant.
+    codex_usage.observe_codex_response_headers("work", _HEADERS | headers, generation=generation)
+    await _verify()
+    assert len(traffic.checks) == 2
+
+
+@pytest.mark.asyncio
+async def test_probe_publishes_allow_and_deny_but_never_uses_display_as_permission(traffic: _Traffic) -> None:
+    limit_store.record_codex_headers("work", _HEADERS)
+    codex_usage.observe_codex_response_headers("work", _HEADERS, generation=0)
+    denied = _SAFE_PAYLOAD | {"rate_limit": _DENIED}
+    traffic.usage.extend(
+        [
+            httpx.Response(200, json=denied),
+            httpx.Response(200, json=denied | {"account_id": "foreign"}),
+            httpx.Response(429),
+            httpx.Response(200, json=_SAFE_PAYLOAD),
+        ],
+    )
+    with pytest.raises(ProviderError, match="exhausted"):
+        await _verify()
+    reading = limit_store.get_passive_windows("codex", "work")
+    assert reading is not None
+    assert reading.windows[0].used_percent == 0
+    for _ in range(2):
+        with pytest.raises(ProviderError, match="Could not verify"):
+            await _verify()
+        assert limit_store.get_passive_windows("codex", "work") == reading
+    await _verify()
+    reading = limit_store.get_passive_windows("codex", "work")
+    assert reading is not None
+    assert reading.windows[0].used_percent == 12
+    assert len(traffic.checks) == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["denied", "cancel-one", "cancel-all"])
+async def test_shared_probe_waiter_deadlines_and_cancellation(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    started, release, cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def read(*_args: object, **_kwargs: object) -> dict[str, object]:
+        started.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return _PAYLOAD | {"rate_limit": _DENIED} if mode == "denied" else _SAFE_PAYLOAD
+
+    probe = AsyncMock(side_effect=read)
+    monkeypatch.setattr(codex_usage, "_read_usage", probe)
+    first, second = AttemptDeadlineError(), AttemptDeadlineError()
+    one = asyncio.create_task(_verify(deadline=first, provider="First"))
+    await started.wait()
+    two = asyncio.create_task(_verify(deadline=second, provider="Second"))
+    await asyncio.sleep(0)  # Let the second caller join the blocked read.
+    assert first.error is not None
+    assert second.error is not None
+    assert first.error is not second.error
+    if mode == "denied":
+        release.set()
+        with pytest.raises(ProviderError, match="exhausted") as one_error:
+            await one
+        with pytest.raises(ProviderError, match="exhausted") as two_error:
+            await two
+        assert one_error.value is not two_error.value
+        assert (one_error.value.provider, two_error.value.provider) == ("First", "Second")
+        assert first.error is second.error is None
+    else:
+        one.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await one
+        assert first.error is not None
+        assert first.error.code == CODEX_INCLUDED_USAGE_BLOCKED
+        assert not cancelled.is_set()
+        if mode == "cancel-all":
+            two.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await two
+            await cancelled.wait()
+            assert second.error is not None
+        else:
+            release.set()
+            assert await two == await _verify()
+            assert second.error is None
+    probe.assert_awaited_once()
+    if mode == "cancel-all":
+        release.set()
+        await _verify()
+        assert probe.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_force_fresh_retires_a_pending_probe_and_bypasses_the_new_grant(monkeypatch: pytest.MonkeyPatch) -> None:
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def read(*_args: object, **_kwargs: object) -> dict[str, object]:
+        if not started.is_set():
+            started.set()
+            await release.wait()
+            return _SAFE_PAYLOAD | {"plan_type": "plus"}
+        return _SAFE_PAYLOAD
+
+    probe = AsyncMock(side_effect=read)
+    monkeypatch.setattr(codex_usage, "_read_usage", probe)
+    old = asyncio.create_task(_verify())
+    try:
+        await started.wait()
+        fresh = await _verify(force_fresh=True)
+    finally:
+        release.set()
+        previous = await old
+    assert fresh > previous
+    assert await _verify() == fresh
+    reading = limit_store.get_passive_windows("codex", "work")
+    assert reading is not None
+    assert reading.plan == "ChatGPT Pro"
+    assert await _verify(force_fresh=True) > fresh
+    assert probe.await_count == 3

@@ -9,7 +9,8 @@ import os
 import stat
 import sys
 import threading
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -24,7 +25,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing
-from mindroom.constants import resolve_primary_runtime_paths
+from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.llm.provider import Capabilities, ModelIdentity, ModelRequest
 from mindroom.llm.runs import RunRecord
@@ -41,7 +42,7 @@ from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
 from mindroom.usage import limit_store, provider_limits, provider_probes
 from mindroom.usage.limit_store import PassiveWindow, build_window, normalize_codex_scope_key
-from mindroom.usage.provider_accounts import discover_accounts
+from mindroom.usage.provider_accounts import AccountSpec, discover_accounts
 from mindroom.usage.provider_analytics import (
     AgentUsage7d,
     DailyAccountUsage,
@@ -418,6 +419,47 @@ def test_limit_store_codex_and_claude_parsing(monkeypatch: pytest.MonkeyPatch) -
     assert limit_store.get_passive_windows("codex", "scope-2") is None
     assert limit_store.get_passive_windows("codex", "scope-1") is not None
     assert limit_store.get_passive_windows("codex", "scope-3") is not None
+
+
+def test_codex_window_snapshots_replace_slots_and_keep_plan() -> None:
+    """The empty secondary from a one-window login cannot replace its real primary reading."""
+    limit_store.record_codex_headers(
+        "managed",
+        {"x-codex-primary-used-percent": "45", "x-codex-plan-type": " pRo "},
+        now=FIXED_NOW,
+    )
+    later = FIXED_NOW + timedelta(minutes=1)
+    limit_store.record_codex_headers(
+        "managed",
+        {
+            "x-codex-primary-used-percent": "30",
+            "x-codex-primary-window-minutes": "10080",
+            "x-codex-primary-reset-after-seconds": "60",
+            "x-codex-secondary-used-percent": "0",
+            "x-codex-secondary-window-minutes": "0",
+        },
+        now=later,
+    )
+    reading = limit_store.get_passive_windows("codex", "managed")
+    assert reading is not None
+    assert reading.observed_at == later
+    assert reading.plan == "ChatGPT Pro"
+    assert [(w.id, w.used_percent, w.resets_at) for w in reading.windows] == [
+        ("seven_day", 30, limit_store.format_utc_iso(later + timedelta(minutes=1))),
+    ]
+
+
+def test_claude_reading_age_is_the_oldest_merged_bucket() -> None:
+    """A newer update to one window does not make all the other cached windows fresh."""
+    later = FIXED_NOW + timedelta(minutes=1)
+    record = limit_store.record_claude_rate_limit
+    record("scope", rate_limit_type="seven_day", utilization=0.3, resets_at=None, now=FIXED_NOW)
+    for bucket, age in (("five_hour", FIXED_NOW), ("seven_day", later)):
+        record("scope", rate_limit_type=bucket, utilization=0.5, resets_at=None, now=later)
+        reading = limit_store.get_passive_windows("claude_code", "scope")
+        assert reading is not None
+        assert len(reading.windows) == 2
+        assert reading.observed_at == age
 
 
 @pytest.mark.asyncio
@@ -2746,3 +2788,129 @@ async def test_unavailable_shared_codex_credentials_manager_does_not_fall_back_t
     snapshot = await get_provider_usage_snapshot(config=config, runtime_paths=paths)
     [account] = snapshot.accounts
     assert account.unavailable_reason == "not_signed_in"
+
+
+def _panel_setup(tmp_path: Path, mp: pytest.MonkeyPatch, *, managed: bool = True) -> tuple[Config, RuntimePaths, Path]:
+    host = tmp_path / "host-codex"
+    paths = resolve_primary_runtime_paths(storage_path=tmp_path, process_env={"CODEX_HOME": str(host)})
+    home = shared_codex_home(paths.storage_root) if managed else host
+    _panel_login(paths, home, managed=managed)
+    mp.setattr(provider_limits, "collect_admin_daily_usage_with_entities", lambda **_: _empty_daily_usage())
+    return Config(models={"default": ModelConfig(provider="codex", id="gpt-6.2-sol")}), paths, home
+
+
+def _panel_login(paths: RuntimePaths, home: Path, *, account: str = "first", managed: bool = True) -> None:
+    write_codex_auth(
+        home,
+        {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 4102444800}), "account_id": account}},
+        credentials_manager=get_runtime_credentials_manager(paths) if managed else None,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["fresh", "stale", "future", "reset", "no-reset", "refresh", "host"])
+async def test_dashboard_codex_passive_first_only_for_fresh_managed_windows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """Only fresh, unreset observations from the managed login skip the active Usage/Limits probe."""
+    config, paths, _ = _panel_setup(tmp_path, monkeypatch, managed=mode != "host")
+    [spec] = discover_accounts(config, paths)
+    observed = FIXED_NOW + timedelta(seconds={"stale": -900, "future": 1}.get(mode, -1))
+    ends_at = FIXED_NOW if mode == "reset" else FIXED_NOW + timedelta(minutes=1)
+    reset = None if mode == "no-reset" else limit_store.format_utc_iso(ends_at)
+    passive_window = build_window("five_hour", "session", "5-hour window", 42, 300, reset)
+    limit_store.record_codex_windows(spec.scope_key, [passive_window], plan="ChatGPT Pro", now=observed)
+    active_window = replace(passive_window, used_percent=25, remaining_percent=75)
+    probe = AsyncMock(return_value=provider_probes.ProbeResult(windows=(active_window,), succeeded=True))
+    monkeypatch.setattr(provider_limits, "probe_codex", probe)
+
+    refresh = mode == "refresh"
+    result = await get_provider_usage_snapshot(config=config, runtime_paths=paths, now=FIXED_NOW, force_refresh=refresh)
+    [account] = result.accounts
+    assert not account.stale
+    assert account.windows == ((passive_window,) if mode == "fresh" else (active_window,))
+    if mode == "fresh":
+        assert account.plan == account.account_label == "ChatGPT Pro"
+        assert account.checked_at == limit_store.format_utc_iso(observed)
+        probe.assert_not_awaited()
+    else:
+        probe.assert_awaited_once()
+        reading = limit_store.get_passive_windows("codex", spec.scope_key)
+        assert reading is not None
+        assert reading.windows == (passive_window,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("signed_out", [False, True])
+async def test_dashboard_checks_managed_login_again_after_discovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    signed_out: bool,
+) -> None:
+    """A replacement or deletion between discovery and probe must not show the old login's reading."""
+    config, paths, home = _panel_setup(tmp_path, monkeypatch)
+    specs = discover_accounts(config, paths)
+    monkeypatch.setattr(provider_limits, "discover_accounts", lambda *_: specs)
+    limit_store.record_codex_headers(
+        specs[0].scope_key,
+        {"x-codex-primary-used-percent": "20", "x-codex-primary-reset-after-seconds": "60"},
+        now=FIXED_NOW,
+    )
+    if signed_out:
+        assert delete_codex_auth(home)
+    else:
+        _panel_login(paths, home, account="replacement")
+    probe = AsyncMock()
+    monkeypatch.setattr(provider_limits, "probe_codex", probe)
+
+    snapshot = await get_provider_usage_snapshot(config=config, runtime_paths=paths, now=FIXED_NOW)
+    [account] = snapshot.accounts
+    assert account.windows == ()
+    assert account.unavailable_reason == "not_signed_in"
+    probe.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_refresh_does_not_join_inflight_passive_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A cold click on Refresh performs an active probe even while a passive snapshot is in flight."""
+    config, paths, _ = _panel_setup(tmp_path, monkeypatch)
+    [spec] = discover_accounts(config, paths)
+    limit_store.record_codex_headers(
+        spec.scope_key,
+        {"x-codex-primary-used-percent": "20", "x-codex-primary-reset-after-seconds": "60"},
+        now=FIXED_NOW,
+    )
+    entered, release = asyncio.Event(), asyncio.Event()
+    original = provider_limits._probe_account
+
+    async def wait_for_passive(
+        account: AccountSpec,
+        now: datetime,
+        config: Config,
+        paths: RuntimePaths,
+        *,
+        force_refresh: bool = False,
+    ) -> provider_probes.ProbeResult:
+        if not force_refresh:
+            entered.set()
+            await release.wait()
+        return await original(account, now, config, paths, force_refresh=force_refresh)
+
+    monkeypatch.setattr(provider_limits, "_probe_account", wait_for_passive)
+    probe = AsyncMock(return_value=provider_probes.ProbeResult(plan="Active plan", succeeded=True))
+    monkeypatch.setattr(provider_limits, "probe_codex", probe)
+    passive = asyncio.create_task(get_provider_usage_snapshot(config=config, runtime_paths=paths, now=FIXED_NOW))
+    try:
+        await entered.wait()
+        forced = await asyncio.wait_for(
+            get_provider_usage_snapshot(config=config, runtime_paths=paths, now=FIXED_NOW, force_refresh=True),
+            timeout=2,
+        )
+        assert forced.accounts[0].plan == "Active plan"
+    finally:
+        release.set()
+        ordinary = await passive
+    assert ordinary.accounts[0].windows[0].used_percent == 20
+    probe.assert_awaited_once()

@@ -665,6 +665,7 @@ async def test_input_specific_rejection_retries_without_learning() -> None:
 
     assert inner.requests[1].messages[0].images is None
     assert inner.requests[2].messages[0].images == [_image()]
+    assert [sent.force_fresh_allowance for sent in inner.requests] == [False, True, False]
     assert isinstance(retried, TurnCompleted)
     assert isinstance(sent_as_asked, TurnCompleted)
     assert retried.message.meta.attempt_rewritten is True
@@ -678,6 +679,7 @@ async def test_a_plain_retry_resends_the_request_and_marks_nothing() -> None:
 
     finished = (await drain(provider, ModelRequest(messages=[_user()])))[-1]
 
+    assert [sent.force_fresh_allowance for sent in inner.requests] == [False, True]
     assert isinstance(finished, TurnCompleted)
     assert finished.message.meta.attempt_rewritten is False
 

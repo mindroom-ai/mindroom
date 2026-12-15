@@ -29,6 +29,7 @@ from mindroom.usage.limit_store import (
     claude_window_metadata,
     codex_window_metadata,
     finite_float,
+    format_codex_plan,
     format_utc_iso,
     normalize_codex_scope_key,
     parse_reset_timestamp,
@@ -53,14 +54,6 @@ _OPENROUTER_KEY_URL = f"{OPENROUTER_BASE_URL_DEFAULT}/key"
 
 _CLAUDE_PLAN_RE = re.compile(r"Claude (Pro|Team|Enterprise|Max( \d+x)?)")
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
-_CODEX_PLANS = {
-    "pro": "ChatGPT Pro",
-    "plus": "ChatGPT Plus",
-    "team": "ChatGPT Team",
-    "enterprise": "ChatGPT Enterprise",
-    "free": "ChatGPT Free",
-    "edu": "ChatGPT Edu",
-}
 _CLAUDE_ISOLATION_ENV = {
     "DISABLE_AUTOUPDATER": "1",
     "DISABLE_TELEMETRY": "1",
@@ -106,12 +99,7 @@ def _as_mapping(value: object) -> Mapping[str, Any] | None:
 
 
 def _parse_codex_payload(data: Mapping[str, Any], now: datetime) -> ProbeResult:
-    raw_plan = data.get("plan_type")
-    plan = (
-        _CODEX_PLANS.get(raw_plan.strip().lower(), raw_plan.strip())
-        if isinstance(raw_plan, str) and raw_plan.strip()
-        else None
-    )
+    plan = format_codex_plan(data.get("plan_type"))
     rate_limit = _as_mapping(data.get("rate_limit")) or {}
     windows: list[PassiveWindow] = []
     for slot, default_mins in (("primary", 300), ("secondary", 10080)):
