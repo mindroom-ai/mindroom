@@ -283,6 +283,7 @@ async def test_unlink_only_mirrors_a_marker_visible_to_its_local_audience(
 async def _check_encrypted_link_and_send_tools(
     client: MindRoomAsyncClient,
     wire_events: list[dict[str, Any]],
+    send_attempts: list[str],
     reject_marker: asyncio.Event,
 ) -> None:
     opaque = new_link_id()
@@ -309,7 +310,7 @@ async def _check_encrypted_link_and_send_tools(
         decrypt.assert_not_called()
     assert linked["status"] == unlinked["status"] == "error"
     assert "$b" not in json.dumps([linked, unlinked])
-    assert len(wire_events) == 2
+    assert len(send_attempts) == len(wire_events) == 2
 
     receipt = json.loads(
         await MatrixMessageTools().matrix_message(action="send", new_thread=True, message="ordinary memo"),
@@ -333,6 +334,7 @@ async def test_historical_encrypted_links_do_not_authorize_tool_writes_or_change
     no_key = "@no-key:example.org"
     shares: list[dict[str, Any]] = []
     wire_events: list[dict[str, Any]] = []
+    send_attempts: list[str] = []
     reject_marker = asyncio.Event()
     ciphertext_reads: list[str] = []
 
@@ -341,6 +343,8 @@ async def test_historical_encrypted_links_do_not_authorize_tool_writes_or_change
         request: web.Request,
         handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
     ) -> web.StreamResponse:
+        if "/send/" in request.path:
+            send_attempts.append(request.path)
         if "/event/" in request.path:
             return _link_point_read(request.path.rsplit("/", 1)[-1], wire_events, ciphertext_reads)
         if "/relations/" in request.path:
@@ -403,10 +407,10 @@ async def test_historical_encrypted_links_do_not_authorize_tool_writes_or_change
                 ),
                 tool_runtime_context(ctx),
             ):
-                await _check_encrypted_link_and_send_tools(client, wire_events, reject_marker)
+                await _check_encrypted_link_and_send_tools(client, wire_events, send_attempts, reject_marker)
                 await _check_conflicting_ciphertext(ctx, client, room, wire_events[-1]["event_id"])
                 assert ciphertext_reads == [wire_events[-1]["event_id"]] * 2
-                assert len(wire_events) == 3
+                assert len(send_attempts) == len(wire_events) == 3
             assert any(PEER in share for share in shares)
             assert all(no_key not in share for share in shares)
         finally:

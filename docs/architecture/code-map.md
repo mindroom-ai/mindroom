@@ -806,6 +806,7 @@ Matrix sync callback
 | `custom_tools/react.py` | Reaction-only agent tool: reacts in the current room under `matrix_message`'s per-room rate limit |
 | `custom_tools/room_read_history.py` | Requester history-visibility window shared by the agent's Matrix read tools |
 | `custom_tools/thread_links.py`, `custom_tools/thread_link_access.py`, `custom_tools/thread_link_reads.py` | Manual thread-link writes and bounded evidence discovery, restricted to the requester’s access and the output audience |
+| `custom_tools/thread_link_markers.py` | Local marker reads, manual pair matching, and cancellation checks shared by link operations and discovery |
 | `matrix/thread_links.py` | Thread-link wire encoding and validation, including supported Matrix and MindRoom Chat permalinks |
 | `custom_tools/matrix_user.py` | The `matrix_user` toolkit: a personal agent reads Matrix as its owner, and writes as them, on a client created per call |
 | `custom_tools/matrix_user_authority.py` | Whom a `matrix_user` call acts as: the owner of the personal agent making it, decided by the call's identity and room alone |

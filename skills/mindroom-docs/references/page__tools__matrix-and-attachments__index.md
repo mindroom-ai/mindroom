@@ -109,14 +109,22 @@ matrix_voice_message(
 
 ## thread_links
 
-Enable `thread_links` on an agent to work with links from its current thread. The tool uses normal [tool approvals](https://docs.mindroom.chat/tool-approval/) and supports action-scoped grants.
+Enable `thread_links` on an agent to work with links from its current thread.
+The tool uses normal [tool approvals](https://docs.mindroom.chat/tool-approval/) and supports action-scoped grants.
 
-- `thread_links(action="list", thread_id=None, room_id=None, room_page=0, result_page=0)` groups evidence by counterpart. Each result includes the room and thread IDs, a kind (`manual`, `started`, `sent`, `fork`, or `reference`), a direction from the current thread (`both`, `out`, or `in`), and the exact `here_event_id` and `there_event_id` jump points. Follow `next_result_page` within a batch, then pass `next_room_page` as `room_page` to scan another batch of rooms. Supply a counterpart to check it directly.
-- `thread_links(action="link", thread_id="$otherThread", room_id=None)` adds a two-way manual link. It does not add a reply or copy history.
-- `thread_links(action="unlink", thread_id="$otherThread", room_id=None)` removes known manual links from either end. Starts, sends, forks and references stay visible when their evidence remains.
+- `thread_links(action="list", thread_id=None, room_id=None, room_page=0, result_page=0)` groups evidence by counterpart.
+  Each entry in `links` contains `room_id`, `thread_id`, and an `evidence` list.
+  Each evidence item has a `kind` (`manual`, `started`, `sent`, `fork`, or `reference`), a `direction` from the current thread (`both`, `out`, or `in`), and the exact `here_event_id` and `there_event_id` jump points.
+  Follow `next_result_page` within a batch, then pass `next_room_page` as `room_page` to scan another batch of rooms.
+  Supply a counterpart to check it directly.
+- `thread_links(action="link", thread_id="$otherThread", room_id=None)` adds a two-way manual link.
+  It does not add a reply or copy history.
+- `thread_links(action="unlink", thread_id="$otherThread", room_id=None)` removes known manual links from either end.
+  Starts, sends, forks and references stay visible when their evidence remains.
 
 Select a counterpart by its root or reply event ID.
-`room_id` defaults to the current room and also accepts an alias or a joined room's name.
+`room_id` selects the counterpart's room and defaults to the current room; it also accepts an alias or a joined room's name.
+Passing `room_id` requires `thread_id`; `room_id` alone is rejected, not used as a list filter.
 Lists report `coverage: "partial"`: the runtime checks bounded recent Matrix records and messages it has already indexed, not all history.
 Listing, linking, and unlinking all require both rooms to be verified as unencrypted.
 Use MindRoom Chat for encrypted links on a device that can decrypt their evidence.
