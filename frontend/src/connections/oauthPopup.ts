@@ -5,6 +5,8 @@ export interface OAuthAuthorization {
   auth_url: string;
   completion_origin: string;
   flow_id?: string | null;
+  /** Private proof for the Chat return-code flow, never part of the browser link. */
+  completion_secret?: string;
 }
 
 /** Loopback names and addresses, or a literal private address, where MindRoom serves the portal over plain HTTP. */
