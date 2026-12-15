@@ -21,6 +21,7 @@ import pytest_asyncio
 
 from mindroom.ai_policy import AIPolicyScope, current_ai_policy_scope
 from mindroom.approval.tool_approval import ToolApprovalDecision
+from mindroom.cancellation import request_task_cancel
 from mindroom.config.agent import AgentConfig
 from mindroom.config.models import DefaultsConfig
 from mindroom.constants import DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES
@@ -860,6 +861,43 @@ async def test_launch_is_idempotent_and_never_starts_an_ended_run(stack: Workflo
     late = await stack.engine.launch(stack.run_id, stack.context)
 
     assert (late.state, late.attempt, len(stack.scripts.launched)) == (WorkflowRunState.CANCELLED, 1, 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("process_shutdown", [False, True], ids=["user-stop", "process-shutdown"])
+async def test_inline_attend_cancellation_during_listener_drain(tmp_path: Path, *, process_shutdown: bool) -> None:
+    """Only a process-shutdown cancellation leaves the inline run for the next primary."""
+    origin = "inline:call-1"
+    with workflow_stack(tmp_path) as stack:
+        run = stack.reserve("def main(args): return args", origin_job_id=origin)
+
+        async def reserve() -> WorkflowRun:
+            return run
+
+        try:
+            async with asyncio.TaskGroup() as tasks:
+                waiter = tasks.create_task(stack.engine.attend(origin, reserve, stack.context))
+                await stack.until(lambda: stack.store.get_run(run.run_id).state is WorkflowRunState.RUNNING)
+                stack.engine.begin_shutdown()
+                assert not stack.engine.closed
+                orchestrator = stack.context.orchestrator
+                assert orchestrator is not None
+                assert orchestrator.running
+
+                request_task_cancel(
+                    waiter,
+                    cancel_source=None if process_shutdown else "user_stop",
+                    process_shutdown=process_shutdown,
+                )
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(waiter, SETTLE_TIMEOUT_SECONDS)
+
+            expected = WorkflowRunState.RUNNING if process_shutdown else WorkflowRunState.CANCELLED
+            assert stack.store.get_run(run.run_id).state is expected
+            await stack.restart()
+            assert await stack.recover() == ([run.run_id] if process_shutdown else [])
+        finally:
+            await stack.engine.close()
 
 
 @pytest.mark.asyncio

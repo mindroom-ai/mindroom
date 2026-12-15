@@ -1567,8 +1567,7 @@ class WorkflowEngine:
                 self._inline_runs[origin] = reserving.result().run_id
             self._attending -= Counter({origin: 1})
             stopping = (
-                self.shutting_down
-                or self.closed
+                self.closed
                 or context.orchestrator is None
                 or not context.orchestrator.running
                 or current_task_is_process_shutdown()

@@ -23,6 +23,7 @@ import pytest_asyncio
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.agents import _apply_tool_approval_capability
+from mindroom.cancellation import request_task_cancel
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig, ModelConfig, ModelPricing, ModelPricingTier
@@ -746,7 +747,7 @@ async def test_an_inline_call_cancelled_because_mindroom_stops_does_not_cancel_i
     assert stack.context.orchestrator.running
     stack.engine.begin_shutdown()
 
-    call.cancel()
+    request_task_cancel(call, process_shutdown=True)
     with pytest.raises(asyncio.CancelledError):
         await call
 
