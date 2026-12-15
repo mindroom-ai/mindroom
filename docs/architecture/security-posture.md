@@ -295,7 +295,8 @@ The model sees the effective file access and the unconfined tools in its tool ex
 
 This section holds the mechanics behind [opening Connections from MindRoom Chat](../connections-portal.md#open-it-from-mindroom-chat).
 The portal asks the window that opened it for a Matrix OpenID token over `postMessage`, waiting up to five seconds; without an answer it signs in through Chat's page below rather than trusting the browser's existing session, which may belong to another account, and while it shows its message instead, an answer that arrives later still signs in.
-The `sign_in_url` from `GET /api/connections/session` names the first configured web Chat origin: `/manage-connections/?intent=signin` on a shared origin (where the backend owns `/connections`), or `/connections?intent=signin` on split origins.
+The `sign_in_url` from `GET /api/connections/session` names the first eligible configured web Chat origin: `/manage-connections/?intent=signin` on a shared origin (where the backend owns `/connections`), or `/connections?intent=signin` on split origins.
+For a known non-loopback deployment, the default skips Android's `https://localhost` WebView origin even when that origin is allowed for in-app Connections.
 Its `server` hint names only the backend origin; Chat may automatically select it only if it exactly matches an operator-trusted or personally saved origin.
 An unhinted legacy `/connections` that reaches web Chat still supports one unambiguous server, including a discovered origin only with token binding; the portal links to Chat instead of redirecting there twice in a row.
 The opener reply is posted with Chat's origin to `POST /api/connections/session`.
