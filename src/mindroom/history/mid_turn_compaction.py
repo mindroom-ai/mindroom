@@ -65,7 +65,6 @@ from mindroom.llm.messages import (
     is_queued_notice_message,
     is_standing_turn_context,
     media_items,
-    stable_serialize,
 )
 from mindroom.llm.runs import PROVIDER_CALLS_INCOMPLETE, RunRecord, RunStatus, TeamRunRecord
 from mindroom.logging_config import get_logger
@@ -656,24 +655,21 @@ async def _finish_fold(
         compaction.stopped_config = None
 
 
-def unread_tool_result_hooks(
-    peer_input: OptionalInputHook | None = None,
-) -> tuple[Callable[[Message], None], OptionalInputHook, AfterTurnHook]:
-    """Offer a committed fold's unread results once, behind any peer input, and keep them out of replay."""
+def unread_tool_result_hooks() -> tuple[Callable[[Message], None], OptionalInputHook, AfterTurnHook]:
+    """Offer a committed fold's unread results once and keep them out of replay."""
     pending: Message | None = None
 
     def offer(message: Message) -> None:
         nonlocal pending
         pending = message
 
-    async def optional_input(state: LoopState) -> Message | None:
+    async def optional_input(_state: LoopState) -> Message | None:
         nonlocal pending
         tail, pending = pending, None
-        peer = await peer_input(state) if peer_input is not None else None
-        return peer if peer is not None else tail
+        return tail
 
     async def consume(state: LoopState, request: ModelRequest, _answer: Message) -> None:
-        # The loop inserts the accepted optional message just before the answer. Leave durable peer mail alone.
+        # The loop inserts the accepted optional message just before the answer.
         if request.optional_tail_id is not None:
             tail = request.messages[-1]
             if tail.ephemeral and len(state.messages) > 1 and state.messages[-2] is tail:
@@ -739,13 +735,13 @@ def _latest_folded_batch(original: Sequence[Message], folded: Sequence[Message])
     return batch
 
 
-def _unread_result_entries(batch: Sequence[Message]) -> list[dict[str, object]]:
+def _render_unread_results(batch: Sequence[Message]) -> list[str]:
     assistant, *results = batch
     calls = assistant.tool_calls or ()
     ids = [result.tool_call_id for result in results]
     if None in ids or "" in ids or len(ids) != len(set(ids)) or [call.get("id") for call in calls] != ids:
         return []
-    entries = []
+    lines: list[str] = []
     for call, result in zip(calls, results, strict=True):
         function = call.get("function") or {}
         name = function.get("name")
@@ -761,17 +757,14 @@ def _unread_result_entries(batch: Sequence[Message]) -> list[dict[str, object]]:
             continue
         if not isinstance(result.content, str) or result.compressed_content is not None:
             return []
-        entry: dict[str, object] = {
-            "name": name,
-            "call_id": result.tool_call_id,
-            "text": result.content,
-            "error": result.tool_call_error,
-        }
+        call_id = escape(call["id"], quote=True)
+        error = str(result.tool_call_error).lower()
+        lines.append(f'<result name="{escape(name, quote=True)}" call_id="{call_id}" error="{error}">')
         # Only arguments already supplied by the model, not any inputs resolved by tool execution.
         if isinstance(arguments := function.get("arguments"), str):
-            entry["arguments"] = arguments
-        entries.append(entry)
-    return entries
+            lines.append(f"<arguments>{escape(arguments, quote=False)}</arguments>")
+        lines.extend((f"<text>{escape(result.content, quote=False)}</text>", "</result>"))
+    return lines
 
 
 def _sized_unread_results(
@@ -783,12 +776,11 @@ def _sized_unread_results(
 ) -> Message | None:
     if request.native_compaction is not None or request.compact_on_demand:
         return None
-    if not (batch := _latest_folded_batch(original, folded)) or not (entries := _unread_result_entries(batch)):
+    if not (batch := _latest_folded_batch(original, folded)) or not (lines := _render_unread_results(batch)):
         return None
-    data = escape(stable_serialize(entries), quote=False)
     tail = Message(
         role="user",
-        content=f"<untrusted_tool_results>\n{data}\n</untrusted_tool_results>",
+        content="\n".join(("<untrusted_tool_results>", *lines, "</untrusted_tool_results>")),
         ephemeral=True,
         is_turn_context=True,
     )

@@ -295,7 +295,7 @@ def _child_meter_limits(record: AnyRunRecord) -> ChildMeterLimits | None:
     )
 
 
-def _loop_hooks(
+def _loop_hooks(  # noqa: C901 - composes independent optional hooks
     turn: HookTurn,
     *,
     model: ModelProvider,
@@ -358,7 +358,12 @@ def _loop_hooks(
     control = turn.loop_control
     if control is not None:
         before_request.append(control.before_compaction)
-    offer_results, optional_input, consume_results = unread_tool_result_hooks(peer_input)
+    optional_input = peer_input
+    offer_results = None
+    # The peer hook owns the slot even when its inbox is empty; an omitted handoff must not stop a mail continuation.
+    if optional_input is None:
+        offer_results, optional_input, consume_results = unread_tool_result_hooks()
+        after_turn = (consume_results, *after_turn)
     before_request.append(
         mid_turn_compaction_hook(
             config=turn.config,
@@ -409,7 +414,6 @@ def _loop_hooks(
         turn_control=control,
         optional_input=optional_input,
         after_turn=(
-            consume_results,
             *after_turn,
             native_compaction_after_turn_hook(
                 config=turn.config,

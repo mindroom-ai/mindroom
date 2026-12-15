@@ -967,6 +967,44 @@ async def test_output_limit_retry_adds_new_mail_without_duplicating_the_staged_p
 
 
 @pytest.mark.asyncio
+async def test_empty_peer_inbox_owns_the_optional_slot_after_a_fold(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mail arriving during a post-fold answer still triggers the required continuation."""
+    summary = _enable_compaction(stack, monkeypatch)
+    note = "Check the appendix"
+
+    async def send_mail() -> None:
+        await stack.result("@1", "send", {"to": "reviewer", "text": note})
+
+    async def reject_handoff() -> None:
+        msg = "Extra input did not fit"
+        raise ContextWindowExceeded(msg, provider="scripted")
+
+    def respond(request: ModelRequest) -> list[ScriptStep]:
+        if request.requires_optional_tail:
+            return answer("Revised review")
+        if not any(is_compaction_summary(message) for message in request.messages):
+            return calls(tool_call("get_shared_state", "check"), content="Report entry. " * 1_250)
+        if request.optional_tail_id is not None:
+            return [Await(reject_handoff)]
+        return [Await(send_mail), *answer("Draft review")]
+
+    model = _route_agents(stack, respond)
+    args = {"prompt": "Review", "name": "reviewer"}
+    assert (await stack.result("@0", "agent", args, {"name": "reviewer"})).endswith("Revised review")
+
+    _, folded, continuation = model.requests
+    assert len(summary.requests) == 1
+    assert any(is_compaction_summary(message) for message in folded.messages)
+    assert folded.optional_tail_id is None
+    assert continuation.requires_optional_tail
+    assert _delivered_mail(continuation) == [note]
+    assert not _unread_texts(stack, "@0", "reviewer")
+
+
+@pytest.mark.asyncio
 async def test_peer_mail_survives_compaction_until_a_request_has_seen_it(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
