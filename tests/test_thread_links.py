@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import replace
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock, patch
 
 import nio
 import pytest
@@ -334,13 +335,8 @@ async def test_busy_relation_threads_can_link_list_and_unlink(server: ThreadLink
     assert (await server.tool(**target))["links"] == []
 
 
-@pytest.mark.parametrize("repair_fails", [True, False])
-async def test_pending_edit_repair_does_not_hide_originals_or_unrelated_evidence(
-    server: ThreadLinksMatrix,
-    *,
-    repair_fails: bool,
-) -> None:
-    """Origin and fork metadata are immutable; mentions need repaired effective text."""
+async def test_pending_edit_repair_does_not_hide_originals_or_unrelated_evidence(server: ThreadLinksMatrix) -> None:
+    """Origin and fork metadata are immutable; skip references pending general (possibly encrypted) repair."""
     work, notes = server.rooms
     await server.message(work, "$planning")
     await server.message(work, "$suggestion", **{"m.relates_to": {"rel_type": "m.thread", "event_id": "$planning"}})
@@ -350,7 +346,6 @@ async def test_pending_edit_repair_does_not_hide_originals_or_unrelated_evidence
     await server.ingest(origin)
     await server.message(work, "$fork", **{"io.mindroom.fork": {"thread_id": "$planning", "event_id": "$suggestion"}})
     await server.message(work, "$edited-reference", f"https://matrix.to/#/{work}/$planning")
-    server.fail_edit_reads = repair_fails
     for event_id in ("$started", "$fork", "$edited-reference"):
         await server.message(
             work,
@@ -372,13 +367,18 @@ async def test_pending_edit_repair_does_not_hide_originals_or_unrelated_evidence
             },
         )
         server.hidden_history_events.add(event_id)
-    result = await server.tool()
+    with patch.object(
+        server.context.conversation_reader.hydrator,
+        "resolve_refreshes",
+        new_callable=AsyncMock,
+    ) as repair:
+        result = await server.tool()
+    repair.assert_not_awaited()
     links = {row["thread_id"]: row["evidence"][0]["kind"] for row in result["links"]}
     assert links == {
         "$started": "started",
         "$fork": "fork",
         "$unrelated-reference": "reference",
-        **({} if repair_fails else {"$edited-reference": "reference"}),
     }
 
 

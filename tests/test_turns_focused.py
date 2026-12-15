@@ -22,6 +22,7 @@ from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from urllib.parse import unquote, urlsplit
 
 import httpx
 import nio
@@ -7743,15 +7744,22 @@ async def _origin_from_turn(
     assert context is not None
     sources = {event.event_id: event.source for event in originals}
 
-    def get_event(_room_id: str, event_id: str) -> nio.RoomGetEventResponse | nio.RoomGetEventError:
-        source = sources.get(event_id)
+    def get_event(
+        response_class: type,
+        _method: str,
+        path: str,
+        *,
+        response_data: tuple[str],
+    ) -> RawRoomEventResponse | nio.RoomGetEventError:
+        assert response_class is RawRoomEventResponse
+        source = sources.get(unquote(urlsplit(path).path.rsplit("/", 1)[-1]))
         if source is None:
             return nio.RoomGetEventError("Missing", "M_NOT_FOUND")
-        return nio.RoomGetEventResponse.from_dict(source)
+        return RawRoomEventResponse.from_dict(source, *response_data)
 
     with (
         patch.object(context.client, "room_get_state", AsyncMock(return_value=room_state_from_room(room))),
-        patch.object(context.client, "room_get_event", AsyncMock(side_effect=get_event)),
+        patch.object(context.client, "_send", AsyncMock(side_effect=get_event)),
     ):
         content, _ = await prepare_origin(context, room.room_id, None, starts_thread=True)
     return content

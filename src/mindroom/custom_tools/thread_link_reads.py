@@ -13,7 +13,6 @@ import nio
 from mindroom.custom_tools.thread_link_access import LINK_READ_ERRORS, LinkAccess
 from mindroom.custom_tools.thread_link_markers import LinkRecord, manual_pairs, read_local_markers, room_markers
 from mindroom.matrix.client_room_admin import resolve_room_reference
-from mindroom.matrix.conversation_hydration import ConversationReadError
 from mindroom.matrix.event_types import VISIBLE_MESSAGE_EVENT_TYPES
 from mindroom.matrix.room_thread_pages import RoomThreadsPageError, raw_room_messages_page
 from mindroom.matrix.thread_forks import thread_fork_reference
@@ -25,14 +24,13 @@ from mindroom.matrix.thread_links import (
 )
 
 if TYPE_CHECKING:
-    from mindroom.event_journal.models import RefreshRequest, VisibleMessage
+    from mindroom.event_journal.models import VisibleMessage
 
 __all__ = ["collect_thread_links"]
 
 # Work budgets, not promises about how many previous events a room has.
 _ROOM_LIMIT = 8
 _MESSAGE_LIMIT = 40
-_REFRESH_LIMIT = 4
 _ROOM_READ_DEADLINE = 2.0
 _LINK_LIMIT = 40
 _REASONS_PER_LINK = 16
@@ -232,23 +230,14 @@ async def _projected_candidates(
 ) -> dict[str, VisibleMessage | None]:
     reader = access.context.conversation_reader
 
-    async def pages() -> tuple[dict[str, VisibleMessage], tuple[RefreshRequest, ...]]:
-        recent = await reader.recent_room_messages(room_id=room_id, limit=_MESSAGE_LIMIT)
-        threads = [await reader.read(room_id=room_id, thread_id=root, limit=_MESSAGE_LIMIT) for root in roots]
-        return (
-            {m.logical_event_id: m for page in [recent, *threads] for m in page.messages},
-            tuple(dict.fromkeys(debt for page in [*threads, recent] for debt in page.refresh_pending)),
-        )
-
-    ready, pending = await pages()
-    if pending:
-        # A slow or failed repair must not withhold the other indexed evidence.
-        with suppress(*LINK_READ_ERRORS, TimeoutError, ConversationReadError):
-            async with asyncio.timeout(0.5):
-                await reader.hydrator.resolve_refreshes(pending[:_REFRESH_LIMIT])
-        ready, pending = await pages()
-    # The original's immutable metadata remains readable even with no effective text.
-    return {**ready, **dict.fromkeys(debt.logical_event_id for debt in pending)}
+    recent = await reader.recent_room_messages(room_id=room_id, limit=_MESSAGE_LIMIT)
+    threads = [await reader.read(room_id=room_id, thread_id=root, limit=_MESSAGE_LIMIT) for root in roots]
+    pages = (recent, *threads)
+    # The original's immutable metadata is still usable, but repair can decrypt history.
+    return {
+        **{message.logical_event_id: message for page in pages for message in page.messages},
+        **dict.fromkeys(debt.logical_event_id for page in pages for debt in page.refresh_pending),
+    }
 
 
 async def collect_thread_links(

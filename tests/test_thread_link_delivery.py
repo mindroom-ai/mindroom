@@ -7,39 +7,24 @@ import json
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, Mock, patch
-from uuid import uuid4
 
 import nio
 import pytest
-from aiohttp import web
-from nio.crypto import OlmAccount
-from nio.durable import open_durable_sync
+from nio.crypto.attachments import decrypt_attachment
 
 from mindroom.attachments.storage import register_local_attachment
 from mindroom.constants import TURN_RESTRICTIONS_KEY
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
-from mindroom.custom_tools.thread_links import ThreadLinksTools
-from mindroom.matrix.client_delivery import send_message_result
-from mindroom.matrix.client_session import MindRoomAsyncClient
-from mindroom.matrix.conversation_reads import ConversationReader
-from mindroom.matrix.provenance import TurnOutput
-from mindroom.matrix.thread_links import LINK_EVENT_TYPE, ORIGIN_KEY, LinkMarker, link_content, new_link_id
-from mindroom.matrix_content_keys import SUPPRESS_PUSH_KEY
-from mindroom.message_target import MessageTarget
+from mindroom.matrix.thread_links import ORIGIN_KEY
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.turn_restrictions import TurnRestrictions
 from tests.matrix_state_helpers import room_state_from_room
 from tests.support.thread_links import server as server  # noqa: PLC0414
 from tests.test_matrix_agent_discovery import context as context  # noqa: PLC0414
-from tests.test_membership_encryption_ownership import PEER, ROOM, USER, _membership_app, _seed_peer_keys
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
     from pathlib import Path
 
-    from mindroom.event_journal.store import EventJournalStore
-    from mindroom.matrix.conversation_hydration import ConversationHydrator
-    from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from tests.support.thread_links import ThreadLinksMatrix
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("enforce_turn_authorization")]
@@ -197,10 +182,10 @@ async def test_start_is_listed_before_sync_echo_even_with_only_a_point_read(serv
             },
         )
 
-    async def get_event(room_id: str, event_id: str) -> nio.RoomGetEventResponse | nio.RoomGetEventError:
-        if event_id.startswith("$older-"):
+    async def slow_point_reads(response_class: type, method: str, path: str, *, response_data: tuple[str]) -> object:
+        if "/event/" in path and "older-" in path:
             await asyncio.sleep(0.1)
-        return server.get_event(room_id, event_id)
+        return await server.send_http(response_class, method, path, response_data=response_data)
 
     server.echo_sends = False
     with tool_runtime_context(server.context):
@@ -209,7 +194,7 @@ async def test_start_is_listed_before_sync_echo_even_with_only_a_point_read(serv
         )
     assert result["status"] == "ok"
     root = result["thread_id"]
-    with patch.object(server.context.client, "room_get_event", AsyncMock(side_effect=get_event)):
+    with patch.object(server.context.client, "_send", AsyncMock(side_effect=slow_point_reads)):
         assert (await server.tool())["links"][0]["thread_id"] == root
     server.hidden_history_events.add(root)
     assert (await server.tool(thread_id=root))["links"][0]["evidence"][0]["kind"] == "started"
@@ -304,11 +289,15 @@ async def test_keyed_send_omits_encrypted_pairing_from_pending_and_completed_rec
     assert all(kind == "m.room.message" and "io.mindroom.origin" not in body for _, kind, body in server.attempts)
 
 
-@pytest.mark.parametrize("target", ["local", "remote"])
+@pytest.mark.parametrize("target", ["local", "local-large", "remote", "old-destination"])
 async def test_pending_send_rechecks_origin_before_first_delivery(server: ThreadLinksMatrix, target: str) -> None:
     """A persisted intent does not grant a later send authority to publish its origin."""
     work, notes = server.rooms
-    room_id = work if target == "local" else notes
+    room_id = work if target.startswith("local") else notes
+    body = "b" * 80_000 if target == "local-large" else "memo"
+    if target == "old-destination":
+        await server.message(notes, "$notes")
+    destination = {"thread_id": "$notes"} if target == "old-destination" else {"new_thread": True}
     await server.message(work, "$planning")
     await server.message(work, "$suggestion", **{"m.relates_to": {"rel_type": "m.thread", "event_id": "$planning"}})
     with (
@@ -323,9 +312,9 @@ async def test_pending_send_rechecks_origin_before_first_delivery(server: Thread
             await MatrixMessageTools().matrix_message(
                 action="send",
                 room_id=room_id,
-                message="memo",
-                new_thread=True,
+                message=body,
                 idempotency_key="pending",
+                **destination,
             ),
         )
     assert first["status"] == "error"
@@ -334,9 +323,12 @@ async def test_pending_send_rechecks_origin_before_first_delivery(server: Thread
     assert ORIGIN_KEY in frozen["content"]
     assert not server.transactions
 
-    # The source became encrypted; existing clear roots are still readable.
-    server.rooms[work].encrypted = True
-    server.context.client.olm = Mock()
+    if target == "old-destination":
+        _make_destination_root_invisible(server, server.context.requester_id)
+    else:
+        # The source became encrypted; existing clear roots are still readable.
+        server.rooms[work].encrypted = True
+        server.context.client.olm = Mock()
     with tool_runtime_context(server.context):
         retry = json.loads(
             await MatrixMessageTools().matrix_message(action="send", room_id=room_id, idempotency_key="pending"),
@@ -351,149 +343,93 @@ async def test_pending_send_rechecks_origin_before_first_delivery(server: Thread
     assert kind == "m.room.message"
     assert sent["body"] == frozen["content"]["body"]
     assert ORIGIN_KEY not in sent
+    if target == "local-large":
+        upload = cast("AsyncMock", server.context.client.upload)
+        upload.assert_awaited_once()
+        assert sent["file"] == frozen["content"]["file"]
+        assert sent["io.mindroom.long_text"] == frozen["content"]["io.mindroom.long_text"]
+        file = sent["file"]
+        encrypted = upload.call_args.kwargs["data_provider"](None, None).read()
+        hydrated = json.loads(decrypt_attachment(encrypted, file["key"]["k"], file["hashes"]["sha256"], file["iv"]))
+        assert hydrated["body"] == body
+        assert ORIGIN_KEY not in hydrated
 
 
-async def _check_encrypted_link_and_send_tools(
-    client: MindRoomAsyncClient,
-    wire_events: list[dict[str, Any]],
-    reject_marker: asyncio.Event,
-) -> None:
-    opaque = new_link_id()
-    for root in ("$a", "$b"):
-        assert await send_message_result(
-            client,
-            ROOM,
-            {**link_content(LinkMarker("link", opaque, root)), SUPPRESS_PUSH_KEY: True},
-            provenance=TurnOutput(TurnRestrictions()),
-            message_type=LINK_EVENT_TYPE,
-        )
-    # Prove this would otherwise be usable evidence to the bot alone.
-    old_half = nio.Event.parse_event(wire_events[0])
-    assert isinstance(old_half, nio.MegolmEvent)
-    assert client.decrypt_event(old_half).source["content"]["id"] == opaque
-    toolkit = ThreadLinksTools()
-    with patch.object(client, "decrypt_event", wraps=client.decrypt_event) as decrypt:
-        linked = json.loads(await toolkit.thread_links("link", "$b"))
-        unlinked = json.loads(await toolkit.thread_links("unlink", "$b"))
-        reject_marker.set()
-        assert json.loads(await toolkit.thread_links("link", "$b")) == linked
-        assert json.loads(await toolkit.thread_links("unlink", "$b")) == unlinked
-        assert json.loads(await toolkit.thread_links("list", "$b"))["status"] == "error"
-        decrypt.assert_not_called()
-    assert linked["status"] == unlinked["status"] == "error"
-    assert "$b" not in json.dumps([linked, unlinked])
-    assert len(wire_events) == 2
-
-    receipt = json.loads(
-        await MatrixMessageTools().matrix_message(action="send", new_thread=True, message="ordinary memo"),
+def _make_destination_root_invisible(server: ThreadLinksMatrix, late_member: str) -> None:
+    work, notes = server.rooms
+    server.rooms[notes].history_visibility = "joined"
+    state = room_state_from_room(server.rooms[notes])
+    next(event for event in state.events if event.get("state_key") == late_member)["origin_server_ts"] = 95
+    server.events[notes, "$notes"]["origin_server_ts"] = 90
+    cast("AsyncMock", server.context.client.room_get_state).side_effect = lambda room_id: (
+        state if room_id == notes else room_state_from_room(server.rooms[work])
     )
-    assert receipt["status"] == "ok", receipt
-    assert len(wire_events) == 3
-    assert wire_events[-1]["event_id"] == receipt["event_id"] == receipt["thread_id"]
-    encrypted = nio.Event.parse_event(wire_events[-1])
-    assert isinstance(encrypted, nio.MegolmEvent)
-    content = client.decrypt_event(encrypted).source["content"]
-    assert content["body"] == "ordinary memo"
-    assert ORIGIN_KEY not in content
 
 
-async def test_historical_encrypted_links_do_not_authorize_tool_writes_or_change_sends(
-    context: ToolRuntimeContext,
-    tmp_path: Path,
-    journal_store: EventJournalStore,
+@pytest.mark.parametrize("key", [None, "joined-history"])
+@pytest.mark.parametrize("blocked_for", ["requester", "audience"])
+async def test_send_to_inaccessible_old_destination_root_has_no_origin(
+    server: ThreadLinksMatrix,
+    key: str | None,
+    blocked_for: str,
 ) -> None:
-    """The bot can read the old pair, but cannot prove a joined member has its keys."""
-    no_key = "@no-key:example.org"
-    shares: list[dict[str, Any]] = []
-    wire_events: list[dict[str, Any]] = []
-    reject_marker = asyncio.Event()
-
-    @web.middleware
-    async def routes(
-        request: web.Request,
-        handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
-    ) -> web.StreamResponse:
-        if "/relations/" in request.path:
-            root = request.path.split("/relations/")[-1].partition("/")[0]
-            return web.json_response(
-                {"chunk": [event for event in wire_events if event["content"]["m.relates_to"]["event_id"] == root]},
-            )
-        if "/send/m.room.encrypted/" not in request.path:
-            return await handler(request)
-        content = await request.json()
-        if reject_marker.is_set() and content.get("m.relates_to", {}).get("rel_type") == "m.reference":
-            return web.json_response({"errcode": "M_FORBIDDEN", "error": "Marker refused"}, status=403)
-        event_id = f"$encrypted-{len(wire_events)}"
-        wire_events.append(
-            {
-                "room_id": ROOM,
-                "event_id": event_id,
-                "sender": USER,
-                "origin_server_ts": 100,
-                "type": "m.room.encrypted",
-                "content": content,
-            },
+    """The source is visible to both audiences, but the destination's existing root is not."""
+    work, notes = server.rooms
+    await server.message(work, "$planning")
+    await server.message(notes, "$notes")
+    late = server.context.requester_id if blocked_for == "requester" else "@late:example.org"
+    if blocked_for == "audience":
+        for room in server.rooms.values():
+            room.add_member(late, "Late", None)
+    _make_destination_root_invisible(server, late)
+    with tool_runtime_context(server.context):
+        receipt = json.loads(
+            await MatrixMessageTools().matrix_message(
+                action="send",
+                room_id=notes,
+                thread_id="$notes",
+                message="memo",
+                idempotency_key=key,
+            ),
         )
-        return web.json_response({"event_id": event_id})
+        assert receipt["status"] == "ok", receipt
+        if key is not None:
+            retry = await MatrixMessageTools().matrix_message(action="send", room_id=notes, idempotency_key=key)
+            assert json.loads(retry) == receipt
+    assert receipt["thread_id"] == "$notes"
+    [(room_id, kind, sent)] = server.attempts
+    assert (room_id, kind, sent["body"]) == (notes, "m.room.message", "memo")
+    assert ORIGIN_KEY not in sent
 
-    app = _membership_app([USER, PEER, no_key], shares, [])
-    app.middlewares.append(routes)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    try:
-        await web.TCPSite(runner, "127.0.0.1", 0).start()
-        host, port = runner.addresses[0]
-        client = MindRoomAsyncClient(f"http://{host}:{port}", USER, "BOT", store_path=None)
-        client.restore_login(USER, "BOT", "test-token")
-        durable = open_durable_sync(client, consumer_id=uuid4(), store_path=tmp_path / "crypto")
-        try:
-            peer = OlmAccount()
-            peer.generate_one_time_keys(1)
-            _seed_peer_keys(durable, client, peer)
-            room = nio.MatrixRoom(ROOM, USER, encrypted=True)
-            for user in (USER, PEER, no_key):
-                room.add_member(user, user, None)
-            client.rooms[ROOM] = room
-            ctx = replace(
-                context,
-                client=client,
-                room=room,
-                requester_id=PEER,
-                conversation_reader=ConversationReader(
-                    journal_store.principal("encrypted-links"),
-                    cast("ConversationHydrator", None),
-                ),
-                target=MessageTarget.resolve(room_id=ROOM, thread_id="$a", reply_to_event_id=None),
-            )
-            with (
-                patch.object(
-                    MindRoomAsyncClient,
-                    "room_get_authorization_state",
-                    new=AsyncMock(return_value=room_state_from_room(room)),
-                ),
-                patch.object(
-                    client,
-                    "room_get_event",
-                    new=AsyncMock(
-                        side_effect=lambda room_id, event_id: nio.RoomGetEventResponse.from_dict(
-                            {
-                                "type": "m.room.message",
-                                "event_id": event_id,
-                                "room_id": room_id,
-                                "sender": PEER,
-                                "origin_server_ts": 1,
-                                "content": {"msgtype": "m.text", "body": "Root"},
-                            },
-                        ),
-                    ),
-                ),
-                tool_runtime_context(ctx),
-            ):
-                await _check_encrypted_link_and_send_tools(client, wire_events, reject_marker)
-            assert any(PEER in share for share in shares)
-            assert all(no_key not in share for share in shares)
-        finally:
-            await durable.close()
-            await client.close()
-    finally:
-        await runner.cleanup()
+
+async def test_first_marker_rechecks_destination_root_after_ack(server: ThreadLinksMatrix) -> None:
+    """Delivery can succeed while a destination root becomes unavailable to the audience."""
+    work, notes = server.rooms
+    await server.message(work, "$planning")
+    await server.message(notes, "$notes")
+
+    async def send_then_change_history(**kwargs: Any) -> object:  # noqa: ANN401
+        response = await server.send_event(**kwargs)
+        if kwargs["message_type"] == "m.room.message":
+            _make_destination_root_invisible(server, server.context.requester_id)
+        return response
+
+    cast("AsyncMock", server.context.client.room_send).side_effect = send_then_change_history
+    with tool_runtime_context(server.context):
+        receipt = json.loads(
+            await MatrixMessageTools().matrix_message(
+                action="send",
+                room_id=notes,
+                thread_id="$notes",
+                message="memo",
+                idempotency_key="first-marker",
+            ),
+        )
+        retry = json.loads(
+            await MatrixMessageTools().matrix_message(action="send", room_id=notes, idempotency_key="first-marker"),
+        )
+    assert receipt["status"] == "ok", receipt
+    assert retry == receipt
+    [(_, kind, sent)] = server.attempts
+    assert kind == "m.room.message"
+    assert ORIGIN_KEY in sent

@@ -2,20 +2,44 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
-from typing import TYPE_CHECKING, cast
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import AsyncMock, patch
+from uuid import uuid4
 
 import nio
 import pytest
+from aiohttp import web
+from nio.crypto import OlmAccount
+from nio.durable import open_durable_sync
 
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
+from mindroom.custom_tools.matrix_message import MatrixMessageTools
+from mindroom.custom_tools.thread_link_access import LinkAccess
+from mindroom.custom_tools.thread_links import ThreadLinksTools
+from mindroom.matrix.client_delivery import send_message_result
+from mindroom.matrix.client_session import MindRoomAsyncClient
+from mindroom.matrix.conversation_reads import ConversationReader
+from mindroom.matrix.provenance import TurnOutput
+from mindroom.matrix.thread_links import LINK_EVENT_TYPE, ORIGIN_KEY, LinkMarker, link_content, new_link_id
+from mindroom.matrix_content_keys import SUPPRESS_PUSH_KEY
+from mindroom.message_target import MessageTarget
+from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.turn_restrictions import TurnRestrictions
 from tests.matrix_state_helpers import room_state_from_room
 from tests.support.thread_links import server as server  # noqa: PLC0414
 from tests.test_matrix_agent_discovery import context as context  # noqa: PLC0414
+from tests.test_membership_encryption_ownership import PEER, ROOM, USER, _membership_app, _seed_peer_keys
 
 if TYPE_CHECKING:
-    from unittest.mock import AsyncMock
+    from collections.abc import Awaitable, Callable
+    from pathlib import Path
 
+    from mindroom.event_journal.store import EventJournalStore
+    from mindroom.matrix.conversation_hydration import ConversationHydrator
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from tests.support.thread_links import ThreadLinksMatrix
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("enforce_turn_authorization")]
@@ -162,3 +186,183 @@ async def test_unlink_only_mirrors_a_marker_visible_to_its_local_audience(
     assert result["changed"]
     assert {room for room, _, _ in server.attempts} == ({work, notes} if join_ts == 150 else {work})
     assert (await server.tool())["links"] == []
+
+
+async def _check_encrypted_link_and_send_tools(
+    client: MindRoomAsyncClient,
+    wire_events: list[dict[str, Any]],
+    reject_marker: asyncio.Event,
+) -> None:
+    opaque = new_link_id()
+    for root in ("$a", "$b"):
+        assert await send_message_result(
+            client,
+            ROOM,
+            {**link_content(LinkMarker("link", opaque, root)), SUPPRESS_PUSH_KEY: True},
+            provenance=TurnOutput(TurnRestrictions()),
+            message_type=LINK_EVENT_TYPE,
+        )
+    # Prove this would otherwise be usable evidence to the bot alone.
+    old_half = nio.Event.parse_event(wire_events[0])
+    assert isinstance(old_half, nio.MegolmEvent)
+    assert client.decrypt_event(old_half).source["content"]["id"] == opaque
+    toolkit = ThreadLinksTools()
+    with patch.object(client, "decrypt_event", wraps=client.decrypt_event) as decrypt:
+        linked = json.loads(await toolkit.thread_links("link", "$b"))
+        unlinked = json.loads(await toolkit.thread_links("unlink", "$b"))
+        reject_marker.set()
+        assert json.loads(await toolkit.thread_links("link", "$b")) == linked
+        assert json.loads(await toolkit.thread_links("unlink", "$b")) == unlinked
+        assert json.loads(await toolkit.thread_links("list", "$b"))["status"] == "error"
+        decrypt.assert_not_called()
+    assert linked["status"] == unlinked["status"] == "error"
+    assert "$b" not in json.dumps([linked, unlinked])
+    assert len(wire_events) == 2
+
+    receipt = json.loads(
+        await MatrixMessageTools().matrix_message(action="send", new_thread=True, message="ordinary memo"),
+    )
+    assert receipt["status"] == "ok", receipt
+    assert len(wire_events) == 3
+    assert wire_events[-1]["event_id"] == receipt["event_id"] == receipt["thread_id"]
+    encrypted = nio.Event.parse_event(wire_events[-1])
+    assert isinstance(encrypted, nio.MegolmEvent)
+    content = client.decrypt_event(encrypted).source["content"]
+    assert content["body"] == "ordinary memo"
+    assert ORIGIN_KEY not in content
+
+
+async def test_historical_encrypted_links_do_not_authorize_tool_writes_or_change_sends(
+    context: ToolRuntimeContext,
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+) -> None:
+    """The bot can read the old pair, but cannot prove a joined member has its keys."""
+    no_key = "@no-key:example.org"
+    shares: list[dict[str, Any]] = []
+    wire_events: list[dict[str, Any]] = []
+    reject_marker = asyncio.Event()
+    ciphertext_reads: list[str] = []
+
+    @web.middleware
+    async def routes(
+        request: web.Request,
+        handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
+    ) -> web.StreamResponse:
+        if "/event/" in request.path:
+            return _link_point_read(request.path.rsplit("/", 1)[-1], wire_events, ciphertext_reads)
+        if "/relations/" in request.path:
+            root = request.path.split("/relations/")[-1].partition("/")[0]
+            return web.json_response(
+                {"chunk": [event for event in wire_events if event["content"]["m.relates_to"]["event_id"] == root]},
+            )
+        if "/send/m.room.encrypted/" not in request.path:
+            return await handler(request)
+        content = await request.json()
+        if reject_marker.is_set() and content.get("m.relates_to", {}).get("rel_type") == "m.reference":
+            return web.json_response({"errcode": "M_FORBIDDEN", "error": "Marker refused"}, status=403)
+        event_id = f"$encrypted-{len(wire_events)}"
+        wire_events.append(
+            {
+                "room_id": ROOM,
+                "event_id": event_id,
+                "sender": USER,
+                "origin_server_ts": 100,
+                "type": "m.room.encrypted",
+                "content": content,
+            },
+        )
+        return web.json_response({"event_id": event_id})
+
+    app = _membership_app([USER, PEER, no_key], shares, [])
+    app.middlewares.append(routes)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        host, port = runner.addresses[0]
+        client = MindRoomAsyncClient(f"http://{host}:{port}", USER, "BOT", store_path=None)
+        client.restore_login(USER, "BOT", "test-token")
+        durable = open_durable_sync(client, consumer_id=uuid4(), store_path=tmp_path / "crypto")
+        try:
+            peer = OlmAccount()
+            peer.generate_one_time_keys(1)
+            _seed_peer_keys(durable, client, peer)
+            room = nio.MatrixRoom(ROOM, USER, encrypted=True)
+            for user in (USER, PEER, no_key):
+                room.add_member(user, user, None)
+            client.rooms[ROOM] = room
+            ctx = replace(
+                context,
+                client=client,
+                room=room,
+                requester_id=PEER,
+                conversation_reader=ConversationReader(
+                    journal_store.principal("encrypted-links"),
+                    cast("ConversationHydrator", None),
+                ),
+                target=MessageTarget.resolve(room_id=ROOM, thread_id="$a", reply_to_event_id=None),
+            )
+            with (
+                patch.object(
+                    MindRoomAsyncClient,
+                    "room_get_authorization_state",
+                    new=AsyncMock(side_effect=lambda *_: room_state_from_room(room)),
+                ),
+                tool_runtime_context(ctx),
+            ):
+                await _check_encrypted_link_and_send_tools(client, wire_events, reject_marker)
+                await _check_conflicting_ciphertext(ctx, client, room, wire_events[-1]["event_id"])
+                assert ciphertext_reads == [wire_events[-1]["event_id"]] * 2
+                assert len(wire_events) == 3
+            assert any(PEER in share for share in shares)
+            assert all(no_key not in share for share in shares)
+        finally:
+            await durable.close()
+            await client.close()
+    finally:
+        await runner.cleanup()
+
+
+def _link_point_read(
+    event_id: str,
+    wire_events: list[dict[str, Any]],
+    ciphertext_reads: list[str],
+) -> web.Response:
+    for event in wire_events:
+        if event["event_id"] == event_id:
+            ciphertext_reads.append(event_id)
+            return web.json_response(event)
+    content: dict[str, Any] = {"msgtype": "m.text", "body": "Root"}
+    if event_id == "$clear-edit":
+        content["m.relates_to"] = {"rel_type": "m.replace", "event_id": wire_events[-1]["event_id"]}
+    return web.json_response(
+        {
+            "type": "m.room.message",
+            "event_id": event_id,
+            "room_id": ROOM,
+            "sender": PEER,
+            "origin_server_ts": 1,
+            "content": content,
+        },
+    )
+
+
+async def _check_conflicting_ciphertext(
+    context: ToolRuntimeContext,
+    client: MindRoomAsyncClient,
+    room: nio.MatrixRoom,
+    encrypted_root: str,
+) -> None:
+    # The room looks clear, but both a direct point read and an edit's original are historical Megolm.
+    room.encrypted = False
+    client.encrypted_rooms.discard(ROOM)
+    room.history_visibility = "joined"
+    toolkit = ThreadLinksTools()
+    with patch.object(client, "decrypt_event", wraps=client.decrypt_event) as decrypt:
+        assert await LinkAccess(context).endpoint(ROOM, "$b") is not None
+        for candidate in (encrypted_root, "$clear-edit"):
+            denied = json.loads(await toolkit.thread_links("link", candidate))
+            assert denied["status"] == "error"
+            assert candidate not in json.dumps(denied)
+        decrypt.assert_not_called()

@@ -869,7 +869,6 @@ visibility = [
     "mindroom.model_selection_scope",
     "mindroom.custom_tools.room_read_history",
     "mindroom.response_runner",
-    "mindroom.custom_tools.thread_link_reads",
 ]
 
 [[modules]]
@@ -5221,6 +5220,7 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.requester_identity",
     "mindroom.turn_restrictions",
+    "mindroom.matrix.thread_links",
 ]
 visibility = [
     "mindroom.custom_tools.matrix_message",
@@ -20657,6 +20657,7 @@ depends_on = [
     "mindroom.matrix.thread_links",
     "mindroom.matrix.thread_membership",
     "mindroom.requester_identity",
+    "mindroom.matrix_content_keys",
 ]
 
 [[modules]]
@@ -20669,7 +20670,6 @@ depends_on = [
     "mindroom.matrix.thread_forks",
     "mindroom.matrix.thread_links",
     "mindroom.custom_tools.thread_link_markers",
-    "mindroom.matrix.conversation_hydration",
 ]
 
 [[modules]]
@@ -20902,6 +20902,7 @@ depends_on = [
     "mindroom.matrix_identifiers",
     "mindroom.tool_system.events",
     "mindroom.logging_config",
+    "mindroom.matrix.thread_links",
 ]
 
 [[modules]]

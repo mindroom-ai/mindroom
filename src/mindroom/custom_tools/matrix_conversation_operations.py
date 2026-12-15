@@ -40,6 +40,7 @@ from mindroom.matrix.message_builder import build_reaction_content
 from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.thread_fork_access import authorize_cross_room_fork_access
 from mindroom.matrix.thread_forks import with_fork_prefix
+from mindroom.matrix.thread_links import Endpoint
 from mindroom.matrix_content_keys import STREAM_VISIBLE_BODY_KEY, SUPPRESS_PUSH_KEY
 from mindroom.requester_identity import is_human_requester_id
 from mindroom.thread_summary.notices import set_initial_thread_summary
@@ -264,14 +265,20 @@ class MatrixMessageOperations:
             await publish_origin(
                 context,
                 remote_origin,
-                room_id,
+                Endpoint(room_id, thread_id or event_id),
+                event_id,
                 transaction_id=f"{send_claim.intent.transaction_id}-origin",
             )
             return event_id
         delivered = await send_message_result(context.client, room_id, content, provenance=provenance)
         if delivered is None:
             return None
-        await publish_origin(context, remote_origin, room_id)
+        await publish_origin(
+            context,
+            remote_origin,
+            Endpoint(room_id, thread_id or delivered.event_id),
+            delivered.event_id,
+        )
         return delivered.event_id
 
     async def _send_message_attachments(
@@ -304,13 +311,12 @@ class MatrixMessageOperations:
                     suppress_push=suppress_push,
                     first_message_content=origin_content or None,
                 )
-                if first_ids:
-                    await publish_origin(context, remote_origin, state.room_id)
-                origin_content, remote_origin = {}, None
                 state.attachment_event_ids.extend(first_ids)
                 if error is not None or not first_ids:
                     return error or "Failed to send the first attachment."
                 thread_id = first_ids[0]
+                await publish_origin(context, remote_origin, Endpoint(state.room_id, thread_id), thread_id)
+                origin_content, remote_origin = {}, None
                 attachments = attachments[1:]
         state.thread_id = thread_id
         if attachments:
@@ -326,7 +332,8 @@ class MatrixMessageOperations:
                 first_message_content=origin_content or None,
             )
             if sent_ids:
-                await publish_origin(context, remote_origin, state.room_id)
+                event_id = sent_ids[0]
+                await publish_origin(context, remote_origin, Endpoint(state.room_id, thread_id or event_id), event_id)
             state.attachment_event_ids.extend(sent_ids)
             return error
         return None
@@ -440,9 +447,9 @@ class MatrixMessageOperations:
                 await publish_origin(
                     context,
                     send_claim.intent.remote_origin,
-                    room_id,
+                    Endpoint(room_id, resolved_thread_id),
+                    event_id,
                     transaction_id=f"{send_claim.intent.transaction_id}-origin",
-                    replay_receipt=(event_id, resolved_thread_id),
                 )
             return await self._complete_send(
                 context,

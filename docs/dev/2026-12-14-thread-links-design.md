@@ -36,6 +36,7 @@ Read bounded Matrix pages and relations, validate the requester and output audie
 Agent-side listing, linking, unlinking, and automatic origins all require clear rooms on both sides.
 Matrix membership and server history establish neither the requester’s nor the audience’s access to historical Megolm keys, even if the bot has those keys.
 Unknown or conflicting room state is not proof of a clear room.
+Read link evidence from the wire without decrypting it, and omit references whose current revision would need a history repair.
 Encrypted links remain available to Chat on devices that can decrypt both sides; the v1 wire format is unchanged.
 Mirror an unlink only if the counterpart’s audience can read its prior marker as well as its root.
 Scan a bounded batch of rooms per list call, with continuation for additional rooms and targeted verification of requested endpoints.
@@ -45,7 +46,8 @@ No second persistent index or private-derived E2EE plaintext store.
 Prepare outbound origin together with the existing Matrix message send intent, after normal send checks.
 Let the existing transport choose the actual message (including attachments-only); reuse the intent and transaction identity on replay.
 Preparing, rechecking, or publishing origin metadata is best-effort and cannot take precedence over the ordinary message or its receipt.
-Before retrying a pending send, recheck its stored origin with the current requester and audience, dropping unverified metadata without changing the message transaction.
-Before retrying a source marker, verify that the actual delivered message carries the same pairing ID, and inherit denials from that message as well as the current turn.
+Put origin metadata only on the event envelope if it fits without resizing the ordinary message; a long-message sidecar never carries it.
+Verify visibility of any existing destination root before attaching or retrying an origin, and recheck the stored origin against the current requester and audiences before retrying a pending send.
+Before publishing a source marker, including on retry, verify the destination root and the matching pairing ID on the actual delivered message, and inherit denials from that message as well as the current turn.
 
 Verify all wire variants through the parsers, tool registration and operator approval, both ends of pairing and unlink, edit and redaction, denied room/audience/history cases, bounded coverage, and actual Matrix send/replay orchestration.

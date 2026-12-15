@@ -8,13 +8,14 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal, TypedDict, Unpack, cast
 from unittest.mock import AsyncMock, Mock
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import nio
 import pytest
 
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.custom_tools.thread_links import ThreadLinksTools
+from mindroom.matrix.client_visible_messages import RawRoomEventResponse
 from mindroom.matrix.conversation_hydration import ConversationHydrator
 from mindroom.matrix.conversation_reads import ConversationReader
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
@@ -54,7 +55,6 @@ class ThreadLinksMatrix:
         self.lost_type: str | None = None
         self.hidden_history_events: set[str] = set()
         self.echo_sends = True
-        self.fail_edit_reads = False
         self.attempts: list[tuple[str, str, dict[str, Any]]] = []
         self.context = replace(
             context,
@@ -112,9 +112,6 @@ class ThreadLinksMatrix:
     async def relations(self, room_id: str, event_id: str, **kwargs: Any) -> AsyncIterator[nio.Event]:  # noqa: ANN401
         """Yield matching relations newest first, as the Matrix client iterator does."""
         rel_type = kwargs["rel_type"].value
-        if rel_type == "m.replace" and self.fail_edit_reads:
-            msg = "Replacement history temporarily unavailable"
-            raise nio.RemoteProtocolError(msg)
         for (rid, _), event in reversed(tuple(self.events.items())):
             relation = event["content"].get("m.relates_to", {})
             if (
@@ -128,10 +125,19 @@ class ThreadLinksMatrix:
                 yield parsed
 
     async def send_http(self, response_class: type, _method: str, path: str, *, response_data: tuple[str]) -> object:
-        """Serve a filtered, bounded room history page separately from the journal."""
-        assert path.split("?", maxsplit=1)[0].endswith("/messages")
+        """Serve original wire events and bounded room history separately from the journal."""
+        url = urlsplit(path)
         (room,) = response_data
-        filter_types = json.loads(parse_qs(urlsplit(path).query)["filter"][0])["types"]
+        if response_class is RawRoomEventResponse:
+            event_id = unquote(url.path.rsplit("/", 1)[-1])
+            source = self.events.get((room, event_id))
+            return (
+                RawRoomEventResponse.from_dict(source, room)
+                if source is not None
+                else nio.RoomGetEventError("Missing", "M_NOT_FOUND")
+            )
+        assert url.path.endswith("/messages")
+        filter_types = json.loads(parse_qs(url.query)["filter"][0])["types"]
         return response_class.from_dict(
             {
                 "chunk": [

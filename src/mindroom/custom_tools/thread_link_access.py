@@ -12,7 +12,7 @@ from aiohttp import ClientError
 from mindroom.contacts.store import is_contact_room
 from mindroom.custom_tools.attachment_helpers import room_access_allowed
 from mindroom.custom_tools.room_read_history import RoomReadHistoryWindow
-from mindroom.matrix.client_visible_messages import room_timeline_event_source
+from mindroom.matrix.client_visible_messages import RawRoomEventResponse, room_timeline_event_source
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.event_types import VISIBLE_MESSAGE_EVENT_TYPES
 from mindroom.matrix.history_visibility import is_valid_history_timestamp
@@ -24,6 +24,7 @@ from mindroom.matrix.thread_membership import (
     ThreadResolutionState,
     resolve_event_thread_membership,
 )
+from mindroom.matrix_content_keys import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.requester_identity import equivalent_requester_ids, is_human_requester_id
 
 if TYPE_CHECKING:
@@ -117,19 +118,28 @@ class LinkAccess:
     async def _read_event(self, room_id: str, event_id: str) -> dict[str, Any] | None:
         if not is_event_id(event_id) or (room := await self.room(room_id)) is None:
             return None
+        client = self.context.client
+        method, path = nio.Api.room_get_event(client.access_token, room_id, event_id)
         try:
-            response = await self.context.client.room_get_event(room_id, event_id)
+            response = await client._send(RawRoomEventResponse, method, path, response_data=(room_id,))
         except LINK_READ_ERRORS:
             return None
-        if not isinstance(response, nio.RoomGetEventResponse) or not isinstance(response.event, nio.Event):
+        if not isinstance(response, RawRoomEventResponse) or not isinstance(response.event, nio.Event):
             return None
         source = self.event_source(room_id, response.event)
         if (
             source is None
             or source.get("event_id") != event_id
             or source.get("type") not in VISIBLE_MESSAGE_EVENT_TYPES
-            or not isinstance(source.get("content"), dict)
-            or not await room[1].allows_raw_event(source)
+            or not isinstance(content := source.get("content"), dict)
+            or not await room[1].allows_timestamp(source.get("origin_server_ts"))
+        ):
+            return None
+        # Derived summaries can require a full (potentially encrypted) history walk.
+        # Replacements and reply ancestors are verified individually on the same raw path.
+        replacement = content.get("m.new_content")
+        if THREAD_SUMMARY_CONTENT_KEY in content or (
+            isinstance(replacement, dict) and THREAD_SUMMARY_CONTENT_KEY in replacement
         ):
             return None
         return source
@@ -167,11 +177,15 @@ class LinkAccess:
         if source is None:
             return None
         info = EventInfo.from_event(source)
-        if info.is_edit and is_event_id(original := info.original_event_id):
-            if not await self.visible(room_id, source.get("origin_server_ts")):
+        if info.is_edit:
+            if not is_event_id(original := info.original_event_id) or not await self.visible(
+                room_id,
+                source.get("origin_server_ts"),
+            ):
                 return None
             event_id = original
-            if (source := await self.event(room_id, event_id)) is None:
+            sender = source.get("sender")
+            if (source := await self.event(room_id, event_id)) is None or source.get("sender") != sender:
                 return None
             info = EventInfo.from_event(source)
         if not await self.visible(room_id, source.get("origin_server_ts")) or info.is_edit:

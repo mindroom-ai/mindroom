@@ -46,6 +46,7 @@ from mindroom.matrix.media import (
 )
 from mindroom.matrix.message_builder import markdown_to_html
 from mindroom.matrix.provenance import PROVENANCE_CONTENT_KEYS
+from mindroom.matrix.thread_links import ORIGIN_KEY
 from mindroom.matrix.utf16 import utf16_length
 from mindroom.matrix_content_keys import (
     CALL_TRANSCRIPT_CONTENT_KEY,
@@ -1155,6 +1156,37 @@ def _large_message_preview(
 
 
 async def prepare_large_message(
+    client: nio.AsyncClient,
+    room_id: str,
+    content: dict[str, Any],
+    *,
+    room_encrypted: bool,
+    prepare_for_encrypted_delivery: bool = False,
+    sidecar_required: bool = False,
+    wait_for_upload_outage: bool = True,
+) -> dict[str, Any]:
+    """Fit ordinary content and add thread origin only to the actual clear event, never to a sidecar."""
+    ordinary = {key: value for key, value in content.items() if key != ORIGIN_KEY} if ORIGIN_KEY in content else content
+    prepared = await _prepare_large_message(
+        client,
+        room_id,
+        ordinary,
+        room_encrypted=room_encrypted,
+        prepare_for_encrypted_delivery=prepare_for_encrypted_delivery,
+        sidecar_required=sidecar_required,
+        wait_for_upload_outage=wait_for_upload_outage,
+    )
+    if room_encrypted or ordinary is content:
+        return prepared
+    envelope = content if prepared is ordinary else {**prepared, ORIGIN_KEY: content[ORIGIN_KEY]}
+    return (
+        envelope
+        if fits_one_event(client, room_id, envelope, room_encrypted=prepare_for_encrypted_delivery)
+        else prepared
+    )
+
+
+async def _prepare_large_message(
     client: nio.AsyncClient,
     room_id: str,
     content: dict[str, Any],

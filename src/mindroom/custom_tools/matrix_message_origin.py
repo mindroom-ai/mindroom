@@ -62,6 +62,13 @@ async def _visible_source(
     return True
 
 
+async def _visible_destination(access: LinkAccess, room_id: str, thread_id: str | None) -> bool:
+    # Before a new thread is delivered, _visible_source already proves the destination room is clear.
+    return thread_id is None or bool(
+        await access.anchor(Endpoint(room_id, thread_id), thread_id, output_room_id=room_id),
+    )
+
+
 async def prepare_origin(
     context: ToolRuntimeContext,
     room_id: str,
@@ -81,7 +88,10 @@ async def prepare_origin(
         async with asyncio.timeout(_ORIGIN_TIMEOUT):
             access = LinkAccess(context)
             source = Endpoint(context.room_id, root)
-            if not await _visible_source(access, source, root, room_id):
+            if not (
+                await _visible_source(access, source, root, room_id)
+                and await _visible_destination(access, room_id, thread_id)
+            ):
                 return {}, None
             trigger = context.visible_turn_source_event_id
             anchor = (
@@ -99,6 +109,7 @@ async def prepare_origin(
 async def revalidate_origin(
     context: ToolRuntimeContext,
     room_id: str,
+    thread_id: str | None,
     payload: dict[str, Any],
     remote: RemoteOrigin | None,
 ) -> dict[str, Any]:
@@ -115,7 +126,11 @@ async def revalidate_origin(
             else:
                 source = None
             access = LinkAccess(context)
-            if source is not None and await _visible_source(access, source, anchor, room_id):
+            if (
+                source is not None
+                and await _visible_source(access, source, anchor, room_id)
+                and await _visible_destination(access, room_id, thread_id)
+            ):
                 return payload
     except Exception:
         logger.warning("Pending thread origin could not be verified", exc_info=True)
@@ -125,33 +140,34 @@ async def revalidate_origin(
 async def publish_origin(
     context: ToolRuntimeContext,
     origin: RemoteOrigin | None,
-    room_id: str,
+    destination: Endpoint,
+    event_id: str,
     *,
     transaction_id: str | None = None,
-    replay_receipt: tuple[str, str] | None = None,
 ) -> None:
-    """Try the local marker after delivery; a replay must prove the unchanged pair again."""
+    """Try the local marker only after proving the actual delivery, on first publication or replay."""
     if origin is None:
         return
     try:
         async with asyncio.timeout(_ORIGIN_TIMEOUT):
             access = LinkAccess(context)
             source = Endpoint(origin.room_id, origin.thread_id)
-            if not await _visible_source(access, source, origin.event_id, room_id):
+            room_id = destination.room_id
+            if not (
+                await _visible_source(access, source, origin.event_id, room_id)
+                and await _visible_destination(access, room_id, destination.thread_id)
+            ):
                 return
-            restrictions = context.turn_restrictions
-            if replay_receipt is not None:
-                event_id, root_id = replay_receipt
-                destination = Endpoint(room_id, root_id)
-                if not await access.anchor(destination, root_id, output_room_id=room_id):
-                    return
-                event = await access.anchor(destination, event_id, output_room_id=room_id)
-                if event is None or event.get("sender") != context.client.user_id:
-                    return
-                content = event["content"]
-                if parse_origin(content) != origin.id:
-                    return
-                restrictions = TurnRestrictions.combine((restrictions, turn_restrictions_from_trusted_content(content)))
+            event = await access.anchor(destination, event_id, output_room_id=room_id)
+            if (
+                event is None
+                or event.get("sender") != context.client.user_id
+                or parse_origin(event["content"]) != origin.id
+            ):
+                return
+            restrictions = TurnRestrictions.combine(
+                (context.turn_restrictions, turn_restrictions_from_trusted_content(event["content"])),
+            )
             await send_message_result(
                 context.client,
                 origin.room_id,

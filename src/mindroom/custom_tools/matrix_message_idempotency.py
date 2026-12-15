@@ -237,7 +237,13 @@ class MatrixMessageSendClaim:
             assert intent.payload is not None
             payload = intent.payload
             if replay:
-                payload = await revalidate_origin(self.context, self.state.scope[2], payload, intent.remote_origin)
+                payload = await revalidate_origin(
+                    self.context,
+                    self.state.scope[2],
+                    intent.thread_id,
+                    payload,
+                    intent.remote_origin,
+                )
             outcome = await send_frozen_outcome(
                 self.context.client,
                 self.state.scope[2],
