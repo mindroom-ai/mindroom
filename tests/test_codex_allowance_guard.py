@@ -1,0 +1,289 @@
+"""Exercise included-usage admission on the actual Codex dispatch path, with both HTTP endpoints mocked."""
+# ruff: noqa: D103
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock, Mock
+
+import httpx
+import httpx2
+import pytest
+import pytest_asyncio
+
+from mindroom.config.budgets import BudgetsConfig
+from mindroom.config.main import Config
+from mindroom.config.models import CompactionConfig, ModelConfig
+from mindroom.credentials.manager import get_runtime_credentials_manager
+from mindroom.history.policy import resolve_history_preparation_inputs
+from mindroom.history.summary_fork import compaction_fork_request
+from mindroom.llm.errors import AuthenticationFailed, ProviderError
+from mindroom.llm.messages import Message
+from mindroom.llm.provider import complete
+from mindroom.providers import registry
+from mindroom.providers.openai.build import build_provider
+from mindroom.providers.openai.codex_auth import user_codex_home, write_codex_auth
+from mindroom.tool_system.worker_routing import build_requester_execution_identity
+from tests.providers.golden_support import encoded_response, httpx2_transport
+from tests.providers.openai_family_support import unsigned_jwt
+from tests.providers.test_openai_family_wire import _completed, _item_event, _responses_reply, _text_events
+from tests.test_codex_user_auth import _ALICE, _REQUEST, _encrypted_paths
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+    from pathlib import Path
+
+    from mindroom.constants import RuntimePaths
+
+_EXTRA = {"auth_scope": "user", "connection": "work", "require_included_usage": True}
+_WINDOW = {"used_percent": 100, "limit_window_seconds": 604800, "reset_after_seconds": 60, "reset_at": 2000000000}
+_ALLOWED = {"allowed": True, "limit_reached": False, "primary_window": None, "secondary_window": _WINDOW}
+_DENIED = {**_ALLOWED, "allowed": False, "limit_reached": True, "secondary_window": {**_WINDOW, "used_percent": 0}}
+_PAYLOAD = {"plan_type": "pro", "account_id": "acct-work", "rate_limit": _ALLOWED}
+
+
+@dataclass
+class _Traffic:
+    usage: list[httpx.Response | httpx.HTTPError] = field(default_factory=list)
+    replies: list[httpx.Response] = field(default_factory=list)
+    checks: list[httpx.Request] = field(default_factory=list)
+    sends: list[httpx2.Request] = field(default_factory=list)
+
+
+def _model(extra: dict[str, object], **kwargs: object) -> ModelConfig:
+    return ModelConfig.model_validate({"provider": "codex", "id": "gpt-6.2-sol", "extra_kwargs": extra, **kwargs})
+
+
+def _login(paths: RuntimePaths, connection: str) -> str:
+    token = unsigned_jwt({"exp": 4102444800, "sub": connection})
+    write_codex_auth(
+        user_codex_home(paths.storage_root, _ALICE, connection),
+        {
+            "auth_mode": "chatgpt",
+            "tokens": {"access_token": token, "account_id": f"acct-{connection}", "refresh_token": "fake-refresh"},
+        },
+        credentials_manager=get_runtime_credentials_manager(paths),
+    )
+    return f"Bearer {token}"
+
+
+@pytest_asyncio.fixture
+async def traffic(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Traffic]:
+    """Record real SDK sends and usage probes without contacting either endpoint."""
+    calls = _Traffic()
+
+    def check(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        assert str(request.url) == "https://chatgpt.com/backend-api/wham/usage"
+        calls.checks.append(request)
+        answer = calls.usage.pop(0)
+        if isinstance(answer, httpx.HTTPError):
+            raise answer
+        return answer
+
+    class UsageClient(httpx.AsyncClient):
+        def __init__(self, *, timeout: float, follow_redirects: bool) -> None:
+            super().__init__(timeout=timeout, follow_redirects=follow_redirects, transport=httpx.MockTransport(check))
+
+    def send(request: httpx2.Request) -> httpx.Response:
+        assert str(request.url) == "https://chatgpt.com/backend-api/codex/responses"
+        calls.sends.append(request)
+        return calls.replies.pop(0) if calls.replies else answer
+
+    answer = encoded_response(_responses_reply(*_text_events("Answered"), _completed()))
+    monkeypatch.setattr(httpx, "AsyncClient", UsageClient)
+    async with httpx2.AsyncClient(transport=httpx2_transport(send)) as client:
+        monkeypatch.setattr(
+            registry,
+            "build_openai_provider",
+            lambda m, r: build_provider(m, replace(r, http_client=client)),
+        )
+        yield calls
+
+
+@pytest.mark.parametrize(
+    ("extra", "kwargs", "message"),
+    [
+        ({**_EXTRA, "require_included_usage": "true"}, {}, "boolean"),
+        ({**_EXTRA, "require_included_usage": 1}, {}, "boolean"),
+        ({**_EXTRA, "require_included_usage": None}, {}, "boolean"),
+        ({"require_included_usage": True, "auth_scope": "user"}, {}, "named"),
+        ({"require_included_usage": True}, {"provider": "openai"}, "named"),
+        ({**_EXTRA, "client_params": {"base_url": "https://proxy.example.org"}}, {}, "official"),
+        ({**_EXTRA, "codex_home": "/unused"}, {}, "codex_home"),
+        (_EXTRA, {"fallbacks": ["paid"]}, "fallback"),
+    ],
+)
+def test_guard_rejects_ineligible_models(extra: dict[str, object], kwargs: dict[str, object], message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        _model(extra, **kwargs)
+
+
+def test_guard_config_has_no_unguarded_fallbacks() -> None:
+    guarded = _model(_EXTRA, context_window=100_000)
+    unguarded = _model({**_EXTRA, "require_included_usage": False}, context_window=100_000)
+    with pytest.raises(ValueError, match=r"must agree.*require_included_usage"):
+        Config(models={"default": guarded, "other": unguarded})
+    config = Config(models={"default": guarded, "sol": guarded})
+    history = config.resolve_scope(None).history_settings
+    plan = resolve_history_preparation_inputs(
+        config=config,
+        history_settings=history,
+        active_model_name="default",
+    ).execution_plan
+    assert plan.text_compaction_available
+    plan = resolve_history_preparation_inputs(
+        config=config,
+        history_settings=replace(history, compaction_config=CompactionConfig(model="sol")),
+        active_model_name="default",
+    ).execution_plan
+    assert plan.can_summarize_on_active_connection
+    assert not plan.compaction_fallbacks
+    priced = _model(_EXTRA, pricing={"input": 1, "output": 1})
+    with pytest.raises(ValueError, match=r"budgets\.fallback_model"):
+        Config(
+            models={"default": priced, "api": _model({}, provider="openai")},
+            budgets=BudgetsConfig(fallback_model="api"),
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"account_id": "acct-other"},
+        {"plan_type": "self_serve_business_usage_based"},
+        {"plan_type": "unknown"},
+        {"rate_limit": {**_ALLOWED, "allowed": 1}},
+        {"rate_limit": {**_ALLOWED, "limit_reached": "false"}},
+        {"rate_limit": {"allowed": True, "limit_reached": False}},
+        {"rate_limit": {**_ALLOWED, "secondary_window": {}}},
+        {"spend_control": {"reached": True}},
+        {"rate_limit_reached_type": {"type": "rate_limit_reached"}},
+        {"rate_limit_upsell": {}},
+        {"additional_rate_limits": [{}]},
+        httpx.Response(200, content=b"not JSON"),
+        httpx.Response(302, headers={"Location": "https://example.org/redirect"}),
+        httpx.Response(503),
+        httpx.ReadTimeout("upstream private detail"),
+    ],
+)
+async def test_unverified_check_never_enters_dispatch(
+    tmp_path: Path,
+    traffic: _Traffic,
+    answer: dict[str, object] | httpx.Response | httpx.HTTPError,
+) -> None:
+    paths = _encrypted_paths(tmp_path)
+    _login(paths, "work")
+    identity = build_requester_execution_identity(agent_name="agent", runtime_paths=paths, requester_id=_ALICE)
+    provider = registry.build_single_model_provider(
+        Config(models={"default": _model(_EXTRA)}),
+        paths,
+        execution_identity=identity,
+    )
+    traffic.usage.append(httpx.Response(200, json=_PAYLOAD | answer) if isinstance(answer, dict) else answer)
+    on_send = AsyncMock()
+    with pytest.raises(ProviderError, match="Could not verify Codex included usage") as error:
+        await complete(provider, replace(_REQUEST, on_send=on_send))
+    assert not error.value.retryable
+    on_send.assert_not_awaited()
+    assert len(traffic.checks) == 1
+    assert traffic.sends == []
+
+
+@pytest.mark.asyncio
+async def test_selected_connection_checks_every_send_and_recovers(
+    tmp_path: Path,
+    traffic: _Traffic,
+) -> None:
+    paths = _encrypted_paths(tmp_path)
+    identity = build_requester_execution_identity(agent_name="agent", runtime_paths=paths, requester_id=_ALICE)
+    personal = _login(paths, "personal")
+    config = Config(
+        models={"default": _model(_EXTRA), "personal": _model({"auth_scope": "user", "connection": "personal"})},
+    )
+    guarded = registry.build_model_provider(config, paths, execution_identity=identity)
+    with pytest.raises(AuthenticationFailed):
+        await complete(guarded, _REQUEST)
+    assert traffic.checks == traffic.sends == []
+
+    work = _login(paths, "work")
+    extra_limit = {"limit_name": "Other Codex limit", "metered_feature": "other", "rate_limit": _DENIED}
+    denied = _PAYLOAD | {"credits": {"has_credits": True, "unlimited": True, "balance": "25.00"}}
+    traffic.usage.extend(
+        httpx.Response(200, json=payload)
+        for payload in (
+            denied | {"plan_type": "promax"},
+            denied | {"additional_rate_limits": [extra_limit]},
+            denied | {"rate_limit": _DENIED, "rate_limit_reached_type": {"type": "rate_limit_reached"}},
+            _PAYLOAD,
+        )
+    )
+    call = {
+        "id": "fc_1",
+        "type": "function_call",
+        "call_id": "call_1",
+        "name": "weather",
+        "arguments": "{}",
+        "status": "completed",
+    }
+    traffic.replies.append(encoded_response(_responses_reply(_item_event("added", call), _completed([call]))))
+    first = await complete(guarded, _REQUEST)
+    on_send = AsyncMock()
+    result = Message(role="tool", tool_call_id="call_1", content="sunny")
+    followup = replace(_REQUEST, messages=(*_REQUEST.messages, first.message, result), on_send=on_send)
+    with pytest.raises(ProviderError, match=r"included usage is exhausted.*2033-05-18T03:33:20Z"):
+        await complete(guarded, followup)
+    pinned = compaction_fork_request(_REQUEST, warm_only=True)
+    with pytest.raises(ProviderError, match="included usage is exhausted"):
+        await complete(guarded, pinned)
+    assert len(traffic.sends) == 1
+    on_send.assert_not_awaited()
+    unguarded = registry.build_model_provider(config, paths, "personal", execution_identity=identity)
+    await complete(unguarded, _REQUEST)
+    assert len(traffic.checks) == 3
+    await complete(guarded, followup)
+    on_send.assert_awaited_once()
+    assert [r.headers["authorization"] for r in traffic.sends] == [work, personal, work]
+    assert all(
+        r.headers["authorization"] == work and r.headers["chatgpt-account-id"] == "acct-work" for r in traffic.checks
+    )
+    assert [r.headers["chatgpt-account-id"] for r in traffic.sends] == ["acct-work", "acct-personal", "acct-work"]
+    assert all("require_included_usage" not in json.loads(r.content) for r in traffic.sends)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 503])
+async def test_provider_retries_need_fresh_permission(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    traffic: _Traffic,
+    status: int,
+) -> None:
+    paths = _encrypted_paths(tmp_path)
+    old = _login(paths, "work")
+    fresh = unsigned_jwt({"exp": 4102444800, "sub": "refreshed"})
+    refresh = Mock(return_value=httpx.Response(200, json={"access_token": fresh, "account_id": "acct-refreshed"}))
+    monkeypatch.setattr(httpx, "post", refresh)
+    identity = build_requester_execution_identity(agent_name="agent", runtime_paths=paths, requester_id=_ALICE)
+    provider = registry.build_model_provider(
+        Config(models={"default": _model(_EXTRA)}),
+        paths,
+        execution_identity=identity,
+    )
+    error = httpx.Response(status, headers={"Retry-After": "0.001"}, json={"error": {"message": "Retry"}})
+    traffic.replies.append(error)
+    expected_account = "acct-refreshed" if status == 401 else "acct-work"
+    traffic.usage.extend(
+        [
+            httpx.Response(200, json=_PAYLOAD),
+            httpx.Response(200, json=_PAYLOAD | {"account_id": expected_account, "rate_limit": _DENIED}),
+        ],
+    )
+    with pytest.raises(ProviderError, match="included usage is exhausted"):
+        await complete(provider, _REQUEST)
+    assert [r.headers["authorization"] for r in traffic.sends] == [old]
+    assert [r.headers["authorization"] for r in traffic.checks] == [old, f"Bearer {fresh}" if status == 401 else old]
+    assert traffic.checks[1].headers["chatgpt-account-id"] == expected_account

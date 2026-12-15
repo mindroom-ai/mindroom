@@ -58,7 +58,7 @@ from mindroom.constants import (
 from mindroom.credentials.policy import credential_service_policy
 from mindroom.credentials.service_names import validate_service_name
 from mindroom.matrix_identifiers import valid_matrix_server_name
-from mindroom.model_defaults import OPENAI_EMBEDDING_SMALL
+from mindroom.model_defaults import OPENAI_EMBEDDING_SMALL, uses_official_codex_endpoint
 from mindroom.providers.names import PROVIDER_ROUTES, provider_route
 from mindroom.tool_system.worker_routing import WorkerScope  # noqa: TC001
 
@@ -1328,6 +1328,31 @@ class ModelConfig(BaseModel):
         """The named personal slot, or None for the unnamed credential route."""
         return (self.extra_kwargs or {}).get("connection")
 
+    @model_validator(mode="after")
+    def _validate_included_usage_guard(self) -> Self:
+        extra = self.extra_kwargs or {}
+        if "require_included_usage" not in extra:
+            return self
+        if not isinstance(extra["require_included_usage"], bool):
+            msg = "extra_kwargs.require_included_usage must be a boolean"
+            raise ValueError(msg)  # noqa: TRY004 - Pydantic reports ValueError as a validation error.
+        if (
+            self.codex_connection is None
+            or not uses_official_codex_endpoint(extra)
+            or extra.get("codex_home") is not None
+        ):
+            msg = "extra_kwargs.require_included_usage requires a named Codex connection on the official endpoint without codex_home"
+            raise ValueError(msg)
+        if self.requires_included_usage and self.fallbacks:
+            msg = "A Codex model that requires included usage cannot configure fallbacks"
+            raise ValueError(msg)
+        return self
+
+    @property
+    def requires_included_usage(self) -> bool:
+        """Whether this Codex model may send only when its included allowance is verified."""
+        return (self.extra_kwargs or {}).get("require_included_usage") is True
+
     def configured_destination(self) -> tuple[object, ...]:
         """Return the settings that identify this provider destination, excluding metadata and fallbacks."""
         return self.provider, self.id, self.api, self.host, self.api_key, self.extra_kwargs
@@ -1371,7 +1396,9 @@ def valid_codex_connection(value: object) -> bool:
 
 
 def allows_connection_fallback(primary: ModelConfig, candidate: ModelConfig) -> bool:
-    """Only a model explicitly using a named login can fall back to another alias for that login."""
+    """Keep named login routes scoped to their connection, with no substitution for guarded models."""
+    if primary.requires_included_usage:
+        return False
     if provider_route(candidate.provider) != "codex":
         return True
     return primary.codex_connection == candidate.codex_connection
