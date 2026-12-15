@@ -1,4 +1,10 @@
-import { type FormEvent, useContext, useEffect, useRef, useState } from "react";
+import {
+  type FormEvent,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { Loader2 } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -37,10 +43,7 @@ import {
   ServiceHosts,
 } from "./EgressServiceTable";
 import { coversGithub } from "./githubLimits";
-import {
-  EgressSignInScopeContext,
-  useConnectionsHost,
-} from "./connectionsHost";
+import { useConnectionsHost } from "./connectionsHost";
 import type { OAuthAuthorization } from "./oauthPopup";
 import { errorText, type RequestErrorMessages } from "./request";
 import { SharedAccountDialog } from "./SharedAccountDialog";
@@ -144,7 +147,7 @@ export function EgressServiceItem({
     connect: authorizeConnect,
     embedded,
   } = useConnectionsHost();
-  const getSignInScope = useContext(EgressSignInScopeContext);
+  const pendingScope = serviceEditing.signInScope;
   const [editing, setEditing] = useState(false);
   const [secret, setSecret] = useState("");
   const [busy, setBusy] = useState<
@@ -219,6 +222,12 @@ export function EgressServiceItem({
   );
 
   useEffect(() => () => operation.current?.abort(), []);
+  useLayoutEffect(() => {
+    if (!pendingScope) return;
+    const dismiss = () => setConfirm(null);
+    pendingScope.addEventListener("abort", dismiss, { once: true });
+    return () => pendingScope.removeEventListener("abort", dismiss);
+  }, [pendingScope]);
 
   const openKeyForm = () => {
     setError(null);
@@ -286,7 +295,6 @@ export function EgressServiceItem({
   const connect = (allowAccess?: EgressAccess) => {
     if (!oauth || busy !== null) return;
     const { provider } = oauth;
-    const pendingScope = embedded && getSignInScope();
     if (pendingScope?.aborted) return;
     const allowReuse = allowAccess
       ? write(paths.reuse, "PUT", reuseBody(allowAccess))
@@ -383,7 +391,7 @@ export function EgressServiceItem({
     )
       return;
     onSignInOpened?.();
-    if (canConnect) askReuse("read");
+    if (canConnect && !signInNext.scope?.aborted) askReuse("read");
   });
   const { onLimitToRepositories } = serviceEditing;
   // A service that already has a limit changes or removes it instead of getting another.

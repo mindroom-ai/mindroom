@@ -74,11 +74,13 @@ export function EgressAgentSection({
   agent,
   catalog,
   onChanged,
+  signInScope,
 }: {
   agent: EgressCredentialAgent;
   /** The presets and account logins, which say where another account can be added; `null` until they load. */
   catalog: EgressPresetCatalog | null;
   onChanged: () => void;
+  signInScope?: AbortSignal;
 }) {
   const { request: requestConnection } = useConnectionsHost();
   const [editor, setEditor] = useState<EditorState | null>(null);
@@ -87,6 +89,11 @@ export function EgressAgentSection({
   const [error, setError] = useState<string | null>(null);
   const [signInNext, setSignInNext] =
     useState<ServiceEditing["signInNext"]>(null);
+  // The click or editor submit keeps this callback from its own opening.
+  const queueSignIn = (name: string, provider: string) => {
+    if (!signInScope?.aborted)
+      setSignInNext({ name, provider, scope: signInScope });
+  };
   const operation = useRef<AbortController | null>(null);
   const editRead = useRef<AbortController | null>(null);
 
@@ -239,8 +246,22 @@ export function EgressAgentSection({
     preset?: EgressPreset,
   ) =>
     new Promise<(() => Promise<unknown>) | null>((resolve) => {
+      if (signInScope?.aborted) return resolve(null);
+      const cancel = () => {
+        setConsent(null);
+        resolve(null);
+      };
+      signInScope?.addEventListener("abort", cancel, { once: true });
       setAccess("read");
-      setConsent({ name, login, preset, resolve });
+      setConsent({
+        name,
+        login,
+        preset,
+        resolve: (allow) => {
+          signInScope?.removeEventListener("abort", cancel);
+          resolve(allow);
+        },
+      });
     });
   const finishConsent = (allow: boolean) => {
     if (!consent) return;
@@ -284,6 +305,7 @@ export function EgressAgentSection({
       ),
     onLimitToRepositories: () => openAdd(true),
     limitDisabled: editor !== null,
+    signInScope,
     signInNext,
     onSignInOpened: () => setSignInNext(null),
     // From the preset with the row's login, on a personal agent, where the
@@ -314,7 +336,7 @@ export function EgressAgentSection({
           (counts) => {
             if (!counts) return;
             onChanged();
-            setSignInNext({ name, provider: login.id });
+            queueSignIn(name, login.id);
           },
           (cause) => {
             setError(errorText(cause, "Could not add the account. Try again."));
@@ -404,7 +426,7 @@ export function EgressAgentSection({
             // A service that gets an account of its own signs in to it next, from its row.
             logins={logins}
             confirmAccount={confirmAccount}
-            onSignIn={(name, provider) => setSignInNext({ name, provider })}
+            onSignIn={queueSignIn}
             saveKey={saveKey}
             onDelete={
               editor.kind === "edit" ? () => remove(editor.name) : undefined

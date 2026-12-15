@@ -19,7 +19,9 @@ import {
 import {
   credentialService,
   oauthStatus,
+  personal,
   presets,
+  presetsReady,
   validation,
 } from "@/test/egressServiceTestKit";
 import type { ConnectionsRequest } from "./request";
@@ -995,3 +997,140 @@ it.each([
   expect(starts).toBe(reuseFails ? 1 : 2);
   expect(reuseWrites).toBe(reuseFails ? 2 : 1);
 });
+
+it.each([
+  ["row link", "save"],
+  ["editor", "save"],
+  ["row link", "refresh"],
+  ["editor", "refresh"],
+  ["editor", "neither"],
+] as const)(
+  "scopes a separate-account prompt from the %s across %s",
+  async (entry, collapseDuring) => {
+    const gmail = credentialService({
+      name: "google_gmail",
+      display_name: "Gmail",
+      oauth: oauthStatus({
+        provider: "google_gmail",
+        display_name: "Gmail",
+        connected: true,
+      }),
+    });
+    const extra = credentialService({
+      name: "google_gmail-2",
+      display_name: "Second Gmail",
+      source: "user",
+      separate_account: true,
+      oauth: oauthStatus({
+        provider: "google_gmail",
+        display_name: "Gmail",
+        reuse_enabled: false,
+      }),
+    });
+    let finishSave!: (response: Response) => void;
+    let finishListing!: (response: Response) => void;
+    const save = new Promise<Response>((resolve) => {
+      finishSave = resolve;
+    });
+    const listing = new Promise<Response>((resolve) => {
+      finishListing = resolve;
+    });
+    const writes = vi.fn((_signal: AbortSignal | null | undefined) => save);
+    const refresh = vi.fn(() => listing);
+    let listed = false;
+    const start = vi.fn(() =>
+      json({
+        provider: "google_gmail",
+        auth_url: "https://auth.example.test/consent",
+        completion_origin: window.location.origin,
+        flow_id: "new-account",
+        completion_secret: "sample-proof",
+      }),
+    );
+    const props = workspaceProps((path, init) => {
+      if (path === `${api}/egress`) {
+        if (listed) return refresh();
+        listed = true;
+        return json({ agents: [keyAgent([gmail])] });
+      }
+      if (path === `${api}/egress/presets`)
+        return json({
+          presets,
+          validation,
+          oauth_providers: personal.providers,
+        });
+      if (
+        init.method === "PUT" &&
+        path === `${api}/egress/agents/reader/services/${extra.name}`
+      )
+        return writes(init.signal);
+      if (init.method === "PUT" && path.endsWith(`/${extra.name}/oauth-reuse`))
+        return new Response(null, { status: 204 });
+      if (path.endsWith(`/${extra.name}/connect`)) return start();
+      return baseResponse(path);
+    });
+    render(
+      <ConnectionsWorkspace
+        {...props}
+        view="keys"
+        agentName="reader"
+        identity={{ ...identity, egress_enabled: true }}
+      />,
+    );
+    const reopen = async () => {
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Collapse Reader agent" }),
+      );
+      fireEvent.click(
+        screen.getByRole("button", { name: "Expand Reader agent" }),
+      );
+    };
+    if (entry === "row link") {
+      fireEvent.click(
+        await screen.findByRole("button", {
+          name: "Add another Gmail account for Gmail",
+        }),
+      );
+    } else {
+      fireEvent.click(
+        await screen.findByRole("button", {
+          name: "Add service for Reader agent",
+        }),
+      );
+      await presetsReady();
+      fireEvent.change(screen.getByLabelText("Preset"), {
+        target: { value: "google_gmail" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Save and sign in" }));
+    }
+    await waitFor(() => expect(writes).toHaveBeenCalledOnce());
+    if (collapseDuring === "save") {
+      await reopen();
+      expect(writes.mock.calls[0][0]?.aborted).toBe(false);
+    }
+    await act(async () => finishSave(new Response(null, { status: 204 })));
+    expect(refresh).toHaveBeenCalledOnce();
+    if (collapseDuring === "refresh") await reopen();
+    await act(async () =>
+      finishListing(json({ agents: [keyAgent([gmail, extra])] })),
+    );
+    if (collapseDuring !== "neither") {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      expect(start).not.toHaveBeenCalled();
+      fireEvent.click(
+        await screen.findByRole("button", {
+          name: "Connect Gmail for Agent Keys for Second Gmail",
+        }),
+      );
+    }
+    const prompt = await screen.findByRole("dialog", {
+      name: "Sign in to another Gmail account?",
+    });
+    fireEvent.click(within(prompt).getByRole("button", { name: "Continue" }));
+    expect(
+      await screen.findByRole("link", { name: "Continue in browser" }),
+    ).toBeVisible();
+    expect(writes).toHaveBeenCalledOnce();
+    expect(start).toHaveBeenCalledOnce();
+  },
+);
