@@ -16,6 +16,7 @@ from mindroom.matrix.client_visible_messages import RawRoomEventResponse, room_t
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.event_types import VISIBLE_MESSAGE_EVENT_TYPES
 from mindroom.matrix.history_visibility import is_valid_history_timestamp
+from mindroom.matrix.room_thread_pages import RoomThreadsPageError, raw_room_messages_page
 from mindroom.matrix.thread_fork_access import RoomAudience, read_room_audience, room_audience_has_history
 from mindroom.matrix.thread_links import Endpoint, is_event_id, is_room_id
 from mindroom.matrix.thread_membership import (
@@ -28,6 +29,8 @@ from mindroom.matrix_content_keys import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.requester_identity import equivalent_requester_ids, is_human_requester_id
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 __all__ = ["LINK_READ_ERRORS", "LinkAccess"]
@@ -80,6 +83,24 @@ class LinkAccess:
         if isinstance(event, nio.MegolmEvent) or event.decrypted:
             return None
         return room_timeline_event_source(event, room_id)
+
+    async def recent_sources(
+        self,
+        room_id: str,
+        *,
+        event_types: Sequence[str],
+        limit: int,
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """Read one bounded page of original cleartext timeline sources."""
+        try:
+            page = await raw_room_messages_page(self.context.client, room_id, start=None, event_types=event_types)
+        except RoomThreadsPageError:
+            return []
+        return [
+            (event.event_id, source)
+            for event in page.chunk[:limit]
+            if isinstance(event, nio.Event) and (source := self.event_source(room_id, event)) is not None
+        ]
 
     async def visible(self, room_id: str, *timestamps: object, output_room_id: str | None = None) -> bool:
         """Check requester and output audience history for clear evidence."""

@@ -8,8 +8,6 @@ from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
-import nio
-
 from mindroom.custom_tools.thread_link_access import LINK_READ_ERRORS, LinkAccess
 from mindroom.custom_tools.thread_link_markers import LinkRecord, manual_pairs, read_local_markers, room_markers
 from mindroom.matrix.client_room_admin import resolve_room_reference
@@ -17,7 +15,6 @@ from mindroom.matrix.client_visible_messages import bundled_replacement_candidat
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.event_types import VISIBLE_MESSAGE_EVENT_TYPES
 from mindroom.matrix.history_visibility import is_valid_history_timestamp
-from mindroom.matrix.room_thread_pages import RoomThreadsPageError, raw_room_messages_page
 from mindroom.matrix.thread_forks import thread_fork_reference
 from mindroom.matrix.thread_links import (
     Endpoint,
@@ -232,23 +229,15 @@ def _group(
 
 async def _recent_originals(access: LinkAccess, room_id: str) -> set[str]:
     """Discover newly acknowledged messages without waiting for a sync echo."""
-    try:
-        page = await raw_room_messages_page(
-            access.context.client,
-            room_id,
-            start=None,
-            event_types=sorted(VISIBLE_MESSAGE_EVENT_TYPES),
-        )
-    except RoomThreadsPageError:
-        return set()
     ids = set()
-    for event in page.chunk[:_MESSAGE_LIMIT]:
-        if not isinstance(event, nio.Event):
-            continue
-        source = access.event_source(room_id, event)
-        content = source.get("content") if source is not None else None
+    for event_id, source in await access.recent_sources(
+        room_id,
+        event_types=sorted(VISIBLE_MESSAGE_EVENT_TYPES),
+        limit=_MESSAGE_LIMIT,
+    ):
+        content = source.get("content")
         if isinstance(content, dict) and (parse_origin(content) or thread_fork_reference(content)):
-            ids.add(event.event_id)
+            ids.add(event_id)
     return ids
 
 

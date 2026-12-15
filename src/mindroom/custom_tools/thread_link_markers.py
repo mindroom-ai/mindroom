@@ -8,12 +8,10 @@ from contextlib import aclosing
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
-import nio
 from nio.api import RelationshipType
 
 from mindroom.custom_tools.thread_link_access import LINK_READ_ERRORS, LinkAccess
 from mindroom.matrix.history_visibility import is_valid_history_timestamp
-from mindroom.matrix.room_thread_pages import RoomThreadsPageError, raw_room_messages_page
 from mindroom.matrix.thread_links import LINK_EVENT_TYPE, Endpoint, LinkMarker, parse_link_marker
 from mindroom.matrix_identifiers import is_concrete_matrix_user_id
 
@@ -109,20 +107,8 @@ def active_manual_ids(records: Iterable[LinkRecord], first: Endpoint, second: En
 
 async def room_markers(access: LinkAccess, room_id: str) -> set[LinkRecord]:
     """Find candidate pairs for shared output using one scoped history page."""
-    try:
-        page = await raw_room_messages_page(
-            access.context.client,
-            room_id,
-            start=None,
-            event_types=(LINK_EVENT_TYPE,),
-        )
-    except RoomThreadsPageError:
-        return set()
     records = set()
-    for event in page.chunk[:_RELATION_PAGE_SIZE]:
-        if not isinstance(event, nio.Event):
-            continue
-        source = access.event_source(room_id, event)
+    for _, source in await access.recent_sources(room_id, event_types=(LINK_EVENT_TYPE,), limit=_RELATION_PAGE_SIZE):
         if (record := _marker(room_id, source)) is not None:
             records.add(replace(record, visible=await access.visible(room_id, record.timestamp)))
     return records
