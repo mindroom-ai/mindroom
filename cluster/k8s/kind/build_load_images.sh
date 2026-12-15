@@ -2,6 +2,16 @@
 set -euo pipefail
 
 # Build local images for the platform and MindRoom runtime, then load them into kind.
+# CI additionally creates the cluster and runs the smoke checks on this runner.
+
+stack_dir=""
+if (( $# != 0 )); then
+  if [[ "$#" != 2 || "$1" != --smoke || -z "$2" ]]; then
+    echo "Usage: $0 [--smoke /path/to/mindroom-stack]" >&2
+    exit 2
+  fi
+  stack_dir="$2"
+fi
 
 ROOT_DIR="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 CLUSTER_NAME="mindroom"
@@ -24,29 +34,108 @@ work_dir="$(mktemp -d)"
 
 # Give each job its own process group so cancellation also stops its subprocesses.
 set -m
-cleanup() {
+names=()
+smoke_jobs=()
+
+start_job() {
+  local name="$1"
+  shift
   local pid
-  while IFS= read -r pid; do
-    kill -TERM -- "-${pid}" 2>/dev/null || true
-  done < <(jobs -p)
-  wait 2>/dev/null || true
-  rm -rf -- "${work_dir}"
+  echo "[${name}] Starting (+${SECONDS}s)"
+  (
+    # Only the parent creates process groups; descendants stay in this job's group.
+    set +m
+    # Wait for the foreground command to exit and finish logging on group cancellation.
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    TIMEFORMAT="[${name}] Elapsed: %3Rs"
+    status=0
+    time "$@" 3>&- || status=$?
+    if (( status != 0 )); then
+      printf '[%s] Failed (exit %s); full log follows at join.\n' "${name}" "${status}" >&3
+    fi
+    exit "${status}"
+  ) </dev/null 3>&2 >"${work_dir}/${name}.log" 2>&1 &
+  pid="$!"
+  names[pid]="${name}"
 }
-trap cleanup EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
+
+start_smoke_job() {
+  local name="$1"
+  shift
+  # CI prepares Python on PATH. A non-TTY uv supervisor would forward a second SIGINT.
+  start_job "${name}" python -m "$@"
+  smoke_jobs[$!]=1
+}
+
+collect_job() {
+  local pid="$1" status=0
+  wait "${pid}" || status=$?
+  printf '[%s] Log (exit %s):\n' "${names[pid]}" "${status}"
+  cat "${work_dir}/${names[pid]}.log"
+  unset 'names[pid]' 'smoke_jobs[pid]'
+  return "${status}"
+}
+
+join_jobs() {
+  local name pid status=0
+  for name in "$@"; do
+    for pid in "${!names[@]}"; do
+      if [[ "${names[pid]}" == "${name}" ]]; then
+        collect_job "${pid}" || status=$?
+        continue 2
+      fi
+    done
+    printf '[%s] No pending job to join.\n' "${name}" >&2
+    status=2
+  done
+  return "${status}"
+}
+
+finish_jobs() {
+  local signal_status="${1:-0}" pid deadline
+  # A signal can interrupt the ordinary failure drain. Do not enter EXIT cleanup twice.
+  trap - EXIT
+  if (( signal_status )); then
+    trap '' HUP INT TERM
+  fi
+  while IFS= read -r pid; do
+    if [[ "${smoke_jobs[pid]:-}" != 1 ]]; then
+      kill -TERM -- "-${pid}" 2>/dev/null || true
+    elif (( signal_status )); then
+      kill -INT -- "-${pid}" 2>/dev/null || true
+    fi
+  done < <(jobs -p)
+
+  if (( signal_status )); then
+    # One shared grace period for finally blocks, then end any stuck CI check.
+    deadline=$((SECONDS + 6))
+    for pid in "${!smoke_jobs[@]}"; do
+      while (( SECONDS < deadline )) && kill -0 -- "-${pid}" 2>/dev/null; do
+        sleep 0.1
+      done
+      if kill -KILL -- "-${pid}" 2>/dev/null; then
+        printf '[%s] Did not exit after cancellation; sent KILL.\n' "${names[pid]}" >&2
+      fi
+    done
+  fi
+
+  # On ordinary prerequisite failure let checks that own resources finish their teardown.
+  for pid in "${!names[@]}"; do
+    collect_job "${pid}" || true
+  done
+  rm -rf -- "${work_dir}"
+  if (( signal_status )); then
+    exit "${signal_status}"
+  fi
+}
+trap finish_jobs EXIT
+trap 'finish_jobs 129' HUP
+trap 'finish_jobs 130' INT
+trap 'finish_jobs 143' TERM
 
 DOCKER_PLATFORM="$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')"
 
-# Bash handles signal traps during wait, but defers them during foreground commands.
-run_interruptible() {
-  "$@" &
-  wait "$!"
-}
-
-pids=()
-names=()
 start_image_job() {
   local name="$1" image="$2" build="${3:-0}" dockerfile="${4:-}"
   local -a command
@@ -70,9 +159,7 @@ start_image_job() {
     echo "[images] Pulling ${image}..."
     command=(docker pull "${image}")
   fi
-  "${command[@]}" </dev/null >"${work_dir}/${name}.log" 2>&1 &
-  pids+=("$!")
-  names+=("${name}")
+  start_job "${name}" "${command[@]}"
 }
 
 start_image_job platform-frontend "${PLATFORM_FRONTEND_IMAGE}" "${BUILD_PLATFORM_IMAGES}" saas-platform/Dockerfile.platform-frontend
@@ -81,29 +168,52 @@ start_image_job mindroom "${MINDROOM_IMAGE}" "${BUILD_MINDROOM_IMAGES}" local/in
 start_image_job mindroom-minimal "${MINDROOM_MINIMAL_IMAGE}" "${BUILD_MINDROOM_IMAGES}" local/instances/deploy/Dockerfile.mindroom-minimal
 start_image_job tuwunel "${TUWUNEL_IMAGE}"
 
-# Reap every job and print its complete log before deciding whether to load the images.
-status=0
-for i in "${!pids[@]}"; do
-  if wait "${pids[i]}"; then
-    echo "[images] ${names[i]} succeeded:"
-  else
-    status=$?
-    echo "[images] ${names[i]} failed (exit ${status}):"
-  fi
-  cat "${work_dir}/${names[i]}.log"
-done
-if (( status != 0 )); then
-  exit "${status}"
+if [[ -n "${stack_dir}" ]]; then
+  kind_dir="${ROOT_DIR}/cluster/k8s/kind"
+  CLUSTER_NAME="${CLUSTER_NAME}" KIND_CONFIG="${kind_dir}/kind-config-smoke.yaml" start_job kind-up bash "${kind_dir}/up.sh"
 fi
+join_jobs platform-frontend platform-backend mindroom mindroom-minimal tuwunel
 
 # Docker's containerd image store keeps a pulled image's multi-platform index without the other platforms' layers.
 # `kind load docker-image` imports every platform in that index and fails with "content digest ... not found" (kubernetes-sigs/kind#3795).
 # Exporting only the Docker host's platform gives kind a complete archive with either image store.
 archive="${work_dir}/images.tar"
 
-echo "[images] Loading ${DOCKER_PLATFORM} images into kind cluster '${CLUSTER_NAME}'..."
-run_interruptible docker image save --platform "${DOCKER_PLATFORM}" --output "${archive}" \
+start_job image-save docker image save --platform "${DOCKER_PLATFORM}" --output "${archive}" \
   "${PLATFORM_FRONTEND_IMAGE}" "${PLATFORM_BACKEND_IMAGE}" "${MINDROOM_IMAGE}" "${TUWUNEL_IMAGE}"
-run_interruptible kind load image-archive "${archive}" --name "${CLUSTER_NAME}"
+
+if [[ -n "${stack_dir}" ]]; then
+  # Hatch's wheel build writes into frontend/; only start it after Docker has read its contexts.
+  start_job wheel uv build --wheel
+  start_job probe-mindroom docker run --rm "${MINDROOM_IMAGE}" mindroom version
+  start_job probe-mindroom-minimal docker run --rm "${MINDROOM_MINIMAL_IMAGE}" mindroom version
+  start_smoke_job platform-docker scripts.smoke_platform_images
+
+  # Compose may repull :latest. Save and probe the freshly built tags before running it.
+  join_jobs image-save probe-mindroom probe-mindroom-minimal
+  MINDROOM_IMAGE="${MINDROOM_IMAGE}" start_smoke_job sandbox scripts.smoke_local_instance_sandbox
+  join_jobs kind-up
+else
+  join_jobs image-save
+fi
+
+start_job image-import kind load image-archive "${archive}" --name "${CLUSTER_NAME}"
+join_jobs image-import
+rm -f -- "${archive}"
 
 echo "[images] Done. Helm will use these images with imagePullPolicy=IfNotPresent."
+
+if [[ -n "${stack_dir}" ]]; then
+  # Shell-reach has its own namespace and does not change the kubeconfig or use host ports.
+  start_smoke_job shell-reach cluster.k8s.kind.smoke_tailnet_ssh_worker
+  start_job platform-chart bash "${kind_dir}/install_platform.sh"
+
+  # Release 18000/13000 before kind port-forwards, and let the host Docker checks finish before Compose.
+  join_jobs platform-docker sandbox wheel
+  # Compose and kind both default to 18008/18765. Move only Compose's overlapping ports.
+  STACK_SYNAPSE_PORT=28008 STACK_MINDROOM_PORT=28765 start_smoke_job stack-compose \
+    scripts.smoke_mindroom_stack "${stack_dir}"
+  join_jobs platform-chart
+  start_smoke_job kind-instance cluster.k8s.kind.smoke_instance
+  join_jobs kind-instance shell-reach stack-compose
+fi

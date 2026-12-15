@@ -14,7 +14,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from scripts.smoke_helpers import ROOT_DIR, error, getenv_int, log, run_command, validate_port
+from scripts.smoke_helpers import COMPOSE_DOWN_ARGS, ROOT_DIR, error, getenv_int, log, run_command, validate_port
 
 DEPLOY_DIR = ROOT_DIR / "local" / "instances" / "deploy"
 COMPOSE_FILES = [DEPLOY_DIR / "docker-compose.yml", DEPLOY_DIR / "docker-compose.synapse.yml"]
@@ -194,7 +194,7 @@ def main() -> int:
                 run_command([*compose, *args], check=False)
             exit_code = 1
         finally:
-            run_command([*compose, "down", "-v"], check=False, capture_output=True)
+            run_command([*compose, *COMPOSE_DOWN_ARGS], check=False, capture_output=True)
             run_command(["docker", "network", "rm", external_network], check=False, capture_output=True)
         return exit_code
 

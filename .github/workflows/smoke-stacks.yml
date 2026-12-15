@@ -6,6 +6,7 @@ on:
   pull_request:
     branches: [main]
     paths:
+      - ".dockerignore"
       - ".github/workflows/smoke-stacks.yml"
       - "cluster/k8s/**"
       - "docs/deployment/**"
@@ -65,8 +66,8 @@ jobs:
         with:
           cache-suffix: smoke-stacks
 
-      - name: Set up Python
-        run: uv python install 3.13
+      - name: Prepare Python smoke environment
+        run: uv sync --locked --no-dev --python 3.13
 
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2
@@ -107,45 +108,14 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build wheel
-        run: uv build --wheel
-
-      - name: Create kind cluster
-        run: bash cluster/k8s/kind/up.sh
-        env:
-          KIND_CONFIG: cluster/k8s/kind/kind-config-smoke.yaml
-
-      - name: Build and load images
-        run: exec bash cluster/k8s/kind/build_load_images.sh
+      - name: Build and load images and smoke the stacks
+        run: |
+          export PATH="${GITHUB_WORKSPACE}/.venv/bin:${PATH}"
+          exec bash cluster/k8s/kind/build_load_images.sh --smoke "${GITHUB_WORKSPACE}/mindroom-stack"
         env:
           BUILD_MINDROOM_IMAGES: "1"
           BUILD_PLATFORM_IMAGES: "1"
           DOCKER_BUILD_CACHE_REGISTRY_TAG: buildcache-amd64
-
-      - name: Probe runtime images
-        run: |
-          docker run --rm ghcr.io/mindroom-ai/mindroom:latest mindroom version
-          docker run --rm ghcr.io/mindroom-ai/mindroom-minimal:latest mindroom version
-
-      - name: Smoke local instance sandbox isolation
-        run: uv run --no-project --python 3.13 python -m scripts.smoke_local_instance_sandbox
-        env:
-          MINDROOM_IMAGE: ghcr.io/mindroom-ai/mindroom:latest
-
-      - name: Smoke platform images
-        run: uv run --no-project --python 3.13 python -m scripts.smoke_platform_images
-
-      - name: Smoke Shell-reach SSH and Service patches in kind
-        run: uv run --no-project --with pyyaml python -m cluster.k8s.kind.smoke_tailnet_ssh_worker
-
-      - name: Install platform chart
-        run: bash cluster/k8s/kind/install_platform.sh
-
-      - name: Smoke kind platform and instance
-        run: uv run --no-project --python 3.13 python -m cluster.k8s.kind.smoke_instance
-
-      - name: Smoke mindroom-stack compose
-        run: uv run python -m scripts.smoke_mindroom_stack "${GITHUB_WORKSPACE}/mindroom-stack"
 
       - name: Tear down kind cluster
         if: always()
