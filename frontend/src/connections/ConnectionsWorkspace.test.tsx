@@ -124,6 +124,7 @@ const rail = () =>
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 it("opens the real agent search by default in a wide Connections pane", async () => {
@@ -387,7 +388,24 @@ it("opens the matching Agent Keys editor panel from the agent's scoped detail", 
   expect(screen.getByRole("heading", { name: "Agent Keys" })).toHaveFocus();
 });
 
-it("completes grouped consent in the workspace and refreshes only what the server granted", async () => {
+it("completes the original grouped consent after resizing the default Agents pane", async () => {
+  const width = vi.spyOn(HTMLElement.prototype, "clientWidth", "get");
+  let measure!: () => void;
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      constructor(callback: () => void) {
+        measure = callback;
+      }
+      observe() {}
+      disconnect() {}
+    },
+  );
+  const resize = (pixels: number) => {
+    width.mockReturnValue(pixels);
+    act(measure);
+  };
+  width.mockReturnValue(1100);
   const providers = ["notes", "files"];
   const services = providers.map((provider): ConnectionService => ({
     provider,
@@ -458,7 +476,15 @@ it("completes grouped consent in the workspace and refreshes only what the serve
     }
     return baseResponse(path);
   });
-  render(<ConnectionsWorkspace {...props} view="agents" agentName="reader" />);
+  render(
+    <ConnectionsWorkspace
+      {...props}
+      onExternalLink={(event) => event.preventDefault()}
+    />,
+  );
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Expand Reader agent" }),
+  );
   fireEvent.click(
     await screen.findByRole("button", {
       name: "Connect all Example docs services",
@@ -466,9 +492,19 @@ it("completes grouped consent in the workspace and refreshes only what the serve
   );
   const dialog = within(await screen.findByRole("dialog"));
   const input = await dialog.findByRole("textbox", { name: "Return code" });
-  expect(
-    dialog.getByRole("link", { name: "Continue in browser" }),
-  ).toHaveAttribute("href", "https://auth.example.test/consent");
+  const browser = dialog.getByRole("link", { name: "Continue in browser" });
+  expect(browser).toHaveAttribute("href", "https://auth.example.test/consent");
+  fireEvent.click(browser);
+  resize(500);
+  expect(screen.queryByRole("textbox", { name: "Return code" })).toBe(input);
+  expect(screen.getByRole("heading", { level: 1, hidden: true })).toHaveTextContent(
+    "Agents & tools",
+  );
+  resize(1100);
+  expect(screen.getByRole("textbox", { name: "Return code" })).toBe(input);
+  expect(screen.getByRole("heading", { level: 1, hidden: true })).toHaveTextContent(
+    "Connections",
+  );
   fireEvent.change(input, { target: { value: "sample-return" } });
   fireEvent.click(dialog.getByRole("button", { name: "Submit code" }));
   expect(await dialog.findByText("files: Access not granted")).toBeVisible();
@@ -477,6 +513,11 @@ it("completes grouped consent in the workspace and refreshes only what the serve
     await screen.findByRole("button", { name: "Disconnect for notes" }),
   ).toBeVisible();
   expect(screen.getByRole("button", { name: "Connect files" })).toBeVisible();
+
+  resize(500);
+  fireEvent.click(screen.getByRole("button", { name: "Back to Connections" }));
+  expect(screen.getByRole("heading", { name: "Connections" })).toHaveFocus();
+  expect(screen.queryByRole("searchbox")).not.toBeInTheDocument();
 });
 
 it.each([

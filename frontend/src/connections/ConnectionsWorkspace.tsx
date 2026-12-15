@@ -165,22 +165,27 @@ function WorkspaceLayout({
     return () => observer.disconnect();
   }, []);
 
-  // The default is a section on desktop, but an index on phones. Keep the URL intact.
-  const active = view === "overview" ? (wide ? "agents" : null) : view;
+  // Once the desktop default opens, keep it until Back or route navigation closes it.
+  const [overviewDetail, setOverviewDetail] = useState(false);
+  const showDefault = view === "overview" && (wide || overviewDetail);
+  if (showDefault !== overviewDetail) setOverviewDetail(showDefault);
+  const active = view === "overview" ? (showDefault ? "agents" : null) : view;
   const mcp = useMcpSelection();
   const models = useModelAccounts();
   const catalog = useAgentCatalog(
     active === "agents" ||
       (active === "apps" && mcp.selection?.enabled === true),
   );
-  const lastView = useRef(view);
-  // Reset before panels scroll to an explicit link target.
+  const lastPage = useRef({ view, active });
+  // Reset before panels scroll to an explicit link target, not on resize.
   useLayoutEffect(() => {
-    if (lastView.current === view) return;
-    lastView.current = view;
+    const previous = lastPage.current;
+    lastPage.current = { view, active };
+    if (previous.view === view && (active !== null || previous.active === null))
+      return;
     if (pane.current) pane.current.scrollTop = 0;
     heading.current?.focus({ preventScroll: true });
-  }, [view]);
+  }, [view, active]);
 
   const allowed: Record<Section, boolean> = {
     agents: true,
@@ -201,11 +206,16 @@ function WorkspaceLayout({
     apps: "Tool access & clients",
   };
   const backToChat = wide || !active;
+  const goBack = () => {
+    if (backToChat) onBack();
+    else if (view === "overview") setOverviewDetail(false);
+    else navigate("overview");
+  };
   const back = (
     <Button
       variant="ghost"
       className="min-h-11 justify-start gap-2 px-2 text-muted-foreground"
-      onClick={backToChat ? onBack : () => navigate("overview")}
+      onClick={goBack}
     >
       <ArrowLeft aria-hidden="true" className="size-4 rtl:rotate-180" />
       {backToChat ? "Back to chat" : "Back to Connections"}
