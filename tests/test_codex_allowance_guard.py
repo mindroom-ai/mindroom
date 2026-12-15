@@ -32,7 +32,7 @@ from mindroom.providers.openai.build import build_provider
 from mindroom.providers.openai.codex_auth import user_codex_home, write_codex_auth
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from tests.history_helpers import _completed_run, _summarizer
-from tests.providers.golden_support import PacedBytes, encoded_response, httpx2_transport
+from tests.providers.golden_support import PacedBytes, encoded_response, httpx2_transport, sse_response
 from tests.providers.openai_family_support import unsigned_jwt
 from tests.providers.test_openai_family_wire import _completed, _item_event, _responses_reply, _text_events
 from tests.test_codex_user_auth import _ALICE, _REQUEST, _encrypted_paths
@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
+    from mindroom.llm.provider import ModelProvider
 
 _EXTRA = {"auth_scope": "user", "connection": "work", "require_included_usage": True}
 _WINDOW = {"used_percent": 100, "limit_window_seconds": 604800, "reset_after_seconds": 60, "reset_at": 2000000000}
@@ -61,6 +62,12 @@ class _Traffic:
 
 def _model(extra: dict[str, object], **kwargs: object) -> ModelConfig:
     return ModelConfig.model_validate({"provider": "codex", "id": "gpt-6.2-sol", "extra_kwargs": extra, **kwargs})
+
+
+def _guarded_provider(paths: RuntimePaths, **model_kwargs: object) -> ModelProvider:
+    identity = build_requester_execution_identity(agent_name="agent", runtime_paths=paths, requester_id=_ALICE)
+    config = Config(models={"default": _model(_EXTRA, **model_kwargs)})
+    return registry.build_model_provider(config, paths, execution_identity=identity)
 
 
 def _login(paths: RuntimePaths, connection: str) -> str:
@@ -259,12 +266,7 @@ async def test_blocked_check_does_not_retry_without_inline_media(
     _login(paths, "work")
     refresh = Mock()
     monkeypatch.setattr(httpx, "post", refresh)
-    identity = build_requester_execution_identity(agent_name="agent", runtime_paths=paths, requester_id=_ALICE)
-    provider = registry.build_model_provider(
-        Config(models={"default": _model(_EXTRA)}),
-        paths,
-        execution_identity=identity,
-    )
+    provider = _guarded_provider(paths)
     attempts = 2 if status == 503 else 1
     traffic.usage.extend(httpx.Response(status, text="upstream private detail") for _ in range(attempts))
     traffic.usage.append(httpx.Response(200, json=_PAYLOAD))
@@ -295,12 +297,7 @@ async def test_transient_usage_failure_rechecks_same_login_before_one_send(
 ) -> None:
     paths = _encrypted_paths(tmp_path)
     work = _login(paths, "work")
-    identity = build_requester_execution_identity(agent_name="agent", runtime_paths=paths, requester_id=_ALICE)
-    provider = registry.build_model_provider(
-        Config(models={"default": _model(_EXTRA)}),
-        paths,
-        execution_identity=identity,
-    )
+    provider = _guarded_provider(paths)
     if isinstance(failure, str):
         monkeypatch.setattr(codex_usage, "_USAGE_TIMEOUT_SECONDS", 0.05)
         traffic.usage.append(asyncio.Event())
@@ -337,9 +334,7 @@ async def test_model_deadline_does_not_restart_allowance_check(
     monkeypatch.setattr(codex_usage, "_USAGE_TIMEOUT_SECONDS", 0.4)
     paths = _encrypted_paths(tmp_path)
     _login(paths, "work")
-    identity = build_requester_execution_identity(agent_name="agent", runtime_paths=paths, requester_id=_ALICE)
-    model = _model(_EXTRA, stream_idle_timeout_seconds=deadline_seconds)
-    provider = registry.build_model_provider(Config(models={"default": model}), paths, execution_identity=identity)
+    provider = _guarded_provider(paths, stream_idle_timeout_seconds=deadline_seconds)
     for _ in range(2):  # Expose an unintended restart instead of falling off the transport script.
         traffic.usage.extend((asyncio.Event() if first_stalls else httpx.Response(503), asyncio.Event()))
 
@@ -353,28 +348,21 @@ async def test_model_deadline_does_not_restart_allowance_check(
         ]
         operation = summarize_chunk(_summarizer(provider, timeout_seconds=deadline_seconds), None, runs)
 
-    with pytest.raises((ProviderError, TimeoutError)) as error:
+    with pytest.raises(ProviderError) as error:
         await operation
 
-    code = error.value.code if isinstance(error.value, ProviderError) else type(error.value).__name__
-    assert (len(traffic.checks), len(traffic.sends), code) == (checks, 0, CODEX_INCLUDED_USAGE_BLOCKED)
+    assert error.value.code == CODEX_INCLUDED_USAGE_BLOCKED
+    assert len(traffic.checks) == checks
+    assert traffic.sends == []
 
 
 @pytest.mark.asyncio
 async def test_compaction_deadline_after_grant_is_an_ordinary_timeout(tmp_path: Path, traffic: _Traffic) -> None:
     paths = _encrypted_paths(tmp_path)
     _login(paths, "work")
-    identity = build_requester_execution_identity(agent_name="agent", runtime_paths=paths, requester_id=_ALICE)
-    model = _model(_EXTRA)
-    provider = registry.build_model_provider(Config(models={"default": model}), paths, execution_identity=identity)
+    provider = _guarded_provider(paths)
     traffic.usage.append(httpx.Response(200, json=_PAYLOAD))
-    traffic.replies.append(
-        httpx.Response(
-            200,
-            headers={"Content-Type": "text/event-stream"},
-            stream=PacedBytes((b"data: {}\n\n",), pause_seconds=2),
-        ),
-    )
+    traffic.replies.append(sse_response([{}], pause_seconds=2))
     with pytest.raises(TimeoutError, match="compaction summary timed out"):
         await generate_compaction_summary(
             model=provider,
@@ -391,12 +379,7 @@ async def test_compaction_deadline_after_grant_is_an_ordinary_timeout(tmp_path: 
 async def test_cancellation_during_usage_check_does_not_retry(tmp_path: Path, traffic: _Traffic, owner: str) -> None:
     paths = _encrypted_paths(tmp_path)
     _login(paths, "work")
-    identity = build_requester_execution_identity(agent_name="agent", runtime_paths=paths, requester_id=_ALICE)
-    provider = registry.build_model_provider(
-        Config(models={"default": _model(_EXTRA)}),
-        paths,
-        execution_identity=identity,
-    )
+    provider = _guarded_provider(paths)
     started = asyncio.Event()
     traffic.usage.extend((started, httpx.Response(200, json=_PAYLOAD)))
     operation = (
@@ -509,19 +492,9 @@ async def test_provider_retries_need_fresh_permission(
     fresh = unsigned_jwt({"exp": 4102444800, "sub": "refreshed"})
     refresh = Mock(return_value=httpx.Response(200, json={"access_token": fresh, "account_id": "acct-refreshed"}))
     monkeypatch.setattr(httpx, "post", refresh)
-    identity = build_requester_execution_identity(agent_name="agent", runtime_paths=paths, requester_id=_ALICE)
-    model = _model(_EXTRA, stream_idle_timeout_seconds=0.4 if status == "stall" else None)
-    provider = registry.build_model_provider(
-        Config(models={"default": model}),
-        paths,
-        execution_identity=identity,
-    )
+    provider = _guarded_provider(paths, stream_idle_timeout_seconds=0.4 if status == "stall" else None)
     if status == "stall":
-        error = httpx.Response(
-            200,
-            headers={"Content-Type": "text/event-stream"},
-            stream=PacedBytes((b"data: {}\n\n",), pause_seconds=2),
-        )
+        error = sse_response([{}], pause_seconds=2)
     else:
         error = httpx.Response(status, headers={"Retry-After": "0.001"}, json={"error": {"message": "Retry"}})
     traffic.replies.append(error)
