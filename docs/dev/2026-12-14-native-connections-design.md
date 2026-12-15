@@ -30,13 +30,19 @@ The standalone portal and protected report handoff keep their browser sessions.
   Connections data preflights use current Connections origin policy without credentials; standalone sign-in and unrelated APIs keep their existing policies.
 - `connections_sign_in_page` keeps the same browser form and backend-owned report return cookie, using Chat’s separate sign-in route on a shared origin so the backend still owns `/connections`.
   See [Connections portal sign-in](../architecture/security-posture.md#connections-portal-sign-in) for the routes, exact server hint and legacy behavior.
+- Account audience expectations are optional in both hosts and only compare against the authorized target; they cannot select targets or grant access.
+  OAuth `account_scope` is `user` for requester-scoped providers and otherwise follows the effective worker scope, with no worker scope represented as `unscoped`.
+  For tool connect and disconnect (reset), clients can send the advertised scope as `expected_account_scope`.
+  A group start can send `expected_account_scopes` (provider ID to advertised scope); every server-selected member must be present and match when the map is supplied.
+  Standalone keeps its compatible subset and accepts legacy `{}`; Chat still requires the exact provider set separately.
+  For personal Agent Keys OAuth connect, disconnect and reuse (`PUT`), clients can send `expected_account` with `provider`, `scope`, `separate_account` and `agent_scope` when the scope is advertised.
+  After permission checks, a stale audience or target expectation returns 412 before a challenge, reset or reuse allowance; reopen Connections and review who can use the account before making a fresh decision instead of retrying the stale action.
 
 ## Browser return for Chat consent
 
 1. Single-provider, consent-group and Agent Keys starts resolve the target with their existing permission checks.
    Chat sends `expected_providers` (the provider IDs shown for the group) on a consent-group start.
    If that set differs from the server-selected members, the server returns 409 before issuing an OAuth challenge and directs the user to connect individually.
-   Omitting the field, including the standalone portal's `{}`, retains the existing server-selected behavior.
    In addition to `provider`, `auth_url`, `completion_origin` and `flow_id`, a bearer start returns a random `completion_secret` to the initiating dialog.
    Only its digest is retained in the opaque state.
    Neither the secret nor the bearer travels to the provider or the callback tab.
