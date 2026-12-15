@@ -7934,6 +7934,7 @@ visibility = [
     "mindroom.plugin_http",
     "mindroom.custom_tools.thread_link_access",
     "mindroom.custom_tools.thread_link_markers",
+    "mindroom.custom_tools.thread_link_reads",
 ]
 
 [[modules]]
@@ -8763,6 +8764,7 @@ visibility = [
     "mindroom.thread_workflow",
     "mindroom.turns.ingress",
     "mindroom.custom_tools.thread_link_access",
+    "mindroom.custom_tools.thread_link_reads",
 ]
 
 [[modules]]
@@ -8797,6 +8799,7 @@ depends_on = [
     "mindroom.matrix_identifiers",
     "mindroom.matrix.media",
     "mindroom.logging_config",
+    "mindroom.matrix.thread_links",
 ]
 
 [[modules]]
@@ -20670,6 +20673,9 @@ depends_on = [
     "mindroom.matrix.thread_forks",
     "mindroom.matrix.thread_links",
     "mindroom.custom_tools.thread_link_markers",
+    "mindroom.matrix.client_visible_messages",
+    "mindroom.matrix.event_info",
+    "mindroom.matrix.history_visibility",
 ]
 
 [[modules]]

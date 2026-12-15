@@ -109,6 +109,7 @@ The tool also takes the standard [`mindroom_output_path`](https://docs.mindroom.
 
 `send` requires text, attachments, or both.
 Sending from one thread into another can [link the two threads](https://docs.mindroom.chat/tools/matrix-and-attachments/#thread_links) automatically when both rooms are verified as unencrypted, the evidence is visible to their audiences, and the destination audience can read any existing destination thread root.
+When text and files are grouped into a new thread, the text carries the link; individual files do not add links of their own.
 Encrypted or unverifiable rooms omit the link without changing message delivery.
 `edit` requires non-empty text and can only edit messages the agent's own account sent.
 Edit a native Matrix poll through [`polls(action="edit")`](https://docs.mindroom.chat/tools/polls/) instead.

@@ -21,7 +21,7 @@ Resolve reply targets to their roots; ignore self, redacted, malformed, inaccess
   An `op: unlink` with that ID on either participating root suppresses the manual link irrespective of order or marker sender.
   Unlink does not erase other evidence, even when several IDs describe the same pair.
 - **Forks and references:** Reuse existing fork metadata and actual supported Matrix message/thread permalinks.
-  Resolve references from effective edited content without quoted reply fallback.
+  Resolve references from effective edited content without quoted reply fallback; withhold stale indexed references when the live original advertises a newer replacement.
   The last deleted reference disappears without deleting other reasons for the connection.
 
 There is no copied title, preview, room selector, or foreign ID/hash in the new metadata.
@@ -46,7 +46,7 @@ No second persistent index or private-derived E2EE plaintext store.
 Prepare outbound origin together with the existing Matrix message send intent, after normal send checks.
 Let the existing transport choose the actual message (including attachments-only); reuse the intent and transaction identity on replay.
 Preparing, rechecking, or publishing origin metadata is best-effort and cannot take precedence over the ordinary message or its receipt.
-Put origin metadata only on the event envelope if it fits without resizing the ordinary message; a long-message sidecar never carries it.
+Put origin metadata only on the event envelope if it fits without resizing the ordinary message; a long-message sidecar never carries it, and hydration preserves it only from the envelope.
 Verify visibility of any existing destination root before attaching or retrying an origin, and recheck the stored origin against the current requester and audiences before retrying a pending send.
 Before publishing a source marker, including on retry, verify the destination root and the matching pairing ID on the actual delivered message, and inherit denials from that message as well as the current turn.
 

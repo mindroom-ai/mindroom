@@ -25,6 +25,7 @@ from tests.test_matrix_agent_discovery import context as context  # noqa: PLC041
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from tests.support.thread_links import ThreadLinksMatrix
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("enforce_turn_authorization")]
@@ -88,6 +89,63 @@ async def test_remote_marker_failure_and_replay_do_not_change_the_receipt(server
     assert (await server.tool())["links"][0]["evidence"][0]["kind"] == "sent"
 
 
+def _register_sample_file(server: ThreadLinksMatrix, tmp_path: Path) -> ToolRuntimeContext:
+    file = tmp_path / "example.txt"
+    file.write_text("Sample attachment")
+    assert register_local_attachment(
+        tmp_path,
+        file,
+        kind="file",
+        attachment_id="att_sample",
+    )
+    return replace(server.context, storage_path=tmp_path, attachment_ids=("att_sample",))
+
+
+@pytest.mark.parametrize("mode", ["thread", "explicit-room", "room-mode", "encrypted"])
+async def test_implicitly_grouped_text_and_file_put_origin_on_the_root(
+    server: ThreadLinksMatrix,
+    tmp_path: Path,
+    mode: str,
+) -> None:
+    """The text that owns the attachment thread is the only message that carries the origin."""
+    work, notes = server.rooms
+    await server.message(work, "$planning")
+    ctx = _register_sample_file(server, tmp_path)
+    if mode == "room-mode":
+        ctx.config.agents["general"].thread_mode = "room"
+    if mode == "encrypted":
+        server.rooms[notes].encrypted = True
+        ctx.client.olm = Mock()
+    with tool_runtime_context(ctx):
+        receipt = json.loads(
+            await MatrixMessageTools().matrix_message(
+                action="send",
+                room_id=notes,
+                message="file follows",
+                attachments=["att_sample"],
+                thread_id="room" if mode == "explicit-room" else None,
+            ),
+        )
+    assert receipt["status"] == "ok", receipt
+    root = receipt["event_id"]
+    sent = [content for room, kind, content in server.attempts if room == notes and kind == "m.room.message"]
+    text, attachment = sent
+    assert ORIGIN_KEY not in attachment
+    markers = [content for _, kind, content in server.attempts if kind == "io.mindroom.thread.link"]
+    if mode == "thread":
+        (marker,) = markers
+        assert text[ORIGIN_KEY] == {"v": 1, "id": marker["id"]}
+        assert (await server.tool())["links"][0]["thread_id"] == root
+    else:
+        assert ORIGIN_KEY not in text
+        assert not markers
+    if mode in {"thread", "encrypted"}:
+        assert receipt["thread_id"] == attachment["m.relates_to"]["event_id"] == root
+    else:
+        assert receipt["thread_id"] is None
+        assert "m.relates_to" not in attachment
+
+
 @pytest.mark.parametrize("recipient", [None, "general"])
 async def test_media_root_gets_origin_before_any_recipient_dispatch(
     server: ThreadLinksMatrix,
@@ -98,15 +156,7 @@ async def test_media_root_gets_origin_before_any_recipient_dispatch(
     work = server.context.room_id
     await server.message(work, "$planning")
     await server.message(work, "$suggestion", **{"m.relates_to": {"rel_type": "m.thread", "event_id": "$planning"}})
-    file = tmp_path / "example.txt"
-    file.write_text("Sample attachment")
-    assert register_local_attachment(
-        tmp_path,
-        file,
-        kind="file",
-        attachment_id="att_sample",
-    )
-    ctx = replace(server.context, storage_path=tmp_path, attachment_ids=("att_sample",))
+    ctx = _register_sample_file(server, tmp_path)
     with tool_runtime_context(ctx):
         result = json.loads(
             await MatrixMessageTools().matrix_message(

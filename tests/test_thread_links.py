@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, patch
 
 import nio
 import pytest
+from nio.crypto.attachments import decrypt_attachment
 
+from mindroom.custom_tools.matrix_message import MatrixMessageTools
+from mindroom.matrix.thread_links import ORIGIN_KEY
 from mindroom.matrix_content_keys import SUPPRESS_PUSH_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
+from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.support.thread_links import server as server  # noqa: PLC0414
 from tests.test_matrix_agent_discovery import context as context  # noqa: PLC0414
 
@@ -149,6 +153,86 @@ async def test_fixture_evidence_edits_redaction_and_original_metadata(server: Th
         },
     )
     assert (await server.tool())["links"] == []
+
+
+@pytest.mark.parametrize("indexed", ["original", "edit", "wrong-sender", "encrypted-bundle"])
+async def test_bundled_replacement_hides_stale_references_before_sync(server: ThreadLinksMatrix, indexed: str) -> None:
+    """A fresh bundle can invalidate projected URLs without reading history or changing other evidence."""
+    work = server.context.room_id
+    await server.message(work, "$planning")
+    body = f"https://matrix.to/#/{work}/$planning"
+    origin = {"v": 1, "thread_id": "$planning", "event_id": "$planning"}
+    await server.message(work, "$mentions", body, **{ORIGIN_KEY: origin})
+    original = server.events[work, "$mentions"]
+    edit = {
+        **original,
+        "event_id": "$old-edit",
+        "origin_server_ts": original["origin_server_ts"] + 1,
+        "content": {
+            "msgtype": "m.text",
+            "body": f"* {body}",
+            "m.relates_to": {"rel_type": "m.replace", "event_id": "$mentions"},
+            "m.new_content": {"msgtype": "m.text", "body": body},
+        },
+    }
+    if indexed == "edit":
+        await server.ingest(edit)
+        original["unsigned"] = {"m.relations": {"m.replace": edit}}
+    assert [entry["kind"] for entry in (await server.tool())["links"][0]["evidence"]] == ["started", "reference"]
+    replacement = {
+        **edit,
+        "event_id": "$newer-edit",
+        "sender": "@different:example.org" if indexed == "wrong-sender" else original["sender"],
+        "origin_server_ts": edit["origin_server_ts"] + 1,
+        "content": {**edit["content"], "body": "* No link", "m.new_content": {"msgtype": "m.text", "body": "No link"}},
+    }
+    if indexed == "encrypted-bundle":
+        replacement["type"] = "m.room.encrypted"
+        replacement["content"] = {"m.relates_to": {"rel_type": "m.replace", "event_id": "$mentions"}}
+    await server.ingest(replacement, echo=False)
+    original["unsigned"] = {"m.relations": {"m.replace": replacement}}
+    listed = (await server.tool())["links"][0]["evidence"]
+    assert [entry["kind"] for entry in listed] == (
+        ["started", "reference"] if indexed == "wrong-sender" else ["started"]
+    )
+
+
+async def test_older_large_origin_stays_discoverable_after_hydration(server: ThreadLinksMatrix) -> None:
+    """Discovery still point-reads a hydrated reply that fell out of the room's recent raw page."""
+    work, notes = server.rooms
+    await server.message(work, "$planning")
+    await server.message(notes, "$notes")
+    body = "x" * 80_000
+    with tool_runtime_context(server.context):
+        receipt = json.loads(
+            await MatrixMessageTools().matrix_message(
+                action="send",
+                room_id=notes,
+                thread_id="$notes",
+                message=body,
+                idempotency_key="large-origin",
+            ),
+        )
+    assert receipt["status"] == "ok", receipt
+    wire = server.events[notes, receipt["event_id"]]["content"]
+    assert ORIGIN_KEY in wire
+    upload = cast("AsyncMock", server.context.client.upload)
+    sidecar = upload.call_args.kwargs["data_provider"](None, None).read()
+    file = wire["file"]
+    decoded = decrypt_attachment(sidecar, file["key"]["k"], file["hashes"]["sha256"], file["iv"])
+    assert ORIGIN_KEY not in json.loads(decoded)
+    for i in range(41):
+        await server.message(notes, f"$noise-{i}")
+    before = (await server.tool(room_id=notes, thread_id="$notes"))["links"]
+    assert before[0]["evidence"][0]["there_event_id"] == receipt["event_id"]
+    reader = server.context.conversation_reader
+    page = await reader.read(room_id=notes, thread_id="$notes", limit=10)
+    assert len(page.refresh_pending) == 1
+    with patch("mindroom.matrix.message_content.download_mxc_bytes", AsyncMock(return_value=sidecar)):
+        await reader.hydrator.resolve_refreshes(page.refresh_pending)
+    page = await reader.read(room_id=notes, thread_id="$notes", limit=10)
+    assert next(row for row in page.messages if row.logical_event_id == receipt["event_id"]).content["body"] == body
+    assert (await server.tool(room_id=notes, thread_id="$notes"))["links"] == before
 
 
 async def test_unlink_outside_counterpart_discovery_page_is_respected(server: ThreadLinksMatrix) -> None:

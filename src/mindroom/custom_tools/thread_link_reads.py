@@ -13,12 +13,16 @@ import nio
 from mindroom.custom_tools.thread_link_access import LINK_READ_ERRORS, LinkAccess
 from mindroom.custom_tools.thread_link_markers import LinkRecord, manual_pairs, read_local_markers, room_markers
 from mindroom.matrix.client_room_admin import resolve_room_reference
+from mindroom.matrix.client_visible_messages import bundled_replacement_candidates, has_redaction_marker
+from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.event_types import VISIBLE_MESSAGE_EVENT_TYPES
+from mindroom.matrix.history_visibility import is_valid_history_timestamp
 from mindroom.matrix.room_thread_pages import RoomThreadsPageError, raw_room_messages_page
 from mindroom.matrix.thread_forks import thread_fork_reference
 from mindroom.matrix.thread_links import (
     Endpoint,
     LocalOrigin,
+    is_event_id,
     linked_permalinks,
     parse_origin,
 )
@@ -82,7 +86,7 @@ async def _automatic_edges(
     endpoint = selection[0]
     is_reply = endpoint.thread_id != event_id
     edges = set()
-    if urls and message is not None and await _revision_visible(access, message):
+    if urls and message is not None and await _revision_visible(access, message, original):
         edges.update(await _reference_edges(access, focus, other, endpoint, event_id, urls))
     if isinstance(origin, str):
         opaque[(original["sender"], origin)].add((endpoint, event_id))
@@ -97,7 +101,32 @@ async def _automatic_edges(
     return edges
 
 
-async def _revision_visible(access: LinkAccess, message: VisibleMessage) -> bool:
+async def _revision_visible(access: LinkAccess, message: VisibleMessage, original: dict[str, Any]) -> bool:
+    # The live event may already advertise an edit the journal has not seen. Do not use its text
+    # or decrypt it here; suppress stale URLs until a current revision is in the projection.
+    for candidate in bundled_replacement_candidates(original):
+        if (
+            candidate.get("sender") != original.get("sender")
+            or candidate.get("room_id", message.room_id) != message.room_id
+            or candidate.get("type") not in (None, original.get("type"), "m.room.encrypted")
+            or has_redaction_marker(candidate)
+            or not is_event_id(event_id := candidate.get("event_id"))
+            or event_id == message.revision_event_id
+            or not is_valid_history_timestamp(timestamp := candidate.get("origin_server_ts"))
+        ):
+            continue
+        content = candidate.get("content")
+        if (
+            isinstance(content, dict)
+            and "m.relates_to" in content
+            and EventInfo.from_event(candidate).original_event_id != message.logical_event_id
+        ):
+            continue
+        if message.revision_event_id == message.logical_event_id or (
+            timestamp,
+            event_id,
+        ) > (message.revision_ts, message.revision_event_id):
+            return False
     return await access.visible(message.room_id, message.revision_ts) and (
         message.revision_event_id == message.logical_event_id
         or await access.event(message.room_id, message.revision_event_id) is not None

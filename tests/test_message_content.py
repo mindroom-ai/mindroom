@@ -28,6 +28,7 @@ from mindroom.matrix.message_content import (
 )
 from mindroom.matrix.sidecar_content import holds_unresolved_sidecar, sidecar_mxc_url
 from mindroom.matrix.state import MatrixState
+from mindroom.matrix.thread_links import ORIGIN_KEY
 from mindroom.matrix.visible_body import (
     strip_matrix_rich_reply_fallback,
     visible_body_from_event_source,
@@ -642,6 +643,29 @@ class TestResolvedMessageExtraction:
         resolved = event_source["content"]
         assert resolved["body"] == "Full text"
         assert resolved.get(ROUTE_REVISION_KEY) == journaled
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("has_origin", [True, False])
+    async def test_hydration_takes_origin_only_from_envelope(self, *, has_origin: bool) -> None:
+        """A legacy or untrusted sidecar cannot add or replace an event's origin."""
+        envelope: dict[str, object] = {
+            "msgtype": "m.file",
+            "body": "Preview",
+            "url": "mxc://server/long-text",
+            "io.mindroom.long_text": {"version": 2, "encoding": "matrix_event_content_json"},
+        }
+        origin = {"v": 1, "thread_id": "$actual", "event_id": "$actual"}
+        if has_origin:
+            envelope[ORIGIN_KEY] = origin
+        payload = {"msgtype": "m.text", "body": "Full text", ORIGIN_KEY: {"v": 1, "id": "a" * 64}}
+        client = _make_client()
+        client.download = AsyncMock(
+            return_value=MagicMock(spec=nio.DownloadResponse, body=json.dumps(payload).encode()),
+        )
+        resolved = (await resolve_event_source_content({"content": envelope}, client))["content"]
+        assert resolved["body"] == "Full text"
+        assert (ORIGIN_KEY in resolved) == has_origin
+        assert resolved.get(ORIGIN_KEY) == (origin if has_origin else None)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("edit", [False, True], ids=["message", "edit"])

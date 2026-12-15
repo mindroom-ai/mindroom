@@ -526,6 +526,9 @@ class MatrixMessageOperations:
                 return self._result("error", action="send", message=error, **asdict(state))
         sent_text = text is not None or recipient_user_id is not None
         if sent_text:
+            text_starts_thread = state.thread_id is None and (
+                new_thread or (not room_mode and (recipient_user_id is not None or bool(resolved)))
+            )
             with _policy_approved(contact_verdict):
                 state.event_id = await self._send_matrix_text(
                     context,
@@ -533,8 +536,7 @@ class MatrixMessageOperations:
                     text=text or "",
                     send_claim=send_claim,
                     recipient_name=recipient_name,
-                    starts_thread=state.thread_id is None
-                    and (new_thread or (not room_mode and recipient_user_id is not None)),
+                    starts_thread=text_starts_thread,
                     thread_id=state.thread_id,
                     recipient_user_id=recipient_user_id,
                     attachment_ids=state.resolved_attachment_ids if recipient_user_id is not None else None,
@@ -551,7 +553,7 @@ class MatrixMessageOperations:
                     message="Failed to send message to Matrix.",
                     **asdict(state),
                 )
-            if state.thread_id is None and (new_thread or (not room_mode and recipient_user_id is not None)):
+            if text_starts_thread:
                 state.thread_id = state.event_id
         if recipient_user_id is None and resolved:
             error = await self._send_message_attachments(
