@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, patch
 import nio
 import pytest
 from nio.crypto.attachments import decrypt_attachment
+from nio.responses import RoomEventRelationsResponse
 
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
@@ -24,6 +25,10 @@ from tests.support.thread_links import server as server  # noqa: PLC0414
 from tests.test_matrix_agent_discovery import context as context  # noqa: PLC0414
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
+    from nio.events import BadEventType
+
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from tests.support.thread_links import ThreadLinksMatrix
 
@@ -88,6 +93,47 @@ async def test_manual_pairing_writes_two_local_halves_and_no_duplicate(server: T
     server.fail_room = work
     assert (await server.tool("unlink", room_id=work, thread_id="$planning"))["changed"]
     assert (await server.tool())["links"] == []
+
+
+@pytest.mark.parametrize("complete_envelope", [True, False])
+async def test_malformed_relation_event_does_not_hide_a_valid_manual_pair(
+    server: ThreadLinksMatrix,
+    complete_envelope: bool,
+) -> None:
+    """A nio decoder sentinel must not abort the rest of the relation page."""
+    work, notes = server.rooms
+    await server.message(work, "$planning")
+    await server.message(notes, "$notes")
+    first, other = server.fixture["manualHalves"]
+    for event in (first, other):
+        await server.ingest(event)
+    malformed = {
+        **first,
+        "event_id": "$malformed",
+        "origin_server_ts": -1,
+        "content": {**first["content"], "op": "unlink"},
+    }
+
+    async def relations(room_id: str, event_id: str, **kwargs: object) -> AsyncIterator[nio.Event | BadEventType]:
+        if room_id == work:
+            if complete_envelope:
+                page = RoomEventRelationsResponse.from_dict({"chunk": [malformed]}, room_id, event_id)
+                assert isinstance(page, RoomEventRelationsResponse)
+                (bad_event,) = page.events
+                assert isinstance(bad_event, nio.BadEvent)
+            else:
+                # A normal nio parse can also supply the minimal sentinel to this boundary.
+                bad_event = nio.Event.parse_event({"type": "io.mindroom.thread.link"})
+                assert isinstance(bad_event, nio.UnknownBadEvent)
+            yield bad_event
+        async for event in server.relations(room_id, event_id, **kwargs):
+            yield event
+
+    with patch.object(server.context.client, "room_get_event_relations", side_effect=relations):
+        result = await server.tool("link", room_id=notes, thread_id="$notes")
+    assert result["status"] == "ok", result
+    assert result["changed"] is False
+    assert not server.attempts
 
 
 async def test_fixture_evidence_edits_redaction_and_original_metadata(server: ThreadLinksMatrix) -> None:

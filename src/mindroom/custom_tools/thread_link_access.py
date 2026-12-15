@@ -32,6 +32,8 @@ from mindroom.requester_identity import equivalent_requester_ids, is_human_reque
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from nio.events import BadEventType
+
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 __all__ = ["LINK_READ_ERRORS", "LinkAccess"]
@@ -99,9 +101,9 @@ class LinkAccess:
         return audience, RoomReadHistoryWindow(ctx, room_id, audience.history, _for_requester=True)
 
     @staticmethod
-    def event_source(room_id: str, event: nio.Event) -> dict[str, Any] | None:
+    def event_source(room_id: str, event: nio.Event | BadEventType | None) -> dict[str, Any] | None:
         """Accept only original cleartext timeline events, never decrypted history."""
-        if isinstance(event, nio.MegolmEvent) or event.decrypted:
+        if not isinstance(event, nio.Event) or isinstance(event, nio.MegolmEvent) or event.decrypted:
             return None
         return room_timeline_event_source(event, room_id)
 
@@ -118,9 +120,10 @@ class LinkAccess:
         except RoomThreadsPageError:
             return []
         return [
-            (event.event_id, source)
+            (event_id, source)
             for event in page.chunk[:limit]
-            if isinstance(event, nio.Event) and (source := self.event_source(room_id, event)) is not None
+            if (source := self.event_source(room_id, event)) is not None
+            and isinstance(event_id := source.get("event_id"), str)
         ]
 
     async def visible(self, room_id: str, *timestamps: object, output_room_id: str | None = None) -> bool:
@@ -160,8 +163,6 @@ class LinkAccess:
         try:
             event = await raw_room_event(self.context.client, room_id, event_id)
         except (RoomThreadsPageError, *LINK_READ_ERRORS):
-            return None
-        if not isinstance(event, nio.Event):
             return None
         source = self.event_source(room_id, event)
         if (
