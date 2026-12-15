@@ -36,7 +36,9 @@ Inspect and rebind the event journal; see [Journal binding](https://docs.mindroo
 
 ### journal adopt
 
-See [journal adopt](https://docs.mindroom.chat/deployment/storage/#journal-adopt) before running it.
+Check the configured event-journal database URL first; restore the bound database's URL if the change was unintended.
+Stop MindRoom before [adopting a journal](https://docs.mindroom.chat/deployment/storage/#journal-adopt) to deliberately rebind the install.
+Adopting a different database abandons the previous journal's deduplication, delivery, and recovery history.
 
 <!-- CODE:START -->
 <!-- from mindroom.cli.main import app -->

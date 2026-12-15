@@ -252,7 +252,7 @@ To move local shell commands into their own bounded cgroup, set `MINDROOM_SHELL_
 This requires a working systemd user manager and a systemd version that supports disabling argument expansion for user scopes.
 Commands can run without slice isolation if the user manager is unavailable, stopping, or times out during the check, or if systemd is too old.
 Slice isolation resumes automatically once the user manager recovers.
-With isolation active, stopping a command or hitting the slice's memory limit kills all processes in the affected command's scope, not just one process.
+With isolation active, all processes in a command's scope are terminated if you stop the command or if the slice's memory limit triggers an out-of-memory (OOM) kill.
 MindRoom uses a fixed scope description so raw command arguments are not written to the systemd user journal.
 
 Minimal systemd setup for a MindRoom system service running as `<user>` (uid `<uid>`):
