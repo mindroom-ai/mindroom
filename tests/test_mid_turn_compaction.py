@@ -1833,6 +1833,43 @@ async def test_run_local_replay_only_rewrite_miss_sends_the_original(
 
 
 @pytest.mark.asyncio
+async def test_run_local_packet_only_hard_window_miss_sends_the_original(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    summary_calls: SummaryCalls,
+) -> None:
+    config, paths = _config(tmp_path)
+    model = ScriptedModel([calls(tool_call("probe", "sample")), answer("Done")])
+    sized_rewrites: set[int] = set()
+
+    def size(request: ModelRequest, *, start: int = 0) -> int:
+        del start
+        if any(message.role == "tool" for message in request.messages):
+            return 4_100
+        if any(is_compaction_summary(message) for message in request.messages):
+            # Only the unread packet takes the rewrite above the 3,500-token fit limit.
+            tokens = 3_501 if tool_results_handoff(request.messages) else 3_500
+            sized_rewrites.add(tokens)
+            return tokens
+        return 200
+
+    monkeypatch.setattr(model, "request_tokens", size)
+    hook_context, observed = _observed_compaction_hooks(config, paths)
+    with tool_runtime_context(hook_context):
+        record = await _run(_Agent(model, config, paths), "Review the sample report.")
+
+    assert record.content == "Done"
+    assert summary_calls.inputs
+    assert sized_rewrites == {3_500, 3_501}
+    assert not observed
+    assert COMPACTED_REQUESTS_METADATA_KEY not in (record.metadata or {})
+    _, sent = model.requests
+    assert sent.messages[-1].tool_call_id == "sample"
+    assert not any(is_compaction_summary(message) for message in sent.messages)
+    assert tool_results_handoff(sent.messages) is None
+
+
+@pytest.mark.asyncio
 async def test_rewritten_request_within_the_model_window_is_sent(
     tmp_path: Path,
     summary_calls: SummaryCalls,

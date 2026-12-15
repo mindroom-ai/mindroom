@@ -407,6 +407,24 @@ class _Rewrite:
     messages: list[Message]
     tokens: int
     limit: int | None
+    stem_tokens: int | None = None
+
+    def require_fit(self, summary: Message, model: ModelProvider, *, hard_limit: int | None) -> None:
+        """Classify a failed fit without treating the packet as part of the summary's budget."""
+        if self.limit is None or self.tokens <= self.limit:
+            return
+        budget, available = "history replay budget", self.limit
+        if hard_limit is not None and self.tokens > hard_limit:
+            budget, available = "model context window", hard_limit
+            stem_tokens = self.tokens if self.stem_tokens is None else self.stem_tokens
+            if stem_tokens > hard_limit:
+                summary_tokens = count(model.token_counter, str(summary.content))
+                raise HistorySummaryBudgetError(
+                    summary_tokens=summary_tokens,
+                    available_tokens=max(0, hard_limit - (stem_tokens - summary_tokens)),
+                )
+        msg = f"The rewritten request exceeds the {budget} ({self.tokens:,} estimated tokens; {available:,} available)."
+        raise SummaryBudgetExceededError(msg)
 
 
 @dataclass(frozen=True)
@@ -847,18 +865,7 @@ async def _summarize(  # noqa: C901 - budget, validation, and the two commit own
             hard_limit=plan.fit_limit_tokens,
             scoped=scope_fold is not None,
         )
-        if rewrite.limit is not None and rewrite.tokens > rewrite.limit:
-            if plan.fit_limit_tokens is not None and rewrite.tokens > plan.fit_limit_tokens:
-                summary_tokens = count(policy.sizer.model.token_counter, str(summary.content))
-                raise HistorySummaryBudgetError(
-                    summary_tokens=summary_tokens,
-                    available_tokens=max(0, plan.fit_limit_tokens - (rewrite.tokens - summary_tokens)),
-                )
-            msg = (
-                "The rewritten request exceeds the history replay budget "
-                f"({rewrite.tokens:,} estimated tokens; {rewrite.limit:,} available)."
-            )
-            raise SummaryBudgetExceededError(msg)
+        rewrite.require_fit(summary, policy.sizer.model, hard_limit=plan.fit_limit_tokens)
         return rewrite
 
     try:
@@ -1187,6 +1194,7 @@ def _fit_rewrite(
         limit = hard_limit
     before, after = _place_handoff(messages, layout, summary, unread)
     has_handoff = bool(unread.results or unread.media)
+    stem_tokens = None
     if not has_handoff or (not scoped and limit is not None and limit != hard_limit):
         stem = [*before, *after]
         stem_tokens = size_request(stem)
@@ -1201,7 +1209,10 @@ def _fit_rewrite(
         return rewritten, size_request(rewritten)
 
     rewritten, tokens = unread.fit(size, limit)
-    return _Rewrite(rewritten, tokens, limit)
+    if hard_limit is not None and tokens > hard_limit and stem_tokens is None:
+        # Only the retained stem can make a failed fit fatal; measure it on demand.
+        stem_tokens = size_request([*before, *after])
+    return _Rewrite(rewritten, tokens, limit, stem_tokens=stem_tokens)
 
 
 def _place_handoff(
