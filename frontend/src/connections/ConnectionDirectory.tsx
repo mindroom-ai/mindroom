@@ -3,6 +3,7 @@ import { ChevronDown, ChevronRight, CircleAlert } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { AgentTools, type AgentToolsProps } from "./AgentTools";
 import { ConnectionIcon } from "./ConnectionIcon";
+import { ToolName } from "./ToolRow";
 import type { AgentConnections, ConnectionService } from "./types";
 
 const includes = (query: string, ...names: string[]) =>
@@ -170,14 +171,27 @@ export function ServiceDirectory({
     );
     return grants.length ? [{ provider, service: all[0].service, grants }] : [];
   });
-  if (!results.length)
+  const noSignInTools = query
+    ? scoped.flatMap((agent) =>
+        agent.tools
+          .filter(
+            (tool) =>
+              tool.provider === null &&
+              includes(query, tool.name, tool.display_name),
+          )
+          .map((tool) => ({ agent, tool })),
+      )
+    : [];
+  if (!results.length && !noSignInTools.length)
     return (
       <p className="rounded-xl border bg-card p-8 text-center text-sm text-muted-foreground">
-        {providers.size
-          ? "No services with a sign-in match."
-          : "No tool accounts are available."}{" "}
-        Switch to By agent for tools that don’t need a sign-in, or open Agent
-        Keys for command access.
+        {query
+          ? "No services or tools match your search."
+          : providers.size
+            ? "No services with a sign-in match."
+            : "No tool accounts are available."}
+        {!query &&
+          " Switch to By agent for tools that don’t need a sign-in, or open Agent Keys for command access."}
       </p>
     );
   return (
@@ -246,6 +260,32 @@ export function ServiceDirectory({
           </article>
         );
       })}
+      {noSignInTools.length > 0 && (
+        <section
+          aria-labelledby={`${id}-no-sign-in`}
+          className="rounded-xl border bg-card shadow-sm"
+        >
+          <h3
+            id={`${id}-no-sign-in`}
+            className="px-4 py-2.5 text-xs text-muted-foreground"
+          >
+            No sign-in needed
+          </h3>
+          <ul className="divide-y divide-border/60 border-t border-border/60">
+            {noSignInTools.map(({ agent, tool }) => (
+              <li
+                key={`${agent.agent_name}:${tool.name}`}
+                className="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 px-4 py-2.5 text-sm"
+              >
+                <ToolName tool={tool} />
+                <span className="text-xs wrap-anywhere text-muted-foreground">
+                  {agentLabel(agent)}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
     </>
   );
 }

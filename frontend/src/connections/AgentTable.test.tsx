@@ -367,6 +367,69 @@ it("filters grants by service and toolkit without retargeting a managed action",
   ).not.toBeInTheDocument();
 });
 
+it("shows matching tools without sign-in alongside services in the selected scope", async () => {
+  const calculator = {
+    ...agent.tools[0],
+    name: "calculator",
+    display_name: "Calculate totals",
+    description: "Do arithmetic",
+    provider: null,
+  };
+  const { paths, starts, connect } = renderTable({
+    agents: [
+      {
+        ...agent,
+        tools: [
+          { ...agent.tools[0], display_name: "Read calculator notes" },
+          { ...calculator, display_name: "Shared calculator", description: "" },
+        ],
+      },
+      {
+        ...pilot,
+        agent_display_name: agent.agent_display_name,
+        tools: [
+          calculator,
+          { ...calculator, name: "clock", display_name: "Clock" },
+        ],
+      },
+    ],
+  });
+  await screen.findByRole("searchbox");
+  fireEvent.click(byService());
+  expect(screen.queryByText("Calculate totals")).not.toBeInTheDocument();
+
+  search("calculator");
+  const results = within(
+    screen.getByRole("region", { name: "No sign-in needed" }),
+  );
+  expect(screen.getByRole("button", { name: "Expand Notes" })).toBeVisible();
+  expect(results.getByText("Calculate totals").closest("li")).toHaveTextContent(
+    "Scribe (pilot)",
+  );
+  expect(
+    results.getByText("Shared calculator").closest("li"),
+  ).toHaveTextContent("Scribe (scribe)");
+  expect(results.getByText("Do arithmetic")).toBeVisible();
+  expect(screen.queryByText("Clock")).not.toBeInTheDocument();
+
+  const scope = within(
+    screen.getByRole("radiogroup", { name: "Filter agents" }),
+  );
+  fireEvent.click(scope.getByRole("radio", { name: "Personal" }));
+  expect(results.getByText("Calculate totals")).toBeVisible();
+  expect(screen.queryByText("Shared calculator")).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: "Expand Notes" }),
+  ).not.toBeInTheDocument();
+  search("Calculate totals");
+  expect(results.getByText("Calculate totals")).toBeVisible();
+  expect(byService()).toBeChecked();
+  expect(results.queryByRole("button")).not.toBeInTheDocument();
+  expect(paths.filter((path) => path.endsWith("/status"))).toEqual([]);
+  expect(starts).toEqual([]);
+  expect(connect).not.toHaveBeenCalled();
+});
+
 it("labels a server service account only after checking status", async () => {
   renderTable({
     agents: [{ ...office, services: [office.services[0]] }],
