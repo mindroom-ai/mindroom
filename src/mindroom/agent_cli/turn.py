@@ -780,9 +780,15 @@ class LiveTurnTools(TurnToolBridge):
                 await self.checkpoint.persist(call_id, refresh=True)
             return outcome
         finally:
-            self._active_bash -= 1
-            if not self._active_bash:
-                self._bash_idle.set()
+            self._finish_bash()
+
+    def _finish_bash(self) -> None:
+        """Release a closing turn's batch only once all its Bash calls and their CLI windows have settled."""
+        self._active_bash -= 1
+        if not self._active_bash:
+            if self._close_task is not None:
+                self.checkpoint.release_batch()
+            self._bash_idle.set()
 
     async def execute_shell(
         self,
@@ -1377,6 +1383,7 @@ class LiveTurnTools(TurnToolBridge):
         if (reader := self.catalog.run.tool_output_reader) is not None:
             reader.clear_run_local()
         await self._bash_idle.wait()
+        self.checkpoint.release_batch()
         if defer_execution_cleanup(self.catalog.close, resource=self.catalog):
             return
         if self._windows:
@@ -1408,6 +1415,10 @@ class LiveTurnTools(TurnToolBridge):
         """Revoke first, preserve cancellation reason, then settle all owned work."""
         if self._close_task is None:
             self.revoke()
+            # A running Bash may still need its batch while close cancels and drains its admitted CLI work.
+            # Let the last Bash drop it rather than waiting on Bash here.
+            if not self._active_bash:
+                self.checkpoint.release_batch()
             self.close_for_shutdown = self._is_shutdown()
             self._close_task = asyncio.create_task(self._close(), name="agent-cli-turn-close")
         await wait_for_future_until_complete(self._close_task)

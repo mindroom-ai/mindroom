@@ -60,6 +60,10 @@ class BatchCheckpoint:
             calls={call.execution.tool_call_id: call for call in planned},
         )
 
+    def release_batch(self) -> None:
+        """Drop the live planned calls once this attempt's Bash calls can no longer use them."""
+        self._batch = None
+
     def resume_saved_parent(self, parent_call_id: str) -> None:
         """Adopt the already-saved provider history of one recovered Bash call."""
         record = self.catalog.record

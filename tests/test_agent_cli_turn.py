@@ -9,6 +9,7 @@ import os
 import socket
 import subprocess
 import time
+import weakref
 from contextvars import ContextVar
 from dataclasses import replace
 from typing import TYPE_CHECKING, Never
@@ -81,13 +82,8 @@ from mindroom.tool_system.tool_function import ToolGate, ToolOutcome, ToolValue
 from mindroom.tool_system.toolkits import adapt_toolkit, configure_toolkit_functions
 from tests.agent_tool_helpers import detached_policy, pause_final_progress
 from tests.history_helpers import seed_folded_tool_output
-from tests.minimal_agent_fixtures import (
-    capture_bash_batch,
-    cli_window,
-    run_bash_batch,
-    settled_receipt,
-)
-from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.minimal_agent_fixtures import capture_bash_batch, cli_window, run_bash_batch, settled_receipt
+from tests.support.common import SETTLE_TIMEOUT_SECONDS, gc_paused
 from tests.support.sessions import stored_session_state
 from tests.support.turn_inputs import live_turn_tools_for_test
 from tests.test_agent_cli_shell_access import running_api  # noqa: F401 - pytest fixture
@@ -1351,6 +1347,41 @@ async def test_a_failed_shell_call_answers_its_bash_call_as_failed(
         assert (saved.messages[-1].content, saved.messages[-1].tool_call_error) == (text, failed)
     finally:
         await owner.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end", ["retire", "close", "close-during-bash"])
+async def test_owner_bound_bash_batch_is_freed_without_a_garbage_collection(tmp_path: Path, end: str) -> None:
+    """The last provider Bash batch cannot keep its owner and catalog alive after retirement or terminal close."""
+    running, release = asyncio.Event(), asyncio.Event()
+
+    async def run_shell_command(args: str) -> str:
+        running.set()
+        await release.wait()
+        return args
+
+    with gc_paused():
+        owner = await _native_owner(tmp_path, [], _allow, extra_toolkits=(_toolkit("shell", run_shell_command),))
+        released = [weakref.ref(owner), weakref.ref(owner.catalog)]
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+            if end == "close-during-bash":
+                async with asyncio.TaskGroup() as tasks:
+                    batch = tasks.create_task(run_bash_batch(owner, "work"))
+                    await running.wait()
+                    tasks.create_task(owner.close())
+                    await asyncio.sleep(0)  # Close revokes the owner before the shell returns.
+                    release.set()
+                record = batch.result()
+            else:
+                release.set()
+                record = await run_bash_batch(owner, "work")
+                if end == "retire":
+                    await owner.retire_binding()
+                else:
+                    await owner.close()
+        assert [(tool.tool_name, tool.result) for tool in record.tools or ()] == [("bash", "work")]
+        del owner
+        assert [reference() for reference in released] == [None, None]
 
 
 def _run_cli(env: dict[str, str], *argv: str) -> subprocess.CompletedProcess[str]:
