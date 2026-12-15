@@ -631,7 +631,7 @@ The `extra_kwargs` values below are the defaults:
 
 ```yaml
 models:
-  synthetic:
+  default:
     provider: synthetic
     id: lorem-ipsum
     extra_kwargs:
@@ -642,14 +642,11 @@ models:
       chars_per_second: 80
       tool_call_probability: 0.2
 
-router:
-  model: synthetic
-
 agents:
   load_test:
     display_name: Load Test
     role: Generate synthetic traffic.
-    model: synthetic
+    model: default
     tools: [shell]
     rooms: [lobby]
 ```

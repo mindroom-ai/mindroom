@@ -1050,7 +1050,8 @@ To pair a local MindRoom runtime with that account, follow [Getting Started](htt
 
 ## Homeservers Behind Cloudflare Access
 
-The current native iOS app does not discover a homeserver's [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/access-controls/) policy or start an Access sign-in.
+When adding a homeserver, the native iOS app does not discover its [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/access-controls/) policy or offer initial Access sign-in.
+If the app already has a saved policy, it can still prompt you to renew Access when you sign out.
 If Access protects the homeserver's Matrix endpoints, use MindRoom Chat in a browser instead; see [Cloudflare Access & Tunnel](https://docs.mindroom.chat/deployment/cloudflare-access/) for the web setup.
 
 If the app already has a saved Access policy for the homeserver, it uses that policy to suppress new push registrations or request `event_id_only`, which omits message content.
@@ -2772,7 +2773,7 @@ The `extra_kwargs` values below are the defaults:
 
 ```yaml
 models:
-  synthetic:
+  default:
     provider: synthetic
     id: lorem-ipsum
     extra_kwargs:
@@ -2783,14 +2784,11 @@ models:
       chars_per_second: 80
       tool_call_probability: 0.2
 
-router:
-  model: synthetic
-
 agents:
   load_test:
     display_name: Load Test
     role: Generate synthetic traffic.
-    model: synthetic
+    model: default
     tools: [shell]
     rooms: [lobby]
 ```
@@ -6535,21 +6533,18 @@ If the agent's prompt plus voice guidance exceeds about 16,000 tokens (a local e
 Delegated turns keep their history while the call lasts, and each new call starts a fresh delegate session.
 For MatrixRTC calls, Live runs audio in a separate Python process, so a busy MindRoom process does not interrupt the call's audio; expect one extra process per active call, plus one idle process (about 130 MB) that MindRoom starts ahead of the next call so pickup stays fast.
 
-This example uses GPT-Live for speech and the `chat` model for delegated turns, with a voice credential independent of the agent's model provider:
+This example uses GPT-Live for speech and the `default` model for delegated turns, with a voice credential independent of the agent's model provider:
 
 ```yaml
 models:
-  chat:
+  default:
     provider: anthropic
     id: claude-opus-5-5
-
-router:
-  model: chat
 
 agents:
   assistant:
     display_name: Assistant
-    model: chat
+    model: default
 
 calls:
   enabled: true
@@ -6559,7 +6554,7 @@ calls:
       model: gpt-live-1.1
       credentials_service: openai-live
       voice: marin
-      agent_model: chat
+      agent_model: default
   agents:
     assistant: openai-live
 ```
@@ -6571,24 +6566,21 @@ Each finalized transcript goes through the agent's normal response path, with th
 The profile's `model` changes only the LLM; speech services, prompts, history, memory, and tools stay the same.
 Turn ends are detected locally, and the caller can interrupt the agent by speaking.
 
-This example uses OpenAI speech services and a faster model for call turns than for text chat:
+This example uses OpenAI speech services and the faster `call_fast` model for call turns, while text chat uses `default`:
 
 ```yaml
 models:
-  chat:
+  default:
     provider: anthropic
     id: claude-opus-5-5
   call_fast:
     provider: anthropic
     id: claude-haiku-5-5
 
-router:
-  model: chat
-
 agents:
   assistant:
     display_name: Assistant
-    model: chat
+    model: default
 
 calls:
   enabled: true

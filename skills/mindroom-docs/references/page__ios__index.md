@@ -16,7 +16,8 @@ To pair a local MindRoom runtime with that account, follow [Getting Started](htt
 
 ## Homeservers Behind Cloudflare Access
 
-The current native iOS app does not discover a homeserver's [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/access-controls/) policy or start an Access sign-in.
+When adding a homeserver, the native iOS app does not discover its [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/access-controls/) policy or offer initial Access sign-in.
+If the app already has a saved policy, it can still prompt you to renew Access when you sign out.
 If Access protects the homeserver's Matrix endpoints, use MindRoom Chat in a browser instead; see [Cloudflare Access & Tunnel](https://docs.mindroom.chat/deployment/cloudflare-access/) for the web setup.
 
 If the app already has a saved Access policy for the homeserver, it uses that policy to suppress new push registrations or request `event_id_only`, which omits message content.
