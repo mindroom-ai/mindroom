@@ -3599,13 +3599,66 @@ async def _restart_reply_runtime(turn: _Turn) -> None:
     assert _SOURCE in await runtime.start()
 
 
+@pytest.mark.parametrize("report", ["NO_REPLY", "Disk full."], ids=["no-report", "finding"])
+async def test_visible_automation_keeps_its_placeholder_with_queued_compaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    report: str,
+) -> None:
+    """A lost create acknowledgment during a queued fold cannot cut off the tool run."""
+    check = calls(tool_call("calculate", "check", action="multiply", a=6, b=7))
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        tools=["calculator"],
+        scripts={"default": [check, answer(report)]},
+    )
+    monkeypatch.setattr(turn.runner, "_has_queued_forced_compaction", AsyncMock(return_value=True))
+    turn.homeserver.lose_pending_ack_once = True
+    request = _auditable_schedule(_plain_request(_target()), visible=True)
+
+    assert await turn.runner.generate_response(request) == Owned()
+    # The create's recovered ACK can start background redaction before recovery checks reply debt.
+    await turn.bot._delivery_gateway.recover_deliveries()
+    assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=turn.bot._runtime_view)
+    journal = turn.bot.journal_principal()
+    assert not await journal.replies.with_pending_work()
+    assert not await journal.unacknowledged_matrix_deliveries()
+    assert not await journal.unacknowledged_matrix_deliveries(event_type=SILENT_SCHEDULE_RUN_EVENT_TYPE)
+
+    parent = next(iter(turn.homeserver.events.values()))
+    reply = await turn.reply()
+    redacted = {call.args[1] for call in turn.bot.client.room_redact.await_args_list}
+    if report == "NO_REPLY":
+        assert (reply.state, reply.event_id) == (rl.ReplyState.GONE, None)
+        assert parent in redacted
+        assert set(turn.homeserver.statuses) == {"pending"}
+        [shown] = turn.homeserver.audits.values()
+        assert shown[SILENT_SCHEDULE_RUN_CONTENT_KEY]["outcome"] == "no_report"
+    else:
+        assert (reply.state, reply.event_id) == (rl.ReplyState.COMPLETED, parent)
+        assert parent not in redacted
+        assert not turn.homeserver.audit_attempts
+        shown = turn.homeserver.writes[-1]
+        assert shown["m.relates_to"] == {"rel_type": "m.replace", "event_id": parent}
+        # A whole answer prepared without a bound parent gets a late edit envelope, not a stream status.
+        assert (_body(shown).splitlines()[-1], turn.homeserver.statuses[-1]) == (report, None)
+        assert STREAM_STATUS_KEY not in visible_content_from_content(shown)
+    [call] = _trace_events(shown)
+    assert (call["tool_call_id"], call["type"]) == ("check", "tool_call_completed")
+    assert "42" in call["result_preview"]
+    assert (turn.homeserver.bodies[0], turn.homeserver.statuses[0]) == (AGENT_PLACEHOLDER, "pending")
+    assert not await turn.pending()
+
+
 @pytest.mark.parametrize("replay", [True, False], ids=["replay", "queued-compaction"])
-async def test_visible_automation_settles_preparation_failure_without_a_new_placeholder(
+async def test_visible_automation_settles_preparation_failure_on_its_parent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     replay: bool,
 ) -> None:
-    """An admitted turn must settle the failure even if it did not send a fresh placeholder."""
+    """A preparation failure edits the eager placeholder or the replay's existing reply."""
     running = asyncio.Event()
     turn = await _turn(
         tmp_path,
@@ -3638,7 +3691,10 @@ async def test_visible_automation_settles_preparation_failure_without_a_new_plac
         assert reply.event_id == prior_event_id
         assert "Earlier work." in turn.homeserver.bodies[-1]
     else:
-        assert len(turn.homeserver.writes) == 1
+        assert turn.homeserver.statuses == ["pending", "error"]
+        assert turn.homeserver.bodies[0] == AGENT_PLACEHOLDER
+        assert reply.event_id == next(iter(turn.homeserver.events.values()))
+    assert turn.homeserver.writes[-1]["m.relates_to"] == {"rel_type": "m.replace", "event_id": reply.event_id}
     assert not await turn.pending()
 
 

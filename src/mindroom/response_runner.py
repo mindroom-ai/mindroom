@@ -1208,8 +1208,7 @@ class ResponseRunner:
     ) -> bool:
         """Return whether this scope should compact before creating a reply placeholder.
 
-        Every turn pays for this before its placeholder is sent, so it reads
-        one session row, without its runs, on a thread.
+        Keep the pre-placeholder check cheap: read one session row without its runs, on a thread.
         """
         try:
             return await asyncio.to_thread(
@@ -1632,12 +1631,15 @@ class ResponseRunner:
         execution_identity: ToolExecutionIdentity,
         placeholder_message: str | None,
     ) -> str | None:
-        """Send a claimed reply's placeholder as its create, unless it shows something or compacts first; return it."""
+        """Create the eager placeholder; visible automations keep it so they can be stopped during compaction."""
         target = request.response_envelope.target
         if (
             placeholder_message is None
             or existing_event_id(request) is not None
-            or await self._has_queued_forced_compaction(target.session_id, history_scope, execution_identity)
+            or (
+                request.silent_schedule is None
+                and await self._has_queued_forced_compaction(target.session_id, history_scope, execution_identity)
+            )
         ):
             return None
         handle = current_span()
